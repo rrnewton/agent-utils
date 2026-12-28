@@ -15,8 +15,9 @@
 //
 // TEXT ONLY. Learned entries are model output: the term, the definition and the source label go in
 // through `textContent`, never as markup, and a source becomes a link only when it is one of the
-// server's in-app message addresses (`?…&m=<ref>`, routed through the page's jump) or a fetched
-// document's key (opened in Documents). Anything else is shown as plain words.
+// server's in-app message addresses (`?…&m=<ref>`, routed through the page's jump), a fetched
+// document's key (opened in Documents), or an `https` definition site a coding agent cited
+// (`#3455`, checked again here and opened in a new tab). Anything else is shown as plain words.
 //
 // `#2234 vibe-talk-glossary-term-index` (not built here) adds label rows and a per-term mentions
 // index on these same rows: each row is one `GlossaryTerm`, keyed by its normalized term
@@ -43,10 +44,11 @@ export function glossaryMatchAt(text: string, entry: Pick<GlossaryTerm, "term" |
     : lower.indexOf(normalizeGlossaryTerm(entry.term));
 }
 
-/** Where a glossary source may take the reader: an in-app message, a fetched document, or nowhere. */
+/** Where a glossary source may take the reader: a message, a document, an outside site, or nowhere. */
 export type GlossarySourceTarget =
   | { kind: "message"; href: string; ref: MessageLinkRef }
   | { kind: "document"; key: string }
+  | { kind: "link"; href: string }
   | null;
 
 /** What the glossary popup asks of the page. */
@@ -126,8 +128,9 @@ export function filterGlossaryTerms(
 /**
  * Where a source may take the reader, checked: a message source only when its address is the server's
  * in-app shape (`?…&m=<provider>:<channel>:<message>[:<thread>]`), a document source by its key, which
- * is opened in Documents and never put in an address. A `javascript:` address, an outside URL or anything
- * else as a message source is no target: its label stays words.
+ * is opened in Documents and never put in an address, and a link source only when it's `https` with a
+ * host and no credentials in front of it, which is the server's own rule run again here. A
+ * `javascript:` address or an outside URL dressed as a message source is still no target.
  */
 export function glossarySourceTarget(source: GlossaryTerm["source"] | undefined): GlossarySourceTarget {
   if (!source || typeof source !== "object") return null;
@@ -138,6 +141,10 @@ export function glossarySourceTarget(source: GlossaryTerm["source"] | undefined)
     // asked of the documents route, never followed, so any key but one carrying control characters stands.
     if (/[\u0000-\u001f\u007f]/.test(href) || href.length > 2048) return null;
     return { kind: "document", key: href };
+  }
+  if (source.kind === "link") {
+    if (href.length > 512 || !/^https:\/\/[^\/?#@\s]+[^\s[\]<>`|]*$/.test(href) || /[^\x21-\x7e]/.test(href)) return null;
+    return { kind: "link", href };
   }
   if (source.kind !== "message" || !href.startsWith("?")) return null;
   const params = new URLSearchParams(href.slice(1));
@@ -235,6 +242,12 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
       const link = element("a", "glossary-entry-link", label);
       link.setAttribute("href", target.href);
       link.setAttribute("data-glossary-source", "message");
+      line.append(link);
+    } else if (target && target.kind === "link") {
+      const link = element("a", "glossary-entry-link", label);
+      link.setAttribute("href", target.href);
+      link.setAttribute("target", "_blank");
+      link.setAttribute("rel", "noopener noreferrer");
       line.append(link);
     } else if (target && target.kind === "document") {
       const button = element("button", "glossary-entry-link", label);

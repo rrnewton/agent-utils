@@ -82,7 +82,13 @@ pub const RECORD_VERSION: u32 = 3;
 /// with understanding its own envelopes. The record shape moved with it ([`RECORD_VERSION`] 3): denominators carry
 /// `system_hidden`, absent as zero from a record an older server wrote,
 /// which is honest there because no older fetch excluded anything.
-pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v4";
+///
+/// `v5` (`#3455`) closes over the dependencies a coding agent's answer
+/// named, beside the registered terms a definition's words mention. A
+/// gloss that leans on a name nobody has defined therefore reads
+/// `missing_dependency` where `v4` called it grounded, because the old
+/// scan could only see pidgin somebody had already registered.
+pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v5";
 /// State subdirectory.
 pub const RECORD_SUBDIR: &str = "understanding";
 /// Record file.
@@ -1029,6 +1035,7 @@ mod tests {
             sourced: true,
             case_sensitive: false,
             source: None,
+            dependencies: Vec::new(),
         }
     }
     fn shown(body: &str) -> ShownEntry {

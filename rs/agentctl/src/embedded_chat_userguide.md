@@ -262,7 +262,19 @@ vibe-talk needs its own half of the agreement:
 channels whose bridge configures the class. Chat carries no
 handshake, so that's the operator's assertion. A channel left out
 posts nothing and records its terms unattempted as
-`sender_class_not_configured`. Don't roll a bridge back while a
+`sender_class_not_configured`. Where the channel stands, vibe-talk
+opens one thread per week, lazily, and posts each day's batch there
+split at the provider's cap (#3455). The prompt asks for one reply
+per term — prose a person can read, with a
+`vibe-talk-definition-response/v1` fence beside it naming the
+verdict, the definition, a definition site that links, its
+dependencies, the scope and the date — and vibe-talk reads that
+fence back out of the thread on a later daily run. A reply without
+one still counts where its prose defines the term beside a link.
+Enabling Daily enables that cycle on a fresh deployment, while a
+deployment whose Daily state already exists keeps asking off until
+its operator writes `daily_ask_coding_agent`, so configuring this
+class alone starts nothing on a live instance. Don't roll a bridge back while a
 definition request stands retained, either. An older build doesn't
 prompt with the raw post: its saved-request validation refuses the
 record outright, because the bot isn't in `allowed_senders` and

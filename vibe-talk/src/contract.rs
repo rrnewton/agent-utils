@@ -2404,9 +2404,9 @@ pub struct GlossaryLookupRequest {
 /// The source link of one glossary entry, for the popover.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GlossarySourceView {
-    /// `message` or `document`.
+    /// `message`, `document`, or `link` for an outside definition site.
     pub kind: String,
-    /// In-app href the popover's source link follows.
+    /// In-app href, document key or `https` address, as `kind` says.
     pub href: String,
     /// Human label, e.g. `message, Tue 09:51`.
     pub label: String,

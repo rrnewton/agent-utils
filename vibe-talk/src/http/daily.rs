@@ -15,13 +15,20 @@
 //! for every post this server makes (`#549 own-read-stored`).
 //!
 //! The glossary loop itself lives in [`crate::glossary_calibration`]
-//! (`#3461`): replies to a standing question, the warm-up, and learning
-//! from unknown terms through the same cache-and-documents lookup a
-//! reader's WTF? press uses, capped per channel per day. This module
-//! schedules those steps around the fetch and the model calls and files
-//! the receipt they return, which names what calibration spent and what
-//! it left unattempted. Asking the coding agent still needs its own
-//! switch, because that posts unattended in the bot's name.
+//! (`#3461`): answers in the weekly definition threads, the warm-up,
+//! and learning from unknown terms through the same cache-and-documents
+//! lookup a reader's WTF? press uses, capped per channel per day. This
+//! module schedules those steps around the fetch and the model calls
+//! and files the receipt they return, which names what calibration
+//! spent and what it left unattempted.
+//!
+//! Enabling Daily enables the whole cycle, asking included, and
+//! `daily_ask_coding_agent` is the kill switch rather than a second
+//! opt-in (`#3455`). A deployment whose Daily state already exists was
+//! enabled under the old default, though, so an absent key there keeps
+//! asking off until an operator writes it. The state file records
+//! which default it began under, which is what keeps an upgrade from
+//! starting unattended posts on a live instance nobody touched.
 //!
 //! A run that summarised, found no substantive rows held, or couldn't prove a quiet period also writes one understanding
 //! record (`#3447 daily-understanding-metric`, [`crate::understanding`]), so
@@ -81,6 +88,14 @@ pub struct ChannelState {
     /// doesn't become a weekly unattended post forever.
     #[serde(default)]
     pub asked_terms: Vec<String>,
+    /// Envelope batches still waiting on their coding agent (`#3455`),
+    /// oldest first. Each names the weekly thread it stands in, so a
+    /// request survives its week and a late answer counts.
+    #[serde(default)]
+    pub pending_requests: Vec<crate::definition_requests::PendingDefinitionRequest>,
+    /// How often each term has been asked, and what came of the last ask.
+    #[serde(default)]
+    pub definition_attempts: Vec<crate::definition_requests::TermAttempt>,
     /// Time between the previous period's end and this one's start.
     #[serde(default)]
     pub gap_ms: i64,
@@ -98,6 +113,24 @@ pub struct DailyState {
     pub v: u32,
     /// One entry per channel id the job has attempted.
     pub channels: BTreeMap<String, ChannelState>,
+    /// What an absent `daily_ask_coding_agent` means here. A state file
+    /// this build creates records `true`, because enabling Daily
+    /// enables the whole cycle; a file an older build wrote carries
+    /// nothing, and that absence keeps asking off until an operator
+    /// writes the key (`#3455`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asking_default: Option<bool>,
+}
+
+/// Whether asking is on, from the switch and the state file together.
+/// An operator's written key always wins, in either direction.
+#[must_use]
+pub fn asking_enabled(state: &AppState, daily: &DailyState) -> bool {
+    state
+        .config
+        .summaries
+        .daily_ask_coding_agent
+        .unwrap_or_else(|| daily.asking_default.unwrap_or(false))
 }
 
 /// What one scheduler pass did, for logs and tests.
@@ -148,6 +181,10 @@ pub fn load_state(path: &Path) -> Result<DailyState, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DailyState {
             v: 1,
             channels: BTreeMap::new(),
+            // A fresh deployment: naming daily channels is the opt-in
+            // for the whole cycle. Only a run files this, so reading
+            // health on a server that never ran Daily creates nothing.
+            asking_default: Some(true),
         }),
         Err(error) => Err(format!(
             "daily summary state {} can't be read: {error}",
@@ -261,6 +298,8 @@ pub fn health(state: &AppState) -> serde_json::Value {
         "failed": held.iter().filter(|one| one.outcome == "failed" || (one.last_attempt_ms.is_some() && one.outcome.is_empty())).count(),
         "glossary_failures": held.iter().map(|one| one.glossary_failures.len()).sum::<usize>(),
         "pending_questions": held.iter().filter(|one| one.pending_question.is_some()).count(),
+        "pending_definition_requests": held.iter().map(|one| one.pending_requests.len()).sum::<usize>(),
+        "ask_coding_agent": asking_enabled(state, &daily),
         "last_success_ms": held.iter().filter_map(|one| one.last_success_ms).max(),
         "last_attempt_ms": held.iter().filter_map(|one| one.last_attempt_ms).max(),
     })
@@ -275,7 +314,7 @@ pub async fn run_forever(state: AppState) {
         channels = channels.len(),
         max_messages = state.config.summaries.daily_max_messages,
         glossary_terms = state.config.summaries.daily_glossary_terms,
-        ask_coding_agent = state.config.summaries.daily_ask_coding_agent,
+        ask_coding_agent = ?state.config.summaries.daily_ask_coding_agent,
         "daily Discuss summaries are ON: at most four summary chunks plus a merge per named channel per 24 hours"
     );
     let mut every = tokio::time::interval(CHECK_EVERY);
@@ -415,6 +454,8 @@ fn take_glossary(
     crate::glossary_calibration::ChannelGlossary {
         pending_question: held.pending_question.take(),
         asked_terms: std::mem::take(&mut held.asked_terms),
+        pending_requests: std::mem::take(&mut held.pending_requests),
+        definition_attempts: std::mem::take(&mut held.definition_attempts),
         learned_terms: std::mem::take(&mut held.learned_terms),
         glossary_failures: std::mem::take(&mut held.glossary_failures),
     }
@@ -428,6 +469,8 @@ fn put_glossary(
     if let Some(held) = daily.channels.get_mut(channel_id) {
         held.pending_question = glossary.pending_question.clone();
         held.asked_terms = glossary.asked_terms.clone();
+        held.pending_requests = glossary.pending_requests.clone();
+        held.definition_attempts = glossary.definition_attempts.clone();
         held.learned_terms = glossary.learned_terms.clone();
         held.glossary_failures = glossary.glossary_failures.clone();
     }
@@ -469,6 +512,9 @@ async fn run_channel(
 ) -> Result<(), String> {
     let from_ms = until_ms.saturating_sub(DAILY_INTERVAL_MS);
     let began = std::time::Instant::now();
+    // Settled once, before either step: the switch and the state file
+    // together, so pending and learning can't disagree mid-run.
+    let asking = asking_enabled(state, daily);
     // Replies to an earlier glossary question first, so a definition the
     // coding agent already gave can warm up today's summary.
     let mut glossary = take_glossary(daily, channel.id.as_str());
@@ -482,6 +528,7 @@ async fn run_channel(
         let mut host = crate::glossary_calibration::Host {
             persist: &mut persist,
             describe_resolve_error: &describe,
+            asking,
         };
         crate::glossary_calibration::pending_replies(
             state,
@@ -892,6 +939,7 @@ async fn run_channel(
         let mut host = crate::glossary_calibration::Host {
             persist: &mut persist,
             describe_resolve_error: &describe,
+            asking,
         };
         crate::glossary_calibration::learn_after_summary(
             state,
@@ -906,6 +954,7 @@ async fn run_channel(
                     .listed
                     .saturating_sub(unknown_terms.len()),
                 term_budget_used: glossary_used,
+                period: (from_ms, until_ms),
             },
             &mut glossary,
             &mut host,
@@ -1035,6 +1084,7 @@ mod tests {
         let mut daily = DailyState {
             v: 1,
             channels: BTreeMap::new(),
+            asking_default: None,
         };
         daily.channels.insert(
             "c1".to_owned(),
@@ -1054,6 +1104,16 @@ mod tests {
             .as_object_mut()
             .expect("channel")
             .remove("calibration");
+        // And one from before the request loop (`#3455`), whose absent
+        // asking default is the fact that keeps it off.
+        older["channels"]["c1"]
+            .as_object_mut()
+            .expect("channel")
+            .remove("pending_requests");
+        older["channels"]["c1"]
+            .as_object_mut()
+            .expect("channel")
+            .remove("definition_attempts");
         std::fs::write(&path, older.to_string()).expect("older state");
         assert_eq!(load_state(&path).expect("older state reads"), daily);
         std::fs::write(&path, "not json").expect("break it");

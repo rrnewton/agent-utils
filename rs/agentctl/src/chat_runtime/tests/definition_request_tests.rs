@@ -899,3 +899,98 @@ fn a_bridge_without_the_class_admits_nothing_new() {
     assert!(decoded.unknown.contains_key("system_senders_v2"));
     fs::remove_dir_all(root).expect("cleanup");
 }
+
+#[test]
+fn the_producers_split_batch_admits_and_the_prompt_asks_for_the_response_fence() {
+    // `#3455`: vibe-talk renders these exact posts from `batch.json`
+    // at a 2,400-character cap, and its own test holds the bytes. This
+    // side admits both, renders the prompt an agent actually reads,
+    // and lands the shared response fixture back in the weekly
+    // thread. The loop's other half — extraction filing that fence
+    // and the next warm-up carrying it — stands in vibe-talk's daily
+    // tests, because neither crate depends on the other.
+    const BATCH_1: &str = include_str!("../../../tests/fixtures/definition-request/batch-1.txt");
+    const BATCH_2: &str = include_str!("../../../tests/fixtures/definition-request/batch-2.txt");
+    const RESPONSE: &str = include_str!("../../../tests/fixtures/definition-request/response.txt");
+    let whole: DefinitionRequest = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/definition-request/batch.json"
+    ))
+    .expect("the day's terms");
+    whole.validate().expect("the unsplit batch validates");
+    let root = temporary("definition-batch");
+    let state = BridgeState::initialize(&root, system_config(16)).expect("state");
+    let mut keys = Vec::new();
+    for (sequence, id, post) in [(1, "batch-1", BATCH_1), (2, "batch-2", BATCH_2)] {
+        let envelope = parse_post(post).expect("the split post parses");
+        assert_eq!(envelope.terms.len(), 2);
+        let admission = state
+            .admit_batch(&system_batch(sequence, id, post))
+            .expect("admission");
+        assert!(admission.system_refusals.is_empty(), "{admission:?}");
+        keys.push(
+            admission
+                .new_request_keys
+                .first()
+                .expect("one request per post")
+                .clone(),
+        );
+    }
+    // A replayed split post earns nothing new, and the same envelope
+    // in another thread disagrees with where it stands.
+    let replay = state
+        .admit_batch(&system_batch(3, "batch-1-again", BATCH_1))
+        .expect("replay");
+    assert_eq!(reasons(&replay), [SystemRefusal::Replayed]);
+    assert_no_voice(&replay);
+    let elsewhere = state
+        .admit_batch(&batch(
+            4,
+            "batch-elsewhere",
+            CHANNEL,
+            "example/channel/threads/other",
+            BOT,
+            BATCH_2,
+            true,
+        ))
+        .expect("elsewhere");
+    assert_eq!(reasons(&elsewhere), [SystemRefusal::PlaceDisagrees]);
+
+    let delivery = FakeDelivery::default();
+    deliver_request_with(&state, &delivery, &keys[0], DrainOptions::default()).expect("delivery");
+    let prompt = delivery.submitted_prompts.lock().expect("prompts")[0].clone();
+    for needle in [
+        "one reply per term",
+        "vibe-talk-definition-response",
+        definition_request::RESPONSE_SCHEMA,
+        "\"correlation_id\":\"<copied from the term>\"",
+        "\"definition_site\"",
+        "\"dependencies\"",
+        "\"scope\"",
+        "corr-batch-2",
+        "not_a_term",
+        "A file and line without a link isn't a site",
+    ] {
+        assert!(prompt.contains(needle), "{needle} missing: {prompt}");
+    }
+    // The instructions name a fence without printing one, so capture
+    // syntax still can't stand in the prompt body.
+    assert!(!prompt.contains("```"), "{prompt}");
+    // The agent answers with the shared response, and it lands in the
+    // weekly thread whole.
+    state
+        .submit_reply(&keys[0], "001", RESPONSE)
+        .expect("reply stored");
+    let mut transport = FakeReplyTransport::default();
+    assert!(state
+        .publish_one(&keys[0], &mut transport)
+        .expect("publish")
+        .is_some());
+    assert_eq!(transport.submissions.len(), 1);
+    assert_eq!(transport.submissions[0].0, CHANNEL);
+    assert_eq!(transport.submissions[0].1, THREAD);
+    assert!(transport.submissions[0].2.contains("corr-batch-2"));
+    assert!(transport.submissions[0].2.contains(RESPONSE_SCHEMA_MARKER));
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+const RESPONSE_SCHEMA_MARKER: &str = "vibe-talk-definition-response/v1";

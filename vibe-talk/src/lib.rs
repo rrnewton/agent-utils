@@ -63,6 +63,7 @@ pub mod clock;
 pub mod config;
 pub mod contract;
 pub mod conversation;
+pub mod definition_requests;
 pub mod diagnostics;
 pub mod directory;
 pub mod discord;

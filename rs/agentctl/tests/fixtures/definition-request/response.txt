@@ -1,0 +1,5 @@
+Moonbase is the nightly job that sweeps stale cache entries before the first gate runs, which is why the lane waits on it.
+
+```vibe-talk-definition-response
+{"schema":"vibe-talk-definition-response/v1","correlation_id":"corr-batch-2","term":"moonbase","verdict":"defined","definition":"The nightly job that sweeps stale cache entries before the first gate runs.","definition_site":{"kind":"link","href":"https://example.test/moonbase#L12","label":"moonbase.rs"},"dependencies":["gate"],"scope":{"channel_id":"example/channel"},"date":"2026-12-20"}
+```

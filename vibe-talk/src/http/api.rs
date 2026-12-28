@@ -4283,6 +4283,13 @@ fn glossary_source_view(
                 label: label.clone(),
             }
         }
+        crate::glossary_dynamic::GlossarySource::Link { href, label } => {
+            crate::contract::GlossarySourceView {
+                kind: "link".to_owned(),
+                href: href.clone(),
+                label: label.clone(),
+            }
+        }
     }
 }
 
@@ -4384,6 +4391,8 @@ pub async fn glossary_delete(
                 deleted: true,
                 case_sensitive: false,
                 channel: scope,
+                dependencies: Vec::new(),
+                defined_on: None,
             };
             let _ = crate::glossary_dynamic::append_row(
                 &crate::glossary_dynamic::glossary_path(&dir),

@@ -873,11 +873,19 @@ pub struct SummariesConfig {
     /// The most unknown terms one daily run tries to define for one channel.
     /// Zero keeps the summary and skips the glossary cycle.
     pub daily_glossary_terms: usize,
-    /// Whether terms the deeper search couldn't define may be put to the
-    /// channel's coding agent in one batched question per channel per day.
-    /// Off by default and separate from `daily_channels` on purpose: this one
-    /// posts unattended in the bot's name, and only to a writable channel.
-    pub daily_ask_coding_agent: bool,
+    /// Whether terms Discuss couldn't ground cheaply may be put to the
+    /// channel's coding agent, in one weekly thread per channel with a
+    /// daily batch of validated requests (`#3455`).
+    ///
+    /// Absent isn't a boolean, because enabling Daily enables the whole
+    /// cycle now and this switch is the kill switch rather than a second
+    /// opt-in. A deployment whose Daily state already exists was enabled
+    /// under the old default, though, so an absent key there keeps
+    /// asking off until an operator writes it; Daily records which
+    /// default a fresh state file began under, and no upgrade starts
+    /// posting unattended on its own. Asking still needs a writable
+    /// channel, a classable thread and the sender class below.
+    pub daily_ask_coding_agent: Option<bool>,
     /// Daily channels whose chat bridge configures this bot in its
     /// system sender class (`#3454 chat-system-sender-class`), by id or
     /// `*` pattern as `daily_channels` names them. This is the
@@ -918,7 +926,7 @@ impl Default for SummariesConfig {
             daily_channels: Vec::new(),
             daily_max_messages: DEFAULT_DAILY_MAX_MESSAGES,
             daily_glossary_terms: DEFAULT_DAILY_GLOSSARY_TERMS,
-            daily_ask_coding_agent: false,
+            daily_ask_coding_agent: None,
             daily_definition_request_channels: Vec::new(),
             llm: None,
         }
@@ -3891,9 +3899,7 @@ fn summaries_config(
         daily_glossary_terms: file
             .daily_glossary_terms
             .unwrap_or(defaults.daily_glossary_terms),
-        daily_ask_coding_agent: file
-            .daily_ask_coding_agent
-            .unwrap_or(defaults.daily_ask_coding_agent),
+        daily_ask_coding_agent: file.daily_ask_coding_agent,
         daily_definition_request_channels: file
             .daily_definition_request_channels
             .unwrap_or_default()
@@ -3956,7 +3962,7 @@ fn summaries_config(
             detail: "every entry must name a channel id or a * name pattern".to_owned(),
         });
     }
-    if summaries.daily_ask_coding_agent
+    if summaries.daily_ask_coding_agent == Some(true)
         && (summaries.daily_channels.is_empty() || summaries.daily_glossary_terms == 0)
     {
         return Err(ConfigError::Invalid {

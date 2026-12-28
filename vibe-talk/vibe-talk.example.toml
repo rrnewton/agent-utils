@@ -707,11 +707,18 @@ enabled = true
 # job never moves read state that stood before it ran. Entries are channel ids or *
 # patterns matched against the id and configured label. Unknown terms go through the cache-and-documents glossary
 # lookup first, capped by daily_glossary_terms, and learned definitions join later
-# warm-ups while daily summaries are enabled. daily_ask_coding_agent is separate and off
-# by default because it posts unattended in the bot's name: at most one batched question
-# per writable channel per day, with the reply extracted on a later run. That question is
-# a new post rather than read state moved, so the owner's mark-own setting decides where
-# it starts, as for every post this server makes.
+# warm-ups while daily summaries are enabled. Terms cheap evidence couldn't ground go
+# to the channel's coding agent in one weekly thread per channel, created only in a week
+# where something dangled, as a daily batch of validated requests split at the provider's
+# post cap (#3455). The agent answers in that thread, a later run files what it defined,
+# and the next warm-up carries it. Enabling Daily enables that cycle, so
+# daily_ask_coding_agent is the kill switch rather than a second opt-in -- with one
+# exception that matters on upgrade. A deployment whose Daily state already exists was
+# enabled under the old default, so an absent key there keeps asking off until you write
+# it; a fresh state file records the new default instead. Asking also needs a writable
+# channel, a provider whose threads the bridge can classify (Slack, or native Discord),
+# and daily_definition_request_channels below. Where any of those is missing, nothing
+# posts and the daily record names the reason.
 # Each run also appends one understanding record, quiet_unproven included
 # (#3447) to <state>/understanding/records.jsonl (0700 directory, 0600 file, kept whole):
 # the unknown-term count with the messages and words it came from, plus grounded, dangling
@@ -722,7 +729,7 @@ enabled = true
 # daily_channels = []
 # daily_max_messages = 500    # 1 to 2000 messages read from the cache for one summary
 # daily_glossary_terms = 3    # 0 to 10 unknown terms tried per channel per day
-# daily_ask_coding_agent = false
+# daily_ask_coding_agent = true   # absent: on for fresh Daily state, off where state already exists
 # Asking also needs daily_definition_request_channels (#3454): the daily
 # channels whose chat bridge configures this bot in its system sender
 # class, by id or * pattern. Chat carries no handshake, so this is the

@@ -1153,6 +1153,8 @@ fn learned_row(
         deleted: false,
         case_sensitive: false,
         channel: channel.map(str::to_owned),
+        dependencies: Vec::new(),
+        defined_on: None,
     }
 }
 

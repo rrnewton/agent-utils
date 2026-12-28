@@ -1,0 +1,120 @@
+{
+  "schema": "vibe-talk-definition-request/v1",
+  "channel_id": "example/channel",
+  "thread_id": "example/channel/threads/weekly-2026-12-21",
+  "week": "2026-12-21",
+  "resolver_version": "resolver/3",
+  "extractor_version": "extractor/2",
+  "id": "def-batch-1",
+  "idempotency_key": "def-batch-1",
+  "sha256": "7fbc59d77ca7ee7d428e3d98e8224faf749cd10ea38dfb960550bcc32d799724",
+  "terms": [
+    {
+      "term": "gate lease",
+      "normalized": "gate lease",
+      "correlation_id": "corr-batch-1",
+      "attempt": 1,
+      "met_on": "2026-12-22",
+      "period": {
+        "from": "2026-12-22T00:00:00Z",
+        "until": "2026-12-23T00:00:00Z"
+      },
+      "scope": {
+        "channel_id": "example/channel"
+      },
+      "dangling_reason": "usage_only",
+      "sources": [
+        {
+          "channel_id": "example/channel",
+          "message_id": "example/channel/messages/m-10",
+          "thread_id": "example/channel/threads/t-10",
+          "at": "2026-12-22T14:03:00Z",
+          "permalink": "https://chat.example.test/archives/example/p1766400000",
+          "excerpt": "the gate lease came up again while the lane waited on the cache, and nobody in the thread said what it owns. See www.example.com/0 and @owner: the gate lease still decides when the sweep may start, which is why the summary kept tripping over it."
+        }
+      ]
+    },
+    {
+      "term": "moonbase",
+      "normalized": "moonbase",
+      "correlation_id": "corr-batch-2",
+      "attempt": 1,
+      "met_on": "2026-12-22",
+      "period": {
+        "from": "2026-12-22T00:00:00Z",
+        "until": "2026-12-23T00:00:00Z"
+      },
+      "scope": {
+        "channel_id": "example/channel"
+      },
+      "dangling_reason": "no_definition",
+      "sources": [
+        {
+          "channel_id": "example/channel",
+          "message_id": "example/channel/messages/m-11",
+          "thread_id": "example/channel/threads/t-10",
+          "at": "2026-12-22T14:03:00Z",
+          "permalink": "https://chat.example.test/archives/example/p1766400001",
+          "excerpt": "the moonbase came up again while the lane waited on the cache, and nobody in the thread said what it owns. See www.example.com/1 and @owner: the moonbase still decides when the sweep may start, which is why the summary kept tripping over it."
+        }
+      ]
+    },
+    {
+      "term": "réplay note",
+      "normalized": "réplay note",
+      "correlation_id": "corr-batch-3",
+      "attempt": 1,
+      "met_on": "2026-12-22",
+      "period": {
+        "from": "2026-12-22T00:00:00Z",
+        "until": "2026-12-23T00:00:00Z"
+      },
+      "scope": {
+        "channel_id": "example/channel"
+      },
+      "dangling_reason": "usage_only",
+      "sources": [
+        {
+          "channel_id": "example/channel",
+          "message_id": "example/channel/messages/m-12",
+          "thread_id": "example/channel/threads/t-10",
+          "at": "2026-12-22T14:03:00Z",
+          "permalink": "https://chat.example.test/archives/example/p1766400002",
+          "excerpt": "the réplay note came up again while the lane waited on the cache, and nobody in the thread said what it owns. See www.example.com/2 and @owner: the réplay note still decides when the sweep may start, which is why the summary kept tripping over it."
+        }
+      ]
+    },
+    {
+      "term": "quiesce window",
+      "normalized": "quiesce window",
+      "correlation_id": "corr-batch-4",
+      "attempt": 1,
+      "met_on": "2026-12-22",
+      "period": {
+        "from": "2026-12-22T00:00:00Z",
+        "until": "2026-12-23T00:00:00Z"
+      },
+      "scope": {
+        "channel_id": "example/channel"
+      },
+      "dangling_reason": "missing_dependency",
+      "sources": [
+        {
+          "channel_id": "example/channel",
+          "message_id": "example/channel/messages/m-13",
+          "thread_id": "example/channel/threads/t-10",
+          "at": "2026-12-22T14:03:00Z",
+          "permalink": "https://chat.example.test/archives/example/p1766400003",
+          "excerpt": "the quiesce window came up again while the lane waited on the cache, and nobody in the thread said what it owns. See www.example.com/3 and @owner: the quiesce window still decides when the sweep may start, which is why the summary kept tripping over it."
+        }
+      ],
+      "dependencies_tried": [
+        {
+          "term": "moonbase",
+          "normalized": "moonbase",
+          "outcome": "no_definition"
+        }
+      ]
+    }
+  ]
+}

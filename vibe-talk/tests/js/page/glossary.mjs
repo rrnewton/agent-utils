@@ -248,6 +248,30 @@ test("`#2233 vibe-talk-glossary-popup`: learned entries are text only: markup in
   assert.notEqual(page.el("glossary-popover-link").getAttribute("href"), "javascript:window.__glossaryPwned=1");
 });
 
+test("`#3455 definition-requests-weekly-thread`: an outside definition site links in a new tab, and only an https one does", async () => {
+  const terms = [
+    { term: "moonbase", definition: "The nightly cache sweep.", origin: "dynamic",
+      source: { kind: "link", href: "https://example.test/moonbase#L12", label: "moonbase.rs" } },
+    { term: "splice", definition: "A synthetic join.", origin: "dynamic",
+      source: { kind: "link", href: "javascript:window.__glossaryPwned=1", label: "click me" } },
+    { term: "harbor", definition: "A synthetic wait.", origin: "dynamic",
+      source: { kind: "link", href: "https://reader:secret@example.test/harbor", label: "credentials" } },
+  ];
+  const page = await glossaryPage(DESK, { terms });
+  await pressWtf(page, "about the moonbase");
+  const popoverLink = page.el("glossary-popover-link");
+  assert.equal(page.el("glossary-popover-source").hidden, false, "the popover hid the site");
+  assert.equal(popoverLink.getAttribute("href"), "https://example.test/moonbase#L12");
+  assert.equal(popoverLink.getAttribute("target"), "_blank");
+  assert.equal(popoverLink.getAttribute("rel"), "noopener noreferrer");
+  await openGlossary(page);
+  const links = page.el("glossary-panel-list").descendants().filter((node) => node.tagName === "a");
+  assert.equal(links.length, 1, "only the https site became a link");
+  assert.equal(links[0].getAttribute("href"), "https://example.test/moonbase#L12");
+  assert.equal(links[0].getAttribute("target"), "_blank");
+  assert.equal(links[0].getAttribute("rel"), "noopener noreferrer");
+});
+
 test("`#2233 vibe-talk-glossary-popup`: while the glossary is up nothing under it takes a tap, a key or the focus, and closing gives back exactly what was there: Discuss open, the list where it was", async () => {
   const page = await glossaryPage(PHONE, { arrange: (p) => { p.discussAvailable = true; } });
   await page.el("discuss-open").click();

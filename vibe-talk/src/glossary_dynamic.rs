@@ -68,6 +68,37 @@ pub enum GlossarySource {
         /// Human label for the popover.
         label: String,
     },
+    /// An outside definition site a coding agent cited (`#3455`): a
+    /// permalink to code, a document or a message. The server never
+    /// fetches it, so the link check is the shape alone — `https`, a
+    /// host, and nothing a browser could read as another scheme —
+    /// and the page opens it in a new tab only where that check held
+    /// again on its side.
+    Link {
+        /// The `https` address.
+        href: String,
+        /// Human label for the popover.
+        label: String,
+    },
+}
+
+/// Whether `value` is an outside link a definition may rest on:
+/// `https`, a host with no credentials in front of it, and printable
+/// ASCII without the characters that break out of a fence or a prompt
+/// header. The bridge's permalink rule (`#3454`), kept to one spelling
+/// here so a source the request carried and a site an answer cites
+/// can't disagree about what a link is.
+#[must_use]
+pub fn valid_link(value: &str) -> bool {
+    value.len() <= 512
+        && value.starts_with("https://")
+        && value.bytes().all(|byte| {
+            byte.is_ascii_graphic() && !matches!(byte, b'[' | b']' | b'<' | b'>' | b'`' | b'|')
+        })
+        && value[8..]
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|host| !host.is_empty() && !host.contains('@'))
 }
 
 /// One dynamic glossary row as stored on disk.
@@ -102,6 +133,19 @@ pub struct DynamicEntry {
     /// a slug from one project mustn't gloss the same words in another.
     #[serde(default)]
     pub channel: Option<String>,
+    /// Terms the definition leans on, as the answer that filed it named
+    /// them (`#3455`). The closure reads these beside the terms the
+    /// definition's own words mention, because an agent can lean on a
+    /// name it didn't spell out, and a dependency nobody has defined
+    /// yet has to keep the term dangling rather than vanish.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<String>,
+    /// The date the definition was established or last verified,
+    /// `YYYY-MM-DD`, where the answer said one. `#3456` turns this and
+    /// the source into a definition event; until then it stands on the
+    /// row so that move loses nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defined_on: Option<String>,
 }
 
 /// Normalize a term to its identity: trimmed, whitespace-collapsed, case-folded.
@@ -337,6 +381,8 @@ mod tests {
             deleted: false,
             case_sensitive: false,
             channel: None,
+            dependencies: Vec::new(),
+            defined_on: None,
         }
     }
 

@@ -340,6 +340,7 @@ pub fn run_glossary_report(options: &GlossaryReportOptions) -> String {
                 sourced: true,
                 case_sensitive: entry.case_sensitive,
                 source: None,
+                dependencies: Vec::new(),
             })
             .collect();
         let warmup = crate::glossary_calibration::assemble_warmup(

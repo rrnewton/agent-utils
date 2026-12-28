@@ -117,7 +117,10 @@ fn daily_summaries_are_off_by_default_and_their_bounds_are_refused_by_name() {
     assert!(plain.daily_channels.is_empty());
     assert_eq!(plain.daily_max_messages, DEFAULT_DAILY_MAX_MESSAGES);
     assert_eq!(plain.daily_glossary_terms, DEFAULT_DAILY_GLOSSARY_TERMS);
-    assert!(!plain.daily_ask_coding_agent);
+    assert_eq!(
+        plain.daily_ask_coding_agent, None,
+        "absent is Daily's default to settle, not off"
+    );
     let named = load(
         "daily_channels = [\" lead \", \"*team*\"]\ndaily_max_messages = 250\n\
          daily_glossary_terms = 2\ndaily_ask_coding_agent = true\n",
@@ -130,7 +133,7 @@ fn daily_summaries_are_off_by_default_and_their_bounds_are_refused_by_name() {
     );
     assert_eq!(named.daily_max_messages, 250);
     assert_eq!(named.daily_glossary_terms, 2);
-    assert!(named.daily_ask_coding_agent);
+    assert_eq!(named.daily_ask_coding_agent, Some(true));
     for (extra, field) in [
         ("daily_channels = [\" \"]\n", "summaries.daily_channels"),
         ("daily_max_messages = 0\n", "summaries.daily_max_messages"),

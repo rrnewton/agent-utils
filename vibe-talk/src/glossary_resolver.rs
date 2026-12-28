@@ -83,6 +83,11 @@ pub struct Definition {
     pub case_sensitive: bool,
     /// The learned row's source, where it has one.
     pub source: Option<GlossarySource>,
+    /// Terms the answer that filed this definition said it leans on
+    /// (`#3455`), beside the registered terms its own words mention.
+    /// Reviewed entries carry none, because their file is the whole
+    /// statement a person reviewed.
+    pub dependencies: Vec<String>,
 }
 
 /// The resources one resolution may spend, counted where they cost.
@@ -260,6 +265,8 @@ pub enum SourceKind {
     Message,
     /// An already-fetched document.
     Document,
+    /// An outside definition site an answer cited.
+    Link,
 }
 
 impl SourceKind {
@@ -269,6 +276,7 @@ impl SourceKind {
         match self {
             Self::Message => "message",
             Self::Document => "document",
+            Self::Link => "link",
         }
     }
 }
@@ -290,6 +298,18 @@ pub struct EvidenceRef {
     pub href: String,
     /// Human label, as the popover shows it.
     pub label: String,
+    /// The message itself, where retrieval held one. A definition
+    /// request needs its thread, its instant and its permalink, and
+    /// none of those can be read back from an in-app href.
+    pub message: Option<Message>,
+    /// The part of the source the model was actually shown, after the
+    /// evidence cut. Empty where the cut left nothing or where the
+    /// reference came from a stored row, and a request carries only
+    /// sources whose excerpt stands and names the term (`#3455`):
+    /// the retrieval list alone includes link-target hits and
+    /// sources past the cut, which would point a coding agent at
+    /// messages that never used the words.
+    pub excerpt: String,
 }
 
 /// Why a reference dangles, where the resolver can prove one. Ambiguous
@@ -561,6 +581,12 @@ pub async fn source_still_links(state: &AppState, source: &GlossarySource) -> bo
                         .is_some())
         }
         GlossarySource::Document { key, .. } => state.documents.index.get(key).is_some(),
+        // Never fetched (`#3455`): the server holds no copy of an
+        // outside site and mustn't go and get one to judge a gloss,
+        // so the shape check the answer passed is re-run and that's
+        // the whole verdict. A site that later moves stays linked
+        // until a person or a newer answer replaces the row.
+        GlossarySource::Link { href, .. } => crate::glossary_dynamic::valid_link(href),
     }
 }
 
@@ -800,7 +826,12 @@ pub fn candidates(
 }
 
 /// The terms one definition names: registered definitions first in key
-/// order, then supplied candidate or reported names it also mentions.
+/// order, then supplied candidate or reported names it also mentions,
+/// then the dependencies the answer that filed it named outright
+/// (`#3455`). Those last ones join even where nobody has defined them
+/// and the definition's words don't spell them, because the agent said
+/// the gloss leans on them; a missing one keeps the term dangling
+/// instead of letting it read as plain English.
 ///
 /// Mentioning itself isn't a dependency, with one exception the metric
 /// already had: a term the model reported unknown today, sitting
@@ -835,6 +866,16 @@ fn dependencies_of(
             out.push(dep_key.clone());
         }
     }
+    for term in &definition.dependencies {
+        let dep_key = normalize(term);
+        if dep_key.is_empty() || out.contains(&dep_key) {
+            continue;
+        }
+        if dep_key == key && !flagged.contains(&dep_key) {
+            continue;
+        }
+        out.push(dep_key);
+    }
     out
 }
 
@@ -857,6 +898,15 @@ impl ClosureWalk<'_> {
             .as_ref()
             .map(|d| d.term.clone())
             .or_else(|| self.known.get(key).cloned())
+            // A dependency an answer named and nobody has defined yet
+            // keeps the spelling that answer used.
+            .or_else(|| {
+                self.definitions
+                    .values()
+                    .flat_map(|held| held.dependencies.iter())
+                    .find(|term| normalize(term) == key)
+                    .cloned()
+            })
             .unwrap_or_else(|| key.to_owned());
         self.nodes.insert(
             key.to_owned(),
@@ -995,7 +1045,8 @@ fn closure_with(
 /// This is the metric's old closure check with the edges and per-node
 /// status it never returned. Leaves are plain English, which here
 /// means a definition that names no term the glossary or the supplied
-/// unknowns hold; that undercounts pidgin nobody has registered yet,
+/// unknowns hold and that carries no dependency an answer named;
+/// that still undercounts pidgin nobody has registered or named yet,
 /// and the extractor version says so. A term in `undefined` can't
 /// ground another term even where a definition stands, because the
 /// day's model couldn't understand it.
@@ -2468,6 +2519,8 @@ fn message_evidence(state: &AppState, message: &Message) -> EvidenceRef {
         } else {
             format!("message, {}", message.spoken_time)
         },
+        message: Some(message.clone()),
+        excerpt: String::new(),
     }
 }
 
@@ -2478,6 +2531,8 @@ fn document_evidence(hit: &crate::documents::DocSearchHit) -> EvidenceRef {
         channel: String::new(),
         href: hit.key.clone(),
         label: format!("document: {}", hit.title),
+        message: None,
+        excerpt: String::new(),
     }
 }
 
@@ -2494,6 +2549,8 @@ fn source_evidence(source: &GlossarySource) -> EvidenceRef {
             channel: channel.clone(),
             href: href.clone(),
             label: label.clone(),
+            message: None,
+            excerpt: String::new(),
         },
         GlossarySource::Document {
             key, href, label, ..
@@ -2503,6 +2560,17 @@ fn source_evidence(source: &GlossarySource) -> EvidenceRef {
             channel: String::new(),
             href: href.clone(),
             label: label.clone(),
+            message: None,
+            excerpt: String::new(),
+        },
+        GlossarySource::Link { href, label } => EvidenceRef {
+            kind: SourceKind::Link,
+            id: href.clone(),
+            channel: String::new(),
+            href: href.clone(),
+            label: label.clone(),
+            message: None,
+            excerpt: String::new(),
         },
     }
 }
@@ -2670,6 +2738,7 @@ fn shown_evidence(
                 Some(title) if !seen.is_empty() => format!("{title}\n{seen}"),
                 _ => seen,
             };
+            source.reference.excerpt = source.check.clone();
             source
         })
         .collect();
@@ -2725,6 +2794,7 @@ fn reviewed_definition(entry: &crate::glossary::GlossaryEntry) -> Definition {
         sourced: true,
         case_sensitive: entry.case_sensitive,
         source: None,
+        dependencies: Vec::new(),
     }
 }
 
@@ -2736,6 +2806,7 @@ fn learned_definition(held: &LearnedDefinition) -> Definition {
         sourced: held.source_still_links,
         case_sensitive: held.row.case_sensitive,
         source: held.row.source.clone(),
+        dependencies: held.row.dependencies.clone(),
     }
 }
 
@@ -3105,6 +3176,8 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
             deleted: false,
             case_sensitive: false,
             channel: Some(channel_id.to_owned()),
+            dependencies: Vec::new(),
+            defined_on: None,
         };
         if let Some(state_dir) = dyn_gloss::state_dir_of(state.config.storage.path.as_deref()) {
             let path = dyn_gloss::glossary_path(&state_dir);
@@ -3132,6 +3205,7 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
         sourced: true,
         case_sensitive: false,
         source: Some(source.clone()),
+        dependencies: Vec::new(),
     };
     seed_result(
         SeedState::Found,
@@ -3590,6 +3664,8 @@ pub async fn extract_reply(
             deleted: false,
             case_sensitive: false,
             channel: Some(channel_id.to_owned()),
+            dependencies: Vec::new(),
+            defined_on: None,
         };
         crate::glossary_dynamic::append_row(
             &crate::glossary_dynamic::glossary_path(&dir),
@@ -3605,6 +3681,7 @@ pub async fn extract_reply(
         sourced: true,
         case_sensitive: false,
         source: Some(source),
+        dependencies: Vec::new(),
     };
     Ok(Some(extracted(&held, fresh, href)))
 }
@@ -3657,6 +3734,7 @@ mod tests {
             sourced: true,
             case_sensitive: false,
             source: None,
+            dependencies: Vec::new(),
         }
     }
 
@@ -4474,6 +4552,8 @@ mod tests {
                 deleted: false,
                 case_sensitive: false,
                 channel: Some("c1".into()),
+                dependencies: Vec::new(),
+                defined_on: None,
             },
             source_still_links: true,
         };

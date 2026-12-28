@@ -17,6 +17,12 @@ again.
 
 ## [Unreleased]
 
+## [0.61.0] - 2026-12-29
+
+### Added
+
+- The definition-request prompt now asks for the answer shape vibe-talk reads back (#3455 definition-requests-weekly-thread). Each term gets its own reply, so a provider's post cap can't cut an answer in half, and the prose a person reads stands beside a `vibe-talk-definition-response/v1` fence naming the correlation id, the verdict, the definition, a definition site that links, its dependencies, the scope and the date. The instructions name a fence without printing one, since capture syntax still can't stand in a prompt body the bridge wrote from validated fields. Shared fixtures grew the producer's half too: one day's four terms, the exact two posts its greedy split makes of them at a stated cap, and the response fence itself, with this side admitting both posts and landing the response back in the weekly thread. Neither crate depends on the other, so those bytes are what keeps the loop honest across the boundary.
+
 ## [0.60.1] - 2026-12-29
 
 ### Fixed

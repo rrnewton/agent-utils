@@ -1031,7 +1031,7 @@ mod tests {
             (
                 "daily_ask_coding_agent",
                 false,
-                moved(|c| c.daily_ask_coding_agent = !c.daily_ask_coding_agent),
+                moved(|c| c.daily_ask_coding_agent = Some(c.daily_ask_coding_agent != Some(true))),
             ),
             (
                 "daily_definition_request_channels",

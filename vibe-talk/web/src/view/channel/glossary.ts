@@ -182,12 +182,14 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
       : body;
     const sourceLine = deps.byId("glossary-popover-source");
     const link = deps.byId("glossary-popover-link");
-    // `#2233`. A source links only where it is checked to be an in-app message address or a document
-    // key (`glossarySourceTarget`); anything else (a `javascript:` address included) shows no line.
+    // `#2233`. A source links only where it is checked to be an in-app message address, a document
+    // key or an `https` site (`glossarySourceTarget`); anything else shows no line.
     const target = glossarySourceTarget(source);
     popoverSource = source && target && target.kind === "message" ? target.ref : null;
     if (source && target) {
       link.textContent = String(source.label ?? "") || "source";
+      link.removeAttribute("target");
+      link.removeAttribute("rel");
       if (target.kind === "document") {
         link.setAttribute("href", "#");
         link.setAttribute("data-glossary-doc", target.key);
@@ -195,6 +197,10 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
       } else {
         link.setAttribute("href", target.href);
         link.removeAttribute("data-glossary-doc");
+        if (target.kind === "link") {
+          link.setAttribute("target", "_blank");
+          link.setAttribute("rel", "noopener noreferrer");
+        }
       }
       setHiddenIfChanged(sourceLine, false);
     } else {

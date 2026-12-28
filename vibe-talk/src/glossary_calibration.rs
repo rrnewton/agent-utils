@@ -11,9 +11,14 @@
 //! prompt builder. [`crate::catchup`] still decides which files a channel
 //! loads, because channel patterns live there; assembly is here.
 //!
-//! Nothing in the move asks anybody anything new. The pending question
-//! keeps its switch, its seven-day bound, its intent-before-post ordering
-//! and its key, and the page's manual Ask isn't in this module at all.
+//! `#3455` replaced the prose question with the request loop in
+//! [`crate::definition_requests`]: one weekly thread, a daily batch of
+//! envelopes, and answers read back out of the thread each batch
+//! stands in. A prose question an older build already posted still
+//! reads its replies here, because an agent may have answered it, and
+//! an unposted prose intent becomes an envelope batch rather than
+//! posting words no bridge would admit. The page's manual Ask isn't
+//! in this module at all.
 //! There's no repair pass and there are no new candidate classes either,
 //! since `#3464` and `#3463` own those and need fixtures of their own.
 //!
@@ -37,7 +42,10 @@ use crate::model::{ChannelInfo, Message};
 use crate::state::AppState;
 use crate::understanding::TermOutcome;
 
-/// How long an unanswered glossary question blocks a new one.
+/// How long a prose question an older build posted still reads its
+/// replies. Envelope batches carry their own, longer bound in
+/// [`crate::definition_requests::PENDING_REQUEST_MS`], because a
+/// weekly thread is a place an answer can arrive late and still count.
 const PENDING_QUESTION_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 
 /// One batched glossary question still waiting for its coding agent.
@@ -72,10 +80,18 @@ pub struct PendingQuestion {
 /// while calibration works on a type that names only its own concerns.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChannelGlossary {
-    /// A glossary question still standing, where asking is enabled.
+    /// A prose question an older build left standing.
     pub pending_question: Option<PendingQuestion>,
-    /// Normalised terms already put to this channel.
+    /// Normalised terms already put to this channel, as older builds
+    /// recorded them. Kept in step with `definition_attempts` so a
+    /// rollback doesn't ask the whole glossary again.
     pub asked_terms: Vec<String>,
+    /// Envelope batches still waiting on their coding agent, oldest
+    /// first. Several can stand at once: a daily batch doesn't wait
+    /// for yesterday's answer.
+    pub pending_requests: Vec<crate::definition_requests::PendingDefinitionRequest>,
+    /// How often each term has been asked, and what came of it.
+    pub definition_attempts: Vec<crate::definition_requests::TermAttempt>,
     /// Terms defined by the deeper search or an agent reply on this run.
     pub learned_terms: Vec<String>,
     /// Glossary failures on this run, redacted and bounded.
@@ -107,6 +123,12 @@ pub struct Host<'a> {
     pub persist: Persist<'a>,
     /// The caller's categorised sentence for one resolver failure.
     pub describe_resolve_error: &'a (dyn Fn(ResolveError) -> String + Send + Sync),
+    /// Whether asking is on for this deployment, settled by Daily
+    /// from the switch and its state file together (`#3455`). The
+    /// config alone can't answer it, because an absent key means
+    /// different things on a fresh deployment and one that already
+    /// has Daily state.
+    pub asking: bool,
 }
 
 /// Resources one calibration step spent, as the receipt files them.
@@ -168,6 +190,22 @@ pub enum UnattemptedReason {
     StandingQuestion,
     /// This channel was already asked about the term.
     AlreadyAsked,
+    /// A request for the term already stands, in this week's thread or
+    /// an earlier one.
+    StandingRequest,
+    /// The term has had its asks. Nothing nags forever.
+    AttemptLimit,
+    /// The agent already said this isn't a term.
+    NotATerm,
+    /// The agent answered unknown or ambiguous too recently to ask
+    /// once more.
+    ReaskTooSoon,
+    /// No classable weekly thread stands or can be made, so no
+    /// envelope may post into the channel.
+    ThreadNotClassable,
+    /// One term on its own, sources and dependencies shed, still
+    /// doesn't fit the provider's cap beside the bridge's.
+    EnvelopeTooLarge,
     /// The channel isn't writable.
     ChannelNotWritable,
     /// The question's intent couldn't reach disk, so nothing posted.
@@ -219,6 +257,22 @@ pub struct PendingReceipt {
     pub unattempted: Vec<UnattemptedTerm>,
     /// Whether this run posted a standing intent.
     pub question_posted: bool,
+    /// Envelope posts this run put in a weekly thread.
+    #[serde(default)]
+    pub requests_posted: usize,
+    /// What the agent answered, where it answered with a verdict.
+    /// A defined term stands in `learned` too, where a row was filed.
+    #[serde(default)]
+    pub verdicts: Vec<VerdictRecord>,
+}
+
+/// One term and the verdict its answer carried.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerdictRecord {
+    /// The term as it was asked.
+    pub term: String,
+    /// What the agent said.
+    pub verdict: crate::definition_requests::AnswerVerdict,
 }
 
 /// One reported unknown and what learning made of it.
@@ -257,6 +311,12 @@ pub struct LearningReceipt {
     pub question_terms: Vec<String>,
     /// Whether the provider answered that question's post.
     pub question_posted: bool,
+    /// Envelope posts the day's batch split into and posted.
+    #[serde(default)]
+    pub requests_posted: usize,
+    /// The weekly thread the batch stands in, where one was ensured.
+    #[serde(default)]
+    pub weekly_thread: Option<String>,
     /// Terms learning couldn't define and didn't put to the coding agent.
     /// They were attempted, so they don't belong in `unattempted`; the
     /// reason is still worth filing, because a standing question and a
@@ -834,12 +894,23 @@ pub fn assemble_warmup(
             continue;
         }
         for (shadowed, target) in &aliases {
+            let named = held
+                .dependencies
+                .iter()
+                .any(|dep| normalize(dep) == normalize(&shadowed.term));
             if target == key
-                || occurrences(&held.definition, &shadowed.term, shadowed.case_sensitive) == 0
+                || (!named
+                    && occurrences(&held.definition, &shadowed.term, shadowed.case_sensitive) == 0)
             {
                 continue;
             }
             let edges = depends_on.entry(key.clone()).or_default();
+            // The shadowed spelling itself leaves with the alias: an
+            // answer that named it outright (`#3455`) put its key in
+            // the closure, and no definition stands under that key
+            // here, so keeping it would drop the term the reviewed
+            // entry was meant to close.
+            edges.retain(|edge| *edge != normalize(&shadowed.term));
             if !edges.contains(target) {
                 edges.push(target.clone());
             }
@@ -1094,6 +1165,7 @@ pub async fn discuss_warmup(
                 sourced: true,
                 case_sensitive: entry.case_sensitive,
                 source: None,
+                dependencies: Vec::new(),
             })
             .collect()
     };
@@ -1116,15 +1188,347 @@ pub fn sender_class_configured(state: &AppState, channel: &ChannelInfo) -> bool 
         })
 }
 
-/// Read a standing question's replies before the summary, so a
-/// definition the coding agent already gave can warm it up.
+/// Seed attempt records from the flat asked list an older build kept,
+/// and keep the two in step afterwards.
 ///
-/// The behaviour is Daily's, unchanged by the move: the switch and a
-/// zero cap read nothing, an expired or keyless question clears, an
-/// unposted intent posts under its own key and waits, and deferred terms
-/// move to the front of the question that stands. The receipt is the only
-/// addition, and it names the standing terms this run didn't read rather
-/// than letting a switched-off or capped run look like a quiet one.
+/// A term on that list was asked once, at a time nobody recorded. It
+/// counts as one attempt with no time, so a term that recurs may be
+/// asked once more under the envelope loop and then stops, exactly as
+/// a term asked here would.
+fn ensure_attempts(glossary: &mut ChannelGlossary) {
+    for norm in glossary.asked_terms.clone() {
+        if !glossary
+            .definition_attempts
+            .iter()
+            .any(|held| held.normalized == norm)
+        {
+            glossary
+                .definition_attempts
+                .push(crate::definition_requests::TermAttempt {
+                    term: norm.clone(),
+                    normalized: norm,
+                    attempts: 1,
+                    last_asked_ms: 0,
+                    verdict: None,
+                });
+        }
+    }
+}
+
+fn attempt_mut<'a>(
+    glossary: &'a mut ChannelGlossary,
+    term: &str,
+) -> &'a mut crate::definition_requests::TermAttempt {
+    let norm = normalize(term);
+    if !glossary.asked_terms.contains(&norm) {
+        glossary.asked_terms.push(norm.clone());
+        let excess = glossary.asked_terms.len().saturating_sub(500);
+        glossary.asked_terms.drain(..excess);
+    }
+    if let Some(at) = glossary
+        .definition_attempts
+        .iter()
+        .position(|held| held.normalized == norm)
+    {
+        return &mut glossary.definition_attempts[at];
+    }
+    glossary
+        .definition_attempts
+        .push(crate::definition_requests::TermAttempt {
+            term: term.to_owned(),
+            normalized: norm,
+            attempts: 0,
+            last_asked_ms: 0,
+            verdict: None,
+        });
+    // Bounded like the flat list beside it. A term pushed out by five
+    // hundred others could be asked again, which is a slower loop
+    // than anyone will meet and a smaller state file than keeping
+    // every term a deployment ever met.
+    let excess = glossary.definition_attempts.len().saturating_sub(500);
+    glossary.definition_attempts.drain(..excess);
+    glossary
+        .definition_attempts
+        .last_mut()
+        .expect("just pushed")
+}
+
+/// Why no envelope may post in this channel right now, where the
+/// answer doesn't need a provider call to know.
+///
+/// The three conditions the record has to name stand together here: a
+/// writable channel, a classable thread, and a configured sender
+/// class. Checking the thread's provider half before an intent is
+/// filed keeps a Google Chat channel from accumulating batches no
+/// bridge could ever admit, while a store that can't record a root
+/// still surfaces later, with the intent standing.
+fn asking_refusal(
+    state: &AppState,
+    channel: &ChannelInfo,
+    host: &Host<'_>,
+) -> Option<UnattemptedReason> {
+    if !host.asking {
+        Some(UnattemptedReason::AskingDisabled)
+    } else if !sender_class_configured(state, channel) {
+        Some(UnattemptedReason::SenderClassNotConfigured)
+    } else if !channel.writable {
+        Some(UnattemptedReason::ChannelNotWritable)
+    } else if crate::definition_requests::bridge_kind(state, channel).is_none()
+        || !crate::definition_requests::valid_resource(channel.id.as_str())
+    {
+        Some(UnattemptedReason::ThreadNotClassable)
+    } else {
+        None
+    }
+}
+
+struct Driven {
+    posted: usize,
+    too_large: Vec<String>,
+    refusal: Option<UnattemptedReason>,
+}
+
+/// Take one standing batch as far as it can go: its weekly thread
+/// ensured and recorded, its terms split at the provider's cap, the
+/// split filed, and only then its envelopes posted.
+async fn drive_request(
+    state: &AppState,
+    channel: &ChannelInfo,
+    glossary: &mut ChannelGlossary,
+    index: usize,
+    now_ms: i64,
+    learning: Option<&LearningReceipt>,
+    host: &mut Host<'_>,
+) -> Driven {
+    let mut driven = Driven {
+        posted: 0,
+        too_large: Vec::new(),
+        refusal: None,
+    };
+    let thread_id = {
+        let request = &mut glossary.pending_requests[index];
+        match crate::definition_requests::ensure_thread(state, channel, request).await {
+            Ok(thread_id) => thread_id,
+            Err(crate::definition_requests::PostRefusal::ThreadNotClassable(why)) => {
+                note_failure(state, glossary, why);
+                driven.refusal = Some(UnattemptedReason::ThreadNotClassable);
+                return driven;
+            }
+            Err(crate::definition_requests::PostRefusal::Failed(why)) => {
+                note_failure(
+                    state,
+                    glossary,
+                    format!("opening the weekly definition thread failed; intent stands: {why}"),
+                );
+                driven.refusal = Some(UnattemptedReason::QuestionNotPosted);
+                return driven;
+            }
+        }
+    };
+    if glossary.pending_requests[index].posts.is_empty() {
+        let request = &glossary.pending_requests[index];
+        let base = crate::definition_requests::BatchBase {
+            stem: crate::definition_requests::stem(
+                "daily-glossary",
+                channel.id.as_str(),
+                &request.asked_ms.to_string(),
+            ),
+            channel_id: channel.id.as_str().to_owned(),
+            thread_id: crate::definition_requests::bridge_thread(channel.id.as_str(), &thread_id),
+            week: request.week.clone(),
+            resolver_version: crate::glossary_lookup_log::ENGINE.to_owned(),
+            extractor_version: crate::understanding::EXTRACTOR.to_owned(),
+        };
+        let limit = state.chat.post_limit(&channel.id);
+        let (posts, too_large) =
+            crate::definition_requests::split_batch(&base, &request.terms, &limit);
+        driven.too_large = too_large.iter().map(|term| term.term.clone()).collect();
+        let norms: Vec<&str> = too_large
+            .iter()
+            .map(|term| term.normalized.as_str())
+            .collect();
+        let request = &mut glossary.pending_requests[index];
+        request
+            .terms
+            .retain(|term| !norms.contains(&term.normalized.as_str()));
+        // The envelopes may carry fewer sources than the intent did,
+        // where the cap made a term shed some. The standing terms
+        // follow the envelopes, so the record says what was asked.
+        if !posts.is_empty() {
+            request.terms = posts
+                .iter()
+                .flat_map(|post| post.terms.iter().cloned())
+                .collect();
+        }
+        request.posts = posts
+            .into_iter()
+            .map(|envelope| crate::definition_requests::PendingPost {
+                envelope,
+                posted: false,
+                message_id: None,
+                posted_ms: None,
+            })
+            .collect();
+    }
+    // The thread and the exact envelopes reach disk before any of them
+    // posts. A crash after this retries the same bytes under the same
+    // keys, never a rebuilt batch the bridge would read as new work.
+    if let Err(why) = (host.persist)(glossary, learning) {
+        note_failure(
+            state,
+            glossary,
+            format!("glossary intent wasn't filed: {why}"),
+        );
+        driven.refusal = Some(UnattemptedReason::IntentNotFiled);
+        return driven;
+    }
+    if glossary.pending_requests[index].posts.is_empty() {
+        return driven;
+    }
+    let answer = {
+        let request = &mut glossary.pending_requests[index];
+        crate::definition_requests::post_batch(state, channel, request, now_ms).await
+    };
+    match answer {
+        Ok(posted) => driven.posted = posted,
+        Err(crate::definition_requests::PostRefusal::ThreadNotClassable(why)) => {
+            note_failure(state, glossary, why);
+            driven.refusal = Some(UnattemptedReason::ThreadNotClassable);
+        }
+        Err(crate::definition_requests::PostRefusal::Failed(why)) => {
+            note_failure(
+                state,
+                glossary,
+                format!("asking the coding agent failed; intent stands: {why}"),
+            );
+            driven.refusal = Some(UnattemptedReason::QuestionNotPosted);
+        }
+    }
+    if let Err(why) = (host.persist)(glossary, learning) {
+        tracing::error!(channel = %channel.id, why = %why, "daily glossary receipt save failed");
+    }
+    driven
+}
+
+/// A prose intent an older build never posted, as an envelope batch.
+///
+/// The terms were already counted as asked, so the batch carries that
+/// attempt rather than minting a second one for the same ask. Its
+/// sources are the one message the prose question would have replied
+/// to, where the cache still holds it and it names the term; anything
+/// wider would be evidence nobody retrieved.
+async fn convert_prose_intent(
+    state: &AppState,
+    channel: &ChannelInfo,
+    glossary: &mut ChannelGlossary,
+    pending: PendingQuestion,
+) {
+    let week = crate::definition_requests::week_of(state, pending.asked_ms);
+    let stem = crate::definition_requests::stem(
+        "daily-glossary",
+        channel.id.as_str(),
+        &pending.asked_ms.to_string(),
+    );
+    let reply = match &pending.reply_to {
+        Some(id) => {
+            state
+                .message_cache
+                .held_message(&channel.id, &crate::model::MessageId(id.clone()))
+                .await
+        }
+        None => None,
+    };
+    let mut terms = Vec::new();
+    for (index, term) in pending.terms.iter().enumerate() {
+        let attempt = glossary
+            .definition_attempts
+            .iter()
+            .find(|held| held.normalized == normalize(term))
+            .map_or(1, |held| held.attempts.max(1));
+        let sources = reply
+            .as_ref()
+            .filter(|message| {
+                crate::glossary_query::bounded_contains(
+                    &crate::glossary_query::match_fold(&message.content),
+                    &crate::glossary_query::match_fold(term),
+                )
+            })
+            .and_then(|message| {
+                crate::definition_requests::source_of(state, message, &message.content)
+            })
+            .into_iter()
+            .collect();
+        terms.push(crate::definition_requests::DefinitionTerm {
+            term: term.clone(),
+            normalized: normalize(term),
+            correlation_id: format!("{stem}-t{}", index + 1),
+            attempt,
+            met_on: crate::definition_requests::date_of(state, pending.asked_ms),
+            period: crate::definition_requests::DefinitionPeriod {
+                from: crate::clock::iso_from_ms(
+                    pending.asked_ms.saturating_sub(24 * 60 * 60 * 1_000),
+                ),
+                until: crate::clock::iso_from_ms(pending.asked_ms),
+            },
+            scope: crate::definition_requests::DefinitionScope {
+                channel_id: channel.id.as_str().to_owned(),
+                thread_id: None,
+            },
+            dangling_reason: crate::definition_requests::DanglingReason::NoDefinition,
+            dependencies_tried: Vec::new(),
+            sources,
+        });
+    }
+    glossary
+        .pending_requests
+        .push(crate::definition_requests::PendingDefinitionRequest {
+            week,
+            thread_id: None,
+            root_message_id: None,
+            asked_ms: pending.asked_ms,
+            terms,
+            posts: Vec::new(),
+        });
+}
+
+/// Whether a held definition already settles `term`: reviewed, or a
+/// learned row whose closure grounds. A linked row that still dangles
+/// doesn't, because that dangling row is often why the term was asked.
+fn settled_by_holdings(held: &crate::glossary_resolver::DefinitionSnapshot, term: &str) -> bool {
+    let key = normalize(term);
+    if held
+        .reviewed
+        .iter()
+        .any(|entry| normalize(&entry.term) == key)
+    {
+        return true;
+    }
+    if !held
+        .learned
+        .iter()
+        .any(|row| row.source_still_links && row.row.norm == key)
+    {
+        return false;
+    }
+    let closed = closure(&held.by_key(), &BTreeMap::new(), std::slice::from_ref(&key));
+    closed
+        .nodes
+        .get(&key)
+        .is_some_and(|node| node.status == crate::glossary_resolver::Status::Grounded)
+}
+
+/// Read standing requests' answers before the summary, so a definition
+/// the coding agent already gave can warm it up.
+///
+/// Batches stand side by side and each is read in the thread it was
+/// asked in, which is what lets a request survive its week: a run in
+/// a later week still opens the earlier thread, and a late answer
+/// counts. The term cap charges the prose question an older build
+/// posted first, then batches oldest first, and a term the cap
+/// deferred isn't retired however old its batch is — nobody read its
+/// thread, so nobody can say it went unanswered. An unposted batch
+/// posts under its own keys and waits, as the prose intent did.
+#[allow(clippy::too_many_lines)]
 pub async fn pending_replies(
     state: &AppState,
     channel: &ChannelInfo,
@@ -1134,12 +1538,27 @@ pub async fn pending_replies(
 ) -> PendingReceipt {
     let cap = state.config.summaries.daily_glossary_terms;
     let mut receipt = PendingReceipt::default();
-    let Some(pending) = glossary.pending_question.clone() else {
+    ensure_attempts(glossary);
+    let standing: Vec<String> = glossary
+        .pending_question
+        .iter()
+        .flat_map(|pending| pending.terms.iter().cloned())
+        .chain(
+            glossary
+                .pending_requests
+                .iter()
+                .flat_map(|request| request.terms.iter().map(|term| term.term.clone())),
+        )
+        .collect();
+    if standing.is_empty() {
+        glossary
+            .pending_requests
+            .retain(|request| !request.terms.is_empty());
         return receipt;
-    };
-    if cap == 0 || !state.config.summaries.daily_ask_coding_agent {
+    }
+    if cap == 0 || !host.asking {
         receipt.unattempted = unattempted(
-            &pending.terms,
+            &standing,
             if cap == 0 {
                 UnattemptedReason::TermCap
             } else {
@@ -1148,97 +1567,224 @@ pub async fn pending_replies(
         );
         return receipt;
     }
-    if pending.key.is_empty() || now_ms.saturating_sub(pending.asked_ms) >= PENDING_QUESTION_MS {
-        glossary.pending_question = None;
-        receipt.unattempted = unattempted(&pending.terms, UnattemptedReason::QuestionExpired);
-        return receipt;
-    }
-    if !pending.posted && !sender_class_configured(state, channel) {
-        // A posted question's replies still read below. An unposted
-        // intent waits, because posting it is the request itself.
-        receipt.unattempted =
-            unattempted(&pending.terms, UnattemptedReason::SenderClassNotConfigured);
-        return receipt;
-    }
-    if !pending.posted {
-        // Intent survived a crash or partial post: same key, same question,
-        // but only inside the same seven-day bound as a posted one.
-        post_question(state, channel, glossary, None, host).await;
-        receipt.question_posted = glossary
-            .pending_question
-            .as_ref()
-            .is_some_and(|held| held.posted);
-        receipt.unattempted = unattempted(
-            &pending.terms,
-            if receipt.question_posted {
-                UnattemptedReason::AwaitingReply
-            } else {
-                UnattemptedReason::QuestionNotPosted
-            },
-        );
-        return receipt;
-    }
-    let deferred: Vec<String> = pending.terms.iter().skip(cap).cloned().collect();
-    receipt.unattempted = unattempted(&deferred, UnattemptedReason::TermCap);
-    let mut unresolved = deferred;
-    receipt.term_budget_used = pending.terms.len().min(cap);
+    let mut budget = cap;
     let held = crate::glossary_resolver::snapshot(state, channel.id.as_str()).await;
-    for term in pending.terms.iter().take(cap) {
-        // A learned row whose source still links settles the term; a
-        // moved one doesn't, so the reply may replace it.
-        if held
-            .learned
-            .iter()
-            .any(|row| row.source_still_links && row.row.norm == normalize(term))
+
+    // The prose question first, where one stands.
+    if let Some(pending) = glossary.pending_question.clone() {
+        if pending.key.is_empty() || now_ms.saturating_sub(pending.asked_ms) >= PENDING_QUESTION_MS
         {
-            receipt.settled.push(term.clone());
-            continue;
-        }
-        receipt.extractions += 1;
-        // Each extraction keeps its own spend, because its budget is its
-        // own: sharing one counter would let an early term's candidate
-        // replies shrink what a later term may read.
-        let mut spend = Spend::default();
-        let answer = crate::glossary_resolver::extract_reply(
-            state,
-            Scope::Read,
-            channel.id.as_str(),
-            term,
-            pending.question_id.as_deref(),
-            pending.asked_ms,
-            crate::glossary_resolver::Budget::reply(),
-            &mut spend,
-        )
-        .await;
-        receipt.spend.add(spend);
-        match answer {
-            Ok(Some(_)) => {
-                receipt.learned.push(term.clone());
-                if !glossary.learned_terms.contains(term) {
-                    glossary.learned_terms.push(term.clone());
+            glossary.pending_question = None;
+            receipt.unattempted.extend(unattempted(
+                &pending.terms,
+                UnattemptedReason::QuestionExpired,
+            ));
+        } else if !pending.posted {
+            if let Some(reason) = asking_refusal(state, channel, host) {
+                receipt
+                    .unattempted
+                    .extend(unattempted(&pending.terms, reason));
+            } else {
+                glossary.pending_question = None;
+                convert_prose_intent(state, channel, glossary, pending).await;
+                if (host.persist)(glossary, None).is_err() {
+                    // The prose intent is still on disk, so a later run
+                    // converts it again rather than losing the terms.
+                    tracing::error!(channel = %channel.id, "converted glossary intent wasn't filed");
                 }
             }
-            Ok(None) => unresolved.push(term.clone()),
-            Err(why) => {
-                unresolved.push(term.clone());
-                note_failure(
+        } else {
+            let deferred: Vec<String> = pending.terms.iter().skip(budget).cloned().collect();
+            receipt
+                .unattempted
+                .extend(unattempted(&deferred, UnattemptedReason::TermCap));
+            let mut unresolved = deferred;
+            let charged = pending.terms.len().min(budget);
+            budget -= charged;
+            receipt.term_budget_used += charged;
+            for term in pending.terms.iter().take(charged) {
+                if held
+                    .learned
+                    .iter()
+                    .any(|row| row.source_still_links && row.row.norm == normalize(term))
+                    || held
+                        .reviewed
+                        .iter()
+                        .any(|entry| normalize(&entry.term) == normalize(term))
+                {
+                    receipt.settled.push(term.clone());
+                    continue;
+                }
+                receipt.extractions += 1;
+                let mut spend = Spend::default();
+                let answer = crate::glossary_resolver::extract_reply(
                     state,
-                    glossary,
-                    format!("extracting {term:?} from the agent reply failed: {why}"),
-                );
+                    Scope::Read,
+                    channel.id.as_str(),
+                    term,
+                    pending.question_id.as_deref(),
+                    pending.asked_ms,
+                    crate::glossary_resolver::Budget::reply(),
+                    &mut spend,
+                )
+                .await;
+                receipt.spend.add(spend);
+                match answer {
+                    Ok(Some(_)) => {
+                        receipt.learned.push(term.clone());
+                        attempt_mut(glossary, term).verdict =
+                            Some(crate::definition_requests::AnswerVerdict::Defined);
+                        if !glossary.learned_terms.contains(term) {
+                            glossary.learned_terms.push(term.clone());
+                        }
+                    }
+                    Ok(None) => unresolved.push(term.clone()),
+                    Err(why) => {
+                        unresolved.push(term.clone());
+                        note_failure(
+                            state,
+                            glossary,
+                            format!("extracting {term:?} from the agent reply failed: {why}"),
+                        );
+                    }
+                }
             }
+            glossary.pending_question = if unresolved.is_empty()
+                || now_ms.saturating_sub(pending.asked_ms) >= PENDING_QUESTION_MS
+            {
+                None
+            } else {
+                Some(PendingQuestion {
+                    terms: unresolved,
+                    ..pending
+                })
+            };
         }
     }
-    glossary.pending_question = if unresolved.is_empty()
-        || now_ms.saturating_sub(pending.asked_ms) >= PENDING_QUESTION_MS
-    {
-        None
-    } else {
-        Some(PendingQuestion {
-            terms: unresolved,
-            ..pending
-        })
-    };
+
+    // Envelope batches, oldest first. An unposted one posts and waits;
+    // a posted one's terms charge the cap that's left.
+    let mut index = 0;
+    while index < glossary.pending_requests.len() {
+        if glossary.pending_requests[index].terms.is_empty() {
+            glossary.pending_requests.remove(index);
+            continue;
+        }
+        if !glossary.pending_requests[index].posted() {
+            let terms: Vec<String> = glossary.pending_requests[index]
+                .terms
+                .iter()
+                .map(|term| term.term.clone())
+                .collect();
+            if let Some(reason) = asking_refusal(state, channel, host) {
+                receipt.unattempted.extend(unattempted(&terms, reason));
+                index += 1;
+                continue;
+            }
+            let driven = drive_request(state, channel, glossary, index, now_ms, None, host).await;
+            receipt.requests_posted += driven.posted;
+            receipt.question_posted |= driven.posted > 0;
+            receipt.unattempted.extend(unattempted(
+                &driven.too_large,
+                UnattemptedReason::EnvelopeTooLarge,
+            ));
+            let waiting: Vec<String> = glossary.pending_requests[index]
+                .terms
+                .iter()
+                .map(|term| term.term.clone())
+                .collect();
+            receipt.unattempted.extend(unattempted(
+                &waiting,
+                driven.refusal.unwrap_or(UnattemptedReason::AwaitingReply),
+            ));
+            if glossary.pending_requests[index].terms.is_empty() {
+                glossary.pending_requests.remove(index);
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        let request = glossary.pending_requests[index].clone();
+        let mut remaining = Vec::new();
+        for term in &request.terms {
+            if budget == 0 {
+                receipt.unattempted.push(UnattemptedTerm {
+                    term: term.term.clone(),
+                    reason: UnattemptedReason::TermCap,
+                });
+                remaining.push(term.clone());
+                continue;
+            }
+            budget -= 1;
+            receipt.term_budget_used += 1;
+            if settled_by_holdings(&held, &term.term) {
+                receipt.settled.push(term.term.clone());
+                continue;
+            }
+            receipt.extractions += 1;
+            let mut spend = Spend::default();
+            let answer = crate::definition_requests::extract_answer(
+                state,
+                channel,
+                &request,
+                term,
+                crate::glossary_resolver::Budget::reply(),
+                &mut spend,
+            )
+            .await;
+            receipt.spend.add(spend);
+            match answer {
+                Ok(Some(answer)) => {
+                    receipt.verdicts.push(VerdictRecord {
+                        term: term.term.clone(),
+                        verdict: answer.verdict,
+                    });
+                    attempt_mut(glossary, &term.term).verdict = Some(answer.verdict);
+                    if answer.definition.is_some() {
+                        receipt.learned.push(term.term.clone());
+                        if !glossary.learned_terms.contains(&term.term) {
+                            glossary.learned_terms.push(term.term.clone());
+                        }
+                    } else if answer.verdict == crate::definition_requests::AnswerVerdict::Defined {
+                        // A reviewed entry landed first, so nothing was
+                        // filed and the term is settled all the same.
+                        receipt.settled.push(term.term.clone());
+                    }
+                }
+                Ok(None) => {
+                    let posted_ms = request
+                        .post_for(&term.correlation_id)
+                        .and_then(|post| post.posted_ms)
+                        .unwrap_or(request.asked_ms);
+                    // Read first, retire afterwards: a late answer
+                    // counts whenever this run happened, and only a
+                    // term this run actually looked for can retire.
+                    if now_ms.saturating_sub(posted_ms)
+                        < crate::definition_requests::PENDING_REQUEST_MS
+                    {
+                        remaining.push(term.clone());
+                    }
+                }
+                Err(why) => {
+                    remaining.push(term.clone());
+                    note_failure(
+                        state,
+                        glossary,
+                        format!(
+                            "extracting {:?} from the definition thread failed: {why}",
+                            term.term
+                        ),
+                    );
+                }
+            }
+        }
+        if remaining.is_empty() {
+            glossary.pending_requests.remove(index);
+        } else {
+            glossary.pending_requests[index].terms = remaining;
+            index += 1;
+        }
+    }
     receipt
 }
 
@@ -1260,6 +1806,52 @@ pub struct LearningRequest<'a> {
     pub unknown_terms_cut_by_parser: usize,
     /// Terms pending replies already charged against the run's cap.
     pub term_budget_used: usize,
+    /// The period the summary covered, `[from_ms, until_ms)`, as a
+    /// definition request reports it.
+    pub period: (i64, i64),
+}
+
+/// One term cheap evidence didn't ground, with what the resolver held
+/// for it. The request loop needs all of it: a bare name would ask the
+/// agent to start from nothing, which is the work Discuss already did.
+struct Unresolved {
+    term: String,
+    reason: crate::definition_requests::DanglingReason,
+    evidence: Vec<crate::glossary_resolver::EvidenceRef>,
+    dependencies: Vec<crate::definition_requests::DependencyTried>,
+}
+
+fn unresolved_of(
+    term: String,
+    reason: crate::definition_requests::DanglingReason,
+    answer: &crate::glossary_resolver::SeedOutcome,
+    nodes: &BTreeMap<TermKey, crate::glossary_resolver::Node>,
+    edges: &BTreeSet<crate::glossary_resolver::Edge>,
+) -> Unresolved {
+    // Edges only where the node is this term. A prefix hit's node
+    // belongs to the shorter name, and its dependencies aren't the
+    // reported term's.
+    let dependencies = if answer.key == normalize(&term) {
+        edges
+            .iter()
+            .filter(|edge| edge.from == answer.key)
+            .filter_map(|edge| nodes.get(&edge.to))
+            .take(crate::definition_requests::MAX_DEPENDENCIES)
+            .map(|node| crate::definition_requests::DependencyTried {
+                term: node.term.clone(),
+                normalized: node.key.clone(),
+                outcome: crate::definition_requests::DependencyOutcome::of(node.status),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Unresolved {
+        term,
+        reason,
+        evidence: answer.evidence.clone(),
+        dependencies,
+    }
 }
 
 /// Learn from the terms one summary reported unknown, then put what
@@ -1267,8 +1859,10 @@ pub struct LearningRequest<'a> {
 ///
 /// Daily's sequencing, unchanged: the cap counts pending and new terms
 /// together, candidates keep the summary's order, one resolution covers
-/// the batch, lookup records file after it in seed order, and a standing
-/// question blocks a new one. No summary term is checked and nothing is
+/// the batch, and lookup records file after it in seed order. A standing
+/// batch no longer blocks today's, though (`#3455`): each day asks what
+/// that day couldn't ground, in the current week's thread, while
+/// earlier batches wait in theirs. No summary term is checked and nothing is
 /// rewritten, because the repair pass is `#3464` and this receipt is what
 /// it will repair from.
 pub async fn learn_after_summary(
@@ -1372,7 +1966,9 @@ pub async fn learn_after_summary(
         .await
     };
     receipt.spend.add(resolution.spend);
-    for ((term, answer), mut record) in candidates
+    let nodes = resolution.nodes.clone();
+    let edges = resolution.edges.clone();
+    for ((term, mut answer), mut record) in candidates
         .into_iter()
         .zip(resolution.seeds)
         .zip(resolution.traces)
@@ -1382,9 +1978,15 @@ pub async fn learn_after_summary(
         }
         crate::glossary_lookup_log::file(state, &mut record, jiff::Timestamp::now()).await;
         use crate::glossary_resolver::SeedState;
-        if let Some(error) = answer.error {
+        if let Some(error) = answer.error.take() {
             outcomes.push((term.clone(), TermOutcome::LookupError));
-            unresolved.push(term.clone());
+            unresolved.push(unresolved_of(
+                term.clone(),
+                crate::definition_requests::DanglingReason::LookupError,
+                &answer,
+                &nodes,
+                &edges,
+            ));
             note_failure(
                 state,
                 glossary,
@@ -1396,7 +1998,25 @@ pub async fn learn_after_summary(
         } else if answer.state == SeedState::Found && answer.saved {
             outcomes.push((term.clone(), TermOutcome::DefinedAfterSummary));
             if !glossary.learned_terms.contains(&answer.term) {
-                glossary.learned_terms.push(answer.term);
+                glossary.learned_terms.push(answer.term.clone());
+            }
+            // A fresh row whose closure still dangles isn't cheap
+            // grounding either. The agent is asked about the term
+            // itself, with the dependencies that didn't close named
+            // in the envelope, because a definition that leans on
+            // pidgin nobody has defined teaches a summary nothing.
+            if normalize(&answer.term) == normalize(&term) {
+                if let Some(crate::glossary_resolver::Status::Dangling(why)) =
+                    nodes.get(&answer.key).map(|node| node.status)
+                {
+                    unresolved.push(unresolved_of(
+                        term.clone(),
+                        why.into(),
+                        &answer,
+                        &nodes,
+                        &edges,
+                    ));
+                }
             }
         } else if answer.state == SeedState::Found && normalize(&answer.term) == normalize(&term) {
             outcomes.push((
@@ -1409,7 +2029,13 @@ pub async fn learn_after_summary(
             ));
         } else if answer.state == SeedState::Found {
             outcomes.push((term.clone(), TermOutcome::FoundPrefix));
-            unresolved.push(term);
+            unresolved.push(unresolved_of(
+                term,
+                crate::definition_requests::DanglingReason::NoDefinition,
+                &answer,
+                &nodes,
+                &edges,
+            ));
         } else if answer.state == SeedState::Unattempted {
             // Daily gives the batch one model call per term, so this
             // can't arise today. It still mustn't fold into a miss if
@@ -1422,11 +2048,14 @@ pub async fn learn_after_summary(
             outcomes.push((term, TermOutcome::Capped));
         } else {
             // A usage-only term lands here with its source messages held
-            // on the resolver's node, which is what a definition request
-            // will point at. The pending question itself doesn't change
-            // in this slice.
+            // on the resolver's node, which is what the definition
+            // request points at.
             outcomes.push((term.clone(), TermOutcome::NotFound));
-            unresolved.push(term);
+            let reason = match nodes.get(&answer.key).map(|node| node.status) {
+                Some(crate::glossary_resolver::Status::Dangling(why)) => why.into(),
+                _ => crate::definition_requests::DanglingReason::NoDefinition,
+            };
+            unresolved.push(unresolved_of(term, reason, &answer, &nodes, &edges));
         }
     }
     receipt.outcomes = outcomes
@@ -1436,23 +2065,26 @@ pub async fn learn_after_summary(
     if unresolved.is_empty() {
         return receipt;
     }
-    if !state.config.summaries.daily_ask_coding_agent {
-        receipt.unasked = unattempted(&unresolved, UnattemptedReason::AskingDisabled);
-        return receipt;
-    }
-    if !sender_class_configured(state, channel) {
-        receipt.unasked = unattempted(&unresolved, UnattemptedReason::SenderClassNotConfigured);
-        return receipt;
-    }
-    if glossary.pending_question.is_some() {
-        receipt.unasked = unattempted(&unresolved, UnattemptedReason::StandingQuestion);
+    ensure_attempts(glossary);
+    if let Some(reason) = asking_refusal(state, channel, host) {
+        // The record says why nothing posted, whichever condition it
+        // was. A channel that isn't writable also leaves a failure, as
+        // it always has, because that's a configuration a person can fix.
+        if reason == UnattemptedReason::ChannelNotWritable {
+            note_failure(
+                state,
+                glossary,
+                "the coding agent wasn't asked, because this channel isn't writable".to_owned(),
+            );
+        }
+        let terms: Vec<String> = unresolved.iter().map(|held| held.term.clone()).collect();
+        receipt.unasked = unattempted(&terms, reason);
         return receipt;
     }
     ask_coding_agent(
         state,
         channel,
-        request.now_ms,
-        request.messages,
+        &request,
         unresolved,
         glossary,
         &mut receipt,
@@ -1462,86 +2094,237 @@ pub async fn learn_after_summary(
     receipt
 }
 
-/// A fixed-width key for one glossary question. Channel ids have no length
-/// or charset bound upstream, so the raw id travels as an FNV-1a fingerprint.
-fn glossary_question_key(channel_id: &str, now_ms: i64) -> String {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let fingerprint = channel_id.bytes().fold(OFFSET, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(PRIME)
-    });
-    format!("daily-glossary-{fingerprint:016x}-{now_ms}")
+/// What a message said around `term`, capped so the term itself
+/// survives the cut wherever in the message it stood.
+fn excerpt_around(content: &str, term: &str) -> String {
+    let lower = content.to_lowercase();
+    let at = lower.find(&term.to_lowercase()).unwrap_or(0);
+    let mut start = at.saturating_sub(200);
+    while start > 0 && !content.is_char_boundary(start) {
+        start -= 1;
+    }
+    crate::definition_requests::clip_bytes(
+        &content[start..],
+        crate::definition_requests::MAX_EXCERPT_BYTES,
+    )
 }
 
-/// File one question's intent and post it, writing the terms it carries
-/// and whether the provider answered into learning's receipt as each
-/// fact lands. The receipt rides the intent's persist, so a crash around
-/// the post leaves the spend and outcomes that produced the question on
-/// disk beside it rather than no learning at all.
-#[allow(clippy::too_many_arguments)]
+fn mentions(content: &str, term: &str) -> bool {
+    crate::glossary_query::bounded_contains(
+        &crate::glossary_query::match_fold(content),
+        &crate::glossary_query::match_fold(term),
+    )
+}
+
+/// File one day's batch and post it into the week's thread.
+///
+/// Intent before the external side effect, with learning's receipt so
+/// far in the same save, as the prose question already had it. The
+/// terms this run won't ask are named with their reasons rather than
+/// dropped: a term already standing in an earlier thread, one the
+/// agent called not a term, one asked too recently, and one that has
+/// had its asks are four different facts, and only the last means the
+/// loop has given up on it.
+#[allow(clippy::too_many_lines)]
 async fn ask_coding_agent(
     state: &AppState,
     channel: &ChannelInfo,
-    now_ms: i64,
-    messages: &[Message],
-    terms: Vec<String>,
+    request: &LearningRequest<'_>,
+    unresolved: Vec<Unresolved>,
     glossary: &mut ChannelGlossary,
     receipt: &mut LearningReceipt,
     host: &mut Host<'_>,
 ) {
-    if !channel.writable {
-        note_failure(
-            state,
-            glossary,
-            "the coding agent wasn't asked, because this channel isn't writable".to_owned(),
-        );
-        receipt.unasked = unattempted(&terms, UnattemptedReason::ChannelNotWritable);
+    let now_ms = request.now_ms;
+    // A batch that couldn't post blocks today's. Pending retries it
+    // first every run, so this only stands where the provider or the
+    // store is still refusing, and piling a week's batches behind
+    // that refusal would spend the bridge's daily cap on backlog the
+    // day it clears.
+    if glossary.pending_requests.iter().any(|held| !held.posted()) {
+        let terms: Vec<String> = unresolved.iter().map(|held| held.term.clone()).collect();
+        receipt
+            .unasked
+            .extend(unattempted(&terms, UnattemptedReason::StandingRequest));
         return;
     }
-    let asked = glossary.asked_terms.clone();
-    let (terms, already): (Vec<String>, Vec<String>) = terms
-        .into_iter()
-        .partition(|term| !asked.contains(&normalize(term)));
-    receipt.unasked = unattempted(&already, UnattemptedReason::AlreadyAsked);
-    if terms.is_empty() {
-        return;
-    }
-    // Reply to a message that used a term, as the page's Ask button does,
-    // so the coding agent sees it where its own report stands.
-    let reply_to = terms.iter().find_map(|term| {
-        messages
+    let standing: Vec<String> = glossary
+        .pending_question
+        .iter()
+        .flat_map(|pending| pending.terms.iter().map(|term| normalize(term)))
+        .chain(
+            glossary
+                .pending_requests
+                .iter()
+                .flat_map(|held| held.terms.iter().map(|term| term.normalized.clone())),
+        )
+        .collect();
+    let mut asked: Vec<Unresolved> = Vec::new();
+    for held in unresolved {
+        let norm = normalize(&held.term);
+        let attempt = glossary
+            .definition_attempts
             .iter()
-            .find(|m| m.content.to_lowercase().contains(&term.to_lowercase()))
-            .map(|m| m.id.as_str().to_owned())
-    });
-    let key = glossary_question_key(channel.id.as_str(), now_ms);
-    for term in &terms {
-        let norm = normalize(term);
-        if !glossary.asked_terms.contains(&norm) {
-            glossary.asked_terms.push(norm);
+            .find(|seen| seen.normalized == norm);
+        let reason = if standing.contains(&norm) {
+            Some(UnattemptedReason::StandingRequest)
+        } else if attempt.is_some_and(|seen| {
+            seen.verdict == Some(crate::definition_requests::AnswerVerdict::NotATerm)
+        }) {
+            Some(UnattemptedReason::NotATerm)
+        } else if attempt
+            .is_some_and(|seen| seen.attempts >= crate::definition_requests::MAX_ATTEMPTS)
+        {
+            Some(UnattemptedReason::AttemptLimit)
+        } else if attempt.is_some_and(|seen| {
+            matches!(
+                seen.verdict,
+                Some(
+                    crate::definition_requests::AnswerVerdict::Unknown
+                        | crate::definition_requests::AnswerVerdict::Ambiguous
+                )
+            ) && now_ms.saturating_sub(seen.last_asked_ms)
+                < crate::definition_requests::REASK_AFTER_MS
+        }) {
+            Some(UnattemptedReason::ReaskTooSoon)
+        } else {
+            None
+        };
+        match reason {
+            Some(reason) => receipt.unasked.push(UnattemptedTerm {
+                term: held.term,
+                reason,
+            }),
+            None => asked.push(held),
         }
     }
-    let excess = glossary.asked_terms.len().saturating_sub(500);
-    glossary.asked_terms.drain(..excess);
-    glossary.pending_question = Some(PendingQuestion {
-        question_id: None,
-        asked_ms: now_ms,
-        terms: terms.clone(),
-        key,
-        posted: false,
-        reply_to,
-    });
-    receipt.question_terms = terms.clone();
-    // Intent before the external side effect, with learning's receipt so
-    // far in the same save. A crash or partial post leaves this exact
-    // question and key to reconcile, not a new one, and the receipt says
-    // what learning spent to arrive at it.
-    if let Err(why) = (host.persist)(glossary, Some(receipt)) {
-        receipt.question_terms.clear();
-        if let Some(question) = glossary.pending_question.take() {
-            let norms: Vec<_> = question.terms.iter().map(|term| normalize(term)).collect();
-            glossary.asked_terms.retain(|term| !norms.contains(term));
+    if asked.is_empty() {
+        return;
+    }
+    let kind = crate::definition_requests::bridge_kind(state, channel)
+        .expect("asking_refusal already judged the provider");
+    let week = crate::definition_requests::week_of(state, now_ms);
+    let stem = crate::definition_requests::stem(
+        "daily-glossary",
+        channel.id.as_str(),
+        &now_ms.to_string(),
+    );
+    let mut terms = Vec::new();
+    for (index, held) in asked.iter().enumerate() {
+        // The period's own messages first, because they're where the
+        // term was met, then the evidence the resolver actually showed
+        // a model. The retrieval list alone would point at link-target
+        // hits and sources past the evidence cut, so a source only
+        // travels where its excerpt stands and names the term.
+        let period: Vec<&Message> = request
+            .messages
+            .iter()
+            .filter(|message| mentions(&message.content, &held.term))
+            .collect();
+        let mut sources: Vec<crate::definition_requests::DefinitionSource> = Vec::new();
+        for message in &period {
+            if sources.len() >= crate::definition_requests::MAX_SOURCES {
+                break;
+            }
+            if let Some(source) = crate::definition_requests::source_of(
+                state,
+                message,
+                &excerpt_around(&message.content, &held.term),
+            ) {
+                if !sources
+                    .iter()
+                    .any(|seen| seen.message_id == source.message_id)
+                {
+                    sources.push(source);
+                }
+            }
         }
+        for evidence in &held.evidence {
+            if sources.len() >= crate::definition_requests::MAX_SOURCES {
+                break;
+            }
+            let Some(message) = &evidence.message else {
+                continue;
+            };
+            if evidence.excerpt.is_empty() || !mentions(&evidence.excerpt, &held.term) {
+                continue;
+            }
+            if let Some(source) =
+                crate::definition_requests::source_of(state, message, &evidence.excerpt)
+            {
+                if !sources
+                    .iter()
+                    .any(|seen| seen.message_id == source.message_id)
+                {
+                    sources.push(source);
+                }
+            }
+        }
+        let threads: BTreeSet<String> = period
+            .iter()
+            .filter_map(|message| crate::definition_requests::thread_of(kind, message))
+            .collect();
+        let record = attempt_mut(glossary, &held.term);
+        record.attempts += 1;
+        record.last_asked_ms = now_ms;
+        record.term.clone_from(&held.term);
+        record.verdict = None;
+        let attempt = record.attempts;
+        terms.push(crate::definition_requests::DefinitionTerm {
+            term: held.term.clone(),
+            normalized: normalize(&held.term),
+            correlation_id: format!("{stem}-t{}", index + 1),
+            attempt,
+            met_on: crate::definition_requests::date_of(
+                state,
+                period
+                    .first()
+                    .and_then(|message| message.created_ms())
+                    .unwrap_or(now_ms),
+            ),
+            period: crate::definition_requests::DefinitionPeriod {
+                from: crate::clock::iso_from_ms(request.period.0),
+                until: crate::clock::iso_from_ms(request.period.1),
+            },
+            scope: crate::definition_requests::DefinitionScope {
+                channel_id: channel.id.as_str().to_owned(),
+                thread_id: (threads.len() == 1)
+                    .then(|| {
+                        crate::definition_requests::bridge_thread(
+                            channel.id.as_str(),
+                            threads.first().expect("one thread"),
+                        )
+                    })
+                    .filter(|held| crate::definition_requests::valid_resource(held)),
+            },
+            dangling_reason: held.reason,
+            dependencies_tried: held.dependencies.clone(),
+            sources,
+        });
+    }
+    receipt.question_terms = terms.iter().map(|term| term.term.clone()).collect();
+    glossary
+        .pending_requests
+        .push(crate::definition_requests::PendingDefinitionRequest {
+            week,
+            thread_id: None,
+            root_message_id: None,
+            asked_ms: now_ms,
+            terms,
+            posts: Vec::new(),
+        });
+    let index = glossary.pending_requests.len() - 1;
+    if let Err(why) = (host.persist)(glossary, Some(receipt)) {
+        // Nothing posted and nothing stands on disk, so the attempts
+        // come back off too: a term shouldn't spend one of its two
+        // asks on a save that failed.
+        let batch = glossary.pending_requests.remove(index);
+        for term in &batch.terms {
+            let record = attempt_mut(glossary, &term.term);
+            record.attempts = record.attempts.saturating_sub(1);
+        }
+        let terms = receipt.question_terms.clone();
+        receipt.question_terms.clear();
         note_failure(
             state,
             glossary,
@@ -1552,103 +2335,42 @@ async fn ask_coding_agent(
             .extend(unattempted(&terms, UnattemptedReason::IntentNotFiled));
         return;
     }
-    post_question(state, channel, glossary, Some(receipt), host).await;
-}
-
-async fn post_question(
-    state: &AppState,
-    channel: &ChannelInfo,
-    glossary: &mut ChannelGlossary,
-    mut learning: Option<&mut LearningReceipt>,
-    host: &mut Host<'_>,
-) {
-    let Some(pending) = glossary.pending_question.clone() else {
-        return;
-    };
-    if pending.posted || !channel.writable {
-        return;
-    }
-    let pending = if crate::ops::validate_idempotency_key(&pending.key).is_err() {
-        // Validation runs before any claim, so this key provably posted nothing.
-        let key = glossary_question_key(channel.id.as_str(), pending.asked_ms);
-        if let Some(question) = &mut glossary.pending_question {
-            question.key.clone_from(&key);
-        }
-        if (host.persist)(glossary, learning.as_deref()).is_err() {
-            return;
-        }
-        PendingQuestion { key, ..pending }
-    } else {
-        pending
-    };
-    let list = pending
-        .terms
-        .iter()
-        .map(|term| {
-            let safe = crate::diagnostics::redacted(term, state);
-            let safe = crate::untrusted::one_line(&crate::untrusted::neutralize(&safe))
-                .replace('@', "@\u{200b}");
-            format!("- {safe}")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let text = format!(
-        "The daily Discuss summary couldn't define these terms from the channel history or \
-         fetched documents. Please define each one in one sentence, in a single reply, so \
-         the glossary can learn them for future summaries:\n\n{list}"
-    );
-    let asked_ms = pending.asked_ms;
-    match crate::ops::reply_scoped(
+    let driven = drive_request(
         state,
-        channel.id.as_str(),
-        &text,
-        pending.reply_to.as_deref(),
-        None,
-        false,
-        false,
-        None,
-        Some(&pending.key),
-        // `#3453`: this server asks on its own account. Without saying so
-        // the question would count as the owner joining whatever thread it
-        // lands in, and it would start read as his words.
-        crate::ops::PostOrigin::System,
+        channel,
+        glossary,
+        index,
+        now_ms,
+        Some(&*receipt),
+        host,
     )
-    .await
-    {
-        Ok((_, posted, _)) => {
-            if let Some(question) = &mut glossary.pending_question {
-                question.question_id = Some(posted.id.as_str().to_owned());
-                question.asked_ms = posted.created_ms().unwrap_or(asked_ms);
-                question.posted = true;
-            }
+    .await;
+    receipt.requests_posted = driven.posted;
+    receipt.weekly_thread = glossary.pending_requests[index].thread_id.clone();
+    receipt.question_posted = glossary.pending_requests[index].posted();
+    if !driven.too_large.is_empty() {
+        receipt
+            .question_terms
+            .retain(|term| !driven.too_large.contains(term));
+        // A term that can't fit any envelope shouldn't spend an ask on
+        // it either, though nothing later will make it smaller.
+        for term in &driven.too_large {
+            let record = attempt_mut(glossary, term);
+            record.attempts = record.attempts.saturating_sub(1);
         }
-        Err(crate::ops::OpError::PartiallyPosted {
-            first: Some(first), ..
-        }) => {
-            if let Some(question) = &mut glossary.pending_question {
-                question.question_id = Some(first.id.as_str().to_owned());
-                question.asked_ms = first.created_ms().unwrap_or(asked_ms);
-                question.posted = true;
-            }
-        }
-        Err(error) => {
-            note_failure(
-                state,
-                glossary,
-                format!("asking the coding agent failed; intent stands: {error}"),
-            );
-        }
+        receipt.unasked.extend(unattempted(
+            &driven.too_large,
+            UnattemptedReason::EnvelopeTooLarge,
+        ));
     }
-    // The posted flag joins the receipt before this save, so the save
-    // that files the provider's answer doesn't leave learning saying
-    // the question never went out.
-    if let Some(receipt) = learning.as_deref_mut() {
-        receipt.question_posted = glossary
-            .pending_question
-            .as_ref()
-            .is_some_and(|held| held.posted);
+    if let Some(reason) = driven.refusal {
+        let terms = receipt.question_terms.clone();
+        receipt.unasked.extend(unattempted(&terms, reason));
     }
-    if let Err(why) = (host.persist)(glossary, learning.as_deref()) {
+    if glossary.pending_requests[index].terms.is_empty() {
+        glossary.pending_requests.remove(index);
+    }
+    if let Err(why) = (host.persist)(glossary, Some(receipt)) {
         tracing::error!(channel = %channel.id, why = %why, "daily glossary receipt save failed");
     }
 }
@@ -1665,6 +2387,7 @@ mod tests {
             sourced,
             case_sensitive: false,
             source: None,
+            dependencies: Vec::new(),
         }
     }
 
@@ -1740,6 +2463,41 @@ mod tests {
         );
         assert!(warmup.text.contains("- moonbase — the nightly cache sweep"));
         assert!(warmup.omitted.is_empty(), "{:?}", warmup.omitted);
+    }
+
+    #[test]
+    fn a_dependency_an_answer_named_joins_the_closure() {
+        // `#3455`: the definition's words never spell the dependency,
+        // because the agent named it in the fence instead. A defined
+        // one arrives with the term, a missing one keeps the term out
+        // whole, and a shadowed spelling aliases to the reviewed entry
+        // covering it rather than dropping the term.
+        let mut moonbase = learned("moonbase", "the nightly cache sweep");
+        moonbase.dependencies = vec!["gate".to_owned()];
+        let mut harbor = learned("harbor", "the place lanes wait");
+        harbor.dependencies = vec!["splice".to_owned()];
+        let mut alpha = learned("alpha", "the sweep itself");
+        alpha.dependencies = vec!["dagrun".to_owned()];
+        let definitions = vec![
+            reviewed("gate", "the validation run"),
+            reviewed("dag-run", "the validation runner"),
+            learned("dagrun", "a machine gloss for the runner"),
+            moonbase,
+            harbor,
+            alpha,
+        ];
+        let files = vec![glossary_file("team.md", &definitions)];
+        let warmup = assemble_warmup(&files, &definitions, "moonbase harbor alpha", 6_000, 7);
+        assert!(kept_terms(&warmup).contains(&"moonbase"), "{}", warmup.text);
+        assert!(kept_terms(&warmup).contains(&"gate"), "{}", warmup.text);
+        assert!(kept_terms(&warmup).contains(&"alpha"), "{}", warmup.text);
+        assert!(kept_terms(&warmup).contains(&"dag-run"), "{}", warmup.text);
+        assert_eq!(
+            reason(&warmup, "harbor"),
+            Some(OmissionReason::MissingDependency),
+            "a dependency nobody has defined isn't plain English"
+        );
+        assert!(!warmup.text.contains("harbor —"), "{}", warmup.text);
     }
 
     #[test]
@@ -2222,6 +2980,7 @@ mod tests {
                 sourced: true,
                 case_sensitive: entry.case_sensitive,
                 source: None,
+                dependencies: Vec::new(),
             })
             .collect();
         let files = vec![WarmupFile {
@@ -2253,6 +3012,19 @@ mod tests {
             .as_object_mut()
             .expect("learning")
             .remove("unknowns_reported");
+        // The request loop's fields too (`#3455`).
+        for field in ["requests_posted", "verdicts"] {
+            older["pending"]
+                .as_object_mut()
+                .expect("pending")
+                .remove(field);
+        }
+        for field in ["requests_posted", "weekly_thread"] {
+            older["learning"]
+                .as_object_mut()
+                .expect("learning")
+                .remove(field);
+        }
         assert_eq!(
             serde_json::from_value::<CalibrationReceipt>(older).expect("older receipt reads"),
             receipt
@@ -2260,16 +3032,29 @@ mod tests {
     }
 
     #[test]
-    fn every_channel_id_mints_a_key_the_poster_accepts() {
+    fn every_channel_id_mints_a_key_the_poster_and_the_bridge_accept() {
+        // One key serves the provider post and the bridge's replay
+        // ledger, so it has to fit both charsets whatever the channel
+        // id looks like. The weekly root's key is the widest.
         let long = "spaces/".to_owned() + &"x".repeat(200);
         for id in ["spaces/A", "spaces:A", "spaces-A", &long, "チャンネル/123"] {
-            let key = glossary_question_key(id, 1_700_000_000_000);
-            assert_eq!(key.len(), 45, "{id}: {key}");
-            assert!(crate::ops::validate_idempotency_key(&key).is_ok(), "{key}");
+            let batch = crate::definition_requests::stem("daily-glossary", id, "1700000000000");
+            for key in [
+                format!("{batch}-10"),
+                crate::definition_requests::stem("daily-glossary-root", id, "2026-12-21"),
+            ] {
+                assert!(key.len() <= 64, "{id}: {key}");
+                assert!(crate::ops::validate_idempotency_key(&key).is_ok(), "{key}");
+                assert!(
+                    key.bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+                    "{key}"
+                );
+            }
         }
         assert_ne!(
-            glossary_question_key("spaces/A", 1),
-            glossary_question_key("spaces:A", 1)
+            crate::definition_requests::stem("daily-glossary", "spaces/A", "1"),
+            crate::definition_requests::stem("daily-glossary", "spaces:A", "1")
         );
     }
 }
