@@ -5,6 +5,48 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.32.0] - 2026-12-29
+
+### Added
+
+- Audit prices Eden redirection output in both editions, and it only
+  reports what it finds (#3487 antlir-output-routing, the census
+  slice). The payload gains `redirection_output` beside a top-level
+  `redirection_output_gap`, covering every recorded redirection except
+  `buck-out`, so a build tool's layer directory stays a configured
+  instance rather than a name in the tool. A slot box censuses
+  nothing, and neither does an audit whose needed host mount table
+  can't be read, because partial rows would imply searches that never
+  ran; mounts otherwise come from that table, judged by parent ids so
+  hidden mounts don't price anything. Ownership comes from a slot
+  record, its redirection record, and the roots removal proves, while
+  `derived_state` says separately whether the link or bind is still
+  live, so a dead bind doesn't erase proven bytes. Inferred rows are
+  visible mounts under a known checkout that no record claims, and
+  unattributed rows claim only what the census searches -- mounts
+  below a checkout place under the Eden mount root and targets inside
+  unregistered slot directories -- since that isn't the whole residue
+  picture, and the guide names what stays uninventoried. Only provable
+  rows carry bytes, and nothing in one adds up to a chargeable total
+  or a deletion return: ordinary files count by allocated blocks, the
+  walk stops at each btrfs subvolume root rather than refusing it, and
+  subvolumes carry their own qgroup referenced and exclusive bytes
+  with no summed total beside them, because leaf exclusive bytes miss
+  extents shared inside the target. Quota mode and inconsistency ride
+  with the pool, overlap and list completeness are fields, and
+  identity, `measured_at`, and stale-row revalidation keep a row tied
+  to the snapshot audit took. An unreadable tree, a missing qgroup
+  read, or a spent share is a named gap with null numbers, never a
+  zero. The census budgets 100000 entries and 30 seconds in all,
+  privileged reads and their cleanup included, divided in fair
+  per-slot shares with caps on records, scans, and command output,
+  and each pool's
+  qgroup table is read once; Python clips the wall to `--scan-timeout`
+  and publishes a metrics phase. Verdicts and exit codes don't change,
+  targets under a known checkout refuse before any walk, and cleaning
+  waits for set-aware accounting and a dry run against a real
+  registry.
+
 ## [0.31.0] - 2026-12-29
 
 ### Added

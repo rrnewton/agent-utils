@@ -760,6 +760,7 @@
         "py/wrkslots/tests/test_recover_validate_write_rust.py",
         "py/wrkslots/tests/test_recycle.py",
         "py/wrkslots/tests/test_recycle_write_rust.py",
+        "py/wrkslots/tests/test_redirection_census.py",
         "py/wrkslots/tests/test_relay_core.py",
         "py/wrkslots/tests/test_relay_core_rust.py",
         "py/wrkslots/tests/test_relay_finish.py",

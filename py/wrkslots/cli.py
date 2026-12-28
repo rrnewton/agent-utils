@@ -63,7 +63,7 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Seq
 from pathlib import Path, PurePosixPath
 from typing import IO, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeVar, cast, overload
 
-from wrkslots import __version__, eden, imagecmd, kachedoctor, pooladmission, privexec, reservations, sandbox, slotimage, sockdiag, supervise, unitproof, worktreesimage, yamlconfig
+from wrkslots import __version__, eden, imagecmd, kachedoctor, pooladmission, privexec, redirection_census, reservations, sandbox, slotimage, sockdiag, supervise, unitproof, worktreesimage, yamlconfig
 
 VERSION = __version__
 
@@ -86176,6 +86176,342 @@ _AUDIT_EVENT_KINDS = frozenset(
 )
 
 
+def _redirection_census_records(
+    config: Config,
+    records: Sequence[ActiveRecord],
+    snapshot_records: Mapping[tuple[str, str, int], str],
+) -> list[redirection_census.CensusRecord]:
+    """The local shard's records, in the shape the census takes (#3487).
+
+    Another host's paths prove nothing on this one, so the census
+    keeps this machine's records even when the audit publishes rows
+    for every shard. Every local checkout whatever its VCS goes
+    through the stored-path reference that doesn't inspect storage,
+    plus ``<slot>/checkout`` for a legacy Eden row, because the
+    census must refuse a target under a checkout without stating
+    through the fuse mount to learn that it is one. The buck-out
+    root comes from the slot directory's name, as removal derives
+    it, and the digest is the ACTIVE-file snapshot's.
+    """
+
+    answer: list[redirection_census.CensusRecord] = []
+    for record in records:
+        if record.machine != config.machine:
+            continue
+        slot_path = _record_slot_directory(config, record)
+        eden: list[Path] = []
+        known: dict[Path, None] = {}
+        for checkout in record.checkouts:
+            try:
+                path = _stored_path_reference(config, checkout.path, "checkout path")
+            except (Refusal, OSError, ValueError):
+                continue
+            known[path] = None
+            if checkout.vcs == "eden":
+                eden.append(path)
+        if any(checkout.vcs == "eden" for checkout in record.checkouts):
+            known[slot_path / "checkout"] = None
+        answer.append(
+            redirection_census.CensusRecord(
+                slot=record.slot,
+                machine=record.machine,
+                slot_type=record.slot_type,
+                slot_path=slot_path,
+                buck_out_root=_slot_buck_out_root(config, slot_path.name),
+                eden_checkouts=tuple(eden),
+                known_checkouts=tuple(known),
+                generation=record.generation,
+                record_sha256=snapshot_records.get(
+                    (record.machine, record.slot, record.generation)
+                ),
+            )
+        )
+    return answer
+
+
+def _host_mount_table_bytes(
+    timeout: float, *, _path: str | None = None
+) -> tuple[bytes | None, str | None]:
+    """The host mount table as bytes, or the census's whole gap (#3487).
+
+    A coordinator box runs ``head`` over its own table through the
+    user manager, which lives in the host namespace; everyone else
+    reads pid 1's table in a killable bounded child, supervised
+    inside a scope, because a direct procfs read has no bound the
+    census wall can clip. Both routes read one byte past the limit,
+    so an oversized table refuses instead of arriving short.
+    """
+
+    limit = _MOUNTINFO_FILE_BYTES_LIMIT
+    gap = redirection_census.mount_table_gap
+    if slotimage.box_kind() == "coordinator":
+        head = shutil.which("head") or "/usr/bin/head"
+        try:
+            argv = slotimage._user_manager_argv(
+                [head, "-c", str(limit + 1), _path or "/proc/self/mountinfo"]
+            )
+            result = slotimage.run_bounded_bytes(
+                argv,
+                timeout=timeout,
+                stdout_limit=limit + 1,
+                stderr_limit=64 * 1024,
+                term_grace_seconds=redirection_census.COMMAND_TERM_GRACE_SECONDS,
+                reap_seconds=redirection_census.COMMAND_REAP_SECONDS,
+            )
+        except slotimage.ImageError:
+            return None, gap("command failed")
+        except subprocess.TimeoutExpired:
+            return None, gap("timed out")
+        except OSError as exc:
+            return None, redirection_census.mount_table_error(exc.errno)
+        if result.returncode != 0:
+            return None, gap("command failed")
+        data = result.stdout
+    elif supervise.active():
+        # A supervised timeout or tainted scope still propagates as
+        # itself, as every other table read in a scope does; only an
+        # unreadable table is the child's own OSError.
+        try:
+            text = supervise.read_mountinfo(
+                "/proc/1/mountinfo", limit, timeout=timeout
+            )
+        except OSError as exc:
+            return None, redirection_census.mount_table_error(exc.errno)
+        data = text.encode("utf-8", "surrogateescape")
+    else:
+        script = (
+            "import sys\n"
+            "path, limit = sys.argv[1], int(sys.argv[2])\n"
+            "try:\n"
+            "    with open(path, 'rb') as handle:\n"
+            "        data = handle.read(limit + 1)\n"
+            "except OSError as exc:\n"
+            "    sys.stderr.write(str(exc.errno or 0))\n"
+            "    raise SystemExit(3)\n"
+            "sys.stdout.buffer.write(data)\n"
+        )
+        try:
+            result = slotimage.run_bounded_bytes(
+                [sys.executable, "-c", script, _path or "/proc/1/mountinfo", str(limit)],
+                timeout=timeout,
+                stdout_limit=limit + 1,
+                stderr_limit=64 * 1024,
+                term_grace_seconds=redirection_census.COMMAND_TERM_GRACE_SECONDS,
+                reap_seconds=redirection_census.COMMAND_REAP_SECONDS,
+            )
+        except slotimage.ImageError:
+            return None, gap("command failed")
+        except subprocess.TimeoutExpired:
+            return None, gap("timed out")
+        except OSError as exc:
+            return None, redirection_census.mount_table_error(exc.errno)
+        if result.returncode == 3:
+            shown = result.stderr.decode("ascii", "replace").strip()
+            return None, redirection_census.mount_table_error(
+                int(shown) if shown.isdigit() and int(shown) else None
+            )
+        if result.returncode != 0:
+            return None, gap("command failed")
+        data = result.stdout
+    if len(data) > limit:
+        return None, gap(f"exceeds {limit} bytes")
+    return data, None
+
+
+def _redirection_mount_table(
+    records: Sequence[redirection_census.CensusRecord],
+    unregistered: Sequence[tuple[str, Path]],
+    eden_mount_root: Path,
+    timeout: float,
+) -> redirection_census.MountTable:
+    """The host mount table, read only when the census can use it.
+
+    The census itself says when mounts could matter, so a Git-only
+    audit gets an empty table and doesn't touch the host's table at
+    all. A needed table that can't be read or parsed isn't an audit
+    refusal: the census publishes no rows and the gap, and the
+    verdicts beside it stand. The strict proc(5) parser's fields,
+    mount and parent ids included, reach the core whole, since
+    dropping the ids is how a hidden mount once priced a target.
+    """
+
+    started = time.monotonic()
+    if not redirection_census.needs_mount_table(records, unregistered, eden_mount_root):
+        return redirection_census.MountTable(())
+    # The needs-scan spends the wall too, so the table gets at most
+    # five seconds of what's actually left, its cleanup included:
+    # the read is read-only and reserves the census cleanup inside
+    # that budget the way a btrfs command reserves it inside a
+    # share, and a remainder the cleanup alone would spend is the
+    # timed-out gap without a child, as in Rust.
+    left = timeout - (time.monotonic() - started)
+    if left <= redirection_census.COMMAND_CLEANUP_SECONDS:
+        return redirection_census.MountTable(
+            None, redirection_census.mount_table_gap("timed out")
+        )
+    data, error = _host_mount_table_bytes(
+        min(5.0, left) - redirection_census.COMMAND_CLEANUP_SECONDS
+    )
+    if data is None:
+        return redirection_census.MountTable(None, error)
+    try:
+        entries = _mount_entries(data, "mount table /proc/1/mountinfo")
+    except (Refusal, ValueError):
+        # ValueError is int() refusing an absurdly wide field; the
+        # table is malformed either way, never a crash.
+        return redirection_census.MountTable(
+            None, redirection_census.mount_table_gap("malformed")
+        )
+    if any(
+        entry.mount_id > 2**64 - 1 or entry.parent_id > 2**64 - 1
+        for entry in entries
+    ):
+        # Rust's ids are 64-bit words, so a wider one is malformed
+        # in both editions.
+        return redirection_census.MountTable(
+            None, redirection_census.mount_table_gap("malformed")
+        )
+    return redirection_census.MountTable(
+        tuple(
+            redirection_census.Mount(
+                point=entry.point,
+                root=os.fsdecode(_mountinfo_unescape(entry.root)),
+                device=(
+                    None
+                    if entry.device is None
+                    else f"{entry.device[0]}:{entry.device[1]}"
+                ),
+                fstype=entry.fstype,
+                source=os.fsdecode(_mountinfo_unescape(entry.source)) or None,
+                mount_id=entry.mount_id,
+                parent_id=entry.parent_id,
+            )
+            for entry in entries
+        )
+    )
+
+
+def _audit_redirection_output(
+    config: Config,
+    records: Sequence[ActiveRecord],
+    unregistered: Sequence[tuple[str, Path]],
+    snapshot_records: Mapping[tuple[str, str, int], str],
+    wall_seconds: float,
+) -> redirection_census.CensusResult:
+    """The report-only redirection census for one audit snapshot (#3487).
+
+    A slot box gets the top-level gap before any table read, walk,
+    or command. The host-table read spends the census wall like
+    everything else, at most five seconds of it, and the slots share
+    what's left.
+    """
+
+    if slotimage.box_kind() == "slot":
+        return redirection_census.unavailable_result(
+            sum(record.machine == config.machine for record in records),
+            len(unregistered),
+            redirection_census.SLOT_BOX_GAP,
+        )
+    mount_root = _eden_mount_root(config)
+    census_records = _redirection_census_records(config, records, snapshot_records)
+    started = time.monotonic()
+    table = _redirection_mount_table(
+        census_records, unregistered, mount_root, wall_seconds
+    )
+    # The namespace proof spends the wall too; Rust's clock started
+    # before the table and charges it the same way.
+    host_namespace = (
+        slotimage.box_kind() is None
+        and bool(table.mounts)
+        and worktreesimage._in_host_mount_namespace()
+    )
+    remaining = max(0.0, wall_seconds - (time.monotonic() - started))
+    return redirection_census.census(
+        census_records,
+        unregistered,
+        mount_root,
+        table,
+        wall_seconds=remaining,
+        host_namespace=host_namespace,
+    )
+
+
+def _revalidate_redirection_rows(
+    rows: Sequence[redirection_census.Row],
+    *,
+    snapshot_records: Mapping[tuple[str, str, int], str],
+    current_records: Mapping[tuple[str, str, int], str],
+    snapshot_journals: Mapping[str, object],
+    current_journals: Mapping[str, object],
+    snapshot_seals: Mapping[tuple[str, str, int], str],
+    current_seals: Mapping[tuple[str, str, int], str],
+    snapshot_seal_by_slot: Mapping[tuple[str, str], object],
+    current_seal_by_slot: Mapping[tuple[str, str], object],
+    snapshot_seal_errors: Mapping[tuple[str | None, str], str],
+    current_seal_errors: Mapping[tuple[str | None, str], str],
+    snapshot_on_disk: AbstractSet[tuple[str, Path]],
+    current_on_disk: AbstractSet[tuple[str, Path]],
+) -> list[redirection_census.Row]:
+    """Stale-snapshot revalidation for census rows, per row (#3487).
+
+    A provable or inferred row whose record, journal, or seal
+    identity changed, or whose redirection-record digest changed on
+    a bounded reread, keeps its identity and measurement time but
+    loses its bytes. An unattributed directory row follows its
+    directory and digest. An unclaimed mount row follows the
+    audit's unclaimed-row rule, so any snapshot identity change
+    marks it stale. Late-appearing slots gain no census rows: the
+    census describes the original snapshot.
+    """
+
+    any_change = (
+        current_records != snapshot_records
+        or current_journals != snapshot_journals
+        or current_seals != snapshot_seals
+        or current_seal_errors != snapshot_seal_errors
+        or current_on_disk != snapshot_on_disk
+    )
+    answer: list[redirection_census.Row] = []
+    for row in rows:
+        provenance = row.provenance
+        digest_changed = (
+            provenance.redirection_record_path is not None
+            and redirection_census.record_digest(
+                provenance.redirection_record_path
+            )
+            != row.redirection_record_sha256
+        )
+        if provenance.record_key is not None:
+            machine, slot, _generation = provenance.record_key
+            stale = (
+                current_records.get(provenance.record_key)
+                != snapshot_records.get(provenance.record_key)
+                or snapshot_journals.get(slot) != current_journals.get(slot)
+                or snapshot_seal_by_slot.get((machine, slot))
+                != current_seal_by_slot.get((machine, slot))
+                or digest_changed
+            )
+        elif provenance.origin_directory is not None:
+            stale = (
+                provenance.origin_directory not in current_on_disk or digest_changed
+            )
+        else:
+            stale = any_change
+        if stale:
+            gaps = row.gaps
+            if redirection_census.STALE_GAP not in gaps:
+                gaps = (*gaps, redirection_census.STALE_GAP)
+            row = dataclasses.replace(
+                row,
+                ordinary_allocated_bytes=None,
+                subvolumes=(),
+                subvolume_list_complete=None,
+                gaps=gaps,
+            )
+        answer.append(row)
+    return answer
+
+
 def _cmd_audit(args: argparse.Namespace) -> int:
     restore_memory_limit = _apply_scan_memory_limit(args)
     _bound_event_retention()
@@ -86516,6 +86852,40 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
         for record in records
     }
     snapshot_on_disk = set(on_disk)
+    # The redirection census measures the snapshot this audit just
+    # took, before cache planning (#3487), so a registry or on-disk
+    # change during it is one the stale-snapshot revalidation below
+    # still sees. It's report only either way: a gap here can't block
+    # a slot, a large target can't make one actionable, and the
+    # verdicts never read its rows. Its wall clips to what remains
+    # of --scan-timeout, with the deadline checked right after, so a
+    # census that spends the scan reports PARTIAL like any other
+    # phase rather than adding a tail nobody bounded. The registered
+    # set is the local one even under --all-machines, since a foreign
+    # record can't hide a local directory.
+    _check_scan_deadline(scan_deadline)
+    redirection_started = metrics.start()
+    local_registered_paths = {
+        (record.slot_type, _record_slot_directory(config, record))
+        for record in records
+        if record.machine == config.machine
+    }
+    redirection = _audit_redirection_output(
+        config,
+        records,
+        sorted(
+            snapshot_on_disk - local_registered_paths,
+            key=lambda item: (item[0], item[1].name, str(item[1])),
+        ),
+        snapshot_records,
+        min(
+            redirection_census.WALL_SECONDS,
+            max(0.0, scan_deadline - time.monotonic()),
+        ),
+    )
+    redirection_rows = redirection.rows
+    metrics.finish("redirection-census", redirection_started, redirection.work)
+    _check_scan_deadline(scan_deadline)
     rows: list[dict[str, object]] = []
     running_agent_count = 0
     audit_vcs = _AuditGitVcs()
@@ -86984,6 +87354,24 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
         (record.slot_type, _record_slot_directory(config, record))
         for record in current_record_list
     }
+    # Census rows revalidate against the same identities (#3487): a
+    # slot removed during the audit doesn't keep its bytes, and a
+    # late-appearing slot gains no census row.
+    redirection_rows = _revalidate_redirection_rows(
+        redirection_rows,
+        snapshot_records=snapshot_records,
+        current_records=current_records,
+        snapshot_journals=snapshot_journals,
+        current_journals=current_journals,
+        snapshot_seals=snapshot_seals,
+        current_seals=current_seals,
+        snapshot_seal_by_slot=snapshot_seal_by_slot,
+        current_seal_by_slot=current_seal_by_slot,
+        snapshot_seal_errors=snapshot_seal_errors,
+        current_seal_errors=current_seal_error_map,
+        snapshot_on_disk=snapshot_on_disk,
+        current_on_disk=current_on_disk,
+    )
     kept_rows: list[dict[str, object]] = []
     kept_slots: set[str] = set()
     for row in rows:
@@ -87401,6 +87789,8 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
             for slot_type, path in non_slot_entries
         ],
         "quarantined_journals": quarantined_rows,
+        "redirection_output": [row.to_obj() for row in redirection_rows],
+        "redirection_output_gap": redirection.gap,
         "foreign_shards": foreign_notes,
         "metrics": metrics.to_obj(),
     }
@@ -87461,6 +87851,8 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
                 f"age={age} journal={quarantined['journal']}"
             )
         _print_foreign_shard_notes(foreign_notes)
+        for line in redirection_census.human_lines(redirection_rows, redirection.gap):
+            print(line)
         if args.gate:
             print(f"state={gate_state}")
             print(f"summary={summary}")

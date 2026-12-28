@@ -3,8 +3,9 @@
 //! runner, feeding the dispatch-shaped handlers in `imagecmd`.
 //! The handlers stay pure; every host read lives here.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -69,14 +70,21 @@ fn namespace_state_from(
 /// None when neither evidence source can decide.
 pub(crate) fn mount_namespace_state() -> Option<bool> {
     let link = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/mnt")).ok();
-    let own_table = std::fs::read_to_string("/proc/self/mountinfo").ok();
-    let host_table = std::fs::read_to_string("/proc/1/mountinfo").ok();
-    namespace_state_from(
-        link("self"),
-        link("1"),
-        own_table.as_deref(),
-        host_table.as_deref(),
-    )
+    let (own, host) = (link("self"), link("1"));
+    if own.is_some() && host.is_some() {
+        return namespace_state_from(own, host, None, None);
+    }
+    // Tables only when the links couldn't decide, as in Python;
+    // lossy bytes, since a non-UTF-8 mount point mustn't hide the
+    // root ids. These fallback reads are direct in both editions.
+    let table = |path: &str| {
+        std::fs::read(path)
+            .ok()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let own_table = table("/proc/self/mountinfo");
+    let host_table = table("/proc/1/mountinfo");
+    namespace_state_from(own, host, own_table.as_deref(), host_table.as_deref())
 }
 
 pub(crate) fn in_host_mount_namespace() -> bool {
@@ -91,6 +99,11 @@ pub(crate) fn in_host_mount_namespace() -> bool {
 /// correct either way, and the post-bind host readback refuses if
 /// the host table cannot prove the result.
 fn host_namespace_argv(argv: &[String]) -> Vec<String> {
+    // Only a sudo command routes, so a rootid never pays for the
+    // namespace question, as in Python.
+    if !crate::privexec::runs_sudo(argv) {
+        return argv.to_vec();
+    }
     wrap_host_namespace(argv, mount_namespace_state())
 }
 
@@ -112,64 +125,392 @@ fn wrap_host_namespace(argv: &[String], state: Option<bool>) -> Vec<String> {
     wrapped
 }
 
+/// The whole bytes of one finished command (#3487). A nonzero
+/// exit is still `Ok`, with both streams intact subject to their
+/// caps, because each caller decides what nonzero means; a
+/// signalled command gets Python's `-signal` code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BoundedOutput {
+    pub(crate) returncode: i32,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+/// Why a bounded command produced no output (#3487). Callers that
+/// need causes, such as the mount table read, match this rather
+/// than parsing words back; the text runner below maps it to the
+/// shared wording.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BoundedError {
+    Timeout,
+    OverCap { limit: usize },
+    Spawn { program: String, errno: Option<i32> },
+    Io { program: String, errno: Option<i32> },
+    Refused(String),
+}
+
+/// The grace a process group gets after SIGTERM, and the bound on
+/// reaping it once SIGKILL has gone out. Python's
+/// `TERM_GRACE_SECONDS` and `REAP_SECONDS` carry the same numbers.
+const STOP_TERM_GRACE: Duration = Duration::from_secs(5);
+const STOP_REAP_BOUND: Duration = Duration::from_secs(5);
+
+/// Run `argv` exactly, draining both pipes under one deadline
+/// (#3487).
+///
+/// The command runs direct, with no shell and no host-namespace
+/// wrapping, so a caller that wants `systemd-run` builds that argv
+/// itself; the privexec policy still answers here either way. One
+/// deadline starts at entry and spawn spends it too, although
+/// spawn itself can't be interrupted, so a spawn that overruns
+/// meets an expired deadline and goes straight to cleanup. Both
+/// pipes drain in this thread until end of file, the deadline, or
+/// a cap, which means there's no reader to join without a bound
+/// and a descendant holding a pipe can't hang the caller beyond
+/// the deadline plus the bounded cleanup below. A cap stops the
+/// command rather than the reader, and
+/// `None` keeps a stream whole for callers that can't name a cap.
+///
+/// Cleanup on timeout, cap, or I/O failure mirrors Python's
+/// `stop_process_group`: SIGTERM to the group, the full grace,
+/// SIGKILL, the pipes closed, then a bounded reap. That cleanup
+/// spends up to the grace plus the reap bound past the deadline,
+/// because clipping it would reopen the descendant case, and an
+/// escaped descendant still can't hold the caller once the pipes
+/// close. A caller with a budget to keep names shorter bounds
+/// through `run_bounded_bytes_with` or the spec, and reserves
+/// them inside its own allowance; the grace still runs in full.
+/// Python starts a new session where this crate, which
+/// denies unsafe code, starts a new process group with stdin
+/// null, so the child keeps the caller's session.
+pub(crate) fn run_bounded_bytes(
+    argv: &[String],
+    timeout: Duration,
+    stdout_cap: Option<usize>,
+    stderr_cap: Option<usize>,
+) -> std::result::Result<BoundedOutput, BoundedError> {
+    run_bounded_bytes_with(
+        argv,
+        timeout,
+        stdout_cap,
+        stderr_cap,
+        STOP_TERM_GRACE,
+        STOP_REAP_BOUND,
+    )
+}
+
+/// `run_bounded_bytes` with the cleanup bounds named: the census
+/// passes the short bounds it reserved inside a share, and tests
+/// don't sleep out a real grace on a hot host.
+pub(crate) fn run_bounded_bytes_with(
+    argv: &[String],
+    timeout: Duration,
+    stdout_cap: Option<usize>,
+    stderr_cap: Option<usize>,
+    grace: Duration,
+    reap: Duration,
+) -> std::result::Result<BoundedOutput, BoundedError> {
+    let deadline = Instant::now() + timeout;
+    let Some((program, args)) = argv.split_first() else {
+        return Err(BoundedError::Refused(
+            "cannot run an empty command".to_string(),
+        ));
+    };
+    if let Some(refused) = spec_refusal(argv, &|key| std::env::var(key).ok()) {
+        return Err(BoundedError::Refused(refused));
+    }
+    use std::os::unix::process::CommandExt as _;
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = command.spawn().map_err(|error| BoundedError::Spawn {
+        program: program.clone(),
+        errno: error.raw_os_error().filter(|number| *number != 0),
+    })?;
+    use std::os::fd::OwnedFd;
+    let mut pipes: [Option<File>; 2] = [
+        child
+            .stdout
+            .take()
+            .map(|stream| File::from(OwnedFd::from(stream))),
+        child
+            .stderr
+            .take()
+            .map(|stream| File::from(OwnedFd::from(stream))),
+    ];
+    // Nothing here has reaped the leader, so its group ID still
+    // names its group and every failure below may stop that group.
+    let mut setup_error = None;
+    for pipe in pipes.iter().flatten() {
+        let set = rustix::fs::fcntl_getfl(pipe)
+            .and_then(|flags| rustix::fs::fcntl_setfl(pipe, flags | rustix::fs::OFlags::NONBLOCK));
+        if let Err(errno) = set {
+            setup_error = Some(errno);
+            break;
+        }
+    }
+    if let Some(errno) = setup_error {
+        stop_process_group(&mut child, &mut pipes, grace, reap);
+        return Err(BoundedError::Io {
+            program: program.clone(),
+            errno: Some(errno.raw_os_error()).filter(|number| *number != 0),
+        });
+    }
+    let caps = [stdout_cap, stderr_cap];
+    let [stdout, stderr] = match drain_pipes(&mut pipes, caps, deadline, program) {
+        Ok(streams) => streams,
+        Err(error) => {
+            stop_process_group(&mut child, &mut pipes, grace, reap);
+            return Err(error);
+        }
+    };
+    // Both pipes closed, but a command can close its streams and
+    // keep running, so the leader gets whatever deadline is left.
+    loop {
+        // The deadline first: a command that exits during the final
+        // sleep timed out, the way Python's bounded wait judges it.
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            stop_process_group(&mut child, &mut pipes, grace, reap);
+            return Err(BoundedError::Timeout);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                use std::os::unix::process::ExitStatusExt as _;
+                return Ok(BoundedOutput {
+                    returncode: status
+                        .code()
+                        .unwrap_or_else(|| -status.signal().unwrap_or(1)),
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    stop_process_group(&mut child, &mut pipes, grace, reap);
+                    return Err(BoundedError::Timeout);
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            // A failed wait leaves the leader's state unknown, and
+            // its group ID may name somebody else by now, so this
+            // path doesn't signal the group.
+            Err(error) => {
+                return Err(BoundedError::Io {
+                    program: program.clone(),
+                    errno: error.raw_os_error().filter(|number| *number != 0),
+                });
+            }
+        }
+    }
+}
+
+/// Drain both pipes to end of file under `deadline`, stdout first
+/// in each poll round.
+///
+/// The leader isn't waited on here, even when it has plainly
+/// died. Python reads pipes to end of file before it waits, and
+/// only an unreaped leader keeps its process-group ID from being
+/// reused before cleanup signals that group. One bounded read per
+/// ready stream per round keeps a flooding stream from starving
+/// the other pipe, and a cap is checked as its bytes arrive: at
+/// most one byte past it is ever kept.
+fn drain_pipes(
+    pipes: &mut [Option<File>; 2],
+    caps: [Option<usize>; 2],
+    deadline: Instant,
+    program: &str,
+) -> std::result::Result<[Vec<u8>; 2], BoundedError> {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    use std::io::Read as _;
+    let io_error = |errno: Option<i32>| BoundedError::Io {
+        program: program.to_string(),
+        errno,
+    };
+    let mut streams = [Vec::new(), Vec::new()];
+    let mut chunk = vec![0u8; 64 * 1024];
+    while pipes.iter().any(Option::is_some) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(BoundedError::Timeout);
+        }
+        let ready = {
+            let mut indices = Vec::new();
+            let mut fds = Vec::new();
+            for (index, pipe) in pipes.iter().enumerate() {
+                if let Some(pipe) = pipe {
+                    indices.push(index);
+                    fds.push(PollFd::new(pipe, PollFlags::IN));
+                }
+            }
+            let wait = Timespec {
+                tv_sec: remaining.as_secs() as _,
+                tv_nsec: remaining.subsec_nanos() as _,
+            };
+            match poll(&mut fds, Some(&wait)) {
+                Ok(_) => indices
+                    .into_iter()
+                    .zip(fds.iter().map(|fd| fd.revents()))
+                    .collect::<Vec<_>>(),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(errno) => {
+                    return Err(io_error(
+                        Some(errno.raw_os_error()).filter(|number| *number != 0),
+                    ));
+                }
+            }
+        };
+        for (index, revents) in ready {
+            if revents.is_empty() {
+                continue;
+            }
+            if revents.contains(PollFlags::NVAL)
+                || !revents.intersects(PollFlags::IN | PollFlags::HUP)
+            {
+                return Err(io_error(None));
+            }
+            let room = caps[index].map_or(chunk.len(), |cap| {
+                cap.saturating_add(1).saturating_sub(streams[index].len())
+            });
+            let want = room.clamp(1, chunk.len());
+            let outcome = {
+                let Some(pipe) = pipes[index].as_mut() else {
+                    continue;
+                };
+                pipe.read(&mut chunk[..want])
+            };
+            match outcome {
+                Ok(0) => pipes[index] = None,
+                Ok(read) => {
+                    streams[index].extend_from_slice(&chunk[..read]);
+                    if let Some(cap) = caps[index] {
+                        if streams[index].len() > cap {
+                            return Err(BoundedError::OverCap { limit: cap });
+                        }
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => {
+                    return Err(io_error(error.raw_os_error().filter(|number| *number != 0)));
+                }
+            }
+        }
+    }
+    Ok(streams)
+}
+
+/// Terminate, then kill, the group of an unreaped `child`, and
+/// reap it under a bound, mirroring Python's `stop_process_group`.
+///
+/// The grace is waited out in full without asking whether the
+/// leader died, because that question reaps a polite leader and
+/// lets a descendant ignoring SIGTERM survive it. The pipes close
+/// after SIGKILL rather than draining, since the output is
+/// discarded on these paths anyway, and closing them is what
+/// keeps an escaped descendant from holding the caller.
+fn stop_process_group(
+    child: &mut Child,
+    pipes: &mut [Option<File>; 2],
+    grace: Duration,
+    reap: Duration,
+) {
+    let group = rustix::process::Pid::from_child(child);
+    let _ = rustix::process::kill_process_group(group, rustix::process::Signal::TERM);
+    std::thread::sleep(grace);
+    let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    *pipes = [None, None];
+    let deadline = Instant::now() + reap;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+        }
+    }
+}
+
+/// One bounded failure in the words the editions share (#3487),
+/// except the timeout, whose text stays byte for byte what it has
+/// always been: the census rebuilds that string and compares for
+/// equality, unwrapped argv and whole-second truncation included.
+fn bounded_error_text(spec: &CommandSpec, error: BoundedError) -> String {
+    match error {
+        BoundedError::Timeout => format!(
+            "{} exceeded its {}-second bound",
+            spec.argv.join(" "),
+            spec.timeout.as_secs()
+        ),
+        BoundedError::OverCap { limit } => format!("output exceeds {limit} bytes"),
+        BoundedError::Spawn { program, errno } | BoundedError::Io { program, errno } => match errno
+        {
+            Some(number) => format!("cannot run {program} (errno {number})"),
+            None => format!("cannot run {program} (errno unknown)"),
+        },
+        BoundedError::Refused(text) => text,
+    }
+}
+
 impl PrivilegedRunner for SubprocessRunner {
     fn live_host_entries(&self) -> Option<Result<Vec<MountEntry>>> {
         Some(host_mount_entries())
     }
 
     fn run(&self, spec: &CommandSpec) -> Result<RunOutcome> {
-        let argv = host_namespace_argv(&spec.argv);
-        let Some((program, args)) = argv.split_first() else {
-            return Err("cannot run an empty command".to_string());
-        };
         // #2685: every privileged spec (sudo, possibly wrapped) asks the
-        // test-run policy at this, its only exec point.
+        // test-run policy at this, its only exec point. The bytes core
+        // asks again for its direct callers, and a refusal returns
+        // here first, so the canary can't be recorded twice.
         if let Some(refused) = spec_refusal(&spec.argv, &|key| std::env::var(key).ok()) {
             return Err(refused);
         }
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("cannot run {program}: {error}"))?;
-        let deadline = Instant::now() + spec.timeout;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => {
-                    let output = child
-                        .wait_with_output()
-                        .map_err(|error| format!("cannot collect {program}: {error}"))?;
-                    return Ok(RunOutcome {
-                        returncode: output.status.code().unwrap_or(1),
-                        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                    });
-                }
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(format!(
-                            "{} exceeded its {}-second bound",
-                            spec.argv.join(" "),
-                            spec.timeout.as_secs()
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => {
-                    return Err(format!("cannot wait for {program}: {error}"));
-                }
-            }
+        // Host routing reads the mount tables before the core starts
+        // its deadline, as Python's routing does too, so that read
+        // isn't inside the spec's bound.
+        let argv = host_namespace_argv(&spec.argv);
+        let output = match spec.cleanup {
+            Some((grace, reap)) => run_bounded_bytes_with(
+                &argv,
+                spec.timeout,
+                spec.stdout_cap,
+                spec.stderr_cap,
+                grace,
+                reap,
+            ),
+            None => run_bounded_bytes(&argv, spec.timeout, spec.stdout_cap, spec.stderr_cap),
         }
+        .map_err(|error| bounded_error_text(spec, error))?;
+        // Strict in both streams before the exit code is looked at,
+        // so invalid bytes on a failing command are still the UTF-8
+        // error rather than a lossy detail line.
+        let stdout =
+            String::from_utf8(output.stdout).map_err(|_| "output is not UTF-8".to_string())?;
+        let stderr =
+            String::from_utf8(output.stderr).map_err(|_| "output is not UTF-8".to_string())?;
+        Ok(RunOutcome {
+            returncode: output.returncode,
+            stdout,
+            stderr,
+        })
     }
 }
 
 /// `shutil.which` semantics for the fixed tool names the image
-/// plans name (sudo, systemd-run, fusermount), mirroring Python.
-fn which(tool: &str) -> Option<String> {
+/// plans and the census name (sudo, systemd-run, fusermount,
+/// head), mirroring Python.
+pub(crate) fn which(tool: &str) -> Option<String> {
     let path = std::env::var_os("PATH")?;
     use std::os::unix::fs::PermissionsExt as _;
     std::env::split_paths(&path).find_map(|dir| {
@@ -271,8 +612,10 @@ pub(crate) fn host_mount_entries() -> Result<Vec<MountEntry>> {
 /// mounts are private to its namespace, so its markers live here,
 /// never in the host table.
 fn self_mount_entries() -> Vec<MountEntry> {
-    std::fs::read_to_string("/proc/self/mountinfo")
-        .map(|text| parse_mountinfo(&text))
+    // Lossy bytes: invalid UTF-8 anywhere in the table mustn't
+    // read as no box, where Python reads it surrogate-escaped.
+    std::fs::read("/proc/self/mountinfo")
+        .map(|bytes| parse_mountinfo(&String::from_utf8_lossy(&bytes)))
         .unwrap_or_default()
 }
 
@@ -648,48 +991,65 @@ pub(crate) fn image_trim_cli(
     ))
 }
 
+/// Python `spec_directory`: the root launcher's spec directory,
+/// when the runtime directory is named and is a directory. The
+/// spec directory itself isn't checked, because it needn't be
+/// visible as a directory from inside the box that binds it.
+fn spec_directory(runtime: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let runtime = runtime.filter(|value| !value.is_empty())?;
+    let runtime = PathBuf::from(runtime);
+    runtime.is_dir().then(|| runtime.join("wrkslots"))
+}
+
 /// Whether the root launcher's spec directory is a mount point
 /// here (true only in a box), mirroring Python
-/// `_spec_directory_is_mounted`.
-fn spec_directory_is_mounted(entries: &[MountEntry]) -> bool {
-    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
-        return false;
-    };
-    let directory = PathBuf::from(runtime).join("wrkslots");
-    if !directory.is_dir() {
-        return false;
-    }
-    entries.iter().any(|entry| {
-        crate::image_mounts::normalize_absolute(&entry.mount_point)
-            == crate::image_mounts::normalize_absolute(&directory)
+/// `_spec_directory_is_mounted`. The comparison is Python's exact
+/// path equality, which Rust's path equality shares: redundant
+/// separators don't count, and a `..` component isn't resolved
+/// away on either side.
+#[cfg(test)]
+fn spec_directory_is_mounted(entries: &[MountEntry], runtime: Option<std::ffi::OsString>) -> bool {
+    spec_directory(runtime)
+        .is_some_and(|directory| entries.iter().any(|entry| entry.mount_point == directory))
+}
+
+/// Which wrkslots box this process runs in. The environment
+/// settles the usual cases on its own, so this namespace's table
+/// is read only when it doesn't, as in Python.
+pub(crate) fn current_box_kind() -> crate::image_ops::BoxKind {
+    let sandbox = std::env::var("WRKSLOTS_SANDBOX").ok();
+    box_kind_with(sandbox.as_deref(), std::env::var_os("WRKSLOTS_BOX"), || {
+        // The runtime directory first, as in Python: no directory
+        // means no table read.
+        spec_directory(std::env::var_os("XDG_RUNTIME_DIR")).is_some_and(|directory| {
+            self_mount_entries()
+                .iter()
+                .any(|entry| entry.mount_point == directory)
+        })
     })
 }
 
-/// Which wrkslots box this process runs in, from live mount entries.
-pub(crate) fn current_box_kind() -> crate::image_ops::BoxKind {
-    box_kind(&self_mount_entries())
-}
-
-/// Python `box_kind`: which wrkslots box this process runs in.
-fn box_kind(entries: &[MountEntry]) -> crate::image_ops::BoxKind {
+/// Python `box_kind` over the values it reads, with the spec
+/// directory question asked only when the environment hasn't
+/// already answered. Limits-only runs stay in the host namespace,
+/// and an empty `WRKSLOTS_BOX` names no coordinator, because
+/// Python tests its truthiness.
+fn box_kind_with(
+    sandbox: Option<&str>,
+    box_name: Option<std::ffi::OsString>,
+    spec_mounted: impl FnOnce() -> bool,
+) -> crate::image_ops::BoxKind {
     use crate::image_ops::BoxKind;
-    match std::env::var("WRKSLOTS_SANDBOX").ok().as_deref() {
-        Some("cgroup") => BoxKind::None,
-        Some("userns" | "root") => {
-            if std::env::var_os("WRKSLOTS_BOX").is_some() {
-                BoxKind::Coordinator
-            } else {
-                BoxKind::Slot
-            }
-        }
-        _ if spec_directory_is_mounted(entries) => {
-            if std::env::var_os("WRKSLOTS_BOX").is_some() {
-                BoxKind::Coordinator
-            } else {
-                BoxKind::Slot
-            }
-        }
-        _ => BoxKind::None,
+    if sandbox == Some("cgroup") {
+        return BoxKind::None;
+    }
+    if !matches!(sandbox, Some("userns" | "root")) && !spec_mounted() {
+        return BoxKind::None;
+    }
+    if box_name.is_some_and(|name| !name.is_empty()) {
+        BoxKind::Coordinator
+    } else {
+        BoxKind::Slot
     }
 }
 
@@ -815,7 +1175,7 @@ pub(crate) fn image_mount_cli(
     let (control, cfg, selected, tools) = mount_ctx(root, machine)?;
     // Keeps the configuration locks while queueing (#2000): the image operation is provisioned from the configuration's layout and image policy.
     let _locks = crate::hold_write::acquire_mutation_locks(root, machine, &cfg, &selected)?;
-    let kind = box_kind(&self_mount_entries());
+    let kind = current_box_kind();
     let slot_path = image_candidates(&cfg);
     let ctx = crate::imagecmd::MountCtx {
         control: &control,
@@ -1791,5 +2151,399 @@ mod privexec_tests {
         );
         assert_eq!(super::root_mount_id(peer), Some(41));
         assert_eq!(super::root_mount_id(""), None);
+    }
+}
+
+/// The bounded runner's own tests (#3487), against local shells
+/// only: no sudo and nothing live. Bounds are generous on purpose,
+/// since a hot host shouldn't decide them. A shell that must have
+/// started before the deadline gets eight seconds, as Python's
+/// wrapper tests give it, and elapsed checks only separate a
+/// bounded return from a helper sleeping for ten minutes.
+#[cfg(test)]
+mod bounded_runner_tests {
+    use super::*;
+
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    fn shell(script: &str, args: &[&Path]) -> Vec<String> {
+        let mut argv = argv(&["/bin/sh", "-c", script, "sh"]);
+        argv.extend(args.iter().map(|arg| arg.to_string_lossy().into_owned()));
+        argv
+    }
+
+    /// The core with a short grace, so no test sleeps out cleanup.
+    fn bounded(
+        argv: &[String],
+        timeout: Duration,
+        stdout_cap: Option<usize>,
+        stderr_cap: Option<usize>,
+    ) -> std::result::Result<BoundedOutput, BoundedError> {
+        run_bounded_bytes_with(
+            argv,
+            timeout,
+            stdout_cap,
+            stderr_cap,
+            Duration::from_millis(200),
+            Duration::from_secs(10),
+        )
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, Ordering::SeqCst);
+        let directory = std::env::temp_dir().join(format!(
+            "wrkslotsd-runner-{}-{name}-{number}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("scratch");
+        directory
+    }
+
+    fn read_pid(path: &Path) -> i32 {
+        std::fs::read_to_string(path)
+            .expect("pid file")
+            .trim()
+            .parse()
+            .expect("pid")
+    }
+
+    /// Whether `pid` is still the command carrying `token` in its
+    /// argv, so a reused pid or a zombie doesn't count as alive.
+    fn process_alive(pid: i32, token: &str) -> bool {
+        std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmdline| {
+            cmdline
+                .windows(token.len())
+                .any(|window| window == token.as_bytes())
+        })
+    }
+
+    fn kill_process(pid: i32) {
+        if let Some(pid) = rustix::process::Pid::from_raw(pid) {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+    }
+
+    fn assert_stopped(pid: i32, token: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while process_alive(pid, token) {
+            if Instant::now() >= deadline {
+                kill_process(pid);
+                panic!("process {pid} carrying {token} survived cleanup");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The reviewer's deadlock: both streams well past a pipe
+    /// buffer at once. Polling `try_wait` without draining left
+    /// the command blocked on a full pipe until its timeout.
+    #[test]
+    fn large_streams_drain_together_and_come_back_whole() {
+        let script = "head -c 1048576 /dev/zero | tr '\\000' a >&2 & \
+                      head -c 1048576 /dev/zero | tr '\\000' b; wait";
+        let output = bounded(&shell(script, &[]), Duration::from_secs(60), None, None)
+            .expect("large output");
+        assert_eq!(output.returncode, 0);
+        assert_eq!(output.stdout.len(), 1048576);
+        assert_eq!(output.stderr.len(), 1048576);
+        assert!(output.stdout.iter().all(|byte| *byte == b'b'));
+        assert!(output.stderr.iter().all(|byte| *byte == b'a'));
+    }
+
+    #[test]
+    fn nonzero_and_signalled_commands_keep_their_result() {
+        let output = bounded(
+            &shell("printf out; printf err >&2; exit 7", &[]),
+            Duration::from_secs(60),
+            None,
+            None,
+        )
+        .expect("nonzero is Ok");
+        assert_eq!(output.returncode, 7);
+        assert_eq!(output.stdout, b"out");
+        assert_eq!(output.stderr, b"err");
+
+        let signalled = bounded(
+            &shell("kill -TERM $$", &[]),
+            Duration::from_secs(60),
+            None,
+            None,
+        )
+        .expect("signalled");
+        assert_eq!(signalled.returncode, -15);
+
+        // Exactly at each cap is inside it.
+        let script = "head -c 4096 /dev/zero | tr '\\000' a; \
+                      head -c 512 /dev/zero | tr '\\000' b >&2";
+        let exact = bounded(
+            &shell(script, &[]),
+            Duration::from_secs(60),
+            Some(4096),
+            Some(512),
+        )
+        .expect("exact caps");
+        assert_eq!(exact.stdout.len(), 4096);
+        assert_eq!(exact.stderr.len(), 512);
+    }
+
+    /// A descendant that ignores SIGTERM and holds the pipes after
+    /// the leader exits: the caller comes back at the deadline and
+    /// the group cleanup doesn't leave the descendant behind.
+    #[test]
+    fn a_descendant_holding_the_pipes_times_out_and_is_stopped() {
+        let directory = scratch("descendant");
+        let token = directory.to_string_lossy().into_owned();
+        let pid_file = directory.join("pid");
+        let ready = directory.join("ready");
+        let script = "(trap '' TERM; printf ready > \"$2\"; \
+                      while :; do sleep 600; done) & child=$!; \
+                      while [ ! -e \"$2\" ]; do sleep 0.01; done; \
+                      printf %s \"$child\" > \"$1\"; exit 0";
+        let started = Instant::now();
+        let result = bounded(
+            &shell(script, &[&pid_file, &ready]),
+            Duration::from_secs(8),
+            None,
+            None,
+        );
+        assert_eq!(result, Err(BoundedError::Timeout));
+        assert!(started.elapsed() < Duration::from_secs(60));
+        assert_stopped(read_pid(&pid_file), &token);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// An escapee in its own session isn't reachable through the
+    /// group, so this claims the bounded caller rather than a gone
+    /// helper: closing the pipes is what frees it.
+    #[test]
+    fn a_setsid_escapee_cannot_hang_the_caller() {
+        let directory = scratch("setsid");
+        let token = directory.to_string_lossy().into_owned();
+        let pid_file = directory.join("pid");
+        let script = "setsid /bin/sh -c \
+                      'printf %s $$ > \"$1\"; while :; do sleep 600; done' sh \"$1\" & \
+                      while [ ! -s \"$1\" ]; do sleep 0.01; done; exit 0";
+        let started = Instant::now();
+        let result = bounded(
+            &shell(script, &[&pid_file]),
+            Duration::from_secs(8),
+            None,
+            None,
+        );
+        let elapsed = started.elapsed();
+        let pid = read_pid(&pid_file);
+        let escaped = process_alive(pid, &token);
+        kill_process(pid);
+        assert_eq!(result, Err(BoundedError::Timeout));
+        assert!(elapsed < Duration::from_secs(60), "{elapsed:?}");
+        assert!(escaped, "the helper should have left the group");
+        assert_stopped(pid, &token);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A cap stops the command, not merely the reader: the leader
+    /// is gone when the call returns, so it never reaches the
+    /// marker it would write minutes later. Distinct caps name the
+    /// stream that crossed.
+    #[test]
+    fn a_cap_on_either_stream_stops_the_command() {
+        for (name, redirect, limit) in [("stdout-cap", "", 4096), ("stderr-cap", " >&2", 8192)] {
+            let directory = scratch(name);
+            let token = directory.to_string_lossy().into_owned();
+            let pid_file = directory.join("pid");
+            let marker = directory.join("marker");
+            let script = format!(
+                "printf %s $$ > \"$1\"; head -c 100000 /dev/zero | tr '\\000' a{redirect}; \
+                 sleep 600; printf done > \"$2\""
+            );
+            let result = bounded(
+                &shell(&script, &[&pid_file, &marker]),
+                Duration::from_secs(120),
+                Some(4096),
+                Some(8192),
+            );
+            assert_eq!(result, Err(BoundedError::OverCap { limit }), "{name}");
+            assert_stopped(read_pid(&pid_file), &token);
+            assert!(!marker.exists(), "{name} reached its marker");
+            let _ = std::fs::remove_dir_all(&directory);
+        }
+    }
+
+    /// Both pipes can close while the command keeps running, so
+    /// the leader still answers to the same deadline.
+    #[test]
+    fn closing_the_streams_does_not_escape_the_deadline() {
+        let started = Instant::now();
+        let result = bounded(
+            &shell("exec >/dev/null 2>/dev/null; sleep 600", &[]),
+            Duration::from_secs(8),
+            None,
+            None,
+        );
+        assert_eq!(result, Err(BoundedError::Timeout));
+        assert!(started.elapsed() < Duration::from_secs(60));
+    }
+
+    #[test]
+    fn the_text_runner_shares_the_normalized_wording() {
+        for script in ["printf '\\377'", "printf ok; printf '\\377' >&2; exit 3"] {
+            let spec = CommandSpec::new(shell(script, &[]), Duration::from_secs(60));
+            assert_eq!(
+                SubprocessRunner.run(&spec),
+                Err("output is not UTF-8".to_string()),
+                "{script}"
+            );
+        }
+        let missing = CommandSpec::new(
+            argv(&["/nonexistent-wrkslots-3487/program"]),
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            SubprocessRunner.run(&missing),
+            Err("cannot run /nonexistent-wrkslots-3487/program (errno 2)".to_string())
+        );
+        assert_eq!(
+            run_bounded_bytes(&[], Duration::from_secs(1), None, None),
+            Err(BoundedError::Refused(
+                "cannot run an empty command".to_string()
+            ))
+        );
+
+        // The census rebuilds the timeout string and compares for
+        // equality, so the truncation and the unwrapped argv are
+        // the contract here.
+        let spec = CommandSpec::new(
+            argv(&["/bin/sh", "-c", "sleep 600"]),
+            Duration::from_millis(250),
+        );
+        assert_eq!(
+            bounded_error_text(&spec, BoundedError::Timeout),
+            "/bin/sh -c sleep 600 exceeded its 0-second bound"
+        );
+        let longer = CommandSpec::new(spec.argv.clone(), Duration::from_secs(10));
+        assert_eq!(
+            bounded_error_text(&longer, BoundedError::Timeout),
+            "/bin/sh -c sleep 600 exceeded its 10-second bound"
+        );
+        assert_eq!(
+            bounded_error_text(&spec, BoundedError::OverCap { limit: 4096 }),
+            "output exceeds 4096 bytes"
+        );
+        assert_eq!(
+            bounded_error_text(
+                &spec,
+                BoundedError::Io {
+                    program: "head".to_string(),
+                    errno: None,
+                },
+            ),
+            "cannot run head (errno unknown)"
+        );
+        assert_eq!(
+            bounded_error_text(
+                &spec,
+                BoundedError::Spawn {
+                    program: "head".to_string(),
+                    errno: Some(13),
+                },
+            ),
+            "cannot run head (errno 13)"
+        );
+        // A real sub-second allowance times out however far the
+        // shell got, so a hot host can't decide this one either.
+        assert_eq!(
+            bounded(
+                &shell("exec sleep 600", &[]),
+                Duration::from_millis(250),
+                None,
+                None
+            ),
+            Err(BoundedError::Timeout)
+        );
+    }
+
+    fn unasked() -> bool {
+        panic!("the environment already answered");
+    }
+
+    /// Python's truthiness and short circuit, which decide whether
+    /// the census may read the host table at all.
+    #[test]
+    fn box_kind_follows_python_truthiness() {
+        use crate::image_ops::BoxKind;
+        let empty = || Some(std::ffi::OsString::new());
+        let named = || Some(std::ffi::OsString::from("coord"));
+        assert_eq!(
+            box_kind_with(Some("cgroup"), named(), unasked),
+            BoxKind::None
+        );
+        assert_eq!(
+            box_kind_with(Some("userns"), empty(), unasked),
+            BoxKind::Slot
+        );
+        assert_eq!(box_kind_with(Some("userns"), None, unasked), BoxKind::Slot);
+        assert_eq!(
+            box_kind_with(Some("root"), named(), unasked),
+            BoxKind::Coordinator
+        );
+        assert_eq!(box_kind_with(None, empty(), || true), BoxKind::Slot);
+        assert_eq!(box_kind_with(None, named(), || true), BoxKind::Coordinator);
+        assert_eq!(
+            box_kind_with(Some("other"), named(), || false),
+            BoxKind::None
+        );
+        assert_eq!(box_kind_with(None, named(), || false), BoxKind::None);
+    }
+
+    /// The runtime directory must be a directory, the spec
+    /// directory under it isn't checked, and the mount point must
+    /// match exactly rather than after lexical resolution.
+    #[test]
+    fn the_spec_directory_matches_python() {
+        let directory = scratch("spec-directory");
+        let runtime = directory.join("runtime");
+        std::fs::create_dir_all(&runtime).expect("runtime");
+        let file = directory.join("file");
+        std::fs::write(&file, "x").expect("file");
+        let entry = |mount_point: PathBuf| MountEntry {
+            mount_point,
+            fstype: "tmpfs".to_string(),
+            source: "tmpfs".to_string(),
+            device: "0:1".to_string(),
+            root: "/".to_string(),
+            propagation: String::new(),
+            options: "rw".to_string(),
+        };
+
+        assert_eq!(spec_directory(None), None);
+        assert_eq!(spec_directory(Some(std::ffi::OsString::new())), None);
+        assert_eq!(
+            spec_directory(Some(directory.join("missing").into_os_string())),
+            None
+        );
+        assert_eq!(spec_directory(Some(file.into_os_string())), None);
+        // No `wrkslots` child exists, and Python doesn't ask for one.
+        assert_eq!(
+            spec_directory(Some(runtime.clone().into_os_string())),
+            Some(runtime.join("wrkslots"))
+        );
+        assert!(spec_directory_is_mounted(
+            &[entry(runtime.join("wrkslots"))],
+            Some(runtime.clone().into_os_string()),
+        ));
+        assert!(!spec_directory_is_mounted(
+            &[entry(runtime.join("..").join("runtime").join("wrkslots"))],
+            Some(runtime.clone().into_os_string()),
+        ));
+        assert!(!spec_directory_is_mounted(
+            &[],
+            Some(runtime.into_os_string())
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

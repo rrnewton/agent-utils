@@ -697,9 +697,19 @@ def test_f4_qgroup_telemetry_commands_are_bounded(
     seen: list[tuple[list[str], float]] = []
 
     def fake_bounded(
-        command: list[str], *, timeout: float, input: str | None = None
+        command: list[str],
+        *,
+        timeout: float,
+        input: str | None = None,
+        stdout_limit: int | None = None,
+        stderr_limit: int | None = None,
+        term_grace_seconds: float | None = None,
+        reap_seconds: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        del input
+        del input, stdout_limit, stderr_limit
+        # Telemetry isn't a census read, so it names no cleanup bounds
+        # and keeps the runner's mount-work defaults (#3487).
+        assert term_grace_seconds is None and reap_seconds is None
         seen.append((list(command), timeout))
         return subprocess.CompletedProcess(command, 0, "5\n", "")
 

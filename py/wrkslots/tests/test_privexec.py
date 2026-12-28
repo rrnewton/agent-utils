@@ -685,7 +685,7 @@ PY_EXEC_SITES = {
     ("sandbox.py", "check_sudo"),
     ("slotimage.py", "sudo_available"),
     ("supervise.py", "run_command"),
-    ("worktreesimage.py", "_run"),
+    ("worktreesimage.py", "_run_result"),
 }
 #: Python exec points that run whatever argv they are given (a builder's sudo argv among
 #: them): each asks the policy for any argv that runs sudo.
@@ -704,6 +704,7 @@ PY_BUILDERS = {
 PY_NON_EXEC = {
     ("supervise.py", "_op_alive"): "compares a recorded helper's argv forms with /proc",
     ("privexec.py", "runs_sudo"): "the policy's own test of an argv",
+    ("redirection_census.py", "__call__"): "probes the policy with the qgroup argv; worktreesimage._run_result runs it",
 }
 #: Rust functions that run a sudo command: each asks the policy itself.
 RS_EXEC_SITES = {
@@ -721,6 +722,11 @@ RS_BUILDERS = {
     ("worktrees_image.rs", "sudo_argv"): "specs run through the PrivilegedRunner",
     ("validation_exclusion.rs", "root_command"): "passes /usr/bin/sudo to root_command_as",
     ("privexec.rs", "runs_sudo"): "the policy's own test of an argv",
+    ("redirection_census.rs", "read"): "probes the policy first; specs run through SubprocessRunner",
+}
+#: Rust exec points that run whatever argv they are given: each asks the policy.
+RS_EXEC_POINTS = {
+    ("image_dispatch.rs", "run_bounded_bytes_with"),
 }
 _SUDO = {"sudo", "/usr/bin/sudo"}
 
@@ -842,7 +848,10 @@ def _rust_functions(text: str) -> dict[str, str]:
     bodies: dict[str, str] = {}
     for match in re.finditer(r"\bfn (\w+)\b[^{;]*\{", text):
         close = _block_end(text, match.end() - 1)
-        bodies.setdefault(match.group(1), text[match.start() : close + 1])
+        # Same-named functions are judged together, as in Python:
+        # keeping the first body let a census `fn read` holding sudo
+        # hide behind the trait's blanket `fn read` (#3487).
+        bodies[match.group(1)] = bodies.get(match.group(1), "") + text[match.start() : close + 1]
     return bodies
 
 
@@ -868,6 +877,9 @@ def test_every_rust_sudo_site_is_listed_and_every_exec_site_asks_the_policy() ->
         "through crate::privexec and list it here"
     )
     assert not sorted(spawns - RS_EXEC_SITES), f"#2685: unrouted sudo spawn: {spawns}"
+    assert not sorted(set(RS_BUILDERS) - found), "#2685: a listed builder holds no sudo literal now"
+    for file_name, name in sorted(RS_EXEC_POINTS):
+        assert "spec_refusal(" in bodies_by_file[file_name][name], (file_name, name)
     for file_name, name in sorted(RS_EXEC_SITES):
         body = bodies_by_file[file_name][name]
         assert "privexec::refusal" in body or "spec_refusal(" in body, (file_name, name)

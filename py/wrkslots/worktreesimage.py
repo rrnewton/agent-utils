@@ -1776,13 +1776,53 @@ def host_mount_table(
         ) from exc
 
 
-def _run(
+def _check_capped_result(
+    result: subprocess.CompletedProcess[str],
+    stdout_limit: int | None,
+    stderr_limit: int | None,
+) -> None:
+    """Refuse a supervised result over a cap, or not UTF-8, by name.
+
+    The supervised protocol has no cap seam (#3487), so a capped
+    caller checks what came back rather than pretending the bound
+    held while the command ran.  The words are the bounded
+    runner's, since a row mustn't say which route read the command.
+    """
+
+    for text, limit in ((result.stdout, stdout_limit), (result.stderr, stderr_limit)):
+        raw = text.encode("utf-8", "surrogateescape")
+        if limit is not None and len(raw) > limit:
+            raise WorktreesImageError(f"output exceeds {limit} bytes")
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise WorktreesImageError("output is not UTF-8") from None
+
+
+def _run_result(
     argv: list[str],
     *,
     sudo: bool = False,
     timeout: float | None = None,
     stdin: str | None = None,
-) -> subprocess.CompletedProcess[str]:
+    stdout_limit: int | None = None,
+    stderr_limit: int | None = None,
+    term_grace_seconds: float | None = None,
+    reap_seconds: float | None = None,
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """One command's result and routed command line, nonzero included.
+
+    ``_run`` turns a nonzero result into this module's usual refusal.
+    A read-only caller that reports the command's own stderr as a gap
+    instead (the redirection census) needs the result itself, since
+    the refusal text carries the routed command in front of it and
+    parsing that back apart would guess at where the command ends.
+    Output caps and strict UTF-8 (#3487) arrive as this module's
+    error in the runner's exact words, so a status caller that
+    already turns that error into a quiet answer isn't crashed by
+    a command that wrote too much.
+    """
+
     command = (["sudo", "-n"] if sudo else []) + argv
     if sudo and not _in_host_mount_namespace():
         # Mount operations must land in the host namespace: executed
@@ -1825,6 +1865,8 @@ def _run(
             timeout=bound,
             result="delete-timeout" if operation == "delete" else "unmount-timeout",
         )
+        if stdout_limit is not None or stderr_limit is not None:
+            _check_capped_result(result, stdout_limit, stderr_limit)
     elif bound is not None:
         # A bounded command runs in its own session, and a timeout
         # brings the caller back under a bound after killing the
@@ -1836,20 +1878,80 @@ def _run(
         # itself isn't always gone: a transient service's parent is
         # the user manager, and a root command can outlive ``sudo``.
         try:
-            result = slotimage.run_bounded_text(executed, timeout=bound, input=stdin)
+            result = slotimage.run_bounded_text(
+                executed,
+                timeout=bound,
+                input=stdin,
+                stdout_limit=stdout_limit,
+                stderr_limit=stderr_limit,
+                term_grace_seconds=term_grace_seconds,
+                reap_seconds=reap_seconds,
+            )
         except subprocess.TimeoutExpired:
             raise WorktreesImageTimeout(
                 f"{' '.join(command)} timed out after {bound:g}s"
             ) from None
+        except (slotimage.CommandOutputLimit, slotimage.CommandOutputNotUtf8) as exc:
+            raise WorktreesImageError(str(exc)) from None
     else:
         # Only an unprivileged command nobody bounded reaches here,
         # and it keeps the runner it always had.
         result = subprocess.run(
             executed, capture_output=True, text=True, check=False, input=stdin
         )
+    return result, command
+
+
+def _run(
+    argv: list[str],
+    *,
+    sudo: bool = False,
+    timeout: float | None = None,
+    stdin: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    result, command = _run_result(argv, sudo=sudo, timeout=timeout, stdin=stdin)
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
         raise WorktreesImageError(f"{' '.join(command)} failed: {detail}")
+    return result
+
+
+def btrfs_read_command(
+    argv: list[str],
+    *,
+    sudo: bool = False,
+    timeout: float,
+    stdout_limit: int,
+    stderr_limit: int,
+    term_grace_seconds: float | None = None,
+    reap_seconds: float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """One bounded btrfs reading, with a nonzero exit returned, not raised.
+
+    The command takes ``_run``'s routing whole: ``sudo -n`` and the
+    host mount namespace for a privileged reading, the sbin search
+    for an unprivileged one, and the privileged-exec policy either
+    way. A timeout still raises ``WorktreesImageTimeout``, because
+    its helper may outlive the wrapper. Only the exit status belongs
+    to the caller, who is pricing storage and can name a failed
+    reading as a gap in its own row.  The caller names both output
+    caps, and output that isn't UTF-8 refuses in the runner's words.
+    It may also name the cleanup bounds a timeout or cap spends
+    (#3487), which the bounded runner honours; supervised execution
+    keeps its own abandonment discipline either way, since a tainted
+    scope isn't a budget a caller can clip.  Audit doesn't run the
+    census under a scope.
+    """
+
+    result, _command = _run_result(
+        argv,
+        sudo=sudo,
+        timeout=timeout,
+        stdout_limit=stdout_limit,
+        stderr_limit=stderr_limit,
+        term_grace_seconds=term_grace_seconds,
+        reap_seconds=reap_seconds,
+    )
     return result
 
 
@@ -1867,17 +1969,76 @@ def _supervised_operation(argv: Sequence[str]) -> str:
     return "helper"
 
 
+def btrfs_number(text: str) -> int | None:
+    """One number btrfs prints: plain non-negative decimal, in row range.
+
+    The census reads every btrfs field this way in both editions, so
+    a sign, an underscore, a digit from another script, or a
+    magnitude no 64-bit row holds is a line that didn't parse rather
+    than a number one language's parser happened to accept.
+    """
+
+    if not text or not text.isascii() or not text.isdigit():
+        return None
+    # Judge the significant digits rather than the width, since a
+    # long field of leading zeros still names a small number.
+    significant = text.lstrip("0") or "0"
+    if len(significant) > 19:
+        return None
+    value = int(significant)
+    return value if value <= _I64_MAX else None
+
+
+def _qgroup_rows(text: str) -> dict[str, tuple[str, ...]]:
+    """Raw ``qgroup show`` data fields by qgroup id, first line winning.
+
+    The one place that knows the columns: ``0/256 <rfer> <excl> ...``,
+    with a header whose fields aren't numbers. A line needs at least
+    an id and a referenced field to count as a row at all, which is
+    the shape ``_parse_qgroup_referenced`` has always accepted.
+    Fields split on ASCII whitespace alone (#3487), since the
+    languages' own splitting doesn't agree about control bytes
+    such as ``\\x1c`` and a qgroup table must price the same either way.
+    """
+
+    rows: dict[str, tuple[str, ...]] = {}
+    for line in text.split("\n"):
+        fields = [field for field in re.split(r"[ \t\r\v\f]+", line) if field]
+        if len(fields) >= 2 and fields[0] not in rows:
+            rows[fields[0]] = tuple(fields)
+    return rows
+
+
 def _parse_qgroup_referenced(text: str, qgroupid: str) -> int | None:
     """Referenced bytes for one qgroup from raw ``qgroup show`` output."""
 
-    for line in text.splitlines():
-        fields = line.split()
-        if len(fields) >= 2 and fields[0] == qgroupid:
-            try:
-                return int(fields[1])
-            except ValueError:
-                return None
-    return None
+    row = _qgroup_rows(text).get(qgroupid)
+    if row is None:
+        return None
+    try:
+        return int(row[1])
+    except ValueError:
+        return None
+
+
+def parse_qgroup_show(text: str) -> dict[str, tuple[int, int]]:
+    """Referenced and exclusive bytes by qgroup id from ``qgroup show -re``.
+
+    A row with no exclusive field, or with a field that isn't a
+    plain btrfs number, isn't in the answer: its caller names the
+    qgroup as missing rather than pricing half of it. The first line
+    for an id wins even when it's the malformed one, since a repeated
+    id means the table can't be trusted to price that subvolume.
+    """
+
+    answer: dict[str, tuple[int, int]] = {}
+    for qgroupid, row in _qgroup_rows(text).items():
+        if len(row) < 3:
+            continue
+        referenced, exclusive = btrfs_number(row[1]), btrfs_number(row[2])
+        if referenced is not None and exclusive is not None:
+            answer[qgroupid] = (referenced, exclusive)
+    return answer
 
 
 def qgroup_referenced_bytes(

@@ -34161,7 +34161,7 @@ def test_repair_updates_the_pre_packaging_control_symlink(tmp_path: Path) -> Non
         check=False,
     )
     assert old_command.returncode == 0, old_command.stderr
-    assert old_command.stdout.startswith("wrkslots 0.31.0\ncommit ")
+    assert old_command.stdout.startswith("wrkslots 0.32.0\ncommit ")
 
     repaired = _repair(project)
 
@@ -40960,6 +40960,7 @@ def test_audit_reports_deletable_blocked_held_and_the_leak_invariant(
         "registry",
         "liveness",
         "process-census",
+        "redirection-census",
         "cache-planning",
         "cache-census",
         "registered-rows",

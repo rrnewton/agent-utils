@@ -16,15 +16,51 @@ use std::time::Duration;
 use crate::image_record::ImageRecord;
 
 /// One external command to run, with its timeout.
+///
+/// The output caps are opt-in (#3487): a caller that knows how
+/// much output it can use passes caps and the runner stops the
+/// command past them, while generic callers keep whole streams.
+/// A default cap would quietly refuse a verbose `e2fsck`, a long
+/// `git worktree list`, or a status probe reading a whole table.
+/// The cleanup bounds are opt-in the same way: mount work keeps
+/// the runner's five-second grace and reap, while a read-only
+/// command spending a fair share of a census wall names bounds
+/// short enough to reserve inside that share.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CommandSpec {
     pub(crate) argv: Vec<String>,
     pub(crate) timeout: Duration,
+    pub(crate) stdout_cap: Option<usize>,
+    pub(crate) stderr_cap: Option<usize>,
+    /// (SIGTERM grace, reap bound) past the deadline, when the
+    /// caller budgeted its own cleanup.
+    pub(crate) cleanup: Option<(Duration, Duration)>,
 }
 
 impl CommandSpec {
     pub(crate) fn new(argv: Vec<String>, timeout: Duration) -> Self {
-        Self { argv, timeout }
+        Self {
+            argv,
+            timeout,
+            stdout_cap: None,
+            stderr_cap: None,
+            cleanup: None,
+        }
+    }
+
+    /// The same spec with byte caps on each stream (#3487).
+    pub(crate) fn with_output_caps(mut self, stdout: usize, stderr: usize) -> Self {
+        self.stdout_cap = Some(stdout);
+        self.stderr_cap = Some(stderr);
+        self
+    }
+
+    /// The same spec with the cleanup a timeout or cap may spend
+    /// named by the caller (#3487), as (SIGTERM grace, reap bound).
+    /// The runner's defaults stand where nobody names one.
+    pub(crate) fn with_cleanup(mut self, grace: Duration, reap: Duration) -> Self {
+        self.cleanup = Some((grace, reap));
+        self
     }
 }
 
@@ -96,6 +132,26 @@ pub(crate) enum BoxKind {
 
 pub(crate) const SLOT_BOX_REFUSAL: &str = "slot images cannot be mounted, unmounted, converted, or removed from inside a slot's box (its mounts are private to it); run this outside the box, or from a coordinator box (`wrkslots box`)";
 
+/// `argv` as a transient service of the user's systemd manager,
+/// mirroring Python `_user_manager_argv`. A caller that needs the
+/// host namespace but none of the image tools, such as the census
+/// reading the host mount table (#3487), builds the exact form
+/// here rather than growing a second copy of it.
+pub(crate) fn user_manager_argv(systemd_run: &str, argv: &[String]) -> Vec<String> {
+    let mut routed = vec![
+        systemd_run.to_string(),
+        "--user".to_string(),
+        "--quiet".to_string(),
+        "--collect".to_string(),
+        "--wait".to_string(),
+        "--pipe".to_string(),
+        "--service-type=exec".to_string(),
+        "--".to_string(),
+    ];
+    routed.extend(argv.iter().cloned());
+    routed
+}
+
 /// Route `argv` to the host namespace, mirroring Python
 /// `_via_user_manager` + `_host_argv`: plain outside a box, through
 /// `systemd-run --user` from a coordinator box whose anchor is
@@ -119,18 +175,7 @@ pub(crate) fn host_argv(
                         .to_string(),
                 );
             };
-            let mut routed = vec![
-                systemd_run.clone(),
-                "--user".to_string(),
-                "--quiet".to_string(),
-                "--collect".to_string(),
-                "--wait".to_string(),
-                "--pipe".to_string(),
-                "--service-type=exec".to_string(),
-                "--".to_string(),
-            ];
-            routed.extend(argv.iter().cloned());
-            Ok(routed)
+            Ok(user_manager_argv(systemd_run, argv))
         }
     }
 }
@@ -249,11 +294,11 @@ pub(crate) fn grow_plan(
     };
     specs
         .into_iter()
-        .map(|spec| {
-            Ok(CommandSpec::new(
-                host_argv(tools, &spec.argv, kind, true)?,
-                spec.timeout,
-            ))
+        .map(|mut spec| {
+            // Replace the argv in place, so routing can't drop a
+            // timeout or an output cap a spec already carries.
+            spec.argv = host_argv(tools, &spec.argv, kind, true)?;
+            Ok(spec)
         })
         .collect()
 }
@@ -533,6 +578,56 @@ mod tests {
         assert!(routed.contains(&"--service-type=exec".to_string()));
         assert_eq!(routed.last().map(String::as_str), Some("x"));
         assert!(host_argv(&tools, &["x".to_string()], BoxKind::Slot, true).is_err());
+    }
+
+    /// #3487: caps are opt-in, and the census builds Python's exact
+    /// user-manager form without the image tool paths.
+    #[test]
+    fn caps_are_opt_in_and_the_user_manager_form_is_shared() {
+        let plain = CommandSpec::new(vec!["x".to_string()], Duration::from_secs(3));
+        assert_eq!((plain.stdout_cap, plain.stderr_cap), (None, None));
+        // Mount work keeps the runner's cleanup defaults; only a
+        // caller that budgeted its own names shorter bounds.
+        assert_eq!(plain.cleanup, None);
+        let cleaned = plain
+            .clone()
+            .with_cleanup(Duration::from_millis(50), Duration::from_millis(50));
+        assert_eq!(
+            cleaned.cleanup,
+            Some((Duration::from_millis(50), Duration::from_millis(50)))
+        );
+        let capped = plain.with_output_caps(4096, 512);
+        assert_eq!(
+            (capped.stdout_cap, capped.stderr_cap),
+            (Some(4096), Some(512))
+        );
+        assert_eq!(capped.argv, ["x"]);
+        assert_eq!(capped.timeout, Duration::from_secs(3));
+
+        let tools = tools();
+        let routed = user_manager_argv(
+            "/usr/bin/systemd-run",
+            &["head".to_string(), "-c".to_string()],
+        );
+        assert_eq!(
+            routed,
+            [
+                "/usr/bin/systemd-run",
+                "--user",
+                "--quiet",
+                "--collect",
+                "--wait",
+                "--pipe",
+                "--service-type=exec",
+                "--",
+                "head",
+                "-c",
+            ]
+        );
+        assert_eq!(
+            host_argv(&tools, &["x".to_string()], BoxKind::Coordinator, true).expect("routed"),
+            user_manager_argv("/usr/bin/systemd-run", &["x".to_string()])
+        );
     }
 
     #[test]

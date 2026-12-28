@@ -641,7 +641,7 @@ fn judge_planned_candidate(
 /// six significant digits, fixed notation from 1e-4 up to (but
 /// not including) 1e6, scientific outside, exponent signed and
 /// at least two digits.
-fn fmt_g(value: f64) -> String {
+pub(crate) fn fmt_g(value: f64) -> String {
     if value == 0.0 {
         return "0".to_string();
     }
@@ -8484,6 +8484,422 @@ fn sorted_audit_dirs<'a>(dirs: impl Iterator<Item = &'a AuditDir>) -> Vec<AuditD
     dirs
 }
 
+/// The ACTIVE file's own record digests for the local shard. Audit's
+/// record maps replay the event log where it derives the machine,
+/// and a replayed record can differ from its file form without
+/// anything changing, so the census publishes the file digest
+/// Python's snapshot takes and revalidation compares the same form.
+fn active_census_identities(
+    root: Option<&Path>,
+    machines: &[String],
+) -> BTreeMap<(String, String, i64), String> {
+    // Every machine the audit read, as Python's snapshot holds them:
+    // an unclaimed mount follows the audit's any-identity rule, and
+    // a foreign file change counts under --all-machines.
+    let mut answer = BTreeMap::new();
+    for machine in machines {
+        let Ok((active, _order)) =
+            crate::active_state::parse_state_ordered_unguarded(root, Some(machine))
+        else {
+            continue;
+        };
+        for record in active
+            .get("slots")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let key = (
+                record
+                    .get("machine")
+                    .and_then(Value::as_str)
+                    .unwrap_or(machine)
+                    .to_string(),
+                record
+                    .get("slot")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                record
+                    .get("generation")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            );
+            if let Ok(digest) = record_digest(record) {
+                answer.insert(key, digest);
+            }
+        }
+    }
+    answer
+}
+
+/// The report-only redirection-output census (#3487
+/// antlir-output-routing), from the snapshot audit already took: the
+/// local shard's records and the on-disk directories no local record
+/// claims. A foreign record's slot directory is a local path it
+/// doesn't own, so `--all-machines` neither widens the census nor
+/// lets a foreign record hide a local directory. The host mount
+/// table is read only when something could produce a row, under the
+/// census wall, and the rows change no verdict. Rust audit has no
+/// scan timeout or metrics phase, so nothing here clips the wall to
+/// one; that's a pre-existing parity gap this slice doesn't widen.
+fn redirection_output_rows(
+    cfg: &Cfg,
+    records: &[Value],
+    on_disk: &BTreeSet<AuditDir>,
+    active: &BTreeMap<(String, String, i64), String>,
+) -> crate::redirection_census::CensusResult {
+    use crate::redirection_census::{
+        CensusInputs, CensusRecord, CensusResult, ProductionBtrfsReader,
+    };
+    // A slot box censuses nothing, before any table read, walk, or
+    // command: its mounts are private to it.
+    let kind = crate::image_dispatch::current_box_kind();
+    if kind == crate::image_ops::BoxKind::Slot {
+        return CensusResult::unavailable(crate::redirection_census::SLOT_BOX_GAP.to_string());
+    }
+    let local: Vec<&Value> = records
+        .iter()
+        .filter(|record| {
+            record.get("machine").and_then(Value::as_str) == Some(cfg.machine.as_str())
+        })
+        .collect();
+    let census_records: Vec<CensusRecord> = local
+        .iter()
+        .filter_map(|record| {
+            let slot = record
+                .get("slot")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let slot_type = record
+                .get("slot_type")
+                .and_then(Value::as_str)
+                .unwrap_or("agent")
+                .to_string();
+            // `registered_audit_dirs` already refused by name any
+            // record whose slot directory won't derive.
+            let slot_path =
+                crate::active_state::record_value_slot_directory(cfg, &slot, &slot_type, record)
+                    .ok()?;
+            // Every checkout whatever its VCS, through the helper
+            // that doesn't inspect storage: a checkout behind a link
+            // still claims its targets, and a stored path that won't
+            // even spell drops that checkout while the slot row
+            // refuses by name. Eden checkouts stay separate, and a
+            // legacy in-slot Eden row adds `<slot>/checkout`.
+            let mut known_checkouts: Vec<PathBuf> = Vec::new();
+            let mut eden_checkouts: Vec<PathBuf> = Vec::new();
+            for checkout in record
+                .get("checkouts")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+            {
+                let Ok(path) = crate::active_state::stored_path_reference(
+                    cfg,
+                    checkout
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    "checkout path",
+                ) else {
+                    continue;
+                };
+                if checkout.get("vcs").and_then(Value::as_str) == Some("eden") {
+                    eden_checkouts.push(path.clone());
+                }
+                if !known_checkouts.contains(&path) {
+                    known_checkouts.push(path);
+                }
+            }
+            if record
+                .get("checkouts")
+                .and_then(Value::as_array)
+                .is_some_and(|checkouts| {
+                    checkouts
+                        .iter()
+                        .any(|checkout| checkout.get("vcs").and_then(Value::as_str) == Some("eden"))
+                })
+            {
+                let legacy = slot_path.join("checkout");
+                if !known_checkouts.contains(&legacy) {
+                    known_checkouts.push(legacy);
+                }
+            }
+            let generation = record
+                .get("generation")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let record_key = (cfg.machine.clone(), slot.clone(), generation);
+            // Removal derives the buck-out root from the slot
+            // directory's name, so the census does too.
+            let buck_out_root = slot_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .and_then(|name| cfg.slot_buck_out_root(&name));
+            Some(CensusRecord {
+                buck_out_root,
+                known_checkouts,
+                eden_checkouts,
+                generation: Some(generation),
+                record_sha256: active.get(&record_key).cloned(),
+                record_key,
+                slot,
+                machine: cfg.machine.clone(),
+                slot_type,
+                slot_path,
+            })
+        })
+        .collect();
+    // A census-only registered set: the audit-wide one holds every
+    // shard under `--all-machines`, and a foreign record must not
+    // hide the local directory its slot name derives.
+    let local_owned: Vec<Value> = local.iter().map(|record| (*record).clone()).collect();
+    let registered = registered_audit_dirs(cfg, &local_owned).unwrap_or_default();
+    let unregistered = sorted_audit_dirs(on_disk.difference(&registered));
+    let eden_mount_root = crate::active_state::eden_mount_root(cfg);
+    // The wall starts before the table, so the table spends census
+    // wall like the walk and the commands do.
+    let started = std::time::Instant::now();
+    let mounts = if crate::redirection_census::mounts_needed(
+        &census_records,
+        &unregistered,
+        &eden_mount_root,
+    ) {
+        crate::redirection_census::read_host_mount_table(
+            kind,
+            crate::redirection_census::WALL_SECONDS - started.elapsed().as_secs_f64(),
+        )
+    } else {
+        Ok(Vec::new())
+    };
+    let reader = ProductionBtrfsReader::new();
+    let result = crate::redirection_census::census(&CensusInputs {
+        records: &census_records,
+        unregistered: &unregistered,
+        eden_mount_root: &eden_mount_root,
+        mounts: &mounts,
+        reader: &reader,
+        // A btrfs subvolume root is inode 256; the core asks only on
+        // a btrfs pool.
+        is_subvolume: &|_path, inode| inode == 256,
+        by_uuid: Path::new("/dev/disk/by-uuid"),
+        work_limit: crate::redirection_census::WORK_LIMIT,
+        wall_seconds: crate::redirection_census::WALL_SECONDS,
+        sysfs_root: Path::new("/sys/fs/btrfs"),
+        // A coordinator box is never the host namespace; outside a
+        // box the existing predicate has to prove it.
+        host_namespace: kind == crate::image_ops::BoxKind::None
+            && mounts.as_ref().is_ok_and(|mounts| !mounts.is_empty())
+            && crate::image_dispatch::in_host_mount_namespace(),
+        started: 0.0,
+        clock: &move || started.elapsed().as_secs_f64(),
+        utc_clock: &crate::ensure_states::utc_now,
+    });
+    result
+}
+
+/// The snapshot identities a census row is revalidated against: the
+/// audit's own maps, plus the ACTIVE file's digests. Both sides of
+/// the comparison build one, so the rule below is the audit's row
+/// rule rather than a second one invented for redirections.
+struct CensusIdentities<'a> {
+    records: &'a BTreeMap<(String, String, i64), Value>,
+    active: &'a BTreeMap<(String, String, i64), String>,
+    journals: &'a BTreeMap<String, (String, String, Value)>,
+    seals: &'a BTreeMap<(String, String, i64), PathBuf>,
+    seal_by_slot: &'a BTreeMap<(String, String), (i64, PathBuf)>,
+    seal_errors: &'a BTreeMap<(Option<String>, String), String>,
+    on_disk: &'a BTreeSet<AuditDir>,
+}
+
+/// Mark census rows whose registry moved under the audit. A provable
+/// or inferred row follows its record, journal, and seal, plus a
+/// bounded reread of its redirection record; a directory row goes
+/// stale when its directory left the on-disk set or its record
+/// digest changed; an unclaimed mount row stays current only when
+/// every snapshot identity still matches. The census describes the
+/// original snapshot, so late-appearing slots gain no census rows.
+fn revalidate_redirection_rows(
+    rows: &mut [crate::redirection_census::CensusRow],
+    snapshot: &CensusIdentities,
+    current: &CensusIdentities,
+) {
+    let anything_changed = snapshot.records != current.records
+        || snapshot.active != current.active
+        || snapshot.journals != current.journals
+        || snapshot.seals != current.seals
+        || snapshot.seal_errors != current.seal_errors
+        || snapshot.on_disk != current.on_disk;
+    for row in rows {
+        let provenance = &row.provenance;
+        let digest_changed = provenance.redirection_record.as_ref().is_some_and(|path| {
+            crate::redirection_census::redirection_record_sha256(path)
+                != provenance.redirection_record_sha256
+        });
+        let stale = if let Some(key) = &provenance.record_key {
+            snapshot.records.get(key) != current.records.get(key)
+                || snapshot.active.get(key) != current.active.get(key)
+                || snapshot.journals.get(&key.1) != current.journals.get(&key.1)
+                || snapshot.seal_by_slot.get(&(key.0.clone(), key.1.clone()))
+                    != current.seal_by_slot.get(&(key.0.clone(), key.1.clone()))
+                || digest_changed
+        } else if let Some(directory) = &provenance.origin_directory {
+            !current.on_disk.contains(directory) || digest_changed
+        } else {
+            anything_changed
+        };
+        if stale {
+            row.mark_stale();
+        }
+    }
+}
+
+#[cfg(test)]
+mod redirection_revalidation_tests {
+    use super::*;
+    use crate::redirection_census::{CensusRow, Provenance};
+
+    /// Owned maps one side of the comparison can borrow.
+    #[derive(Default, Clone)]
+    struct Maps {
+        records: BTreeMap<(String, String, i64), Value>,
+        active: BTreeMap<(String, String, i64), String>,
+        journals: BTreeMap<String, (String, String, Value)>,
+        seals: BTreeMap<(String, String, i64), PathBuf>,
+        seal_by_slot: BTreeMap<(String, String), (i64, PathBuf)>,
+        seal_errors: BTreeMap<(Option<String>, String), String>,
+        on_disk: BTreeSet<AuditDir>,
+    }
+
+    impl Maps {
+        fn identities(&self) -> CensusIdentities<'_> {
+            CensusIdentities {
+                records: &self.records,
+                active: &self.active,
+                journals: &self.journals,
+                seals: &self.seals,
+                seal_by_slot: &self.seal_by_slot,
+                seal_errors: &self.seal_errors,
+                on_disk: &self.on_disk,
+            }
+        }
+    }
+
+    fn row(provenance: Provenance) -> CensusRow {
+        CensusRow {
+            json: json!({
+                "classification": "provable",
+                "measured_at": "2026-12-28T12:00:00+00:00",
+                "ordinary_allocated_bytes": 4096,
+                "subvolumes": [{"path": "/x", "root_id": 256}],
+                "subvolume_list_complete": true,
+                "gaps": [],
+            }),
+            provenance,
+        }
+    }
+
+    #[test]
+    fn stale_rows_lose_bytes_and_unchanged_rows_keep_them() {
+        let base = std::env::temp_dir().join(format!(
+            "wrkslots-redirection-revalidation-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let record_file = base.join("wrkslots-redirections.json");
+        std::fs::write(&record_file, "{\"schema\": 1, \"redirections\": {}}").unwrap();
+        let digest = crate::redirection_census::redirection_record_sha256(&record_file);
+        assert!(digest.is_some());
+        let key = ("node-a".to_string(), "eden-a".to_string(), 7);
+        let directory = (
+            "agent".to_string(),
+            "orphan".to_string(),
+            base.join("orphan"),
+        );
+        let mut snapshot = Maps::default();
+        snapshot
+            .records
+            .insert(key.clone(), json!({"slot": "eden-a"}));
+        snapshot.active.insert(key.clone(), "digest-a".to_string());
+        snapshot.on_disk.insert(directory.clone());
+        let rows = || {
+            vec![
+                row(Provenance {
+                    record_key: Some(key.clone()),
+                    redirection_record: Some(record_file.clone()),
+                    redirection_record_sha256: digest.clone(),
+                    ..Provenance::default()
+                }),
+                row(Provenance {
+                    origin_directory: Some(directory.clone()),
+                    redirection_record: Some(record_file.clone()),
+                    redirection_record_sha256: digest.clone(),
+                    ..Provenance::default()
+                }),
+                // An unclaimed mount row claims no identity of its own.
+                row(Provenance::default()),
+            ]
+        };
+        let gap = "registry changed during audit; this row was measured against a stale snapshot";
+        let check = |rows: &[CensusRow], stale: [bool; 3]| {
+            for (row, stale) in rows.iter().zip(stale) {
+                if stale {
+                    assert_eq!(row.json["ordinary_allocated_bytes"], Value::Null);
+                    assert_eq!(row.json["subvolumes"], json!([]));
+                    assert_eq!(row.json["subvolume_list_complete"], Value::Null);
+                    assert_eq!(row.json["gaps"], json!([gap]));
+                    // Identity and the measurement's time stand.
+                    assert_eq!(row.json["measured_at"], "2026-12-28T12:00:00+00:00");
+                } else {
+                    assert_eq!(row.json["ordinary_allocated_bytes"], 4096);
+                    assert_eq!(row.json["gaps"], json!([]));
+                }
+            }
+        };
+        // Nothing moved: every row keeps its bytes.
+        let mut kept = rows();
+        revalidate_redirection_rows(&mut kept, &snapshot.identities(), &snapshot.identities());
+        check(&kept, [false, false, false]);
+        // The slot was removed: its rows go stale, the directory row
+        // doesn't, and the unclaimed mount follows any identity.
+        let mut current = snapshot.clone();
+        current.records.clear();
+        current.active.clear();
+        let mut kept = rows();
+        revalidate_redirection_rows(&mut kept, &snapshot.identities(), &current.identities());
+        check(&kept, [true, false, true]);
+        // A journal for another slot touches only the mount row.
+        let mut current = snapshot.clone();
+        current.journals.insert(
+            "other".to_string(),
+            ("node-a".to_string(), "create".to_string(), json!({})),
+        );
+        let mut kept = rows();
+        revalidate_redirection_rows(&mut kept, &snapshot.identities(), &current.identities());
+        check(&kept, [false, false, true]);
+        // The directory left the on-disk set.
+        let mut current = snapshot.clone();
+        current.on_disk.clear();
+        let mut kept = rows();
+        revalidate_redirection_rows(&mut kept, &snapshot.identities(), &current.identities());
+        check(&kept, [false, true, true]);
+        // The redirection record itself changed under both rows that
+        // read it, however still the registry stood.
+        std::fs::write(
+            &record_file,
+            "{\"schema\": 1, \"redirections\": {\"x\": {}}}",
+        )
+        .unwrap();
+        let mut kept = rows();
+        revalidate_redirection_rows(&mut kept, &snapshot.identities(), &snapshot.identities());
+        check(&kept, [true, true, false]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
 pub(crate) fn parse_audit(
     root: Option<&Path>,
     machine_override: Option<&str>,
@@ -8583,6 +8999,10 @@ pub(crate) fn parse_audit(
     // Per-record snapshot identities for the stale-snapshot
     // revalidation below: a later change invalidates only the row
     // whose own identity changed, appeared, or disappeared.
+    // The census's ACTIVE digests join the snapshot here, not at
+    // census time: a file that moves between the records and the
+    // census must not lend its newer digest to older records.
+    let snapshot_active = active_census_identities(root, &read_machines);
     let snapshot_records: BTreeMap<(String, String, i64), Value> = records
         .iter()
         .map(|record| {
@@ -8725,6 +9145,13 @@ pub(crate) fn parse_audit(
         .map(|(slot, journal)| (slot.clone(), journal.clone()))
         .collect();
     let snapshot_on_disk: BTreeSet<AuditDir> = on_disk.clone();
+    // The redirection census measures the snapshot this audit just
+    // took, before cache planning, so a registry or on-disk change
+    // during it is one the stale-snapshot revalidation below still
+    // sees. It's report only either way, and the verdicts never read
+    // its rows.
+    let mut redirection_output =
+        redirection_output_rows(&cfg, &records, &snapshot_on_disk, &snapshot_active);
     let validation_paths: Vec<PathBuf> = records
         .iter()
         .filter(|record| record.get("slot_type").and_then(Value::as_str) == Some("validate"))
@@ -9322,6 +9749,34 @@ pub(crate) fn parse_audit(
         .collect();
     let (current_on_disk, _current_non_slot) = audit_slot_root_listing(&cfg)?;
     let current_registered = registered_audit_dirs(&cfg, &current_records_list)?;
+    // The redirection census revalidates per row against the same
+    // snapshot, so a slot removed during the audit doesn't keep its
+    // bytes in the payload. Late-appearing slots gain no census rows
+    // below: the census describes the original snapshot.
+    {
+        let current_active = active_census_identities(root, &read_machines);
+        revalidate_redirection_rows(
+            &mut redirection_output.rows,
+            &CensusIdentities {
+                records: &snapshot_records,
+                active: &snapshot_active,
+                journals: &snapshot_journals,
+                seals: &snapshot_seals,
+                seal_by_slot: &snapshot_seal_by_slot,
+                seal_errors: &snapshot_seal_errors,
+                on_disk: &snapshot_on_disk,
+            },
+            &CensusIdentities {
+                records: &current_records,
+                active: &current_active,
+                journals: &current_journals,
+                seals: &current_seals,
+                seal_by_slot: &current_seal_by_slot,
+                seal_errors: &current_seal_error_map,
+                on_disk: &current_on_disk,
+            },
+        );
+    }
     let mark_unknown = |row: &mut Value| {
         if let Some(object) = row.as_object_mut() {
             object.insert("verdict".to_string(), Value::String("UNKNOWN".to_string()));
@@ -9793,6 +10248,8 @@ pub(crate) fn parse_audit(
         "remote_refs_refreshed": false,
         "disk": disk,
         "slots": rows,
+        "redirection_output": redirection_output.rows.iter().map(|row| row.json.clone()).collect::<Vec<_>>(),
+        "redirection_output_gap": redirection_output.gap,
         "non_slot_entries": non_slot_entries
             .iter()
             .map(|(slot_type, path)| {
@@ -10030,6 +10487,17 @@ pub(crate) fn audit_cli(
     }
     if let Some(notes) = payload.get("foreign_shards").and_then(Value::as_array) {
         out.push_str(&crate::global_state::foreign_shard_note_lines(notes));
+    }
+    // After the foreign-shard notes and before the gate state, so
+    // the action line stays the last word in both editions.
+    if let Some(rows) = payload.get("redirection_output").and_then(Value::as_array) {
+        let gap = payload
+            .get("redirection_output_gap")
+            .and_then(Value::as_str);
+        for line in crate::redirection_census::human_lines(rows, gap) {
+            out.push_str(&line);
+            out.push('\n');
+        }
     }
     if gate {
         out.push_str(&format!("state={}\n", text("state")));

@@ -496,6 +496,118 @@ unregistered slot. Audit lists each one once instead: JSON `non_slot_entries` (`
 `name`, `path`, and `bytes`, allocated bytes without following symlinks or crossing devices, or
 null past 100000 entries), and in text a section headed `non-slot entries in the slots root`.
 
+Audit also prices Eden redirection output, and it only reports what it finds (#3487
+antlir-output-routing). The JSON payload always carries `redirection_output` beside
+`redirection_output_gap`, and the text form prints a `redirection output` section when rows exist or
+the gap on its own line. Verdicts, gate state and exit codes don't change, because a census can't
+grant removal authority. The census is generic: it covers every recorded redirection except
+`buck-out`, which `clean-caches` already reaches, so a build tool's layer directory is a configured
+instance rather than a name in the code. A slot box censuses nothing, since its mounts are private
+to it; it publishes no rows and a gap that says to run audit outside the box or from a coordinator
+box. The same top-level shape covers a needed host mount table that can't be read or parsed, because
+partial rows from no table would imply searches that never ran, and a census that couldn't use
+mounts doesn't read the table at all. Mounts otherwise come from the host
+table, and only the mounts path lookup reaches count, judged by parent ids so a fresh mount above an
+older one hides it rather than pricing a target on storage nobody can see.
+
+Rows keep what the evidence proves apart from what it only suggests. Ownership comes from the slot
+record plus `.eden-state/wrkslots-redirections.json` and the roots removal itself proves: a provable
+target is a real directory strictly below the slot or its buck-out root, with no `..` component and
+no symlink component below that root, so cargo, the build-cache root and the roots themselves stay
+outside, and a record with no surviving Eden checkout still censuses its recorded targets. Whether
+the redirection is still live is a separate fact in `derived_state` (`live`, `absent`, `mismatch`,
+`unchecked`, or null where there's nothing to judge), and it never gates bytes, since a bind that's
+gone after a reboot doesn't erase output the record proves the slot owns. The census judges a bind
+from the host table alone and never stats its derived path; it judges a symlink locally only in the
+proven host namespace, and a link at or under a known checkout or a fuse mount stays `unchecked`. An
+inferred row is a visible mount under a known Eden checkout that no record claims, fuse and pseudo
+filesystems aside, which is the residue a tool leaves when it adds a redirection during a build. The
+unattributed rows claim only what the census actually searches: redirection mounts below a checkout
+place under the Eden mount root, and recorded or `*-target` directories inside unregistered slot
+directories, with a recorded target required to exist as a real directory strictly below its own
+directory, outside `checkout` and `.eden-state`, so an unregistered record can't name `/etc` or a
+missing path into the registry's residue.
+
+That search isn't the whole residue picture. The census doesn't inventory host scratch for removed
+checkouts, removed per-slot build caches, unmounted mount-root leftovers, fenced removal trees
+(audit's `non_slot_entries` lists those without claiming redirection output inside them), orphan
+image subvolumes, or unrecorded targets in registered slots. Under `--all-machines` the census still
+uses the local registered set, so a foreign record can't hide a local directory. Inferred and
+unattributed rows carry path and pool alone, with null bytes, because wrkslots can't prove they're
+regenerable output of a slot it owns.
+
+Nothing in a provable row adds up to a chargeable total or to what deleting the target returns, and
+the row publishes no summed qgroup total for a consumer to mistake for one.
+`ordinary_allocated_bytes` counts ordinary files by allocated blocks, hardlinks once per name, and
+that number ignores compression and reflinks. The walk stops at each btrfs subvolume root instead of
+refusing it as a device crossing, and `subvolumes` lists each subvolume on its own, nested ones
+included through `btrfs subvolume list`, with its root id and qgroup `referenced_bytes` and
+`exclusive_bytes`. Leaf exclusive bytes miss extents shared between subvolumes inside the target, so
+layers that reflink each other return more together than their exclusive bytes sum to, and
+`target_is_subvolume` names the case where the target's own qgroup already covers its ordinary
+files. Per-subvolume exclusive bytes are evidence rather than a prediction; #3485
+backed-production-admission gets no chargeable total from this census, and a whole-target return
+still needs set-aware accounting, such as a containing qgroup or set numbers from the filesystem,
+with ordinary files given their own physical story. Each row names its pool by source, filesystem,
+device and UUID where the evidence proves them, and a btrfs pool also carries `quota_mode` (`none`,
+`simple`, `full`, or null when sysfs doesn't say) beside `quota_inconsistent`. When quotas are off,
+the mode is unknown, the accounting is inconsistent, or sysfs doesn't say whether it's consistent,
+the census doesn't price qgroups at all, and a row with subvolumes says why, since a command failure
+must never teach it that quotas are off. Simple quotas deserve a reader's caution beside that, because
+they charge a shared extent to whichever subvolume allocated it first, so exclusive bytes under them
+are weaker evidence than the same bytes under full quotas.
+
+Completeness and overlap are fields rather than prose a consumer has to guess at.
+`subvolume_list_complete` is true only where a complete walk or a subvolume list understood whole
+supports it, and null where nothing was measured; a list entry outside the computed prefix, a
+duplicate, or an unparsable line makes the list incomplete, and a mount point inside the target
+forces false with null ordinary bytes whatever the list says, because a same-filesystem list can't
+speak for a different filesystem planted inside. Targets that are identical or nested after
+resolution, the same device and inode under different paths included, all lose their bytes and set
+`overlaps_other_provable_target`, since neither of them is the honest one. A gap is a named gap with
+the numbers it touches null, never a zero that would read as nothing to reclaim: an unreadable tree,
+no covering mount in the host table, a missing qgroup read, a broken or over-cap record, and a spent
+share each say so on the row.
+
+Identity rides with the row, because bytes without the snapshot they came from aren't safe to act
+on. A row carries `generation` and `record_sha256` where a record owns it,
+`redirection_record_sha256` for the bounded record bytes the census actually read, and `measured_at`
+in UTC, measurement start for a measured provable row and discovery time otherwise; a proven target
+also carries `resolved_path` beside the recorded path. The census describes the snapshot audit
+originally took, so late-appearing slots gain no census rows. Stale-snapshot revalidation judges
+each row on its own: a row whose record, journal, or seal identity changed, whose
+redirection-record digest changed on a bounded reread, or whose unregistered directory left the
+on-disk set keeps its identity and `measured_at` but loses its bytes, subvolumes, and list
+completeness, and any snapshot change marks an unclaimed mount row stale the same way. A mount that
+moved on its own isn't something registry revalidation can see, which is why `measured_at` is the
+claim a reader has.
+
+The census doesn't walk Eden mounts by naming them, and the residual is worth stating plainly. A
+target at or under any known checkout or the slot's `.eden-state` refuses before anything resolves
+or stats through it, a fuse mount covering a target (or a mount point below the owned root) refuses
+the walk the same way, binds are judged from the host table as above, and host mount points inside a
+target are gaps rather than doors. The walk itself still runs in this process's namespace, though,
+so a stale local view can still gap or age ordinary files even where the host table was right. The
+whole census budgets 100000 entries and 30 seconds, the host-table read and privileged btrfs
+commands included, and the bounds divide fairly rather than first come: each slot with a measurable
+target gets what's left of the work and the wall divided by the slots still to measure, unused
+shares roll forward, and an exhausted slot doesn't stop its peers. A command's allowance reserves
+the short cleanup a timeout or an output cap needs, since these reads don't need the grace mount
+work gets, and the walk checks the wall before every entry rather than only where it lists a
+directory. One in-process kernel call that won't return can still hold the audit past the wall,
+because nothing here can interrupt a stat already running; the check afterwards keeps its bytes
+from publishing, and the census doesn't start the next entry. Record files (262144 bytes, 256
+entries), directory scans, and command output and line counts all carry caps of their own, an
+over-cap record is one row rather than thousands, and each pool's qgroup table is read once for the
+census, its failure cached beside it, so three targets on one pool don't buy three whole-filesystem
+reads. Python clips the census wall to what remains of `--scan-timeout` and publishes an
+always-present `redirection-census` metrics phase; the other edition has neither that scan
+bound nor metrics yet, which is a pre-existing difference this census doesn't widen. Both editions
+otherwise publish the same rows and words, although non-UTF-8 paths can still spell differently, as they do elsewhere in
+audit. Cleaning these targets isn't part of the census. Inferred and unattributed output stays for a
+human to answer, and recorded subvolumes wait for set-aware accounting and a dry run against a real
+registry.
+
 `status`, `doctor` and `audit` report the same `liveness_state` and `liveness_detail` for a
 row -- the answer of the row's one liveness authority (the validation run for a validation row,
 the registered liveness command for an agent row) -- beside `owner_state`, which is only the

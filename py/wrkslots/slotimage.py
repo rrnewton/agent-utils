@@ -44,6 +44,7 @@ import hashlib
 import json
 import os
 import select
+import selectors
 import shutil
 import signal
 import stat as _stat
@@ -554,13 +555,36 @@ def stop_process_group(
             process.wait(timeout=0)
 
 
-def run_bounded_text(
+class CommandOutputLimit(ImageError):
+    """A bounded command wrote more than its caller allowed (#3487).
+
+    The cap stops the command rather than the reader, so the
+    process group gets the usual cleanup before this arrives.
+    """
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(f"output exceeds {limit} bytes")
+        self.limit = limit
+
+
+class CommandOutputNotUtf8(ImageError):
+    """A bounded text command wrote bytes that aren't UTF-8 (#3487)."""
+
+    def __init__(self) -> None:
+        super().__init__("output is not UTF-8")
+
+
+def run_bounded_bytes(
     argv: Sequence[str],
     *,
     timeout: float,
     cwd: Path | None = None,
-    input: str | None = None,  # noqa: A002 - subprocess.run's own name
-) -> subprocess.CompletedProcess[str]:
+    input: bytes | None = None,  # noqa: A002 - subprocess.run's own name
+    stdout_limit: int | None = None,
+    stderr_limit: int | None = None,
+    term_grace_seconds: float | None = None,
+    reap_seconds: float | None = None,
+) -> subprocess.CompletedProcess[bytes]:
     """Run ``argv`` in its own session, for at most ``timeout`` seconds.
 
     ``subprocess.run(timeout=...)`` isn't that bound on POSIX: it
@@ -590,23 +614,139 @@ def run_bounded_text(
     redirection.  That's also why a pool the read itself spends
     doesn't refuse by name there; only the next external call, if
     there is one, meets the spent pool before it runs.
+
+    Stdout and stderr drain together under that one deadline
+    (#3487), because a command that fills one pipe while nobody
+    reads it can't finish however generous the timeout is.  A
+    stream over its cap stops the command the same way a timeout
+    does.  The leader isn't polled while the pipes are open, since
+    reaping it would free the process-group ID a descendant
+    holding a pipe still needs to be killed by.  The cleanup bounds
+    are the caller's to name (#3487): mount work keeps the module
+    defaults, while a read-only command spending a fair share of a
+    census wall passes bounds short enough to reserve inside that
+    share.  The grace still runs in full either way, for the
+    descendant reason above.
     """
 
+    # One deadline from entry, spawn included, and no inherited
+    # stdin: Rust's runner judges both the same way.
+    deadline = time.monotonic() + timeout
     process = subprocess.Popen(
         list(argv),
         cwd=cwd,
-        stdin=subprocess.PIPE if input is not None else None,
+        stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
         start_new_session=True,
     )
+    selector = selectors.DefaultSelector()
+    buffers = {True: bytearray(), False: bytearray()}  # True: stdout
     try:
-        stdout, stderr = process.communicate(input, timeout=timeout)
+        assert process.stdout is not None and process.stderr is not None
+        streams = {
+            process.stdout.fileno(): (process.stdout, True, stdout_limit),
+            process.stderr.fileno(): (process.stderr, False, stderr_limit),
+        }
+        for stream, _is_stdout, _limit in streams.values():
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, selectors.EVENT_READ)
+        pending = input or b""
+        if input is not None:
+            assert process.stdin is not None
+            if pending:
+                os.set_blocking(process.stdin.fileno(), False)
+                selector.register(process.stdin, selectors.EVENT_WRITE)
+            else:
+                process.stdin.close()
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(list(argv), timeout)
+            for key, _mask in selector.select(remaining):
+                if process.stdin is not None and key.fileobj is process.stdin:
+                    try:
+                        written = os.write(key.fd, pending[: 64 * 1024])
+                    except BlockingIOError:
+                        continue
+                    except BrokenPipeError:
+                        written = len(pending)
+                    pending = pending[written:]
+                    if not pending:
+                        selector.unregister(process.stdin)
+                        process.stdin.close()
+                    continue
+                stream, is_stdout, limit = streams[key.fd]
+                try:
+                    chunk = os.read(key.fd, 64 * 1024)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(stream)
+                    continue
+                buffers[is_stdout].extend(chunk)
+                if limit is not None and len(buffers[is_stdout]) > limit:
+                    raise CommandOutputLimit(limit)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(list(argv), timeout)
+        returncode = process.wait(timeout=remaining)
     except BaseException:
-        stop_process_group(process)
+        if process.returncode is None:
+            stop_process_group(
+                process,
+                drain=False,
+                term_grace_seconds=term_grace_seconds,
+                reap_seconds=reap_seconds,
+            )
         raise
-    return subprocess.CompletedProcess(list(argv), process.returncode, stdout, stderr)
+    finally:
+        selector.close()
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe is not None and not pipe.closed:
+                with contextlib.suppress(OSError):
+                    pipe.close()
+    return subprocess.CompletedProcess(
+        list(argv), returncode, bytes(buffers[True]), bytes(buffers[False])
+    )
+
+
+def run_bounded_text(
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    cwd: Path | None = None,
+    input: str | None = None,  # noqa: A002 - subprocess.run's own name
+    stdout_limit: int | None = None,
+    stderr_limit: int | None = None,
+    term_grace_seconds: float | None = None,
+    reap_seconds: float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """``run_bounded_bytes`` decoded as strict UTF-8, both streams.
+
+    Output that isn't UTF-8 is ``CommandOutputNotUtf8`` rather
+    than a decoding error from inside a pipe read, so a caller
+    pricing storage can name it as a gap (#3487).  Status callers
+    that turn an ``ImageError`` into a quiet answer keep doing
+    that; nothing that learns quota may learn it this way.
+    """
+
+    result = run_bounded_bytes(
+        argv,
+        timeout=timeout,
+        cwd=cwd,
+        input=None if input is None else input.encode("utf-8"),
+        stdout_limit=stdout_limit,
+        stderr_limit=stderr_limit,
+        term_grace_seconds=term_grace_seconds,
+        reap_seconds=reap_seconds,
+    )
+    try:
+        stdout = result.stdout.decode("utf-8")
+        stderr = result.stderr.decode("utf-8")
+    except UnicodeDecodeError:
+        raise CommandOutputNotUtf8() from None
+    return subprocess.CompletedProcess(list(argv), result.returncode, stdout, stderr)
 
 
 def _run(

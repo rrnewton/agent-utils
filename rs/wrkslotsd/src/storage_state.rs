@@ -327,10 +327,9 @@ fn mount_entries() -> std::result::Result<Vec<MountEntry>, String> {
 }
 
 fn in_coordinator_box() -> bool {
-    match std::env::var("WRKSLOTS_SANDBOX").as_deref() {
-        Ok("userns") | Ok("root") => std::env::var_os("WRKSLOTS_BOX").is_some(),
-        _ => false,
-    }
+    // The one box detector, spec-directory case included (#3487):
+    // a box the environment doesn't name is still a box here.
+    crate::image_dispatch::current_box_kind() == crate::image_ops::BoxKind::Coordinator
 }
 
 fn parse_mountinfo(text: &str) -> Vec<MountEntry> {

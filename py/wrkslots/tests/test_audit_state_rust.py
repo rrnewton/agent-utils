@@ -15,6 +15,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -177,6 +178,16 @@ def _scrub(payload: dict[str, object]) -> dict[str, object]:
         for entry in entries:
             if isinstance(entry, dict) and isinstance(entry.get("bytes"), int):
                 entry["bytes"] = "counted"
+    output = payload.get("redirection_output")
+    if isinstance(output, list):
+        for row in output:
+            if isinstance(row, dict):
+                # Allocated blocks and measurement times alone: every
+                # other census field must match exactly.
+                if isinstance(row.get("ordinary_allocated_bytes"), int):
+                    row["ordinary_allocated_bytes"] = "counted"
+                if "measured_at" in row:
+                    row["measured_at"] = "measured"
     return payload
 
 
@@ -736,6 +747,151 @@ def test_audit_eden_symlink_paths_refuse_in_both_editions(
     assert row["cache_status"] == "error", row
     assert row["cache_error"] == message, row
     assert row["cache_bytes"] is None, row
+
+
+def test_audit_redirection_output_matches_python(tmp_path: Path) -> None:
+    """#3487 antlir-output-routing: one census, the same rows in both editions.
+
+    A planted Eden slot records a proven non-buck redirection beside
+    a derived mismatch and a buck-out entry, and an unregistered
+    directory holds a stray target nobody claims. Inferred mounts and
+    qgroups stay unit-tested with injected evidence in both editions,
+    since a fixture can't plant a real bind or subvolume without
+    privilege, and no test here reaches for sudo to try.
+    """
+    root = _fixture(tmp_path)
+    config = root / ".wrkslots.yml"
+    config.write_text(
+        config.read_text() + f"eden_mount_root: {tmp_path}/eden-mounts\n"
+    )
+    mount = tmp_path / "eden-mounts" / "agent" / "eden-a"
+    mount.mkdir(parents=True)
+    (tmp_path / "backing").mkdir()
+    slot = root / "worktrees/eden-a"
+    target = slot / "layer-out-target"
+    (target / "plain").mkdir(parents=True)
+    # Incompressible enough that allocated blocks mean something on
+    # any filesystem the fixture lands on.
+    (target / "data.bin").write_bytes(hashlib.shake_256(b"layer").digest(65536))
+    (target / "plain/inside.bin").write_bytes(hashlib.shake_256(b"in").digest(8192))
+    # Derived links stand outside the checkout: a link inside a fuse
+    # checkout stays unchecked, and the fixture wants liveness judged
+    # where the namespace allows it.
+    derived = tmp_path / "derived"
+    derived.mkdir()
+    (derived / "layer-out").symlink_to(target, target_is_directory=True)
+    other = slot / "other-out-target"
+    other.mkdir()
+    # The derived link names the first target instead. The record plus
+    # removal's roots still prove this target, so its bytes stand
+    # beside the mismatch.
+    (derived / "other-out").symlink_to(target, target_is_directory=True)
+    buck = slot / "buck-out-target"
+    buck.mkdir()
+    (buck / "data.bin").write_bytes(b"x" * 65536)
+    (derived / "buck-out").symlink_to(buck, target_is_directory=True)
+    (slot / ".eden-state").mkdir()
+    (slot / ".eden-state/wrkslots-redirections.json").write_text(json.dumps({
+        "schema": 1,
+        "redirections": {
+            "layer-out": {
+                "form": "symlink",
+                "derived": str(derived / "layer-out"),
+                "target": str(target),
+            },
+            "other-out": {
+                "form": "symlink",
+                "derived": str(derived / "other-out"),
+                "target": str(other),
+            },
+            "buck-out": {
+                "form": "symlink",
+                "derived": str(derived / "buck-out"),
+                "target": str(buck),
+            },
+        },
+    }))
+    stray = root / "worktrees/ghost/stray-target"
+    stray.mkdir(parents=True)
+    (stray / "data.bin").write_bytes(b"y" * 8192)
+    (root / "worktrees/ghost/buck-out-target").mkdir()
+    state_path = root / "worktrees/ACTIVE.node-a.json"
+    state = json.loads(state_path.read_text())
+    record = json.loads(json.dumps(state["slots"][0]))
+    record["slot"] = "eden-a"
+    record["agent"] = "agent-eden-a"
+    record["checkouts"] = [{
+        "name": "main", "path": str(mount),
+        "repository": str(tmp_path / "backing"),
+        "branch": "eden", "start_point": "a" * 40, "remote": "eden",
+        "remote_url_sha256": "b" * 64, "landed_ref": "refs/remotes/eden/main",
+        "head": "a" * 40, "containing_remote_refs": [], "vcs": "eden",
+    }]
+    state["slots"].append(record)
+    state_path.write_text(json.dumps(state))
+    # The census rows only, as the Eden cases above compare: the
+    # editions already disagree elsewhere about a stub Eden row's
+    # verdict, which isn't this census's to settle.
+    python = _python(root, tmp_path)
+    result = _rust(root, census_state=tmp_path / "rust-census.json")
+    assert result.returncode == 0, result.stderr
+    rust = json.loads(result.stdout)
+    rows = cast(list[dict[str, object]], _scrub(rust)["redirection_output"])
+    assert rows == _scrub(python)["redirection_output"]
+    assert rust["redirection_output_gap"] == python["redirection_output_gap"] is None
+    assert [
+        (row["classification"], row["slot"], row["repo_path"], row["path"])
+        for row in rows
+    ] == [
+        ("provable", "eden-a", "layer-out", str(target)),
+        ("provable", "eden-a", "other-out", str(other)),
+        ("unattributed", None, "stray", str(stray)),
+    ]
+    # Buck-out never produces a row, recorded or stray.
+    assert all("buck-out" not in str(row["path"]) for row in rows)
+    assert rows[0]["ordinary_allocated_bytes"] == "counted"
+    assert "subvolume_referenced_bytes" not in rows[0]
+    assert rows[0]["subvolumes"] == []
+    assert rows[0]["subvolume_list_complete"] is True
+    assert rows[0]["generation"] == 1 and rows[0]["record_sha256"]
+    assert rows[0]["redirection_record_sha256"] and rows[0]["resolved_path"]
+    assert rows[0]["derived_state"] in ("live", "unchecked")
+    assert rows[0]["gaps"] == []
+    assert cast(dict[str, object], rows[0]["pool"])["filesystem"] is not None
+    # A dead or mismatched derived link doesn't erase proven bytes.
+    assert rows[1]["ordinary_allocated_bytes"] == "counted"
+    assert rows[1]["derived_state"] in ("mismatch", "unchecked")
+    assert rows[1]["gaps"] == []
+    assert rows[2]["slot_type"] == "agent"
+    assert rows[2]["ordinary_allocated_bytes"] is None
+    assert rows[2]["gaps"] == []
+    # The scrubbed sentinel hides only allocation timing. Each raw
+    # read priced the target's real files, in the same magnitude.
+    raw = [
+        cast(list[dict[str, object]], payload["redirection_output"])[0][
+            "ordinary_allocated_bytes"
+        ]
+        for payload in (rust, python)
+    ]
+    assert all(isinstance(value, int) and value >= 65536 for value in raw), raw
+    assert abs(cast(int, raw[0]) - cast(int, raw[1])) <= 4096
+
+    python_text, rust_text = _text_audits(root, tmp_path)
+
+    def section(text: str) -> list[str]:
+        lines = text.splitlines()
+        start = lines.index(
+            "redirection output (report only; audit cleans nothing here):"
+        )
+        return [
+            re.sub(r"ordinary_allocated=\d+", "ordinary_allocated=counted", line)
+            for line in lines[start:]
+        ]
+
+    assert section(python_text) == section(rust_text)
+    assert section(python_text)[1].startswith(
+        f"  provable eden-a layer-out: {target} ordinary_allocated=counted "
+    )
 
 
 def test_audit_unregistered_non_checkout_matches_python(tmp_path: Path) -> None:
