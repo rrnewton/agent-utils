@@ -529,7 +529,13 @@ fn veto_blocks_claims_mid_run_and_drain_leaves_the_other() {
     let mut f = Farm::new("veto", &["--lease-ms", "5000"]);
     let slow = f.script(
         "slow.sh",
-        "echo slow-$1; sleep 3; printf 'worker=%s\\n' \"$1\" > \"$2/out.txt\"",
+        &format!(
+            r#"echo slow-$1
+touch "{0}/started"
+while [ -d "{0}" ] && [ ! -e "{0}/release" ]; do sleep 0.05; done
+printf 'worker=%s\n' "$1" > "$2/out.txt""#,
+            f.dir.display()
+        ),
     );
     let quick = f.script("q.sh", QUICK);
     let veto = f.dir.join("w1.veto");
@@ -547,11 +553,18 @@ fn veto_blocks_claims_mid_run_and_drain_leaves_the_other() {
     assert_eq!(seen["job"]["state"], "queued");
     std::fs::remove_file(&veto).unwrap();
     f.wait_state(&j1, &["running"]);
+    // A running lease includes setup. Wait for the actual command, or
+    // the worker can correctly refuse the grant before it starts.
+    wait_until("veto test command started", || {
+        f.dir.join("started").exists().then_some(())
+    });
     std::fs::write(&veto, "").unwrap(); // arrives mid-run
     let j2 = f.submit(spec("j2", "check"), &[])["job"]["id"]
         .as_str()
         .unwrap()
         .to_string();
+    assert_eq!(f.status(&j1)["job"]["state"], "running");
+    std::fs::write(f.dir.join("release"), "").unwrap();
     let done = f.wait_state(&j1, &["succeeded", "failed"]);
     assert_eq!(
         done["job"]["state"], "succeeded",
@@ -569,7 +582,8 @@ fn veto_blocks_claims_mid_run_and_drain_leaves_the_other() {
 
 #[test]
 fn killed_worker_retries_fenced_and_exhaustion_is_could_not_run() {
-    let mut f = Farm::new("lease", &["--lease-ms", "600"]);
+    // Long enough that a busy machine renews w2's lease in time.
+    let mut f = Farm::new("lease", &["--lease-ms", "3000"]);
     let (long, quick) = (f.script("l.sh", LONG), f.script("q.sh", QUICK));
     f.worker("w1", 1, vec![("check", argv(&long, "w1"))]);
     f.wait_workers(1);
@@ -634,7 +648,7 @@ fn cancellation_and_timeout_stop_the_proven_group() {
         "l.sh",
         &format!(
             "touch \"{0}/spawned-$3\"; \
-             while [ ! -e \"{0}/release-$3\" ]; do sleep 0.05; done; \
+             while [ -d \"{0}\" ] && [ ! -e \"{0}/release-$3\" ]; do sleep 0.05; done; \
              printf 'worker=%s\\n' \"$1\" > \"$2/out.txt\"",
             f.dir.display()
         ),

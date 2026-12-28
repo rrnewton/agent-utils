@@ -208,7 +208,7 @@ struct Daemon(Child);
 impl Daemon {
     /// One run (`--once`): two batches in flight at first, up to three changes each.
     fn start(fx: &Fixture) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_merge-queue"));
+        let mut command = Command::new(support::bin());
         command
             .args([
                 "serve",
@@ -363,8 +363,10 @@ exit $rc"#,
 }
 
 /// Like [`RUNNER`], and a test file that says FLAKY fails unless the run is a same-commit rerun.
-const FLAKY_RUNNER: &str = r#"echo "run-$$" > "$MQ_HANDLE_FILE"
-[ -n "$MQ_RERUN_FROM" ] && echo "$MQ_RERUN_FROM" >> "$RERUNS"
+const FLAKY_RUNNER: &str = r#"dir=${MQ_HANDLE_FILE%/*}
+run=${dir##*/}
+echo "$run" > "$MQ_HANDLE_FILE"
+[ -n "$MQ_RERUN_FROM" ] && printf '%s %s\n' "$run" "$MQ_RERUN_FROM" >> "$RERUNS"
 if [ "$MQ_SELECTION" = tests ]; then set -- $MQ_TESTS; else set -- $(ls tests); fi
 rc=0
 for t in "$@"; do
@@ -418,11 +420,35 @@ fn split_red_batches_splits_a_red_batch_and_confirms_each_single_before_ejecting
     // #3 failed once and passed on its rerun: it lands, its failure recorded as flaky.
     let landed: Vec<i64> = landed(&report).into_iter().flatten().collect();
     assert!(landed.contains(&1) && landed.contains(&3), "{report}");
-    // Each single was confirmed by one rerun of the same commit, handed the red run's handle.
-    let handed: Vec<String> = std::fs::read_to_string(&reruns)
-        .unwrap_or_default()
+    // A speculative single can rebuild the exact original batch commit
+    // before #2 is ejected. It must receive that batch's handle, too.
+    // Check every handoff by commit, including the two confirmations.
+    let mut previous = std::collections::BTreeMap::new();
+    let mut expected = Vec::new();
+    let mut confirmed = Vec::new();
+    for v in validations {
+        let name = Path::new(v["dir"].as_str().unwrap())
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let prior = previous.insert(v["commit"].as_str().unwrap(), name);
+        if v["purpose"] == "probe" {
+            assert!(prior.is_some(), "confirmation without an earlier run: {v}");
+            confirmed.push(v["prs"][0].as_u64().unwrap());
+        }
+        if let Some(handle) = prior {
+            expected.push(format!("{name} {handle}"));
+        }
+    }
+    confirmed.sort_unstable();
+    assert_eq!(confirmed, [2, 3], "{report}");
+    let mut handed: Vec<String> = std::fs::read_to_string(&reruns)
+        .unwrap()
         .lines()
         .map(str::to_owned)
         .collect();
-    assert_eq!(handed.len(), 2, "{handed:?}");
+    expected.sort();
+    handed.sort();
+    assert_eq!(handed, expected, "{report}");
 }

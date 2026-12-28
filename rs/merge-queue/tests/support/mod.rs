@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 /// A temporary directory removed on drop.
 pub struct Fixture {
@@ -24,6 +25,60 @@ const IDENTITY: [(&str, &str); 7] = [
     // own CPU, and these fixtures make tens of thousands of git calls.
     ("TESTTMP", "1"),
 ];
+
+/// The merge-queue binary under test, always one that knows its source revision.
+///
+/// Donors refuse a binary without one. `validate` stamps what Cargo built; plain
+/// `cargo test` (the older-Rust job) leaves no stamp. Then the same bytes get a second name
+/// with a stamp beside it. It says dirty, because nothing here checked the build's inputs.
+pub fn bin() -> &'static str {
+    static BIN: OnceLock<String> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let built = env!("CARGO_BIN_EXE_merge-queue");
+        let run = |program: &str, args: &[&str]| {
+            let out = Command::new(program)
+                .args(args)
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{program} {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        // An unstamped build also prints a commit line: "commit unknown ...".
+        let has_revision = |program: &str| {
+            run(program, &["--version"]).lines().any(|line| {
+                line.strip_prefix("commit ")
+                    .and_then(|s| s.split_whitespace().next())
+                    .is_some_and(|id| id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+        };
+        if has_revision(built) {
+            return built.to_owned();
+        }
+        let hash = run("sha256sum", &[built])[..64].to_owned();
+        let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let head = run("git", &["rev-parse", "HEAD"]);
+        let home = tmp.join(format!("stamped-{hash}-{}", head.trim()));
+        let named = home.join("merge-queue");
+        if !named.is_file() {
+            // Test binaries may run side by side: each prepares its own folder, one rename wins.
+            let mine = tmp.join(format!("stamping-{}", std::process::id()));
+            std::fs::create_dir_all(&mine).unwrap();
+            std::fs::hard_link(built, mine.join("merge-queue")).unwrap();
+            std::fs::write(
+                mine.join("merge-queue.provenance"),
+                format!("binary_sha256={hash}\ngit_head={}\ndirty=1\n", head.trim()),
+            )
+            .unwrap();
+            if std::fs::rename(&mine, &home).is_err() {
+                std::fs::remove_dir_all(&mine).unwrap();
+            }
+        }
+        let named = named.to_str().unwrap();
+        assert!(has_revision(named), "test binary lacks a readable stamp");
+        named.to_owned()
+    })
+}
 
 impl Fixture {
     /// Create a bare remote with one commit on `main`, a developer clone and a queue clone.
@@ -114,7 +169,7 @@ impl Fixture {
 
     /// Run the merge-queue binary with extra environment variables.
     pub fn mq_env(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_merge-queue"));
+        let mut command = Command::new(bin());
         command.args(args).current_dir(self.queue());
         for (key, value) in IDENTITY {
             command.env(key, value);

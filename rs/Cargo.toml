@@ -39,3 +39,8 @@ authors = ["Ryan Newton"]
 
 [workspace.lints.rust]
 missing_docs = "deny"
+
+# The test binaries verify their build stamps on each invocation. Keep
+# hashing debug executables from consuming the subprocess test deadlines.
+[profile.test.package.sha2]
+opt-level = 3

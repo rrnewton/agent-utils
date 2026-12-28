@@ -1236,6 +1236,9 @@ pub(crate) mod testrepo {
     /// Initialise a repository with one commit on `main`.
     pub fn init(dir: &Path) -> Git {
         git(dir, &["init", "-q", "-b", "main"]);
+        // The code under test runs its own git, on machines without a user identity too.
+        git(dir, &["config", "user.name", "Test"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
         write(dir, "README", "base\n");
         git(dir, &["add", "-A"]);
         git(dir, &["commit", "-q", "-m", "base"]);
