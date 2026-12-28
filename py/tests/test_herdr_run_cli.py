@@ -1346,7 +1346,10 @@ def test_the_environment_is_put_back_to_the_one_executed_with(
 ) -> None:
     monkeypatch.setenv("LC_CTYPE", "C.UTF-8")
     monkeypatch.setenv("HERDR_RUN_TEST_KEPT", "changed")
-    monkeypatch.delenv("HERDR_RUN_TEST_GONE", raising=False)
+    # Set before deleted: deleting a name that isn't there records nothing to undo, and the
+    # value written below would stay for every later test of this process.
+    monkeypatch.setenv("HERDR_RUN_TEST_GONE", "x")
+    monkeypatch.delenv("HERDR_RUN_TEST_GONE")
     original = dict(os.environb)
     del original[b"LC_CTYPE"]
     original[b"HERDR_RUN_TEST_KEPT"] = b"original"
