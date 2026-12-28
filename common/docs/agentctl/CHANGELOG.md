@@ -17,6 +17,12 @@ again.
 
 ## [Unreleased]
 
+## [0.61.1] - 2026-12-29
+
+### Fixed
+
+- The last two readers of a saved definition request keep the synthetic line too (#3454 chat-system-sender-class). `DeliveryEntry` flattened the whole post for its excerpt, so a stalled or quarantined request carried the bot's unvalidated human line out under the bridge's own WARNING tag, and `chat stranded` reads records as plain JSON, so it printed the same line in both its forms to whichever agent ran the listing. One `listing_text` match now decides what any listing may quote, with each caller keeping its own shaping so an ordinary excerpt doesn't move, while the plain-JSON reader takes a pure summary from the envelope and fails closed to one fixed line when the id or term count isn't usable; presence of the field alone classifies the record. Hostile tests run the real entry into the held and both quarantine warnings, a real admitted record through both stranded forms, and a malformed-envelope table through the reader. The guide and the reminder loop also say outright that an unanswered batch earns one ordinary reply reminder, because that treatment is deliberate and a reminder carries only a reply ID. Nothing rewrites state a pre-fix bridge already saved, which rests on the same fact as the closure fix: this slice hasn't landed, so no deployed bridge should hold such a record, and a trial bridge that admitted one would still have the line in its saved warning or tombstone.
+
 ## [0.61.0] - 2026-12-29
 
 ### Added

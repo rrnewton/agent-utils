@@ -15,8 +15,9 @@
 //! Terms and excerpts come from channel messages. They therefore
 //! travel as quoted data inside a definition request, however
 //! instructional they sound, while the human line beside the fence
-//! reaches no prompt, closure notice or retirement tombstone at
-//! all: later readers keep a synthetic summary instead. Shared fixtures in
+//! reaches no prompt, closure notice, retirement tombstone,
+//! owner-alarm warning or `chat stranded` listing at all: later
+//! readers keep a synthetic summary instead. Shared fixtures in
 //! `tests/fixtures/definition-request/` pin the wire for the producer
 //! that lands in #3455 definition-requests-weekly-thread.
 //!
@@ -745,19 +746,53 @@ pub fn parse_post(text: &str) -> std::result::Result<DefinitionRequest, SystemRe
 
 /// The bridge's own one-line summary of a definition request.
 ///
-/// Thread history, the closure notice and the retirement tombstone all
-/// need a line naming a request after, or beside, its prompt. None of
-/// them may borrow the human line beside the fence: that's arbitrary
-/// bot text the bridge never validated, and a closure notice would
-/// otherwise carry it into a pane as bridge-authored prose. This line
-/// comes from the validated envelope alone, with its one interpolated
-/// field neutralized like every field of the prompt.
+/// Thread history, the closure notice, the retirement tombstone, the
+/// owner alarm and `chat stranded` all need a line naming a request
+/// after, or beside, its prompt. None of them may borrow the human
+/// line beside the fence: that's arbitrary bot text the bridge never
+/// validated, and a closure notice would otherwise carry it into a
+/// pane as bridge-authored prose. This line comes from the validated
+/// envelope alone, with its one interpolated field neutralized like
+/// every field of the prompt.
 pub(crate) fn synthetic_summary(request: &DefinitionRequest) -> String {
+    synthetic_summary_for(request.terms.len(), &request.id)
+}
+
+fn synthetic_summary_for(term_count: usize, id: &str) -> String {
     format!(
-        "vibe-talk infrastructure asked for {} glossary definition(s), request {}",
-        request.terms.len(),
-        single_line(&request.id)
+        "vibe-talk infrastructure asked for {term_count} glossary definition(s), request {}",
+        single_line(id)
     )
+}
+
+/// The synthetic summary of a saved envelope read as plain JSON,
+/// failing closed (#3454).
+///
+/// `chat stranded` deliberately doesn't use the strict types, since
+/// it lists another build's state, but the summary it prints can't
+/// be looser than this module's. A usable id (the same shape
+/// [`DefinitionRequest::validate`] admits) and a usable term count
+/// give the ordinary synthetic line. Anything else — a damaged
+/// record, or a field this writer never produces — gives one fixed
+/// line, because falling back to the saved message beside it would
+/// hand an agent diagnosing a stuck bridge the bot's unquoted human
+/// line as tool output. The schema, hash and terms' contents aren't
+/// consulted: a count and a shape-checked id are all this line needs.
+pub(crate) fn synthetic_summary_of_saved(envelope: &Value) -> String {
+    let id = envelope
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| valid_id(id));
+    let terms = envelope
+        .get("terms")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .filter(|count| (1..=MAX_TERMS).contains(count));
+    match (id, terms) {
+        (Some(id), Some(count)) => synthetic_summary_for(count, id),
+        _ => "vibe-talk infrastructure asked for glossary definitions (unreadable request)"
+            .to_owned(),
+    }
 }
 
 /// The prompt body the bridge writes from a validated envelope.

@@ -404,6 +404,11 @@ then start again from that time",
                         .is_some_and(|answered_at| delivered < answered_at)
             })
         };
+        // A definition request isn't excluded here, deliberately (#3454). It earns one
+        // ordinary reminder under the same rules as any request, the burst rule above
+        // included, because an unanswered batch shouldn't stay silent until its closure
+        // two days later. A `ReminderCandidate` holds only a key, a reply ID and a
+        // delivery time, so no bot text can travel with the reminder.
         let mut found = ReminderCandidates::default();
         for (record, _) in &records {
             found.retained.insert(record.key.clone());

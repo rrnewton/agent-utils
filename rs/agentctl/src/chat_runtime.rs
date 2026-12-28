@@ -3907,26 +3907,24 @@ pub(crate) struct DeliveryEntry {
     /// composer draft removed as [`without_composer_preview`] removes it. `None` once the prompt
     /// is typed, and while no attempt has recorded a reason.
     pub(crate) reason: Option<String>,
-    /// The start of the owner's message, on one line, cut short, for a notice to the owner that
-    /// must say which message it means (#720 agentctl-muse-stale-draft).
+    /// The start of what a listing may quote for the request, on one line, cut short, for a
+    /// notice to the owner that must say which message it means (#720
+    /// agentctl-muse-stale-draft). A definition request quotes the bridge's synthetic summary
+    /// here rather than the unvalidated human line beside its fence (#3454).
     pub(crate) excerpt: String,
     /// Whether an operator settled the request (`chat settle`): one written off as abandoned
     /// keeps its `delivery_uncertain` phase, but is no longer waiting on anything.
     pub(crate) settled: bool,
 }
 
-/// Characters of an owner's message a [`DeliveryEntry`] keeps.
+/// Characters of a request's listing text a [`DeliveryEntry`] keeps.
 const ENTRY_EXCERPT_CHARS: usize = 80;
 
 impl DeliveryEntry {
     fn new(record: &RequestRecord) -> Self {
         let typed = record.phase == RequestPhase::Delivered;
-        let words = record
-            .message
-            .text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let text = reply_windows::listing_text(record);
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut excerpt: String = words.chars().take(ENTRY_EXCERPT_CHARS).collect();
         if words.chars().count() > ENTRY_EXCERPT_CHARS {
             excerpt.push('…');
@@ -61557,7 +61555,7 @@ them.\n❯\u{a0}\n"
 
     mod authorship_tests;
     mod bridge_tag_replay_tests;
-    mod definition_request_tests;
+    pub(crate) mod definition_request_tests;
     mod deregister_matrix_tests;
     mod deregister_tests;
     mod gap_reconcile_tests;

@@ -53,7 +53,7 @@ const MAX_DOCUMENT_BYTES: u64 = 8 * 1024 * 1024;
 /// Revive generations followed from a request's token before the chain counts as unresolved.
 const MAX_REVIVE_HOPS: usize = 16;
 
-/// Characters of the owner's message an entry quotes.
+/// Characters of a request's listing text an entry quotes.
 const EXCERPT_CHARS: usize = 80;
 
 /// Characters of a delivery error an entry quotes.
@@ -281,7 +281,8 @@ pub(crate) struct Request {
     pub(crate) message_id: String,
     pub(crate) message_number: Option<u64>,
     pub(crate) thread_id: Option<String>,
-    /// The start of the owner's message, on one line.
+    /// The start of what a listing may quote, on one line: the message, or the bridge's
+    /// synthetic summary for a definition request (#3454).
     pub(crate) excerpt: String,
 }
 
@@ -305,7 +306,18 @@ impl Request {
                 .map_or_else(|| format!("chat-{key}"), str::to_owned),
             message_number: number(value, "message_number"),
             thread_id: text(&message, "thread_id").map(str::to_owned),
-            excerpt: one_line(text(&message, "text").unwrap_or(""), EXCERPT_CHARS),
+            // Presence alone classifies the record (#3454). The writer leaves the field off an
+            // ordinary request, so one standing here in any shape — null, a string, a damaged
+            // envelope — means another build or a damaged record, and the summary fails closed
+            // to a fixed line rather than trusting the unvalidated human line beside the fence.
+            // Only an absent field reads the message.
+            excerpt: match value.get("definition_request") {
+                Some(envelope) => one_line(
+                    &crate::chat_runtime::definition_request::synthetic_summary_of_saved(envelope),
+                    EXCERPT_CHARS,
+                ),
+                None => one_line(text(&message, "text").unwrap_or(""), EXCERPT_CHARS),
+            },
         }
     }
 

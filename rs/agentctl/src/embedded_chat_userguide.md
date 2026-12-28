@@ -232,8 +232,16 @@ permalinks included, goes through capture neutralization, so no reply
 marker or fence survives anywhere in the body. An excerpt full of
 instructions arrives as evidence about a term, which is what it is.
 The human line beside the fence reaches no pane either: thread
-history, a closure notice and the retirement tombstone all keep the
-bridge's own synthetic summary instead.
+history, a closure notice, the retirement tombstone, an owner-alarm
+warning and `chat stranded` in both its forms all keep the bridge's
+own synthetic summary instead. The stranded listing reads records as
+plain JSON, so a record whose envelope doesn't carry a usable id and
+term count gets one fixed line there rather than the message beside
+it. One ordinary treatment is deliberate rather than an oversight:
+an unanswered definition request earns the usual reply reminder
+under the same rules as any request, since a batch shouldn't stay
+silent until its closure two days later, and a reminder carries only
+a reply ID and an age.
 
 Slack and Discord deliver only a thread post from the configured bot
 carrying the schema, and they deliver it verbatim. Slack's stream
@@ -4919,7 +4927,11 @@ its first lines name the record: one it cannot read (or one larger than 8 MiB),
 one with a phase it does not know, or a waiting one with no admission time. A
 `--registry` that does not exist does too. Text taken from records and the
 registry is printed on one line, with control and direction characters written
-as `\u{hex}`, so a record cannot move the cursor or forge a line.
+as `\u{hex}`, so a record cannot move the cursor or forge a line. A definition
+request is the one record whose message the listing won't quote at all: its
+excerpt is the bridge's synthetic summary, or one fixed line when the saved
+envelope doesn't carry a usable id and term count, because the human line
+beside its fence is bot text nobody validated.
 
 It only reads, so it is safe to run on another team's bridge, while that bridge
 runs, with any agentctl build. It never opens the bridge state the way the
