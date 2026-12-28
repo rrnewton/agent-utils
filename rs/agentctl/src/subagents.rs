@@ -47,6 +47,7 @@ mod coordination;
 mod direct_reports;
 mod headless;
 mod idle_rows;
+mod intake;
 mod launch_spec;
 mod live_model;
 mod nested;
@@ -11542,6 +11543,20 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         message_id: Option<&str>,
         queued: bool,
     ) -> Result<(LifecycleLock, DrainOptions)> {
+        self.delivery_lock_or_typing(agent_name, options, message_id, queued, None)
+            .map(|held| held.expect("only a probed wait ends without the lock"))
+    }
+
+    /// [`Self::delivery_lock`] that also ends, with `None`, once `probe` shows that the lock's
+    /// holder is a delivery (#699 queue-beside-typing).
+    fn delivery_lock_or_typing(
+        &self,
+        agent_name: &str,
+        options: DrainOptions,
+        message_id: Option<&str>,
+        queued: bool,
+        probe: Option<&intake::TypingProbe>,
+    ) -> Result<Option<(LifecycleLock, DrainOptions)>> {
         let options = self.with_send_deadline(options);
         let deadline = options
             .deadline
@@ -11549,52 +11564,62 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let started = Instant::now();
         let system = agent::SystemRuntime::default();
         let bounded = agent::UntilRuntime::after(&system, deadline);
-        let lock = self
-            .lock_with_runtime(agent_name, &bounded)
-            .map_err(|error| {
-                if agent::AgentRuntime::cancelled(&bounded) {
-                    let consequence = if queued {
-                        "the prompt stays pending, safe to send again"
-                    } else {
-                        "nothing was queued or typed, so the send is safe to retry"
-                    };
-                    // Name who holds the lock, so a stale holder from a dead or old
-                    // process is visible instead of a bare timeout (#734
-                    // chat-status-disagreement). A dead holder's flock is already
-                    // released by the system; a live one is named by PID and command.
-                    let holder = crate::lock_wait::describe(
-                        agent_name,
-                        &crate::lock_wait::contention(&self.registry, agent_name),
-                    )
-                    .map(|sentence| format!("; {sentence}"))
-                    .unwrap_or_default();
-                    AgentError::Pending(agent::UndeliveredMessage {
-                        message: format!(
-                            "agent {agent_name:?} {} {:.1}s send deadline; \
-                             {consequence}{holder}: {error}",
-                            agent::LOCKED_BY_ANOTHER_OPERATION,
-                            deadline.as_secs_f64()
-                        ),
-                        message_id: message_id.unwrap_or_default().to_owned(),
-                        artifact: self.registry.clone(),
-                        still_queued: queued,
-                        blocked_id: None,
-                    })
+        let until_typing = probe.map(|probe| intake::UntilTyping {
+            inner: &bounded,
+            probe,
+            seen: std::cell::Cell::new(false),
+        });
+        let waited = match &until_typing {
+            Some(until_typing) => self.lock_with_runtime(agent_name, until_typing),
+            None => self.lock_with_runtime(agent_name, &bounded),
+        };
+        if waited.is_err() && until_typing.is_some_and(|until| until.seen.get()) {
+            return Ok(None);
+        }
+        let lock = waited.map_err(|error| {
+            if agent::AgentRuntime::cancelled(&bounded) {
+                let consequence = if queued {
+                    "the prompt stays pending, safe to send again"
                 } else {
-                    error
-                }
-            })?;
+                    "nothing was queued or typed, so the send is safe to retry"
+                };
+                // Name who holds the lock, so a stale holder from a dead or old
+                // process is visible instead of a bare timeout (#734
+                // chat-status-disagreement). A dead holder's flock is already
+                // released by the system; a live one is named by PID and command.
+                let holder = crate::lock_wait::describe(
+                    agent_name,
+                    &crate::lock_wait::contention(&self.registry, agent_name),
+                )
+                .map(|sentence| format!("; {sentence}"))
+                .unwrap_or_default();
+                AgentError::Pending(agent::UndeliveredMessage {
+                    message: format!(
+                        "agent {agent_name:?} {} {:.1}s send deadline; \
+                             {consequence}{holder}: {error}",
+                        agent::LOCKED_BY_ANOTHER_OPERATION,
+                        deadline.as_secs_f64()
+                    ),
+                    message_id: message_id.unwrap_or_default().to_owned(),
+                    artifact: self.registry.clone(),
+                    still_queued: queued,
+                    blocked_id: None,
+                })
+            } else {
+                error
+            }
+        })?;
         crate::relay::assert_sender_current(self).map_err(fail)?;
         let remaining = deadline
             .saturating_sub(started.elapsed())
             .max(Duration::from_millis(1));
-        Ok((
+        Ok(Some((
             lock,
             DrainOptions {
                 deadline: Some(remaining),
                 ..options
             },
-        ))
+        )))
     }
 
     /// The readiness budget of a send or drain (#703 send-lock-free-wait): the smaller of its
@@ -11933,6 +11958,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             let provenance = self.raw_slash_provenance(agent_name, raw)?;
             let record = self.load(agent_name)?;
             probe_loop.note_attempt(&record);
+            let _typing = self.mark_typing(&record.name);
             let result = if priority {
                 self.send_record_priority(&record, text, probe_options, message_id)
             } else {
@@ -12006,6 +12032,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     return Err(AgentError::Pending(pending));
                 }
                 record.input_allowed()?;
+                let _typing = self.mark_typing(&record.name);
                 // Resolved again in the hold, as the drain resolves
                 // its own: the path above only decided whether
                 // another probe was owed, before the wait.
@@ -22379,10 +22406,50 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         expected_token: Option<&str>,
         kind: SendKind,
     ) -> Result<QueueResult> {
-        // Only the lock's deadline comes from these controls, and
-        // they still name the kind this call is queueing.
-        let (_lock, _probe) =
-            self.delivery_lock(agent_name, DrainOptions::of_kind(kind), message_id, false)?;
+        // Queueing never waits for typing (#699 queue-beside-typing): while a delivery holds
+        // the lock, the prompt is queued beside it. A raw slash command is authorized under
+        // the lock itself, so it waits.
+        let started = Instant::now();
+        let deadline = self.send_deadline();
+        let mut typing = if raw.is_none() {
+            self.typing_probe(agent_name)
+        } else {
+            None
+        };
+        let _lock = loop {
+            // Only the lock's deadline comes from these controls, and
+            // they still name the kind this call is queueing.
+            let options = DrainOptions {
+                deadline: Some(
+                    deadline
+                        .saturating_sub(started.elapsed())
+                        .max(Duration::from_millis(1)),
+                ),
+                ..DrainOptions::of_kind(kind)
+            };
+            if let Some((lock, _)) = self.delivery_lock_or_typing(
+                agent_name,
+                options,
+                message_id,
+                false,
+                typing.as_ref(),
+            )? {
+                break lock;
+            }
+            match self.queue_beside_typing(
+                agent_name,
+                text,
+                not_after,
+                supersede_key,
+                message_id,
+                expected_token,
+                kind,
+            )? {
+                intake::Beside::Answered(result) => return Ok(*result),
+                intake::Beside::Ended => std::thread::sleep(Duration::from_millis(5)),
+                intake::Beside::NeedsLock => typing = None,
+            }
+        };
         // After the lock wait, never before it (#2838).
         let provenance = self.raw_slash_provenance(agent_name, raw)?;
         let provenance = provenance.as_ref();
@@ -22559,6 +22626,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             return self.cloud_send_journaled(&record, text, message_id, options.send_kind);
         }
         record.input_allowed()?;
+        let _typing = self.mark_typing(&record.name);
         let queue = self.queue(&record.name)?;
         let client = WorkspaceClient {
             client: self.client,
@@ -25987,6 +26055,7 @@ its drain would also type, so it was not queued",
                 probe.pacing_recipient = Some(record.name.clone());
                 record.supported()?;
                 record.input_allowed()?;
+                let _typing = self.mark_typing(&record.name);
                 let queue = self.queue(&record.name)?;
                 let client = WorkspaceClient {
                     client: self.client,
@@ -26238,6 +26307,7 @@ its drain would also type, so it was not queued",
                     return self.wake_headless_record(lock, &record);
                 }
                 record.input_allowed()?;
+                let _typing = self.mark_typing(&record.name);
                 let queue = self.queue(&record.name)?;
                 let result = agent::drain_managed(
                     &WorkspaceClient {
@@ -26356,6 +26426,7 @@ its drain would also type, so it was not queued",
             });
         }
         record.input_allowed()?;
+        let _typing = self.mark_typing(&record.name);
         let queue = self.queue(&record.name)?;
         agent::drain_managed_with_runtime(
             &WorkspaceClient {
@@ -43619,6 +43690,8 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
     mod idle_rows;
     /// Watch-pass recovery of a queue holding only inflight items (#1434).
     mod inflight_recovery;
+    /// #699 queue-beside-typing: queue-only sends beside a delivery.
+    mod intake;
     /// Supported launch-argument changes on a registered agent (#2558).
     mod launch_args;
     /// Launch specs written at start, read at adopt and anchor, and replayed by revive.

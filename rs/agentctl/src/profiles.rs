@@ -4323,8 +4323,18 @@ mod tests {
         assert_eq!(profile.model.as_deref(), Some("shared-model"));
         assert_eq!(profile.environment, ["HOST_ONLY=1"]);
         let fake = root.join("muse");
-        fs::write(&fake, "#!/bin/sh\nprintf 'live-model\\n'\n").unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        // Written by a child, so that no process another test starts can inherit it open for
+        // writing: running it would then fail with "Text file busy" (#2792).
+        assert!(Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '%s\n' '#!/bin/sh' 'echo live-model' > "$1" && chmod 755 "$1""#,
+                "sh"
+            ])
+            .arg(&fake)
+            .status()
+            .unwrap()
+            .success());
         probe_muse_model_with(&fake, "live-model").unwrap();
         assert!(probe_muse_model_with(&fake, "dead-model")
             .unwrap_err()

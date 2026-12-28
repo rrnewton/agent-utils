@@ -17,6 +17,14 @@ again.
 
 ## [Unreleased]
 
+## [0.54.4] - 2026-12-27
+
+### Fixed
+
+- `send --queue-only` no longer waits while another process types to the same agent (#699
+  queue-beside-typing). It waited for the whole delivery, up to minutes on a busy pane.
+  Moving, stopping or replacing the agent still makes it wait.
+
 ## [0.54.3] - 2026-12-27
 
 ### Fixed

@@ -479,7 +479,8 @@ REGISTRY/
   agents/NAME/           one directory per active agent: agent.json, queue/, logs
   agents/agent.json      the layout tripwire; not an agent
   locks/NAME.lock        the agent's lifecycle lock (and NAME.rank.lock,
-                          NAME.watcher.lock, NAME.viewer.lock for its headless viewer,
+                          NAME.watcher.lock, NAME.typing.lock and NAME.intake.lock for
+                          queue-only sends, NAME.viewer.lock for its headless viewer,
                           NAME.turnover.lock for its headless turnover)
   archive/NAME-TOKEN/    retired agents
   bridges/NAME/          chat bridges (a state directory, or a link to one)
@@ -669,6 +670,18 @@ Workers run in the directory given by `--cwd` (default: the current directory).
 They share its files and credentials. Separate Git worktrees are an operator
 choice when simultaneous edits need isolation; agent control does not require
 creating worktrees.
+
+#### Queueing beside a delivery
+
+`send --queue-only` stores a prompt and never waits for typing (#699). A delivery holds the
+lifecycle lock while it types, up to minutes on a busy pane. In the Rust edition it also
+holds `NAME.typing.lock` for that time, which says that the agent is only being typed to. A
+queue-only send that finds it held stores its prompt at once, holding `NAME.intake.lock`
+shared while it writes; the delivery waits for that lock before it lets go, so no rename,
+revive, stop or replace can begin in between. Every other holder of the lifecycle lock makes
+the send wait, and so do a raw slash command, an agent whose finished mark must be cleared,
+and a failed prompt sent again under its id. An older build or the Python edition sets no
+such mark: a queue-only send waits behind its deliveries as before.
 
 ## Private launch profiles and harness skills
 
