@@ -313,8 +313,17 @@ else
     fi
 
     nonce="gtverify-$(date +%s)-$$"
+    # `#511 voice-explicit-send-only`: post_reply must quote words the user really said, and the
+    # voice page is what tells the server what was heard. This script stands in for both. A server
+    # from before that check has no such address and reads no quote.
+    ask="send this to the channel"
+    request POST /api/v1/voice-heard "$WRITE_TOKEN" "{\"key\":\"$nonce\",\"text\":\"$ask\"}"
+    case "$STATUS" in
+        204|404) ;;
+        *) fail "check 6 (the ask): POST /api/v1/voice-heard returned $STATUS, expected 204. Body was: $BODY" ;;
+    esac
     tool_call "$WRITE_TOKEN" post_reply \
-        "{\"channel_id\":\"$CHANNEL\",\"text\":\"vibe-talk deployment check $nonce — this message was posted by the verification script and can be deleted.\"}"
+        "{\"channel_id\":\"$CHANNEL\",\"text\":\"vibe-talk deployment check $nonce — this message was posted by the verification script and can be deleted.\",\"user_request\":\"$ask\"}"
     [ "$STATUS" = "200" ] || fail "check 6 (propose): post_reply returned HTTP $STATUS, expected 200. Body was: $BODY"
     is_error="$(jget result.isError)"
     proposed="$(tool_text)"
@@ -336,6 +345,8 @@ If this mentions channel_not_writable, that channel is configured 'ro' — chang
         # `#34 voice-chat-write-confirm`: the model-facing tool only PROPOSES. A server that posted
         # here would be one whose agent can speak in your name without you.
         case "$proposed" in
+            "NOT SENT. Nothing was posted or proposed"*)
+                fail "check 6 (propose): post_reply refused the request and proposed nothing. It said: $proposed" ;;
             # NOT SENT YET since `#579 voice-send-confirm-timing`; NOT SENT from an older server.
             "NOT SENT YET."*|"NOT SENT."*) ;;
             *) fail "check 6 (propose): post_reply did not say NOT SENT YET. This server lets the model post without a separate confirmation. It said: $proposed" ;;
