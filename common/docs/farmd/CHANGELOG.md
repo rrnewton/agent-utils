@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.67.3] - 2026-12-28
+
+- **What your computer takes, replacing the rule of 0.67.1:** every computer with Podman runs any farm job that fits the limits its owner set, always in a sealed container without network. A list of job kinds (`profiles`) adds kinds of its own and no longer keeps the others out. The limits for CPU, memory and disk stay as you set them, and so does your pause file. The worker says so in one sentence in its log, with your limits and how to pause. `"farm_containers": false` still says no to these jobs.
+- **Graphics card:** a computer whose owner set `gpu_memory_bytes` also takes container jobs that need its NVIDIA card, inside Windows (WSL) without any further setup and on Linux once NVIDIA's container toolkit is installed. Without that setting the card is never used.
+- `farmd adv image public --digest HEX` lets every registered worker have that one image; `private` takes it back. All other images still go only to workers of trusted owners.
+- The fleet page says for every machine which jobs it runs, and how to pause it.
+
 ## [0.67.2] - 2026-12-28
 
 - The operator can hold back updates for single computers: `update-holds.json` in the server's state directory is a JSON list of token ids, for example `["office-pc"]`. A computer on the list is offered no release and keeps its program; it needs no change on that computer and works with every older version. The server reads the file at each request. If the file can't be read as such a list, nobody is offered a release until it is repaired.

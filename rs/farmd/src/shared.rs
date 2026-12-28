@@ -189,8 +189,8 @@ pub struct WorkerConfig {
     #[serde(default)]
     pub cuda_probe: Option<CudaProbeConfig>,
     /// Take the farm's general container jobs when Podman is there and no
-    /// `oci_runner` is set. Absent, only a machine whose owner listed no
-    /// profiles does, so that an update never adds to a list.
+    /// `oci_runner` is set. Absent means yes, also beside listed profiles: the
+    /// owner's limits decide what fits. `false` is the owner's explicit no.
     #[serde(default)]
     pub farm_containers: Option<bool>,
     /// Optional single generic signed-OCI rootless-Podman runner capability
@@ -326,8 +326,9 @@ pub struct OciRunnerConfig {
 
 impl OciRunnerConfig {
     /// The runner every worker has unless its owner wrote another one: images
-    /// the farm sent and no others, any kind of job, no network, no GPU.
-    pub fn farm_default() -> Self {
+    /// the farm sent and no others, any kind of job, no network. The graphics
+    /// card only when the owner set aside memory of it (`allow_gpu`).
+    pub fn farm_default(allow_gpu: bool) -> Self {
         OciRunnerConfig {
             classes: crate::CLASSES.iter().map(|c| c.to_string()).collect(),
             placements: vec!["foreground".into(), "background".into()],
@@ -338,7 +339,7 @@ impl OciRunnerConfig {
             pids: oci_pids_default(),
             storage_root: None,
             limits: oci_limits_default(),
-            allow_gpu: false,
+            allow_gpu,
             #[cfg(not(windows))]
             gpu_devices: vec![],
         }

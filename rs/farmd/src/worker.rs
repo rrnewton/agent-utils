@@ -328,16 +328,42 @@ fn confirm_update(trial: &mut Option<(PathBuf, Instant)>) {
 }
 
 /// Whether this machine takes the farm's general container jobs without its
-/// owner having set up a runner.
+/// owner having set up a runner. Its limits decide what fits, never a list of
+/// job kinds: `profiles` only adds to these jobs.
 fn takes_farm_default(cfg: &WorkerConfig) -> bool {
-    cfg.oci_runner.is_none() && cfg.farm_containers.unwrap_or(cfg.profiles.is_empty())
+    cfg.oci_runner.is_none() && cfg.farm_containers.unwrap_or(true)
+}
+
+/// Whether the farm's own runner may use the graphics card: the owner set aside
+/// some of its memory, and a container can reach it.
+fn offers_graphics(cfg: &WorkerConfig) -> bool {
+    cfg.gpu_memory_bytes.is_some_and(|n| n > 0) && executor::graphics_args(Path::new("/")).is_ok()
+}
+
+/// What the owner reads once the farm's own runner is on.
+fn takes_any_job(cfg: &WorkerConfig) -> String {
+    let pause = cfg.veto_file.as_ref().map_or_else(
+        || "stop the farm service".to_string(),
+        |p| format!("create the file {}", p.display()),
+    );
+    let graphics = match cfg.gpu_memory_bytes {
+        Some(n) if offers_graphics(cfg) => format!(", {:.1} GB of graphics memory", n as f64 / 1e9),
+        _ => String::new(),
+    };
+    format!(
+        "this computer runs any farm job, in a sealed container and within the limits you set \
+         ({} CPUs, {:.1} GB of memory{graphics}); to pause it, {pause}",
+        cfg.cpus,
+        cfg.memory_bytes as f64 / 1e9
+    )
 }
 
 /// Give a worker whose owner wrote no runner the farm's own, once Podman is there.
 fn default_runner(ctx: &mut Ctx) {
     if takes_farm_default(&ctx.cfg) && self_report(ctx).podman {
-        ctx.cfg.oci_runner = Some(shared::OciRunnerConfig::farm_default());
-        eprintln!("farmd worker: this computer now takes the farm's container jobs");
+        let graphics = offers_graphics(&ctx.cfg);
+        ctx.cfg.oci_runner = Some(shared::OciRunnerConfig::farm_default(graphics));
+        eprintln!("farmd worker: {}", takes_any_job(&ctx.cfg));
         start_image_fetcher(ctx);
     }
 }
@@ -529,6 +555,8 @@ fn synthesize_oci_profile(cfg: &WorkerConfig, job: &Job) -> Result<Option<Profil
     };
     if wants_gpu {
         executor.devices = oci.gpu_devices.clone();
+        // An owner's own Podman wrapper brings its own way to the card.
+        executor.graphics = oci.binary.is_none() && oci.gpu_devices.is_empty();
     }
     Ok(Some(Profile {
         argv: vec![],
@@ -1451,7 +1479,10 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
     let mut ad = advertise(&cfg, &[], None, &reserved, &BTreeMap::new());
     if takes_farm_default(&cfg) {
         // What [`default_runner`] adds; a config without a single job setting is the normal one.
-        ad.oci_runner = Some(oci_runner_ad(&shared::OciRunnerConfig::farm_default()));
+        let graphics = offers_graphics(&cfg);
+        ad.oci_runner = Some(oci_runner_ad(&shared::OciRunnerConfig::farm_default(
+            graphics,
+        )));
     }
     validate_ad(&ad).map_err(|e| {
         if e.starts_with("limits-") {
@@ -6328,7 +6359,7 @@ mod tests {
     }
 
     #[test]
-    fn an_owner_can_keep_a_machine_to_its_own_profiles() {
+    fn a_list_of_profiles_adds_to_the_farms_jobs_and_never_shuts_them_out() {
         let state = std::env::temp_dir().join(format!("farmd-own-{}", std::process::id()));
         let load = |extra: serde_json::Value| {
             let mut c = json!({"state_dir": state, "slots": 1, "cpus": 2,
@@ -6340,7 +6371,14 @@ mod tests {
             load_config_bytes(c.to_string().as_bytes(), Path::new("worker.json"))
         };
         let takes = |extra| takes_farm_default(&load(extra).unwrap());
-        assert!(!takes(json!({})), "a list is a list");
+        assert!(takes(json!({})), "limits decide, not a list");
+        let cfg = load(json!({"veto_file": "/home/me/pause"})).unwrap();
+        let said = takes_any_job(&cfg);
+        assert!(
+            said.contains("2 CPUs, 4.3 GB") && said.contains("/home/me/pause"),
+            "{said}"
+        );
+        assert_eq!(cfg.cpus, 2, "the limits stay the owner's");
         assert!(takes(json!({"farm_containers": true})));
         assert!(!takes(json!({"farm_containers": false})));
         // Neither a list nor the farm's jobs: nothing this machine could do.

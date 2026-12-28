@@ -1048,6 +1048,10 @@ pub struct Executor {
     /// than mis-reaping it (`deny_unknown_fields`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<DeviceGrant>,
+    /// Give the container this computer's NVIDIA card ([`graphics_args`]). Only
+    /// the farm's own runner sets it; no config can.
+    #[serde(skip)]
+    pub graphics: bool,
     /// A subordinate mapping and starting user, absent by default.
     /// Skipped when absent, like `devices`, so a default record is
     /// byte-identical and an old farmd retains a new one unparsable.
@@ -1113,6 +1117,7 @@ impl Default for Executor {
             pids: pids_default(),
             storage_root: None,
             devices: vec![],
+            graphics: false,
             identity: None,
             capabilities: vec![],
             build_mount: false,
@@ -1125,6 +1130,36 @@ impl Default for Executor {
             limits: limits_default(),
         }
     }
+}
+
+/// What a container needs to reach this computer's NVIDIA card, or why it can't.
+/// Under WSL that is one device and Windows' driver folder, read-only; elsewhere
+/// NVIDIA's container toolkit must have described the card to Podman.
+pub(crate) fn graphics_args(root: &Path) -> Result<Vec<String>, String> {
+    let mut args: Vec<String> = ["MEMORY_LIMIT_GB", "MEMORY_FRACTION", "COMPUTE_PERCENT"]
+        .iter()
+        .map(|v| format!("--env=FARMD_GPU_{v}"))
+        .collect();
+    if root.join("dev/dxg").exists() {
+        args.extend([
+            "--device=/dev/dxg".into(),
+            "--volume=/usr/lib/wsl:/usr/lib/wsl:ro".into(),
+            "--env=LD_LIBRARY_PATH=/usr/lib/wsl/lib".into(),
+        ]);
+        return Ok(args);
+    }
+    let described = ["etc/cdi", "var/run/cdi"].iter().any(|d| {
+        std::fs::read_dir(root.join(d)).is_ok_and(|files| {
+            files.flatten().any(|f| {
+                std::fs::read_to_string(f.path()).is_ok_and(|t| t.contains("nvidia.com/gpu"))
+            })
+        })
+    });
+    if !described {
+        return Err("graphics-not-reachable: no /dev/dxg and no NVIDIA description in /etc/cdi (install nvidia-container-toolkit and run nvidia-ctk cdi generate)".into());
+    }
+    args.push("--device=nvidia.com/gpu=all".into());
+    Ok(args)
 }
 
 /// `name@sha256:<64 lowercase hex>` with no tag on the last component.
@@ -3429,6 +3464,9 @@ pub(crate) fn plan_with(preflighted: PreflightedPlan<'_>) -> Result<Plan, String
     for g in devices {
         args.push(format!("--device={}:{}:{}", g.path, g.path, g.access));
     }
+    if ex.graphics {
+        args.extend(graphics_args(Path::new("/"))?);
+    }
     if let Some(name) = &name {
         // Split rides in the isolation flags above, never the
         // default: default Podman asks the user manager for a scope
@@ -5727,6 +5765,30 @@ mod tests {
         assert!(serde_json::to_string(&r)
             .unwrap()
             .contains(r#""systempaths_unconfined":true"#));
+    }
+
+    #[test]
+    fn graphics_reach_a_container_under_wsl_and_through_nvidias_description() {
+        let root = std::env::temp_dir().join(format!("farmd-graphics-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("etc/cdi")).unwrap();
+        let none = graphics_args(&root).unwrap_err();
+        assert!(none.starts_with("graphics-not-reachable"), "{none}");
+        // Another vendor's description is no NVIDIA card.
+        std::fs::write(root.join("etc/cdi/other.yaml"), "kind: example.com/fpga").unwrap();
+        assert!(graphics_args(&root).is_err());
+        std::fs::write(root.join("etc/cdi/nvidia.yaml"), "kind: nvidia.com/gpu").unwrap();
+        let linux = graphics_args(&root).unwrap();
+        assert!(linux.contains(&"--device=nvidia.com/gpu=all".to_string()));
+        std::fs::create_dir_all(root.join("dev")).unwrap();
+        std::fs::write(root.join("dev/dxg"), "").unwrap();
+        let wsl = graphics_args(&root).unwrap();
+        assert!(wsl.contains(&"--device=/dev/dxg".to_string()));
+        // Every folder of the computer that goes in is read-only.
+        assert!(wsl
+            .iter()
+            .filter(|a| a.starts_with("--volume"))
+            .all(|a| a.ends_with(":ro")));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

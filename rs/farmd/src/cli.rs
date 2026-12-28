@@ -132,7 +132,7 @@ const COMMANDS: &[Command] = &[
     row("quickstart", Audience::Learn, "install and run the local demo, limits first", Some("the demo and the Windows client, limits first"), &[], Tier::Top, DOCUMENT),
     row("userguide", Audience::Learn, "detailed rules, defaults, limits, and non-claims", Some("detailed rules, defaults, limits, and non-claims"), &[], Tier::Top, DOCUMENT),
     row("token", Audience::Operators, "mint|mint-pairing|list|revoke|bind-worker-view tokens (hash stored, shown once)", None, &["mint", "mint-pairing", "list", "revoke", "bind-worker-view"], Tier::Adv, JsonClass::RefusesSome(&[("mint", "a minted token is a secret shown once in plain form, and it doesn't acquire a second machine-readable copy of itself here")])),
-    row("image", Audience::Operators, "add|list|remove|trusted: container images the server hands out", None, &["add", "list", "remove", "trusted"], Tier::Adv, JsonClass::Answers),
+    row("image", Audience::Operators, "add|list|remove|trusted|public|private: container images the server hands out", None, &["add", "list", "remove", "trusted", "public", "private"], Tier::Adv, JsonClass::Answers),
     row("identity", Audience::Operators, "print the server public key clients pin (--server-key)", None, &[], Tier::Adv, JsonClass::Answers),
     row("serve", Audience::Operators, "queue server on numeric loopback or unix:/abs/path (+ --http-listen)", None, &[], Tier::Adv, DAEMON),
     row("worker", Audience::Operators, "pull worker from a strict JSON config", None, &[], Tier::Adv, DAEMON),
@@ -668,7 +668,7 @@ fn print_help(cmd: &str, text: &str) {
 /// with a socket, a unit, or an output name isn't what Linux does.
 const HELP: &[(&str, &str)] = &[
         ("token", "farmd token bind-worker-view --state DIR --id CLIENT --worker WORKER\n  Give an existing dashboard client access to the running jobs on one\n  registered worker. Example: farmd token bind-worker-view --state state --id desktop --worker w1\nfarmd token mint --state DIR --id ID --role submitter|worker|client|admin\nfarmd token mint-pairing --state DIR --id ID --role ROLE [--ttl-secs 900]\n  Mint-pairing prints one JSON single-use pairing token with its expiry;\n  the installer redeems it once for a long-lived credential.\nfarmd token list --state DIR\nfarmd token revoke --state DIR --id ID\n  Mint prints a 256-bit token once; only its SHA-256 is stored under\n  DIR/tokens/, and an existing ID refuses as token-exists. Never redirect\n  a mint straight at a token file: the shell truncates that file before\n  farmd can refuse, and the token cannot be recovered from its hash.\n  Refuse an existing destination, mint to a fresh temporary file in the\n  same directory, and move it into place only on success (replace DIR):\n    (set -eu; f=\"$HOME/.local/state/farmd/credentials/w1.token\"; [ ! -e \"$f\" ]; [ ! -L \"$f\" ]\n     install -d -m 700 \"$(dirname \"$f\")\"; tmp=$(mktemp \"$f.tmp.XXXXXX\")\n     if farmd token mint --state DIR --id w1 --role worker >\"$tmp\"\n     then chmod 600 \"$tmp\" && mv \"$tmp\" \"$f\"\n     else rm -f \"$tmp\"; exit 1; fi)\n  Credentials are state, not configuration: tokens belong in\n  ~/.local/state/farmd/credentials/ (directory 700, files 600), never\n  ~/.config, which home directory sync is built to carry; the non-secret\n  worker config stays there. .local/state is a convention, not a\n  guarantee: before minting, verify the credentials directory and the\n  server state (identity included) are local and excluded from home\n  directory sync, shared filesystems, and unchosen archives. Farmd\n  cannot detect sync. A token that has been synced or archived is\n  revoked and re-minted, never just moved. Tokens do not expire.\n  Revoke refuses new requests at once; it does not\n  stop a running attempt. A lost token file means drain, revoke, mint a\n  new token, and restart the client with the new file.\n"),
-        ("image", "farmd image add --state DIR --archive FILE --unpacked-bytes N\n  Put a container image where workers can download it. Prepare it with:\n    podman tag IMAGE localhost/farm-image:TAG\n    podman save --format oci-archive -o FILE localhost/farm-image:TAG\n    podman image inspect --format '{{.Size}}' IMAGE   (this is N)\n  Prints the name a job uses as its image. Only registered workers of\n  trusted owners may download images or receive jobs that use them.\nfarmd image list --state DIR\nfarmd image remove --state DIR --digest HEX\nfarmd image trusted --state DIR [--owner LABEL --set NAME,NAME]\n  List current approvals or replace one approved owner's whole set of\n  registered workers. Use a private owner label and --set '' to revoke.\n  A new credential needs new approval. Only the server operator can do this.\n"),
+        ("image", "farmd image add --state DIR --archive FILE --unpacked-bytes N\n  Put a container image where workers can download it. Prepare it with:\n    podman tag IMAGE localhost/farm-image:TAG\n    podman save --format oci-archive -o FILE localhost/farm-image:TAG\n    podman image inspect --format '{{.Size}}' IMAGE   (this is N)\n  Prints the name a job uses as its image. Only registered workers of\n  trusted owners may download images or receive jobs that use them.\nfarmd image list --state DIR\nfarmd image remove --state DIR --digest HEX\nfarmd image trusted --state DIR [--owner LABEL --set NAME,NAME]\n  List current approvals or replace one approved owner's whole set of\n  registered workers. Use a private owner label and --set '' to revoke.\n  A new credential needs new approval. Only the server operator can do this.\nfarmd image public --state DIR --digest HEX\nfarmd image private --state DIR --digest HEX\n  Let every registered worker have this one image, or take that back. Check\n  first that it holds no weights, tokens or private files: a worker keeps\n  what it has downloaded.\n"),
         ("identity", "farmd identity --state DIR\n  Prints the server Ed25519 public key (64 hex), creating the mode-600\n  private identity in DIR on first use. Pin it on every client:\n  --server-key HEX. Clients verify a fresh nonce signature before\n  sending any token. Verify DIR is local and excluded from home\n  directory sync, shared filesystems, and unchosen archives.\n"),
         ("release", "farmd release --job ID [farm connection options]\n  Return the manually held job with ID from farmd queue to admission.\n  Example: farmd release --job job-000042 --backend-config farm.json\n\nfarmd release keygen --out FILE\nfarmd release sign --key FILE --dir DIR --version X.Y.Z [--platform-file PLAT=FILE]...\n  Offline Ed25519 release signing (separate from the live server's transport\n  identity.key). keygen writes a mode-600 private key to FILE and prints its\n  64-hex public key for pinning in client/worker release_keys and portal\n  --release-key. sign hashes each release binary in DIR and writes a pre-signed\n  DIR/releases.json; farmd serve never signs releases itself.\n"),
         ("serve", "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--connection-deadline-ms 30000]\n            [--worker-stale-ms 60000] [--class-credit ci=7200000]...\n            [--max-queued-jobs 1000] [--max-active-per-submitter 500]\n            [--max-state-bytes 68719476736] [--retain-terminal-jobs 1000]\n            [--attempt-grace-ms 3600000] [--releases-dir DIR]\n  Numeric loopback or unix:/abs/path only: anything else refuses by\n  name. Port 0 picks a free port. Prints one JSON line {\"listening\":...,\"state\":...,\"server_key\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0, soak 0; aged protection is decided before credits.\n  --releases-dir DIR publishes signed client/worker binaries from DIR over the\n  authenticated releases API (Linux farmd + Windows farmd.exe) for self-update.\n"),
@@ -1026,7 +1026,7 @@ fn image_command(rest: &[String], json: bool) -> Result<i32, String> {
     let options: &[&str] = match sub {
         "add" => &["state", "archive", "unpacked-bytes"],
         "list" => &["state"],
-        "remove" => &["state", "digest"],
+        "remove" | "public" | "private" => &["state", "digest"],
         "trusted" => &["state", "owner", "set"],
         _ => {
             return Err(format!(
@@ -1052,11 +1052,20 @@ fn image_command(rest: &[String], json: bool) -> Result<i32, String> {
         }
         "list" => {
             let images = image_store::list(state)?;
+            let public = image_store::public(state)?;
             if json {
-                print(&json!({"schema": "farmd/image-list/v1", "images": images}));
+                print(
+                    &json!({"schema": "farmd/image-list/v1", "images": images, "public": public}),
+                );
             } else {
                 for i in &images {
-                    println!("{}\t{} bytes\ttrusted owners", i.offer.image, i.offer.bytes);
+                    let open = oci_image_digest(&i.offer.image).is_some_and(|d| public.contains(d));
+                    let who = if open {
+                        "every worker"
+                    } else {
+                        "trusted owners"
+                    };
+                    println!("{}\t{} bytes\t{who}", i.offer.image, i.offer.bytes);
                 }
             }
         }
@@ -1065,6 +1074,15 @@ fn image_command(rest: &[String], json: bool) -> Result<i32, String> {
             image_store::remove(state, digest)?;
             if json {
                 print(&json!({"schema": "farmd/image-remove/v1", "digest": digest}));
+            }
+        }
+        "public" | "private" => {
+            let digest = o.req("digest")?;
+            image_store::set_public(state, digest, sub == "public")?;
+            if json {
+                print(
+                    &json!({"schema": "farmd/image-audience/v1", "digest": digest, "audience": sub}),
+                );
             }
         }
         _ => {

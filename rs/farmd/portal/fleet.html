@@ -114,6 +114,7 @@
     <section aria-labelledby="workers-title">
       <h2 id="workers-title">Workers</h2>
       <ul id="attention" class="attention" hidden></ul>
+      <p class="muted">To pause your own computer, enter <code>touch ~/.config/farmd/VETO</code> in its Linux terminal. To let it continue, enter <code>rm ~/.config/farmd/VETO</code>.</p>
       <div class="panel">
         <div class="scroll"><table id="workers"></table></div>
         <div class="pager">
@@ -391,6 +392,13 @@
       }[r.update.outcome] || "Unknown";
       return r.update.checked_ms ? `${said}, checked ${when(r.update.checked_ms, true)}` : said;
     }
+    // Which jobs a machine runs. Its limits decide, not a list, unless it has no Podman.
+    function jobs(w) {
+      if (!w.oci_runner) return w.profiles.join(", ") || "—";
+      const graphics = w.gpu_memory_bytes ? ` and ${figure(gib(w.gpu_memory_bytes), 1)} GB of graphics memory` : "";
+      return `Any farm job in a sealed container, up to ${figure(w.cpu_millicores / 1000, 1)} CPUs, ` +
+        `${figure(gib(w.memory_bytes), 1)} GB of memory${graphics}`;
+    }
     // What to do on a machine, or why it waits. Its own list: a table column would be cut off.
     function attention(w) {
       const lines = [...(w.next_steps || [])];
@@ -485,7 +493,7 @@
         ["RAM", true, (w) => figure(gib(w.memory_bytes), 1) + " GB"],
         ["GPU memory", true, (w) => w.gpu_memory_bytes ? figure(gib(w.gpu_memory_bytes), 1) + " GB" : "—"],
         ["GPU TFLOPS", true, (w) => w.gpu_tflops ? figure(w.gpu_tflops) : "—"],
-        ["Profiles", false, (w) => w.profiles.join(", ") || "—"],
+        ["Runs", false, jobs],
         ["Labels", false, (w) => w.labels.join(", ") || "—"],
       ], data.workers, "No workers registered yet.");
       const notes = data.workers.flatMap(attention);
