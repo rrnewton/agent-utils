@@ -17,6 +17,12 @@ again.
 
 ## [Unreleased]
 
+## [0.55.1] - 2026-12-28
+
+### Fixed
+
+- An event sink's dropped-count lock is unlocked explicitly, not only closed. A child process being started in another thread could keep a copy of it for a moment, and a wake in that moment left its queue past `max_queued` until the next one.
+
 ## [0.55.0] - 2026-12-28
 
 ### Added

@@ -1347,10 +1347,23 @@ fn kill_group(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
+/// A held count lock. Dropping it unlocks explicitly: closing alone does not while a child
+/// another thread is starting still has a copy of the descriptor, between fork and exec, and
+/// a wake that finds the lock busy skips its trim.
+struct SinkLock(fs::File);
+
+impl Drop for SinkLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: the descriptor is this file's own and still open.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 /// The sink's count lock, held exclusive until dropped: one regular private file of this
 /// account, no link followed, so a pipe or a link where it belongs refuses instead of
 /// locking something else (#3047).
-fn sink_lock(path: &Path, blocking: bool) -> Result<Option<fs::File>, String> {
+fn sink_lock(path: &Path, blocking: bool) -> Result<Option<SinkLock>, String> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     let file = fs::OpenOptions::new()
@@ -1380,7 +1393,7 @@ fn sink_lock(path: &Path, blocking: bool) -> Result<Option<fs::File>, String> {
     loop {
         // SAFETY: flock takes the descriptor of the open lock file.
         if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
-            return Ok(Some(file));
+            return Ok(Some(SinkLock(file)));
         }
         let error = io::Error::last_os_error();
         if !blocking && error.kind() == io::ErrorKind::WouldBlock {
@@ -3592,6 +3605,22 @@ mod tests {
         sink.record_binding_changed("repointed", &["C1".to_owned()], &revision);
         assert_eq!(queued_records(&dir).len(), 1);
         assert_eq!(dropped_count(&dir).expect("counted")["dropped"], 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A copy of the descriptor, as a child between fork and exec holds one, keeps nothing
+    /// locked once the holder is done.
+    #[test]
+    fn a_dropped_count_lock_is_free_while_a_copy_of_its_descriptor_lives() {
+        let dir = temp_dir("lock-copy");
+        fs::create_dir_all(&dir).expect("a directory");
+        let path = dir.join(".dropped.lock");
+        let lock = sink_lock(&path, true).expect("a lock").expect("held");
+        let copy = lock.0.try_clone().expect("a copy");
+        assert!(sink_lock(&path, false).expect("readable").is_none());
+        drop(lock);
+        assert!(sink_lock(&path, false).expect("readable").is_some());
+        drop(copy);
         let _ = fs::remove_dir_all(&dir);
     }
 
