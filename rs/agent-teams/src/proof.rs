@@ -1106,6 +1106,12 @@ pub fn this_host() -> String {
             return host;
         }
     }
+    // The name `machine add` gave this host, when it is not the hostname.
+    if let Ok(host) = std::fs::read_to_string(config_dir().join("host")) {
+        if !host.trim().is_empty() {
+            return host.trim().to_string();
+        }
+    }
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|s| {
             s.trim()

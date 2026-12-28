@@ -152,6 +152,17 @@ SSH AND LINKS
                                        On a route with an `uplink` object,
                                        run also collects the machine's mail.
 
+CLOUD MACHINES
+  machine add NAME --ssh ALIAS --team FLEET --registry R [--agent NAME]
+      [--ssh-config FILE] [--home-registry R] [--home-name HOST] [--apply]
+                                       Make the agents of registry R on that
+                                       machine reachable, both ways. Shows the
+                                       plan; changes nothing without --apply.
+                                       --agent gets mail that names nobody.
+  machine check [NAME] [--json]        Read-only test of both sides and ways.
+  machine list [--json]                Machines, links and waiting mail.
+  machine remove NAME [--apply]        Undo add, also when the machine is gone.
+
 CHAT RELAY (provider-neutral; Slack, Discord, or any bridge that reports
 the poster's sender ID and can post into a channel)
   relay-in --route R --peer-sender ID [--channel C] [--thread T]
@@ -352,6 +363,7 @@ fn run_inner(args: &[String]) -> Result<i32, DataError> {
         "fence" => cmd_fence(&globals, cmd_args),
         "ssh" => cmd_ssh(&globals, cmd_args),
         "link" => cmd_link(&globals, cmd_args),
+        "machine" => cmd_machine(&globals, cmd_args),
         "relay-in" => cmd_relay_in(&globals, cmd_args),
         "relay" => cmd_relay(&globals, cmd_args),
         other => Err(err(
@@ -437,6 +449,10 @@ fn positional(args: &[String]) -> Vec<String> {
         "--repo-url",
         "--provider",
         "--relay",
+        "--ssh",
+        "--ssh-config",
+        "--home-registry",
+        "--home-name",
     ];
     let mut out = Vec::new();
     let mut i = 0;
@@ -4870,6 +4886,63 @@ fn cmd_ssh(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     Ok(0)
 }
 
+/// `machine add|check|remove|list`, and `machine side` for the far end.
+fn cmd_machine(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
+    let place = crate::machine::Place {
+        state: globals.state.clone(),
+        config: globals.config.clone(),
+        teams_file: globals.teams_file(),
+        host: globals.host.clone(),
+    };
+    let words = positional(args);
+    let word = |n: usize, what: &str| {
+        words
+            .get(n)
+            .cloned()
+            .ok_or_else(|| err("usage", format!("machine needs {what}")))
+    };
+    let needed = |flag: &str| {
+        flag_value(args, flag).ok_or_else(|| {
+            err(
+                "usage",
+                format!("machine add needs {flag}; see agent-teams help"),
+            )
+        })
+    };
+    let apply = has_flag(args, "--apply");
+    match word(0, "add, check, remove or list")?.as_str() {
+        "add" => crate::machine::add(
+            &place,
+            &crate::machine::Request {
+                name: word(1, "a NAME")?,
+                ssh: needed("--ssh")?,
+                ssh_config: flag_value(args, "--ssh-config"),
+                team: needed("--team")?,
+                registry: needed("--registry")?,
+                agent: flag_value(args, "--agent"),
+                home_registry: flag_value(args, "--home-registry"),
+                home_name: flag_value(args, "--home-name"),
+            },
+            apply,
+        ),
+        "remove" => crate::machine::remove(&place, &word(1, "a NAME")?, apply),
+        "check" => crate::machine::check(&place, words.get(1).map(String::as_str), globals.json),
+        "list" => crate::machine::list(&place, globals.json),
+        "side" => {
+            let mut text = String::new();
+            std::io::stdin().take(65_536).read_to_string(&mut text)?;
+            let answer = crate::machine::side(
+                &place,
+                &word(1, "a side verb")?,
+                &serde_json::from_str(&text)?,
+            )?;
+            println!("{answer}");
+            Ok(0)
+        }
+        other => Err(err("usage", format!("unknown machine command {other:?}"))),
+    }
+}
+
 fn cmd_link(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     let parts = positional(args);
     let (verb, route_name) = match parts.as_slice() {
@@ -5253,9 +5326,13 @@ fn open_uplink(route: &crate::route::SshRoute, peer: &str) -> Result<OpenUplink,
         .args(&argv[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("ssh failed to start: {e}"))?;
+    if let Some(stderr) = child.stderr.take() {
+        let address = route.target.clone();
+        std::thread::spawn(move || log_without_address(stderr, &address));
+    }
     let (Some(stdout), Some(mut stdin)) = (child.stdout.take(), child.stdin.take()) else {
         let _ = child.kill();
         let _ = child.wait();
@@ -5285,6 +5362,33 @@ fn open_uplink(route: &crate::route::SshRoute, peer: &str) -> Result<OpenUplink,
     let _ = child.kill();
     let _ = child.wait();
     Err(failed)
+}
+
+/// Pass on what ssh says, without the machine's address: this ends in a
+/// service's log.
+fn log_without_address(stderr: impl std::io::Read, address: &str) {
+    use std::io::BufRead;
+    let bare = address
+        .strip_prefix("ssh://")
+        .and_then(|rest| rest.rsplit_once(':'))
+        .map_or(address, |(host, _)| host)
+        .trim_matches(['[', ']']);
+    let mut reader = BufReader::new(stderr);
+    loop {
+        let mut line = Vec::new();
+        match (&mut reader).take(4_096).read_until(b'\n', &mut line) {
+            Ok(n) if n > 0 => {
+                let text = String::from_utf8_lossy(&line);
+                let text = if bare.is_empty() {
+                    text.into_owned()
+                } else {
+                    text.replace(bare, "<address>")
+                };
+                eprintln!("ssh: {}", crate::envelope::escape_field(text.trim_end()));
+            }
+            _ => return,
+        }
+    }
 }
 
 /// Retry this host's deferred mail once, beside the session that just

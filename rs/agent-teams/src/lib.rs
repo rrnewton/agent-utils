@@ -18,6 +18,7 @@ pub mod health;
 pub mod hostindex;
 pub mod jsonfile;
 pub mod ledger;
+pub mod machine;
 pub mod model;
 pub mod proof;
 pub mod relay;

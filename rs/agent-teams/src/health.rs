@@ -297,7 +297,8 @@ pub fn evaluate_with_cloud_probe(
     }
     let designated = designated_name(&registry);
     let pinned = pinned_agent(declaration);
-    if let Some(agent) = &pinned {
+    // In a `members` team the name is a choice: who gets mail for nobody.
+    if let Some(agent) = pinned.as_ref().filter(|_| !declaration.members) {
         flags.push(flag(
             "pinned-agent",
             format!("team {team}: declaration pins deliverer agent {agent:?}; a pinned name goes stale when that agent is retired"),
@@ -327,7 +328,7 @@ pub fn evaluate_with_cloud_probe(
     };
     // Designation agreement.
     if let (Some(agent), Some(root)) = (&pinned, &designated) {
-        if agent != root {
+        if agent != root && !declaration.members {
             flags.push(flag(
                 "target-not-designated",
                 format!("team {team}: declaration delivers to {agent:?} but the registry's designated coordinator is {root:?}"),

@@ -376,8 +376,8 @@ the coordinator should write to other teams.
   The key's holder chooses neither flag, which is what makes the peer
   authenticated rather than asserted. A line enrolled before
   `--peer-auth` existed still carries direct mail; add the flag to it
-  before that peer relays anything. agent-teams never edits
-  `authorized_keys`. Dedicated keys are optional.
+  before that peer relays anything. Only `machine add` and `machine remove`
+  edit `authorized_keys`. Dedicated keys are optional.
 - `link run ROUTE | up ROUTE | down ROUTE | status [ROUTE]` — managed
   persistent links (OpenSSH ControlMaster). Health lands in
   `links/<route>.json` with `checked_at`, `since` (when the state began,
@@ -388,8 +388,8 @@ the coordinator should write to other teams.
   `link down` is a decision rather than an observation, so a manual
   down stays down however old it is, legacy records included. `status`
   names a stale record instead of presenting it as current. Run
-  `link run` under a user service you install; agent-teams never runs
-  `systemctl`. The runner pings and writes health; it does not start or
+  `link run` under a user service you install; only `machine add` and
+  `machine remove` run `systemctl`. The runner pings and writes health; it does not start or
   supervise an ssh master, back off, or fail over.
 
 ## Routes
@@ -498,6 +498,51 @@ A refusal writes nothing on home. A delivered message says `report from an
 agent on machine cloud-1, not from the owner or a user`, so a reader never
 takes it for an instruction by a person. An unusable `uplink` value is an
 error, never a default.
+
+### Adding and removing a cloud machine
+
+`machine add` does all of the above in one command. It needs three things:
+the machine runs `agentctl` with a registry, you can log in there with ssh and
+its host key is already known here, and both machines have the same system and
+processor type (the program is copied from this host).
+
+```bash
+agent-teams machine add cloud-1 --ssh ALIAS --team crew \
+    --registry /home/agent/work/.agentctl --agent cl-build          # the plan
+agent-teams machine add cloud-1 --ssh ALIAS --team crew \
+    --registry /home/agent/work/.agentctl --agent cl-build --apply  # do it
+agent-teams machine check cloud-1
+agent-teams send crew@cloud-1 --text 'Are you there?'
+agent-teams machine remove cloud-1 --apply
+```
+
+Without `--apply`, `add` and `remove` only look and show the plan. A team that
+is not declared on this host yet also needs `--home-registry R`, and a host
+whose own name does not fit (upper case, for example) `--home-name HOST`.
+
+On the machine `add` puts the program under `~/.local/share/agent-teams/bin`,
+writes the settings (`members` on, mail that names nobody goes to `--agent`,
+mail from here only, held back above 30 messages an hour), and adds one marked
+line to `~/.ssh/authorized_keys`. That line allows `agent-teams serve` and
+nothing else. The old file is kept beside it as `authorized_keys.before-agent-teams-*`;
+no other line changes. On this host it makes the message key, pins the
+machine's host key, writes a private route file, lets the team accept `info`,
+`request` and `reply` from the machine (not `hold` or `resume`), and starts the
+user service `agent-teams-link-NAME`. Then it tests both directions with a
+ping, which wakes nobody. For the service to survive a logout, the account needs
+`loginctl enable-linger`.
+
+It stops, before changing anything, when the host key is unknown or differs from
+the pinned one, when the alias uses a jump host, or when `agentctl` or the
+registry is missing there. Running `add` again repairs a setup, moves unnamed
+mail to another `--agent`, or brings this host's version to the machine.
+
+`machine remove` stops the service, deletes key, route and pinned host key, and
+takes out exactly its own line and settings on both sides. Agents keep running
+and message history stays. When the machine does not answer, it does the part
+here, names what is left there, and exits 1; without the deleted key that line
+opens nothing. `machine list` asks no machine. The machine never holds a key or
+an address of this host.
 
 ### Per-fleet routes and relay fallback
 

@@ -1281,11 +1281,16 @@ fn accept_checked_with(
                         .is_some_and(|at| at >= window_start)
             })
             .count() as u64;
-        let pace_at = limit.saturating_mul(RATE_RUNAWAY_FACTOR);
+        let factor = if ctx.declaration.pace_at_limit {
+            1
+        } else {
+            RATE_RUNAWAY_FACTOR
+        };
+        let pace_at = limit.saturating_mul(factor);
         if recent >= pace_at {
             let detail = format!(
                 "paced: {recent} arrivals from {sender} in the last hour (paced from {pace_at}, \
-                 {RATE_RUNAWAY_FACTOR} times its limit {limit}); nothing recorded, the sender keeps \
+                 {factor} times its limit {limit}); nothing recorded, the sender keeps \
                  it and retries"
             );
             note_rate_paced(ctx.state, team, &sender, &id, &detail, now_ms);

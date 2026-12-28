@@ -620,6 +620,9 @@ pub struct Declaration {
     pub max_bytes: usize,
     /// Arrivals accepted from one sender per hour (`0` = no limit).
     pub per_sender_per_hour: u64,
+    /// Hold mail back from the first message over `per_sender_per_hour`,
+    /// instead of delivering it with a warning.
+    pub pace_at_limit: bool,
     /// Maximum TTL in seconds.
     pub max_ttl_seconds: i64,
     /// Default TTL in seconds.
@@ -764,6 +767,12 @@ pub fn parse_declaration(raw: Value) -> DataResult<Declaration> {
             .get("per_sender_per_hour")
             .and_then(Value::as_u64)
             .unwrap_or(0),
+        pace_at_limit: match limits.get("pace_at_limit") {
+            None | Some(Value::Null) => false,
+            Some(value) => value.as_bool().ok_or_else(|| {
+                DataError::new("parse", "declaration: pace_at_limit must be true or false")
+            })?,
+        },
         max_ttl_seconds: limits
             .get("max_ttl_seconds")
             .and_then(Value::as_i64)

@@ -5,6 +5,24 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.9.0] - 2026-12-28
+
+### Added
+
+- `machine add | check | remove | list`: connect a cloud machine's agents with
+  this host, both ways, and undo it. `add` and `remove` show a plan and change
+  nothing without `--apply`. They are the only commands that edit
+  `authorized_keys` (one marked line, with a backup) or run `systemctl --user`.
+- Declaration key `limits.pace_at_limit`: hold mail back from the first message
+  over `per_sender_per_hour`, instead of delivering it with a warning.
+- A file `host` in the configuration directory names this host, after
+  `$AGENT_TEAMS_HOST` and before the hostname.
+
+### Changed
+
+- `link run` on an uplink route logs ssh's messages without the address.
+- `check` no longer warns about a pinned recipient in a `members` team.
+
 ## [0.8.0] - 2026-12-28
 
 ### Added
