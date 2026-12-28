@@ -16010,6 +16010,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 ));
             }
         }
+        if self.registry.exists() {
+            registry_findings.extend(self.orphan_restart_journal_findings());
+        }
         let mut records = Vec::new();
         if self.registry.exists() {
             // Doctor must also see recordless directories (an orphan queue

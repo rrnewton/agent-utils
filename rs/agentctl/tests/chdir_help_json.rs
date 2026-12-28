@@ -1606,3 +1606,124 @@ fn chdir_into_a_slot_boxes_a_write_sandbox_lane_to_it() {
         );
     }
 }
+
+#[test]
+fn doctor_names_and_retires_an_orphaned_restart_journal() {
+    // #3492 through the real binary: bare doctor finds it, the
+    // repair carries its own schema under --json, and the flag
+    // won't combine with another doctor report.
+    let scratch = Scratch::new("orphan-journal");
+    let registry = scratch.root.join("project/.agentctl");
+    let token = "00000000000000000000000000000009";
+    let archived = registry.join("archive").join(format!("gone-{token}"));
+    for directory in [
+        registry.join("archive"),
+        archived.clone(),
+        registry.join(".restarts"),
+    ] {
+        fs::create_dir_all(&directory).expect("directory");
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).expect("mode");
+    }
+    let record = json!({
+        "schema": 1, "name": "gone", "token": token, "harness": "claude",
+        "adapter": "herdr", "backend": "herdr", "mode": "interactive",
+        "cwd": scratch.root.join("project"), "created_at": 1_793_806_065.0,
+        "lifecycle": "stopped", "workspace_id": "w1", "tab_id": "w1:t9",
+        "pane_id": "w1:p-gone", "arguments": [],
+    });
+    let record_path = archived.join("agent.json");
+    fs::write(&record_path, record.to_string()).expect("archived record");
+    fs::set_permissions(&record_path, fs::Permissions::from_mode(0o600)).expect("mode");
+    let journal = registry.join(".restarts").join(format!("{token}.json"));
+    let journal_bytes = json!({
+        "schema": "agentctl-restart/v1", "name": "gone", "old_token": token,
+        "session": "session-1", "started_at": 1_793_806_065.0, "phase": "exited",
+    })
+    .to_string();
+    fs::write(&journal, &journal_bytes).expect("journal");
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).expect("mode");
+    let registry_text = scratch.registry();
+
+    let output = scratch.run(&["--registry", &registry_text, "doctor", "--json"]);
+    assert_eq!(code(&output), 1, "{}", text(&output.stdout));
+    let report = document(&output, "doctor");
+    let finding = report["registry"]
+        .as_array()
+        .expect("registry findings")
+        .iter()
+        .find(|row| row["finding"] == "orphan-restart-journal")
+        .unwrap_or_else(|| panic!("{report}"))
+        .clone();
+    assert_eq!(finding["agent"], "gone");
+    assert!(finding["remedy"]
+        .as_str()
+        .expect("remedy")
+        .contains("--repair-orphan-restart-journals"));
+    assert!(
+        !text(&output.stdout).contains(token),
+        "{}",
+        text(&output.stdout)
+    );
+    assert!(journal.exists(), "bare doctor changed something");
+
+    for conflicting in [
+        "--repair-labels",
+        "--repair-native-sessions",
+        "--archived-native-sessions",
+        "--archived-native-sessions-apply",
+        "--show-full-session-ids",
+    ] {
+        let output = scratch.run(&[
+            "--registry",
+            &registry_text,
+            "doctor",
+            "--repair-orphan-restart-journals",
+            conflicting,
+        ]);
+        assert_eq!(code(&output), 2, "{conflicting}: {}", text(&output.stderr));
+        assert!(journal.exists());
+    }
+
+    let output = scratch.run(&[
+        "--registry",
+        &registry_text,
+        "doctor",
+        "--repair-orphan-restart-journals",
+        "--json",
+    ]);
+    assert_eq!(code(&output), 0, "{}", text(&output.stderr));
+    let report = document(&output, "repair");
+    assert_eq!(
+        report["schema"],
+        "agentctl-doctor-orphan-restart-journals/v1"
+    );
+    assert_eq!(report["retired"].as_array().expect("retired").len(), 1);
+    assert!(
+        !text(&output.stdout).contains(token),
+        "{}",
+        text(&output.stdout)
+    );
+    assert!(!journal.exists());
+    let retired: Vec<_> = fs::read_dir(registry.join(".restarts/custody/retired"))
+        .expect("custody")
+        .flatten()
+        .collect();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(
+        fs::read_to_string(retired[0].path()).expect("custody bytes"),
+        journal_bytes
+    );
+
+    // Help says the flag writes, that it's Rust-only, and which
+    // schema the report carries.
+    let output = scratch.run(&["doctor", "--help"]);
+    let help = text(&output.stdout);
+    for needle in [
+        "--repair-orphan-restart-journals",
+        "The Rust edition only",
+        "agentctl-doctor-orphan-restart-journals/v1",
+        "Read-only unless --repair-labels, --repair-orphan-restart-journals",
+    ] {
+        assert!(help.contains(needle), "{needle}:\n{help}");
+    }
+}

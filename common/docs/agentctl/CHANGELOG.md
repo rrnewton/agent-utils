@@ -17,11 +17,11 @@ again.
 
 ## [Unreleased]
 
-## [0.55.2] - 2026-12-28
+## [0.56.0] - 2026-12-28
 
-### Fixed
+### Added
 
-- `doctor --repair-orphan-restart-journals` retires an exited restart journal whose exact generation is archived and no live lane can rerun (#3492 orphan-restart-journal).
+- `doctor --repair-orphan-restart-journals` (the Rust edition only) retires an exited restart journal no rerun can clear, whole into `.restarts/custody/retired/` (#3492 orphan-restart-journal). Bare doctor reports the finding first, and the restart, revive and grant refusals name the remedy in both editions. The repair proves the live record absent rather than unreadable, reads the archived generation strictly, refuses beside a revive, rename, departure or custody, and re-judges the exact bytes under the operation, binding and lifecycle locks before anything moves; anything else stays standing with its reason.
 
 ## [0.55.1] - 2026-12-28
 

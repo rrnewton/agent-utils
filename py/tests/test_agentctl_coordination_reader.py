@@ -770,7 +770,7 @@ def test_guidance_reads_the_nodes_it_names(
             "it's a superseded switch or replace copy no operation "
             "can finish, a Rust revive, restart, or switch rerun of "
             "its own lane retires it into `.restarts/custody/retired/` "
-            "and reports it; this edition won't retire it") in message
+            "and reports it, and if it's an exited restart journal whose lane no longer stands, the Rust edition's `agentctl doctor` names it and `doctor --repair-orphan-restart-journals` retires it on the same terms; this edition won't retire it") in message
     for path in planted:
         path.unlink()
     # An unreadable journal pins every name guidance might print,

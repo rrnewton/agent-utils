@@ -574,8 +574,11 @@ _RUST_REMEDY = (
     "same flags in the Rust edition to finish it first; if it's a "
     "superseded switch or replace copy no operation can finish, a "
     "Rust revive, restart, or switch rerun of 'worker' retires it into "
-    "`.restarts/custody/retired/` and reports it; this edition won't "
-    "retire it")
+    "`.restarts/custody/retired/` and reports it, and if it's an "
+    "exited restart journal whose lane no longer stands, the Rust "
+    "edition's `agentctl doctor` names it and "
+    "`doctor --repair-orphan-restart-journals` retires it on the "
+    "same terms; this edition won't retire it")
 # A dry revive meets the named refusal first, because the strict
 # reader proved a switch or replace stands and the loose discovery
 # can word its exact rerun, inspected escape included. The
@@ -584,8 +587,11 @@ _RUST_REMEDY = (
 _RUST_RETIREMENT = (
     "if it's a superseded switch or replace copy no operation can "
     "finish, a Rust revive, restart, or switch rerun of 'worker' "
-    "retires it into `.restarts/custody/retired/` and reports it; "
-    "this edition won't retire it")
+    "retires it into `.restarts/custody/retired/` and reports it, "
+    "and if it's an exited restart journal whose lane no longer "
+    "stands, the Rust edition's `agentctl doctor` names it and "
+    "`doctor --repair-orphan-restart-journals` retires it on the "
+    "same terms; this edition won't retire it")
 
 
 def _exited_switch(

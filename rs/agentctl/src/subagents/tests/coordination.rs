@@ -3793,16 +3793,23 @@ fn doctor_retires_an_orphaned_exited_restart_journal() {
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("restart of \"gone\" is incomplete"),
-        "{error}"
+        error.contains("restart of \"gone\" is incomplete")
+            && error.contains("doctor --repair-orphan-restart-journals"),
+        "the refusal names the remedy that can actually run: {error}"
     );
 
     let report = manager.repair_orphan_restart_journals().unwrap();
     assert_eq!(report["retired"].as_array().unwrap().len(), 1, "{report}");
     assert!(!journal.exists());
-    let custody = report["retired"][0]["custody"].as_str().unwrap();
+    // The report masks the generation, so the custody file is
+    // found by its digest rather than by reading a raw token back.
+    assert!(!report.to_string().contains("gone-generation"), "{report}");
     assert_eq!(
-        fs::read(custody).unwrap(),
+        fs::read(registry(&fixture).join(format!(
+            ".restarts/custody/retired/gone-generation.{:x}.json",
+            Sha256::digest(&journal_bytes)
+        )))
+        .unwrap(),
         journal_bytes,
         "the journal moves whole"
     );
@@ -3826,4 +3833,189 @@ fn doctor_retires_an_orphaned_exited_restart_journal() {
         0
     );
     assert_eq!(fs::read(&lost).unwrap(), lost_bytes);
+}
+
+/// One stopped archive of `gone` at `token`, as a stop leaves it.
+fn archive_gone(fixture: &Fixture, token: &str, lifecycle: &str) -> PathBuf {
+    let mut record = document(fixture, "gone");
+    record["token"] = json!(token);
+    record["lifecycle"] = json!(lifecycle);
+    let directory = registry(fixture)
+        .join("archive")
+        .join(format!("gone-{token}"));
+    agent::create_private_directory(&directory, "archived agent", true, true).unwrap();
+    agent::atomic_json(&directory.join("agent.json"), &record).unwrap();
+    directory
+}
+
+/// The proved orphan shape, ready for one fact to spoil it.
+fn orphan_fixture() -> Fixture {
+    let (fixture, _) = setup(&["coord", "gone"]);
+    archive_gone(&fixture, "gone-generation", "stopped");
+    fs::remove_dir_all(directory(&fixture, "gone")).unwrap();
+    ordinary_restart(&fixture, "gone", "gone-generation", "exited");
+    fixture
+}
+
+#[test]
+fn an_orphan_repair_leaves_everything_it_cant_prove_standing() {
+    // The cold probes first, then the rest of the claim. Each case
+    // spoils exactly one fact of the proved shape, and the journal
+    // has to stand byte for byte with its reason in the report.
+    let journal_of = |fixture: &Fixture| registry(fixture).join(".restarts/gone-generation.json");
+    let check = |fixture: &Fixture, needle: Option<&str>| {
+        let journal = journal_of(fixture);
+        let before = fs::read(&journal).unwrap();
+        let report = fixture.manager().repair_orphan_restart_journals().unwrap();
+        assert_eq!(report["retired"].as_array().unwrap().len(), 0, "{report}");
+        assert_eq!(fs::read(&journal).unwrap(), before, "{report}");
+        if let Some(needle) = needle {
+            assert!(
+                report["standing"].to_string().contains(needle),
+                "{needle}: {report}"
+            );
+        }
+        report
+    };
+
+    // Probe: a torn live record beside an empty archive directory.
+    let (fixture, _) = setup(&["gone"]);
+    fs::write(directory(&fixture, "gone").join("agent.json"), b"{ torn").unwrap();
+    agent::create_private_directory(
+        &registry(&fixture).join("archive/gone-gone-generation"),
+        "archived agent",
+        true,
+        true,
+    )
+    .unwrap();
+    ordinary_restart(&fixture, "gone", "gone-generation", "exited");
+    check(&fixture, Some("a live record stands"));
+
+    // An empty archive alone, a link, another generation, and a
+    // lane that never stopped.
+    let fixture = orphan_fixture();
+    fs::remove_file(registry(&fixture).join("archive/gone-gone-generation/agent.json")).unwrap();
+    check(&fixture, Some("couldn't be read strictly"));
+
+    let (fixture, _) = setup(&["gone"]);
+    let real = archive_gone(&fixture, "gone-generation", "stopped");
+    let elsewhere = registry(&fixture).join("archive/elsewhere");
+    fs::rename(&real, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &real).unwrap();
+    fs::remove_dir_all(directory(&fixture, "gone")).unwrap();
+    ordinary_restart(&fixture, "gone", "gone-generation", "exited");
+    check(&fixture, Some("couldn't be read strictly"));
+
+    let (fixture, _) = setup(&["gone"]);
+    let archived = archive_gone(&fixture, "gone-generation", "stopped");
+    let mut record = agent::read_private_json(&archived.join("agent.json")).unwrap();
+    record["token"] = json!("gone-other");
+    agent::atomic_json(&archived.join("agent.json"), &record).unwrap();
+    fs::remove_dir_all(directory(&fixture, "gone")).unwrap();
+    ordinary_restart(&fixture, "gone", "gone-generation", "exited");
+    check(&fixture, Some("isn't this generation, stopped"));
+
+    let (fixture, _) = setup(&["gone"]);
+    archive_gone(&fixture, "gone-generation", "running");
+    fs::remove_dir_all(directory(&fixture, "gone")).unwrap();
+    ordinary_restart(&fixture, "gone", "gone-generation", "exited");
+    check(&fixture, Some("isn't this generation, stopped"));
+
+    // A readable live record, an earlier phase, and a replace.
+    let (fixture, _) = setup(&["gone"]);
+    archive_gone(&fixture, "gone-generation", "stopped");
+    ordinary_restart(&fixture, "gone", "gone-generation", "exited");
+    check(&fixture, Some("a live record stands"));
+
+    let (fixture, _) = setup(&["gone"]);
+    archive_gone(&fixture, "gone-generation", "stopped");
+    fs::remove_dir_all(directory(&fixture, "gone")).unwrap();
+    ordinary_restart(&fixture, "gone", "gone-generation", "exiting");
+    check(&fixture, None);
+
+    let (fixture, _) = setup(&["gone"]);
+    archive_gone(&fixture, "gone-generation", "stopped");
+    fs::remove_dir_all(directory(&fixture, "gone")).unwrap();
+    replace_journal(&fixture, "gone", "exited");
+    check(&fixture, None);
+
+    // Probe: a pending revive beside it, which revive can finish.
+    // A rename, a departure and queue custody say the same.
+    let (fixture, _) = setup(&["gone"]);
+    standing_revive_journal(&fixture, "gone");
+    archive_gone(&fixture, "gone-generation", "stopped");
+    fs::remove_dir_all(directory(&fixture, "gone")).unwrap();
+    ordinary_restart(&fixture, "gone", "gone-generation", "exited");
+    check(&fixture, Some("pending revive journal"));
+
+    let (fixture, _) = setup(&["gone"]);
+    rename_journal(&fixture.manager(), "gone");
+    archive_gone(&fixture, "gone-generation", "stopped");
+    fs::remove_dir_all(directory(&fixture, "gone")).unwrap();
+    ordinary_restart(&fixture, "gone", "gone-generation", "exited");
+    check(&fixture, Some("pending rename journal"));
+
+    let fixture = orphan_fixture();
+    crate::subagents::coordination::write_departure(&registry(&fixture), "gone", "gone-generation")
+        .unwrap();
+    check(&fixture, Some("departure marker"));
+
+    let fixture = orphan_fixture();
+    let custody = registry(&fixture).join(".restarts/custody");
+    agent::create_private_directory(&custody, "custody directory", false, false).unwrap();
+    fs::write(custody.join("gone-generation.json"), b"{}").unwrap();
+    check(&fixture, Some("queue custody stands"));
+
+    // Bare doctor names only the proved shape, with the remedy.
+    let fixture = orphan_fixture();
+    let findings = fixture.manager().orphan_restart_journal_findings();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["finding"], "orphan-restart-journal");
+    assert!(findings[0]["remedy"]
+        .as_str()
+        .unwrap()
+        .contains("--repair-orphan-restart-journals"));
+    assert!(!findings[0].to_string().contains("gone-generation"));
+}
+
+#[test]
+fn an_orphan_collision_earns_a_numbered_copy_and_masks_its_token() {
+    // The third cold probe: something already stands at the
+    // custody name. The journal still retires, beside it, and the
+    // report carries no raw generation token in either path.
+    let fixture = orphan_fixture();
+    let journal = registry(&fixture).join(".restarts/gone-generation.json");
+    let bytes = fs::read(&journal).unwrap();
+    let retired = registry(&fixture).join(".restarts/custody/retired");
+    agent::create_private_directory(
+        &registry(&fixture).join(".restarts/custody"),
+        "custody directory",
+        false,
+        false,
+    )
+    .unwrap();
+    agent::create_private_directory(&retired, "retired journal directory", false, false).unwrap();
+    let taken = retired.join(format!("gone-generation.{:x}.json", Sha256::digest(&bytes)));
+    fs::write(&taken, b"different").unwrap();
+    let report = fixture.manager().repair_orphan_restart_journals().unwrap();
+    assert_eq!(report["retired"].as_array().unwrap().len(), 1, "{report}");
+    assert!(
+        report["failures"].as_array().unwrap().is_empty(),
+        "{report}"
+    );
+    assert!(!report.to_string().contains("gone-generation"), "{report}");
+    assert_eq!(
+        report["retired"][0]["journal_sha256"],
+        format!("{:x}", Sha256::digest(&bytes))
+    );
+    assert_eq!(fs::read(&taken).unwrap(), b"different");
+    assert_eq!(
+        fs::read(retired.join(format!(
+            "gone-generation.{:x}.2.json",
+            Sha256::digest(&bytes)
+        )))
+        .unwrap(),
+        bytes
+    );
+    assert!(!journal.exists());
 }

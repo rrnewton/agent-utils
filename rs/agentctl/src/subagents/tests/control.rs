@@ -669,7 +669,7 @@ fn handover_names_a_pane_journals_custody_dead_or_alive() {
                      its operation; finish that journal first; if it's a superseded \
                      switch or replace copy no operation can finish, a Rust revive, \
                      restart, or switch rerun of its own lane retires it into \
-                     `.restarts/custody/retired/` and reports it; nothing was changed"
+                     `.restarts/custody/retired/` and reports it, and if it's an exited restart journal whose lane no longer stands, `agentctl doctor` names it and `doctor --repair-orphan-restart-journals` retires it on the same terms; nothing was changed"
                 ),
                 "{error}"
             );
@@ -1283,7 +1283,7 @@ fn a_handover_refuses_custody_that_arrived_after_its_reading() {
                      its operation; finish that journal first; if it's a superseded \
                      switch or replace copy no operation can finish, a Rust revive, \
                      restart, or switch rerun of its own lane retires it into \
-                     `.restarts/custody/retired/` and reports it; nothing was changed"
+                     `.restarts/custody/retired/` and reports it, and if it's an exited restart journal whose lane no longer stands, `agentctl doctor` names it and `doctor --repair-orphan-restart-journals` retires it on the same terms; nothing was changed"
                 ),
                 "{shape}: {error}"
             );

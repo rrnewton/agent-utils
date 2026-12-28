@@ -129,7 +129,9 @@ pub(crate) const PROOF_ASSIGNED: &str = "assigned";
 pub(super) const CONDITIONAL_RETIREMENT_REMEDY: &str =
     "if it's a superseded switch or replace copy no operation can finish, a Rust revive, \
      restart, or switch rerun of its own lane retires it into `.restarts/custody/retired/` \
-     and reports it";
+     and reports it, and if it's an exited restart journal whose lane no longer stands, \
+     `agentctl doctor` names it and `doctor --repair-orphan-restart-journals` retires it \
+     on the same terms";
 
 /// Why one record belongs to another route right now.
 ///

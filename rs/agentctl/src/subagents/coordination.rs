@@ -3802,6 +3802,15 @@ pub(super) struct RestartJournalPin {
     pub(super) document: Value,
 }
 
+/// One exited restart journal proved orphaned (#3492), with the
+/// exact bytes the judgement read.
+struct OrphanRestartJournal {
+    name: String,
+    token: String,
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
 /// Whether two restart journals are copies of one switch or
 /// replace. The move under the token a revive minted copies the
 /// document whole and changes only the phase, then unlinks the
@@ -4119,56 +4128,347 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(journals)
     }
 
-    /// Retire an exited restart journal no live lane can rerun.
-    ///
-    /// Restart needs a live record and revive --archived restores the
-    /// newest archive, so a journal for an older archived generation
-    /// loops between them while pinning grants. Only an ordinary
-    /// restart at `exited`, with no live record and its exact token
-    /// archived, qualifies; the file moves whole into custody.
-    pub fn repair_orphan_restart_journals(&self) -> Result<Value> {
-        let mut retired = Vec::new();
+    /// One exited restart journal this repair proved orphaned, with
+    /// the exact bytes the judgement read.
+    fn judge_orphan_restart_journals(&self) -> Result<(Vec<OrphanRestartJournal>, Vec<Value>)> {
+        // Every journal kind reads strictly first. An unreadable
+        // revive or rename journal could pin any name here, so it
+        // refuses the whole judgement rather than letting one lane
+        // retire beside damage nobody can attribute.
+        let revives = super::revive::journals(&self.registry)?;
+        let renames = self.rename_journals()?;
+        let departures = read_departures(&self.registry);
+        departures.require_clean()?;
+        let mut candidates = Vec::new();
+        let mut standing = Vec::new();
         for journal in self.restart_journals()? {
             if journal.operation != "interrupted restart" || journal.phase != "exited" {
                 continue;
             }
-            let Some(name) = journal.document["name"].as_str() else {
+            let (Some(name), Some(token)) = (
+                journal.document["name"].as_str(),
+                journal.document["old_token"].as_str(),
+            ) else {
                 continue;
             };
-            let Some(token) = journal.document["old_token"].as_str() else {
-                continue;
+            let (name, token) = (name.to_owned(), token.to_owned());
+            let mut stand = |reason: &str| {
+                standing.push(json!({
+                    "name": name,
+                    "journal": super::revive::shown_custody_path(&journal.path),
+                    "phase": "exited",
+                    "reason": reason,
+                }));
             };
-            if read_record_at(&self.registry, name).is_ok() {
+            // The file a restart claims is named for the generation
+            // it exits. A document at another token's path isn't
+            // that claim, whoever put it there.
+            if journal.path.file_name().and_then(|file| file.to_str())
+                != Some(&format!("{token}.json"))
+            {
+                stand("the journal file isn't named for the generation its document names");
                 continue;
             }
-            if !self
+            // Only proved absence qualifies. A torn record, a sealed
+            // ancestor, a directory whose record hasn't landed, or a
+            // mount that isn't up all read as an error, and none of
+            // them is nobody standing there.
+            match self.record_absent(&name) {
+                Ok(true) => {}
+                Ok(false) => {
+                    stand(
+                        "a live record stands, readable or not, so its own rerun owns the journal",
+                    );
+                    continue;
+                }
+                Err(_) => {
+                    stand("the live record's absence couldn't be proved");
+                    continue;
+                }
+            }
+            match self.read_alias(&name) {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    stand("the name is an alias, so a live lane may still answer to it");
+                    continue;
+                }
+                Err(_) => {
+                    stand("the name's alias record couldn't be read");
+                    continue;
+                }
+            }
+            if revives.iter().any(|pending| pending.name == name) {
+                stand("a pending revive journal pins the name, and revive can still finish it");
+                continue;
+            }
+            if renames
+                .iter()
+                .any(|pending| pending.old == name || pending.new == name)
+            {
+                stand("a pending rename journal reserves the name");
+                continue;
+            }
+            if departures.names_current_token(&token) {
+                stand("a departure marker owns this generation");
+                continue;
+            }
+            let custody = [
+                super::revive::replace_custody_path(&journal.path),
+                super::revive::orphan_custody_carry_path(&self.registry, &token),
+            ];
+            if custody.iter().any(|path| {
+                !matches!(
+                    fs::symlink_metadata(path),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound
+                )
+            }) {
+                stand("queue custody stands beside the journal");
+                continue;
+            }
+            // The exact generation, read the strict way an archived
+            // revive reads it: a private pinned directory, a record
+            // this build accepts, and the name, token and stopped
+            // lifecycle the journal claims. An empty directory, a
+            // link, another generation, or a lane that never stopped
+            // proves nothing.
+            let archived = self
                 .registry
                 .join("archive")
-                .join(format!("{name}-{token}"))
-                .is_dir()
-            {
+                .join(format!("{name}-{token}"));
+            if matches!(
+                fs::symlink_metadata(&archived),
+                Err(error) if error.kind() == io::ErrorKind::NotFound
+            ) {
+                stand("the journal's exact generation isn't archived");
                 continue;
             }
-            let bytes = fs::read(&journal.path).map_err(|e| fail(e.to_string()))?;
-            let dir = self.registry.join(".restarts/custody/retired");
-            agent::create_private_directory(
-                &self.registry.join(".restarts/custody"),
-                "custody directory",
-                false,
-                false,
-            )?;
-            agent::create_private_directory(&dir, "retired journal directory", false, false)?;
-            let dest = dir.join(format!("{token}.{:x}.json", Sha256::digest(&bytes)));
-            if dest.exists() {
+            match super::revive::read_record_at(&archived, &name) {
+                Ok((_, record, _))
+                    if record.name == name
+                        && record.token == token
+                        && record.lifecycle == "stopped" => {}
+                Ok(_) => {
+                    stand("the archived record isn't this generation, stopped");
+                    continue;
+                }
+                Err(_) => {
+                    stand("the archived record couldn't be read strictly");
+                    continue;
+                }
+            }
+            let Some(bytes) = super::revive::read_regular_file_no_follow(&journal.path)
+                .ok()
+                .flatten()
+            else {
+                stand("the journal isn't a regular file that still stands");
+                continue;
+            };
+            if serde_json::from_slice::<Value>(&bytes).ok().as_ref() != Some(&journal.document) {
+                stand("the journal changed after it was read");
                 continue;
             }
-            fs::rename(&journal.path, &dest).map_err(|e| fail(e.to_string()))?;
-            agent::sync_directory(&dir)?;
-            retired.push(
-                json!({"name": name, "journal": journal.path, "custody": dest, "phase": "exited"}),
-            );
+            candidates.push(OrphanRestartJournal {
+                name,
+                token,
+                path: journal.path,
+                bytes,
+            });
         }
-        Ok(json!({"retired": retired}))
+        Ok((candidates, standing))
+    }
+
+    /// Bare doctor's rows for the journals the repair would retire
+    /// (#3492 orphan-restart-journal), so a wedged operator finds
+    /// the remedy where they already look. Read-only, and damage
+    /// the judgement can't read is a finding of its own rather
+    /// than a doctor failure.
+    pub(super) fn orphan_restart_journal_findings(&self) -> Vec<Value> {
+        match self.judge_orphan_restart_journals() {
+            Ok((candidates, _)) => candidates
+                .into_iter()
+                .map(|candidate| {
+                    let (name, path) = (candidate.name, candidate.path);
+                    json!({
+                        "finding": "orphan-restart-journal",
+                        "agent": name,
+                        "journal": super::revive::shown_custody_path(&path),
+                        "detail": "an exited restart journal whose exact generation is \
+                                   archived stopped, with no live record and no revive \
+                                   or rename journal beside it; restart needs a live \
+                                   record, revive --archived fences on the journal, \
+                                   and org decisions refuse while it pins the name, so \
+                                   no rerun can clear it",
+                        "remedy": "agentctl doctor --repair-orphan-restart-journals (the \
+                                   Rust edition) retires it whole into \
+                                   `.restarts/custody/retired/` and reports it",
+                    })
+                })
+                .collect(),
+            Err(error) => vec![json!({
+                "finding": "restart-journal-unreadable",
+                "detail": error.to_string(),
+            })],
+        }
+    }
+
+    /// Retire an exited restart journal no live lane can rerun
+    /// (#3492 orphan-restart-journal, the Rust edition only).
+    ///
+    /// Restart needs a live record and revive --archived fences on
+    /// the standing journal before it can restore the newest
+    /// archive, so a journal for an archived generation loops
+    /// between them while the org snapshot refuses every grant in
+    /// the registry. [`Self::judge_orphan_restart_journals`] proves
+    /// the shape; this route then re-judges it under the locks its
+    /// contenders take. The operation lock comes first and never
+    /// waits, so a restart, switch or replace already running
+    /// leaves the journal standing by name; binding and the
+    /// lifecycle lock follow in the global order, which is what an
+    /// archived revive or a stop holds while it publishes. Inside
+    /// them the whole judgement runs again and the exact bytes
+    /// answer once more before `transition` moves the file, so a
+    /// journal that changed in any window retires on no stale
+    /// proof. A destination that already stands earns a numbered
+    /// copy, as a superseded copy's does, and a failure names
+    /// itself beside whatever already moved.
+    pub fn repair_orphan_restart_journals(&self) -> Result<Value> {
+        let (candidates, mut standing) = self.judge_orphan_restart_journals()?;
+        let mut retired = Vec::new();
+        let mut failures = Vec::new();
+        for candidate in candidates {
+            let (name, path) = (candidate.name, candidate.path);
+            let operation = match self.operation_lock(&name, "the orphan journal repair") {
+                Ok(lock) => lock,
+                Err(error) => {
+                    standing.push(json!({
+                        "name": name,
+                        "journal": super::revive::shown_custody_path(&path),
+                        "phase": "exited",
+                        "reason": error.to_string(),
+                    }));
+                    continue;
+                }
+            };
+            let binding = chat_binding_lock(&self.registry)?;
+            let lifecycle = self.lock(&name)?;
+            // The judgement that binds is the one under these locks.
+            let (judged, judged_standing) = self.judge_orphan_restart_journals()?;
+            let Some(OrphanRestartJournal {
+                token, path, bytes, ..
+            }) = judged.into_iter().find(|judged| judged.path == path)
+            else {
+                standing.extend(
+                    judged_standing
+                        .into_iter()
+                        .filter(|row| row["name"] == name),
+                );
+                continue;
+            };
+            let retired_dir = self.registry.join(".restarts/custody/retired");
+            let outcome = (|| -> Result<PathBuf> {
+                agent::create_private_directory(
+                    &self.registry.join(".restarts/custody"),
+                    "custody directory",
+                    false,
+                    false,
+                )?;
+                agent::create_private_directory(
+                    &retired_dir,
+                    "retired journal directory",
+                    false,
+                    false,
+                )?;
+                agent::sync_directory(&self.registry.join(".restarts/custody"))?;
+                let base = format!("{token}.{:x}", Sha256::digest(&bytes));
+                let mut destination = retired_dir.join(format!("{base}.json"));
+                let mut copy = 2;
+                loop {
+                    match fs::symlink_metadata(&destination) {
+                        Ok(_) => {
+                            destination = retired_dir.join(format!("{base}.{copy}.json"));
+                            copy += 1;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                        Err(error) => {
+                            return Err(fail(format!(
+                                "the retired journal destination {} couldn't be inspected \
+                                 ({error}), so nothing retired past a name it couldn't judge",
+                                super::revive::shown_custody_path(&destination)
+                            )));
+                        }
+                    }
+                }
+                // Exact bytes and a free destination, once more
+                // before anything moves.
+                if super::revive::read_regular_file_no_follow(&path)
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    != Some(bytes.as_slice())
+                    || !matches!(
+                        fs::symlink_metadata(&destination),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound
+                    )
+                {
+                    return Err(fail(format!(
+                        "the journal {} changed after it was judged orphaned, so nothing \
+                         retired it on a stale judgement; rerun, and doctor rejudges what stands",
+                        super::revive::shown_custody_path(&path)
+                    )));
+                }
+                // `transition` refuses to replace a destination and
+                // syncs both directories, the source included.
+                agent_queue::fsio::transition(&path, &destination)
+                    .map_err(|error| fail(error.to_string()))?;
+                Ok(destination)
+            })();
+            match outcome {
+                Ok(destination) => retired.push(json!({
+                    "name": name,
+                    "journal": super::revive::shown_custody_path(&path),
+                    "journal_sha256": format!("{:x}", Sha256::digest(&bytes)),
+                    "custody": super::revive::shown_custody_path(&destination),
+                    "phase": "exited",
+                })),
+                Err(error) => {
+                    // A sync can fail after the rename landed. That
+                    // move is real, so it reports as retired beside
+                    // the failure rather than vanishing from both.
+                    let landed = retired_dir.is_dir()
+                        && !path.exists()
+                        && fs::read_dir(&retired_dir).is_ok_and(|entries| {
+                            entries.flatten().any(|entry| {
+                                super::revive::read_regular_file_no_follow(&entry.path())
+                                    .ok()
+                                    .flatten()
+                                    .as_deref()
+                                    == Some(bytes.as_slice())
+                            })
+                        });
+                    if landed {
+                        retired.push(json!({
+                            "name": name,
+                            "journal": super::revive::shown_custody_path(&path),
+                            "journal_sha256": format!("{:x}", Sha256::digest(&bytes)),
+                            "phase": "exited",
+                        }));
+                    }
+                    failures.push(json!({
+                        "name": name,
+                        "journal": super::revive::shown_custody_path(&path),
+                        "error": error.to_string(),
+                    }));
+                }
+            }
+            drop(lifecycle);
+            drop(binding);
+            drop(operation);
+        }
+        Ok(json!({
+            "retired": retired,
+            "standing": standing,
+            "failures": failures,
+        }))
     }
 
     /// The archived generation a repeat already judged, checked

@@ -4628,8 +4628,11 @@ def _rust_loser_remedy(sources: Sequence[str] = ()) -> str:
     return (
         "if it's a superseded switch or replace copy no operation can "
         f"finish, a Rust revive, restart, or switch rerun of {lane} "
-        "retires it into `.restarts/custody/retired/` and reports it; "
-        "this edition won't retire it")
+        "retires it into `.restarts/custody/retired/` and reports it, "
+        "and if it's an exited restart journal whose lane no longer "
+        "stands, the Rust edition's `agentctl doctor` names it and "
+        "`doctor --repair-orphan-restart-journals` retires it on the "
+        "same terms; this edition won't retire it")
 
 
 @dataclass(frozen=True)

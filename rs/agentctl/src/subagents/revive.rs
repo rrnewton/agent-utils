@@ -3549,7 +3549,7 @@ struct PreservedQueueFile {
 
 /// Where a journal's queue custody stands: beside it, in a
 /// subdirectory of its own collection.
-fn replace_custody_path(journal: &Path) -> PathBuf {
+pub(super) fn replace_custody_path(journal: &Path) -> PathBuf {
     journal
         .parent()
         .map(|parent| parent.join("custody"))
@@ -3593,7 +3593,7 @@ fn printed_shell_word(value: &str) -> Option<String> {
 /// token-bearing path, an archived queue included. The shared scan
 /// alone wasn't enough, since `.restarts/custody/` isn't one of
 /// its contexts and loaders accept unshaped tokens.
-fn shown_custody_path(path: &Path) -> String {
+pub(super) fn shown_custody_path(path: &Path) -> String {
     let bearing = path
         .parent()
         .and_then(|parent| parent.file_name())
@@ -6554,7 +6554,7 @@ fn merge_custody_outcome(
 /// seconds included — and a clean refusal removes that uncommitted
 /// journal again, so without the carry a kill or a refusal in that
 /// window would leave the refusal sentence as the only record.
-fn orphan_custody_carry_path(registry: &Path, token: &str) -> PathBuf {
+pub(super) fn orphan_custody_carry_path(registry: &Path, token: &str) -> PathBuf {
     registry
         .join(".restarts")
         .join("custody")
@@ -6863,7 +6863,7 @@ impl JudgedJournal {
 /// path, for a file a judgement already bound to its bytes: a
 /// symlink to an identical copy isn't the file that was judged,
 /// and moving or deleting through it would act on the link.
-fn read_regular_file_no_follow(path: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(super) fn read_regular_file_no_follow(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
     match OpenOptions::new()
         .read(true)
@@ -17725,7 +17725,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// as a reentrant hold. A crash releases it with the process,
     /// and the rerun that follows claims a new attempt on the same
     /// operation id.
-    fn operation_lock(&self, name: &str, what: &str) -> Result<agent_queue::fsio::HeldLock> {
+    pub(super) fn operation_lock(
+        &self,
+        name: &str,
+        what: &str,
+    ) -> Result<agent_queue::fsio::HeldLock> {
         super::name(name)?;
         agent::create_private_directory(&self.registry, "agent registry", true, true)?;
         let locks = agent_queue::registry::locks_directory(&self.registry);

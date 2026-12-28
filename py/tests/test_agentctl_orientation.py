@@ -1654,7 +1654,7 @@ def _assert_restart_journal_fences_revive(
         "the Rust edition first; if it's a superseded switch or replace "
         "copy no operation can finish, a Rust revive, restart, or switch "
         "rerun of 'worker' retires it into `.restarts/custody/retired/` "
-        "and reports it; this edition won't retire it; nothing was changed")
+        "and reports it, and if it's an exited restart journal whose lane no longer stands, the Rust edition's `agentctl doctor` names it and `doctor --repair-orphan-restart-journals` retires it on the same terms; this edition won't retire it; nothing was changed")
     registry = cast(Sessions, manager).registry
     before = {str(path.relative_to(registry)): path.read_bytes()
               for path in sorted(registry.rglob("*"))

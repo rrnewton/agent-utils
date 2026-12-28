@@ -3059,7 +3059,7 @@ fn repair_reports_skips_pinned_lanes_in_the_audit_and_the_apply() {
             && warning.contains(
                 "if it's a superseded switch or replace copy no operation can finish, \
                  a Rust revive, restart, or switch rerun of its own lane retires it \
-                 into `.restarts/custody/retired/` and reports it; then audit again"
+                 into `.restarts/custody/retired/` and reports it, and if it's an exited restart journal whose lane no longer stands, `agentctl doctor` names it and `doctor --repair-orphan-restart-journals` retires it on the same terms; then audit again"
             )
             && !warning.contains("let that route settle"),
         "{audit}"

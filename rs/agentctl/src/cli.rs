@@ -292,9 +292,9 @@ enum Commands {
         after_help = "Examples:\n  agentctl progress lane-a --file status.md --matching 'crashes recorded' --hours 6\n  agentctl progress lane-a --command 'ls results/*.json | wc -l' --hours 4\n  agentctl progress lane-a\n  agentctl progress lane-a --clear\n\nThe declaration is REGISTRY/.progress/NAME.json (schema agentctl-progress/v1). A relative --file is read from the agent's\nworking directory; --command runs there with sh -c, for at most 30 s, once per watch-agents pass, and its standard output is\nthe metric (a failing command is no evidence of change). A dispatcher declares the metric right after `agentctl start`.\nPrints {name, progress} (null when none is declared) or, with --clear, {name, cleared} as JSON; --clear exits 1 when there\nwas nothing to clear. The Rust edition only."
     )]
     Progress(Progress),
-    /// Compare every registry record with what runs it -- live Herdr state, or a headless wrapper over its control socket with its queue and event log (#3091) -- and report each mismatch; also list under native_session_duplicates every native session id recorded under more than one name (live or archived), with each binding's recorded_at and source, and report under registry a bridged team that does not link the agentctl-chat skill in .agents/skills and .claude/skills or at user level (#3136). Read-only unless --repair-labels, --repair-native-sessions, or --archived-native-sessions-apply. Exit 0 when clean, 1 with findings; the archived-session report exits 0
+    /// Compare every registry record with what runs it -- live Herdr state, or a headless wrapper over its control socket with its queue and event log (#3091) -- and report each mismatch; also list under native_session_duplicates every native session id recorded under more than one name (live or archived), with each binding's recorded_at and source, and report under registry a bridged team that does not link the agentctl-chat skill in .agents/skills and .claude/skills or at user level (#3136). Under registry it also reports orphan-restart-journal for an exited restart journal no rerun can clear (#3492), with the repair that retires it. Read-only unless --repair-labels, --repair-orphan-restart-journals, --repair-native-sessions, or --archived-native-sessions-apply. Exit 0 when clean, 1 with findings or a journal the repair couldn't move; the archived-session report exits 0
     #[command(
-        after_help = "Examples:\n  agentctl doctor\n  agentctl doctor --archived-native-sessions"
+        after_help = "Examples:\n  agentctl doctor\n  agentctl doctor --repair-orphan-restart-journals\n  agentctl doctor --archived-native-sessions"
     )]
     Doctor(Doctor),
     /// Rewrite a literal string to [redacted] across one agent's processed queue and events (and, with --include-archived, its archived records' processed queues). Event logs are rewritten only when the agent is stopped. Never touches the live inbox or in-flight entries; refuses while the agent is mid-delivery. Backs up each touched file (0600) under REGISTRY/backups and appends audit lines that never contain the string. Uncovered: queue/failed and queue/cancelled, agent.json, misroutes/readback, chat bridge state, harness transcripts
@@ -2692,22 +2692,23 @@ struct Doctor {
     /// Restore the tab label and Herdr agent name of owned agents whose every other anchor still matches
     #[arg(long)]
     repair_labels: bool,
-    /// Retire an exited restart journal whose exact generation is archived and no live lane can rerun, into custody
-    #[arg(long)]
+    /// Retire each exited restart journal doctor proves orphaned -- its exact generation archived stopped, no live record, and no revive, rename, departure or custody beside it -- whole into `.restarts/custody/retired/`, under the operation, binding and lifecycle locks; anything else stays standing with its reason in the report. The Rust edition only; bare doctor reports the finding first. Exit 1 when a proved journal couldn't move, beside whatever did
+    #[arg(long, conflicts_with_all = ["repair_labels", "repair_native_sessions", "archived_native_sessions", "archived_native_sessions_apply", "show_full_session_ids"])]
     repair_orphan_restart_journals: bool,
     /// Record the native session of live Muse and Codex lanes that lack one, observed from the process each record pins (never guessed among several)
     #[arg(long)]
     repair_native_sessions: bool,
     /// Report archived records that kept no native session, matched by cwd and lifetime from the full Claude, Codex, and Muse stores (heads only) or a session the record already names; inference, not proof; writes nothing and shows only a truncated session fingerprint
-    #[arg(long, conflicts_with_all = ["repair_labels", "repair_native_sessions"])]
+    #[arg(long, conflicts_with_all = ["repair_labels", "repair_native_sessions", "repair_orphan_restart_journals"])]
     archived_native_sessions: bool,
     /// Report as --archived-native-sessions and fill only appliable exactly-one matches into the existing native_session field (explicit registry write; stale-registration, turn-runner, and pending-revive rows stay report-only)
-    #[arg(long, conflicts_with_all = ["repair_labels", "repair_native_sessions"])]
+    #[arg(long, conflicts_with_all = ["repair_labels", "repair_native_sessions", "repair_orphan_restart_journals"])]
     archived_native_sessions_apply: bool,
     /// Report as --archived-native-sessions, showing full session ids instead of truncated fingerprints
-    #[arg(long, conflicts_with_all = ["repair_labels", "repair_native_sessions"])]
+    #[arg(long, conflicts_with_all = ["repair_labels", "repair_native_sessions", "repair_orphan_restart_journals"])]
     show_full_session_ids: bool,
-    /// Print one JSON document carrying "schema": "agentctl-doctor/v1", or
+    /// Print one JSON document carrying "schema": "agentctl-doctor/v1",
+    /// "agentctl-doctor-orphan-restart-journals/v1" for the orphan journal repair, or
     /// "agentctl-doctor-archived-native-sessions/v1" for the archived-session report (the
     /// default is the same document without that field, and a registry that isn't clean still
     /// exits 1; a failure then prints an agentctl-error/v1 document on standard output beside
@@ -10321,8 +10322,16 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             }
             if value.repair_orphan_restart_journals {
                 let report = manager.repair_orphan_restart_journals()?;
-                write_json(&report).map_err(Failure::Output)?;
-                return Ok(0);
+                let failed = report["failures"]
+                    .as_array()
+                    .is_some_and(|failures| !failures.is_empty());
+                write_json(&with_schema(
+                    report,
+                    "agentctl-doctor-orphan-restart-journals/v1",
+                    value.json,
+                ))
+                .map_err(Failure::Output)?;
+                return Ok(if failed { 1 } else { 0 });
             }
             let report =
                 manager.doctor_repairing(value.repair_labels, value.repair_native_sessions)?;
