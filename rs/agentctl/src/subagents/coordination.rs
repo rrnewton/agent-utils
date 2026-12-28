@@ -4119,6 +4119,34 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(journals)
     }
 
+    /// Retire an exited restart journal no live lane can rerun.
+    ///
+    /// Restart needs a live record and revive --archived restores the
+    /// newest archive, so a journal for an older archived generation
+    /// loops between them while pinning grants. Only an ordinary
+    /// restart at `exited`, with no live record and its exact token
+    /// archived, qualifies; the file moves whole into custody.
+    pub fn repair_orphan_restart_journals(&self) -> Result<Value> {
+        let mut retired = Vec::new();
+        for journal in self.restart_journals()? {
+            if journal.operation != "interrupted restart" || journal.phase != "exited" { continue; }
+            let Some(name) = journal.document["name"].as_str() else { continue };
+            let Some(token) = journal.document["old_token"].as_str() else { continue };
+            if read_record_at(&self.registry, name).is_ok() { continue; }
+            if !self.registry.join("archive").join(format!("{name}-{token}")).is_dir() { continue; }
+            let bytes = fs::read(&journal.path).map_err(|e| fail(e.to_string()))?;
+            let dir = self.registry.join(".restarts/custody/retired");
+            agent::create_private_directory(&self.registry.join(".restarts/custody"), "custody directory", false, false)?;
+            agent::create_private_directory(&dir, "retired journal directory", false, false)?;
+            let dest = dir.join(format!("{token}.{:x}.json", Sha256::digest(&bytes)));
+            if dest.exists() { continue; }
+            fs::rename(&journal.path, &dest).map_err(|e| fail(e.to_string()))?;
+            agent::sync_directory(&dir)?;
+            retired.push(json!({"name": name, "journal": journal.path, "custody": dest, "phase": "exited"}));
+        }
+        Ok(json!({"retired": retired}))
+    }
+
     /// The archived generation a repeat already judged, checked
     /// against the pinned directory it was judged in.
     ///

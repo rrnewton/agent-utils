@@ -3715,3 +3715,21 @@ fn an_archived_repeat_tolerates_the_revive_journal_and_refuses_the_rest() {
     assert!(prepared.nonce.is_none());
     assert_eq!(document(&fixture, "worker")["managed_by"]["agent"], "coord");
 }
+
+#[test]
+fn doctor_retires_an_orphaned_exited_restart_journal() {
+    let (fixture, _) = setup(&["coord"]);
+    let manager = fixture.manager();
+    ordinary_restart(&fixture, "gone", "gone-generation", "exited");
+    // Both sanctioned routes loop before the repair: no live record
+    // to restart, and revive can only restore an archive.
+    assert!(manager.read_record("gone").is_err());
+    fs::create_dir_all(registry(&fixture).join("archive/gone-gone-generation")).unwrap();
+    let report = manager.repair_orphan_restart_journals().unwrap();
+    assert_eq!(report["retired"].as_array().unwrap().len(), 1, "{report}");
+    assert!(!registry(&fixture).join(".restarts/gone-generation.json").exists());
+    assert!(registry(&fixture).join(".restarts/custody/retired").is_dir());
+    // A journal with no exact archive stays standing.
+    ordinary_restart(&fixture, "lost", "lost-generation", "exited");
+    assert_eq!(manager.repair_orphan_restart_journals().unwrap()["retired"].as_array().unwrap().len(), 0);
+}

@@ -17,6 +17,12 @@ again.
 
 ## [Unreleased]
 
+## [0.55.2] - 2026-12-28
+
+### Fixed
+
+- `doctor --repair-orphan-restart-journals` retires an exited restart journal whose exact generation is archived and no live lane can rerun (#3492 orphan-restart-journal).
+
 ## [0.55.1] - 2026-12-28
 
 ### Fixed

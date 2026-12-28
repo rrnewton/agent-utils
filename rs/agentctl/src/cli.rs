@@ -2692,6 +2692,9 @@ struct Doctor {
     /// Restore the tab label and Herdr agent name of owned agents whose every other anchor still matches
     #[arg(long)]
     repair_labels: bool,
+    /// Retire an exited restart journal whose exact generation is archived and no live lane can rerun, into custody
+    #[arg(long)]
+    repair_orphan_restart_journals: bool,
     /// Record the native session of live Muse and Codex lanes that lack one, observed from the process each record pins (never guessed among several)
     #[arg(long)]
     repair_native_sessions: bool,
@@ -10316,6 +10319,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 .map_err(Failure::Output)?;
                 return Ok(0);
             }
+            if value.repair_orphan_restart_journals { let report = manager.repair_orphan_restart_journals()?; write_json(&report).map_err(Failure::Output)?; return Ok(0); }
             let report =
                 manager.doctor_repairing(value.repair_labels, value.repair_native_sessions)?;
             let clean = report["clean"] == true;
