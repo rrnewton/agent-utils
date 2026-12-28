@@ -8159,7 +8159,7 @@ mod tests {
             .connection
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut read = Box::pin(store.client_settings());
+        let mut read = std::pin::pin!(store.client_settings());
         let waker = std::task::Waker::noop().clone();
         let answered = read.as_mut().poll(&mut Context::from_waker(&waker));
         drop(held_connection);

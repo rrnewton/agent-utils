@@ -919,7 +919,10 @@ def walk_canary(page: Page, touch: bool, card_name: str, label: str, voice: str)
     scroll_body_to_centre(para)
     click_centre(page, para, touch, "the BETA-2 paragraph")
     wait_first_lit(page, lit_at, f"TARGET-{label}-BETA-2", "tapping the BETA-2 paragraph")
-    wait_said(page, voice, marker, f"TARGET-{label}-BETA-2")
+    # The canary's words are its own, so the cloud voice may have made this block before the tap: on a
+    # loaded host the read's look-ahead gets that far first, and the landing (lit just above) then plays
+    # the stored sound. Said at all, from the first text on, is what this can ask.
+    wait_said(page, voice, 0 if voice == "cloud" else marker, f"TARGET-{label}-BETA-2")
 
     # A section cell by coordinates, back to the top section.
     lit_at = lit_marker(page)

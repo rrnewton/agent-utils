@@ -109,6 +109,8 @@ async fn a_pending_erase_survives_a_crash_and_erases_at_the_next_start() {
         marker::write_pending(&marker::sidecar_path(&store), &cache_path, 7).expect("pending");
         cache_path
     };
+    // Held open, so the disk cannot give the erased file's number to the new one.
+    let _held = std::fs::File::open(&cache_path).expect("the old file");
     let before = inode(&cache_path);
     let sink = Sink::off();
     let (started, lifecycle) = Lifecycle::start(&config, &sink);
@@ -138,6 +140,8 @@ async fn the_legacy_off_switch_is_honoured_as_an_erase() {
         marker::store(&marker::sidecar_path(&store), &sidecar).expect("legacy sidecar");
         cache_path
     };
+    // Held open, so the disk cannot give the erased file's number to the new one.
+    let _held = std::fs::File::open(&cache_path).expect("the old file");
     let before = inode(&cache_path);
     let sink = Sink::off();
     let (started, lifecycle) = Lifecycle::start(&config, &sink);
@@ -163,6 +167,8 @@ async fn a_damaged_sidecar_erases_preserves_aside_and_writes_fresh() {
     };
     let store = config.storage.path.clone().expect("store");
     std::fs::write(marker::sidecar_path(&store), b"{damaged").expect("damage sidecar");
+    // Held open, so the disk cannot give the erased file's number to the new one.
+    let _held = std::fs::File::open(&cache_path).expect("the old file");
     let before = inode(&cache_path);
     let sink = Sink::off();
     let (started, lifecycle) = Lifecycle::start(&config, &sink);
@@ -217,6 +223,8 @@ async fn an_erase_while_locked_records_pending_touches_nothing_and_is_honoured_o
         registered_cache_path(&config)
     };
     let holder = MessageCache::open(CacheOptions::new(&cache_path)).expect("holder opens");
+    // Held open, so the disk cannot give the erased file's number to the new one.
+    let _held = std::fs::File::open(&cache_path).expect("the old file");
     let held_inode = inode(&cache_path);
     let sink = Sink::off();
     let (_started, lifecycle) = Lifecycle::start(&config, &sink);
@@ -440,6 +448,8 @@ async fn purge_erases_and_reopens_fresh() {
     let sink = Sink::off();
     let (_started, lifecycle) = Lifecycle::start(&config, &sink);
     let cache_path = registered_cache_path(&config);
+    // Held open, so the disk cannot give the erased file's number to the new one.
+    let _held = std::fs::File::open(&cache_path).expect("the old file");
     let before = inode(&cache_path);
     let erased = lifecycle.purge(&sink).await;
     assert!(erased > 0);

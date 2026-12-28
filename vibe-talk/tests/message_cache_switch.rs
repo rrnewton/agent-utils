@@ -284,6 +284,8 @@ async fn a_pending_erase_recorded_beside_the_store_erases_at_the_next_start_and_
     let scratch = TempDir::new("cache-always-pending");
     let dir = scratch.path();
     let (state, clock) = filled_server(dir, 5).await;
+    // Held open, so the disk cannot give the erased file's number to the new one.
+    let _held = std::fs::File::open(default_cache(dir)).expect("the old file");
     let before = inode(&default_cache(dir));
     stop(state);
     // The pending record written, and the process gone before it erased.
@@ -312,6 +314,8 @@ async fn the_legacy_off_marker_erases_at_the_next_start() {
     let scratch = TempDir::new("cache-always-legacy-off");
     let dir = scratch.path();
     let (state, clock) = filled_server(dir, 3).await;
+    // Held open, so the disk cannot give the erased file's number to the new one.
+    let _held = std::fs::File::open(default_cache(dir)).expect("the old file");
     let before = inode(&default_cache(dir));
     stop(state);
     let mut legacy = marker::Sidecar {
@@ -394,6 +398,8 @@ async fn put_false_erases_and_opens_fresh_and_put_true_is_a_noop() {
     let scratch = TempDir::new("cache-always-erase");
     let dir = scratch.path();
     let (state, _clock) = filled_server(dir, 5).await;
+    // Held open, so the disk cannot give the erased file's number to the new one.
+    let _held = std::fs::File::open(default_cache(dir)).expect("the old file");
     let before = inode(&default_cache(dir));
 
     let (status, body) = switch(&state, false).await;

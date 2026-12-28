@@ -1782,7 +1782,7 @@ impl Classification {
             self.stamp_message_for_hub(message);
         }
         for summary in page.threads.iter_mut().chain(page.thread.iter_mut()) {
-            let class = summary.root.as_ref().map(&arrived);
+            let class = summary.root.as_ref().map(arrived);
             let vetoed = self.has_system_row(&summary.id)
                 || summary
                     .root

@@ -742,6 +742,8 @@ fn the_binary_always_opens_the_message_cache_honours_a_pending_erase_and_refuses
             .paths,
         vec![cache.clone()]
     );
+    // Held open, so the disk cannot give the erased file's number to the new one.
+    let _held = std::fs::File::open(&cache).expect("the old file");
     let held_inode = std::fs::metadata(&cache).expect("cache metadata").ino();
 
     // An erase recorded pending (as a crash mid-erase leaves it) is honoured

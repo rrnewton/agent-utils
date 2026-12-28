@@ -1350,6 +1350,27 @@ END_STEPS = 2000
 NEXT_MESSAGE = "210"
 
 
+def pause_clock(page: Page) -> None:
+    """Stop the page's clock just ahead of where it stands.
+
+    The clock runs on between reading it and stopping it, and it cannot be stopped at a time already
+    past. A loaded host may need longer than the first margin, so each further try leaves twice as much.
+    """
+    from playwright.sync_api import Error as PlaywrightError
+
+    margin = 25
+    while True:
+        # As a date, which Playwright reads exactly; a bare number is taken in its own unit, not the page's ms.
+        at = str(page.evaluate("(ms) => new Date(Date.now() + ms).toISOString()", margin))
+        try:
+            page.clock.pause_at(at)
+            return
+        except PlaywrightError as error:
+            if "Cannot fast-forward to the past" not in str(error) or margin > 5000:
+                raise
+            margin *= 2
+
+
 def react_end_walk(desk: Desk, api: VoicesApi, touch: bool, autoplay: bool) -> None:
     """`#2864`: a React pressed just as a read ends answers that message, and never lands on the list."""
     page = desk.page
@@ -1368,8 +1389,7 @@ def react_end_walk(desk: Desk, api: VoicesApi, touch: bool, autoplay: bool) -> N
     wait_until(page, f"() => ({READING_JS})() === {MESSAGE!r}", "react end: the read of the message did not start")
     centre = page.evaluate(REACT_CENTRE_JS)
     desk.check(page.evaluate(REACT_AT_JS, centre) is True, "react end: React is not the topmost thing while the read plays")
-    # As a date, which Playwright reads exactly; a bare number is taken in its own unit, not the page's ms.
-    page.clock.pause_at(str(page.evaluate("() => new Date(Date.now() + 1).toISOString()")))
+    pause_clock(page)
     for _ in range(END_STEPS):
         if page.evaluate(READING_JS) != MESSAGE:
             break
