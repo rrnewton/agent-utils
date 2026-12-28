@@ -188,6 +188,11 @@ pub struct WorkerConfig {
     /// while a GPU job is active.
     #[serde(default)]
     pub cuda_probe: Option<CudaProbeConfig>,
+    /// Take the farm's general container jobs when Podman is there and no
+    /// `oci_runner` is set. Absent, only a machine whose owner listed no
+    /// profiles does, so that an update never adds to a list.
+    #[serde(default)]
+    pub farm_containers: Option<bool>,
     /// Optional single generic signed-OCI rootless-Podman runner capability
     /// (`podman-oci`). Eliminates per-workload profile proliferation while
     /// keeping digest-pinned image allowlisting and `--network none --read-only`

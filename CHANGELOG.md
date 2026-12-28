@@ -8,6 +8,7 @@ Older changes are in the git history. If your team went down, start with the
 ## Week of 2026-12-27 (Dec 27-Jan 2)
 
 **farmd**
+- farmd 0.67.1: the program that starts a container learns the job's submitter (`FARMD_JOB_SUBMITTER`), so the owner of a machine can keep a separate cache for each one. A worker whose settings list job kinds takes only those, also after an update; the setting `farm_containers` decides it explicitly. Submitters with equal jobs take turns. A Linux worker whose update does not work goes back to the previous program by itself.
 - farmd 0.67.0: `farmd adv fleet summary` shows one line per machine with a verdict and the reason, workers measure every 15 seconds, and a machine's owner can limit what one submitter may run there (`submitter_limits`). First uploads up to 32 MiB work over HTTPS. Upgrade the server first.
 - farmd 0.66.0 lets workers run containers from the farm with machine limits alone, resume interrupted image downloads and show the owner what the worker reports. The fleet page shows a day of machine utilization. Upgrade the server first.
 

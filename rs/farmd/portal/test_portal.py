@@ -843,6 +843,9 @@ def test_windows_download_and_optional_dashboards(tmp_path: Path, portal_env: Po
         assert "You must not pass it on to anyone else." in html_text
         # Workers are generic: the commands install Podman and write limits, never a job profile.
         assert "apt-get install -y podman" in html_text
+        # The owner reads what the computer will take, and that an update cannot widen it.
+        assert "takes every kind of farm job that fits its limits" in html_text
+        assert "An update never raises your limits." in html_text
         assert '"profiles"' not in html_text
         # Header shows just the signed-in email (no "Signed in as" prefix) and
         # wraps body in Cloudflare email_off; SSH endpoint is plain text, never an <a>.

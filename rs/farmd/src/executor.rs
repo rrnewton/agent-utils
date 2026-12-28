@@ -1287,6 +1287,9 @@ fn local_host(name: &str) -> Option<String> {
     .then_some(s)
 }
 
+/// Who sent the job, in the environment of the container runtime program.
+const SUBMITTER_ENV: &str = "FARMD_JOB_SUBMITTER";
+
 /// Podman's endpoint pin, as a sealed memfd: the
 /// `CONTAINERS_CONF_OVERRIDE` farmd hands every Podman call, loaded
 /// after every settled containers.conf. Checked against the real
@@ -3597,7 +3600,7 @@ pub(crate) fn plan_with(preflighted: PreflightedPlan<'_>) -> Result<Plan, String
         ]);
         args.extend(argv[1..].iter().cloned());
     }
-    let program = match governed {
+    let mut program = match governed {
         // The CLI itself trampolines into the leaf, endpoint pin
         // and all: split only governs what the CLI's own cgroup
         // already holds, so spawning Podman from the supervisor
@@ -3628,6 +3631,10 @@ pub(crate) fn plan_with(preflighted: PreflightedPlan<'_>) -> Result<Plan, String
         }
         None => ex.command(&args)?,
     };
+    // For the runtime program alone, never the container: an owner's
+    // front end around Podman gives each submitter its own cache and
+    // network by this name, and refuses a job that carries none.
+    program.env(SUBMITTER_ENV, &job.submitter);
     Ok(Plan {
         program,
         container: Some(Container {
@@ -4885,6 +4892,20 @@ mod tests {
         assert!(!a.join("container.json").exists());
         let p = plan_with(preflighted).unwrap();
         assert!(p.container.is_some() && p.host_argv.is_none());
+        // The runtime program learns who sent the job; the container's
+        // own arguments must not carry it.
+        let named = |c: &Command| {
+            c.get_envs()
+                .find(|(k, _)| *k == SUBMITTER_ENV)
+                .and_then(|(_, v)| v.map(|v| v.to_os_string()))
+        };
+        assert_eq!(named(&p.program), Some("me".into()));
+        assert!(
+            !p.program
+                .get_args()
+                .any(|x| x.to_string_lossy().contains(SUBMITTER_ENV)),
+            "the container was given the submitter"
+        );
         assert!(a.join("container.json").exists(), "no custody record");
         let calls = std::fs::read_to_string(&log).unwrap();
         assert!(

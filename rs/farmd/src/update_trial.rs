@@ -28,6 +28,10 @@ struct Pending {
     to_version: String,
     sha256: String,
     starts: u32,
+    /// Process of the last counted start. A program that replaces itself
+    /// while it starts keeps its number and counts once.
+    #[serde(default)]
+    last_pid: Option<u32>,
 }
 
 /// A release that was installed, failed its trial, and was rolled back.
@@ -96,6 +100,7 @@ pub(crate) fn open(exe: &Path, from: &str, to: &str, sha256: &str) -> Result<(),
             to_version: to.into(),
             sha256: sha256.into(),
             starts: 0,
+            last_pid: None,
         },
     )
 }
@@ -115,6 +120,16 @@ pub(crate) fn is_refused(exe: &Path, version: &str, sha256: &str) -> bool {
 /// Count this service start against a pending update, rolling back when the
 /// trial is used up.
 pub fn start(exe: &Path, current_version: &str) -> Result<TrialStart, String> {
+    start_as(exe, current_version, None)
+}
+
+/// [`start`] for a program that may replace itself while it starts: a second
+/// call from process `pid` belongs to the same start.
+pub(crate) fn start_as(
+    exe: &Path,
+    current_version: &str,
+    pid: Option<u32>,
+) -> Result<TrialStart, String> {
     let marker = pending_path(exe);
     if !marker.is_file() {
         return Ok(TrialStart::Settled);
@@ -126,6 +141,11 @@ pub fn start(exe: &Path, current_version: &str) -> Result<TrialStart, String> {
         abandon(exe);
         return Ok(TrialStart::Settled);
     };
+    if pid.is_some() && pending.last_pid == pid {
+        return Ok(TrialStart::Trial {
+            start: pending.starts,
+        });
+    }
     if pending.starts >= MAX_TRIAL_STARTS {
         roll_back(exe, &pending)?;
         return Ok(TrialStart::RolledBack {
@@ -134,6 +154,7 @@ pub fn start(exe: &Path, current_version: &str) -> Result<TrialStart, String> {
         });
     }
     pending.starts += 1;
+    pending.last_pid = pid;
     write(&marker, &pending)?;
     Ok(TrialStart::Trial {
         start: pending.starts,
@@ -264,6 +285,22 @@ mod tests {
         ));
         // The restored binary starts normally.
         assert_eq!(start(&i.exe(), "0.64.1").unwrap(), TrialStart::Settled);
+    }
+
+    #[test]
+    fn a_program_that_replaces_itself_while_starting_counts_once() {
+        let i = Install::new("scope");
+        i.update();
+        for (pid, n) in [(7, 1), (7, 1), (8, 2), (8, 2), (9, 3)] {
+            assert_eq!(
+                start_as(&i.exe(), "0.65.0", Some(pid)).unwrap(),
+                TrialStart::Trial { start: n }
+            );
+        }
+        assert!(matches!(
+            start_as(&i.exe(), "0.65.0", Some(10)).unwrap(),
+            TrialStart::RolledBack { .. }
+        ));
     }
 
     #[test]

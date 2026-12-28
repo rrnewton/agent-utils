@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.67.1] - 2026-12-28
+
+- The program that starts a container finds the job's submitter in `FARMD_JOB_SUBMITTER`, so a machine's owner can keep a cache of its own for each submitter. The container does not see it.
+- **What your computer takes:** a worker whose settings list job kinds (`profiles`) takes those and nothing else, also after an update. Only a worker without any list takes the farm's general container jobs, if Podman is installed: inside the CPU, memory and disk limits its owner set and without network. In 0.66.0 and 0.67.0 a machine with a list took the general jobs as well. The new setting `"farm_containers"` decides it explicitly: `true` adds the general jobs to a list, `false` never takes them. Versions before 0.67.1 don't know the setting and refuse to start with it.
+- Submitters take turns (reference server, until the HTCondor backend takes over): between jobs of equal priority the submitter whose last job of that class started longest ago goes first, however long the other's queue is. Each submitter's own jobs keep their order, and background work still comes last.
+- A Linux worker that updated itself keeps the previous program until the farm has answered the new one. After three starts without an answer it puts the previous program back and does not take that release again. Until now only the Windows service did this. The step from an older version to 0.67.1 itself is still made by the older program, without this protection.
+
 ## [0.67.0] - 2026-12-27
 
 ### Added

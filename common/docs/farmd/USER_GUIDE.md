@@ -302,7 +302,11 @@ one by hand is unsupported, and none of them appears in help.
 - `adv worker --config FILE` takes strict JSON (unknown fields refuse):
   `state_dir`, `slots`, `cpus`, `memory_bytes`, `disk_bytes`, `labels`,
   `veto_file`, `allowed_submitters` (empty means any authenticated
-  submitter), `submitter_limits` (see below), `poll_ms` (500), `renew_ms`
+  submitter), `submitter_limits` (see below), `farm_containers` (whether
+  a worker with Podman and no `oci_runner` takes the farm's general
+  container jobs inside its limits; absent: only if it lists no
+  `profiles`, so a list stays a list),
+  `poll_ms` (500), `renew_ms`
   (5000, clamped to a third of the granted lease), `setup_timeout_secs`
   (600), `bundle_cache_bytes` (0, off; see the bundle cache below),
   and an optional `profiles` mapping a
@@ -571,7 +575,11 @@ a job, so a server cannot override it. Such a submitter can never run
 exclusive jobs or jobs without declared memory. What the job can reach is
 decided by the profile: give a guest one with `network` `none` and without
 writable mounts that your own jobs also use, or its code can change what your
-jobs read later. The HTCondor backend refuses submitters that have limits.
+jobs read later. If a profile needs such a mount, for example a build cache,
+let its `binary` be a small program of your own around Podman: farmd sets
+`FARMD_JOB_SUBMITTER` for it, so it can mount another directory for each
+submitter and refuse a job without that name. The container does not see it.
+The HTCondor backend refuses submitters that have limits.
 
 For web connections the worker spaces job requests at least five seconds
 apart and successful image pieces at least three seconds apart. The server
