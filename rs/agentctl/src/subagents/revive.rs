@@ -9044,9 +9044,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let lean = profile
             .as_ref()
             .is_some_and(|profile| profile.coordinator_lean.is_some());
-        let guard = profile
-            .as_ref()
-            .is_some_and(|profile| profile.command_guard.is_some());
+        let guard = self
+            .solo_guard(
+                &old.harness,
+                &old.name,
+                profile
+                    .as_ref()
+                    .and_then(|profile| profile.command_guard.clone()),
+            )
+            .is_some();
         let comparable = |arguments: &[String]| -> Vec<String> {
             if lean || guard {
                 // Guard-only keeps its MCP arguments in the comparison.
@@ -20185,6 +20191,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let name = self.canonicalise(name)?;
         let name = name.as_str();
+        // Before the exit: a refusal in the revive would come too late.
+        self.refuse_beside_solo(name, "replace")?;
+        if let Some(new_name) = replace.and_then(|options| options.new_name.as_deref()) {
+            self.refuse_beside_solo(new_name, "replace")?;
+        }
         // One operation at a time, from before the entry settles
         // anything (#3437 replace-custody, class 2). The idle wait
         // and the revive still run with no lifecycle lock held, as
@@ -25094,6 +25105,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     ) -> Result<(Value, Option<ReportedOrphanCustody>)> {
         let agent_name = self.canonicalise(agent_name)?;
         let agent_name = agent_name.as_str();
+        // Before the exit: a refusal in the revive would come too late.
+        self.refuse_beside_solo(agent_name, "restart")?;
         // The same one-operation lock a switch and a replace take
         // (#3437 replace-custody, class 2), since a plain restart
         // shares their journal path and a fresh operation that
@@ -28668,6 +28681,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         own_restart: Option<&Path>,
         departure: Option<&std::cell::RefCell<DepartureAttempt>>,
     ) -> Result<(Value, Option<FinishedQueue>)> {
+        self.refuse_beside_solo(&self.canonical_name(agent_name)?, "revive")?;
         if dry_run {
             return self.revive_round(
                 agent_name,

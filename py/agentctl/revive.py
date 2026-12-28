@@ -2985,6 +2985,7 @@ def revive(manager: ManagedAgents, name: str, *, dry_run: bool = False, expected
         raise AgentDeliveryError("startup timeout must be between 0 and 300 seconds")
     if expected_token is not None and not expected_token_shape(expected_token):
         raise AgentDeliveryError("invalid expected revive token")
+    manager._refuse_beside_solo(name, "revive")
     if dry_run:
         return plan(manager, name, expected_token=expected_token)
     with manager._lock(name), manager._identity_transaction():

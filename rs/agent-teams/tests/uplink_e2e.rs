@@ -1013,3 +1013,56 @@ fn tries_come_back_soon_and_an_accepted_message_is_looked_at_again() {
         assert_eq!(usage()["recent"].as_object().expect("recent").len(), 2);
     });
 }
+
+/// The machine's watcher reports, and nothing else: it speaks for a team of
+/// that machine, and no other service gets through.
+#[test]
+fn the_watcher_is_the_one_service_that_reports_home() {
+    let world = World::new(UPLINK);
+    let path = world.state("host-a").join("teams.d/home/declaration.json");
+    let mut declaration: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+    let rules = declaration["accepts_from"].as_array_mut().expect("rules");
+    // A wide rule, such as one written for this host's own watcher.
+    for service in ["agentctl-watch", "other"] {
+        rules.push(json!({"sender": format!("service:{service}"), "kinds": ["info", "request"]}));
+    }
+    std::fs::write(&path, declaration.to_string()).expect("write");
+    let report = |service: &str, team: &str, kind: &str| {
+        let key = format!("{service}-{team}-{kind}");
+        let mut envelope = letter("host-b", &key, None);
+        envelope["id"] = json!(agent_teams::envelope::message_id(
+            &format!("service:{service}"),
+            "host-b",
+            "home@host-a",
+            &key
+        ));
+        envelope["from"]["team"] = json!(format!("svc.{service}"));
+        envelope["from"]["proof"] = json!("service-unit");
+        envelope["reply_to"]["team"] = json!(team);
+        envelope["kind"] = json!(kind);
+        envelope
+    };
+    with_gate(&world, &policy(30), |gate| {
+        let answer = gate.answer("accept", &report("agentctl-watch", "fleet", "info"));
+        assert_eq!(answer["outcome"], "accepted", "{answer}");
+        for (service, team, kind) in [
+            ("agentctl-watch", "stranger", "info"),
+            ("agentctl-watch", "fleet", "request"),
+            ("agentctl-watch", "fleet; now", "info"),
+            ("other", "fleet", "info"),
+        ] {
+            let answer = gate.answer("accept", &report(service, team, kind));
+            assert_eq!(
+                answer["outcome"], "refused",
+                "{service} {team} {kind}: {answer}"
+            );
+        }
+    });
+    let shown = world.inbox("host-a", "home").join("\n");
+    assert!(
+        shown.contains("automatic report of the watcher on machine host-b, not from the owner"),
+        "{shown}"
+    );
+    assert_eq!(world.ledger_count(), 1);
+}

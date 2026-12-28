@@ -77,6 +77,7 @@ pub(crate) const GROUPS: &[Group] = &[
             "org",
             "purpose",
             "set",
+            "solo",
             "progress",
         ],
     ),

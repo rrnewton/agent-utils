@@ -3712,6 +3712,68 @@ checks its health, and rolls it back if the check fails. Neither `refresh` nor
 file whose move needs one is skipped and named. `agentctl adv ops services
 userguide` documents the whole flow.
 
+### One agent for this login: `agentctl solo` (both editions refuse, the Rust edition sets it)
+
+On a small cloud machine you may want exactly one agent, whose helpers live
+inside its own session. Say so once:
+
+```bash
+agentctl --registry ~/work/.agentctl solo set cl-build   # may be set before cl-build exists
+agentctl solo                                            # the setting, and other agents that run
+agentctl solo clear
+```
+
+From then on `agentctl` refuses every operation that would bring up another
+agent: start (terminal, headless, agentcloud), adopt, attach-self, revive,
+restart, relaunch, replace, restore, takeover, handback, turnover, and a headless
+unit's `run-headless`. It refuses before it stops or creates anything, with exit 1, names the one agent,
+and says to use subagents inside that session. `cl-build` itself starts and
+restarts as usual, only from its own registry.
+
+The setting is one file for the whole login, `~/.config/agentctl/machine.json`,
+so another registry is no way around it. When the file cannot be used, every
+start is refused. Setting it stops nobody.
+
+When the one agent runs on Claude Code, each launch by the Rust edition after
+`solo set` also gives its session two things. Restart an agent that already runs;
+one that was adopted without a launch profile gets neither:
+
+- a hook that refuses commands which start another agent (`claude`, `codex`,
+  `muse`, `agy`, `pi`) or open a terminal tab or pane (`herdr`, `tmux`), and says
+  to use subagents instead. Asking for a version, help or login passes. The hook
+  brings none of the other command guard rules.
+- Claude Code's `ultracode` setting, so that the session splits large work among
+  its own subagents. Your own `"ultracode": false` in `--settings` wins. Claude
+  Code ignores the setting for a model without it (checked with version 2.1.358).
+
+What it cannot do: `agentctl` refuses for itself, and the hook reads commands the
+way the command guard does. A script, `ssh`, `npx`, a command after `<(...)`, an older
+`agentctl`, a changed `HOME`, or somebody who edits the file gets past both.
+Codex and the other harnesses have no such hook. For all of these,
+`agentctl watch-agents` finds a second agent that runs, and reports it.
+
+### An agent on another machine: `agentctl --on MACHINE` (Rust edition)
+
+For a machine added with `agent-teams machine add`:
+
+```bash
+agentctl --on burst-1 list
+agentctl --on burst-1 read cl-build
+agentctl --on burst-1 status cl-build
+agentctl --on burst-1 interrupt cl-build
+agentctl --on burst-1 attach cl-build
+```
+
+`--on MACHINE` must be the first word. `read`, `status`, `list`, `tree`,
+`receipt`, `attach` and `interrupt` then run on that machine, with its own
+`agentctl` and registry, over the ssh alias given to `machine add`. Output and
+exit status are the ones from there. Exit 75 says that the machine did not
+answer, which says nothing about its agents.
+
+Text for an agent there goes with `agent-teams send TEAM@MACHINE`, not this
+way: a message waits out an outage, arrives once, and leaves proof. A look at a
+screen must do none of that, so it is no message.
+
 ### The coordinator, the control tree, and the direct-report cap
 
 The direct-report cap is in both editions, because a start that ignored it
@@ -6406,6 +6468,41 @@ Save it as `~/.config/systemd/user/agent-watch-agents.service`, adjust the
 paths, the registry, and the coordinator's name, then
 `systemctl --user daemon-reload` and
 `systemctl --user enable --now agent-watch-agents.service`.
+
+#### A watcher on another machine
+
+On a machine whose coordinator lives elsewhere, let the watcher report there:
+
+```ini
+ExecStart=/path/to/agentctl --registry /path/to/.agentctl watch-agents --notify-team crew@home
+```
+
+What the coordinator would get then goes to that team as an `info` message of
+the service `agentctl-watch`, through `agent-teams`. Each notice has a fixed
+key: a repeat is the same message, and one written while the link is down
+arrives after it. The registry's own coordinator is watched like any agent,
+because nobody else on the machine would notice that it stopped. Agents with
+another manager on the machine still report to that manager.
+
+`agent-teams machine add` prepares this: it registers the service with the unit
+name `agent-watch-agents.service`, so save the unit under that name, and only a
+process of that unit may send. If `agent-teams` does not take a notice, the pass
+logs why and the next pass tries again. `--coordinator` cannot be combined with
+`--notify-team`.
+
+A dead machine cannot report itself. The watcher beside the coordinator
+therefore tells it, once, when a machine added with `agent-teams machine add`
+had no contact for five minutes (red flag `link-down`). No contact does not
+mean that its agents stopped. A link closed with `agent-teams link down` is not
+reported.
+
+On a solo login (`agentctl solo`) each pass also looks for other coding agents
+of the same user, started by whatever means: `claude`, `codex`, `muse`, `agy`
+or `pi` processes older than a minute that are neither the one agent nor part of
+its process group. The coordinator is told once per set, and the report lists
+them under `strays`. Nothing is stopped. It does not see an agent that ended
+within the minute, renamed itself, or runs under another user or in a cloud
+service, and an empty terminal tab is not an agent and is not listed.
 
 ### Retire a stale registration without stopping its runtime (Rust edition)
 

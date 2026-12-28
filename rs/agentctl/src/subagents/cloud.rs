@@ -3043,6 +3043,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // halts and resumes before the record saves, and without
         // the lock neither the pin check nor the save could exclude
         // a journal owner or a departure preparation.
+        self.refuse_beside_solo(&self.canonical_name(agent_name)?, "cloud restart")?;
         let _lock = self.lock(agent_name)?;
         let mut record = self.load(agent_name)?;
         // No journal of its own, so no standing pin is this

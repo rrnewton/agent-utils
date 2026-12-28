@@ -367,6 +367,12 @@ pub(crate) fn merge_settings(base: Value, lean: &Value) -> Result<Value, String>
         let target = array_at(hooks, "PreToolUse", label)?;
         target.extend(entries.iter().cloned());
     }
+    // A solo agent's default; the operator's own word stands.
+    if let Some(ultracode) = lean.get("ultracode") {
+        merged
+            .entry("ultracode")
+            .or_insert_with(|| ultracode.clone());
+    }
     Ok(Value::Object(merged))
 }
 

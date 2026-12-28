@@ -128,6 +128,8 @@ pub struct Request {
     pub registry: String,
     /// Who there gets mail that names nobody; else its coordinator.
     pub agent: Option<String>,
+    /// Like `agent`, and agentctl there brings up no other agent.
+    pub solo: Option<String>,
     /// This host's registry, needed when the team is not declared yet.
     pub home_registry: Option<String>,
     /// This host's key, for a host that has no usable one yet.
@@ -753,6 +755,10 @@ fn side_join(
             "the registry has no designated coordinator; name the agent that gets mail with --agent",
         ));
     }
+    let solo = agent.filter(|_| request["solo"] == json!(true));
+    if solo.is_some() {
+        agentctl_solo(registry, &["show"])?;
+    }
     let path = place.declaration(team);
     let mut declaration = read_or(&path, new_declaration(team, registry))?;
     let declared = declaration["deliverer"]["registry"]
@@ -776,6 +782,7 @@ fn side_join(
     let host =
         json!({"routes": [HOME_ROUTE], "comment": "the coordinator's host; it collects our mail"});
     join_teams(&place, home, team, home, host)?;
+    register_watcher(&place, team)?;
     write_file(&named, format!("{name}\n").as_bytes(), 0o644)?;
     let route = json!({"schema": "agent-teams-routes/v1", "routes": {HOME_ROUTE: {
         "driver": "uplink", "max_body_bytes": crate::uplink::DEFAULT_MAX_BODY_BYTES}}});
@@ -788,9 +795,62 @@ fn side_join(
         std::fs::create_dir_all(command.parent().unwrap_or(Path::new("/")))?;
         std::os::unix::fs::symlink(&program, &command)?;
     }
+    let mut done = vec!["settings written".to_string()];
+    if let Some(agent) = solo {
+        let report = agentctl_solo(registry, &["set", agent])?;
+        done.push(format!("agentctl brings up only {agent}"));
+        let others: Vec<&str> = report["other_running_agents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !others.is_empty() {
+            done.push(format!("still running beside it: {}", others.join(", ")));
+        }
+    }
     // The door last.
     write_keys(&key_marker(home, name), Some(&line))?;
-    Ok(json!({"done": ["settings written", "key line in authorized_keys"]}))
+    done.push("key line in authorized_keys".to_string());
+    Ok(json!({ "done": done }))
+}
+
+/// Let `agentctl watch-agents --notify-team` of this host send as a service,
+/// from the unit its guide installs. An entry that is there stays.
+fn register_watcher(place: &Place, team: &str) -> DataResult<()> {
+    let mut raw = read_json(&place.teams_file)?;
+    let host = object(&mut raw["hosts"], &place.host)?;
+    let services = host.entry("services").or_insert_with(|| json!({}));
+    let name = crate::uplink::WATCHER.trim_start_matches("service:");
+    if services[name].is_null() {
+        services[name] = json!({"unit": "agent-watch-agents.service", "team": team});
+        crate::model::parse_teams(raw.clone(), &place.teams_file)?;
+        write_json_atomic(&place.teams_file, &raw)?;
+    }
+    Ok(())
+}
+
+/// `agentctl solo ...` for `registry` on this host. `show` changes nothing
+/// and fails for an agentctl that does not know the setting.
+fn agentctl_solo(registry: &str, words: &[&str]) -> DataResult<Value> {
+    let answer = Command::new(crate::proof::agentctl_binary())
+        .args(["--registry", registry, "solo"])
+        .args(words)
+        .stdin(Stdio::null())
+        .output()?;
+    match serde_json::from_slice(&answer.stdout) {
+        Ok(report) if answer.status.success() => Ok(report),
+        _ => Err(stop(format!(
+            "`agentctl solo {}` failed; it needs agentctl 0.56.0 or newer: {}",
+            words.join(" "),
+            crate::envelope::escape_field(
+                &String::from_utf8_lossy(&answer.stderr)
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+            )
+        ))),
+    }
 }
 
 /// Unsettled messages for `host` in this outbox.
@@ -876,10 +936,15 @@ pub fn add(place: &Place, request: &Request, apply: bool) -> DataResult<i32> {
             "--registry is the registry's absolute path on the machine, without spaces",
         ));
     }
-    if let Some(agent) = &request.agent {
-        if !plain_name(agent) {
-            return Err(DataError::new("usage", "unusable --agent"));
-        }
+    if request.solo.is_some() && request.agent.is_some() && request.solo != request.agent {
+        return Err(DataError::new(
+            "usage",
+            "--solo NAME also gets the mail that names nobody; leave --agent out",
+        ));
+    }
+    let agent = request.solo.as_deref().or(request.agent.as_deref());
+    if agent.is_some_and(|agent| !plain_name(agent)) {
+        return Err(DataError::new("usage", "unusable --agent or --solo"));
     }
     let record_path = place.record(name);
     let record = read_or(&record_path, Value::Null)?;
@@ -916,6 +981,11 @@ pub fn add(place: &Place, request: &Request, apply: bool) -> DataResult<i32> {
         &format!("{}@{name}", request.team),
         &crate::uplink::KINDS,
     )?;
+    accept(
+        &mut declaration,
+        &format!("{}@{name}", crate::uplink::WATCHER),
+        &["info"],
+    )?;
     crate::model::parse_declaration(declaration.clone())?;
     let admin = Admin {
         ssh: &request.ssh,
@@ -944,7 +1014,6 @@ pub fn add(place: &Place, request: &Request, apply: bool) -> DataResult<i32> {
         Err(_) => marked_line(&program, &place.host, name, NEW_KEY)?,
     };
 
-    let agent = request.agent.as_deref();
     println!("machine {name} for team {}:", request.team);
     println!(
         "  there: program {PROGRAM} {}",
@@ -962,6 +1031,9 @@ pub fn add(place: &Place, request: &Request, apply: bool) -> DataResult<i32> {
         "  there: mail that names nobody goes to {}",
         agent.unwrap_or("the registry's designated coordinator")
     );
+    if let Some(solo) = &request.solo {
+        println!("  there: agentctl may bring up only {solo} from now on; agents that run stay");
+    }
     println!("  there: one marked line in ~/.ssh/authorized_keys, with a backup of the file:");
     println!("    {line}");
     println!(
@@ -969,7 +1041,7 @@ pub fn add(place: &Place, request: &Request, apply: bool) -> DataResult<i32> {
     );
     println!("  here: a message key for this machine, its host key pinned, a route, an entry in teams.json");
     println!(
-        "  here: team {} accepts info, request and reply from {name}",
+        "  here: team {} accepts info, request and reply from {name}, and info from its watcher",
         request.team
     );
     println!("  here: user service {}, started", unit_name(name));
@@ -984,7 +1056,8 @@ pub fn add(place: &Place, request: &Request, apply: bool) -> DataResult<i32> {
     // The record first: `remove` can then clean up after any failure.
     // Private, for it may name the owner's login there.
     let record = json!({"schema": "agent-teams-machine/v1", "name": name, "team": request.team,
-        "ssh": request.ssh, "ssh_config": request.ssh_config, "program": program});
+        "ssh": request.ssh, "ssh_config": request.ssh_config, "program": program,
+        "registry": request.registry});
     write_file(&record_path, format!("{record:#}\n").as_bytes(), 0o600)?;
     if named.is_some() {
         write_file(
@@ -1026,6 +1099,7 @@ pub fn add(place: &Place, request: &Request, apply: bool) -> DataResult<i32> {
     }
     let side = json!({"name": name, "home": place.host, "team": request.team,
         "registry": request.registry, "agent": agent, "public_key": public.trim(),
+        "solo": request.solo.is_some(),
         "program": program});
     ask_side(&admin, &program, "join", &side)
         .map_err(|e| stop(format!("the machine's side stopped: {e}")))?;
@@ -1054,6 +1128,10 @@ pub fn add(place: &Place, request: &Request, apply: bool) -> DataResult<i32> {
         println!(
             "First message: agent-teams send {}@{name} --text '...'",
             request.team
+        );
+        println!(
+            "Alerts from there: agentctl watch-agents --notify-team {}@{} (see the user guide)",
+            request.team, place.host
         );
     }
     Ok(code)
@@ -1188,6 +1266,7 @@ pub fn remove(place: &Place, name: &str, apply: bool) -> DataResult<i32> {
     }
     if leave_teams(place, team, name, &route_name(name))? {
         refuse(place, team, &format!("{team}@{name}"))?;
+        refuse(place, team, &format!("{}@{name}", crate::uplink::WATCHER))?;
     }
     if left.is_empty() {
         remove_file(&place.record(name))?;

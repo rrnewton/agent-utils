@@ -203,7 +203,7 @@ _HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Coordinate", (
         "chat", "hold", "profiles", "coordinator", "manage", "delegate", "manager",
         "park", "unpark", "org",
-        "purpose", "set", "progress",
+        "purpose", "set", "solo", "progress",
     )),
     ("Names and harnesses", (
         "rename", "alias", "move", "goal", "set-effort", "set-model",
@@ -1002,6 +1002,12 @@ def parser() -> argparse.ArgumentParser:
          "other-registry lane.",
          "agentctl coordinator show\n  agentctl coordinator repair-reports\n"
          "  agentctl coordinator repair-reports --apply"),
+        ("solo", "Let this login run one named agent and refuse to bring up any other (Rust edition "
+                 "only; this edition refuses the command but keeps the limit): "
+                 "`agentctl solo [show | set NAME | clear]`. While it is set, both editions refuse to "
+                 "start, adopt, attach, revive or restart any other agent, in every registry of this "
+                 "login (exit 1).",
+         "agentctl solo\n  agentctl --registry ~/work/.agentctl solo set cl-build\n  agentctl solo clear"),
         ("manage", "Change which agent controls a registered agent (Rust edition only; this edition refuses): "
                    "`agentctl manage NAME [--by MANAGER | --clear] [--pin | --unpin]`, where neither "
                    "manager flag means the "
@@ -1257,7 +1263,7 @@ def _goal_command(args: argparse.Namespace) -> list[str] | None:
 
 #: Commands only the Rust edition implements; this edition refuses them with exit status 2.
 _RUST_ONLY = ("restore", "restore-teams", "install-units", "watch", "watch-agents", "tabs", "hold", "coordinator", "manage", "delegate", "manager", "park", "unpark", "org", "set",
-              "purpose", "tree", "idle", "progress", "services", "set-model", "team", "pacing", "replace")
+              "purpose", "solo", "tree", "idle", "progress", "services", "set-model", "team", "pacing", "replace")
 
 #: Commands that change agents' state, so idle layout-1 agents move to layout 2 first (not before a
 #: dry run). Everything else, reads and the chat services included, leaves the layout alone.

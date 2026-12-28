@@ -274,6 +274,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// interactive Claude Code in a new Herdr tab.
     pub fn takeover_headless(&self, agent_name: &str, options: &TakeoverOptions) -> Result<Value> {
         let record = self.load(agent_name)?;
+        self.refuse_beside_solo(&record.name, "takeover")?;
         if !record.is_headless() || record.lifecycle != "running" {
             return Err(fail(format!(
                 "agent {agent_name:?} is not a running headless agent"
@@ -749,6 +750,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             self.mark_failed(agent_name, &record.token, token, &cause);
             fail(cause)
         };
+        // The setting may have come after `takeover` asked; the mark then says why.
+        if let Some(reason) = crate::solo::refusal(&self.registry, &record.name, "takeover") {
+            return Err(failed(reason));
+        }
         let session = record.headless_session()?;
         let directory = self.directory(agent_name)?;
         let Some(lock) = wrapper::try_lock(&directory)? else {
@@ -1064,6 +1069,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// rebinds the slot to the harness it spawns, exactly as any other relaunch does.
     pub fn handback_headless(&self, agent_name: &str, wait: Duration) -> Result<Value> {
         let record = self.load(agent_name)?;
+        self.refuse_beside_solo(&record.name, "handback")?;
         // Writers are signalled and a tab closes before the marker
         // clears, so a pin refuses before either. The marker change
         // itself rechecks under the lifecycle lock through the

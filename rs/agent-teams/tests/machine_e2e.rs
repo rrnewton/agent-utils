@@ -274,6 +274,7 @@ fn a_plan_changes_nothing_and_apply_connects_both_ways() {
         assert!(out.contains(&format!("ok       {ok}")), "{ok}: {out} {log}");
     }
     assert_eq!(code, 0, "{out}");
+    assert!(out.contains("--notify-team crew@home "), "{out}");
 
     // One more line for the machine, the owner's untouched, a backup.
     let keys = world.read(KEYS);
@@ -282,6 +283,13 @@ fn a_plan_changes_nothing_and_apply_connects_both_ways() {
         "{keys}"
     );
     assert_eq!(keys.lines().count(), 3, "{keys}");
+    let record: serde_json::Value = serde_json::from_str(&world.read(RECORD)).expect("record");
+    assert!(
+        record["registry"]
+            .as_str()
+            .is_some_and(|path| path.starts_with('/')),
+        "agentctl --on needs it: {record}"
+    );
     // The plan showed this very line, only the new key was missing.
     let added = keys.lines().last().expect("line");
     let (before_key, after_key) = planned
@@ -325,7 +333,14 @@ fn a_plan_changes_nothing_and_apply_connects_both_ways() {
     assert_eq!(declaration["accepts_from"][0]["sender"], "crew@home");
     assert_eq!(
         world.json(HOME_DECLARATION)["accepts_from"],
-        json!([{"sender": "crew@cloud-1", "kinds": ["info", "request", "reply"]}])
+        json!([
+            {"sender": "crew@cloud-1", "kinds": ["info", "request", "reply"]},
+            {"sender": "service:agentctl-watch@cloud-1", "kinds": ["info"]},
+        ])
+    );
+    assert_eq!(
+        world.json("cloud/.config/agent-teams/teams.json")["hosts"]["cloud-1"]["services"],
+        json!({"agentctl-watch": {"unit": "agent-watch-agents.service", "team": "crew"}})
     );
     assert_eq!(world.mode(HOME_ROUTE), 0o600);
     assert_eq!(world.mode(KEY), 0o600);
@@ -523,4 +538,40 @@ fn a_linked_home_directory_changes_nothing_about_the_key_line() {
         written.starts_with(shown.0) && written.ends_with(shown.1),
         "{shown:?} {written}"
     );
+}
+
+const AGENTCTL: &str = r#"#!/bin/sh
+# Fake agentctl of the machine: knows only `solo`.
+[ "$1 $3" = "--registry solo" ] || exit 1
+echo "$2 $4 $5" >> "$HOME/solo.log"
+echo '{"solo": null, "other_running_agents": ["cl-b"]}'
+"#;
+
+/// `--solo NAME`: the machine's agentctl is told, and names who else runs.
+#[test]
+fn solo_tells_the_machines_agentctl() {
+    let world = World::new();
+    let solo = ["--solo", "cl-a", "--apply"];
+    // An agentctl that does not know the setting: stop before the first change.
+    let keys = world.read(KEYS);
+    let (code, out) = world.add(&solo);
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("agentctl 0.56.0 or newer"), "{out}");
+    assert_eq!(world.read(KEYS), keys, "no key line");
+    world.program("cloud/.local/bin/agentctl", AGENTCTL);
+    let (code, out) = world.add(&["--solo", "cl-a"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("may bring up only cl-a"), "{out}");
+    assert_eq!(world.read("cloud/solo.log"), "", "a plan sets nothing");
+    let (code, out) = world.add(&solo);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("still running beside it: cl-b"), "{out}");
+    let registry = world.root.join("cloud/work/reg");
+    let registry = registry.display();
+    assert_eq!(
+        world.read("cloud/solo.log"),
+        format!("{registry} show \n{registry} set cl-a\n")
+    );
+    let (code, out) = world.add(&["--solo", "cl-a", "--agent", "cl-b"]);
+    assert_ne!(code, 0, "{out}");
 }

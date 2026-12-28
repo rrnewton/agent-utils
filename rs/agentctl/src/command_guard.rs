@@ -105,6 +105,21 @@ pub(crate) struct GuardPolicy {
     pub(crate) protected_roots: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) allowed_roots: Vec<String>,
+    /// Never from a profile: `agentctl solo` sets it for the one agent.
+    #[serde(skip)]
+    pub(crate) solo: Solo,
+}
+
+/// Whether the hook also keeps a solo login's agent from starting another
+/// agent or a further terminal tab with a program other than agentctl.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub(crate) enum Solo {
+    #[default]
+    Off,
+    /// Beside the rules of the profile's guard.
+    Also,
+    /// Nothing but that: the profile asks for no guard.
+    Only,
 }
 
 /// Parse a profile's `command_guard` value: absent, `null` or `false`
@@ -175,9 +190,14 @@ pub(crate) struct Roots {
     protected: Vec<Vec<String>>,
     exempt: Vec<Vec<String>>,
     cwd: Option<Vec<String>>,
+    solo: Solo,
 }
 
 impl Roots {
+    pub(crate) fn with_solo(self, solo: Solo) -> Self {
+        Self { solo, ..self }
+    }
+
     pub(crate) fn new(protected: &[String], allowed: &[String], own: Option<&str>) -> Self {
         Self {
             protected: protected.iter().map(|path| path_parts(path)).collect(),
@@ -189,6 +209,7 @@ impl Roots {
                 .map(path_parts)
                 .collect(),
             cwd: None,
+            solo: Solo::Off,
         }
     }
 }
@@ -252,8 +273,13 @@ pub(crate) fn guard_settings(
         words.push("--own-folder".to_owned());
         words.push(own_folder.display().to_string());
     }
+    match policy.solo {
+        Solo::Off => {}
+        Solo::Also => words.push("--solo=also".to_owned()),
+        Solo::Only => words.push("--solo=only".to_owned()),
+    }
     let quoted: Vec<String> = words.iter().map(String::as_str).map(shell_quote).collect();
-    json!({
+    let mut settings = json!({
         "hooks": {"PreToolUse": [{
             "matcher": "Bash|Read|Write|Edit",
             "hooks": [{
@@ -262,7 +288,13 @@ pub(crate) fn guard_settings(
                 "timeout": HOOK_TIMEOUT_SECONDS,
             }],
         }]},
-    })
+    });
+    if policy.solo != Solo::Off {
+        // Its helpers are subagents of its own session: Claude Code's
+        // standing orchestration, where the model has it.
+        settings["ultracode"] = json!(true);
+    }
+    settings
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -274,6 +306,7 @@ enum Rule {
     TooDeep,
     UndecodableDelimiter,
     RecursiveRoot,
+    SecondAgent,
 }
 
 impl Rule {
@@ -323,6 +356,11 @@ impl Rule {
                 "Root the walk at your lane's own folder or a configured allowed root, \
                  name the one subtree or file you need, or read stdin with an explicit -",
             ),
+            Self::SecondAgent => (
+                "this login is solo: starting another agent, or a terminal tab for one, is refused",
+                "Use subagents or a workflow inside this session, and a background command for \
+                 long work",
+            ),
         };
         let report = match coordinator {
             Some(name) => format!(
@@ -357,7 +395,16 @@ pub(crate) fn decide(
                 .as_str()
                 .filter(|cwd| cwd.starts_with('/'))
                 .map(path_parts);
-            scan(command, 0, &roots)
+            // Two readings, because one ends at the first thing it refuses.
+            let solo = std::mem::take(&mut roots.solo);
+            let second = (solo != Solo::Off)
+                .then(|| scan(command, 0, &roots.clone().with_solo(Solo::Only)))
+                .flatten()
+                .filter(|rule| *rule == Rule::SecondAgent);
+            match solo {
+                Solo::Only => second,
+                Solo::Off | Solo::Also => second.or_else(|| scan(command, 0, &roots)),
+            }
         }
         "Read" | "Write" | "Edit" => {
             let path = input["tool_input"]["file_path"]
@@ -372,7 +419,7 @@ pub(crate) fn decide(
                 // rather than pass a path that may be a device.
                 return Err("the relative file call has no cwd".to_owned());
             };
-            under_dev(&absolute).then_some(Rule::DeviceFile)
+            (roots.solo != Solo::Only && under_dev(&absolute)).then_some(Rule::DeviceFile)
         }
         _ => None,
     };
@@ -677,6 +724,13 @@ fn scan_piped(command: &str, depth: usize, piped: bool, roots: &Roots) -> Option
     }
     let mut scanner = Scanner::new(command, depth, roots);
     let tokens = scanner.tokenize();
+    if roots.solo == Solo::Only {
+        // What stopped the reading must not hide a second agent before it.
+        let commands = segments_rule(&tokens, depth, piped, roots);
+        return commands
+            .filter(|rule| *rule == Rule::SecondAgent)
+            .or(scanner.rule);
+    }
     scanner
         .rule
         .or_else(|| segments_rule(&tokens, depth, piped, roots))
@@ -1657,6 +1711,7 @@ impl Scanner {
     }
 
     fn tokenize(&mut self) -> Vec<Token> {
+        let devices = self.roots.solo != Solo::Only;
         let mut tokens = Vec::new();
         let mut heredocs: Vec<Heredoc> = Vec::new();
         // Some(literal): the next word is a redirection target; a
@@ -1973,11 +2028,11 @@ impl Scanner {
                     match redirect.take() {
                         Some(literal) => {
                             word.redirect_target = true;
-                            if !literal && word_has_device(&word) {
+                            if !literal && devices && word_has_device(&word) {
                                 self.rule = Some(Rule::DevicePath);
                             }
                         }
-                        None if word.unquoted && word_has_device(&word) => {
+                        None if word.unquoted && devices && word_has_device(&word) => {
                             self.rule = Some(Rule::DevicePath);
                         }
                         None => {}
@@ -2015,12 +2070,12 @@ impl Scanner {
             // make some closing lines differ from the decoded text
             // (`<<$'\x01'` closes at two 0x01 bytes, `\x7f` at
             // 0x01 0x7f), and no ordinary delimiter holds one.
-            if delimiter.undecodable
+            let inexact = delimiter.undecodable
                 || delimiter
                     .text
                     .chars()
-                    .any(|c| c.is_control() && !matches!(c, '\t' | '\r'))
-            {
+                    .any(|c| c.is_control() && !matches!(c, '\t' | '\r'));
+            if inexact && self.roots.solo != Solo::Only {
                 self.rule = Some(Rule::UndecodableDelimiter);
                 return None;
             }
@@ -2766,7 +2821,7 @@ fn env_arguments(
     if null && !rest.is_empty() {
         return None;
     }
-    if split_device {
+    if split_device && roots.solo != Solo::Only {
         return Some(Rule::DevicePath);
     }
     (!rest.is_empty()).then(|| segment_rule(rest, after_pipe, depth + 1, roots))?
@@ -3227,6 +3282,69 @@ fn shell_segment_rule(
     segment_rule(command_words(words, redirect_at), after_pipe, depth, roots)
 }
 
+/// Whether a command starts a coding agent, or a terminal tab or pane for
+/// one, without agentctl, which refuses for itself. Looking at a harness's
+/// version, help, login or settings is not a start.
+fn starts_agent(command: &str, arguments: &[&Word], depth: usize, roots: &Roots) -> bool {
+    let texts: Vec<&str> = arguments.iter().map(|word| word.text.as_str()).collect();
+    let first = texts.first().copied().unwrap_or_default();
+    let pair = |left: &str, right: &str| texts.windows(2).any(|two| two == [left, right]);
+    match command {
+        "claude" | "codex" | "muse" | "agy" | "pi" => ![
+            "--version",
+            "-v",
+            "-V",
+            "--help",
+            "-h",
+            "help",
+            "mcp",
+            "plugin",
+            "doctor",
+            "update",
+            "auth",
+            "login",
+            "logout",
+            "config",
+        ]
+        .contains(&first),
+        "herdr" => {
+            pair("tab", "create")
+                || pair("workspace", "create")
+                || pair("pane", "split")
+                || pair("agent", "start")
+                || (pair("pane", "run")
+                    && texts
+                        .iter()
+                        .any(|text| scan(text, depth + 1, roots) == Some(Rule::SecondAgent)))
+        }
+        "tmux" => {
+            let mut rest = texts.iter();
+            loop {
+                match rest.next() {
+                    Some(&("-L" | "-S" | "-f" | "-c" | "-T")) => {
+                        rest.next();
+                    }
+                    Some(option) if option.starts_with('-') => {}
+                    verb => {
+                        break verb.is_some_and(|verb| {
+                            [
+                                "new",
+                                "new-session",
+                                "neww",
+                                "new-window",
+                                "splitw",
+                                "split-window",
+                            ]
+                            .contains(verb)
+                        })
+                    }
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
 /// One command and its arguments, as argv: no shell grammar is
 /// skipped here, so a wrapper's `a=1`, `if` or `time` is a name.
 fn segment_rule(words: &[&Word], after_pipe: bool, depth: usize, roots: &Roots) -> Option<Rule> {
@@ -3236,14 +3354,29 @@ fn segment_rule(words: &[&Word], after_pipe: bool, depth: usize, roots: &Roots) 
         return Some(Rule::TooDeep);
     }
     let (command, arguments) = words.split_first()?;
+    if roots.solo == Solo::Only && starts_agent(basename(&command.text), arguments, depth, roots) {
+        return Some(Rule::SecondAgent);
+    }
     match basename(&command.text) {
-        "head" if after_pipe && filler_head(arguments) => Some(Rule::FillerHead),
+        "head" if roots.solo != Solo::Only && after_pipe && filler_head(arguments) => {
+            Some(Rule::FillerHead)
+        }
         "bash" | "sh" => nested_shell_command(arguments)
             .and_then(|inner| scan_piped(inner, depth + 1, after_pipe, roots)),
         "env" => env_rule(arguments, after_pipe, depth, roots),
         "find" | "bfs" => find_rule(arguments, depth, roots),
         "grep" | "egrep" | "fgrep" | "rgrep" | "ugrep" | "rg" | "du" => {
             walker_rule(basename(&command.text), arguments, after_pipe, roots)
+        }
+        // `command -v NAME` only tells what NAME is.
+        "command"
+            if arguments
+                .iter()
+                .map_while(|word| word.text.strip_prefix('-'))
+                .take_while(|options| *options != "-")
+                .any(|options| options.contains(['v', 'V'])) =>
+        {
+            None
         }
         kind => {
             let wrapper = wrapper(kind)?;
@@ -3854,6 +3987,59 @@ mod tests {
 
     fn bash(command: &str) -> Option<Rule> {
         scan(command, 0, &Roots::default())
+    }
+
+    #[test]
+    fn a_solo_agent_starts_no_second_one_and_is_told_nothing_else() {
+        let deny = |command: &str, solo: Solo| {
+            let input = json!({"tool_name": "Bash", "cwd": "/work",
+                               "tool_input": {"command": command}});
+            match decide(&input, Some("lead"), &Roots::default().with_solo(solo)).unwrap() {
+                Decision::Deny(reason) => Some(reason),
+                Decision::Pass => None,
+            }
+        };
+        for command in [
+            "claude -p 'review this'",
+            "claude",
+            "cd /x && nohup codex exec - < brief.md > log 2>/dev/null &",
+            "cat x 2>/dev/null; echo \"$(env A=1 ~/.local/bin/claude -p x)\"",
+            "true | head -0; timeout 60 agy --help-me",
+            "bash -c 'muse exec x'",
+            "env -S 'claude -p x' 2>/dev/null",
+            "cat <<A\n$(codex exec x)\nA",
+            "claude -p x <(sort a)",
+            "herdr tab create --label two",
+            "herdr --session s pane split p1",
+            "herdr agent start --pane p1",
+            "herdr pane run p1 'claude --resume x'",
+            "tmux -L side new-session -d",
+            "tmux splitw",
+            "command -p claude -v2",
+            "command -- claude -V2",
+            "command -v \"$(claude -p x)\"",
+        ] {
+            let reason = deny(command, Solo::Only).unwrap_or_else(|| panic!("passed: {command}"));
+            assert!(reason.contains("this login is solo"), "{command}: {reason}");
+            assert_eq!(deny(command, Solo::Also), Some(reason), "{command}");
+            let other = deny(command, Solo::Off).unwrap_or_default();
+            assert!(!other.contains("solo"), "{command}: {other}");
+        }
+        for command in [
+            "claude --version",
+            "command -v claude && command -pV codex; which agy; type muse",
+            "codex login status",
+            "grep -rn claude src 2>/dev/null",
+            "echo codex; git commit -m 'claude -p'",
+            "herdr pane read p1; herdr pane run p1 'make test'",
+            "herdr tab list | head -0",
+            "tmux ls; tmux send-keys -t new x",
+            "diff <(sort a) <(sort b)",
+        ] {
+            assert_eq!(deny(command, Solo::Only), None, "{command}");
+        }
+        // The profile's own guard keeps its rules.
+        assert!(deny("diff <(sort a) b", Solo::Also).is_some());
     }
 
     #[test]

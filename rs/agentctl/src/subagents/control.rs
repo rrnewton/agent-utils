@@ -838,12 +838,14 @@ pub(crate) fn team_declaration_flags(registry: &Path, teams_state: &Path) -> Vec
         current
     };
     let mut flags = Vec::new();
+    let mut teams = BTreeSet::new();
     for (_, document) in declarations_naming(teams_state, registry) {
         let team = document
             .get("team")
             .and_then(Value::as_str)
             .unwrap_or("?")
             .to_owned();
+        teams.insert(team.clone());
         let mut push = |kind: &str, detail: String, fix: String| {
             let severity = match kind {
                 "target-missing"
@@ -985,6 +987,71 @@ pub(crate) fn team_declaration_flags(registry: &Path, teams_state: &Path) -> Vec
                 );
             }
         }
+    }
+    flags.extend(machine_link_flags(
+        &teams,
+        teams_state,
+        crate::agent::now_millis(),
+    ));
+    flags
+}
+
+/// How long the link to a machine may be gone before it is a red flag.
+const LINK_DOWN_MILLIS: u64 = 300_000;
+
+/// A red flag for each machine of `teams` (`agent-teams machine add`) whose
+/// link has not worked for five minutes: a dead machine cannot say so itself.
+/// Its words stay the same while it is down, so it is told once.
+fn machine_link_flags(teams: &BTreeSet<String>, teams_state: &Path, now: u64) -> Vec<Value> {
+    let read = |path: &Path| {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .unwrap_or_default()
+    };
+    let mut records: Vec<PathBuf> = fs::read_dir(teams_state.join("machines"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|kind| kind == "json"))
+        .collect();
+    records.sort();
+    let mut flags = Vec::new();
+    for path in records {
+        let record = read(&path);
+        let (Some(name), Some(team)) = (record["name"].as_str(), record["team"].as_str()) else {
+            continue;
+        };
+        if !teams.contains(team) {
+            continue;
+        }
+        let link = read(&teams_state.join(format!("links/machine-{name}.json")));
+        // Closed on purpose with `agent-teams link down`.
+        if link["manual"] == true && link["state"] == "down" {
+            continue;
+        }
+        // A link that never worked counts from the setup.
+        let last = link["last_ok"]
+            .as_str()
+            .and_then(crate::chat_runtime::parse_rfc3339_millis)
+            .or_else(|| {
+                let set_up = fs::metadata(&path)
+                    .and_then(|found| found.modified())
+                    .ok()?;
+                let age = set_up.duration_since(std::time::UNIX_EPOCH).ok()?;
+                u64::try_from(age.as_millis()).ok()
+            })
+            .unwrap_or(0);
+        if now.saturating_sub(last) < LINK_DOWN_MILLIS {
+            continue;
+        }
+        let since = link["last_ok"]
+            .as_str()
+            .map_or_else(|| "it was set up".to_owned(), str::to_owned);
+        flags.push(json!({"team": team, "kind": "link-down", "severity": "error",
+            "detail": format!("machine {name}: no contact since {since}; its agents may still run, and messages wait on both sides"),
+            "fix": format!("run `agent-teams machine check {name}`")}));
     }
     flags
 }

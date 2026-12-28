@@ -13189,6 +13189,76 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }))
     }
 
+    /// The process recorded for `agent_name`, alive or not.
+    pub(crate) fn recorded_pid(&self, agent_name: &str) -> Option<i64> {
+        let record = self.read_record(agent_name).ok()?;
+        i64::try_from(Self::liveness_identity(&record)?.pid).ok()
+    }
+
+    /// The solo setting beside the running agents it does not cover.
+    ///
+    /// # Errors
+    ///
+    /// When the setting stands and is unusable, or the registry cannot be read.
+    pub fn solo_report(&self) -> Result<Value> {
+        let solo = crate::solo::load().map_err(refused)?;
+        let mut others = Vec::new();
+        for name in registered_names_at(&self.registry)? {
+            let covered = solo
+                .as_ref()
+                .is_some_and(|solo| crate::solo::covers(solo, &self.registry, &name));
+            // A record nobody can read may be a running agent: name it.
+            if !covered
+                && self
+                    .read_record(&name)
+                    .map_or(true, |record| record.lifecycle == "running")
+            {
+                others.push(name);
+            }
+        }
+        Ok(json!({
+            "solo": solo.map(|solo| json!({"agent": solo.agent, "registry": solo.registry})),
+            "other_running_agents": others,
+        }))
+    }
+
+    /// Make `agent_name` of this registry the login's one agent, or with
+    /// `None` allow any again. Stops nobody.
+    ///
+    /// # Errors
+    ///
+    /// When the name is no agent name or the setting cannot be written.
+    pub fn set_solo(&self, agent_name: Option<&str>) -> Result<Value> {
+        let solo = match agent_name {
+            Some(agent) => {
+                name(agent)?;
+                Some(crate::solo::Solo {
+                    agent: agent.to_owned(),
+                    registry: fs::canonicalize(&self.registry)
+                        .unwrap_or_else(|_| self.registry.clone()),
+                })
+            }
+            None => None,
+        };
+        let file = crate::solo::store(solo.as_ref()).map_err(refused)?;
+        let mut report = if self.registry.exists() {
+            self.solo_report()?
+        } else {
+            json!({"solo": solo.map(|solo| json!({"agent": solo.agent, "registry": solo.registry})),
+                "other_running_agents": []})
+        };
+        report["file"] = json!(file);
+        Ok(report)
+    }
+
+    /// Refuse bringing up any agent but the one a solo login runs. Every
+    /// creation asks through [`Self::refuse_reserved_name`]; a revive, and
+    /// with it restart and restore, asks in `revive_once`.
+    fn refuse_beside_solo(&self, name: &str, what: &str) -> Result<()> {
+        crate::solo::refusal(&self.registry, name, what)
+            .map_or(Ok(()), |reason| Err(refused(reason)))
+    }
+
     /// Refuse creating `name` while a journal reserves it, before
     /// any side effect. A replace's `new_name`, a rename's new
     /// name, and a revive journal's name are all names a standing
@@ -13205,6 +13275,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// first save would refuse them anyway, so naming them now
     /// costs no pane. Both editions refuse here.
     fn refuse_reserved_name(&self, name: &str, what: &str) -> Result<()> {
+        self.refuse_beside_solo(name, what)?;
         match self.record_write_pin(name, "")? {
             Some(reason) => Err(refused(format!(
                 "{what} refused: the name is reserved, because {reason}; \
@@ -17527,6 +17598,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // Coordinator-lean (#2322) and command-guard (#2994) rendering, from
         // the named profile's settings, in one settings file.
         let (lean, guard) = self.settings_policy(options.profile.as_deref(), &cwd)?;
+        let guard = self.solo_guard(&options.harness, agent_name, guard);
         // The guard's own folder is the registered working directory
         // (#2999/#3011), which a slot below may still move; keep where
         // this render pointed it and the operator's own --settings, so
@@ -19886,9 +19958,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 profile
                     .as_ref()
                     .and_then(|profile| profile.coordinator_lean.clone()),
-                profile
-                    .as_ref()
-                    .and_then(|profile| profile.command_guard.clone()),
+                self.solo_guard(
+                    &record.harness,
+                    &record.name,
+                    profile
+                        .as_ref()
+                        .and_then(|profile| profile.command_guard.clone()),
+                ),
             )
         } else {
             (None, None)
@@ -19934,8 +20010,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             // The operator's settings come from the current profile (or
             // the set override replacing its argv), never the recorded
             // vector, which a rendered launch already rewrote (#2994).
-            if let Some(profile) = &profile {
-                let source = record.args_override.as_deref().unwrap_or(&profile.argv);
+            // Without a profile it is what the start was given, and only a
+            // solo setting, set or cleared since, changes anything.
+            let source = record
+                .args_override
+                .as_ref()
+                .or(profile.as_ref().map(|profile| &profile.argv))
+                .or(record.user_args.as_ref());
+            if let Some(source) = source {
                 arguments = if lean_policy.is_some() || guard.is_some() {
                     self.rendered_settings_arguments(
                         &arguments,
@@ -20035,6 +20117,34 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let root = self.configuration_root_for_record(record, false).ok()?;
         let (_, profiles) = crate::profiles::load_profiles(&root, false).ok()?;
         profiles.get(profile_name).cloned()
+    }
+
+    /// `guard` with a solo login's rule for its one agent. Only Claude Code
+    /// asks a hook before a command; elsewhere agentctl's own refusal and
+    /// the watcher's look at the processes remain.
+    fn solo_guard(
+        &self,
+        harness: &str,
+        agent_name: &str,
+        guard: Option<crate::command_guard::GuardPolicy>,
+    ) -> Option<crate::command_guard::GuardPolicy> {
+        use crate::command_guard::{GuardPolicy, Solo};
+        let covered = harness == "claude"
+            && crate::solo::load()
+                .ok()
+                .flatten()
+                .is_some_and(|solo| crate::solo::covers(&solo, &self.registry, agent_name));
+        match guard {
+            guard if !covered => guard,
+            Some(guard) => Some(GuardPolicy {
+                solo: Solo::Also,
+                ..guard
+            }),
+            None => Some(GuardPolicy {
+                solo: Solo::Only,
+                ..GuardPolicy::default()
+            }),
+        }
     }
 
     /// The lean and command-guard settings of launch profile `profile` as
@@ -43741,10 +43851,14 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
     mod session_follow;
     /// Interactive-to-headless conversion beside a lingering session writer (#3194).
     mod session_writers;
+    /// A solo login brings up its one agent and no other.
+    mod solo;
     /// Drafts Muse left unsent: agentctl's own submitted, anyone else's refused (#720).
     mod stale_draft;
     /// Trusted stop refusals and generation-bound recovery advice.
     mod stop_advice;
+    /// A watcher whose notices go to a team on another host.
+    mod team_notices;
     /// Retirement of headless turn-runner records whose runner is provably dead.
     mod turn_runner;
     /// A Muse delivery stopped after its paste is recorded typed; its own paste is never

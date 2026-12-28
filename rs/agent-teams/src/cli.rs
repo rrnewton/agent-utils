@@ -153,7 +153,7 @@ SSH AND LINKS
                                        run also collects the machine's mail.
 
 CLOUD MACHINES
-  machine add NAME --ssh ALIAS --team FLEET --registry R [--agent NAME]
+  machine add NAME --ssh ALIAS --team FLEET --registry R [--agent NAME | --solo NAME]
       [--ssh-config FILE] [--home-registry R] [--home-name HOST] [--apply]
                                        Make the agents of registry R on that
                                        machine reachable, both ways. Shows the
@@ -441,6 +441,7 @@ fn positional(args: &[String]) -> Vec<String> {
         "--ready-timeout",
         "--id",
         "--agent",
+        "--solo",
         "--channel",
         "--thread",
         "--channel-name",
@@ -4918,6 +4919,7 @@ fn cmd_machine(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
                 team: needed("--team")?,
                 registry: needed("--registry")?,
                 agent: flag_value(args, "--agent"),
+                solo: flag_value(args, "--solo"),
                 home_registry: flag_value(args, "--home-registry"),
                 home_name: flag_value(args, "--home-name"),
             },

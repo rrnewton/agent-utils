@@ -17,6 +17,35 @@ again.
 
 ## [Unreleased]
 
+## [0.58.0] - 2026-12-28
+
+### Added
+
+- `agentctl --on MACHINE read|status|list|tree|receipt|attach|interrupt`: the same command on a
+  machine added with `agent-teams machine add`. An unreachable machine gives exit 75 and is
+  never shown as a dead agent.
+- On a solo login, the one agent's Claude Code session gets a hook that refuses starting another
+  agent or terminal tab, and the `ultracode` setting; both from its next launch on.
+
+## [0.57.0] - 2026-12-28
+
+### Added
+
+- `watch-agents --notify-team TEAM@HOST`: the coordinator's notices go to a team on another
+  host through `agent-teams`, each once, also after an outage; the registry's own coordinator
+  is then watched too.
+- `watch-agents` tells once when a machine added with `agent-teams machine add` had no contact
+  for five minutes.
+- On a solo login, `watch-agents` tells once which other coding agents run beside the one.
+
+## [0.56.0] - 2026-12-28
+
+### Added
+
+- `agentctl solo set NAME`: this login runs one agent. Both editions refuse to start, adopt,
+  attach, revive, restart, replace, restore, take over, hand back or turn over any other, in every
+  registry, before they stop or create anything. `agentctl solo` names other agents that still run; `agentctl solo clear` ends it.
+
 ## [0.55.1] - 2026-12-28
 
 ### Fixed

@@ -61,7 +61,7 @@ fn parse_review_in_days(raw: &str) -> std::result::Result<f64, String> {
     version = crate::build_info::version_text(),
     about = "Manage persistent coding agents that you can message and inspect",
     long_about = "Manage named coding-agent sessions with durable prompt delivery and direct human access.\nThe Rust implementation controls interactive Codex, Claude, and Muse sessions through Herdr and can run a durable event-driven chat bridge through installed subscription plugins.",
-    after_help = "Examples:\n  agentctl quickstart\n  agentctl start reviewer --cwd .\n  agentctl adopt reviewer --pane w1:p2 --workspace project --cwd /work/project --harness codex\n  agentctl send reviewer 'Review the current changes'\n  agentctl chat status --bridge-state ~/.local/state/agentctl/chat\n  agentctl pause reviewer\n  agentctl attach reviewer\n  agentctl resume reviewer\n  agentctl stop reviewer"
+    after_help = "Examples:\n  agentctl quickstart\n  agentctl start reviewer --cwd .\n  agentctl adopt reviewer --pane w1:p2 --workspace project --cwd /work/project --harness codex\n  agentctl send reviewer 'Review the current changes'\n  agentctl chat status --bridge-state ~/.local/state/agentctl/chat\n  agentctl pause reviewer\n  agentctl attach reviewer\n  agentctl resume reviewer\n  agentctl stop reviewer\n  agentctl --on burst-1 read reviewer\n\nWith --on MACHINE as the first word, read, status, list, tree, receipt, attach and interrupt run on\na machine added with `agent-teams machine add`, over ssh. Exit 75: the machine did not answer."
 )]
 struct Cli {
     /// Change to DIR before doing anything else, as `git -C` does (repeatable; a later DIR is
@@ -361,6 +361,11 @@ enum Commands {
         after_help = "Examples:\n  agentctl idle\n  agentctl idle --agent reviewer --agent worker-1\n  agentctl idle --agent reviewer --since 1765400000 --until 1765490000 --limit 50\n\nPrints schema agentctl-idle/v1: generated_at, the bounds and limit, turn_ends_returned and\nturn_ends_truncated, and agents by name. Each agent carries agent_status, last_turn_end_at\n(Unix seconds), last_turn_end_outcome, idle_seconds, idle_source and turn_ends [{at, outcome,\nsource}] oldest first. Interactive Claude Code, Codex and Muse agents measure the bounded tail\nof their own session transcript (source transcript); headless agents measure the bounded window\nof their exact turn.completed event log (source headless-events). No timeline database is kept,\nso ends older than that window are not visible. idle_seconds is set only when no turn, request\nor foreground tool is open and live status is idle or done; a historical last turn end may stay\nwhile working. Cloud, agy, unknown TUIs, timed-out probes and agents with no trustworthy turn\nend carry explicit nulls: creation time, last output and file times never fabricate a clock.\n--since and --until filter turn ends only, never the current measurement; --limit bounds ends\nacross every agent, keeping the newest. Status, list and tabs rows carry the same four fields\n(tabs only for a verified single row-owner; legacy bare-shell and orphan clocks keep those\nsources). Exit 0, or nonzero for a refused bound or unknown --agent."
     )]
     Idle(IdleArgs),
+    /// Let this login run one named agent and refuse to bring up any other
+    #[command(
+        after_help = "Examples:\n  agentctl solo\n  agentctl --registry ~/work/.agentctl solo set cl-build\n  agentctl solo clear\n\nWhile solo is set, agentctl refuses to start, adopt, attach, revive, restart, replace or restore any\nother agent, in every registry of this login, before it stops or creates anything (exit 1). The one\nagent itself starts and restarts as usual; its helpers are subagents inside its own session. The setting\nis ~/.config/agentctl/machine.json; a file there that cannot be used refuses every start. Setting it\nstops nobody: other_running_agents names the agents of this registry that still run.\nagentctl stops only what goes through agentctl: a harness somebody starts by hand is not prevented."
+    )]
+    Solo(SoloArgs),
     /// Persist and deliver a prompt when the agent is ready
     #[command(
         after_help = "Examples:\n  agentctl send reviewer 'Review the diff'\n  agentctl send reviewer --file task.txt --message-id review-1\n  agentctl send --to-manager 'The gate is green'\n  agentctl send --to-children --file brief.md\n\nRelationship addressing (#1904): --to-manager and --to-children name no recipient; the caller is\nproved by process ancestry as `agentctl manage` proves its caller, and an unproved caller is\nrefused. --to-manager delivers to the nearest reachable manager in the role-effective tree, and the header says when that isn't the proved direct parent; with nobody real above the caller it delivers to\nthe designated coordinator as the sink, and with neither it refuses. --to-children delivers one durable copy to each live agent\nsomebody proved the caller manages, fallback and parked lanes excluded, and prints who got it, naming each child it queued or typed for in\nthat child's deliveries entry, receipt included where one is owed, while a child whose delivery\nerrored gets only agent and error there; an explicit --message-id is suffixed per child.\n--to-manager names the recipient it resolved either way. Where every child errored there's\nno summary at all: the first error stands, and a typed undelivered one keeps the sparse\nundelivered form the shared printer gives a command with no one target, since the printer\nnever learned which child it was for.\nA send to an ancestor that is not the direct manager, or a descendant that is not a direct child,\nis marked in the header `skip-level: SENDER -> TARGET via CHAIN`; direct, peer and unrelated sends\nstay plain. The mark is computed at send time; no record field is added.\n\nFor an agentcloud agent the prompt is journaled by `agentcloudctl send --end-of-turn`, up to\n102400 bytes: the sender header leads, so slash-shaped text such as /goal is ordinary text\nand is not interpreted (`agentctl goal` is separate and unchanged). When --from-session\n(default: $AGENTCLOUD_SESSION_ID) names a different agentcloud session, agentcloudctl refuses\nthat send, so the prompt goes as an attributed `agentcloudctl send-message` from that session\ninstead; it arrives as an ordinary input and a /goal is not interpreted. An explicit\nhuman send (--from-session '') from inside a different agentcloud session is refused, never\ndisguised. --message-id becomes the idempotency\nkey, so repeating it journals nothing new; without it agentctl generates and prints one. The\ndelivery timeouts and --max-attempts do not apply.\n\nA send to a headless agent persists the prompt first and prints one receipt JSON line to\nstandard error before any delivery wait (#2590): agent (the resolved recipient), message_id,\noutcome pending, queued true, and receipt, the `agentctl receipt NAME ID` command that says\nwhere the prompt ended. A caller that times out during the wait can read that line instead\nof re-sending; standard output stays one JSON document. A headless send exits by its outcome (#3091): 0 delivered, 75 pending, 76 possibly submitted, 65 cancelled, 1 unknown (the input vanished, or its queue could not be read), as `receipt` does; --queue-only pending stays 0, because a durable enqueue is what it asked for.\n\nEvery prompt opens with a sender header line naming who sent it and how, for example\n`[from cl-foo via agentctl · reply: agentctl send cl-foo]`. The sender is the registered agent\nwhose harness runs this command, else $AGENTCTL_AGENT, else the nearest claude, codex, muse or agy\nancestor (`claude:PID@HOST`), else `human@HOST` at a terminal or `unknown@HOST`. Without\n--raw-slash no option suppresses it: slash-shaped text such as `/compact` is attributed\nordinary text under the header, --file included. --raw-slash alone delivers one trimmed slash line bare, and only\nfor a positively proved coordinator or the owner console (see its help)."
@@ -644,6 +649,26 @@ struct IdleArgs {
     /// Most turn ends to return across every agent, newest kept, from 1 to 1000 (default: 200)
     #[arg(long, default_value_t = 200, value_parser = bounded_u32::<1, 1000>, value_name = "COUNT")]
     limit: u32,
+}
+
+#[derive(Args)]
+struct SoloArgs {
+    #[command(subcommand)]
+    command: Option<SoloCommand>,
+}
+
+#[derive(Subcommand)]
+enum SoloCommand {
+    /// Print the setting and the running agents it does not cover (the default)
+    Show,
+    /// Make NAME of this registry the one agent of this login
+    Set {
+        /// The one agent; it need not be registered yet
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// Allow any agent again
+    Clear,
 }
 
 #[derive(Args)]
@@ -1893,6 +1918,9 @@ struct CommandGuardHook {
     /// The lane's own folder, its registered working directory at render time
     #[arg(long, value_name = "PATH")]
     own_folder: Option<String>,
+    /// This agent is a solo login's only one: refuse starting another (also), judging nothing else (only)
+    #[arg(long, value_enum, default_value = "off")]
+    solo: crate::command_guard::Solo,
 }
 
 #[derive(Args)]
@@ -2228,6 +2256,9 @@ struct WatchAgents {
     /// Registered name of the coordinator that receives notices about agents with no reachable manager, and is not itself watched (default: the registry's designated coordinator, else coordinator). A notice about an agent goes to the nearest reachable manager up its role-effective parents instead, and this name only overrides the sink where that walk lands on the designated coordinator
     #[arg(long, value_name = "NAME")]
     coordinator: Option<String>,
+    /// Send the notices that would go to the coordinator to a team instead, normally on another host, through `agent-teams` (default: off). The designated coordinator is then watched too, like any agent. Needs the service `agentctl-watch` with this watcher's systemd unit in teams.json; `agent-teams machine add` writes it. A notice the bus did not take is tried again each pass
+    #[arg(long, value_name = "TEAM[@HOST]", conflicts_with = "coordinator")]
+    notify_team: Option<String>,
     /// Seconds between passes, from 10 to 3600 (default: 60)
     #[arg(long, default_value = "60", value_parser = clap::value_parser!(u64).range(10..=3600), value_name = "SECONDS")]
     interval: u64,
@@ -4997,6 +5028,13 @@ pub(crate) fn main_with_environment<I: IntoIterator<Item = OsString>>(
             .collect();
         return crate::foreign::cli::main(&runner_arguments);
     }
+    // Another machine's command line: nothing of this host's registry,
+    // parser or terminal has a say in it.
+    if let Some(code) =
+        crate::on_machine::run(&raw_arguments, &crate::subagents::agent_teams_state_dir())
+    {
+        return code;
+    }
     // `-C` first, before the parser, the registry or anything else
     // reads the working directory. Clap answers `--help` and `--version`
     // as errors and reports a bad later word itself, so leaving the
@@ -5642,6 +5680,7 @@ fn undelivered_target(command: &Commands) -> Option<&str> {
         | Commands::Shutdown(_)
         | Commands::List(_)
         | Commands::Idle(_)
+        | Commands::Solo(_)
         | Commands::Pacing(_)
         | Commands::Handover(_)
         | Commands::HeadlessMuseExecRelay(_)
@@ -6777,7 +6816,8 @@ fn run_command_guard_hook(
         &value.protected_roots,
         &value.allowed_roots,
         value.own_folder.as_deref(),
-    );
+    )
+    .with_solo(value.solo);
     let decision = crate::command_guard::decide(&input, None, &roots)
         .map_err(|error| failed(format!("command-guard-hook: {error}")))?;
     // Only a refusal reads the registry, to name the coordinator.
@@ -8675,7 +8715,14 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 );
                 (value.done_markers, None)
             };
-            let coordinator = match value.coordinator.clone() {
+            let named = match &value.notify_team {
+                Some(team) if team.is_empty() || team.starts_with('-') => {
+                    return Err(Failure::Usage("--notify-team needs TEAM[@HOST]".to_owned()));
+                }
+                Some(team) => Some(crate::agent_watch::team_sink(team)),
+                None => value.coordinator.clone(),
+            };
+            let coordinator = match named {
                 Some(coordinator) => coordinator,
                 None => ManagedAgents::new(&client, &args.registry)?
                     .designated_coordinator()?
@@ -8751,8 +8798,10 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 Some(Duration::from_secs(value.pass_budget_seconds)),
                 value.verbose,
             )
-            .keeping_screens(!value.once);
+            .keeping_screens(!value.once)
+            .watching_designated(value.notify_team.is_some());
             let mut notifier = crate::agent_watch::ManagedNotifier::new(&client, &args.registry)
+                .with_team(value.notify_team)
                 .with_owner_alarm_bridge(value.owner_alarm_bridge);
             // SIGTERM sets the termination flag from the start, not only once the first notice
             // goes through an in-process send; the watch loop reads it at every pass boundary
@@ -10697,6 +10746,11 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         Commands::Idle(value) => {
             manager.idle(&value.agent, value.since, value.until, value.limit as usize)?
         }
+        Commands::Solo(value) => match &value.command {
+            None | Some(SoloCommand::Show) => manager.solo_report()?,
+            Some(SoloCommand::Set { name }) => manager.set_solo(Some(name))?,
+            Some(SoloCommand::Clear) => manager.set_solo(None)?,
+        },
         Commands::Prompts(value) => manager.prompts(&value.name, None, false)?,
         Commands::Answer(value) => manager.prompts(
             &value.agent.name,
@@ -19420,14 +19474,14 @@ mod tests {
             .filter(|tier| tier.name != "chat")
             .flat_map(|tier| tier.verbs.iter().copied())
             .collect();
-        // Fifty-four commands stayed, `adv` and clap's `help` beside
+        // Fifty-five commands stayed, `adv` and clap's `help` beside
         // them, and thirty-seven moved. `manager`, `park` and
         // `unpark` stay at the top beside `delegate` and `org`,
         // because a coordinator relieving a full span is exactly
         // the reader who has to find them, and `orientation` stands
         // under "Learn more", where a lane looking for the shared
         // rules would look first.
-        assert_eq!(grouped.len(), 56, "{grouped:?}");
+        assert_eq!(grouped.len(), 57, "{grouped:?}");
         assert_eq!(moved.len(), 37, "{moved:?}");
         let mut top = grouped.clone();
         top.retain(|name| *name != "adv");
