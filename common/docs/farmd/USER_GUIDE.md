@@ -1939,7 +1939,8 @@ Settings, behind the gear, has three sections:
 2. **Farm layer.** What the farm uses while you're away (Full or Light, Full
    unless you change it) and while you're present (Full, Light, or None,
    Light unless you change it). None freezes foreground jobs until you're
-   away. farmd treats not knowing whether somebody is there as present, and
+   away. The Windows sign-in screen, with no
+   active session, counts as away. farmd treats not knowing whether somebody is there as present, and
    never as a reason for Full. The fields below say what Full and Light mean
    in CPUs, RAM, and GPU. Full starts at all the machine's CPUs. Foreground
    jobs run at `nice 5` with a CPU weight of 50, against 100 for your own

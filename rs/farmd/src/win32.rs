@@ -1056,16 +1056,17 @@ pub(crate) fn parse_gpu_engine_pid(instance: &str) -> Option<u32> {
     digits.parse::<u32>().ok()
 }
 
-/// Exclude farmd itself and WSL VM host processes (`vmmem`, `vmmemwsl`) from
-/// the non-farm desktop GPU 3D utilization sum so farm GPU workloads inside WSL
-/// never falsely trigger "desktop user is gaming".
+/// Exclude farmd itself and the WSL VM's host processes from the non-farm
+/// desktop GPU 3D utilization sum, so farm GPU workloads inside WSL never
+/// falsely trigger "desktop user is gaming". Windows charges the VM's GPU use
+/// to its worker process (`vmwp.exe`), its memory to `vmmem`/`vmmemWSL`.
 pub(crate) fn is_farm_or_wsl_image(image_name: &str) -> bool {
     let base = image_name
         .rsplit(['\\', '/'])
         .next()
         .unwrap_or(image_name)
         .to_ascii_lowercase();
-    base == "farmd.exe" || base == "vmmem" || base.starts_with("vmmem")
+    base == "farmd.exe" || base == "vmwp.exe" || base.starts_with("vmmem")
 }
 
 /// Sum GPU 3D-engine utilization percentages across all non-excluded processes.
