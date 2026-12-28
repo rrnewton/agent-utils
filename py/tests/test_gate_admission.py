@@ -451,9 +451,12 @@ def test_a_malformed_host_slots_file_caps_at_one_and_says_why(tmp_path: Path) ->
 
 def _wait_for_queue(tmp_path: Path, count: int) -> None:
     """Wait for `count` queued tickets, each whole JSON (#1954): a ticket
-    file only counts once its body parses."""
+    file only counts once its body parses.
+
+    A ``--rerun`` reads the whole validation graph before it queues, and the gate
+    gives that 120 s. On a cold runner it took over 20 s, so ten were too few (#700)."""
     queue = tmp_path / "admission" / "queue"
-    deadline = time.time() + 10
+    deadline = time.time() + 130
     while time.time() < deadline:
         if queue.exists() and len(_raw_tickets(queue)[0]) >= count:
             return
