@@ -1338,6 +1338,122 @@ def test_successful_eden_create_registers_and_clears_its_journal(
     assert daemon.daemon_writes() == []
 
 
+def _clean_caches_args(root: Path, **overrides: object) -> argparse.Namespace:
+    values: dict[str, object] = dict(
+        project_root=str(root), machine="node-a", only=["eden-a"],
+        exclude=None, yes=False, all_machines=False, dry_run=False,
+        force_running=False, format="json", wait_lock=0.0,
+    )
+    values.update(overrides)
+    return argparse.Namespace(**values)
+
+
+def test_clean_caches_clears_an_eden_slots_buck_out_without_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An Eden backing isn't a Git repository, and buck-out is a cache.
+
+    Configured globs and the default checkout target are judged with
+    Git, so an Eden checkout contributes neither; running Git in its
+    backing used to report the whole slot BLOCKED and strand the
+    derived build cache. That cache is regenerable by construction,
+    rootfs links and all: a dangling, looping or outward link is a
+    leaf the bound traversal unlinks without following, and the
+    buck-out directory itself stays, because the redirection names it.
+    """
+    root = _eden_project(tmp_path)
+    with open(root / ".wrkslots.yml", "a", encoding="utf-8") as handle:
+        handle.write(
+            f'build_cache_root: "{tmp_path}/targets"\n'
+            "cache_globs:\n  - target\n  - cache\n"
+        )
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    derived = tmp_path / "scratch" / "buck-out"
+    daemon = _StubEdenDaemon(
+        [{"repo_path": "buck-out", "type": "bind", "target": str(derived)}]
+    )
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    (tmp_path / "backing").mkdir()
+    assert wrkslots_cli._cmd_create(
+        _eden_create_args(root, eden=[f"main={tmp_path}/backing"])) == 0
+    capsys.readouterr()
+    mount = tmp_path / "eden-mounts" / "agent" / "eden-a"
+    for name in ("target", "cache"):
+        (mount / name).mkdir(exist_ok=True)
+        (mount / name / "in-checkout").write_bytes(b"m" * 4096)
+    build_root = wrkslots_cli._slot_build_cache_root(config, "eden-a")
+    assert build_root is not None
+    buck = build_root / "buck-out"
+    assert buck.is_dir() and derived.resolve() == buck
+    sentinel = tmp_path / "outside"
+    sentinel.mkdir()
+    (sentinel / "keep").write_bytes(b"s" * 4096)
+    (buck / "rootfs" / "usr" / "lib").mkdir(parents=True)
+    (buck / "rootfs" / "var").mkdir()
+    os.symlink("/etc/alternatives/libexample.so",
+               buck / "rootfs/usr/lib/libexample.so")
+    os.symlink("../run/lock", buck / "rootfs/var/lock")
+    os.symlink(sentinel, buck / "outward-dir")
+    os.symlink(sentinel / "keep", buck / "outward-file")
+    os.symlink("loop", buck / "loop")
+    os.symlink("/no/such/source.rs", buck / "source.rs")
+    (buck / "artifact").write_bytes(b"y" * 16384)
+    (buck / ".git").mkdir()
+    (buck / ".git/HEAD").write_text("ref: fixture\n")
+    shut = buck / "read-only"
+    shut.mkdir()
+    (shut / "artifact").write_bytes(b"z" * 4096)
+    shut.chmod(0o555)
+    inode = buck.stat().st_ino
+    # A gate builds from the mount, which sits outside the slot
+    # directory, so the gate scan must own it or --yes would clear
+    # buck-out under a running build.
+    record = wrkslots_cli._load_active(config).slots[0]
+    gate_roots = wrkslots_cli._cache_slot_gate_roots(
+        config,
+        wrkslots_cli.CacheSlot(
+            record.slot, record.machine, record.checkouts,
+            slot_path=wrkslots_cli._record_slot_directory(config, record),
+        ),
+    )
+    assert mount in gate_roots and build_root in gate_roots, gate_roots
+    proc = tmp_path / "proc/424242"
+    proc.mkdir(parents=True)
+    os.symlink(mount, proc / "cwd")
+    (proc / "cmdline").write_bytes(b"cargo\0build\0")
+    assert wrkslots_cli._gates_running_in_slots(
+        {"eden-a": gate_roots}, proc_root=tmp_path / "proc"
+    ) == {"eden-a": (424242, "running")}
+    # An in-slot or legacy checkout is never a nested cache, even
+    # unmounted and carrying a cargo fingerprint of its own.
+    slot_root = tmp_path / "legacy-slot"
+    for rel in ("checkout", "main", "temp/target"):
+        (slot_root / rel / "debug/.fingerprint").mkdir(parents=True)
+        (slot_root / rel / "CACHEDIR.TAG").write_text(
+            "Signature: 8a477f597d28d172789f06886806bc55\n")
+    assert wrkslots_cli._nested_cargo_targets(
+        slot_root, excluded=(slot_root / "checkout", slot_root / "main")
+    ) == (slot_root / "temp/target",)
+
+    assert wrkslots_cli._cmd_clean_caches(
+        _clean_caches_args(root, dry_run=True)) == 0
+    dry = json.loads(capsys.readouterr().out)["slots"][0]
+    assert dry["cache_error"] is None and dry["action"] == "REPORT", dry
+    assert dry["paths"] == [] and dry["buck_out_bytes"] >= 16384
+    assert (buck / "artifact").exists()
+
+    assert wrkslots_cli._cmd_clean_caches(_clean_caches_args(root)) == 0
+    row = json.loads(capsys.readouterr().out)["slots"][0]
+    assert row["action"] == "REMOVED" and row["removed_bytes"] >= 16384, row
+    assert buck.is_dir() and buck.stat().st_ino == inode
+    assert list(buck.iterdir()) == []
+    assert derived.resolve() == buck
+    assert (sentinel / "keep").read_bytes() == b"s" * 4096
+    assert (mount / "target/in-checkout").exists()
+    assert (mount / "cache/in-checkout").exists()
+
+
 def test_eden_create_writes_slot_buck_settings_for_buck2_projects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

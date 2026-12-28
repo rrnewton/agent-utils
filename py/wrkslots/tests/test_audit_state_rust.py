@@ -518,6 +518,226 @@ def test_audit_unregistered_cache_matches_python(tmp_path: Path) -> None:
     assert row["cache_bytes"] == "counted"
 
 
+def test_audit_eden_checkout_contributes_no_git_caches(
+    tmp_path: Path,
+) -> None:
+    """An Eden backing isn't Git, in either edition's cache census."""
+    root = _fixture(tmp_path)
+    config = root / ".wrkslots.yml"
+    config.write_text(
+        config.read_text()
+        + f"eden_mount_root: {tmp_path}/eden-mounts\n"
+        + "cache_globs:\n  - cache\n"
+    )
+    mount = tmp_path / "eden-mounts" / "agent" / "eden-a"
+    (mount / "cache").mkdir(parents=True)
+    (mount / "cache/artifact").write_bytes(b"x" * 8192)
+    (mount / "target").mkdir()
+    (mount / "target/artifact").write_bytes(b"y" * 8192)
+    (tmp_path / "backing").mkdir()
+    (root / "worktrees/eden-a/.eden-state").mkdir(parents=True)
+    state_path = root / "worktrees/ACTIVE.node-a.json"
+    state = json.loads(state_path.read_text())
+    record = json.loads(json.dumps(state["slots"][0]))
+    record["slot"] = "eden-a"
+    record["agent"] = "agent-eden-a"
+    record["checkouts"] = [{
+        "name": "main", "path": str(mount),
+        "repository": str(tmp_path / "backing"),
+        "branch": "eden", "start_point": "a" * 40, "remote": "eden",
+        "remote_url_sha256": "b" * 64, "landed_ref": "refs/remotes/eden/main",
+        "head": "a" * 40, "containing_remote_refs": [], "vcs": "eden",
+    }]
+    state["slots"].append(record)
+    state_path.write_text(json.dumps(state))
+    # Cache census only: the editions already disagree elsewhere
+    # about a stub Eden row's verdict, which isn't this fix to settle.
+    python = _python(root, tmp_path)
+    result = _rust(root, census_state=tmp_path / "rust-census.json")
+    assert result.returncode == 0, result.stderr
+    for payload in (python, json.loads(result.stdout)):
+        row = {str(item["slot"]): item for item in _rows(payload)}["eden-a"]
+        assert row["cache_error"] is None, row
+        assert row["cache_status"] == "complete", row
+        assert row["cache_bytes"] == 0, row
+
+
+def test_audit_in_slot_eden_and_finish_journal_contribute_no_caches(
+    tmp_path: Path,
+) -> None:
+    """An in-slot Eden checkout is never a nested cache, journaled or not.
+
+    The outside-mount case above leaves both editions' nested
+    exclusion with nothing to exclude and never reaches the journal
+    branch at all. Here the checkout itself carries a cargo
+    fingerprint, so an unexcluded walk would count the checkout
+    directory as a cache, and a finish journal carries a second
+    such checkout through the journal readers (#3478
+    eden-buck-out-clean).
+    """
+    root = _fixture(tmp_path)
+    config = root / ".wrkslots.yml"
+    config.write_text(
+        config.read_text()
+        + f"eden_mount_root: {tmp_path}/eden-mounts\n"
+        + "cache_globs:\n  - cache\n"
+    )
+    (tmp_path / "backing").mkdir()
+    state_path = root / "worktrees/ACTIVE.node-a.json"
+    state = json.loads(state_path.read_text())
+
+    def eden_record(slot: str, dirname: str = "checkout") -> dict[str, object]:
+        checkout = root / "worktrees" / slot / dirname
+        (checkout / "cache").mkdir(parents=True)
+        (checkout / "cache/artifact").write_bytes(b"x" * 8192)
+        (checkout / "debug/.fingerprint").mkdir(parents=True)
+        (checkout / "CACHEDIR.TAG").write_text(
+            "Signature: 8a477f597d28d172789f06886806bc55\n"
+        )
+        (checkout / "temp/target/debug/.fingerprint").mkdir(parents=True)
+        (checkout / "temp/target/CACHEDIR.TAG").write_text(
+            "Signature: 8a477f597d28d172789f06886806bc55\n"
+        )
+        (checkout / "temp/target/artifact").write_bytes(b"y" * 8192)
+        record = cast(dict[str, object], json.loads(json.dumps(state["slots"][0])))
+        record["slot"] = slot
+        record["agent"] = f"agent-{slot}"
+        record["checkouts"] = [{
+            "name": "main", "path": f"worktrees/{slot}/{dirname}",
+            "repository": str(tmp_path / "backing"),
+            "branch": "eden", "start_point": "a" * 40, "remote": "eden",
+            "remote_url_sha256": "b" * 64,
+            "landed_ref": "refs/remotes/eden/main",
+            "head": "a" * 40, "containing_remote_refs": [], "vcs": "eden",
+        }]
+        return record
+
+    state["slots"].append(eden_record("eden-in"))
+    state["slots"].append(eden_record("eden-legacy", "main"))
+    state_path.write_text(json.dumps(state))
+    journal_record = eden_record("eden-j")
+    finished_at = "2026-10-26T02:00:00Z"
+    (root / "worktrees/ACTIVE.node-a.journal").write_text(json.dumps({
+        "schema": 2, "kind": "finish", "machine": "node-a",
+        "slot": "eden-j", "mode": "remove", "actor": "coordinator",
+        "finished_at": finished_at,
+        "archive_id": f"node-a:eden-j:1:{finished_at}",
+        "phase": "prepared", "fenced": "", "removed": [],
+        "record": journal_record,
+    }))
+    python = _python(root, tmp_path)
+    result = _rust(root, census_state=tmp_path / "rust-census.json")
+    assert result.returncode == 0, result.stderr
+    for payload in (python, json.loads(result.stdout)):
+        rows = {str(item["slot"]): item for item in _rows(payload)}
+        for slot in ("eden-in", "eden-legacy", "eden-j"):
+            assert slot in rows, sorted(rows)
+            row = rows[slot]
+            assert row["cache_error"] is None, row
+            assert row["cache_status"] == "complete", row
+            assert row["cache_bytes"] == 0, row
+
+
+def test_audit_eden_symlink_paths_refuse_in_both_editions(
+    tmp_path: Path,
+) -> None:
+    """A symlinked Eden path is never a complete cache census.
+
+    The journal reader only lstats the final mount, and lstat follows
+    intermediate components, so the record-path check is the only
+    thing standing between a finish journal whose outside mount sits
+    behind a symlinked component and a census that calls it complete
+    (#3478 eden-buck-out-clean). The registered case beside it pins
+    the dropped exclusion: Rust reports an error row naming the link
+    rather than dropping the exclusion and judging the link's target,
+    while Python refuses that registry outright in its loader, a
+    difference in blast radius that predates this fix.
+    """
+
+    def setup(base: Path) -> tuple[Path, dict[str, object]]:
+        root = _fixture(base)
+        config = root / ".wrkslots.yml"
+        config.write_text(
+            config.read_text()
+            + f"eden_mount_root: {base}/eden-mounts\n"
+            + "cache_globs:\n  - cache\n"
+        )
+        (base / "backing").mkdir()
+        state = cast(
+            dict[str, object],
+            json.loads((root / "worktrees/ACTIVE.node-a.json").read_text()),
+        )
+        return root, state
+
+    def eden_record(
+        state: dict[str, object], base: Path, slot: str, path: str
+    ) -> dict[str, object]:
+        slots = cast(list[dict[str, object]], state["slots"])
+        record = cast(dict[str, object], json.loads(json.dumps(slots[0])))
+        record["slot"] = slot
+        record["agent"] = f"agent-{slot}"
+        record["checkouts"] = [{
+            "name": "main", "path": path,
+            "repository": str(base / "backing"),
+            "branch": "eden", "start_point": "a" * 40, "remote": "eden",
+            "remote_url_sha256": "b" * 64,
+            "landed_ref": "refs/remotes/eden/main",
+            "head": "a" * 40, "containing_remote_refs": [], "vcs": "eden",
+        }]
+        return record
+
+    # A finish journal whose outside mount is reached through a
+    # symlinked intermediate component under the Eden mount root.
+    base = tmp_path / "journal"
+    root, state = setup(base)
+    (base / "real-agent/eden-j/cache").mkdir(parents=True)
+    (base / "real-agent/eden-j/cache/artifact").write_bytes(b"x" * 8192)
+    (base / "eden-mounts").mkdir()
+    link = base / "eden-mounts/agent"
+    link.symlink_to(base / "real-agent", target_is_directory=True)
+    finished_at = "2026-10-26T02:00:00Z"
+    (root / "worktrees/ACTIVE.node-a.journal").write_text(json.dumps({
+        "schema": 2, "kind": "finish", "machine": "node-a",
+        "slot": "eden-j", "mode": "remove", "actor": "coordinator",
+        "finished_at": finished_at,
+        "archive_id": f"node-a:eden-j:1:{finished_at}",
+        "phase": "prepared", "fenced": "", "removed": [],
+        "record": eden_record(state, base, "eden-j", str(link / "eden-j")),
+    }))
+    message = f"checkout path crosses a symlink: {link}"
+    with pytest.raises(wrkslots_cli.Refusal) as caught:
+        _python(root, base)
+    assert message in str(caught.value)
+    result = _rust(root, census_state=base / "rust-census.json")
+    assert result.returncode != 0, result.stdout
+    assert message in result.stderr, result.stderr
+
+    # A registered in-slot checkout that's itself a symlink, with a
+    # cargo fingerprint behind it for an unexcluded walk to count.
+    base = tmp_path / "registered"
+    root, state = setup(base)
+    (base / "real/debug/.fingerprint").mkdir(parents=True)
+    (root / "worktrees/eden-in").mkdir(parents=True)
+    checkout = root / "worktrees/eden-in/checkout"
+    checkout.symlink_to(base / "real", target_is_directory=True)
+    cast(list[dict[str, object]], state["slots"]).append(
+        eden_record(state, base, "eden-in", "worktrees/eden-in/checkout")
+    )
+    (root / "worktrees/ACTIVE.node-a.json").write_text(json.dumps(state))
+    message = f"checkout path crosses a symlink: {checkout}"
+    with pytest.raises(wrkslots_cli.Refusal) as caught:
+        _python(root, base)
+    assert message in str(caught.value)
+    result = _rust(root, census_state=base / "rust-census.json")
+    assert result.returncode == 0, result.stderr
+    row = {
+        str(item["slot"]): item for item in _rows(json.loads(result.stdout))
+    }["eden-in"]
+    assert row["cache_status"] == "error", row
+    assert row["cache_error"] == message, row
+    assert row["cache_bytes"] is None, row
+
+
 def test_audit_unregistered_non_checkout_matches_python(tmp_path: Path) -> None:
     root = _fixture(tmp_path)
     ghost = root / "worktrees" / "ghost"

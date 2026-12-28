@@ -1361,8 +1361,8 @@ inside a box derive the same roots as the host instead of nesting them again; an
 the base. `build_cache_root: "none"` (or
 `WRKSLOTS_BUILD_CACHE_ROOT=none`) disables derivation entirely, the rollback switch.
 `status` reports the root as `build_cache_root`; `remove` deletes it with the
-slot; `clean-caches` measures it as `build_cache_bytes` and clears its cargo directory like any
-other cache.
+slot; `clean-caches` measures it as `build_cache_bytes`, deletes its cargo directory, and
+empties its `buck-out` while keeping that directory for the redirection that names it.
 
 With `kache: "opt-in"` and a `kache_store` path in the configuration, slot builds also export
 `RUSTC_WRAPPER=kache` with `KACHE_RUSTC_PATH_NORMALIZE=0`, `KACHE_CC_PATH_NORMALIZE=0`,
@@ -1488,8 +1488,8 @@ python3 -m wrkslots.targetroute show   --checkout DIR     # the derived tree roo
   `cache_globs` or `provisioned_allowlist` entry (nothing needs it; a path inside a submodule cannot be a
   glob at all, and a host that still lists the others keeps working: the link is skipped). The stores are
   reclaimed with the slot: `remove` deletes the slot's cache root, tree roots included, in both editions;
-  `clean-caches` reports the bytes behind routed links (`routed_target_bytes`) and clears only
-  `<root>/cargo`. `retire --checkout DIR` unlinks the routes it can prove are DIR's, whatever the rollback
+  `clean-caches` reports the bytes behind routed links (`routed_target_bytes`), deletes
+  `<root>/cargo` and empties `<root>/buck-out`, and never clears a routed store. `retire --checkout DIR` unlinks the routes it can prove are DIR's, whatever the rollback
   switch says, and never deletes a store; no lifecycle command needs it.
 - **The guard.** The `shims/cargo` script shipped beside the module, first on a lane's PATH, reads the
   call the way Cargo does (global options with a separate value such as `--color always`,
@@ -1521,8 +1521,14 @@ python3 -m wrkslots.targetroute show   --checkout DIR     # the derived tree roo
 
 ## Reclaim configured caches
 
-`clean-caches` operates only on directories selected by the configured global or per-repository
-cache globs. It removes those regenerable directories, not a checkout or slot, and therefore does
+`clean-caches` operates on directories selected by the configured global or per-repository
+cache globs, plus each slot's derived build cache. The globs and the default checkout target
+are judged with Git, so an Eden checkout contributes neither and nothing inside its mount is
+walked; the slot's cargo and buck-out roots live outside the mount and are cleaned on their
+derivation alone, links inside them unlinked as leaves and mount crossings refused. Finish and
+import journals take the same dispatch. A recycle journal isn't a third case, because its validator
+refuses any non-Git checkout and one can't carry Eden at all, while an outstanding `create-eden`
+journal still refuses cache cleanup globally, before any slot filtering. It removes those regenerable directories, not a checkout or slot, and therefore does
 not require the slot owner or registered liveness source to be dead. A hold still protects the
 selected slot and reports `HELD` without deleting its caches.
 
@@ -1536,7 +1542,7 @@ selected, unless a build tool marked it as a cache: a `CACHEDIR.TAG` with the st
 or Cargo's `.rustc_info.json`. A glob without wildcards names one path and keeps its plain meaning.
 JSON rows list each kept directory and its reason under `skipped`.
 
-Beyond the globs, `clean-caches` (and the audit cache census) also finds cargo target directories
+Beyond the globs, `clean-caches` also finds cargo target directories
 anywhere below a slot root, down to depth 6: a directory holding a `CACHEDIR.TAG` together with a
 cargo fingerprint, or a profile subdirectory (`debug`, `release`, ...) holding one. A fingerprint
 is the old layout's `.fingerprint` subdirectory or cargo 1.100's
@@ -1544,6 +1550,10 @@ is the old layout's `.fingerprint` subdirectory or cargo 1.100's
 search never follows symlinks and never crosses onto another filesystem, so nested targets such as
 `<slot>/<repo>/target`, `<slot>/temp/<x>/target` and `<slot>/<repo>/temp/cargo-target` are reported
 per path and deleted like glob-selected ones; the configured globs still govern non-cargo caches.
+The audit cache census doesn't yet match that reach in both editions: Python plans a registered
+slot from its checkouts' globs alone and nested-scans only journaled and unregistered slots, while
+the other edition nested-scans registered and unregistered slots and plans a journaled slot
+from globs alone.
 
 A slot whose gate is running is never cleaned: deleting a running gate's build output fails its
 steps or makes them rebuild under memory caps. Before deleting, `clean-caches` reads the gate
@@ -1555,7 +1565,10 @@ running, because its gate will build into the slot's caches soon. One read of th
 directory and one listing of `/proc` answer every slot of the run, whatever their number. Under
 `--yes` such a slot is `SKIPPED` with `gate_reason` naming the pid, and its reclaimable bytes stay
 in the row; `--only` on it refuses. `--force-running` overrides the rule and is recorded as `force_running` in the
-report.
+report. The scan can't see a plain buck2 build, though, and adding the token isn't the answer on
+its own, because a slot keeps its buck2 daemon and an idle daemon would block every later clean.
+Name dead Eden slots one at a time with `--only`, after checking liveness and holders yourself,
+rather than trusting a blanket `--yes` to notice a running buck2 build.
 
 With neither selector, the command is a read-only report over all visible registered, journaled, and
 unregistered slots. `--only SLOT` is a destructive selector even though it does not use `--yes`; it

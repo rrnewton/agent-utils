@@ -5,6 +5,35 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.28.0] - 2026-12-28
+
+### Fixed
+
+- `clean-caches` reaches an Eden slot's buck-out, where it reported
+  the slot BLOCKED and would have left the bytes anyway (#2973
+  buck-out-cache-root). Configured cache globs and the default
+  checkout target are judged with Git, but cache selection never
+  dispatched on the checkout's VCS, so Git ran in a Sapling backing
+  and refused. An Eden checkout now contributes no in-checkout
+  caches and nothing inside its mount is walked, in audit in both
+  editions and in finish and import journals as well. A recycle
+  journal can't carry Eden at all, because its validator refuses
+  any non-Git checkout during provenance validation, while an
+  outstanding `create-eden` journal still refuses cache cleanup
+  and audit globally, before any slot filtering, as it did before
+  this fix. Its cargo and
+  buck-out roots live outside the mount. The derived root's removal
+  empties `buck-out` beside deleting `cargo`, instead of reporting
+  buck-out bytes in a REMOVED row and deleting cargo alone. Planning
+  and deletion share the bound traversal, so links at any depth are
+  leaves however they resolve, a mount crossing or unreadable
+  directory reports in a dry run, and the buck-out directory itself
+  stays for the redirection that names it. Nested `.git` metadata
+  in a derived root is build output, as slot removal already held. The routed
+  stores under `trees/` (#3472 target-output-enforcement) stay
+  reported as `routed_target_bytes` and aren't cleared, because a
+  live checkout points into them.
+
 ## [0.27.0] - 2026-12-26
 
 ### Added

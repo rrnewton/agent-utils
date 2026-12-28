@@ -3917,11 +3917,46 @@ pub(crate) fn assert_record_paths(cfg: &Cfg, record: &Value) -> Result<()> {
                 "slot {slot} checkout {name} differs from configured authority"
             ));
         }
-        let expected_abs = if layout == "flat" {
+        let vcs = checkout.get("vcs").and_then(Value::as_str).unwrap_or("git");
+        let recorded_path = checkout
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        // Eden mounts live outside the project since #1730; in-slot
+        // rows created before it (<slot>/checkout, or the legacy
+        // <slot>/<name> form) stay readable, exactly as Python's
+        // `_assert_record_paths` and the active-state reader accept
+        // them. The journal reader uses this copy, so without the
+        // dispatch a finish journal carrying an in-slot Eden
+        // checkout refused the whole Rust audit (#3478
+        // eden-buck-out-clean).
+        if vcs == "eden" {
+            let mount = crate::active_state::eden_mount_path(cfg, slot, slot_type);
+            if recorded_path == mount.to_string_lossy() {
+                let actual = stored_path(cfg, recorded_path, "checkout path")?;
+                if actual != mount {
+                    return Err(format!("slot {slot} checkout path identity changed"));
+                }
+                continue;
+            }
+        }
+        let mut expected_abs = if vcs == "eden" {
+            slot_dir.join("checkout")
+        } else if layout == "flat" {
             slot_dir.clone()
         } else {
             slot_dir.join(name)
         };
+        if vcs == "eden" {
+            let legacy = if layout == "flat" {
+                slot_dir.clone()
+            } else {
+                slot_dir.join(name)
+            };
+            if recorded_path == crate::active_state::stored_spelling(cfg, &legacy)? {
+                expected_abs = legacy;
+            }
+        }
         if slot_type == "validate" {
             if let Some(root) = recorded_root.as_ref().or(cfg.validate_root.as_ref()) {
                 ensure_no_symlink_components(root, &expected_abs, "checkout")?;
@@ -3937,10 +3972,6 @@ pub(crate) fn assert_record_paths(cfg: &Cfg, record: &Value) -> Result<()> {
             }
             _ => crate::active_state::stored_spelling(cfg, &expected_abs)?,
         };
-        let recorded_path = checkout
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
         if recorded_path != expected_relative {
             return Err(format!(
                 "slot {slot} checkout {name} path does not match its slot: {} != {}",
@@ -3952,11 +3983,15 @@ pub(crate) fn assert_record_paths(cfg: &Cfg, record: &Value) -> Result<()> {
         if actual != expected_abs {
             return Err(format!("slot {slot} checkout path identity changed"));
         }
-        let repository_raw = checkout
-            .get("repository")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        stored_repository_path(cfg, repository_raw)?;
+        // An Eden backing lives outside the project by design
+        // (#1204), so it never takes the Git sibling rule.
+        if vcs != "eden" {
+            let repository_raw = checkout
+                .get("repository")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            stored_repository_path(cfg, repository_raw)?;
+        }
     }
     Ok(())
 }

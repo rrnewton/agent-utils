@@ -77045,6 +77045,19 @@ def _cache_directories_for_checkout(
     vcs: _GitVcs | None = None,
     budget: _CachePlanBudget | None = None,
 ) -> tuple[CacheDirectory, ...]:
+    if checkout.vcs == "eden":
+        # Configured globs are judged with Git (the tracked-content
+        # policy needs an index), and an Eden backing isn't a Git
+        # repository: running Git there reported the whole slot
+        # BLOCKED and stranded its derived build cache. An Eden
+        # checkout contributes no in-checkout caches; its cargo and
+        # buck-out roots are derived outside the mount.
+        return ()
+    if checkout.vcs != "git":
+        raise Refusal(
+            f"checkout {checkout.name} has unsupported vcs {checkout.vcs!r} "
+            "for cache inspection"
+        )
     checkout_path = _stored_path(config, checkout.path, "checkout path")
     selected_vcs = vcs or _GitVcs()
     _relative, repository = _stored_repository_path(config, checkout.repository)
@@ -77141,6 +77154,8 @@ def _cache_slot_directories(
     selected_paths = [cache.path for cache in (*registered, *unregistered)]
     default_targets: list[CacheDirectory] = []
     for checkout in cache_slot.checkouts:
+        if checkout.vcs != "git":
+            continue  # nothing inside an Eden mount is a slot cache
         checkout_path = _stored_path(config, checkout.path, "checkout path")
         target = checkout_path / "target"
         # A target the per-repository globs do not select for THIS
@@ -77192,7 +77207,12 @@ def _cache_slot_directories(
         except Refusal:
             slot_identity = None
         if slot_identity is not None:
-            for target in _nested_cargo_targets(slot_root):
+            eden_paths = tuple(
+                _stored_path(config, checkout.path, "checkout path")
+                for checkout in cache_slot.checkouts
+                if checkout.vcs == "eden"
+            )
+            for target in _nested_cargo_targets(slot_root, excluded=eden_paths):
                 if any(
                     target == path or _path_is_within(target, path)
                     for path in selected_paths
@@ -77342,11 +77362,41 @@ def _cache_slot_for_validated_journal(
     present: list[Checkout] = []
     for checkout in checkouts:
         expected, destination = _checkout_path_for_layout(
-            config, slot, checkout.name, slot_type, journal_layout, slot_path=slot_path
+            config, slot, checkout.name, slot_type, journal_layout,
+            vcs=checkout.vcs, slot_path=slot_path,
         )
+        if checkout.path != expected and checkout.vcs == "eden":
+            for fallback in (
+                _checkout_destination(
+                    slot_path, journal_layout, checkout.name, checkout.vcs
+                ),
+                _eden_legacy_destination(slot_path, journal_layout, checkout.name),
+            ):
+                if checkout.path == _stored_spelling(config, fallback):
+                    expected, destination = checkout.path, fallback
+                    break
         if checkout.path != expected:
             raise StateError(
                 f"cache recovery journal checkout {checkout.name} escapes slot {slot}"
+            )
+        if checkout.vcs == "eden":
+            # The mount contributes no in-checkout caches, so cache
+            # cleanup needs only its recorded place (checked above)
+            # and a real directory or nothing there; Git never runs
+            # in the backing.
+            if destination.is_symlink() or (
+                destination.exists() and not destination.is_dir()
+            ):
+                raise Refusal(
+                    f"journaled checkout is unsafe for cache cleanup: {destination}"
+                )
+            if destination.is_dir():
+                present.append(checkout)
+            continue
+        if checkout.vcs != "git":
+            raise Refusal(
+                f"journaled checkout {checkout.name} has unsupported vcs "
+                f"{checkout.vcs!r} for cache inspection"
             )
         _relative, repository = _stored_repository_path(config, checkout.repository)
         if not destination.exists() and not destination.is_symlink():
@@ -82106,7 +82156,8 @@ def _is_cargo_target_dir(path: Path) -> bool:
 
 
 def _nested_cargo_targets(
-    slot_root: Path, *, max_depth: int = _CARGO_TARGET_DEPTH
+    slot_root: Path, *, max_depth: int = _CARGO_TARGET_DEPTH,
+    excluded: Sequence[Path] = (),
 ) -> tuple[Path, ...]:
     """Cargo target directories anywhere below ``slot_root`` (#1042).
 
@@ -82123,8 +82174,15 @@ def _nested_cargo_targets(
         return ()
     found: list[Path] = []
     pending: list[tuple[Path, int]] = [(slot_root, 0)]
+    barred = tuple(os.path.realpath(path) for path in excluded)
     while pending:
         directory, depth = pending.pop()
+        if directory != slot_root and any(
+            os.path.realpath(directory) == path
+            or os.path.realpath(directory).startswith(path + "/")
+            for path in barred
+        ):
+            continue  # an Eden checkout, mounted or not, is never a cache
         if _is_cargo_target_dir(directory):
             if directory != slot_root:
                 found.append(directory)
@@ -82139,7 +82197,7 @@ def _nested_cargo_targets(
             try:
                 if entry.is_symlink() or not entry.is_dir():
                     continue
-                if entry.name == ".git" or entry.stat().st_dev != device:
+                if entry.name in {".git", ".eden", ".eden-state"} or entry.stat().st_dev != device:
                     continue
             except OSError:
                 continue
@@ -82179,7 +82237,7 @@ def _gate_admission_dir() -> Path:
 
 
 def _gates_running_in_slots(
-    roots: Mapping[str, Path | None],
+    roots: Mapping[str, Path | tuple[Path, ...] | None],
     *,
     proc_root: Path = Path("/proc"),
 ) -> dict[str, tuple[int, str]]:
@@ -82203,8 +82261,10 @@ def _gates_running_in_slots(
 
     slots_by_root: dict[Path, list[str]] = {}
     for slot in sorted(roots):
-        root = roots[slot]
-        if root is not None:
+        named = roots[slot]
+        # An Eden mount and a derived build root sit outside the slot
+        # directory, so one slot can own several roots a gate runs in.
+        for root in (named,) if isinstance(named, Path) else named or ():
             slots_by_root.setdefault(root.resolve(), []).append(slot)
 
     def containing(cwd: Path) -> list[str]:
@@ -82248,7 +82308,7 @@ def _gates_running_in_slots(
                 continue
             for slot in containing(cwd):
                 gates.setdefault(slot, (pid, state))
-    pending = sum(len(slots) for slots in slots_by_root.values()) - len(gates)
+    pending = len({s for slots in slots_by_root.values() for s in slots}) - len(gates)
     if pending == 0:
         return gates
     try:
@@ -82439,18 +82499,133 @@ def _tree_allocated_bytes(root: Path) -> int:
     return total
 
 
-def _remove_build_cache_root(root: Path) -> int:
-    """Delete one slot's cargo target root, returning bytes freed (#2946).
+def _build_cache_directory(root: Path, name: str) -> CacheDirectory | None:
+    """One derived build-cache subtree, bound to its root's identity.
 
-    Only the derived ``cargo`` subtree goes; the slot directory itself
-    stays for the next build. A symlinked root is left alone."""
+    Absent means no subtree. A symlink, or a regular file where a
+    directory should be, refuses by name: a linked ``buck-out``
+    names storage wrkslots didn't derive, so it stays, and the
+    root itself must be a real directory for the same reason.
+    """
 
-    cargo = root / "cargo"
-    if not cargo.is_dir() or cargo.is_symlink():
+    path = root / name
+    if root.is_symlink():
+        raise Refusal(f"build cache root is a symlink: {root}")
+    if path.is_symlink():
+        raise Refusal(f"derived build cache is a symlink: {path}")
+    if path.exists() and not path.is_dir():
+        raise Refusal(f"derived build cache is not a directory: {path}")
+    if not path.is_dir():
+        return None
+    identity = _open_directory_identity(root, "build cache root")
+    return CacheDirectory(
+        path=path,
+        checkout_root=root,
+        checkout_device=identity[0],
+        checkout_inode=identity[1],
+        checkout_mount_id=identity[2],
+    )
+
+
+def _build_cache_bytes(
+    config: Config, cache: CacheDirectory | None, *, contents_only: bool = False
+) -> int:
+    """Allocated bytes of a derived subtree, by the bound traversal.
+
+    Planning uses the traversal deletion uses, so a mount crossing
+    or an unreadable directory reports BLOCKED in a dry run instead
+    of refusing halfway through an apply. Links count as leaves and
+    are never followed, however they resolve. Nested ``.git``
+    metadata is allowed: the derived root holds build output by
+    construction, so a repository inside it is an artifact, and
+    slot removal already deletes the whole root on that basis.
+    """
+
+    if cache is None:
         return 0
-    freed = _tree_allocated_bytes(cargo)
-    shutil.rmtree(cargo)
+    opened = _open_cache_directory(config, cache)
+    if opened is None:
+        return 0
+    parent_fd, cache_fd, _name = opened
+    try:
+        original = os.fstat(cache_fd)
+        total = _allocated_open_directory(
+            cache_fd,
+            cache.path,
+            original.st_dev,
+            _fd_mount_id(cache_fd, str(cache.path)),
+            allow_git_metadata=True,
+        )
+        return total - original.st_blocks * 512 if contents_only else total
+    finally:
+        os.close(cache_fd)
+        os.close(parent_fd)
+
+
+def _clear_build_cache_contents(config: Config, cache: CacheDirectory) -> int:
+    """Empty a derived subtree and keep its directory, by identity."""
+
+    opened = _open_cache_directory(config, cache)
+    if opened is None:
+        return 0
+    parent_fd, cache_fd, _name = opened
+    try:
+        original, _mount_id, size = _clear_bound_cache_directory(
+            cache_fd,
+            cache.path,
+            allow_git_metadata=True,
+            expected_identity=None,
+            expected_stable_identity=None,
+        )
+        # The directory itself stays, so its own blocks weren't freed.
+        return size - original.st_blocks * 512
+    finally:
+        os.close(cache_fd)
+        os.close(parent_fd)
+
+
+def _remove_build_cache_root(
+    config: Config,
+    cargo: CacheDirectory | None,
+    buck_out: CacheDirectory | None,
+) -> int:
+    """Delete one slot's derived build caches, returning bytes freed.
+
+    ``cargo`` goes whole, because the next build recreates it and
+    records its kache mode there. ``buck-out`` is emptied instead:
+    a redirection names that exact directory, by symlink or by
+    bind, so removing it would strand or refuse the mount it
+    serves. The slot directory itself stays either way.
+    """
+
+    freed = 0
+    if cargo is not None:
+        freed += _remove_cache_directory(
+            config, cargo, allow_git_metadata=True
+        )
+    if buck_out is not None:
+        freed += _clear_build_cache_contents(config, buck_out)
     return freed
+
+
+def _cache_slot_gate_roots(
+    config: Config, cache_slot: CacheSlot
+) -> tuple[Path, ...]:
+    """Every root a slot's gate may run in: slot, checkouts, build cache."""
+
+    roots = []
+    slot_root = _cache_slot_root(config, cache_slot)
+    if slot_root is not None:
+        roots.append(slot_root)
+    for checkout in cache_slot.checkouts:
+        try:
+            roots.append(_stored_path(config, checkout.path, "checkout path"))
+        except (Refusal, StateError, OSError):
+            continue
+    build_root = _slot_build_cache_root(config, cache_slot.slot)
+    if build_root is not None:
+        roots.append(build_root)
+    return tuple(dict.fromkeys(roots))
 
 
 def _cmd_clean_caches(args: argparse.Namespace) -> int:
@@ -82611,7 +82786,7 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
             # answer every slot (#1202 clean-caches-single-walk).
             gate_by_slot = _gates_running_in_slots(
                 {
-                    gate_slot: _cache_slot_root(config, cache_slots[gate_slot])
+                    gate_slot: _cache_slot_gate_roots(config, cache_slots[gate_slot])
                     for gate_slot in sorted(cache_slots)
                     if gate_slot not in excluded_set
                 }
@@ -82654,7 +82829,7 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
             for slot, error in sorted(malformed_slots.items())
         ]
         plans: dict[str, tuple[CacheDirectory, ...]] = {}
-        build_plans: dict[str, Path] = {}
+        build_plans: dict[str, tuple[CacheDirectory | None, CacheDirectory | None]] = {}
         holds = _cache_slot_holds(config, cache_slots)
         if not selected:
             # A report deletes nothing, and every deletion reacquires these
@@ -82762,16 +82937,41 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
             buck_out_bytes = 0
             routed_target_bytes = 0
             if build_root is not None and hold is None and slot not in excluded_set:
-                cargo_bytes = _tree_allocated_bytes(build_root / "cargo")
-                buck_out_bytes = _tree_allocated_bytes(build_root / "buck-out")
-                # The stores behind routed target links (#3472) are reported, never
-                # cleared here: a live checkout points into them, so they go with
-                # the slot's removal (or `targetroute remove`).
-                routed_target_bytes = _tree_allocated_bytes(build_root / "trees")
+                try:
+                    cargo_cache = _build_cache_directory(build_root, "cargo")
+                    buck_cache = _build_cache_directory(build_root, "buck-out")
+                    cargo_bytes = _build_cache_bytes(config, cargo_cache)
+                    buck_out_bytes = _build_cache_bytes(
+                        config, buck_cache, contents_only=True
+                    )
+                    # The stores behind routed target links (#3472) are
+                    # reported, never cleared here: a live checkout
+                    # points into them, so they go with the slot's
+                    # removal (or `targetroute remove`). Measuring them
+                    # inside the try keeps a symlinked build root, which
+                    # _build_cache_directory refuses by name, from
+                    # reporting bytes behind a link wrkslots didn't derive.
+                    routed_target_bytes = _tree_allocated_bytes(
+                        build_root / "trees"
+                    )
+                except (Refusal, OSError) as exc:
+                    if slot in selected:
+                        raise Refusal(
+                            f"cannot clean selected slot {slot}: {exc}"
+                        ) from exc
+                    cargo_cache = buck_cache = None
+                    cargo_bytes = buck_out_bytes = 0
+                    if cache_error is None:
+                        cache_error = str(exc)
+                        action = "BLOCKED"
                 build_bytes = cargo_bytes + buck_out_bytes
-                if build_bytes and slot in selected and slot not in gate_by_slot:
+                has_build = cargo_cache is not None or (
+                    buck_cache is not None
+                    and any(buck_cache.path.iterdir())
+                )
+                if has_build and slot in selected and slot not in gate_by_slot:
                     action = "REMOVED"
-                    build_plans[slot] = build_root
+                    build_plans[slot] = (cargo_cache, buck_cache)
             gate = gate_by_slot.get(slot)
             rows.append(
                 {
@@ -82810,9 +83010,9 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
             freed = 0
             for cache in plans.get(slot, ()):
                 freed += _remove_cache_directory(config, cache)
-            planned_root = build_plans.get(slot)
-            if planned_root is not None:
-                freed += _remove_build_cache_root(planned_root)
+            planned_build = build_plans.get(slot)
+            if planned_build is not None:
+                freed += _remove_build_cache_root(config, *planned_build)
             # Totals count only bytes actually freed (#1042): a row
             # whose directories measured more, or vanished meanwhile,
             # reports what removal really reclaimed.

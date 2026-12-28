@@ -352,6 +352,11 @@ def test_clean_caches_removes_root(tmp_path: Path) -> None:
     (root / "cargo" / "artifact").write_bytes(b"x" * 4096)
     (root / "buck-out").mkdir(parents=True)
     (root / "buck-out" / "artifact").write_bytes(b"y" * 8192)
+    # A routed store (#3472) is reported, never cleared: a live
+    # checkout points into it, so it goes with the slot's removal.
+    routed = root / "trees" / "checkout-1234abcd" / "routes" / "rs-target"
+    routed.mkdir(parents=True)
+    (routed / "artifact").write_bytes(b"r" * 1048576)
     report = command(project, "clean-caches", "--format", "json")
     assert report.returncode == 0, report.stderr
     rows = {row["slot"]: row for row in json.loads(report.stdout)["slots"]}
@@ -362,12 +367,76 @@ def test_clean_caches_removes_root(tmp_path: Path) -> None:
         rows["slot01"]["build_cache_bytes"]
         == rows["slot01"]["cargo_bytes"] + rows["slot01"]["buck_out_bytes"]
     )
+    assert rows["slot01"]["routed_target_bytes"] >= 1048576
     assert rows["slot01"]["build_cache_root"] == str(root)
     assert (root / "cargo").is_dir()
+    # Buck output links out of itself as a matter of course; the
+    # links are leaves, and the directory stays for its redirection.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_bytes(b"s" * 4096)
+    (root / "buck-out/dangling").symlink_to("/no/such/source.rs")
+    (root / "buck-out/outward").symlink_to(outside, target_is_directory=True)
+    inode = (root / "buck-out").stat().st_ino
     cleaned = command(project, "clean-caches", "--only", "slot01", "--format", "json")
     assert cleaned.returncode == 0, cleaned.stderr
+    rows = {row["slot"]: row for row in json.loads(cleaned.stdout)["slots"]}
+    assert rows["slot01"]["removed_bytes"] >= 12288, rows["slot01"]
     assert not (root / "cargo").exists()
+    assert (root / "buck-out").is_dir()
+    assert (root / "buck-out").stat().st_ino == inode
+    assert list((root / "buck-out").iterdir()) == []
+    assert (outside / "keep").exists()
+    assert (routed / "artifact").read_bytes() == b"r" * 1048576
+    assert rows["slot01"]["routed_target_bytes"] >= 1048576
+    assert rows["slot01"]["removed_bytes"] < 1048576, rows["slot01"]
     assert root.is_dir()
+
+
+def test_clean_caches_keeps_a_symlinked_buck_out(tmp_path: Path) -> None:
+    project, _base = _project_with_cache(tmp_path)
+    config = cli._load_config(str(project), "testhost")
+    root = cli._slot_build_cache_root(config, "slot01")
+    assert root is not None
+    root.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_bytes(b"s" * 8192)
+    (root / "buck-out").symlink_to(outside, target_is_directory=True)
+    (root / "trees" / "x").mkdir(parents=True)
+    (root / "trees" / "x" / "artifact").write_bytes(b"r" * 8192)
+    report = command(project, "clean-caches", "--only", "slot01", "--dry-run", "--format", "json")
+    assert report.returncode == 0, report.stderr
+    row = json.loads(report.stdout)["slots"][0]
+    assert row["action"] == "BLOCKED" and "symlink" in row["cache_error"], row
+    assert row["routed_target_bytes"] == 0 and row["build_cache_bytes"] == 0, row
+    cleaned = command(project, "clean-caches", "--only", "slot01", "--format", "json")
+    assert cleaned.returncode != 0
+    assert (root / "buck-out").is_symlink()
+    assert (outside / "keep").exists()
+
+
+def test_clean_caches_removes_an_empty_cargo_directory(tmp_path: Path) -> None:
+    """Presence plans the removal, not the byte count (#3478).
+
+    An empty cargo directory, and a buck-out holding only an empty
+    file, can measure zero allocated bytes. Something was still
+    removed, so REMOVED is the honest row where the old byte-count
+    plan would have left both standing.
+    """
+    project, _base = _project_with_cache(tmp_path)
+    config = cli._load_config(str(project), "testhost")
+    root = cli._slot_build_cache_root(config, "slot01")
+    assert root is not None
+    (root / "cargo").mkdir(parents=True)
+    (root / "buck-out").mkdir(parents=True)
+    (root / "buck-out/empty").write_bytes(b"")
+    cleaned = command(project, "clean-caches", "--only", "slot01", "--format", "json")
+    assert cleaned.returncode == 0, cleaned.stderr
+    row = json.loads(cleaned.stdout)["slots"][0]
+    assert row["action"] == "REMOVED", row
+    assert not (root / "cargo").exists()
+    assert (root / "buck-out").is_dir() and list((root / "buck-out").iterdir()) == []
 
 
 def test_remove_deletes_root(tmp_path: Path) -> None:

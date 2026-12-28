@@ -1175,6 +1175,13 @@ mod cargo_layout_tests {
 /// mirroring the oracle's `_nested_cargo_targets`: depth-bounded,
 /// never following symlinks, never crossing filesystems.
 pub(crate) fn nested_cargo_targets(slot_root: &Path) -> Vec<PathBuf> {
+    nested_cargo_targets_excluding(slot_root, &[])
+}
+
+pub(crate) fn nested_cargo_targets_excluding(
+    slot_root: &Path,
+    excluded: &[PathBuf],
+) -> Vec<PathBuf> {
     use std::os::unix::fs::MetadataExt as _;
     let Ok(root_meta) = std::fs::metadata(slot_root) else {
         return Vec::new();
@@ -1185,7 +1192,21 @@ pub(crate) fn nested_cargo_targets(slot_root: &Path) -> Vec<PathBuf> {
     let device = root_meta.dev();
     let mut found: Vec<PathBuf> = Vec::new();
     let mut pending: Vec<(PathBuf, usize)> = vec![(slot_root.to_path_buf(), 0)];
+    let barred: Vec<PathBuf> = excluded
+        .iter()
+        .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+        .collect();
     while let Some((directory, depth)) = pending.pop() {
+        // An Eden checkout, mounted or not, is never a cache.
+        if directory != slot_root
+            && barred.iter().any(|path| {
+                std::fs::canonicalize(&directory)
+                    .unwrap_or_else(|_| directory.clone())
+                    .starts_with(path)
+            })
+        {
+            continue;
+        }
         if is_cargo_target_dir(&directory) {
             if directory != slot_root {
                 found.push(directory);
@@ -1204,7 +1225,9 @@ pub(crate) fn nested_cargo_targets(slot_root: &Path) -> Vec<PathBuf> {
             .filter(|child| {
                 !child.is_symlink()
                     && child.is_dir()
-                    && child.file_name().is_some_and(|name| name != ".git")
+                    && child.file_name().is_some_and(|name| {
+                        !matches!(name.to_str(), Some(".git" | ".eden" | ".eden-state"))
+                    })
                     && std::fs::metadata(child).is_ok_and(|meta| meta.dev() == device)
             })
             .collect();
@@ -1253,6 +1276,22 @@ fn cache_roots(
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        // Configured globs are judged with Git, and an Eden backing
+        // isn't a Git repository: the mount contributes no
+        // in-checkout caches, default target included.
+        match checkout.get("vcs").and_then(Value::as_str) {
+            Some("eden") => continue,
+            Some("git") | None => {}
+            Some(other) => {
+                return (
+                    Vec::new(),
+                    Some(format!(
+                        "checkout {name} has unsupported vcs {other:?} \
+                         for cache inspection"
+                    )),
+                );
+            }
+        }
         let globs = cache_globs_for(config, name);
         let raw_path = checkout
             .get("path")
@@ -1319,7 +1358,27 @@ fn cache_roots(
         crate::active_state::record_slot_directory(cfg, slot, slot_type, recorded.as_deref())
     {
         if slot_root.is_dir() && !slot_root.is_symlink() {
-            for target in nested_cargo_targets(&slot_root) {
+            // A dropped exclusion is the failure shape this fix
+            // exists to remove, so a path that won't resolve
+            // refuses by name the way Python raises (#3478).
+            let mut eden_paths: Vec<PathBuf> = Vec::new();
+            for checkout in checkouts
+                .iter()
+                .filter(|checkout| checkout.get("vcs").and_then(Value::as_str) == Some("eden"))
+            {
+                match stored_path(
+                    cfg,
+                    checkout
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    "checkout path",
+                ) {
+                    Ok(path) => eden_paths.push(path),
+                    Err(error) => return (Vec::new(), Some(error)),
+                }
+            }
+            for target in nested_cargo_targets_excluding(&slot_root, &eden_paths) {
                 roots.push(planned_cache_root(
                     target,
                     &slot_root,
@@ -1488,6 +1547,9 @@ fn listed_worktrees(repository: &Path) -> Result<BTreeSet<PathBuf>> {
     crate::git_storage_state::git_listed_worktrees(repository)
 }
 
+/// Name, stored path, repository and VCS of one journaled checkout.
+type JournalCheckoutFields = (String, String, String, String);
+
 /// The present checkouts of one validated journal, inspected
 /// exactly as `_cache_slot_for_validated_journal` inspects them.
 /// Any refusal here refuses the whole audit, as in the oracle.
@@ -1528,7 +1590,7 @@ fn journal_cache_checkouts(cfg: &Cfg, journal: &ValidatedJournal) -> Result<Vec<
     }
     let (slot_type, mut checkouts, layout, slot_path): (
         String,
-        Vec<(String, String, String)>,
+        Vec<JournalCheckoutFields>,
         String,
         PathBuf,
     ) = if kind == "create" {
@@ -1548,7 +1610,12 @@ fn journal_cache_checkouts(cfg: &Cfg, journal: &ValidatedJournal) -> Result<Vec<
         {
             let checkout =
                 checkout_from_obj(item, &format!("cache recovery journal.created[{index}]"))?;
-            parsed.push((checkout.name, checkout.path, checkout.repository));
+            parsed.push((
+                checkout.name,
+                checkout.path,
+                checkout.repository,
+                checkout.vcs,
+            ));
         }
         // Planned, not possibly-empty created, pins the base (#2698).
         let planned = raw
@@ -1605,6 +1672,7 @@ fn journal_cache_checkouts(cfg: &Cfg, journal: &ValidatedJournal) -> Result<Vec<
                     item.name.clone(),
                     item.path.clone(),
                     item.repository.clone(),
+                    item.vcs.clone(),
                 )
             })
             .collect();
@@ -1626,7 +1694,51 @@ fn journal_cache_checkouts(cfg: &Cfg, journal: &ValidatedJournal) -> Result<Vec<
         return Err("flat-layout create journal records multiple checkouts".to_string());
     }
     let mut present: Vec<JournalCheckout> = Vec::new();
-    for (name, path, repository_raw) in checkouts.drain(..) {
+    for (name, path, repository_raw, vcs_name) in checkouts.drain(..) {
+        if vcs_name == "eden" {
+            // The mount contributes no in-checkout caches; cache
+            // cleanup needs only its recorded place and a real
+            // directory or nothing there, and Git never runs in
+            // the backing.
+            let mut mount = crate::active_state::eden_mount_path(cfg, slot, &slot_type);
+            if path != mount.to_string_lossy() {
+                // In-slot and legacy forms readers still accept.
+                let candidates = [
+                    slot_path.join("checkout"),
+                    if layout == "flat" {
+                        slot_path.clone()
+                    } else {
+                        slot_path.join(&name)
+                    },
+                ];
+                match candidates.into_iter().find(|candidate| {
+                    crate::active_state::stored_spelling(cfg, candidate)
+                        .is_ok_and(|spelling| spelling == path)
+                }) {
+                    Some(found) => mount = found,
+                    None => {
+                        return Err(format!(
+                            "cache recovery journal checkout {name} escapes slot {slot}"
+                        ));
+                    }
+                }
+            }
+            if let Ok(meta) = mount.symlink_metadata() {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "journaled checkout is unsafe for cache cleanup: {}",
+                        mount.display()
+                    ));
+                }
+            }
+            continue;
+        }
+        if vcs_name != "git" {
+            return Err(format!(
+                "journaled checkout {name} has unsupported vcs {vcs_name:?} \
+                 for cache inspection"
+            ));
+        }
         let destination = if layout == "flat" {
             slot_path.clone()
         } else {
