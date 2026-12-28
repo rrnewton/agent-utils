@@ -2098,12 +2098,15 @@ With `farmd adv token mint-pairing --waiting ...` (or `mint --waiting`) the
 operator hands out a code whose computer can only answer `ping`. It gets no
 job, image or file. The server log says `NEW COMPUTER REGISTERED`, and the
 fleet page lists it. `farmd adv token approve --state DIR --id ID` lets it in,
-`token revoke` turns it away. A known computer that registers again keeps
-working with its old token until the new one is approved.
+`farmd adv token revoke --waiting --state DIR --id ID` turns it away. A known
+computer that registers again keeps working with its old token until the new
+one is approved; refusing the new one with `--waiting` changes nothing for it.
+Without `--waiting`, `token revoke` removes both.
 
 `reserved-labels.json` in the state directory names the labels only the
 operator gives, for example `{"build": ["build-box"]}`. A list that can't be
-read lets nobody carry any label.
+read lets nobody carry any label. The list holds for jobs that farmd hands out
+itself, not for the HTCondor backend, where a computer states its own labels.
 
 CPU percentages cover all Linux cores. Under WSL they cover the Linux
 virtual machine. CPU spent in the worker's idle job cgroups counts as

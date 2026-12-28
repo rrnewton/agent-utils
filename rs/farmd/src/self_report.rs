@@ -131,7 +131,7 @@ impl SelfReport {
             podman: answers(podman, Duration::from_secs(10)),
             wsl: is_wsl(Path::new("/proc/sys/kernel/osrelease")),
             disk_encrypted: drive.0.into(),
-            laptop: drive.1,
+            laptop: drive.1.unwrap_or(false),
         }
     }
 
@@ -181,29 +181,56 @@ impl SelfReport {
 #[cfg(not(windows))]
 const TURN_ON_ENCRYPTION: &str = "The Windows drive with the farm's data is not encrypted, so a thief could read everything on it. In Windows, open Settings, Privacy & security, Device encryption, and turn it on (Windows Pro: search for Manage BitLocker). First save the recovery key outside this computer, for example in your Microsoft account or on paper: without it you could lose your files.";
 
-/// The last look at the drive. A new one runs beside the caller, because
-/// Windows can take seconds to answer; until the first ends it is `unknown`.
+/// The last look at the drive. The first answer comes from the last run's
+/// report, or from a look that the caller waits for, so that a laptop with an
+/// open drive gets no job after a start. Later looks run beside the caller,
+/// because Windows can take seconds to answer.
 #[cfg(not(windows))]
 fn last_seen_drive(state: &Path) -> Drive {
     use std::sync::Mutex;
     static SEEN: Mutex<Option<(Instant, Drive)>> = Mutex::new(None);
     const FRESH: Duration = Duration::from_secs(3600);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let last = seen.map_or(("unknown", false), |(_, d)| d);
-    if seen.is_none_or(|(at, _)| at.elapsed() >= FRESH) {
-        *seen = Some((Instant::now(), last));
-        let state = state.to_path_buf();
-        std::thread::spawn(move || {
-            let now = look_at_drive(&state);
-            *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), now));
-        });
-    }
+    let last = match *seen {
+        Some((at, drive)) if at.elapsed() < FRESH => return drive,
+        Some((_, drive)) => drive,
+        None => match saved_drive(state) {
+            Some(drive) => drive,
+            None => {
+                let drive = look_at_drive(state);
+                *seen = Some((Instant::now(), drive));
+                return drive;
+            }
+        },
+    };
+    *seen = Some((Instant::now(), last));
+    let state = state.to_path_buf();
+    std::thread::spawn(move || {
+        let now = still_known(last, look_at_drive(&state));
+        *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), now));
+    });
     last
 }
 
-/// Whether the drive is encrypted, and whether the computer has a battery.
+/// Whether the drive is encrypted, and whether the computer has a battery
+/// (`None`: no answer).
 #[cfg(not(windows))]
-type Drive = (&'static str, bool);
+type Drive = (&'static str, Option<bool>);
+
+/// What the last run reported, if that was a clear answer.
+#[cfg(not(windows))]
+fn saved_drive(state: &Path) -> Option<Drive> {
+    let report = SelfReport::last(state).ok().flatten()?;
+    let encrypted = ENCRYPTED.iter().find(|e| **e == report.disk_encrypted)?;
+    (*encrypted != "unknown").then_some((*encrypted, Some(report.laptop)))
+}
+
+/// A look that failed doesn't undo an earlier clear answer.
+#[cfg(not(windows))]
+fn still_known(last: Drive, now: Drive) -> Drive {
+    let encrypted = if now.0 == "unknown" { last.0 } else { now.0 };
+    (encrypted, now.1.or(last.1))
+}
 
 /// Whether the drive under `state` is encrypted. Anything unclear is `unknown`,
 /// never `yes`. Changes nothing.
@@ -214,7 +241,10 @@ pub(crate) fn look_at_drive(state: &Path) -> Drive {
         let encrypted = said("findmnt", &["-nvo", "SOURCE", "--target", &state], "/")
             .and_then(|dev| said("lsblk", &["-snro", "TYPE", dev.trim()], "/"))
             .map_or("unknown", |types| linux_answer(&types));
-        return (encrypted, has_battery(Path::new("/sys/class/power_supply")));
+        return (
+            encrypted,
+            Some(has_battery(Path::new("/sys/class/power_supply"))),
+        );
     }
     // `\\wsl.localhost\NAME\`: a service has no other way to learn the name.
     let Some(name) = said("wslpath", &["-w", "/"], "/")
@@ -225,7 +255,7 @@ pub(crate) fn look_at_drive(state: &Path) -> Drive {
                     .all(|c| c.is_ascii_alphanumeric() || "-_. ".contains(c))
         })
     else {
-        return ("unknown", false);
+        return ("unknown", None);
     };
     let ask = WINDOWS_ASK.replace("NAME", &name);
     let utf16: Vec<u8> = ask.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -242,7 +272,7 @@ pub(crate) fn look_at_drive(state: &Path) -> Drive {
         ],
         "/mnt/c/Windows",
     )
-    .map_or(("unknown", false), |s| windows_answer(&s))
+    .map_or(("unknown", None), |s| windows_answer(&s))
 }
 
 /// A battery of the computer itself, not of a mouse or a headset.
@@ -264,7 +294,8 @@ $k = Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss | Where-
 $d = $k.GetValue('BasePath') -replace '^\\\\\?\\',''
 $v = (New-Object -ComObject Shell.Application).NameSpace($d.Substring(0,2) + '\').Self.ExtendedProperty('System.Volume.BitLockerProtection')
 "farm-drive=$v"
-"farm-batteries=$(@(Get-CimInstance Win32_Battery).Count)""#;
+$b = try { @(Get-CimInstance Win32_Battery -ErrorAction Stop).Count } catch { "" }
+"farm-batteries=$b""#;
 
 /// 1 is on. 2 is off, 3 and 4 are on the way, and 5 is suspended: the key
 /// then lies readable on the drive. No answer and any other number say nothing.
@@ -277,18 +308,28 @@ fn windows_answer(text: &str) -> Drive {
         _ => "unknown",
     };
     let batteries = of("farm-batteries=").and_then(|n| n.parse::<u32>().ok());
-    (encrypted, batteries.is_some_and(|n| n > 0))
+    (encrypted, batteries.map(|n| n > 0))
 }
 
-/// `lsblk` names every layer below a file system; one of them must be `crypt`.
+/// `lsblk` names every layer below a file system, down to each disk in turn.
+/// `yes` needs a `crypt` on the way to every disk: a volume can span several.
 #[cfg(not(windows))]
 fn linux_answer(types: &str) -> &'static str {
-    if types.lines().any(|t| t.trim() == "crypt") {
-        "yes"
-    } else if types.lines().any(|t| t.trim() == "disk") {
-        "no"
-    } else {
-        "unknown"
+    let (mut crypt, mut closed, mut open) = (false, 0, 0);
+    for layer in types.lines().map(str::trim) {
+        match layer {
+            "crypt" => crypt = true,
+            "disk" => {
+                *(if crypt { &mut closed } else { &mut open }) += 1;
+                crypt = false;
+            }
+            _ => {}
+        }
+    }
+    match (closed, open) {
+        (1.., 0) => "yes",
+        (0, 1..) => "no",
+        _ => "unknown",
     }
 }
 
@@ -431,6 +472,26 @@ mod tests {
     }
 
     #[test]
+    fn a_laptop_with_an_open_drive_stays_one_after_a_start_or_a_failed_look() {
+        let dir = crate::image_store::tests::scratch("saved-drive");
+        assert_eq!(saved_drive(&dir), None);
+        let mut r = report(true, true);
+        r.disk_encrypted = "unknown".into();
+        r.save(&dir).unwrap();
+        assert_eq!(saved_drive(&dir), None, "then the caller waits for a look");
+        r.disk_encrypted = "no".into();
+        r.laptop = true;
+        r.save(&dir).unwrap();
+        assert_eq!(saved_drive(&dir), Some(("no", Some(true))));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let open = ("no", Some(true));
+        assert_eq!(still_known(open, ("unknown", None)), open);
+        assert_eq!(still_known(open, ("yes", None)), ("yes", Some(true)));
+        assert_eq!(still_known(open, ("no", Some(false))), ("no", Some(false)));
+    }
+
+    #[test]
     fn only_a_clear_answer_counts_as_encrypted() {
         for (text, want) in [
             ("farm-drive=1\r\n", "yes"),
@@ -441,13 +502,17 @@ mod tests {
             ("farm-drive=11\r\n", "unknown"),
             ("", "unknown"),
         ] {
-            assert_eq!(windows_answer(text), (want, false), "{text:?}");
+            assert_eq!(windows_answer(text), (want, None), "{text:?}");
         }
         assert_eq!(
             windows_answer("farm-drive=2\r\nfarm-batteries=1\r\n"),
-            ("no", true)
+            ("no", Some(true))
         );
-        assert!(!windows_answer("farm-drive=2\r\nfarm-batteries=0\r\n").1);
+        assert_eq!(
+            windows_answer("farm-drive=2\r\nfarm-batteries=0\r\n").1,
+            Some(false)
+        );
+        assert_eq!(windows_answer("farm-drive=2\r\nfarm-batteries=\r\n").1, None);
         let dir = crate::image_store::tests::scratch("power-supply");
         assert!(!has_battery(&dir));
         std::fs::create_dir_all(dir.join("mouse")).unwrap();
@@ -461,6 +526,10 @@ mod tests {
         assert_eq!(linux_answer("crypt\npart\ndisk\n"), "yes");
         assert_eq!(linux_answer("part\ndisk\n"), "no");
         assert_eq!(linux_answer("loop\n"), "unknown");
+        let two = "lvm\ncrypt\npart\ndisk\ncrypt\npart\ndisk\n";
+        assert_eq!(linux_answer(two), "yes");
+        let one_open = "lvm\ncrypt\npart\ndisk\npart\ndisk\n";
+        assert_eq!(linux_answer(one_open), "unknown");
         assert_eq!(said("sh", &["-c", "echo a; exit 1"], "/"), None);
         assert_eq!(said("sh", &["-c", "echo a"], "/").as_deref(), Some("a\n"));
     }
