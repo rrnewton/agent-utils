@@ -146,7 +146,14 @@ fn setup(mode: &str, max: &str, timeout_ms: u64) -> (PathBuf, Result<CommandStor
         ("MODE".into(), mode.into()),
         ("MAX".into(), max.into()),
     ]);
-    let store = CommandStore::connect(vec![plugin.to_str().unwrap().into()], env, timeout_ms);
+    // Started through Python, since the kernel won't execute a file that a
+    // process forked by another test may still hold open for writing.
+    let argv = vec![
+        "/usr/bin/env".into(),
+        "python3".into(),
+        plugin.to_str().unwrap().into(),
+    ];
+    let store = CommandStore::connect(argv, env, timeout_ms);
     (dir, store)
 }
 fn honest() -> (PathBuf, CommandStore) {

@@ -1733,6 +1733,7 @@ mod tests {
     #[test]
     fn gpu_freeze_duty_cycle_and_grace_requeue_decisions() {
         let mut p = ModePolicy::default();
+        p.full.cpus = 12; // the default is what this machine has, which may be one
         // Light mode default: 4 GB GPU / 0% compute -> GPU job within 4 GB is frozen, NOT killed.
         let d_light_ok = evaluate_job_control("light", &p, true, 2000, 4 << 30, 3 << 30, 100);
         assert!(d_light_ok.freeze);

@@ -58,6 +58,28 @@ fn pid_alive(pid: u64) -> bool {
         .unwrap_or(false)
 }
 
+/// The restore child a supervisor recorded in its `state.json` somewhere below `dir`.
+fn recorded_restore(dir: &Path) -> Option<u32> {
+    for entry in fs::read_dir(dir).ok()? {
+        let path = entry.expect("entry").path();
+        let found = if path.is_dir() {
+            recorded_restore(&path)
+        } else if path.file_name().is_some_and(|name| name == "state.json") {
+            fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|value| u32::try_from(value["restore_pid"].as_u64()?).ok())
+                .filter(|pid| *pid != 0)
+        } else {
+            None
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
 /// Whether any process still belongs to group `pgid` (identity check
 /// before ever signalling it: a bare recycled id is never killed).
 fn group_exists(pgid: u32) -> bool {
@@ -980,6 +1002,23 @@ fn generated_unit_execstart_actually_starts_recovery() {
     let (code, report) = scratch.run_agentctl(&tokens[1..]);
     assert_eq!(code, 0, "generated ExecStart failed: {report}");
     assert_eq!(report["status"], "started", "{report}");
+    // The restore leads a group of its own, so killing the caller's group leaves it running, and
+    // on a slow host it takes longer than reap waits.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let restore = loop {
+        if let Some(pid) = recorded_restore(&state.join("shepherd")) {
+            break pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "supervisor never recorded its restore child"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    scratch.groups.borrow_mut().push(GroupGuard {
+        pgid: restore,
+        armed: std::cell::Cell::new(true),
+    });
     scratch.reap();
 }
 
@@ -1097,28 +1136,7 @@ fn blocking_restore_blocks_stamp_and_acts_until_released() {
     // While the restore waits: wait on the condition (the recorded
     // restore child in the supervisor state), never a fixed sleep.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    fn recorded_child(dir: &Path) -> bool {
-        if !dir.exists() {
-            return false;
-        }
-        for entry in fs::read_dir(dir).expect("read state") {
-            let path = entry.expect("entry").path();
-            if path.is_dir() && recorded_child(&path) {
-                return true;
-            }
-            if path.file_name().is_some_and(|name| name == "state.json") {
-                if let Ok(text) = fs::read_to_string(&path) {
-                    if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                        if value["restore_pid"].as_u64().is_some_and(|pid| pid != 0) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
-    }
-    while !recorded_child(&state.join("shepherd")) {
+    while recorded_restore(&state.join("shepherd")).is_none() {
         assert!(
             std::time::Instant::now() < deadline,
             "supervisor never recorded its restore child"

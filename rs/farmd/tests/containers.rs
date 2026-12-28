@@ -4418,7 +4418,16 @@ fn identity_private_tmpdir_refuses_by_name_and_plain_still_plans() {
         // Ranges speak first, so a box without them has no mapping
         // for a temp directory to spoil.
         Err(e) if e.starts_with("identity-tmpdir-ancestry:") => {
-            assert!(e.contains("is mode 0700"), "{e}");
+            // The first closed directory from the root is named: the private
+            // one, unless the box closes something above it (a home at 0750).
+            let tmpdir = std::fs::canonicalize(std::env::var_os("TMPDIR").unwrap()).unwrap();
+            let mut above: Vec<&Path> = tmpdir.ancestors().collect();
+            above.reverse();
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+            let closed = above.into_iter().find(|p| mode(p) & 0o001 == 0).unwrap();
+            let mode = mode(closed);
+            assert!(e.contains(&format!("{closed:?} is mode {mode:04o}")), "{e}");
+            assert!(tmpdir.parent().unwrap().starts_with(closed), "{closed:?}");
         }
         Err(e) => {
             eprintln!("SKIP identity TMPDIR: {e}");

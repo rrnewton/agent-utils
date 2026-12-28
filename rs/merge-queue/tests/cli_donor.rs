@@ -9,7 +9,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use support::{git, write_job, Fixture};
+use support::{bin, git, write_job, Fixture};
 
 const IDENTITY: [(&str, &str); 7] = [
     ("GIT_AUTHOR_NAME", "Dev"),
@@ -21,10 +21,6 @@ const IDENTITY: [(&str, &str); 7] = [
     // Marks a test run (see support/mod.rs).
     ("TESTTMP", "1"),
 ];
-
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_merge-queue")
-}
 
 fn command(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut command = Command::new(bin());
