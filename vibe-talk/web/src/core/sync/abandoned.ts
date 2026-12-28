@@ -97,7 +97,11 @@ export interface AbandonedReads {
    * attempt now out was sent, and a hold already standing is drawn again from there,
    * since the old one would run out while the replacement may still be running at the
    * server. A read nobody has given up on yet, and one live news kept unheld, need
-   * nothing beyond the date: the hold a later timeout sets reads it then.
+   * nothing beyond the date: the hold a later timeout sets reads it then. News that
+   * arrived after the page gave the read up counts the same way (`#3469` review),
+   * because that news lifted the hold and the service is plainly answering. The read's
+   * own count decides it rather than whether a hold still stands in the map, since a
+   * hold can simply run out, and that's exactly when the replacement needs one.
    *
    * The read's number deliberately doesn't move. The replacement counts in the order
    * as the newer timeline read it is, so this read no longer stands and its late answer
@@ -162,6 +166,13 @@ export function createAbandonedReads(deps: AbandonedReadsDependencies): Abandone
     askedAgain(read, sentAt) {
       read.sentAt = sentAt;
       if (!heldBy.has(read) || heldBy.get(read) === null) return;
+      // The object here outlives the hold it names: `noteLiveEvent` lifts the channel's
+      // holds without telling the read. Ask what `abandon` asks, and record the answer
+      // the same way, so null keeps one meaning.
+      if (live.news(read.channel) !== read.news) {
+        heldBy.set(read, null);
+        return;
+      }
       heldBy.set(read, holdView(read.key, read.channel, sentAt));
     },
   };

@@ -155,6 +155,7 @@ test("`#3469 system-messages-page`: the flagged routes are matched whole, and an
 function systemClient(script, state) {
   const { createApi } = SERVER_API;
   const seen = [];
+  let refusals = 0;
   const api = createApi({
     http: { fetch: async (path, init) => {
       seen.push({ path, method: init.method });
@@ -167,9 +168,9 @@ function systemClient(script, state) {
     } },
     clock: { setTimeout: () => ({}), clearTimeout: () => {} },
     cancellation: { create: () => null },
-  }, { token: () => "tok", readRefused: () => {},
+  }, { token: () => "tok", readRefused: () => { refusals += 1; },
     ...(state === null ? {} : { systemReads: () => ({ ...state }) }) });
-  return { api, seen };
+  return { api, seen, refusals: () => refusals };
 }
 const ok = (body) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
 const refused = () => ({ ok: false, status: 502,
@@ -253,7 +254,7 @@ test("`#3469 system-messages-page`: an answer from the other state is discarded,
 });
 
 test("`#3469 system-messages-page`: a caller that aborted keeps what stopping gave it", async () => {
-  // The one exception to the discard. A preempted read asked to stop, and re-issuing it
+  // One exception to the discard. A preempted read asked to stop, and re-issuing it
   // would resurrect work the page has already replaced.
   const state = { shown: true, epoch: 0 };
   const signal = { aborted: false };
@@ -273,6 +274,28 @@ test("`#3469 system-messages-page`: a caller that aborted keeps what stopping ga
     (error) => error.name === "AbortError",
     "an aborted read didn't leave quietly as an abort");
   assert.equal(failed.seen.length, 1);
+});
+
+test("`#3469` review: a stale refusal isn't asked again, whatever the connection does next", async () => {
+  // A 401 or a 403 describes the credential, not the toggle state. Asking again let a
+  // dropped connection answer in its place, and the rows a revoked token read then stood
+  // on screen labelled offline. Ordinary failures still go again; that's the test above.
+  for (const status of [401, 403]) {
+    const state = { shown: true, epoch: 0 };
+    const client = systemClient([
+      { response: { ok: false, status,
+          text: async () => JSON.stringify({ error: "unauthorized", detail: "the token is gone" }) },
+        flip: { shown: false, epoch: 1 } },
+      { throws: true },
+    ], state);
+    const error = await client.api.request("/api/v1/channels/c/timeline?view=flat")
+      .then(() => null, (failure) => failure);
+    assert.equal(error?.refused, true, `a stale ${status} came back as something else`);
+    assert.equal(error.status, status);
+    assert.notEqual(error.network, true, "the dropped connection answered for the refusal");
+    assert.equal(client.seen.length, 1, `a stale ${status} was asked again`);
+    assert.equal(client.refusals(), 1, "the page wasn't told the credential was refused");
+  }
 });
 
 /**

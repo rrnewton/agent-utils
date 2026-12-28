@@ -8,7 +8,7 @@
 // the legacy script opens the section.
 
 import type { ClockPort } from "../../ports/index.ts";
-import { readEventStream } from "./events.ts";
+import { letGoOfStreamBody, readEventStream } from "./events.ts";
 import type { ByteReader, EventFrame, TextChunkDecoder } from "./events.ts";
 import { LIVE_RETRY_MS, createStreamGeneration } from "./streams.ts";
 
@@ -154,8 +154,12 @@ export function createChannelFollow(deps: ChannelFollowDependencies): ChannelFol
     // this one set `liveAttached` and the resumed flag and noted an attach for a
     // generation nobody follows, which left Settings and the replay ledger answering
     // for the old stream until its first chunk happened to arrive. A refusal that
-    // arrives this late isn't this generation's to report either.
-    if (generation !== liveGeneration.current()) return;
+    // arrives this late isn't this generation's to report either. Its body goes with
+    // it, refused or not: nothing else holds this connection.
+    if (generation !== liveGeneration.current()) {
+      letGoOfStreamBody(response.body);
+      return;
+    }
     if (!response.ok) {
       throw new Error(`the live stream was refused (HTTP ${response.status})`);
     }

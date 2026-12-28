@@ -362,8 +362,10 @@ test("`#3469 system-messages-page`: a stream's generation is asked for every fra
     fx.follow.start("42");
     assert.equal(fx.waiting.length, 2, "fixture: the replacement didn't open");
     const stale = fx.body(["id: 9\ndata: weekly\n\n"]);
-    fx.waiting[0](answer === "body" ? stale.response : { ok: false, status: 503, body: null });
+    fx.waiting[0](answer === "body" ? stale.response : { ...stale.response, ok: false, status: 503 });
     await settle();
+    assert.equal(stale.cancelled(), 1,
+      `an overtaken ${answer} kept its held-open connection for the life of the page`);
     assert.equal(fx.follow.attached(), false,
       `an overtaken ${answer} reported the replacement attached`);
     assert.equal(fx.follow.resumed(), false, `an overtaken ${answer} kept its resumed flag`);
@@ -718,7 +720,11 @@ test("`#624 voice-page-modularity`: the stream of every channel attaches, resume
   assert.equal(opened.length, 5, "a server that said 404 was asked again");
   assert.deepStrictEqual(aborted, [3, 5], "a start did not let the last attach go first");
   // Where the browser has no way to let an attach go, it is asked for without one, and stopping is quiet.
+  // The open still on the wire then carries the whole weight (`#3469` review): nothing
+  // aborted it, so its body is what has to be cancelled when it answers nobody's call.
   const plain = [];
+  let plainRespond;
+  let plainCancelled = 0;
   const bare = createWatchAll({
     clock,
     token: () => "t0k",
@@ -726,7 +732,7 @@ test("`#624 voice-page-modularity`: the stream of every channel attaches, resume
     abortable: () => null,
     open: (path, headers, abort) => {
       plain.push(abort);
-      return new Promise(() => {});
+      return new Promise((resolve) => { plainRespond = resolve; });
     },
     decoder: () => ({ decode: () => "" }),
     frame: () => undefined,
@@ -737,6 +743,12 @@ test("`#624 voice-page-modularity`: the stream of every channel attaches, resume
   bare.start();
   bare.stop();
   assert.deepStrictEqual(plain, [null]);
+  plainRespond({ ok: true, status: 200, body: { getReader: () => ({
+    read: async () => new Promise(() => {}),
+    cancel: () => { plainCancelled += 1; },
+  }) } });
+  await settle();
+  assert.equal(plainCancelled, 1, "a stream nobody follows kept its connection open");
 });
 
 test("`#624 voice-page-modularity`: a timeline read is counted as it is sent and joins its deltas oldest-first, from the module alone", async () => {
@@ -1080,4 +1092,51 @@ test("`#3469` review: a re-issue redraws an abandoned read's hold and doesn't mo
   reads.askedAgain(answering, 320_000);
   assert.deepStrictEqual([answering.sentAt, answering.number, pollHeld()],
     [320_000, 12, false], "a re-issue held a view live news had left unheld");
+
+  // News after the page gave the read up (`#3469` review). That news
+  // lifted the hold, through the same path the stream handler takes,
+  // and the object the read carries outlived it — so a re-issue used
+  // to draw the hold again over a service plainly answering.
+  now = 400_000;
+  page.asked = 14;
+  const lifted = read();
+  reads.abandon(new Promise(() => {}), lifted, () => {});
+  assert.equal(pollHeld(), true);
+  reads.noteLiveEvent("c", false);
+  assert.equal(pollHeld(), false, "fixture: the news didn't lift the hold");
+  page.asked = 15;
+  reads.askedAgain(lifted, 420_000);
+  assert.deepStrictEqual([lifted.sentAt, lifted.number, pollHeld()], [420_000, 14, false],
+    "a re-issue redrew a hold live news had lifted");
+  reads.askedAgain(lifted, 430_000);
+  assert.equal(pollHeld(), false, "a second re-issue revived the lifted hold");
+
+  // A replay tail is old news, so its hold stands and redraws.
+  now = 500_000;
+  page.asked = 16;
+  const tail = read();
+  const tailAnswer = deferred();
+  reads.abandon(tailAnswer.promise, tail, () => {});
+  reads.noteLiveEvent("c", true);
+  assert.equal(pollHeld(), true, "replayed news lifted a hold");
+  page.asked = 17;
+  reads.askedAgain(tail, 520_000);
+  now = 500_000 + SERVER_READ_BOUND_MS;
+  assert.equal(pollHeld(), true, "the replay tail's hold wasn't drawn again");
+  tailAnswer.resolve("tail page");
+  await settle();
+  assert.equal(pollHeld(), false);
+
+  // A hold that simply ran out, with no news behind it, redraws too.
+  // That's the case a map-presence check would get wrong, and it's
+  // exactly when the replacement needs a hold of its own.
+  now = 700_000;
+  page.asked = 18;
+  const ranOut = read();
+  reads.abandon(new Promise(() => {}), ranOut, () => {});
+  now = 700_000 + SERVER_READ_BOUND_MS;
+  assert.equal(pollHeld(), false, "fixture: the hold hadn't run out");
+  page.asked = 19;
+  reads.askedAgain(ranOut, now);
+  assert.equal(pollHeld(), true, "a hold that ran out left the replacement unheld");
 });

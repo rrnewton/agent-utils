@@ -126,7 +126,12 @@ export interface ApiPorts {
 export interface ApiDependencies {
   /** The bearer token to send. */
   token(): string;
-  /** The server refused this token, or a read with it: the device's copy of what it read ends. */
+  /**
+   * The server refused this token, or a read with it: the device's copy of what it read
+   * ends, and the rows it read go with it (`#3469` review). Central, because the caller
+   * that would clear them may already have been told to ignore its own failure — a read
+   * the toggle overtook reports nothing, and a read the page gave up on never did.
+   */
   readRefused(): void;
   /** A decoded request of `type` is about to be sent. */
   asking(type: keyof Contract): void;
@@ -191,7 +196,11 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
    * the answer is discarded — a failure as much as a success, since a failure from the other
    * state says nothing about this one — and the same request goes again under the epoch now
    * standing, for as long as the reader keeps moving the toggle. A caller that aborted is
-   * the one exception: it asked to stop, and it gets what stopping gave it.
+   * one exception: it asked to stop, and it gets what stopping gave it. A refusal is the
+   * other (`#3469` review). A 401 or a 403 describes the credential rather than the toggle
+   * state, so the epoch has nothing to say about it, and asking again only lets a dropped
+   * connection answer in its place — which is how rows a revoked token read stayed on
+   * screen labelled offline.
    *
    * Central on purpose. The page builds these paths in a dozen places, and a helper each
    * caller had to remember is a helper one of them would forget; the epoch would have
@@ -233,7 +242,7 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
         const payload = await (bound ? bound.attempt(reissued, attempt) : attempt());
         if (!stale()) return payload;
       } catch (error) {
-        if (!stale()) throw error;
+        if (!stale() || (error as ApiRequestError).refused) throw error;
       }
       reissued = true;
     }
@@ -308,7 +317,8 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
       // screen for those would be a lie about which thing is broken.
       error.refused = response.status === 401 || response.status === 403;
       // A token the server no longer accepts, or a read it refuses, ends this device's copy of
-      // what that token read. A 403 on a WRITE is narrower — a read-only channel — and is not this.
+      // what that token read, the screen included. A 403 on a WRITE is narrower — a read-only
+      // channel — and is not this.
       if (response.status === 401 || (response.status === 403 && init.method === "GET")) {
         deps.readRefused();
       }

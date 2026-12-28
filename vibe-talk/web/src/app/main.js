@@ -399,7 +399,14 @@ const connectivity = createConnectivity();
  */
 let systemEpoch = 0;
 const serverAccess = createServerAccess({
-  readRefused: () => messageCache.dropMessageCache(),
+  // `#3469` review: the whole credential's read goes, not only the device cache.
+  // The caller that used to clear the screen may have been overtaken by the toggle,
+  // and an overtaken read reports no failure at all, so a revoked token followed by
+  // a dropped connection left its rows standing as offline. `forgetMessages` also
+  // ends `freshAt`, which is why the reset's later network error can't mark
+  // anything offline. It's made far below; a request only answers after this
+  // module has finished, so the closure resolves it then.
+  readRefused: () => forgetMessages(),
   noteAsked: () => readOrder.noteAsked(),
   chatServiceOf: (channel) => chatServiceOf(channel),
   noteReachable: () => connectivity.noteOnline(),

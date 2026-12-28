@@ -173,8 +173,9 @@ export interface ThreadList {
   /**
    * Forget everything the list was read into (`#3469`): each channel's throttle, the walk's
    * cursor and every channel's picker pages. Only the reader's Pinned choice survives, since
-   * that's theirs and not the server's answer. The thread-pin records stay too — that route
-   * excludes system traffic always, so they didn't change.
+   * that's theirs and not the server's answer, and a Pinned filter standing open is read
+   * again from its first page rather than left saying there are none. The thread-pin records
+   * stay too — that route excludes system traffic always, so they didn't change.
    */
   forgetReadState(): void;
 }
@@ -529,13 +530,23 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     }
   }
 
+  /**
+   * Read `state`'s pinned page again while the filter stands open, which is the one
+   * surface a forgotten page strands: a closed filter refetches when it reopens, and
+   * the unfiltered choices come from the store. `loadPinnedPage` marks the loading
+   * before its first wait, so the pane never flashes "No pinned threads" on the way.
+   */
+  function refetchOpenPinnedFilter(state: PickerState): void {
+    if (pickerFiltered(state) && pickerPopup && !pickerPopup.hidden) {
+      void loadPinnedPage(state, state.pagePinned);
+    }
+  }
+
   /** Forget the fetched pinned pages; refetch the kept page while the filter stands open. */
   function invalidatePinnedPages(): void {
     const state = pickerState();
     state.pinnedPages.clear();
-    if (pickerFiltered(state) && pickerPopup && !pickerPopup.hidden) {
-      void loadPinnedPage(state, state.pagePinned);
-    }
+    refetchOpenPinnedFilter(state);
   }
 
   /** Back: further back in the history — fill a short page first, then turn. */
@@ -1546,6 +1557,14 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
       pickerStates.set(channel, { pinnedOnly: state.pinnedOnly, pageAll: 1, pagePinned: 1,
         pinnedPages: new Map(), pinnedById: new Map(), pinnedTotal: null, loading: "", failure: "" });
     }
+    // `#3469` review: a synced toggle can move while the Pinned popup stands open —
+    // the reader's own can't, since reaching Settings closes it — and nothing else
+    // would read this channel's filter again until they reopened it. Page 1, not the
+    // kept page, because the loop just reset it: a toggle asks a new question, where
+    // a pin changing doesn't. Looked up rather than made, so a toggle with no channel
+    // selected invents no state for "".
+    const open = pickerStates.get(String(deps.selectedChannelId()));
+    if (open) refetchOpenPinnedFilter(open);
   }
 
   function olderThreadsFailure(): string {

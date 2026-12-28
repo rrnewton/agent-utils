@@ -21,6 +21,27 @@ export interface TextChunkDecoder {
 }
 
 /**
+ * Let go of a stream response nobody is going to read (`#3469` review).
+ *
+ * A stream that's already being read gets cancelled by {@link readEventStream} at its
+ * next chunk, but an open still on the wire when a toggle or a channel change starts
+ * the replacement has no reader yet, and the channel stream's fetch carries no abort
+ * signal. The connection is held open by design — it's a stream — so returning without
+ * this leaves it there for the life of the page, one of a phone's few connections to
+ * this server. Cancelling through the reader cancels the body under it, and it isn't
+ * awaited for the reason the loop gives: a reader that won't cancel must not keep
+ * anything alive.
+ */
+export function letGoOfStreamBody(body: { getReader?(): ByteReader } | null): void {
+  try {
+    const reader = body && typeof body.getReader === "function" ? body.getReader() : null;
+    if (reader && typeof reader.cancel === "function") {
+      Promise.resolve(reader.cancel()).catch(() => {});
+    }
+  } catch (_error) { /* nothing to let go of */ }
+}
+
+/**
  * Hand each Server-Sent Event of `reader` to `onFrame` until the response ends, or `current()` says
  * the stream it belongs to was stopped. Answers `reset` when a frame's handler said the server reset
  * the stream, and `ended` otherwise.

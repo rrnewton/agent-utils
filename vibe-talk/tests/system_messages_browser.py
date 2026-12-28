@@ -24,8 +24,12 @@ Row counts follow the rows, as the server's do; unread never includes the
 thread in either state, which is the count claim that matters.
 
 An older server gets its own context: route interception fetches the real
-client-config and drops `system_messages_supported` alone, so every other
-byte is the server's. The kept choice is on by then, and the switch still
+client-config and drops `system_messages_supported`, so every other byte
+is the server's. A live page gets one too, since the rest of the walk says
+delivery is off and a stream's replay would move the unread it judges;
+ingest gives that page a real stream, and hiding there is judged by route
+beside its reset read, because the pins and the replacement stream go out
+synchronously and only then does the reset queue behind them. The kept choice is on by then, and the switch still
 stands disabled and unticked, saying why beside it, sending no flagged read
 and leaving the choice on the server for a server that can act on it. The
 rows aren't judged there, because this server still filters what an older
@@ -37,8 +41,10 @@ thread in All — eight stills, every state asserted, and the chip checked
 inside the viewport, before its shutter. The keyboard and Discuss halves of
 R16 aren't taken: the switch is a checkbox in Settings and the thread is a
 channel row, so neither a keyboard nor the Discuss half-pane changes the
-surface being judged, and Discuss excludes system traffic always in any
-case. BUILD.txt names the assets the live shell served and refuses to name a
+surface being judged. Discuss is a named residual rather than a claim:
+it excludes system traffic always, but its covers line now counts what
+it left out, and no still here shows that line. BUILD.txt names the
+assets the live shell served and refuses to name a
 commit for a `--binary` from elsewhere (`reader_bar_browser.py`).
 
 Condition waits only, with `browser_waits.hot_host_timeouts` on every
@@ -92,6 +98,11 @@ class Server:
         (work / "vibe-talk.toml").write_text(
             f'[server]\nbind = "127.0.0.1:{port}"\n'
             '[discord]\nbot_token = "system-messages-bot-token-never-sent"\n'
+            # Live delivery on, through ingest rather than a poller (`#3469`
+            # review). Without it the page attaches no stream at all, so the
+            # walk couldn't judge the replacement a toggle starts, and a
+            # poller's own reads move the unread state this walk judges.
+            '[ingest]\ntoken = "system-messages-ingest-token-0000"\n'
             f'[auth]\nread_token = "{READ_TOKEN}"\nwrite_token = "{WRITE_TOKEN}"\n'
             f'[[channels]]\nid = "{CHANNEL}"\nlabel = "lead team"\nwritable = true\n'
             f'[storage]\npath = "{work}/store.sqlite3"\n'
@@ -274,7 +285,7 @@ def until(page: Page, script: str, why: str) -> None:
 
 def new_page(browser: Browser, width: int, height: int, touch: bool,
              scheme: Literal["light", "dark", "no-preference"] = "no-preference",
-             older: bool = False) -> tuple[Page, list[str], list[str]]:
+             older: bool = False, live: bool = False) -> tuple[Page, list[str], list[str]]:
     ctx = browser.new_context(viewport={"width": width, "height": height},
                               has_touch=touch, is_mobile=touch, color_scheme=scheme,
                               device_scale_factor=2.625 if touch else 1)
@@ -289,9 +300,16 @@ def new_page(browser: Browser, width: int, height: int, touch: bool,
 
     page.on("request", record)
     page.on("pageerror", lambda error: errors.append(str(error)))
-    if older:
-        def without_capability(route: Route) -> None:
-            """The real config with one field dropped, as an older server sends it."""
+    if older or not live:
+        def adjusted_config(route: Route) -> None:
+            """The real config with fields dropped or quieted, every other byte the server's.
+
+            An older server doesn't name the capability. The rest of the walk
+            says live delivery is off, as this server said before ingest gave
+            the stream page one to attach: a stream's replay folds the seeded
+            reply in and moves the unread state the walk judges, so the
+            replacement gets a page of its own rather than a weaker walk.
+            """
             response = route.fetch()
             try:
                 body: object = response.json()
@@ -299,12 +317,18 @@ def new_page(browser: Browser, width: int, height: int, touch: bool,
                 route.fulfill(response=response)
                 return
             if isinstance(body, dict):
-                body.pop("system_messages_supported", None)
+                if older:
+                    body.pop("system_messages_supported", None)
+                if not live:
+                    body["live_delivery"] = "off"
+                    for provider in body.get("providers") or []:
+                        if isinstance(provider, dict):
+                            provider["live_delivery"] = "off"
                 route.fulfill(response=response, json=body)
             else:
                 route.fulfill(response=response)
 
-        page.route("**/api/v1/client-config", without_capability)
+        page.route("**/api/v1/client-config", adjusted_config)
     page.add_init_script(
         f"try {{ localStorage.setItem('vibe-talk.token', {json.dumps(WRITE_TOKEN)});"
         " localStorage.setItem('vibe-talk.welcome.dismissed', '1'); } catch (e) {}")
@@ -432,6 +456,43 @@ def timeline_reads(requests: list[str]) -> list[str]:
     return [request for request in requests if "/timeline?" in request]
 
 
+def check_hiding_asked_nothing(sent: list[str], *, stream: bool) -> None:
+    """Nothing the toggle sent asked for system traffic, in either half of it.
+
+    Judged around the hiding's own reset read, not from a snapshot taken
+    before the switch moved (`#3469` review). The channel polls every 45
+    seconds, a hot host's walk crosses that easily, and a poll that fired
+    while the switch still stood on asked flagged quite rightly; a
+    stream-reset read carries the same reason, but this walk creates no
+    replay gap for one. The toggle's own requests don't all stand behind
+    the reset, though, which is what an earlier version of this check
+    claimed. The page reads the pins and starts the replacement stream
+    synchronously, and only then queues the reset behind any poll already
+    out, so two of the requests most worth checking stand before it.
+    They're judged by route instead. Playwright records requests as they
+    go out and the client applies the flag when it issues a read, so
+    anything flagged rightly before the toggle stands earlier, and the
+    last of each before the reset is the toggle's own, or a reconnect
+    carrying the flag it captured at start. Naming the channel keeps the
+    watch-all stream out, and the trailing group is what separates the
+    pins from the thread pins and the pinned threads. Only the live page
+    has a stream to judge; the rest of the walk says delivery is off.
+    """
+    reset = next((at for at, r in enumerate(sent)
+                  if "/timeline?" in r and "reason=reset" in r), None)
+    check(reset is not None, f"hiding sent no reset read: {sent}")
+    before = sent[:cast(int, reset)]
+    if stream:
+        streams = [r for r in before if f"/api/v1/channels/{CHANNEL}/stream" in r]
+        check(bool(streams) and "include_system" not in streams[-1],
+              f"hiding started no unflagged replacement stream: {sent}")
+    pins = [r for r in before if re.search(rf"/api/v1/channels/{CHANNEL}/pins(\?|$)", r)]
+    check(bool(pins) and "include_system" not in pins[-1],
+          f"hiding read no unflagged pins: {sent}")
+    check(not [r for r in sent[cast(int, reset):] if "include_system" in r],
+          f"hiding still asked for system traffic: {sent[cast(int, reset):]}")
+
+
 def walk(browser: Browser, server: Server) -> None:
     page, requests, errors = new_page(browser, 412, 915, touch=True)
     ids = server.ids
@@ -451,7 +512,10 @@ def walk(browser: Browser, server: Server) -> None:
           and f"thread:{REAL}" in [value for value, _ in options],
           f"the picker offers {options}")
     hidden_count = summary_count(page)
-    check(row_of(page, ids["question"])["unreadReplies"] == "1",
+    # The stream attaches beside the first read, so the thread's unread
+    # can land a moment after its rows; wait on the condition itself.
+    until(page, f"() => document.querySelector('#discord-log > li[data-id={json.dumps(ids['question'])}]')"
+                "?.getAttribute('data-unread-replies') === '1'",
           "fixture: the ordinary thread doesn't owe its reply")
 
     # A Done row first, so undimmed is judged against a row that really dims
@@ -551,18 +615,7 @@ def walk(browser: Browser, server: Server) -> None:
           + f" && document.getElementById('channel-summary').innerText"
             f".includes({json.dumps(f'{hidden_count} MESSAGES')})",
           "hiding left the thread standing, or its count behind")
-    # Judged from the hiding's own reset read, not from the snapshot above
-    # (`#3469` review): the channel polls every 45 seconds, a hot host's walk
-    # crosses that easily, and a poll that fired while the switch still stood
-    # on asked flagged quite rightly. It went out before the toggle, so it
-    # stands before the reset the toggle queued behind it; everything from
-    # the reset on — that read, the stream, the pins, any later poll — belongs
-    # to the hidden state and may not ask.
-    sent = requests[reads:]
-    reset = next((at for at, r in enumerate(sent) if "reason=reset" in r), None)
-    check(reset is not None, f"hiding sent no reset read: {sent}")
-    check(not [r for r in sent[cast(int, reset):] if "include_system" in r],
-          f"hiding still asked for system traffic: {sent[cast(int, reset):]}")
+    check_hiding_asked_nothing(requests[reads:], stream=False)
     check(not [row for row in rows(page) if row["system"] == "true"],
           "hiding left a system row in Main")
     served_until(lambda: server.setting() == "0", "the hiding to reach the server")
@@ -601,6 +654,37 @@ def walk(browser: Browser, server: Server) -> None:
     older.context.close()
     check(server.setting() == "1",
           f"the older server's page overwrote the kept choice: {server.setting()!r}")
+
+    # The replacement stream, on a page of its own (`#3469` review). This
+    # server had no live delivery at all, so the walk above couldn't check
+    # a stream it never attached, and a regression that flagged the
+    # replacement would have passed it whole. Ingest gives this page a real
+    # one. Its unread state isn't judged here, because the replay folds the
+    # seeded reply in; the rows and the requests are the point.
+    live, live_requests, live_errors = new_page(browser, 412, 915, touch=True, live=True)
+    open_view(live, server, "main", main_standing(server, weekly=True),
+              "the live page did not open on the shown thread")
+    streams = [r for r in live_requests if f"/api/v1/channels/{CHANNEL}/stream" in r]
+    check(bool(streams) and "include_system=true" in streams[-1],
+          f"the live page attached no flagged stream: {live_requests}")
+    switch = open_messages(live)
+    check(switch["checked"] is True, f"the live page didn't hear the kept choice: {switch}")
+    reads = len(live_requests)
+    move_switch(live, False)
+    until(live, main_standing(server, weekly=False), "hiding left the thread on the live page")
+    check_hiding_asked_nothing(live_requests[reads:], stream=True)
+    served_until(lambda: server.setting() == "0", "the live hiding to reach the server")
+    open_messages(live)
+    reads = len(live_requests)
+    move_switch(live, True)
+    until(live, main_standing(server, weekly=True), "the live page didn't show the thread again")
+    streams = [r for r in live_requests[reads:]
+               if f"/api/v1/channels/{CHANNEL}/stream" in r]
+    check(bool(streams) and "include_system=true" in streams[-1],
+          f"showing started no flagged replacement stream: {live_requests[reads:]}")
+    served_until(lambda: server.setting() == "1", "the live showing to reach the server")
+    check_clean(live, live_errors, "the live page")
+    live.context.close()
     print("page: the thread hidden by default with no flagged read, shown from Messages "
           "where it stands in Main, All and the list — System, undimmed, no Done and no "
           "unread beside a thread owing one — hidden whole, refetched, and an older "

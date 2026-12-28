@@ -8,7 +8,8 @@ import assert from "node:assert/strict";
 
 import { CHANNEL, CSS_CODE, HTML_CODE, OWN, atBottomOf, atTheHead, cardRow, cycleView, deliver,
   doneButton, forwardTimeline, headerCard, inReadingMode, json, longMessage, manyThreads,
-  messageCacheStatus, message, newPage, openPicker, pickThread, pinnedIds, pickerRows, pollOnce,
+  messageCacheStatus, message, newPage, openPicker, pickThread, pinnedIds, pickerNote,
+  pickerPinnedToggle, pickerPopup, pickerRowIds, pickerRows, pollOnce,
   press, pressHere, readAloudMessages, readModeTo, relayed, reloadWith, reopenedChannel,
   replyAndSend, rowWithId, savedCache, search, selectedId, setReadNew, showDiscord, showPinned,
   sourceConstant, shownIds, signIn, speakRelay, sseMessage, sseSettings, startTalking, tallChannel,
@@ -282,6 +283,104 @@ test("`#3469 system-messages-page`: a late answer frozen before the toggle doesn
   assert.deepStrictEqual(showing.page.timelineCalls.slice(sent).map((path) =>
     path.replace(/^.*reason=/, "")),
     ["poll", "poll&include_system=true", "reset&include_system=true"]);
+});
+
+test("`#3469` review: a revoked token takes its rows with it, even when the toggle overtook the poll and the connection then drops", async () => {
+  // The epoch loop alone can't fix this. The poll the toggle overtook reports no failure
+  // at all, so nothing downstream was ever going to clear the screen, and the reset's
+  // dropped connection labelled the revoked token's rows offline. The refusal ends the
+  // credential's read centrally instead, cache and screen together.
+  const { page } = await shownPage();
+  await page.settle();
+  assert.ok(savedCache(page), "fixture: the device cache holds nothing to drop");
+  let release;
+  let first = true;
+  page.timeline = () => {
+    if (first) {
+      first = false;
+      return new Promise((resolve) => { release = resolve; });
+    }
+    throw new TypeError("Failed to fetch");
+  };
+  const before = page.timelineCalls.length;
+  await pollOnce(page);
+  assert.match(page.timelineCalls.at(-1), /reason=poll&include_system=true$/,
+    "fixture: the held poll didn't go out flagged");
+  await page.el("show-system-messages").setChecked(false);
+  await page.settle();
+  release(json(401, { error: "unauthorized", detail: "the token is gone" }));
+  await page.settle();
+  await page.settle();
+  await page.settle();
+  assert.deepStrictEqual(shownIds(page), [],
+    "rows a revoked token read stood on screen after the connection dropped");
+  assert.equal(savedCache(page), null, "the device cache kept what the token read");
+  assert.notEqual(page.el("channel-freshness").getAttribute("data-state"), "offline",
+    "the reset's dropped connection called the cleared screen offline");
+  assert.deepStrictEqual(page.timelineCalls.slice(before).map((path) =>
+    path.replace(/^.*reason=/, "")), ["poll&include_system=true", "reset"],
+    "the refused poll was asked again before the reset");
+});
+
+test("`#3469` review: a synced toggle reads an open Pinned filter again, and a closed one still waits", async () => {
+  // The reader's own toggle can't strand this popup, since reaching Settings closes it.
+  // Another device's can: every picker state was replaced and none refetched, so the
+  // filter said "No pinned threads" until the reader reopened it. An ordinary pin beside
+  // the weekly one is what tells a correct empty filter from a stranded one.
+  const data = weeklyData();
+  const real = { id: "spaces/A/threads/real", root_message_id: "9106", is_root: true,
+    reply_count: 1, reply_count_exact: true };
+  data.messages.push(
+    message({ id: "9106", content: "a real question", thread: real }),
+    message({ id: "9107", content: "a held answer", thread: { ...real, is_root: false } }));
+  data.threads.push({ id: real.id, root: data.messages.at(-2), title: "A real question",
+    reply_count: 1, reply_count_exact: true, updated_at: data.messages.at(-1).timestamp });
+  const { page } = await systemPage(data, new Map(), (p) => {
+    p.clientSettingsSupported = true;
+    p.threadPinRecords.set(WEEKLY, { pinned: true, updated_ms: p.clock() - 3600000 });
+    p.threadPinRecords.set(real.id, { pinned: true, updated_ms: p.clock() - 3600000 });
+  });
+  await page.settle();
+  await openPicker(page);
+  await pickerPinnedToggle(page).click();
+  await page.settle();
+  assert.deepStrictEqual(pickerRowIds(page), [real.id],
+    "fixture: the open filter doesn't stand on the ordinary thread alone");
+
+  const synced = async (value, at) => {
+    await deliver(page, page.stream(),
+      sseSettings([{ key: KEY, value, updated_ms: at }]));
+    await page.settle();
+    await page.settle();
+  };
+  let calls = page.pinnedThreadsCalls.length;
+  await synced("1", 1800000000000);
+  assert.equal(pickerPopup(page).hidden, false, "the synced toggle closed the popup");
+  assert.deepStrictEqual(pickerRowIds(page), [WEEKLY, real.id],
+    "the open filter didn't read the weekly thread in");
+  assert.equal(pickerNote(page), "", "the filter still says there are no pinned threads");
+  assert.equal(page.pinnedThreadsCalls.length, calls + 1,
+    `showing read the pinned route ${page.pinnedThreadsCalls.length - calls} times`);
+  assert.match(page.pinnedThreadsCalls.at(-1), /include_system=true/);
+
+  calls = page.pinnedThreadsCalls.length;
+  await synced(null, 1800000001000);
+  assert.deepStrictEqual(pickerRowIds(page), [real.id],
+    "hiding left the weekly thread in the open filter, or stranded it empty");
+  assert.equal(page.pinnedThreadsCalls.length, calls + 1);
+  assert.doesNotMatch(page.pinnedThreadsCalls.at(-1), /include_system/);
+
+  // Closed, it still waits to be asked: this fix is the open surface, not an eager refetch.
+  await page.el("thread-select").dispatch("pointerdown");
+  await page.settle();
+  assert.equal(pickerPopup(page).hidden, true, "fixture: the popup didn't close");
+  calls = page.pinnedThreadsCalls.length;
+  await synced("1", 1800000002000);
+  assert.equal(page.pinnedThreadsCalls.length, calls, "a closed filter read itself again");
+  await openPicker(page);
+  await page.settle();
+  assert.equal(page.pinnedThreadsCalls.length, calls + 1, "reopening didn't read the filter");
+  assert.deepStrictEqual(pickerRowIds(page), [WEEKLY, real.id]);
 });
 
 /** A plain channel: the weekly root, threadless as an unanswered one is, among real messages. */

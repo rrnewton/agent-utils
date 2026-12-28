@@ -7,7 +7,7 @@
 // only a call, is told where the legacy script opens the section.
 
 import type { ClockPort } from "../../ports/index.ts";
-import { readEventStream } from "./events.ts";
+import { letGoOfStreamBody, readEventStream } from "./events.ts";
 import type { EventFrame, TextChunkDecoder } from "./events.ts";
 import type { StreamResponse } from "./follow.ts";
 import { LIVE_RETRY_MS, createStreamGeneration } from "./streams.ts";
@@ -125,7 +125,12 @@ export function createWatchAll<A extends Abortable>(deps: WatchAllDependencies<A
     // This stream draws nothing — it relays other channels' news into a call and nothing else —
     // so flagging it would only feed infrastructure to a call the reader never asked to hear it in.
     const response = await deps.open("/api/v1/live/stream", headers, abort);
-    if (generation !== watchAllGeneration.current()) return "ended";
+    // `stopWatchAll` usually aborts this attach, but a browser without one leaves the
+    // same held-open connection the channel stream did (`#3469` review).
+    if (generation !== watchAllGeneration.current()) {
+      letGoOfStreamBody(response.body);
+      return "ended";
+    }
     if (response.status === 404) {
       watchAllSupported = false;
       deps.unsupported();
