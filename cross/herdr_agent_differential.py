@@ -1860,6 +1860,10 @@ class Harness:
             fake_muse_runtime = root / "fake-muse-runtime"
             shutil.copyfile(sys.executable, fake_muse_runtime)
             fake_muse_runtime.chmod(0o700)
+            # A relocated interpreter finds its standard library from its own place, so its copy
+            # would exit at startup. This is how a virtual environment's copy finds it (#701).
+            home = os.path.dirname(os.path.realpath(sys.executable))
+            (root / "pyvenv.cfg").write_text(f"home = {home}\n", encoding="utf-8")
             # The interpreter copy runs this for `exec --list-models`,
             # so catalogue probing keeps the runtime's process identity.
             (root / "exec").write_text(

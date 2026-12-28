@@ -2161,6 +2161,12 @@ def test_the_fixture_herdr_runs_no_custom_program_from_outside_the_case(
         root = case.python_root
         (root / "linked-runtime").symlink_to("/nonexistent-cross-guard/runtime")
         fixture = str(root / "fake-herdr")
+        # The stand-in lives until its case ends, so its interpreter copy must be able to start.
+        starts = subprocess.run(
+            [str(root / "fake-muse-runtime"), "-c", "import os, time"], cwd=root,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=30,
+        )
+        assert starts.returncode == 0, starts.stderr
         launch = f"{program.replace('<ROOT>', str(root))} --custom-harness"
         goal_command = json.dumps([fixture, "pane", "run", "w1:p1", launch])
         assert herdr_agent.host_cli_refusal(
