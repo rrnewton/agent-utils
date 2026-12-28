@@ -430,8 +430,10 @@ impl Gate<'_> {
                 &format!("{sender}@{}", self.peer),
                 id,
                 &format!(
-                    "paced: machine {} used up its {} messages an hour; it keeps the rest and tries again",
-                    self.peer, self.policy.per_hour
+                    "paced: machine {} is over its limits ({} new messages an hour, {} hand-overs in 5 minutes); it keeps the rest and tries again",
+                    self.peer,
+                    self.policy.per_hour,
+                    self.policy.per_hour.saturating_mul(TRIES_PER_MESSAGE)
                 ),
                 now_ms,
             );

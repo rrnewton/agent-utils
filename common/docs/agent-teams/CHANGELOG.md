@@ -5,6 +5,14 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.9.3] - 2026-12-28
+
+### Fixed
+
+- The key line shown by the plan of `machine add` is the written one also when
+  the machine's home directory is a link; if they would differ, `add` stops.
+- The notice about a held-back machine names both limits, not only the hourly one.
+
 ## [0.9.2] - 2026-12-28
 
 ### Changed

@@ -501,3 +501,26 @@ fn the_record_is_private() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(world.mode(RECORD), 0o600);
 }
+
+/// The plan's line is the written one also where the home directory is a link.
+#[test]
+fn a_linked_home_directory_changes_nothing_about_the_key_line() {
+    let world = World::new();
+    let at = |name: &str| world.root.join(name);
+    std::fs::rename(at("cloud"), at("cloud-disk")).expect("rename");
+    std::os::unix::fs::symlink(at("cloud-disk"), at("cloud")).expect("link");
+    let (code, out) = world.add(&["--agent", "cl-a"]);
+    assert_eq!(code, 0, "{out}");
+    let shown = out
+        .lines()
+        .find_map(|line| line.trim().split_once("<public key made by --apply>"))
+        .expect("the plan shows the key line");
+    let (code, out) = world.add(&APPLY);
+    assert_eq!(code, 0, "{out}");
+    let keys = world.read(KEYS);
+    let written = keys.lines().last().expect("line");
+    assert!(
+        written.starts_with(shown.0) && written.ends_with(shown.1),
+        "{shown:?} {written}"
+    );
+}

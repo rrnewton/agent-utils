@@ -336,13 +336,14 @@ fn resolve_target(admin: &Admin<'_>) -> DataResult<Target> {
 
 /// What a look at the machine found; the look changes nothing there.
 struct Seen {
-    home_dir: String,
+    /// Where the program runs from, links resolved as the machine sees them.
+    program: String,
     program_sha256: String,
 }
 
 fn look(admin: &Admin<'_>, registry: &str) -> DataResult<Seen> {
     let script = format!(
-        "printf 'at-platform=%s\\n' \"$(uname -s)/$(uname -m)\"; printf 'at-home=%s\\n' \"$HOME\"; \
+        "printf 'at-platform=%s\\n' \"$(uname -s)/$(uname -m)\"; printf 'at-path=%s\\n' \"$(readlink -m \"$HOME/{PROGRAM}\")\"; \
          [ -d '{registry}' ] && echo at-registry=yes; \
          {{ command -v agentctl || ls \"$HOME/.local/bin/agentctl\"; }} >/dev/null 2>&1 && echo at-agentctl=yes; \
          printf 'at-program=%s\\n' \"$(sha256sum \"$HOME/{PROGRAM}\" 2>/dev/null | cut -d' ' -f1)\"; true"
@@ -382,12 +383,12 @@ fn look(admin: &Admin<'_>, registry: &str) -> DataResult<Seen> {
             "agentctl is not installed on the machine; without it nothing wakes an agent there",
         ));
     }
-    let home_dir = get("at-home");
-    if !plain_path(&home_dir) {
+    let program = get("at-path");
+    if !plain_path(&program) {
         return Err(stop("the machine's home directory has an unusual path"));
     }
     Ok(Seen {
-        home_dir,
+        program,
         program_sha256: get("at-program"),
     })
 }
@@ -714,6 +715,14 @@ fn side_join(
 ) -> DataResult<Value> {
     // Everything that can refuse comes before the first change.
     let program = std::env::current_exe()?.to_string_lossy().into_owned();
+    if request["program"]
+        .as_str()
+        .is_some_and(|shown| shown != program)
+    {
+        return Err(stop(format!(
+            "the program there runs from {program}, not from the path the plan showed"
+        )));
+    }
     let line = key_line(
         &program,
         home,
@@ -921,7 +930,7 @@ pub fn add(place: &Place, request: &Request, apply: bool) -> DataResult<i32> {
         ));
     }
     let seen = look(&admin, &request.registry)?;
-    let program = format!("{}/{PROGRAM}", seen.home_dir);
+    let program = seen.program;
     let own = std::env::current_exe()?;
     let own_bytes = std::fs::read(&own)?;
     let own_sha256 = crate::envelope::sha256_hex(&own_bytes);
@@ -1016,7 +1025,8 @@ pub fn add(place: &Place, request: &Request, apply: bool) -> DataResult<i32> {
         })?;
     }
     let side = json!({"name": name, "home": place.host, "team": request.team,
-        "registry": request.registry, "agent": agent, "public_key": public.trim()});
+        "registry": request.registry, "agent": agent, "public_key": public.trim(),
+        "program": program});
     ask_side(&admin, &program, "join", &side)
         .map_err(|e| stop(format!("the machine's side stopped: {e}")))?;
 
