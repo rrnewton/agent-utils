@@ -378,7 +378,7 @@ fn percent(part: u64, total: u64) -> Option<f64> {
 
 pub(crate) fn query(
     state: &Path,
-    jobs: &[Job],
+    jobs: &[crate::Record],
     now: u64,
     hours: u64,
     job_id: Option<&str>,

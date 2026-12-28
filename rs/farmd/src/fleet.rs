@@ -104,7 +104,7 @@ pub(crate) fn wants_gpu(job: &Job) -> bool {
 }
 
 fn survey(
-    jobs: &[Job],
+    jobs: &[crate::Record],
     workers: &[WorkerRecord],
     now: u64,
     online: impl Fn(&WorkerRecord) -> bool,
@@ -251,7 +251,7 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 
 /// The farm this instant: totals and every worker, online ones first.
 pub(crate) fn now_view(
-    jobs: &[Job],
+    jobs: &[crate::Record],
     workers: &[WorkerRecord],
     now: u64,
     online: impl Fn(&WorkerRecord) -> bool,
@@ -562,7 +562,7 @@ fn verdict(m: &MachineLine, now: u64) -> (&'static str, String) {
 
 /// One line per machine with a verdict: the page to look at every hour.
 pub(crate) fn summary(
-    jobs: &[Job],
+    jobs: &[crate::Record],
     workers: &[WorkerRecord],
     now: u64,
     fits: impl Fn(&WorkerRecord, &Job) -> bool,
@@ -594,7 +594,7 @@ pub(crate) fn summary(
 
 fn line(
     all: &[&WorkerRecord],
-    jobs: &[Job],
+    jobs: &[crate::Record],
     now: u64,
     fits: &impl Fn(&WorkerRecord, &Job) -> bool,
 ) -> MachineLine {
@@ -820,7 +820,7 @@ pub(crate) fn record_load(state: &Path, load: &Load) -> Result<(), String> {
 /// Take one load sample from the records as they stand.
 pub(crate) fn sample(
     state: &Path,
-    jobs: &[Job],
+    jobs: &[crate::Record],
     workers: &[WorkerRecord],
     now: u64,
     online: impl Fn(&WorkerRecord) -> bool,
@@ -982,7 +982,7 @@ impl Tally {
 /// time, and the newest jobs. `category` narrows all but the category list.
 pub(crate) fn jobs_view(
     state: &Path,
-    jobs: &[Job],
+    jobs: &[crate::Record],
     now: u64,
     hours: u64,
     category: Option<&str>,
@@ -1131,7 +1131,13 @@ mod tests {
         dir
     }
 
-    fn job(id: &str, state: &str, profile: &str, category: Option<&str>, ended_ago_ms: u64) -> Job {
+    fn job(
+        id: &str,
+        state: &str,
+        profile: &str,
+        category: Option<&str>,
+        ended_ago_ms: u64,
+    ) -> crate::Record {
         let end = NOW - ended_ago_ms;
         let attempts = if state == "queued" {
             json!([])
@@ -1259,7 +1265,7 @@ mod tests {
         named(&mut old, "play");
         let gone = worker("gone", None, NOW - 600_000);
         // `job` grants two CPUs on its worker; four such make eight.
-        let mut jobs: Vec<Job> = (0..4)
+        let mut jobs: Vec<crate::Record> = (0..4)
             .map(|i| job(&format!("job-00000{i}"), "running", "play", None, 0))
             .collect();
         for j in &mut jobs {
@@ -1481,8 +1487,8 @@ mod tests {
         assert_eq!(bare["recent"][0]["id"], "c");
 
         // Archive twice, as a crash between the two steps would.
-        archive(&state, &[&jobs[0], &jobs[1]]).unwrap();
-        archive(&state, &[&jobs[1]]).unwrap();
+        archive(&state, &[&*jobs[0], &*jobs[1]]).unwrap();
+        archive(&state, &[&*jobs[1]]).unwrap();
         let after = jobs_view(&state, &jobs[2..], NOW, 24, None).unwrap();
         assert_eq!(after["overall"], before["overall"]);
         assert_eq!(after["recent"], before["recent"]);
