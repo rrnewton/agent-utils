@@ -241,7 +241,7 @@ pub struct OciRunnerConfig {
     /// Allowed network modes (default `["none"]`; `"egress"` optional).
     #[serde(default = "oci_networks_default")]
     pub networks: Vec<String>,
-    /// Allowed digest-pinned image prefixes (e.g. `["localhost/deepscry-", "ghcr.io/deepscryai/"]`).
+    /// Allowed digest-pinned image prefixes (e.g. `["localhost/workload-", "ghcr.io/example-org/"]`).
     #[serde(default)]
     pub allowed_image_prefixes: Vec<String>,
     /// Allowed exact 64-hex SHA-256 image digests (e.g. signed OCI manifest digests).

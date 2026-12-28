@@ -1335,8 +1335,8 @@ mod tests {
         // 4. OCI image cache locality prefers workers/jobs with warm cached_oci_digests.
         let img_sha = "d".repeat(64);
         let other_sha = "e".repeat(64);
-        let warm_img = format!("ghcr.io/deepscryai/minimal-runtime@sha256:{img_sha}");
-        let cold_img = format!("ghcr.io/deepscryai/ci-toolchain@sha256:{other_sha}");
+        let warm_img = format!("ghcr.io/example-org/minimal-runtime@sha256:{img_sha}");
+        let cold_img = format!("ghcr.io/example-org/ci-toolchain@sha256:{other_sha}");
         let mut us_oci_warm = us_idle.clone();
         us_oci_warm.worker_id = "wgpc-oci-warm".into();
         us_oci_warm.cached_oci_digests.insert(img_sha);

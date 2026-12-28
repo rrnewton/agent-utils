@@ -1144,7 +1144,8 @@ mod tests {
         assert_eq!(resolved.tier, ResolutionTier::LocalCas);
         assert_eq!(resolved.bytes, payload.len() as u64);
         assert!(resolved.blob_key.starts_with("blobs/sha256/"));
-        assert!(!resolved.path.to_string_lossy().contains("deepscry"));
+        // The on-disk path is the store root plus the opaque key, and nothing else.
+        assert_eq!(resolved.path, root.join(&resolved.blob_key));
         assert_eq!(fs::read(&resolved.path).unwrap(), payload);
         let _ = fs::remove_dir_all(&root);
     }

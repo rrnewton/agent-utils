@@ -79,13 +79,16 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 #: between `y` and `F`: `\bDeepScry\b` misses `DeepScryFoo` entirely, and a name glued to a
 #: CamelCase suffix is exactly how one survived in a test fixture. Refusing only a LOWERCASE
 #: continuation keeps `hermitage` out while still catching a CamelCase or hyphenated compound,
-#: and the optional `s` keeps the plural.
+#: and the optional `s` keeps the plural. That guard belongs to the English word alone, though:
+#: no ordinary word starts with the coined name, and a registry organisation spelled as the
+#: name plus a lowercase suffix (`deepscryai/`) sat in image fixtures the shared guard waved
+#: through, so the coined name refuses every continuation.
 #:
 #: The case-fold is SCOPED to the name with `(?i:...)` instead of being a flag on the whole
 #: pattern. Under a global `re.IGNORECASE` the lookahead `[a-z]` also matches `A-Z`, which turns
 #: "not followed by a lowercase letter" into "not followed by a letter" and silently reinstates
 #: the CamelCase hole this trailing guard exists to close.
-FORBIDDEN = re.compile(r"\b(?i:DeepScry|Hermit)[sS]?(?![a-z])")
+FORBIDDEN = re.compile(r"\b(?i:DeepScry)|\b(?i:Hermit)[sS]?(?![a-z])")
 
 #: One company's internal tooling, in the forms that reached public text: its command-line client
 #: invoked by a dotted subcommand (`meta chat.thread tail`) or named by product (`the meta slack
@@ -565,6 +568,9 @@ def self_test() -> int:
     expect(not FORBIDDEN.search("hermitage"), "must not fire on an unrelated English word")
     expect(bool(FORBIDDEN.search("Hermits")), "must catch the plural")
     expect(bool(FORBIDDEN.search("deepscry-bot")), "must catch a name before a hyphen")
+    expect(bool(FORBIDDEN.search("ghcr.io/deepscryai/validate")), "must catch a lowercase suffix")
+    expect(bool(FORBIDDEN.search("deepscry2")), "must catch a digit suffix")
+    expect(not FORBIDDEN.search("hermitages"), "must not fire on an English plural")
 
     # The internal-tooling forms, and the ordinary uses of the same word that must pass.
     expect(_named("-- /opt/bin/meta chat.thread tail --id=1"), "must catch the CLI by subcommand")
@@ -761,7 +767,7 @@ def self_test() -> int:
     if failures:
         print(f"\n{len(failures)} self-test failure(s)", file=sys.stderr)
         return 1
-    print("check-client-names --self-test: PASSED (60 controls)")
+    print("check-client-names --self-test: PASSED (63 controls)")
     return 0
 
 

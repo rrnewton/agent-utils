@@ -9387,8 +9387,8 @@ mod tests {
 
         let digest_a = "a".repeat(64);
         let digest_b = "b".repeat(64);
-        let selfplay_img = format!("localhost/deepscry-selfplay@sha256:{digest_a}");
-        let ci_img = format!("ghcr.io/deepscryai/validate@sha256:{digest_b}");
+        let selfplay_img = format!("localhost/workload-selfplay@sha256:{digest_a}");
+        let ci_img = format!("ghcr.io/example-org/validate@sha256:{digest_b}");
         let untrusted_img = format!("docker.io/evil/miner@sha256:{}", "c".repeat(64));
 
         // Small 2-CPU / 2-GiB box with ZERO legacy profiles — only `oci_runner`.
@@ -9404,7 +9404,7 @@ mod tests {
                 "oci_runner": {
                     "classes": ["backfill", "ci"],
                     "networks": ["none"],
-                    "allowed_image_prefixes": ["localhost/deepscry-", "ghcr.io/deepscryai/"],
+                    "allowed_image_prefixes": ["localhost/workload-", "ghcr.io/example-org/"],
                     "allow_gpu": false
                 }
             })
@@ -9440,7 +9440,7 @@ mod tests {
                 "oci_runner": {
                     "classes": ["backfill", "ci", "batch"],
                     "networks": ["none"],
-                    "allowed_image_prefixes": ["localhost/deepscry-", "ghcr.io/deepscryai/"],
+                    "allowed_image_prefixes": ["localhost/workload-", "ghcr.io/example-org/"],
                     "allowed_digests": [digest_b.clone()],
                     "allow_gpu": true
                 }
@@ -9512,7 +9512,7 @@ mod tests {
                 "backfill",
                 2,
                 1,
-                Some("localhost/deepscry-selfplay:latest"),
+                Some("localhost/workload-selfplay:latest"),
                 vec![]
             ),
             false
