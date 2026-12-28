@@ -2121,7 +2121,38 @@ def test_census_exit_wait_ends_as_soon_as_the_process_exits(tmp_path: Path) -> N
     assert exit_wait.still_exiting == {}
 
 
-def test_census_exiting_processes_share_one_deadline(tmp_path: Path) -> None:
+def test_census_scan_time_does_not_spend_the_exit_wait(tmp_path: Path) -> None:
+    """Reading the rest of /proc isn't waiting for an exit (#3495).
+
+    A census can spend far longer than two seconds between one exiting
+    process and the next on a loaded host, and a deadline taken from the
+    first one left the second no wait at all, however little of the two
+    seconds anyone had actually waited. The budget counts the waiting
+    itself, so the second process still gets its rechecks.
+    """
+    first = _fake_exiting_process(tmp_path, 4242)
+    second = _fake_exiting_process(tmp_path, 4243)
+    fake = _FakeClock()
+    current = [first]
+
+    def sleep_then_exit(seconds: float) -> None:
+        fake.sleep(seconds)
+        stat = current[0] / "stat"
+        stat.write_bytes(_zombie_stat(stat.read_bytes()))
+
+    exit_wait = cli._CensusExitWait(clock=fake.clock, sleep=sleep_then_exit)
+    denied = PermissionError(errno.EACCES, "Permission denied")
+    assert cli._unreadable_entry_exited(first, first / "fd", denied, exit_wait)
+    # The scan itself, well past what a deadline from the first process
+    # would have allowed.
+    fake.now += 10 * cli._CENSUS_EXIT_WAIT_SECONDS
+    current[0] = second
+    assert cli._unreadable_entry_exited(second, second / "fd", denied, exit_wait)
+    assert fake.sleeps == [cli._CENSUS_EXIT_FIRST_POLL_SECONDS] * 2
+    assert exit_wait.still_exiting == {}
+
+
+def test_census_exiting_processes_share_one_wait(tmp_path: Path) -> None:
     """Ten processes stuck in do_exit cost one wait in all, then refuse (#1174)."""
     pid_dirs = [_fake_exiting_process(tmp_path, 5000 + index) for index in range(10)]
     fake = _FakeClock()

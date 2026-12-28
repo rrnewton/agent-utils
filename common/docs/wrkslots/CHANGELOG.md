@@ -5,6 +5,23 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.28.5] - 2026-12-28
+
+### Fixed
+
+- A census on a loaded host no longer refuses an ordinary exit it
+  never waited for (#3495 census-exit-wait-budget). The two seconds
+  a pass may spend rechecking processes in `do_exit` are a budget of
+  waiting now, in both editions, where a deadline taken from the
+  first exiting process let the scan itself spend them: a snapshot
+  of a large `/proc` takes far longer than that, so a process met
+  late got a 0 ms wait and refused the removal. The bound hasn't
+  moved, since a pass still waits at most two seconds in all and a
+  process stuck in `do_exit` still refuses by name. The handoff
+  test that builds a tmpfs in a mount namespace is also declared in
+  the namespace inventory, as the allowance it is, since it skips
+  when the probe fails.
+
 ## [0.28.4] - 2026-12-28
 
 ### Fixed

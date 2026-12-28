@@ -1119,7 +1119,7 @@ fn list_proc(proc_root: &Path) -> Result<Vec<String>> {
 
 /// Read one process (or a surviving thread of `leader`). Every process
 /// one snapshot reads shares its `wait`, so their exits share one
-/// deadline (#1174).
+/// budget of waiting (#1174, #3495).
 fn read_process_links(
     proc_root: &Path,
     pid: i64,

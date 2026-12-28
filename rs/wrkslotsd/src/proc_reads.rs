@@ -56,11 +56,15 @@ const PF_EXITING: u64 = 0x0000_0004;
 
 /// How long one census pass waits, in all, for the processes in do_exit
 /// whose entries it may not read to become zombies or vanish (#1173,
-/// #1174). Every such process in the pass shares the one deadline
-/// (`ExitWait`), so ten exiting compilers cost no more than one. Unmapping
-/// a large process's memory, which do_exit does after its entries turn
-/// unreadable and before it closes its descriptors, took over 200 ms on a
-/// loaded gate host. The other edition uses the same.
+/// #1174). Every such process in the pass shares the one budget of waiting
+/// (`ExitWait`), so ten exiting compilers cost no more than one, while
+/// reading the rest of /proc between two of them spends none of it (#3495
+/// census-exit-wait-budget: a snapshot on a loaded host takes far longer
+/// than two seconds, and a deadline taken from the first exiting process
+/// left a later one no wait at all). Unmapping a large process's memory,
+/// which do_exit does after its entries turn unreadable and before it
+/// closes its descriptors, took over 200 ms on a loaded gate host. The
+/// other edition uses the same.
 pub(crate) const CENSUS_EXIT_WAIT: Duration = Duration::from_secs(2);
 /// The first recheck of an exiting process comes this soon, and each
 /// later one twice as late, up to CENSUS_EXIT_POLL: an ordinary exit
@@ -69,26 +73,26 @@ const CENSUS_EXIT_FIRST_POLL: Duration = Duration::from_millis(5);
 const CENSUS_EXIT_POLL: Duration = Duration::from_millis(50);
 
 /// One census pass's shared wait for processes in do_exit (#1174). The
-/// deadline starts with the first exiting process the pass meets and
-/// bounds every later one: a process met after it has passed gets one
-/// more stat read and no wait.
+/// budget counts the waiting itself, never the scan around it, so a
+/// process met late in a long pass gets whatever waiting the earlier ones
+/// left; a process met once it's spent gets one more stat read and no wait.
 pub(crate) struct ExitWait {
-    deadline: std::cell::Cell<Option<Instant>>,
+    remaining: std::cell::Cell<Duration>,
 }
 
 impl ExitWait {
     pub(crate) fn new() -> Self {
         ExitWait {
-            deadline: std::cell::Cell::new(None),
+            remaining: std::cell::Cell::new(CENSUS_EXIT_WAIT),
         }
     }
 
-    /// Whether the process read at `base` exits before the pass's
-    /// deadline; if not, how long it was waited for.
+    /// Whether the process read at `base` exits within the waiting left;
+    /// if not, how long it was waited for.
     fn wait_for_exit(&self, base: &Path) -> Result<(), Duration> {
         let started = Instant::now();
-        let deadline = self.deadline.get().unwrap_or(started + CENSUS_EXIT_WAIT);
-        self.deadline.set(Some(deadline));
+        let deadline = started + self.remaining.get();
+        let mut exited = false;
         let mut poll = CENSUS_EXIT_FIRST_POLL;
         loop {
             let now = Instant::now();
@@ -97,14 +101,22 @@ impl ExitWait {
             }
             std::thread::sleep(poll.min(deadline - now));
             if has_exited(base) {
-                return Ok(());
+                exited = true;
+                break;
             }
             poll = (poll * 2).min(CENSUS_EXIT_POLL);
         }
-        if has_exited(base) {
-            return Ok(());
+        if !exited {
+            exited = has_exited(base);
         }
-        Err(started.elapsed())
+        let waited = started.elapsed();
+        self.remaining
+            .set(self.remaining.get().saturating_sub(waited));
+        if exited {
+            Ok(())
+        } else {
+            Err(waited)
+        }
     }
 }
 
@@ -571,7 +583,35 @@ mod exit_wait_tests {
     }
 
     #[test]
-    fn exiting_processes_share_one_deadline() {
+    fn scan_time_does_not_spend_the_exit_wait() {
+        // Reading the rest of /proc isn't waiting for an exit (#3495). A
+        // snapshot can spend far longer than the wait between one exiting
+        // process and the next on a loaded host, and a deadline taken from
+        // the first one left the second no wait at all, however little of
+        // the two seconds anyone had actually waited. The gap here stands
+        // for that scan: it's a sleep, so a loaded host can only make it
+        // longer, and nothing in the case races a clock.
+        let first = PathBuf::from("/nonexistent-proc/4242");
+        let second = PathBuf::from("/nonexistent-proc/4243");
+        let _ = reset();
+        replace_for(&first.join("stat"), &exiting_stat(4242), 2);
+        replace_for(&second.join("stat"), &exiting_stat(4243), 2);
+        let wait = ExitWait::new();
+        let error = io::Error::from_raw_os_error(EACCES);
+        assert_eq!(
+            unreadable_entry_state("process 4242", &first, &first.join("fd"), &error, &wait),
+            UnreadableEntry::Exited
+        );
+        std::thread::sleep(CENSUS_EXIT_WAIT + Duration::from_millis(50));
+        assert_eq!(
+            unreadable_entry_state("process 4243", &second, &second.join("fd"), &error, &wait),
+            UnreadableEntry::Exited
+        );
+        assert_eq!(reset(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn exiting_processes_share_one_wait() {
         let bases: Vec<PathBuf> = (0..10)
             .map(|index| PathBuf::from(format!("/nonexistent-proc/{}", 5000 + index)))
             .collect();

@@ -172,7 +172,7 @@ fn unread_process_entry(
 }
 
 /// The reads of every process one census pass makes share `wait`, so
-/// their exits share one deadline (#1174).
+/// their exits share one budget of waiting (#1174, #3495).
 fn process_uses_slot(
     pid: i64,
     slot_path: &Path,

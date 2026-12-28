@@ -37353,11 +37353,14 @@ def _note_process_gone(pid_dir: Path, gone: Sequence[tuple[Path, OSError]]) -> N
 _PF_EXITING = 0x00000004
 #: How long one census pass waits, in all, for the processes in do_exit whose
 #: entries it may not read to become zombies or vanish (#1173, #1174).  Every
-#: such process in the pass shares the one deadline, so ten exiting compilers
-#: cost no more than one.  Unmapping a large process's memory, which do_exit
-#: does after its entries turn unreadable and before it closes its
-#: descriptors, took over 200 ms on a loaded gate host.  The other edition
-#: uses the same.
+#: such process in the pass shares the one budget of waiting, so ten exiting
+#: compilers cost no more than one, while reading the rest of /proc between
+#: two of them spends none of it (#3495 census-exit-wait-budget: a snapshot
+#: on a loaded host takes far longer than two seconds, and a deadline taken
+#: from the first exiting process left a later one no wait at all).
+#: Unmapping a large process's memory, which do_exit does after its entries
+#: turn unreadable and before it closes its descriptors, took over 200 ms on
+#: a loaded gate host.  The other edition uses the same.
 _CENSUS_EXIT_WAIT_SECONDS = 2.0
 #: The first recheck of an exiting process comes this soon, and each later one
 #: twice as late, up to `_CENSUS_EXIT_POLL_SECONDS`: an ordinary exit costs a
@@ -37369,10 +37372,11 @@ _CENSUS_EXIT_POLL_SECONDS = 0.05
 class _CensusExitWait:
     """One census pass's shared wait for processes in do_exit (#1174).
 
-    The deadline starts with the first exiting process the pass meets and
-    bounds every later one: a process met after it has passed gets one more
-    stat read and no wait.  ``still_exiting`` keeps, for each process given up
-    on, how many milliseconds it was waited for, for the refusal.
+    The budget counts the waiting itself, never the scan around it, so a
+    process met late in a long pass gets whatever waiting the earlier ones
+    left; a process met once it's spent gets one more stat read and no wait.
+    ``still_exiting`` keeps, for each process given up on, how many
+    milliseconds it was waited for, for the refusal.
     """
 
     def __init__(
@@ -37382,25 +37386,29 @@ class _CensusExitWait:
     ) -> None:
         self.clock = clock
         self.sleep = sleep
-        self.deadline: float | None = None
+        self.remaining = _CENSUS_EXIT_WAIT_SECONDS
         self.still_exiting: dict[Path, int] = {}
 
     def wait_for_exit(self, pid_dir: Path) -> bool:
-        """Whether ``pid_dir``'s process exits before the pass's deadline."""
+        """Whether ``pid_dir``'s process exits within the waiting left."""
 
         started = self.clock()
-        if self.deadline is None:
-            self.deadline = started + _CENSUS_EXIT_WAIT_SECONDS
+        deadline = started + self.remaining
+        exited = False
         poll = _CENSUS_EXIT_FIRST_POLL_SECONDS
-        while (now := self.clock()) < self.deadline:
-            self.sleep(min(poll, self.deadline - now))
+        while (now := self.clock()) < deadline:
+            self.sleep(min(poll, deadline - now))
             if _process_has_exited(pid_dir):
-                return True
+                exited = True
+                break
             poll = min(poll * 2, _CENSUS_EXIT_POLL_SECONDS)
-        if _process_has_exited(pid_dir):
-            return True
-        self.still_exiting[pid_dir] = round((self.clock() - started) * 1000)
-        return False
+        if not exited:
+            exited = _process_has_exited(pid_dir)
+        waited = self.clock() - started
+        self.remaining = max(0.0, self.remaining - waited)
+        if not exited:
+            self.still_exiting[pid_dir] = round(waited * 1000)
+        return exited
 
 
 def _process_has_exited(pid_dir: Path) -> bool:
@@ -37588,7 +37596,7 @@ def _process_uses_slot(
     `_unreadable_entry_exited`) is no evidence and is noted in the census
     diagnostics (#1173).  Other failures still refuse, and the mount table is
     always read.  A census that reads many processes passes its one
-    ``exit_wait``, so their exits share one deadline (#1174).
+    ``exit_wait``, so their exits share one budget of waiting (#1174, #3495).
     """
 
     if exit_wait is None:
@@ -39028,7 +39036,7 @@ def _observe_slot_use_once(
         _invoking_ancestry_pids() if ignore_invoking_ancestry else set()
     )
     mount_verdicts = _MountTableVerdicts(slot_path)
-    # One deadline for every exiting process this scan meets (#1174).
+    # One budget of waiting for every exiting process this scan meets (#1174, #3495).
     exit_wait = _CensusExitWait()
     indeterminate_use: Refusal | None = None
     reported_use: _LiveUseObservation | None = None

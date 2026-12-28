@@ -87,6 +87,8 @@ NAMESPACE_ALLOWANCES: dict[str, str] = {
                                                    "mapped root here",
     "py/wrkslots/tests/test_slot_images.py": "skips: unprivileged user and mount namespaces "
                                              "unavailable",
+    "py/wrkslots/tests/test_handoff_write_rust.py": "skips: unprivileged mount namespaces are "
+                                                    "unavailable",
 }
 #: Files that carry one of the inventory's spellings without a test creating a namespace there:
 #: production code that creates one when asked, and test files that assert, build or describe the

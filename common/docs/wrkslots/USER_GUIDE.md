@@ -1122,8 +1122,9 @@ A process that exits while the scan reads it uses nothing, so the scan skips it 
 of its `/proc` entry that fails with `ENOENT` or `ESRCH` is no evidence. So is one that fails with
 `EACCES` or `EPERM` once the process is gone or a zombie: an exiting process's descriptors become
 unreadable before it has released them, so a process still exiting is rechecked until it finishes,
-for at most 2 seconds per scan in all: every exiting process the scan meets shares that one wait, and
-an ordinary exit is seen within a few milliseconds. An entry the scan may not read of a process that
+for at most 2 seconds of waiting per scan in all: every exiting process the scan meets shares that
+one budget, reading the rest of `/proc` between two of them spends none of it, and an ordinary
+exit is seen within a few milliseconds. An entry the scan may not read of a process that
 is still running, or still exiting after that, makes the answer indeterminate, and the command
 refuses, naming the process and how long it was waited for. To see which processes a scan skipped
 this way, set `WRKSLOTS_CENSUS_DIAGNOSTICS=1`: each time the scan skips one, it names it on
