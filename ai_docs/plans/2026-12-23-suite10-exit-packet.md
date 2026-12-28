@@ -4,8 +4,8 @@
 50 claimed assignments for one team through typed minibeads assignments,
 although only 41 of them went to a fresh worker, and Q5 explains why that
 distinction matters. An earlier cold review signed its criterion for the
-code it read; the cycle hold, amend verb, and clock bounds landed after
-it and haven't had one. This packet isn't an exit claim, nothing here
+code it read, and a fresh reviewer has now read the cycle hold, amend verb,
+and clock bounds that landed after it (see the December 27 update). This packet isn't an exit claim, nothing here
 migrates a live registry, and no other team transitions before the exit
 review passes.
 
@@ -438,6 +438,60 @@ the long pole either way.
 The rebase deserves its own caution. Two conflicts are mechanical, one in
 `revive.rs` isn't, and nothing has been built on a merged tree yet, so the
 gate after it may well find work this estimate doesn't include.
+
+## Update, December 27: the rebase and the cold review
+
+Both pieces of the critical path ran, and neither started logging. The
+branch now replays cleanly over current main in a separate copy, and a fresh
+reviewer read the cycle hold and amend verb cold. What remains before anyone
+lands this is one decision main created, a version bump, and three sentences
+the probes contradicted.
+
+**The rebase.** The copy sits at `5f30e86553`, 25 commits over main
+`9c1cf1e9bd`: the replayed 23 plus two new ones, with the minibeads pin
+unchanged. The replay stopped three times. Components and `client.rs` went
+the mechanical way this packet predicted. `revive.rs` needed more, because
+main had moved further: the core now returns custody on the error, so the
+re-applied archived-lane hint names that custody rather than dropping it, and
+the hint finally has its test. `tab_gardening.rs` was new since the December
+24 audit, and the branch's missing-tool short-circuit now sits inside main's
+timed detection. The merged tree builds: focused agentctl tests passed across
+tab gardening, archived lanes, and the client suite, 182 assignment library
+tests and 23 CLI tests passed, and the layer eval, thirteen drills, and core
+eval all ran green on the real binaries. The full agentctl library, clippy,
+and any gate didn't run. Against main the branch changes exactly one human
+issue file, its own #3402, which is the useful tracker claim now that main
+kept filing issues.
+
+Two findings need a decision rather than another rebase edit. Main's
+automatic tab timer now warns on an ordinary start where no `systemctl`
+stands, so this branch's clean-environment silence holds for `list` and
+`status` and not for `start`; the core eval records that as a finding instead
+of passing over it. And the version gate is red on the branch itself, because
+the agentctl commit never bumped the version or wrote a changelog line.
+Choosing minor against patch belongs with the landing, not with a conflict
+resolution.
+
+**The cold review.** The reviewer found no logic defect that must fix first,
+and the exit review can rely on minibeads `633cd32` once three wording fixes
+land. The cycle hold is identical in both merge directions and only a declared
+coordinator can cut it; amendments retire checks across a merge; an older
+binary fences mutations when it meets the amendment kind. What the words get
+wrong is specific. An amendment racing a finish sometimes applies silently and
+sometimes leaves a permanent doctor refusal, picked by event id, rather than
+always moving nothing. Removing one edge doesn't end a group holding two
+cycles. And the cycle hold adds no event kind, so an older `mb` isn't fenced:
+0.29.0 listed a cycle member as ready and claimed it, which any readiness
+claim in this packet has to carry. Should-fix items include a replayed
+check-writable verdict under a reused operation id and a coordinator narrowing
+that merge resolution drops silently. Tests, drills, hand-written events, and
+parallel amend-versus-claim races weren't probed.
+
+Q5's December 25 start came and went without the owner's word, so the
+schedule below now reads by its formula: the earliest review is 14 days after
+actual coverage starts, minus 3.36 hours, with the volume floor unchanged.
+Nothing gets backfilled, and no other team transitions before the exit review
+passes.
 
 ## Distance from main
 
