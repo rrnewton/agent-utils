@@ -173,7 +173,8 @@ pub struct RecapGroup {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub context_truncated: bool,
     /// Pre-window opening: the root, then up to [`CONTEXT_REPLIES`] replies. Empty when the
-    /// root is itself inside the window (then it is the first of `messages`).
+    /// root is itself inside the window (then it is the first of `messages`). A placeholder
+    /// root isn't listed here, although the title and start time above still come from it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context: Vec<RecapMessage>,
     /// The in-window messages, oldest first. For a thread: its root first when it is in-window,
@@ -193,9 +194,10 @@ pub struct RecapResponse {
     pub read_mark: Option<RecapReadMark>,
     /// Done / unread / noise counts over the window.
     pub counts: RecapCounts,
-    /// Whether the window walk hit a bound or couldn't place a thread it
-    /// saw. In-window messages may be missing, and the counts may include
-    /// infrastructure the walk couldn't place, so neither reads as exact.
+    /// Whether in-window messages may be missing: the window walk hit a
+    /// bound, couldn't place a thread it saw, or answered from a held
+    /// copy that's still `pending`. The counts may include infrastructure
+    /// the walk couldn't place, so neither reads as exact.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
     /// Whether this answer is the server's held copy while the window is still being
@@ -281,7 +283,13 @@ pub fn group_window(
                         ),
                         (None, Some(found)) => {
                             let mut context: Vec<RecapMessage> = Vec::new();
-                            if let Some(root) = &found.root {
+                            // A placeholder root names the thread and dates
+                            // it below, but noise isn't listed in an opening
+                            // any more than it is in the window (`#3468`
+                            // review).
+                            if let Some(root) =
+                                found.root.as_ref().filter(|root| !root.placeholder())
+                            {
                                 context.push(tagged(root.clone(), dismissed));
                             }
                             for reply in &found.opening {
@@ -466,10 +474,21 @@ fn render_channel(response: &RecapResponse, mode: DoneMode) -> String {
         response.counts.unread,
         response.counts.noise
     ));
+    // Both notes, because they aren't alternatives (`#3468` review): a
+    // held copy reports `truncated` beside `pending`, and that flag can
+    // also carry a ceiling or an unplaced thread the fill won't repair.
+    // Hiding it promised that running again would fill the window whole.
     if response.pending {
         out.push_str(
             "Note: still filling — this is the server's held copy; older in-window \
              messages may be missing. Run again for the filled recap.\n",
+        );
+    }
+    if response.truncated && response.pending {
+        out.push_str(
+            "Note: this window isn't exact either way, and a bound it hit or a \
+             thread it couldn't place stays after the fill; the counts may \
+             include infrastructure it couldn't place.\n",
         );
     } else if response.truncated {
         out.push_str(
@@ -1180,6 +1199,19 @@ mod tests {
         let rendered = render(std::slice::from_ref(&response), 0);
         assert!(rendered.contains("still filling"), "{rendered}");
         assert!(rendered.contains("Run again"), "{rendered}");
+        assert!(!rendered.contains("hit a bound"), "{rendered}");
+
+        // Pending doesn't swallow the truncated note (`#3468` review):
+        // the fill may bring older rows, while a window the ceiling cut
+        // stays cut however often the caller runs it again.
+        response.truncated = true;
+        let rendered = render(std::slice::from_ref(&response), 0);
+        assert!(rendered.contains("still filling"), "{rendered}");
+        assert!(
+            rendered.contains("isn't exact either way")
+                && rendered.contains("stays after the fill"),
+            "a pending recap hid why running again may not fill it: {rendered}"
+        );
     }
 
     #[test]

@@ -197,7 +197,9 @@ pub fn tool_manifest_with_services(
                  block is labelled with its name. \
                  It needs no list_channels call first, and `hours` is counted back from now for \
                  you, so never look up the time first. The first line names the channel and local \
-                 time of the newest message; then each channel's messages, newest channel first, \
+                 time of the newest message this answer shows, which follows the same filters \
+                 the messages do — an unread catch-up names the newest unread one, not the \
+                 newest overall; then each channel's messages, newest channel first, \
                  with an honest count — when it says \"at least\", say so. It answers at once \
                  from this server's own copy of each channel, never waiting on the chat service; \
                  each channel says how current its copy is. One marked NOT CURRENT may be missing \

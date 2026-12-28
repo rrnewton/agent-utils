@@ -5617,10 +5617,12 @@ on the configured `[server] public_url` (or `--base-url`). Its query is the serv
 language (terms, phrases, `from:`/`in:`/`before:`/`after:`/`has:`), the same as the page's
 search; `--since` folds in as its `after:` term. It takes `--include-system` too, and
 shown hits carry the same mark, while transcript matches aren't printed either way. The
-server must report `system_messages_supported` in its client config, though: an older one
-ignores a parameter it never declared, so the command refuses it in both flag states and
-names the version gap rather than printing infrastructure as ordinary hits, or shown hits
-without their mark.
+server must report `system_messages_supported` in its client config, though. That
+capability covers every door at once, so the command refuses a server without it in both
+flag states and names the version gap, even where one route learned the flag earlier:
+0.32.0's search route did declare it, but its classifier still leaked a blocked forum
+root and left shown threadless roots unmarked, so declaring a parameter wasn't yet
+honouring the claim.
 Search is a read: the READ token searches exactly what it already reads through the
 channel endpoints, and the search changes no server state. After the hits, one line per
 channel says how far back it was searched, or why it was not searched: only the server's
@@ -5638,7 +5640,13 @@ routes behind the window reads, where the shell spells it `--include-system`, al
 with `true` or `false`; `unread_only` and `channel_ids` still fall on the floor, and three
 generated subcommands don't work at all today — `fetch-document`, `fetch-document-section`
 and `mark-read`, named with their reasons in `src/tool_cli.rs` and in #3468's notes, since
-fixing any of them in passing would have exposed more than the MCP tool does. Mutating
+fixing any of them in passing would have exposed more than the MCP tool does. A generated
+tool whose manifest entry offers `include_system` checks `system_messages_supported`
+before it asks for anything, on the same all-or-nothing terms as `search-server`, so
+`read-page` refuses an older server too even though `/page` learned the flag first; its
+classifier moved in the same stack, and the client won't trust a declared parameter for
+semantics it didn't yet have. Tools without the argument — explicit reads and writes
+among them — make no config request and keep working against an older server. Mutating
 tools take the WRITE token, and a posting tool asks for confirmation unless `--yes` is
 given; every subcommand takes `--json`, and an answer holding messages prints their
 permalinks and vibe-talk deep links. `vibe-talk <tool> --help` shows its arguments.

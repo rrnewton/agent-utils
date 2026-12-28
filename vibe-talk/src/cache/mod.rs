@@ -3064,8 +3064,12 @@ impl MessageCache {
     /// threadless root, and classification alone. A blocked thread scope
     /// therefore doesn't refuse it, where [`Self::thread`] still does,
     /// because this record is how egress learns the name that classes a
-    /// root nobody doubted; the replies behind it stay blocked in every
-    /// read that could hand them out. Callers take the thread and root ids
+    /// root nobody doubted. The replies behind it aren't blocked in
+    /// every read that could hand them out, much as that would be the
+    /// tidier claim: a read of the thread's own scope refuses them, but
+    /// layout guards `AllRows` with Main's block alone, a bridge reads
+    /// its Flat scope whole, and label counts have no blocked-thread
+    /// filter. Callers take the thread and root ids
     /// from it and serve none of it.
     #[must_use]
     pub fn thread_by_root(&self, chan: &ChanKey, root: &MessageId) -> Read<Option<ThreadRecord>> {

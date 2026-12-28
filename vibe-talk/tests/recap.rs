@@ -460,7 +460,10 @@ impl ChatClient for MainOnlyBackend {
 /// thread in pages far smaller than the limit, as a provider may. Small
 /// pages are what make a fifty-page bound cheap to reach, and the request
 /// log is what tells a sweep that stopped from a final cut that merely
-/// hid the overshoot.
+/// hid the overshoot. A title in `titles` stands only in that thread's
+/// summary, as a Discord forum holds its name apart from the root's text;
+/// the switches below it refuse or strand one view at a time, and
+/// `no_thread_timelines` refuses them all while its own page read answers.
 #[derive(Default)]
 struct SweepBackend {
     messages: Mutex<Vec<Message>>,
@@ -469,6 +472,11 @@ struct SweepBackend {
     no_list: bool,
     refuse_thread: Option<String>,
     small_pages: Option<usize>,
+    titles: std::collections::BTreeMap<String, String>,
+    empty_flat: bool,
+    refuse_list: bool,
+    list_without_cursor: bool,
+    no_thread_timelines: bool,
 }
 
 #[async_trait::async_trait]
@@ -489,11 +497,29 @@ impl ChatClient for SweepBackend {
     async fn fetch_page(
         &self,
         _channel: &ChannelId,
-        _limit: u16,
-        _before: Option<&MessageId>,
-        _after: Option<&MessageId>,
+        limit: u16,
+        before: Option<&MessageId>,
+        after: Option<&MessageId>,
     ) -> Result<Vec<Message>, ChatError> {
-        Ok(vec![])
+        // Only the backend with no thread timelines answers its page
+        // read, which is the walk a refused flat view falls back to.
+        // Cursors are exclusive snowflakes, as Discord's are.
+        if !self.no_thread_timelines {
+            return Ok(vec![]);
+        }
+        let mut all = self.messages.lock().expect("messages").clone();
+        all.sort_by_key(|held| held.id.numeric());
+        let id = |held: &Message| held.id.numeric().unwrap_or(0);
+        if let Some(after) = after.and_then(MessageId::numeric) {
+            all.retain(|held| id(held) > after);
+            all.truncate(usize::from(limit.max(1)));
+            return Ok(all);
+        }
+        if let Some(before) = before.and_then(MessageId::numeric) {
+            all.retain(|held| id(held) < before);
+        }
+        let start = all.len().saturating_sub(usize::from(limit.max(1)));
+        Ok(all[start..].to_vec())
     }
     async fn fetch_timeline(
         &self,
@@ -509,6 +535,20 @@ impl ChatClient for SweepBackend {
                 }
                 view => format!("{view:?}").to_lowercase(),
             });
+        if self.no_thread_timelines {
+            return Err(ChatError::Refused("no thread timelines".to_owned()));
+        }
+        if request.view == TimelineView::Threads && self.refuse_list {
+            return Err(ChatError::Refused("the list is refused".to_owned()));
+        }
+        if request.view == TimelineView::Flat && self.empty_flat {
+            return Ok(TimelinePage {
+                has_threads: true,
+                has_more: true,
+                next_before: Some("stuck".to_owned()),
+                ..TimelinePage::default()
+            });
+        }
         if request.view == TimelineView::Thread
             && self.refuse_thread.as_deref() == request.thread_id.as_deref()
         {
@@ -563,7 +603,13 @@ impl ChatClient for SweepBackend {
                         latest
                             .entry(thread.id.clone())
                             .and_modify(|kept: &mut Message| {
-                                if held.timestamp > kept.timestamp {
+                                // The snowflake's instant, since the fixture's
+                                // timestamp string is only hour-exact and a
+                                // thread's activity has to be able to differ
+                                // inside an hour.
+                                if (held.created_ms(), held.id.numeric())
+                                    > (kept.created_ms(), kept.id.numeric())
+                                {
                                     *kept = held.clone();
                                 }
                             })
@@ -575,12 +621,15 @@ impl ChatClient for SweepBackend {
                     .map(|(id, held)| vibe_talk::threads::ThreadSummary {
                         class: None,
                         system: None,
+                        title: self.titles.get(&id).cloned().unwrap_or_default(),
                         id,
                         root: None,
-                        title: String::new(),
                         reply_count: None,
                         reply_count_exact: false,
-                        updated_at: held.timestamp.clone(),
+                        updated_at: held
+                            .created_ms()
+                            .map(vibe_talk::clock::iso_from_ms)
+                            .unwrap_or_else(|| held.timestamp.clone()),
                         display_name: None,
                         summary: None,
                         hue: None,
@@ -609,8 +658,9 @@ impl ChatClient for SweepBackend {
                 Ok(TimelinePage {
                     threads: threads[start.min(end)..end].to_vec(),
                     has_threads: true,
-                    has_more: end < threads.len(),
-                    next_before: (end < threads.len()).then(|| end.to_string()),
+                    has_more: self.list_without_cursor || end < threads.len(),
+                    next_before: (!self.list_without_cursor && end < threads.len())
+                        .then(|| end.to_string()),
                     ..TimelinePage::default()
                 })
             }
@@ -722,6 +772,10 @@ async fn recap_falls_back_to_the_main_walk_where_thread_timelines_are_refused() 
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["counts"]["done"], json!(1), "{body}");
     assert_eq!(body["counts"]["unread"], json!(1), "{body}");
+    assert!(
+        body.get("truncated").is_none(),
+        "a channel with no replies to lose answered as though rows may be missing: {body}"
+    );
     let groups = body["groups"].as_array().expect("groups");
     assert_eq!(groups.len(), 2, "{body}");
     assert_eq!(groups[0]["messages"][0]["id"], json!(first.as_str()));
@@ -1321,7 +1375,11 @@ async fn the_recap_thread_sweep_carries_at_most_the_ceiling() {
     // an explanation the arithmetic leaves open. The request log is the
     // assertion that earns the name, though: the final cut would carry
     // 2,000 however far the sweep read, so only the threads nobody asked
-    // for prove the sweep itself stopped.
+    // for prove the sweep itself stopped. The list answers its page
+    // oldest first, as the timeline contract has it, and thread 19 was
+    // active last — its replies sit 19 milliseconds after thread 0's, in
+    // the snowflake's own bits — so the log also says which end the sweep
+    // spent the ceiling on.
     let (mut state, _discord, _store) = testing::state_with_store();
     assert!(
         !state.message_cache.cache_open(),
@@ -1349,7 +1407,9 @@ async fn the_recap_thread_sweep_carries_at_most_the_ceiling() {
         messages.extend((0..150_u64).map(|r| {
             message(
                 11,
-                t * 1_000 + r,
+                // A snowflake's millisecond sits above 22 bits, so this
+                // puts thread t's activity t milliseconds into the hour.
+                t * (1 << 22) + r,
                 "ada",
                 &format!("ordinary work {t}/{r}"),
                 Some((thread.as_str(), false)),
@@ -1389,7 +1449,11 @@ async fn the_recap_thread_sweep_carries_at_most_the_ceiling() {
     // Thirteen threads bring the window to 1,970, and the fourteenth's
     // first page of 99 takes it past the ceiling. Nothing after that
     // thread may be asked for; every root stands in the window, so no
-    // context opening reads a thread either.
+    // context opening reads a thread either. The fourteen are the newest
+    // ones (`#3468` review): sweeping in list order spent the ceiling on
+    // the oldest thread of the newest page and never asked for threads
+    // 14 to 19, so a truncated recap skipped the newest work it was
+    // meant to be catching the reader up on.
     let requests = backend.requests.lock().expect("requests").clone();
     let swept: std::collections::HashSet<&str> = requests
         .iter()
@@ -1400,7 +1464,14 @@ async fn the_recap_thread_sweep_carries_at_most_the_ceiling() {
         14,
         "the sweep read on past the ceiling: {requests:?}"
     );
-    for thread in &threads[14..] {
+    for thread in &threads[6..] {
+        assert!(
+            swept.contains(thread.as_str()),
+            "{thread} was active after threads the sweep read, and nobody asked for it: \
+             {requests:?}"
+        );
+    }
+    for thread in &threads[..6] {
         assert!(
             !swept.contains(thread.as_str()),
             "{thread} was read after the ceiling was passed: {requests:?}"
@@ -1774,4 +1845,362 @@ async fn unplaced_replies_dont_stand_in_an_exact_looking_recap() {
         json!(true),
         "a thread past the opening bound stood under exact counts: {body}"
     );
+}
+
+/// The weekly name held apart from its root, as a Discord forum holds it.
+fn forum_titles() -> std::collections::BTreeMap<String, String> {
+    [(
+        WEEKLY.to_owned(),
+        vibe_talk::system_threads::glossary_definition_title("2026-09-20"),
+    )]
+    .into_iter()
+    .collect()
+}
+
+#[tokio::test]
+async fn a_forum_name_read_in_the_same_recap_doesnt_spend_the_cap() {
+    // `#3468` delta review. The hidden-replies fixture above with the
+    // title moved off the root into the provider's thread name, which is
+    // where a Discord forum keeps it: 1,950 ordinary rows, a pre-window
+    // root with ordinary text, and 150 weekly replies newest. An opening
+    // can't help here, because reaching that root proves only where the
+    // replies stand, so a walk that read the list after the ceiling
+    // stopped it hid 150 rows and never went back for the 21 ordinary
+    // ones below them. The reader may see 1,950, comfortably inside the
+    // cap, and the summary arrives in the same request either way.
+    let mut messages = vec![message(
+        6,
+        1,
+        "vibe-talk",
+        "what do these words mean?",
+        Some((WEEKLY, true)),
+        false,
+    )];
+    messages.extend(
+        (0..1_950_u64).map(|i| message(11, i, "ada", &format!("ordinary work {i}"), None, false)),
+    );
+    messages.extend((0..150_u64).map(|i| {
+        message(
+            12,
+            i,
+            "coding agent",
+            &format!("Definition answer {i}"),
+            Some((WEEKLY, false)),
+            false,
+        )
+    }));
+    assert_eq!(messages.len(), 2_101);
+    let (app, _backend) = sweep_app(
+        SweepBackend {
+            titles: forum_titles(),
+            ..SweepBackend::default()
+        },
+        messages,
+    );
+
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    let contents: std::collections::HashSet<&str> = body["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .flat_map(|group| group["messages"].as_array().expect("messages"))
+        .filter_map(|held| held["content"].as_str())
+        .collect();
+    let missing = (0..1_950_u64)
+        .filter(|i| !contents.contains(format!("ordinary work {i}").as_str()))
+        .count();
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        group(&body, WEEKLY).is_none(),
+        "the summary in the same request classed the thread"
+    );
+    assert_eq!(
+        carried_messages(&body),
+        1_950,
+        "hidden forum replies spent the cap and kept ordinary rows out of a window with \
+         room for all of them (ordinary_missing={missing})"
+    );
+    assert_eq!(body["counts"]["unread"], json!(1_950));
+    assert!(
+        body.get("truncated").is_none(),
+        "hidden infrastructure truncated a window it isn't in: counts={} truncated={:?}",
+        body["counts"],
+        body.get("truncated")
+    );
+}
+
+#[tokio::test]
+async fn a_forum_thread_the_owner_joined_surfaces_from_the_walk_itself() {
+    // `#3468` delta review, the shape hiding earlier could plausibly
+    // have hurt. The list names the weekly thread before any message is
+    // read, while the owner's reply stands at the window's start, below
+    // 1,950 ordinary rows and 149 envelopes: the flat walk meets it only
+    // at the end, and only because the hidden envelopes weren't spending
+    // the cap on the way down. Surfacing over everything seen so far then
+    // makes the thread ordinary, so its rows count and the ceiling cuts
+    // a window that really holds 2,099 visible rows. Had the thread
+    // stayed hidden, 1,950 rows would have come back whole.
+    const OWNER: &str = "2000000000000000001";
+    let text = testing::config_toml().replace(
+        "[discord]\n",
+        &format!("[discord]\nowner_user_id = \"{OWNER}\"\n"),
+    );
+    let (mut state, _discord, _store) = testing::state_with_store_from_toml(&text);
+    assert!(
+        !state.message_cache.cache_open(),
+        "the upstream walk is what's under test here"
+    );
+    let mut owner_reply = message(
+        10,
+        0,
+        "ada",
+        "thanks, that works for me",
+        Some((WEEKLY, false)),
+        false,
+    );
+    owner_reply.author_id = UserId(OWNER.to_owned());
+    let mut messages = vec![
+        message(
+            6,
+            1,
+            "vibe-talk",
+            "what do these words mean?",
+            Some((WEEKLY, true)),
+            false,
+        ),
+        owner_reply,
+    ];
+    messages.extend(
+        (0..1_950_u64).map(|i| message(11, i, "ada", &format!("ordinary work {i}"), None, false)),
+    );
+    messages.extend((0..149_u64).map(|i| {
+        message(
+            12,
+            i,
+            "coding agent",
+            &format!("Definition answer {i}"),
+            Some((WEEKLY, false)),
+            false,
+        )
+    }));
+    let backend = Arc::new(SweepBackend {
+        titles: forum_titles(),
+        ..SweepBackend::default()
+    });
+    *backend.messages.lock().expect("messages") = messages;
+    state.replace_chat(backend);
+    let app = vibe_talk::http::router(state);
+
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    let weekly = group(&body, WEEKLY).expect("the owner's reply surfaced the thread");
+    assert!(
+        weekly["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .all(|held| held.get("system").is_none()),
+        "a surfaced thread is ordinary, not shown infrastructure: {weekly}"
+    );
+    assert_eq!(carried_messages(&body), 2_000);
+    assert_eq!(
+        body["truncated"],
+        json!(true),
+        "2,099 visible rows can't all stand in a 2,000 recap: counts={}",
+        body["counts"]
+    );
+}
+
+#[tokio::test]
+async fn an_empty_flat_page_claiming_more_is_truncated() {
+    // `#3468` delta review. An empty page gives the walk no row to
+    // advance past, so it stops there whatever the cursor says — but a
+    // page claiming more behind it hasn't proved the channel exhausted,
+    // and the recap it answered looked exact while holding nothing.
+    let (app, _backend) = sweep_app(
+        SweepBackend {
+            empty_flat: true,
+            ..SweepBackend::default()
+        },
+        Vec::new(),
+    );
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(carried_messages(&body), 0, "{body}");
+    assert_eq!(
+        body["truncated"],
+        json!(true),
+        "an empty page with has_more=true posed as an exhausted channel: {body}"
+    );
+
+    // The same channel answering honestly is whole, which is what keeps
+    // the assertion above from passing on a walk that calls every empty
+    // window truncated.
+    let (app, _backend) = sweep_app(SweepBackend::default(), Vec::new());
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("truncated").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn a_thread_list_that_cant_finish_says_so_unless_nothing_can_be_lost() {
+    // `#3468` delta review. The list is read before the flat view now,
+    // so its first-page refusal has to wait for that walk: beside a flat
+    // view that answered, replies nobody named may be missing, while a
+    // backend with no thread timelines at all holds its whole window in
+    // the page walk. A list that claims more without a cursor is the
+    // third way it can end short.
+    let threaded = vec![
+        message(11, 0, "ada", "root", Some(("listed-thread", true)), false),
+        message(
+            12,
+            0,
+            "ada",
+            "in-window reply",
+            Some(("listed-thread", false)),
+            false,
+        ),
+    ];
+    let roots_only = |backend: SweepBackend| SweepBackend {
+        flat_roots_only: true,
+        ..backend
+    };
+
+    // Roots alone in the flat timeline, and the list refused: the reply
+    // really is missing, and only the refusal can say so.
+    let (app, _backend) = sweep_app(
+        roots_only(SweepBackend {
+            refuse_list: true,
+            ..SweepBackend::default()
+        }),
+        threaded.clone(),
+    );
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(carried_messages(&body), 1, "{body}");
+    assert_eq!(
+        body["truncated"],
+        json!(true),
+        "a refused list beside a working flat view answered as whole: {body}"
+    );
+
+    // A list claiming threads behind it while offering no way to reach
+    // them. The thread it named is still swept, so the doubt is the only
+    // difference from the control.
+    let (app, _backend) = sweep_app(
+        roots_only(SweepBackend {
+            list_without_cursor: true,
+            ..SweepBackend::default()
+        }),
+        threaded.clone(),
+    );
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(carried_messages(&body), 2, "{body}");
+    assert_eq!(
+        body["truncated"],
+        json!(true),
+        "a list with more behind it and no cursor answered as whole: {body}"
+    );
+    let (app, _backend) = sweep_app(roots_only(SweepBackend::default()), threaded);
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(carried_messages(&body), 2, "{body}");
+    assert!(body.get("truncated").is_none(), "{body}");
+
+    // Both views refused, so the page walk's own messages are the whole
+    // window and nothing is owed a truncation note.
+    let (app, _backend) = sweep_app(
+        SweepBackend {
+            no_thread_timelines: true,
+            ..SweepBackend::default()
+        },
+        vec![
+            message(11, 0, "ada", "fallback one", None, false),
+            message(12, 0, "ada", "fallback two", None, false),
+        ],
+    );
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(carried_messages(&body), 2, "{body}");
+    assert!(
+        body.get("truncated").is_none(),
+        "a backend with no thread timelines has no replies to lose: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_placeholder_root_names_and_dates_its_thread_without_standing_in_it() {
+    // `#3468` review. The opening dropped placeholders before choosing a
+    // root, so a thread whose root was a `Working…` became its first
+    // reply: the group started an hour late, lost the root's chosen name,
+    // and counted one earlier reply too few. The placeholder still isn't
+    // listed, in an opening any more than in the window.
+    let mut root = message(
+        6,
+        1,
+        "coding agent",
+        "Working…",
+        Some(("placeholder-thread", true)),
+        true,
+    );
+    root.thread.as_mut().expect("thread").display_name = Some("The placeholder thread".to_owned());
+    let messages = vec![
+        root,
+        message(
+            7,
+            2,
+            "ada",
+            "first real reply",
+            Some(("placeholder-thread", false)),
+            false,
+        ),
+        message(
+            8,
+            3,
+            "ada",
+            "second real reply",
+            Some(("placeholder-thread", false)),
+            false,
+        ),
+        message(
+            9,
+            4,
+            "ada",
+            "third real reply",
+            Some(("placeholder-thread", false)),
+            false,
+        ),
+        message(
+            11,
+            5,
+            "ada",
+            "in-window reply",
+            Some(("placeholder-thread", false)),
+            false,
+        ),
+    ];
+    let (app, _backend) = sweep_app(SweepBackend::default(), messages);
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let thread = group(&body, "placeholder-thread").expect("the thread's group");
+    assert_eq!(
+        thread["thread_started_ms"],
+        json!(base_ms() + 6 * HOUR),
+        "the first reply stood in for the root: {thread}"
+    );
+    assert_eq!(thread["title"], json!("The placeholder thread"), "{thread}");
+    assert_eq!(thread["hidden_before"], json!(1), "{thread}");
+    let context: Vec<&str> = thread["context"]
+        .as_array()
+        .expect("context")
+        .iter()
+        .filter_map(|held| held["content"].as_str())
+        .collect();
+    assert_eq!(
+        context,
+        ["first real reply", "second real reply"],
+        "noise was listed in the opening, or a reply was promoted into it: {thread}"
+    );
+    assert_eq!(thread["messages"][0]["content"], json!("in-window reply"));
 }

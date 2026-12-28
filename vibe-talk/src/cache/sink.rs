@@ -1619,6 +1619,25 @@ pub struct MissTimeline {
     pub incomplete: Option<CopyIncomplete>,
 }
 
+/// What a thread list the copy couldn't hand back means for a caller
+/// that needed it to name threads ([`Sink::absent_thread_list`], `#3468`).
+/// An absent list isn't one fact: a channel with no threads, a channel
+/// whose records the list can't carry, and a channel that needs no list
+/// at all all answer `None` from [`Sink::stale_timeline`], and only the
+/// first of those leaves a window proven.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbsentThreadList {
+    /// No list could add anything: a Slack channel narrowed to one
+    /// thread, whose Main already holds that thread's replies.
+    NotNeeded,
+    /// The copy proves this view has no threads, dated by Main's check.
+    ProvenEmpty(Option<i64>),
+    /// Threads may stand behind the absence — records the list can't
+    /// carry, a list this shape doesn't keep, or a gate — dated by
+    /// whatever check the copy can name.
+    Doubted(Option<i64>),
+}
+
 /// How much of one thread the file holds ([`Sink::held_replies`]). `#708 vt-live-push`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldThread {
@@ -1667,6 +1686,14 @@ pub struct HeldBelow {
     /// Why this step may be missing replies, when it may ([`CopyIncomplete`]): the caller
     /// dates the page by it and says it. `#2845 discord-all-cache-answer`.
     pub incomplete: Option<CopyIncomplete>,
+    /// Whether the stretch this step served may itself be missing rows
+    /// (`#3468`): rows no claim reaches, a snippet withheld from them, or
+    /// a synthesis shortfall. A covered suffix alone isn't this — its
+    /// rows are proven as far as they go, and only what's below them is
+    /// in question — so a caller walking to an instant those rows cross
+    /// hasn't crossed a hole, where the other shapes leave one inside
+    /// whatever window they stand in.
+    pub rows_doubted: bool,
     /// The bounded-All notice when the reply cap cut a thread of this step
     /// ([`bounded_all_notice`]); never an incompleteness.
     pub notice: Option<String>,
@@ -3590,6 +3617,43 @@ impl Sink {
         })
     }
 
+    /// What an absent thread list means here ([`AbsentThreadList`]), for
+    /// a caller whose [`Self::stale_timeline`] of the Threads view
+    /// answered `None` (`#3468`). The shape stays in the sink, since it's
+    /// the sink that knows which shapes keep a list: a narrowed Slack
+    /// thread needs none, while a bridge keeps none and its Main scope is
+    /// no whole channel either — Flat is its whole list, Main listings
+    /// prove no scope, and a root below a Main walk can hide replies a
+    /// list would have named — so a bridge's absence is doubt. Everywhere
+    /// else the miss decides, on the same local read and the caller's
+    /// same excluded set: proven empty only where [`MissTimeline`] proves
+    /// the view's total zero with Main checked.
+    pub async fn absent_thread_list(
+        &self,
+        channel: &ChannelId,
+        ask: &Ask,
+        excluded: &Excluded,
+    ) -> AbsentThreadList {
+        let shape = {
+            let routes = self.state.routes();
+            routes.fills.get(channel).map(|route| route.shape)
+        };
+        if shape == Some(Shape::SlackThread) {
+            return AbsentThreadList::NotNeeded;
+        }
+        match self.miss_timeline(channel, ask, excluded).await {
+            Some(MissAnswer::Miss(miss))
+                if miss.threads_empty_proven && miss.incomplete.is_none() =>
+            {
+                AbsentThreadList::ProvenEmpty(miss.checked_ms)
+            }
+            Some(MissAnswer::Miss(miss)) => AbsentThreadList::Doubted(miss.checked_ms),
+            // A gate, or a copy that changed under the read: neither
+            // proves the channel threadless, and neither names a check.
+            _ => AbsentThreadList::Doubted(None),
+        }
+    }
+
     /// Whether `ask`'s scope may be answered with a dated empty page
     /// ([`MissAnswer`]): the scope holds nothing a stale answer may hand
     /// back ([`MissTimeline`]), or an identity or access gate withholds
@@ -4551,8 +4615,8 @@ impl Sink {
             if more_held {
                 view.rows.remove(0);
             }
-            // `#3235`: a text no read proved whole is withheld below and named
-            // in the step's notice, as a newest page already did. Refusing the
+            // `#3235`: a text no read proved whole is withheld below, as a
+            // newest page already withheld one. Refusing the
             // whole step for one such row left 33 held messages unreachable
             // while the walk queued behind refresh. A step whose
             // oldest row is no older than the page's (more than a step of messages in one
@@ -4568,18 +4632,18 @@ impl Sink {
             // claiming rows are absent. The hard gates above (a text no read proved
             // whole, a step that would not advance) refuse both, as does a dropped
             // offer newer than the claims either rests on.
-            let (has_more, is_proven, listed_ms) = match super::below::proven(
+            let (has_more, is_proven, listed_ms, unclaimed) = match super::below::proven(
                 &view.coverage,
                 &view.rows,
                 at_ms,
                 (limit, more_held),
                 thread,
             ) {
-                Some(proven) => (proven.has_more, true, proven.cover.listed_ms),
+                Some(proven) => (proven.has_more, true, proven.cover.listed_ms, false),
                 None => match super::below::covered_suffix(&view.coverage, &view.rows, at_ms) {
                     Some((first, cover)) => {
                         view.rows.drain(..first);
-                        (true, false, cover.listed_ms)
+                        (true, false, cover.listed_ms, false)
                     }
                     // `#3235`: rows this server holds answer even where no
                     // claim reaches them, because a thread filled by pushes
@@ -4591,6 +4655,7 @@ impl Sink {
                         true,
                         false,
                         view.rows.iter().map(|row| row.observed_ms).min().unwrap_or(0),
+                        true,
                     ),
                     None => return None,
                 }
@@ -4618,19 +4683,48 @@ impl Sink {
                 );
                 synthesis.as_ref()?;
             }
+            // Only a text this view could have shown, as a newest page
+            // judges it (`#3468`): naming a hidden thread's snippet would
+            // describe a row the step never had.
+            let partial_withheld = view
+                .rows
+                .iter()
+                .any(|row| row.content_partial && !excluded.excludes_message(&row.message));
             view.rows.retain(|row| !row.content_partial);
             // A shortfall in the stretch unproves the step: it answers as a covered suffix
-            // does, always saying there is more below, with the shortfall named.
-            let incomplete = synthesis
+            // does, always saying there is more below, with the shortfall named. A withheld
+            // snippet is a shortfall of the same kind (`#3468`), though coverage alone
+            // couldn't see it: the claims prove the stretch was listed, and the row the
+            // push then shortened is missing from these rows all the same, so a step that
+            // dropped it in silence stood proven beside a hole.
+            let shortfall = synthesis
+                .as_ref()
+                .is_some_and(|synthesis| synthesis.incomplete.is_some());
+            let mut incomplete = synthesis
                 .as_ref()
                 .and_then(|synthesis| synthesis.incomplete.clone())
                 .or_else(|| {
-                    (!is_proven).then(|| CopyIncomplete {
-                        why: "vibe-talk is showing the older messages it holds; this stretch hasn't been checked against the chat service, so some may be missing.".to_owned(),
-                        as_of_ms: Some(listed_ms),
-                        replies_only: false,
-                    })
+                    if !is_proven {
+                        Some(CopyIncomplete {
+                            why: "vibe-talk is showing the older messages it holds; this stretch hasn't been checked against the chat service, so some may be missing.".to_owned(),
+                            as_of_ms: Some(listed_ms),
+                            replies_only: false,
+                        })
+                    } else if partial_withheld {
+                        Some(CopyIncomplete {
+                            why: "Some messages here arrived without their full text and are not shown yet."
+                                .to_owned(),
+                            as_of_ms: Some(listed_ms),
+                            replies_only: false,
+                        })
+                    } else {
+                        None
+                    }
                 });
+            // A message withheld from the step is more than a reply not read.
+            if let Some(short) = &mut incomplete {
+                short.replies_only &= !partial_withheld;
+            }
             let (has_more, is_proven) = if incomplete.is_some() {
                 (true, false)
             } else {
@@ -4644,6 +4738,7 @@ impl Sink {
                 listed_ms,
                 newer,
                 incomplete,
+                rows_doubted: unclaimed || partial_withheld || shortfall,
                 notice: synthesis
                     .as_ref()
                     .and_then(|synthesis| bounded_all_notice(synthesis.long)),

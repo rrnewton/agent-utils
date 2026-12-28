@@ -5031,3 +5031,250 @@ async fn a_withheld_snippet_leaves_a_held_recap_pending() {
          changed: {floor:?}"
     );
 }
+
+/// A held recap window whose copy a real fill proved, with Main re-listed
+/// once its band settled: what the `#3468` tests below need before they
+/// spoil one fact at a time, since a window that already pended couldn't
+/// say which fact pended it.
+async fn filled_recap_copy(d: &Deployment, clock: &Arc<ManualClock>, until_ms: i64) {
+    let main = format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=main&limit=99");
+    for _ in 0..2 {
+        vibe_talk::ops::recap(
+            &d.state,
+            vibe_talk::auth::Scope::Write,
+            READ_CHANNEL,
+            T0 - MINUTE,
+            until_ms,
+            false,
+        )
+        .await
+        .expect("the held copy answers while it fills");
+        filled(&d.state).await;
+        clock.advance(11 * MINUTE);
+        get(&d.state, &main).await;
+    }
+}
+
+async fn held_recap(
+    d: &Deployment,
+    since_ms: i64,
+    until_ms: i64,
+) -> vibe_talk::recap::RecapResponse {
+    vibe_talk::ops::recap(
+        &d.state,
+        vibe_talk::auth::Scope::TestRead,
+        READ_CHANNEL,
+        since_ms,
+        until_ms,
+        false,
+    )
+    .await
+    .expect("the held copy answers")
+}
+
+fn recap_texts(response: &vibe_talk::recap::RecapResponse) -> Vec<&str> {
+    response
+        .groups
+        .iter()
+        .flat_map(|group| group.messages.iter())
+        .map(|message| message.message.content.as_str())
+        .collect()
+}
+
+/// `#3468`: a snippet below the newest held page leaves the recap pending
+/// too. The five-row test above can't see this, since the newest page's
+/// doubt covered the whole scope there; here coverage proves the stretch
+/// the step back serves, so only the snippet that step withholds can say
+/// the window is short a message.
+#[tokio::test]
+async fn a_snippet_below_the_newest_held_page_leaves_the_recap_pending() {
+    let clock = ManualClock::at(T0 + 4 * HOUR);
+    let d = deployment(false, 150, &clock).await;
+    filled_recap_copy(&d, &clock, T0 + 3 * HOUR).await;
+
+    let whole = held_recap(&d, T0 - MINUTE, T0 + 3 * HOUR).await;
+    assert_eq!(whole.counts.unread, 150, "{whole:?}");
+    assert!(
+        !whole.pending && !whole.truncated,
+        "the copy proved this window whole first, threadless list and all: {whole:?}"
+    );
+
+    clock.advance(MINUTE);
+    let status = ingest(
+        &d.state,
+        pushed(
+            "e-below",
+            "create",
+            &said(&d.fake, &d.ids[10], "message 10 with…"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(
+        cached(&d.cache, &read_chan(), &d.ids[10]).content_partial,
+        "the pushed text may be a snippet"
+    );
+    settled(&d.state).await;
+
+    let short = held_recap(&d, T0 - MINUTE, T0 + 3 * HOUR).await;
+    assert_eq!(
+        short.counts.unread, 149,
+        "the snippet isn't shown as a whole message: {short:?}"
+    );
+    assert!(
+        short.pending && short.truncated,
+        "a withheld snippet below the newest page left the recap exact-looking: {short:?}"
+    );
+}
+
+/// `#3468`: a historical held window keeps a thread that was active in it
+/// and again after it. The summary names only the thread's latest
+/// activity, so requiring that activity to stand inside the window
+/// dropped the thread whenever its root sat below the Main walk, and
+/// nothing else in the answer said a scope went unread.
+///
+/// The thread is read before the channel grows around it, because the
+/// timeline fake picks a thread out of the channel's newest hundred
+/// messages and couldn't fill this one afterwards. That staging is also
+/// what makes the assertion strong: the copy demonstrably holds the
+/// in-window reply, Main's own pages never carry it once replies stand
+/// apart as Discord's do, and the list is the only read that can name
+/// the thread.
+#[tokio::test]
+async fn a_historical_held_recap_keeps_a_thread_updated_after_its_window() {
+    let clock = ManualClock::at(T0 + 5 * HOUR);
+    let d = deployment(false, 0, &clock).await;
+    let chan = id(READ_CHANNEL);
+    let root = d
+        .fake
+        .seed_thread_at(&chan, "Ada", "old root", "old-thread", true, None, Some(T0));
+    let in_window = d.fake.seed_thread_at(
+        &chan,
+        "Ada",
+        "reply in window",
+        "old-thread",
+        false,
+        Some(&root),
+        Some(T0 + 120 * MINUTE + MINUTE / 2),
+    );
+    d.fake.seed_thread_at(
+        &chan,
+        "Ada",
+        "reply after window",
+        "old-thread",
+        false,
+        Some(&root),
+        Some(T0 + 140 * MINUTE + MINUTE / 2),
+    );
+    in_band(
+        &d.state,
+        vibe_talk::auth::Scope::Write,
+        READ_CHANNEL,
+        TimelineRequest {
+            thread_id: Some("old-thread".to_owned()),
+            ..ask(TimelineView::Thread, 99)
+        },
+    )
+    .await;
+    assert!(
+        holds(&d.cache, &read_chan(), &in_window),
+        "the copy holds the in-window reply before Main grows around it"
+    );
+    d.fake.keep_replies_apart();
+    for i in 1..=250_i64 {
+        d.fake
+            .seed_at(&chan, "Ada", &format!("main {i}"), T0 + i * MINUTE);
+    }
+    filled_recap_copy(&d, &clock, T0 + 260 * MINUTE).await;
+    assert!(
+        holds(&d.cache, &read_chan(), &in_window),
+        "the fill neither lost nor needed to fetch the reply again"
+    );
+
+    // Main's held walk stops well below the window's start and still well
+    // above the root, so the thread list is the only thing naming it.
+    let historical = held_recap(&d, T0 + 110 * MINUTE, T0 + 130 * MINUTE).await;
+    let texts = recap_texts(&historical);
+    assert!(
+        texts.contains(&"reply in window"),
+        "a thread updated after the window lost its in-window reply: {historical:?}"
+    );
+    assert!(
+        !texts.contains(&"reply after window"),
+        "the late reply that named the thread doesn't stand in the window: {historical:?}"
+    );
+    assert_eq!(
+        historical.counts.unread, 21,
+        "twenty Main messages and the reply, each once: {historical:?}"
+    );
+    assert!(
+        !historical.pending && !historical.truncated,
+        "every scope the window needed was read and proved: {historical:?}"
+    );
+}
+
+/// `#3468`: a thread list that hands back nothing still says why. A
+/// threadless channel's list is proven empty and its recap stays exact,
+/// while records the list can't carry — here an old thread whose root
+/// arrived only as a push snippet, below everything the window's Main
+/// walk reads — leave the same window pending rather than exact-looking.
+#[tokio::test]
+async fn an_absent_thread_list_pends_a_held_recap_only_where_records_stand_behind_it() {
+    let clock = ManualClock::at(T0 + 4 * HOUR);
+    let d = deployment(false, 150, &clock).await;
+    filled_recap_copy(&d, &clock, T0 + 3 * HOUR).await;
+
+    let whole = held_recap(&d, T0 + 100 * MINUTE, T0 + 160 * MINUTE).await;
+    assert_eq!(whole.counts.unread, 50, "{whole:?}");
+    assert!(
+        !whole.pending && !whole.truncated,
+        "a proven-empty list doesn't pend a threadless channel: {whole:?}"
+    );
+
+    let chan = id(READ_CHANNEL);
+    let root = d.fake.seed_thread_at(
+        &chan,
+        "Ada",
+        "old root",
+        "old-thread",
+        true,
+        None,
+        Some(T0 - 10 * MINUTE),
+    );
+    let reply = d.fake.seed_thread_at(
+        &chan,
+        "Ada",
+        "old reply",
+        "old-thread",
+        false,
+        Some(&root),
+        Some(T0 - 9 * MINUTE),
+    );
+    clock.advance(MINUTE);
+    for (event, message, text) in [
+        ("e-root", &root, "old root with…"),
+        ("e-reply", &reply, "old reply with…"),
+    ] {
+        let status = ingest(
+            &d.state,
+            pushed(event, "create", &said(&d.fake, message, text)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+    assert!(
+        cached(&d.cache, &read_chan(), &root).content_partial,
+        "the root arrived only as a snippet, so the list can't carry its thread"
+    );
+    settled(&d.state).await;
+
+    let doubted = held_recap(&d, T0 + 100 * MINUTE, T0 + 160 * MINUTE).await;
+    assert_eq!(
+        doubted.counts.unread, 50,
+        "the old thread adds nothing to this window: {doubted:?}"
+    );
+    assert!(
+        doubted.pending && doubted.truncated,
+        "records behind an absent list left the recap exact-looking: {doubted:?}"
+    );
+}

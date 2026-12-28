@@ -2422,7 +2422,7 @@ fn read_channels_phrase(activity: &ops::Activity) -> String {
 
 /// Render an [`ops::Activity`] for a model, within about `cap` bytes.
 ///
-/// The first line answers "what was the last thing said, and where?" in this server's own words —
+/// The first line names the newest message this answer shows, in this server's own words —
 /// channel, local time, how long ago — and points at the line that holds the rest, which stays in
 /// the fence with everything else a third party wrote. Then the window, the speaking rules, and
 /// one block per channel, most recent first, each with an honest count and its messages in full
@@ -2454,9 +2454,16 @@ fn activity_text(
         .channels
         .iter()
         .any(|part| part.read.as_ref().is_ok_and(|read| read.reached_in_window));
+    // "This answer shows", never "overall" or "any channel holds"
+    // (`#3468` review): the newest line follows every visible-row
+    // filter, so an unread catch-up names the newest unread message,
+    // a hidden one leaves infrastructure's time unspoken, and a
+    // placeholder is newest in neither. The older branches make the
+    // same claim about the same filtered line.
     let mut head = match activity.newest() {
         Some((channel, newest)) if activity.covers(newest.at_ms) => format!(
-            "Newest message overall: {}, {} ({}). Its line is the last one under {} below.\n",
+            "The newest message this answer shows is in {}, {} ({}). Its line is the \
+             last one under {} below.\n",
             channel.display_name(),
             newest.entry.spoken_time,
             age(activity.now_ms, newest.at_ms),
@@ -2471,8 +2478,8 @@ fn activity_text(
             age(activity.now_ms, newest.at_ms)
         ),
         Some((channel, newest)) => format!(
-            "No messages in the last {span} in {}. The newest message any channel holds is older: \
-             {}, {} ({}).\n",
+            "No messages in the last {span} in {}. The newest message this answer can \
+             show is older: {}, {} ({}).\n",
             read_channels_phrase(activity),
             channel.display_name(),
             newest.entry.spoken_time,
@@ -2501,8 +2508,7 @@ fn activity_text(
         head.push_str(
             "ONLY UNREAD messages are counted and shown: those the user has not marked read on this \
              server (Done on the voice page, or their own). A channel with nothing unread isn't \
-             necessarily a channel with no messages. The newest message overall named above may \
-             be one already read.\n",
+             necessarily a channel with no messages.\n",
         );
     }
     let channels = activity.channels.len();
@@ -3972,6 +3978,15 @@ mod tests {
     }
 
     async fn rendered(state: &AppState, hours: Option<u64>, cap: usize) -> String {
+        rendered_filtered(state, hours, cap, false).await
+    }
+
+    async fn rendered_filtered(
+        state: &AppState,
+        hours: Option<u64>,
+        cap: usize,
+        unread_only: bool,
+    ) -> String {
         let activity = ops::activity(
             state,
             Scope::Read,
@@ -3979,7 +3994,7 @@ mod tests {
                 hours,
                 per_channel_limit: None,
                 now_ms: NOW,
-                unread_only: false,
+                unread_only,
                 include_system: false,
                 channels: &[],
                 channel: None,
@@ -4004,7 +4019,7 @@ mod tests {
         let text = rendered(&state, None, MAX_ACTIVITY_BYTES).await;
         let first = text.lines().next().expect("a first line");
         assert!(
-            first.starts_with("Newest message overall: lead team, ")
+            first.starts_with("The newest message this answer shows is in lead team, ")
                 && first.contains("(20 minutes ago)"),
             "{first}"
         );
@@ -4036,8 +4051,8 @@ mod tests {
         let text = rendered(&state, None, MAX_ACTIVITY_BYTES).await;
         assert!(
             text.starts_with(
-                "No messages in the last 24 hours in any channel. The newest message any \
-                 channel holds is older: build noise, "
+                "No messages in the last 24 hours in any channel. The newest message this \
+                 answer can show is older: build noise, "
             ),
             "{text}"
         );
@@ -4050,6 +4065,51 @@ mod tests {
         );
         let hour = rendered(&state, Some(1), MAX_ACTIVITY_BYTES).await;
         assert!(hour.contains("in the last hour"), "{hour}");
+    }
+
+    #[tokio::test]
+    async fn an_unread_catch_up_names_the_newest_message_it_shows_not_the_newest_there_is() {
+        // `#3468` review, through the rendering rather than the read:
+        // the ops test proved the newest line follows the unread filter,
+        // while the head went on calling it the newest overall and then
+        // hedging that it might be one already read. It can't be either.
+        // A Done message is the newest row here, so the age in the first
+        // line is what tells the two answers apart.
+        let (state, fake) = testing::state();
+        seed_ago(&fake, WRITE_CHANNEL, "unread work", 3 * HOUR);
+        let done = fake.seed_at(
+            &ChannelId(WRITE_CHANNEL.to_owned()),
+            "agent",
+            "already done",
+            NOW - HOUR,
+        );
+        ops::dismiss(&state, WRITE_CHANNEL, std::slice::from_ref(&done))
+            .await
+            .expect("the owner marked it done");
+
+        let text = rendered_filtered(&state, None, MAX_ACTIVITY_BYTES, true).await;
+        let first = text.lines().next().expect("a first line");
+        assert!(
+            first.starts_with("The newest message this answer shows is in lead team, ")
+                && first.contains("(about 3 hours ago)"),
+            "{first}"
+        );
+        assert!(!text.contains("overall"), "{text}");
+        assert!(!text.contains("may be one already read"), "{text}");
+        assert!(!text.contains("already done"), "{text}");
+        assert!(text.contains("unread work"), "{text}");
+
+        // Unfiltered, the Done message really is the newest line shown,
+        // which keeps the age above from passing on a fixture where
+        // nothing newer existed.
+        let text = rendered(&state, None, MAX_ACTIVITY_BYTES).await;
+        assert!(
+            text.lines()
+                .next()
+                .expect("a first line")
+                .contains("(about an hour ago)"),
+            "{text}"
+        );
     }
 
     #[tokio::test]
@@ -4103,7 +4163,7 @@ mod tests {
 
         // Ordinary work older than the window gives the head a newest
         // message to name, and it still can't call the window empty or
-        // claim that older message is the newest any channel holds.
+        // claim that older message is the newest there is.
         let (state, fake) = testing::state();
         seed_ago(&fake, READ_CHANNEL, "two days back", 50 * HOUR);
         weekly(&fake);

@@ -4140,40 +4140,37 @@ struct SuppressedSystem {
 }
 
 impl SuppressedSystem {
-    fn note(&mut self, channel: &ChannelId, message: &Message) {
-        let (thread, root) = system_keys(message);
+    /// Note one suppressed frame under every name `classification` knows
+    /// its thread by, and answer later frames from their own view in
+    /// [`Self::covers`]. The two views stand at different moments — the
+    /// root may go by before anything joined it, while the reply's view
+    /// holds the join — so each side asks the classification it has.
+    fn note(
+        &mut self,
+        classification: &crate::classification::Classification,
+        channel: &ChannelId,
+        message: &Message,
+    ) {
+        let (thread, roots) = classification.system_identity(message);
         if let Some(thread) = thread {
             self.threads.insert((channel.clone(), thread));
         }
-        if let Some(root) = root {
+        for root in roots {
             self.roots.insert((channel.clone(), root));
         }
     }
 
-    fn covers(&self, channel: &ChannelId, message: &Message) -> bool {
-        let (thread, root) = system_keys(message);
+    fn covers(
+        &self,
+        classification: &crate::classification::Classification,
+        channel: &ChannelId,
+        message: &Message,
+    ) -> bool {
+        let (thread, roots) = classification.system_identity(message);
         thread.is_some_and(|thread| self.threads.contains(&(channel.clone(), thread)))
-            || root.is_some_and(|root| self.roots.contains(&(channel.clone(), root)))
-    }
-}
-
-/// The thread and root a message names, for [`SuppressedSystem`]. A
-/// threadless message names itself as the root, which is the only identity
-/// a root-only decision has.
-fn system_keys(message: &Message) -> (Option<String>, Option<String>) {
-    match &message.thread {
-        Some(thread) => (
-            Some(thread.id.clone()),
-            if thread.is_root {
-                Some(message.id.as_str().to_owned())
-            } else {
-                thread
-                    .root_message_id
-                    .as_ref()
-                    .map(|root| root.as_str().to_owned())
-            },
-        ),
-        None => (None, Some(message.id.as_str().to_owned())),
+            || roots
+                .iter()
+                .any(|root| self.roots.contains(&(channel.clone(), root.clone())))
     }
 }
 
@@ -4202,7 +4199,7 @@ fn egress_classed(
         return Egress::Suppress;
     }
     if !show_system && classification.is_system_message(&live.message) {
-        suppressed.note(channel, &live.message);
+        suppressed.note(classification, channel, &live.message);
         return Egress::Suppress;
     }
     if !show_system
@@ -4213,7 +4210,7 @@ fn egress_classed(
                 .map(|thread| thread.id.as_str()),
             live.message.id.as_str(),
         )
-        && suppressed.covers(channel, &live.message)
+        && suppressed.covers(classification, channel, &live.message)
     {
         return Egress::Reset;
     }
@@ -4394,6 +4391,25 @@ async fn labels_egress(
     // (`#3470`): a root only the hub knows classes the labels, and an
     // owner's reply only the hub holds surfaces the thread they stand in.
     // Deciding from the resolved view first would have suppressed both.
+    //
+    // A copy nobody could name a thread for takes the same teaching,
+    // keyed on its own id (`#3468`). That arm holds a threadless copy by
+    // construction, and `known_thread` places exactly such a copy in the
+    // thread of its own id, its rootless replies beside it. Observing the
+    // copy's text alone threw the stamp away, since a forum root's text
+    // isn't its title and `observe_messages` deliberately doesn't read a
+    // system stamp, while the copy's presence defeated the unknown-id
+    // check below. A hidden subscriber got the label names for a root
+    // the message stream was suppressing in the same moment. The stamp
+    // is this server's own decision here, as it is at message egress:
+    // every arrival scrubs a carried one, and this copy came from the
+    // hub rather than the cache.
+    //
+    // The threadless arm then gives the held replies their say over
+    // everything that classes as system, as a landed thread list does.
+    // A record may have joined this root to a thread named nothing like
+    // it, and that thread's held owner reply shouldn't stay unasked
+    // because the copy in hand couldn't name it.
     let taught = match (&thread, &copy) {
         (Some(thread), _) => {
             crate::ops::teach_hub_thread(
@@ -4405,10 +4421,32 @@ async fn labels_egress(
             )
             .await
         }
-        (None, Some(copy)) => classification
-            .observe_messages(&*app.store, std::slice::from_ref(copy), writes.store())
+        (None, Some(copy)) => {
+            match crate::ops::teach_hub_thread(
+                app,
+                &event.channel_id,
+                &mut classification,
+                copy.id.as_str(),
+                writes,
+            )
             .await
-            .map_err(crate::ops::OpError::from),
+            {
+                Ok(()) => {
+                    let threads: Vec<String> =
+                        classification.system_thread_ids().into_iter().collect();
+                    crate::ops::surface_held_owner_replies(
+                        app,
+                        &event.channel_id,
+                        &mut classification,
+                        &threads,
+                        writes,
+                    )
+                    .await
+                    .map(|_| ())
+                }
+                Err(error) => Err(error),
+            }
+        }
         (None, None) => Ok(()),
     };
     if let Err(error) = taught {
@@ -6800,6 +6838,188 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_stamped_threadless_roots_labels_hide_and_its_rootless_reply_resets() {
+        // `#3468` review: labels were the live consumer that still
+        // ignored the stamp. A behind-page read can class a forum root
+        // from the name the provider holds separately and publish it
+        // stamped with no thread record, while its text isn't the title
+        // and no store or cache holds anything else. The message stream
+        // trusted that stamp and suppressed the root, where labels
+        // observed the copy's text alone and sent a hidden subscriber
+        // the label names, text-derived hashtags included, because the
+        // copy's presence defeated the unknown-id check. The same
+        // connection then missed its reset: the root was noted under its
+        // own id, and the owner's reply named the thread and no root.
+        let text = crate::testing::config_toml() + "\n[owner]\nuser_ids = [\"U0OWNER\"]\n";
+        let (mut state, _fake, _store) = crate::testing::state_with_store_from_toml(&text);
+        state.store = std::sync::Arc::new(crate::store::disabled::DisabledStore);
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        let mut stamped =
+            crate::cache::fixtures::message("400", "bot", "what does kvm mean #glossary", 1_000);
+        stamped.system = Some(crate::system_threads::SystemThread {
+            kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+            source: crate::system_threads::SOURCE_TITLE.to_owned(),
+        });
+        state.live.publish(&channel, stamped);
+        let labels = crate::contract::LiveLabelsEvent {
+            channel_id: channel.clone(),
+            message_id: crate::model::MessageId("400".to_owned()),
+            labels: vec!["glossary".to_owned()],
+            plain_labels: Vec::new(),
+            manual_labels: Vec::new(),
+            derived: true,
+            revision: 1,
+        };
+        assert_eq!(
+            labels_egress(&state, &labels, false, Writes::Memory).await,
+            Egress::Suppress,
+            "labels of a stamped threadless root leaked to a hidden subscriber"
+        );
+        assert_eq!(
+            labels_egress(&state, &labels, true, Writes::Memory).await,
+            Egress::Emit,
+            "a shown subscriber didn't get the labels"
+        );
+
+        // The root suppressing on the message stream is the control, so
+        // neither answer above can be a fixture that classed nothing.
+        let tail = state.live.subscribe(&channel, None).replay;
+        let mut root = tail
+            .iter()
+            .find(|live| live.message.id.as_str() == "400")
+            .expect("the published root")
+            .clone();
+        let mut suppressed = SuppressedSystem::default();
+        assert_eq!(
+            stream_egress(
+                &state,
+                &channel,
+                &mut root,
+                false,
+                Writes::Memory,
+                &mut suppressed
+            )
+            .await,
+            Egress::Suppress,
+            "the message stream leaked the stamped root"
+        );
+
+        // The owner joins it, in a copy that names the thread and no
+        // root. Labels asked about now come back, which is what stops
+        // the fix being the stamp alone: nothing in the root's own copy
+        // says anyone joined, so what the hub holds beside it has to
+        // teach the view. The stream that already suppressed the root
+        // ends with a reset instead, since no later frame can put the
+        // root back in front of the reply.
+        let mut reply = in_thread("401", "U0OWNER", "thank you", "400", false);
+        reply.thread.as_mut().expect("thread").root_message_id = None;
+        reply.timestamp = crate::clock::iso_from_ms(2_000);
+        state.live.publish_reply(&channel, reply);
+        assert_eq!(
+            labels_egress(&state, &labels, false, Writes::Memory).await,
+            Egress::Emit,
+            "an owner's reply only the hub holds didn't surface the labels"
+        );
+        let tail = state.live.subscribe(&channel, None).replay;
+        let mut reply = tail
+            .iter()
+            .find(|live| live.message.id.as_str() == "401")
+            .expect("the published reply")
+            .clone();
+        assert_eq!(
+            stream_egress(
+                &state,
+                &channel,
+                &mut reply,
+                false,
+                Writes::Memory,
+                &mut suppressed
+            )
+            .await,
+            Egress::Reset,
+            "a surfaced rootless reply went out without the suppressed root"
+        );
+        assert_eq!(
+            reply.message.system, None,
+            "a surfaced reply still carried a system mark"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reset_follows_a_join_a_record_names_not_the_copys_own_ids() {
+        // `#3468`: the reset above can't rest on a thread id happening
+        // to equal a root id. Here the later view holds the join a thread
+        // record teaches it, threadless root `400` in a thread called
+        // `forum`, and the owner's reply still names no root. Keys taken from each
+        // copy, or a cross-check between thread ids and root ids, would
+        // both miss it; the classification knows the join, so the
+        // connection asks it.
+        let store = crate::store::disabled::DisabledStore;
+        let channel = ChannelId("C1".to_owned());
+        let mut root = crate::cache::fixtures::message("400", "bot", "what does kvm mean", 1_000);
+        root.system = Some(crate::system_threads::SystemThread {
+            kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+            source: crate::system_threads::SOURCE_TITLE.to_owned(),
+        });
+
+        // The root goes by first, before anything has joined it.
+        let mut suppressed = SuppressedSystem::default();
+        let mut before = crate::classification::Classification::empty(&channel);
+        before
+            .observe_hub_stamp(&store, &root)
+            .await
+            .expect("the stamp alone");
+        assert_eq!(
+            egress_classed(
+                &before,
+                &channel,
+                &mut live_of(root.clone()),
+                false,
+                &mut suppressed
+            ),
+            Egress::Suppress,
+            "the threadless root didn't go by hidden"
+        );
+
+        // A later view holds the record's join and the owner's reply has
+        // surfaced the thread it names.
+        let mut after = crate::classification::Classification::empty(&channel);
+        after
+            .observe_thread_root(
+                &store,
+                "forum",
+                &crate::model::MessageId("400".to_owned()),
+                false,
+            )
+            .await
+            .expect("the record's join");
+        after
+            .observe_hub_stamp(&store, &root)
+            .await
+            .expect("the stamped root, joined");
+        assert!(
+            after
+                .surface_thread(&store, "forum", false)
+                .await
+                .expect("the owner joined"),
+            "the joined thread wasn't system to surface"
+        );
+        let mut reply = in_thread("401", "U0OWNER", "thank you", "forum", false);
+        reply.thread.as_mut().expect("thread").root_message_id = None;
+        assert_eq!(
+            egress_classed(
+                &after,
+                &channel,
+                &mut live_of(reply),
+                false,
+                &mut suppressed
+            ),
+            Egress::Reset,
+            "a reply in a differently named thread went out without its root"
+        );
     }
 
     #[tokio::test]

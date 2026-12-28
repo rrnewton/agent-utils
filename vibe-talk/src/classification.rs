@@ -52,7 +52,7 @@
 //! than taking the whole channel away over a write nobody needed for this
 //! answer.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::model::{ChannelId, Message, MessageId};
 use crate::own_read::{Accounts, Choice};
@@ -472,6 +472,64 @@ impl Classification {
                     .filter(|thread| self.has_system_row(thread))
                     .cloned()
             })
+    }
+
+    /// The thread a message stands in as this view knows it, and every
+    /// root id that thread is known by (`#3468`).
+    ///
+    /// What a live connection keys its suppressed system traffic on. The
+    /// copy alone isn't enough for that, because its halves arrive at
+    /// different times: a stamped threadless root goes by hidden under
+    /// its own id, and the owner's later reply names a thread and no
+    /// root, so keys taken from each copy never meet and the reply goes
+    /// out without the exchange ahead of it. This view does know the
+    /// join by then, through a reply, a record or a row, so the identity
+    /// comes from it rather than from comparing a thread id with a root
+    /// id — a record can just as well join that root to a thread named
+    /// nothing like it.
+    ///
+    /// The roots stay plural for the same reason. A validated row may
+    /// refuse the root a join proves, and a stale join can stand beside
+    /// a corrected one, so picking one root first would drop whichever
+    /// half an earlier frame was noted under.
+    #[must_use]
+    pub(crate) fn system_identity(&self, message: &Message) -> (Option<String>, BTreeSet<String>) {
+        let mut roots = BTreeSet::new();
+        let thread = match &message.thread {
+            Some(thread) => {
+                if thread.is_root {
+                    roots.insert(message.id.as_str().to_owned());
+                } else if let Some(root) = &thread.root_message_id {
+                    roots.insert(root.as_str().to_owned());
+                }
+                Some(thread.id.clone())
+            }
+            None => {
+                // A threadless message names itself as the root, which is
+                // the only identity a root-only decision has.
+                roots.insert(message.id.as_str().to_owned());
+                self.joins
+                    .get(message.id.as_str())
+                    .cloned()
+                    .or_else(|| self.thread_of_root(message.id.as_str()))
+            }
+        };
+        if let Some(thread_id) = &thread {
+            if let Some(root) = self
+                .system_row(thread_id)
+                .or_else(|| self.surfaced_row(thread_id))
+                .and_then(|row| row.root_message_id.as_ref())
+            {
+                roots.insert(root.as_str().to_owned());
+            }
+            roots.extend(
+                self.joins
+                    .iter()
+                    .filter(|(_, joined)| *joined == thread_id)
+                    .map(|(root, _)| root.clone()),
+            );
+        }
+        (thread, roots)
     }
 
     /// The classed roots no thread has claimed in this view yet, weekly and

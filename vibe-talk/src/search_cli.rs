@@ -18,9 +18,11 @@
 //! in the printed line, since a hit nobody can tell from ordinary work
 //! isn't marked in any sense that matters. A server too old to report
 //! `system_messages_supported` is refused before anything is asked of it,
-//! here and in `recap` ([`require_system_messages_supported`]), because
-//! the old server ignores a parameter it never declared and the new
-//! client would print infrastructure as unread news.
+//! here and in `recap` ([`require_system_messages_supported`]). The
+//! capability is all-or-nothing: 0.32.0's search route did declare the
+//! flag, but its classifier still leaked a blocked forum root and left
+//! shown threadless roots unmarked, so declaring a parameter wasn't yet
+//! honouring the claim.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -54,9 +56,10 @@ bind address; 0.0.0.0 and [::] are reached on loopback. Deep links are built on 
 else the configuration's [server] public_url, else the address the server was reached at —
 never a hard-coded host.
 
-The server must report system_messages_supported in its client config. An older
-one ignores include_system, so this command refuses it in both flag states and
-names the version gap rather than printing infrastructure as ordinary hits, or
+The server must report system_messages_supported in its client config. That
+capability covers every door at once, so this command refuses a server without
+it in both flag states and names the version gap, even where one route learned
+the flag earlier, rather than printing infrastructure as ordinary hits, or
 shown hits without their mark.
 
 Only the cached window is searched: the lines after the hits say how far back each
@@ -353,8 +356,9 @@ struct ScopeAnswer {
     capped: u64,
     partial: u64,
     withheld: u64,
-    #[serde(default)]
-    stale: u64,
+    // No `stale` here: the server counts that over both partitions it
+    // hands out, while this command drops the transcript bucket below,
+    // so the coverage line recounts the hits it actually prints.
     #[serde(default)]
     dropped_ms: Option<i64>,
 }
@@ -414,15 +418,28 @@ fn coverage_lines(answer: &SearchAnswer) -> Vec<String> {
                 scope.partial
             ));
         }
-        if scope.stale > 0 {
+        // Recounted from this client's own hits (`#3468` review): the
+        // server's `stale` covers transcript hits too, and this command
+        // never prints that bucket, so trusting the counter could name
+        // rows above the line that aren't there.
+        let stale = answer
+            .hits
+            .iter()
+            .filter(|hit| {
+                hit.channel_id == scope.channel.id
+                    && scope
+                        .dropped_ms
+                        .is_some_and(|dropped| hit.observed_ms.is_some_and(|seen| seen <= dropped))
+            })
+            .count();
+        if stale > 0 {
             // `#1533 vibe-talk-record-completeness`: name the real reason and its time; the
             // hits themselves are printed above, flagged by this line, never hidden.
             let when = scope
                 .dropped_ms
                 .map_or_else(|| "an unknown time".to_owned(), crate::recap::et_label);
             line.push_str(&format!(
-                "; {} may be stale (channel had a dropped update at {when})",
-                scope.stale
+                "; {stale} may be stale (channel had a dropped update at {when})"
             ));
         }
         if scope.withheld > 0 {
@@ -532,9 +549,8 @@ async fn read_json<T: serde::de::DeserializeOwned>(
 /// The query parameters both search calls send, built once so one channel
 /// and every channel can't drift apart (`#3468`). `include_system=true` is
 /// sent only when it was asked for, in the routes' one spelling — a bool,
-/// never `=1` — and omitted otherwise, because absent already means hidden
-/// and an older server shouldn't be handed a parameter it would ignore on
-/// the ordinary path.
+/// never `=1` — and omitted otherwise, because absent already means hidden, so
+/// the ordinary path sends nothing the capability hasn't already covered.
 fn search_params<'a>(
     query: &'a str,
     limit: &'a str,
@@ -565,15 +581,17 @@ struct SystemMessages {
 /// No CLI command checked a `*_supported` capability before this one, so
 /// the pattern follows the page's instead: the capability is read from
 /// client-config, absent means false, and nothing probes the route
-/// behind it to find out. An older server ignores `include_system`
-/// because it never declared the parameter, which makes the answer
-/// wrong in both flag states rather than only in the hidden one. Hidden,
-/// recap counts infrastructure as unread news and search lets it spend
-/// the limit. Shown, the same rows do arrive, but unmarked and counted
-/// as read state, where both commands promise a mark and a count apart.
-/// There's no state worth printing, so both fail closed and name the
-/// version gap; printing one with a warning would still hand an agent
-/// numbers it can't tell from true ones.
+/// behind it to find out. There's deliberately no version check beside
+/// it, because the capability is all-or-nothing and the routes learned
+/// the flag at different times. Recap's route never declared it before
+/// the capability, while 0.32.0's search did and `/page` had it earlier
+/// still; that search nevertheless leaked a blocked forum root and left
+/// shown threadless roots unmarked, and the page's classifier moved in
+/// the same stack. A per-route history table would trust a declared
+/// parameter for semantics it didn't yet have. Hidden, infrastructure
+/// can therefore still arrive or count as ordinary work; shown, it can
+/// arrive unmarked or carrying read state. There's no state worth
+/// printing, so every caller fails closed and names the version gap.
 ///
 /// # Errors
 ///
@@ -607,24 +625,34 @@ pub(crate) async fn require_system_messages_supported(
             format!(" (it reports version {version})")
         });
     let wrong = match (command, include_system) {
-        ("recap", false) => "it would count this server's own system messages as unread news",
+        ("recap", false) => "counts this server's own system messages as unread news",
         ("recap", true) => {
-            "it would print this server's own system messages as DONE or UNREAD \
+            "prints this server's own system messages as DONE or UNREAD \
              rather than tagged SYSTEM and counted apart"
         }
-        (_, false) => {
-            "it would return this server's own system messages as ordinary hits \
+        ("search-server", false) => {
+            "can return this server's own system messages as ordinary hits \
              and let them spend the limit"
         }
-        (_, true) => {
-            "it would return this server's own system messages unmarked, where \
+        ("search-server", true) => {
+            "can return this server's own system messages unmarked, where \
              shown infrastructure carries a mark"
+        }
+        (_, false) => {
+            "can return or count this server's own system messages as \
+             ordinary work"
+        }
+        (_, true) => {
+            "can return this server's own system messages unmarked or \
+             carrying read state, where shown infrastructure is marked \
+             and counted apart"
         }
     };
     anyhow::bail!(
-        "the running server doesn't report system_messages_supported{version}, so \
-         it's older than this client and ignores include_system; {command} won't \
-         print an answer it knows is wrong, since {wrong}. Upgrade the server, \
+        "the running server doesn't report system_messages_supported{version}. \
+         That capability covers every door at once, so {command} won't print an \
+         answer from it even where one route learned include_system earlier, \
+         since a server without it {wrong}. Upgrade and restart the server, \
          then ask again"
     )
 }
@@ -680,9 +708,9 @@ pub async fn run(options: Options) -> anyhow::Result<String> {
         .build()
         .context("building the HTTP client")?;
     // The capability first (`#3468`), before the channel list or the
-    // search: an older server's answer is wrong in both flag states, and
-    // asking it anyway would leave this command holding hits it then has
-    // to refuse to print.
+    // search: a server without the whole claim can't be trusted in
+    // either flag state, and asking it anyway would leave this command
+    // holding hits it then has to refuse to print.
     require_system_messages_supported(
         &client,
         &base,
@@ -1056,7 +1084,6 @@ mod tests {
                 capped: 0,
                 partial: 0,
                 withheld: 0,
-                stale: 0,
                 dropped_ms: None,
             }],
             resume_below_ms: None,
@@ -1073,6 +1100,7 @@ mod tests {
         // printed and flagged with the drop's time; "thread in doubt" is not said of it.
         let mut hit = message("M 1", "C1", "collapsable sections inside the summary");
         hit.timestamp = "1794503204.193669".to_owned();
+        hit.observed_ms = Some(1_794_671_690_891);
         let answer = SearchAnswer {
             hits: vec![hit],
             scopes: vec![ScopeAnswer {
@@ -1086,7 +1114,6 @@ mod tests {
                 capped: 0,
                 partial: 0,
                 withheld: 0,
-                stale: 1,
                 dropped_ms: Some(1_794_671_690_891),
             }],
             resume_below_ms: None,
@@ -1098,6 +1125,51 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("thread in doubt"), "{out}");
+    }
+
+    #[test]
+    fn the_stale_line_counts_only_the_hits_this_command_prints() {
+        // `#3468` review: the server's `stale` covers both partitions it
+        // handed out, which is right for the page. This command drops the
+        // transcript bucket while deserializing, so trusting that counter
+        // would flag three rows above a line holding one of them. A hit
+        // seen after the drop stands beside the stale one, so the recount
+        // can't pass by counting every hit either.
+        let dropped = 1_794_671_690_891;
+        let mut stale_hit = message("M1", "C1", "seen before the drop");
+        stale_hit.observed_ms = Some(dropped);
+        let mut fresh = message("M2", "C1", "seen after the drop");
+        fresh.observed_ms = Some(dropped + 1);
+        let mut traces = vec![
+            message("T1", "C1", "a trace"),
+            message("T2", "C1", "another trace"),
+        ];
+        for trace in &mut traces {
+            trace.observed_ms = Some(dropped);
+        }
+        let answer: SearchAnswer = serde_json::from_value(serde_json::json!({
+            "hits": [stale_hit, fresh],
+            "transcript_hits": traces,
+            "scopes": [{
+                "channel": {"id": "C1", "label": "lead", "writable": false},
+                "state": "searched",
+                "reason": null,
+                "searched_back_to_ms": null,
+                "held_from_ms": null,
+                "whole": true,
+                "expanding": false,
+                "capped": 0,
+                "partial": 0,
+                "withheld": 0,
+                "stale": 3,
+                "dropped_ms": dropped,
+            }],
+            "resume_below_ms": null,
+        }))
+        .expect("the server's answer parses");
+        let out = render("https://vibe.example", &answer);
+        assert!(out.contains("; 1 may be stale"), "{out}");
+        assert!(!out.contains("a trace"), "{out}");
     }
 
     #[test]
@@ -1201,7 +1273,6 @@ mod tests {
                 capped: 0,
                 partial: 4,
                 withheld: 1,
-                stale: 0,
                 dropped_ms: None,
             }],
             resume_below_ms: None,
@@ -1254,8 +1325,10 @@ mod tests {
     async fn an_older_server_is_refused_before_the_search_in_both_flag_states() {
         // `#3468` review. Neither this command nor `recap` checked
         // `system_messages_supported`, so a new client against an older
-        // server printed infrastructure as unread news: the old server
-        // ignores a parameter it never declared. Hidden is the plainer
+        // server could print infrastructure as ordinary hits. 0.32.0's
+        // route declared the flag, but its classifier didn't yet meet
+        // the whole claim, so the capability rather than the version is
+        // what this refuses on. Hidden is the plainer
         // lie, and shown isn't true either, since the rows arrive
         // unmarked where this command promises a mark.
         let dir = crate::testing::TempDir::new("search-cli-capability");

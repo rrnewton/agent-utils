@@ -26,6 +26,17 @@
 //! only asserts a weekly text is absent would pass against all three for
 //! the wrong reason, which is why they're written down here.
 //!
+//! A tool whose manifest entry offers `include_system` also needs a
+//! server that claims the whole capability (`#3468` review). Three of
+//! the routes behind today's four didn't declare the parameter before
+//! it, and serde doesn't deny unknown fields, so a new client would
+//! have printed infrastructure as ordinary news in either flag state;
+//! `/page` declared it earlier, but its classifier moved in the same
+//! stack, and the capability is all-or-nothing rather than a history of
+//! which route learned what first. The descriptor decides, so a tool
+//! that gains the argument gains the check with it, while explicit
+//! reads and writes make no config request at all.
+//!
 //! The read/write split is the manifest's: a tool that mutates is called with the WRITE
 //! token, and one whose manifest entry asks for approval first (`post_reply` while the
 //! owner has ask-before-send on) asks for confirmation unless `--yes` is given. Every
@@ -68,6 +79,19 @@ pub fn subcommand_names() -> Vec<String> {
     generated_tools().iter().map(subcommand_name).collect()
 }
 
+/// Whether this tool's manifest entry offers `include_system`
+/// (`#3468`). The descriptor is the whole of the answer, never a list
+/// of names beside it: the manifest test pins the property's type and
+/// wording, and the census here pins today's set, so a malformed or
+/// newly flagged entry fails a test rather than quietly skipping the
+/// capability check its argument needs.
+fn offers_include_system(tool: &ToolDescriptor) -> bool {
+    tool.arguments
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|properties| properties.contains_key("include_system"))
+}
+
 /// Help for one generated subcommand, from its manifest entry.
 #[must_use]
 pub fn usage(tool: &ToolDescriptor) -> String {
@@ -103,6 +127,14 @@ pub fn usage(tool: &ToolDescriptor) -> String {
         "\nSame arguments as the MCP tool of the same name. --json prints the server's \
          answer structured; --yes skips the confirmation a posting tool asks for.\n",
     );
+    if offers_include_system(tool) {
+        out.push_str(
+            "The server must report system_messages_supported in its client config: \
+             that capability covers every door at once, so this command refuses a \
+             server without it in both flag states, even where one route learned \
+             include_system earlier.\n",
+        );
+    }
     out
 }
 
@@ -329,8 +361,9 @@ fn render(base: &str, link_base: &str, channels: &[ChannelInfo], body: &Value) -
 ///
 /// # Errors
 ///
-/// The arguments do not parse, the configuration or token cannot be read, a posting was
-/// not confirmed, the server cannot be reached, or it refuses.
+/// The arguments do not parse, the configuration or token cannot be read, a flagged
+/// tool's server doesn't report `system_messages_supported`, a posting was not
+/// confirmed, the server cannot be reached, or it refuses.
 pub async fn run(tool: &ToolDescriptor, args: Vec<String>) -> anyhow::Result<String> {
     let Some(options) = parse(tool, args)? else {
         return Ok(String::new());
@@ -396,6 +429,33 @@ pub async fn run(tool: &ToolDescriptor, args: Vec<String>) -> anyhow::Result<Str
         .clone()
         .or_else(|| config.as_ref().and_then(|c| c.public_base_url.clone()))
         .unwrap_or_else(|| base.clone());
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(120))
+        .build()
+        .context("building the HTTP client")?;
+    // The capability before the confirmation and before any request
+    // takes shape (`#3468` review), where the manifest offers the flag
+    // and nowhere else. Asking somebody to confirm a posting and then
+    // refusing the server would waste the one answer only they can
+    // give, and an unflagged tool shouldn't pay a config request for a
+    // parameter it never sends.
+    if offers_include_system(tool) {
+        let include_system = options
+            .arguments
+            .get("include_system")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        crate::search_cli::require_system_messages_supported(
+            &client,
+            &base,
+            &token,
+            &subcommand_name(tool),
+            include_system,
+        )
+        .await?;
+    }
     if tool.mutates && tool.approval == ApprovalMode::RequiresApproval && !options.yes {
         eprintln!(
             "{} changes something outside this server ({} {}).",
@@ -414,12 +474,6 @@ pub async fn run(tool: &ToolDescriptor, args: Vec<String>) -> anyhow::Result<Str
         }
     }
     let (path, rest) = request_parts(tool, &options.arguments);
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(120))
-        .build()
-        .context("building the HTTP client")?;
     let url = format!("{base}{path}");
     // `#3468`: a manifest boolean needs no special case on either door.
     // A POST carries it as a boolean field in the body, which is where the
@@ -582,12 +636,7 @@ mod tests {
         // whatever anybody asks.
         let flagged: BTreeSet<&str> = generated_tools()
             .iter()
-            .filter(|tool| {
-                tool.arguments
-                    .get("properties")
-                    .and_then(Value::as_object)
-                    .is_some_and(|properties| properties.contains_key("include_system"))
-            })
+            .filter(|tool| offers_include_system(tool))
             .map(|tool| tool.name)
             .collect();
         assert_eq!(
@@ -632,7 +681,17 @@ mod tests {
                 "{name}: {}",
                 usage(&tool)
             );
+            assert!(
+                usage(&tool).contains("system_messages_supported"),
+                "{name}: {}",
+                usage(&tool)
+            );
         }
+
+        assert!(
+            !usage(&tool("list_channels")).contains("system_messages_supported"),
+            "an unflagged tool's help promises a check it never makes"
+        );
 
         // Spelled out, it takes `true` or `false` and nothing else. `=1`
         // isn't a spelling the routes accept, so it isn't one here either.
@@ -727,5 +786,278 @@ mod tests {
             out.contains("\"system\"") && out.contains("glossary_definitions"),
             "a digest entry in the plain fallback: {out}"
         );
+    }
+
+    /// One request the stub was asked for: method, path with its query,
+    /// and body. The body matters because `find-message` is a POST, and
+    /// a check that only watched paths couldn't say whether its flag
+    /// travelled.
+    type Asked = (String, String, String);
+
+    #[derive(Clone)]
+    struct Stub {
+        /// What client-config answers: a status and its exact text, so a
+        /// refusal and a malformed answer are the same fixture as a
+        /// well-formed one.
+        config: (u16, String),
+        requests: std::sync::Arc<std::sync::Mutex<Vec<Asked>>>,
+    }
+
+    async fn stub_answer(
+        axum::extract::State(stub): axum::extract::State<Stub>,
+        method: axum::http::Method,
+        uri: axum::http::Uri,
+        body: axum::body::Bytes,
+    ) -> (axum::http::StatusCode, String) {
+        stub.requests.lock().expect("requests").push((
+            method.to_string(),
+            uri.to_string(),
+            String::from_utf8_lossy(&body).into_owned(),
+        ));
+        if uri.path() == "/api/v1/client-config" {
+            (
+                axum::http::StatusCode::from_u16(stub.config.0).expect("a status"),
+                stub.config.1.clone(),
+            )
+        } else {
+            (axum::http::StatusCode::OK, "{}".to_owned())
+        }
+    }
+
+    async fn start_stub(
+        config: (u16, String),
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<Asked>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let base = format!("http://{}", listener.local_addr().expect("an address"));
+        let app = axum::Router::new().fallback(stub_answer).with_state(Stub {
+            config,
+            requests: std::sync::Arc::clone(&requests),
+        });
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("the stub serves");
+        });
+        (base, requests, task)
+    }
+
+    async fn run_against(
+        tool: &ToolDescriptor,
+        base: &str,
+        token: &std::path::Path,
+        args: &[&str],
+    ) -> anyhow::Result<String> {
+        let mut argv: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        argv.extend([
+            "--json".to_owned(),
+            "--server".to_owned(),
+            base.to_owned(),
+            "--token-file".to_owned(),
+            token.display().to_string(),
+        ]);
+        run(tool, argv).await
+    }
+
+    #[tokio::test]
+    async fn a_flagged_generated_tool_refuses_a_server_without_the_whole_capability() {
+        // `#3468` review: `recap` and `search-server` checked the
+        // capability and this module never read client-config at all, so
+        // three routes that hadn't declared the parameter answered a new
+        // client with infrastructure as ordinary news. `/page` had
+        // declared it, which is why the check is the capability rather
+        // than a version: the claim covers every door, and a route that
+        // learned the flag early still ran the older classifier. The
+        // request log is what shows the check running first, since a
+        // refusal beside a data request would already have asked.
+        let dir = crate::testing::TempDir::new("tool-cli-capability");
+        let token = dir.path().join("token");
+        std::fs::write(&token, "read-token\n").expect("token");
+        // Every flagged tool, with the arguments it really requires and
+        // the request its manifest entry should build. The set assertion
+        // below is what keeps a newly flagged tool from going uncovered.
+        let cases: [(&str, &[&str], &str, &str); 4] = [
+            ("recent_activity", &[], "GET", "/api/v1/activity"),
+            (
+                "read_page",
+                &["--channel-id", "C1"],
+                "GET",
+                "/api/v1/channels/C1/page",
+            ),
+            (
+                "count_messages",
+                &["--channel-id", "C1"],
+                "GET",
+                "/api/v1/channels/C1/count",
+            ),
+            (
+                "find_message",
+                &["--channel-id", "C1", "--query", "the gate"],
+                "POST",
+                "/api/v1/channels/C1/resolve",
+            ),
+        ];
+        assert_eq!(
+            cases.iter().map(|case| case.0).collect::<BTreeSet<_>>(),
+            generated_tools()
+                .iter()
+                .filter(|tool| offers_include_system(tool))
+                .map(|tool| tool.name)
+                .collect::<BTreeSet<_>>(),
+            "the table doesn't cover every flagged generated tool"
+        );
+        let config_only = vec![(
+            "GET".to_owned(),
+            "/api/v1/client-config".to_owned(),
+            String::new(),
+        )];
+
+        // Absent is what an older server really sends, since the contract
+        // skips the field where it's false; an explicit false stands
+        // beside it so neither spelling can slip through.
+        for config in [
+            serde_json::json!({"version": "0.32.0"}),
+            serde_json::json!({"version": "0.32.0", "system_messages_supported": false}),
+        ] {
+            for (name, required, _, _) in cases {
+                for shown in [false, true] {
+                    let (base, requests, task) = start_stub((200, config.to_string())).await;
+                    let mut args = required.to_vec();
+                    if shown {
+                        args.push("--include-system");
+                    }
+                    let tool = tool(name);
+                    let error = run_against(&tool, &base, &token, &args)
+                        .await
+                        .expect_err("an older server answered")
+                        .to_string();
+                    assert!(error.contains("system_messages_supported"), "{error}");
+                    assert!(error.contains(&subcommand_name(&tool)), "{error}");
+                    assert!(error.contains("every door at once"), "{error}");
+                    assert!(
+                        error.contains(if shown {
+                            "unmarked or carrying read state"
+                        } else {
+                            "ordinary work"
+                        }),
+                        "{error}"
+                    );
+                    assert_eq!(
+                        *requests.lock().expect("requests"),
+                        config_only,
+                        "{name} shown={shown} {config}"
+                    );
+                    task.abort();
+                }
+            }
+        }
+
+        // A current server answers every one in both states, config
+        // first, with the flag travelling only where it was asked for —
+        // in the query for a GET and in the body for the POST.
+        for (name, required, method, path) in cases {
+            for shown in [false, true] {
+                let (base, requests, task) = start_stub((
+                    200,
+                    serde_json::json!({"version": "0.33.0", "system_messages_supported": true})
+                        .to_string(),
+                ))
+                .await;
+                let mut args = required.to_vec();
+                if shown {
+                    args.push("--include-system");
+                }
+                run_against(&tool(name), &base, &token, &args)
+                    .await
+                    .expect("a current server answers");
+                let requests = requests.lock().expect("requests").clone();
+                assert_eq!(requests.len(), 2, "{name}: {requests:?}");
+                assert_eq!(requests[0], config_only[0], "{name}: {requests:?}");
+                assert_eq!(requests[1].0, method, "{name}: {requests:?}");
+                assert!(requests[1].1.starts_with(path), "{name}: {requests:?}");
+                assert_eq!(
+                    format!("{}{}", requests[1].1, requests[1].2).contains("include_system"),
+                    shown,
+                    "{name} shown={shown}: {requests:?}"
+                );
+                task.abort();
+            }
+        }
+
+        // The control: an unflagged tool neither refuses an old server
+        // nor pays it a config request, so the gate hasn't quietly
+        // become a blanket version check.
+        let old = (200, serde_json::json!({"version": "0.32.0"}).to_string());
+        let (base, requests, task) = start_stub(old.clone()).await;
+        run_against(&tool("list_channels"), &base, &token, &[])
+            .await
+            .expect("an unflagged tool answers an older server");
+        let requests = requests.lock().expect("requests").clone();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0].0, "GET");
+        assert!(
+            requests[0].1.starts_with("/api/v1/channels"),
+            "{requests:?}"
+        );
+        task.abort();
+
+        // The descriptor decides, in both directions. A tool that gains
+        // the argument gains the check, and one that loses it loses the
+        // check, which is what a hand-kept list of names couldn't do.
+        let mut gained = tool("list_channels");
+        gained.arguments["properties"]
+            .as_object_mut()
+            .expect("properties")
+            .insert(
+                "include_system".to_owned(),
+                serde_json::json!({"type": "boolean"}),
+            );
+        let (base, requests, task) = start_stub(old.clone()).await;
+        run_against(&gained, &base, &token, &["--include-system"])
+            .await
+            .expect_err("a newly flagged tool answered an older server");
+        assert_eq!(*requests.lock().expect("requests"), config_only);
+        task.abort();
+
+        let mut lost = tool("count_messages");
+        lost.arguments["properties"]
+            .as_object_mut()
+            .expect("properties")
+            .remove("include_system");
+        let (base, requests, task) = start_stub(old).await;
+        run_against(&lost, &base, &token, &["--channel-id", "C1"])
+            .await
+            .expect("a tool without the argument needs no capability");
+        let requests = requests.lock().expect("requests").clone();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(requests[0].1.starts_with("/api/v1/channels/C1/count"));
+        task.abort();
+
+        // Fail closed where client-config itself won't answer, whether
+        // it refuses or says something that isn't the contract: neither
+        // is evidence the server claims anything.
+        for config in [
+            (
+                500,
+                serde_json::json!({"error": "broken", "detail": "no config"}).to_string(),
+            ),
+            (200, "not json".to_owned()),
+        ] {
+            let (base, requests, task) = start_stub(config).await;
+            run_against(
+                &tool("count_messages"),
+                &base,
+                &token,
+                &["--channel-id", "C1"],
+            )
+            .await
+            .expect_err("a broken client-config let the command through");
+            assert_eq!(*requests.lock().expect("requests"), config_only);
+            task.abort();
+        }
     }
 }

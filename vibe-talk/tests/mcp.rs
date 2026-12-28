@@ -1287,7 +1287,8 @@ async fn recent_activity_answers_a_catch_up_in_one_call() {
         "one read per channel, in the one call"
     );
     assert!(
-        text.starts_with("Newest message overall: build noise, ") && text.contains("hours ago)"),
+        text.starts_with("The newest message this answer shows is in build noise, ")
+            && text.contains("hours ago)"),
         "{text}"
     );
     assert!(text.contains("the nightly build is green again"), "{text}");
@@ -1797,7 +1798,7 @@ async fn recent_activity_counts_and_names_only_what_the_flag_allows() {
     };
     let hidden = activity(json!({ "channel_id": WRITE_CHANNEL, "hours": 12 })).await;
     assert!(
-        hidden.starts_with("Newest message overall: lead team, ")
+        hidden.starts_with("The newest message this answer shows is in lead team, ")
             && hidden.contains("(about 3 hours ago). Its line is the last one"),
         "the ordinary deploy is the newest thing this reader may see: {hidden}"
     );
@@ -1830,7 +1831,7 @@ async fn recent_activity_counts_and_names_only_what_the_flag_allows() {
     }))
     .await;
     assert!(
-        shown.starts_with("Newest message overall: lead team, ")
+        shown.starts_with("The newest message this answer shows is in lead team, ")
             && shown.contains("(about an hour ago). Its line is the last one"),
         "asked for, the definition answer is the newest thing there is: {shown}"
     );

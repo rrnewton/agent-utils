@@ -9038,7 +9038,12 @@ fn message_ms(message: &Message) -> Option<i64> {
 /// pages each bound the whole walk, classification and context together,
 /// so a slot an opening frees isn't spent twice. A thread past the bound,
 /// or one whose opening was refused or cut short, stays unplaced, and
-/// the caller says so rather than counting it as ordinary work.
+/// the caller says so rather than counting it as ordinary work. Only a
+/// refusal and the test fence unplace a thread that way, though: a
+/// deleted thread answering 404, or access withdrawn mid-walk, fails the
+/// whole count or recap rather than standing in it unplaced. Whether a
+/// lost thread should answer as missing rows instead is a decision
+/// nobody has taken, and it isn't one a bound should take quietly.
 #[derive(Default)]
 struct ThreadOpenings {
     /// Each opening read, with whether its walk fell short of the start.
@@ -9151,7 +9156,9 @@ impl ThreadOpenings {
     /// recap's opening walk does. `false` where the bound is spent or
     /// the thread was already tried. A backend that refuses thread
     /// reads, and the test credential's cache-only fence, leave a
-    /// truncated opening rather than failing the walk that asked.
+    /// truncated opening rather than failing the walk that asked; every
+    /// other error propagates, a deleted thread's 404 included, so the
+    /// walk that asked gets no answer at all.
     #[allow(clippy::too_many_arguments)]
     async fn open(
         &mut self,
@@ -9417,7 +9424,11 @@ pub async fn count_within(
         let mut want = ceiling.saturating_add(1);
         for _ in 0..=MAX_COUNT_STEPS {
             // An empty set: Main's rows are raw either way, and this count
-            // serves neither the copy's thread counts nor its doubt.
+            // serves none of the copy's thread counts. It does read the
+            // copy's doubt below, to decide whether the span is exact, and
+            // the empty set makes that doubt raw too — a hidden weekly
+            // snippet can floor a span coverage proves whole, which fails
+            // conservative rather than open.
             let Some(copy) = cached_view(
                 state,
                 &channel.id,
@@ -14042,12 +14053,17 @@ pub const MAX_RECAP_CONTEXT_THREADS: usize = 25;
 /// the weekly exchange in it, marked and carrying no read state, and by
 /// default they aren't shown it at all. One classification travels through
 /// whichever walk answers, taught every page before its summaries are
-/// discarded — a forum thread's name stands in one and nowhere else — and
-/// [`MAX_RECAP_MESSAGES`] is judged against the de-duplicated in-window rows
-/// this reader may see, placeholders included, so hidden infrastructure
-/// can't truncate a window it isn't in. The page bounds stay raw, because
-/// they bound requests. A reply whose root the walk hasn't reached gets
-/// its thread's opening before that judgment, and the walk keeps going
+/// discarded — a forum thread's name stands in one and nowhere else. The
+/// upstream walk therefore reads the thread list before it walks any
+/// messages, because an opening that reaches a forum root proves only
+/// where its replies stand, the root's text being ordinary; a name learned
+/// after the cap stopped the walk would hide rows without freeing the
+/// room they spent. [`MAX_RECAP_MESSAGES`] is then judged against the
+/// de-duplicated in-window rows this reader may see, placeholders
+/// included, so hidden infrastructure can't truncate a window it isn't
+/// in. The page bounds stay raw, because they bound requests. A reply
+/// whose root the walk hasn't reached gets its thread's opening before
+/// that judgment, and the walk keeps going
 /// where hidden rows free room; context openings share the same bound,
 /// and the window is cut and gated only once they've all taught the
 /// view. An opening is often the first read to reach a pre-window weekly
@@ -14102,6 +14118,97 @@ pub async fn recap(
     // ends on the cap once an omission is real, and its page bounds
     // still end one that never gets there.
     let mut cap_stopped = false;
+    // The thread list, before any walk judges the cap (`#3468`). The sweep
+    // below needs it either way (`#1528`), and reading it here costs no
+    // request a successful recap wasn't already making. What it buys is
+    // the forum names: a summary is the only place one stands, so a walk
+    // that met the name only after the ceiling stopped it had let hidden
+    // replies spend the cap and never went back for the ordinary rows
+    // below them. An owner's reply met later still surfaces a thread the
+    // list just hid, because every page below surfaces over everything
+    // seen so far. The list's own doubt is kept apart from the window's
+    // until the flat walk settles, since a first-page refusal means
+    // something different beside a refused flat view.
+    let mut active: Vec<(i64, String)> = Vec::new();
+    let mut list_truncated = false;
+    let mut list_refused_first = false;
+    {
+        let mut before: Option<String> = None;
+        let mut listed = false;
+        for page_number in 0..MAX_RECAP_PAGES {
+            let request = TimelineRequest {
+                view: TimelineView::Threads,
+                thread_id: None,
+                before: before.clone(),
+                after: None,
+                limit: MAX_PAGE,
+            };
+            let (_, page) = match timeline(state, caller, channel_id, &request).await {
+                Ok(done) => done,
+                Err(OpError::Chat(error))
+                    if matches!(error.cause(), crate::chat::ChatError::Refused(_)) =>
+                {
+                    // Threads already listed stay listed. A refusal
+                    // partway through doesn't make the pages that
+                    // answered worthless, and it leaves the rest
+                    // unknown, so the answer says so. A first-page
+                    // refusal waits: only a backend that also refuses
+                    // the flat view has no replies to lose, and that
+                    // walk hasn't run yet.
+                    if page_number == 0 {
+                        list_refused_first = true;
+                    } else {
+                        list_truncated = true;
+                    }
+                    listed = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            teach_request_page(
+                state,
+                &channel.id,
+                &mut classification,
+                &request,
+                &page,
+                writes,
+            )
+            .await?;
+            seen.extend_from_slice(&page.messages);
+            surface_owner_replies(state, &channel.id, &mut classification, &seen, writes).await?;
+            let mut oldest_activity: Option<i64> = None;
+            for summary in &page.threads {
+                if let Some(ms) = crate::clock::instant_ms(&summary.updated_at) {
+                    oldest_activity = Some(oldest_activity.map_or(ms, |held: i64| held.min(ms)));
+                    if ms >= since_ms && !active.iter().any(|(_, id)| id == &summary.id) {
+                        active.push((ms, summary.id.clone()));
+                    }
+                }
+            }
+            if !page.has_more || oldest_activity.is_some_and(|ms| ms < since_ms) {
+                listed = true;
+                break;
+            }
+            match page.next_before {
+                Some(next) => before = Some(next),
+                None => {
+                    list_truncated = true;
+                    listed = true;
+                    break;
+                }
+            }
+        }
+        // The list spent its page bound with threads still behind it.
+        list_truncated |= !listed;
+    }
+    // Newest activity first (`#3468`). The timeline contract answers the
+    // newest page first and orders it oldest first, so sweeping in page
+    // order read the oldest thread of that page first and a cap stop
+    // could leave the newest work unread while the final cut kept only
+    // the newest of what was read. The sort is stable, so threads last
+    // active in the same millisecond keep the order the list gave them.
+    active.sort_by_key(|(ms, _)| std::cmp::Reverse(*ms));
+    let active: Vec<String> = active.into_iter().map(|(_, id)| id).collect();
     // The flat timeline walked backwards. A backend with no thread timelines refuses it; such
     // a channel has no thread replies to interleave, so its own messages are the whole window
     // and the `/page` range walk answers instead.
@@ -14134,6 +14241,12 @@ pub async fn recap(
             seen.extend_from_slice(&page.messages);
             surface_owner_replies(state, &channel.id, &mut classification, &seen, writes).await?;
             if page.messages.is_empty() {
+                // An empty page that still claims more isn't exhaustion
+                // (`#3468`): it gives the walk no row to advance past, so
+                // following its cursor would only burn the page bound
+                // learning the same thing, but the rows it claims may
+                // hold in-window work and the answer mustn't look exact.
+                truncated |= page.has_more;
                 recap_judged_count(
                     state,
                     caller,
@@ -14272,85 +14385,39 @@ pub async fn recap(
         }
         Err(error) => return Err(error),
     };
+    // The list's doubt, now that the flat walk has settled (`#3468`).
+    // Only a backend that refused both the list's first page and the flat
+    // view has no replies to lose, since its own messages are the whole
+    // window; a channel whose flat view was refused may still answer its
+    // threads, and one whose flat view answered may still lose replies a
+    // refused list never named.
+    truncated |= list_truncated || (list_refused_first && !flat_refused);
     // `#1528 vibe-talk-recap-drops-thread-replies`: the flat walk only surfaces a thread's
     // replies when its root's own page is visited (and a backend may cap how many threads
     // one flat page reads), so a thread rooted before the window can silently lose its
-    // in-window replies. Sweep the threads view for threads active in the window and read
-    // each one's timeline, merging whatever the flat walk missed. No flat
+    // in-window replies. Read each active thread's timeline, newest
+    // activity first, merging whatever the flat walk missed. No flat
     // answer skips the sweep: Slack's flat page carries capped replies for
-    // the roots on it, another backend's may carry roots alone, and a channel
-    // whose flat view was refused may still answer its threads. Only a
-    // backend that refused the flat view and then refuses the thread
-    // list's first page has no replies to lose. Every other bound and
-    // refusal here sets `truncated`, the field that already says
+    // the roots on it, and another backend's may carry roots alone. Every
+    // bound and refusal here sets `truncated`, the field that already says
     // in-window messages may be missing, since a thread nobody reached
     // is exactly that unknown. A thread the summaries class as system is
     // read all the same (`#3468`), unlike the held copy's sweep: there's
     // no copy here whose held replies could say whether the owner joined
     // it, so skipping it would hide a thread they had.
+    //
+    // Nothing bounds the sweep's requests as a whole, and that gap is
+    // deliberate for now (`#3468` review). Hidden rows and unplaced
+    // replies don't spend the cap, so the ceiling can't stop the sweep
+    // until placed rows pass it; the real total is the list's pages times
+    // a thread's pages, beside the openings, which is arithmetic nobody
+    // chose. Choosing one would start truncating windows that currently
+    // come back whole, and it wants its own number and fixture, as the
+    // counts' `MAX_COUNT_STEPS` got. Each thread end also re-places
+    // everything held so far, which is local quadratic work rather than
+    // requests, since attempted openings keep the provider out of it.
     {
         use crate::threads::{TimelineRequest as SweepRequest, TimelineView as SweepView};
-        let mut active: Vec<String> = Vec::new();
-        let mut before: Option<String> = None;
-        let mut listed = false;
-        for page_number in 0..MAX_RECAP_PAGES {
-            let request = SweepRequest {
-                view: SweepView::Threads,
-                thread_id: None,
-                before: before.clone(),
-                after: None,
-                limit: MAX_PAGE,
-            };
-            let (_, page) = match timeline(state, caller, channel_id, &request).await {
-                Ok(done) => done,
-                Err(OpError::Chat(error))
-                    if matches!(error.cause(), crate::chat::ChatError::Refused(_)) =>
-                {
-                    // Threads already listed stay listed. A refusal
-                    // partway through doesn't make the pages that
-                    // answered worthless, and it leaves the rest
-                    // unknown, so the answer says so.
-                    truncated |= !(flat_refused && page_number == 0);
-                    listed = true;
-                    break;
-                }
-                Err(error) => return Err(error),
-            };
-            teach_request_page(
-                state,
-                &channel.id,
-                &mut classification,
-                &request,
-                &page,
-                writes,
-            )
-            .await?;
-            seen.extend_from_slice(&page.messages);
-            surface_owner_replies(state, &channel.id, &mut classification, &seen, writes).await?;
-            let mut oldest_activity: Option<i64> = None;
-            for summary in &page.threads {
-                if let Some(ms) = crate::clock::instant_ms(&summary.updated_at) {
-                    oldest_activity = Some(oldest_activity.map_or(ms, |held: i64| held.min(ms)));
-                    if ms >= since_ms && !active.contains(&summary.id) {
-                        active.push(summary.id.clone());
-                    }
-                }
-            }
-            if !page.has_more || oldest_activity.is_some_and(|ms| ms < since_ms) {
-                listed = true;
-                break;
-            }
-            match page.next_before {
-                Some(next) => before = Some(next),
-                None => {
-                    truncated = true;
-                    listed = true;
-                    break;
-                }
-            }
-        }
-        // The list spent its page bound with threads still behind it.
-        truncated |= !listed;
         'sweep: for (index, thread_id) in active.iter().enumerate() {
             let mut before: Option<String> = None;
             let mut finished = false;
@@ -14485,9 +14552,14 @@ pub async fn recap(
     // wrong direction here. The group's `context_truncated` alone left
     // the top-level counts claiming more than the walk learned. The
     // residual is narrower than that sounds. Reply-only rows nobody could
-    // place never pose as a total, while a forum root already in hand
-    // without the summary that names it counts as placed, so that thread
-    // still can.
+    // place never pose as a total, and a forum name the list read at the
+    // start classes its thread before any cap is judged, while a summary
+    // past the list's bound, or behind a refusal partway through it,
+    // leaves `truncated` set. Only
+    // a channel where no summary was read at all — both views refused, or
+    // a provider whose list never names the thread — can still count that
+    // thread as ordinary work, since nothing in hand separates its root
+    // from an ordinary rooted one.
     let unplaced = !openings.unplaced(&held, &seen, &classification).is_empty();
     let contexts = recap_contexts(
         state,
@@ -14672,7 +14744,7 @@ fn recap_threads(visible: &[Message]) -> Vec<String> {
 }
 
 /// Thread openings as contexts, stamped and marked from the taught view
-/// (`#3468`) before [`thread_context_from`] drops their placeholders: a held
+/// (`#3468`) before [`thread_context_from`] judges their placeholders: a held
 /// opening arrived unmarked, so its placeholders used to stand as the
 /// thread's first replies.
 fn recap_contexts(
@@ -14754,7 +14826,11 @@ async fn recap_finish(
 
 /// One thread's opening from a walk of it (held or upstream): its root and first
 /// replies before the window, or a truncated context when the walk did not reach
-/// the thread's start. Noise is never listed, in an opening as in the window.
+/// the thread's start. Noise is never listed, in an opening as in the window,
+/// but a placeholder root still stands as the root (`#3468` review):
+/// dropping it before choosing one promoted the first reply in its place,
+/// which then carried the thread's start time and title. The group skips
+/// listing the placeholder, so what survives is its identity, not its text.
 fn thread_context_from(
     mut all: Vec<Message>,
     since_ms: i64,
@@ -14762,7 +14838,6 @@ fn thread_context_from(
 ) -> crate::recap::ThreadContext {
     all.sort_by_key(|message| (message.created_ms().unwrap_or(i64::MAX), message.id.clone()));
     all.dedup_by(|next, kept| next.id == kept.id);
-    all.retain(|message| !message.placeholder());
     // Only a walk that reached the thread's start may call its oldest message the root.
     let Some(root) = all.first().cloned().filter(|_| !walk_truncated) else {
         return crate::recap::ThreadContext {
@@ -14775,6 +14850,7 @@ fn thread_context_from(
     let before_window: Vec<Message> = all
         .iter()
         .skip(1)
+        .filter(|message| !message.placeholder())
         .filter(|message| message.created_ms().is_some_and(|ms| ms < since_ms))
         .cloned()
         .collect();
@@ -14849,7 +14925,7 @@ async fn held_scope_window(
     // missed a message, and the same holds for a gap or a dropped change
     // the doubt names. Reading only where the rows end left such a scope
     // complete, and the recap neither pended nor filled behind itself.
-    let doubted = stale.incomplete.is_some();
+    let mut doubted = stale.incomplete.is_some();
     if stale.reaches_start {
         return HeldScope {
             messages: stale.messages,
@@ -14910,11 +14986,16 @@ async fn held_scope_window(
                 complete: false,
             };
         };
-        // A step the file could not prove whole still answers with its covered
-        // suffix: rows gap-free up to the page they step back from. Keeping them
-        // and stepping again from their oldest is how the walk crosses `since_ms`
-        // without a hole; apart from the newest page's own doubt, only a step
-        // that stops short (no rows, or the page bound) leaves it incomplete.
+        // Every step's own doubt, before any return can lose it (`#3468`):
+        // a snippet withheld below the newest page, or rows no claim
+        // reaches, leave a hole inside the stretch they stand in however
+        // far the walk then goes. A covered suffix isn't that. Its rows
+        // are gap-free up to the page they step back from, so keeping them
+        // and stepping again from their oldest is how the walk crosses
+        // `since_ms` without a hole; where it must go past the gap below
+        // them instead, the next step can't prove a stretch spanning that
+        // gap and says so in its turn.
+        doubted |= below.rows_doubted;
         if below.messages.is_empty() {
             return HeldScope {
                 messages: held,
@@ -14977,6 +15058,35 @@ fn apply_recap_thread_scopes(
         }
     }
     (checked_ms, complete)
+}
+
+/// What the thread list contributed to a held recap's checked instant
+/// and completeness when it handed back no summaries, or when the walk
+/// had no page left to ask for it (`#3468`).
+///
+/// `absent` is `None` for that last case alone. Main can spend the
+/// shared bound's fiftieth page exactly as it crosses the window's
+/// start, and a list nobody asked for proves nothing, so the answer is
+/// incomplete while keeping the check Main really earned. Of the
+/// absences the sink names, only a proven-empty list leaves completeness
+/// standing; a channel that needs no list doesn't move the checked
+/// instant either, since its Main was the whole read.
+fn apply_recap_list_evidence(
+    checked_ms: Option<i64>,
+    complete: bool,
+    absent: Option<crate::cache::sink::AbsentThreadList>,
+) -> (Option<i64>, bool) {
+    use crate::cache::sink::AbsentThreadList;
+    match absent {
+        None => (checked_ms, false),
+        Some(AbsentThreadList::NotNeeded) => (checked_ms, complete),
+        Some(AbsentThreadList::ProvenEmpty(list_checked_ms)) => {
+            (checked_min(checked_ms, list_checked_ms), complete)
+        }
+        Some(AbsentThreadList::Doubted(list_checked_ms)) => {
+            (checked_min(checked_ms, list_checked_ms), false)
+        }
+    }
 }
 
 /// The claim one recap fill of one window runs under: a second request for the same
@@ -15055,7 +15165,9 @@ async fn recap_from_cache(
         }
     }
     let mut summaries: Vec<crate::threads::ThreadSummary> = Vec::new();
-    if pages_left > 0 {
+    if pages_left == 0 {
+        (checked_ms, complete) = apply_recap_list_evidence(checked_ms, complete, None);
+    } else {
         pages_left -= 1;
         let ask = Ask::Timeline {
             view: TimelineView::Threads,
@@ -15067,11 +15179,21 @@ async fn recap_from_cache(
         // what it may list, and a list full of weekly threads shouldn't push
         // ordinary ones out of the window.
         let excluded = classification.excluded_system(include_system);
-        if let Some(list) = state
+        let list = state
             .message_cache
             .stale_timeline(&channel.id, &ask, &excluded)
-            .await
-        {
+            .await;
+        if list.is_none() {
+            // The same local read of the same scope, so it charges no
+            // second page (`#3468`): an absent list still says whether
+            // the channel is threadless or merely unlistable.
+            let absent = state
+                .message_cache
+                .absent_thread_list(&channel.id, &ask, &excluded)
+                .await;
+            (checked_ms, complete) = apply_recap_list_evidence(checked_ms, complete, Some(absent));
+        }
+        if let Some(list) = list {
             checked_ms = checked_min(checked_ms, list.checked_ms);
             // The list's doubt and its limit, on the same terms as a
             // scope's: threads the copy couldn't list, or ones past
@@ -15093,9 +15215,23 @@ async fn recap_from_cache(
             )
             .await?;
             for summary in &summaries {
-                if crate::clock::instant_ms(&summary.updated_at)
-                    .is_some_and(|ms| ms >= since_ms && ms < until_ms)
-                {
+                // At or after the window's start, as the upstream sweep
+                // and the fill walk both judge it (`#3468`): a summary
+                // names a thread's latest activity, so one updated again
+                // after `until_ms` may still hold replies inside the
+                // window, and requiring the latest activity to stand
+                // there dropped exactly those threads when their roots
+                // sat below the Main walk. A root created at or after the
+                // window's end is the one summary that can't stand in it,
+                // replies included, so it spends none of the shared bound.
+                let active =
+                    crate::clock::instant_ms(&summary.updated_at).is_some_and(|ms| ms >= since_ms);
+                let rooted_before_end = summary
+                    .root
+                    .as_ref()
+                    .and_then(Message::created_ms)
+                    .is_none_or(|ms| ms < until_ms);
+                if active && rooted_before_end {
                     note_thread(&summary.id.clone());
                 }
             }
@@ -15128,7 +15264,14 @@ async fn recap_from_cache(
     }
     // Everything the scopes brought, with the list's summaries beside it
     // (`#3468`): a thread's replies may name a root only its summary carries,
-    // and the roots in hand have to win over a remembered hub copy.
+    // and the roots in hand have to win over a remembered hub copy. Those
+    // roots stay in hand for the unplaced check below, since a thread the
+    // list placed shouldn't read as one nobody could place merely because
+    // an opening past the bound never got read.
+    let summary_roots: Vec<Message> = summaries
+        .iter()
+        .filter_map(|summary| summary.root.clone())
+        .collect();
     teach_page(
         state,
         &channel.id,
@@ -15208,6 +15351,22 @@ async fn recap_from_cache(
     // the ceiling has room for. Exactly the ceiling cuts nothing, so a
     // complete copy at the bound isn't truncated for reaching it.
     let (window_held, bound_cut) = recap_cut(&window_held, &classification, include_system);
+    // The upstream walk's final question, over the cut window the answer
+    // carries (`#3468`): replies nobody could place still stand, because
+    // a recap isn't a count, but the counts beside them may include
+    // infrastructure, placeholders included. `truncated` carries it
+    // rather than `pending` where a bound is what left the thread
+    // unplaced; an opening the copy couldn't prove already pends through
+    // its scope evidence above.
+    let unplaced = {
+        let mut evidence = held.clone();
+        evidence.extend(summary_roots);
+        !ThreadOpenings {
+            openings: openings.clone(),
+        }
+        .unplaced(&window_held, &evidence, &classification)
+        .is_empty()
+    };
     let contexts = recap_contexts(state, openings, &classification, &noise_base, since_ms);
     // Only now, with surfacing settled as well as the openings taught, so
     // a thread an owner's reply brought back keeps its say over pending
@@ -15239,7 +15398,7 @@ async fn recap_from_cache(
         &classification,
         &noise_base,
         include_system,
-        bound_cut || pending,
+        bound_cut || pending || unplaced,
         pending,
         checked_ms,
     )
@@ -18861,7 +19020,8 @@ mod tests {
     #[test]
     fn a_warning_root_stays_its_threads_root_in_a_recap() {
         // `#3401`: dropping noise first presented the first reply as the root of a held-alarm
-        // thread. A placeholder still goes; a warning is the thread's opening.
+        // thread. A placeholder root isn't listed either, although it still names and
+        // dates its thread; a warning is the thread's opening.
         let held = |id: &str, at: i64, content: &str, warning: bool| {
             let mut message = crate::cache::fixtures::message(id, "bridge", content, at);
             message.noise = warning;
@@ -18971,6 +19131,49 @@ mod tests {
                 false,
             ),
             (Some(800), false)
+        );
+    }
+
+    #[test]
+    fn a_thread_list_the_walk_never_read_doesnt_leave_a_held_recap_exact() {
+        // `#3468`: Main can spend the shared bound's fiftieth page exactly
+        // as it crosses the window's start, and the list then goes unread
+        // behind a complete Main. That absence, and each one the sink
+        // names, answers differently here, or a helper that called every
+        // list doubted would leave threadless channels pending for good.
+        use crate::cache::sink::AbsentThreadList;
+        assert_eq!(
+            apply_recap_list_evidence(Some(1_000), true, None),
+            (Some(1_000), false),
+            "no page left for the list, though Main's check stands"
+        );
+        assert_eq!(
+            apply_recap_list_evidence(Some(1_000), true, Some(AbsentThreadList::NotNeeded)),
+            (Some(1_000), true),
+            "a narrowed thread's Main was the whole read"
+        );
+        assert_eq!(
+            apply_recap_list_evidence(
+                Some(1_000),
+                true,
+                Some(AbsentThreadList::ProvenEmpty(Some(900)))
+            ),
+            (Some(900), true),
+            "proven empty, dated by the older check"
+        );
+        assert_eq!(
+            apply_recap_list_evidence(
+                Some(1_000),
+                true,
+                Some(AbsentThreadList::Doubted(Some(900)))
+            ),
+            (Some(900), false),
+            "records the list can't carry may hold in-window replies"
+        );
+        assert_eq!(
+            apply_recap_list_evidence(Some(1_000), true, Some(AbsentThreadList::Doubted(None))),
+            (None, false),
+            "a gate proves neither the threads nor a check"
         );
     }
 
