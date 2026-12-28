@@ -5563,8 +5563,11 @@ rather than building anything, because the root helper accepts none of the Eden 
 3. **The wrkslots control directory stays read-only**, whatever `protect_system` says: the
    registry, journals, and every other slot (including other slots' image mounts) can be read but
    not written. Other slots' private `$HOME` layers (`<control>/slot-state`) and the image
-   directory (`<control>/slot-images`) are masked. Registry commands that write (`heartbeat`,
-   `finish`, `write-handoff`) therefore run outside the box, for example from the coordinator.
+   directory (`<control>/slot-images`) are masked. The owner verbs that write the registry
+   (`adopt`, `heartbeat`, `write-handoff`, `release`, `transfer-owner`) relay to the host
+   instead, as "Owner verbs inside a slot box: the host relay" below describes; other registry
+   commands that write, `finish` included, still run outside the box, for example from the
+   coordinator.
 4. **Writable binds**: the slot, its checkouts (the Git common directories they commit into, or an
    Eden checkout at its mount outside the slot), the project's blessed `outputs`, and `read_write`
    paths.

@@ -5,6 +5,28 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.28.2] - 2026-12-28
+
+### Fixed
+
+- `write-handoff` accepts a handoff in a boxed agent's private home
+  layer, where it refused the file as indeterminate Git provenance
+  (#3491 handoff-filesystem-boundary).
+  The ancestor `.git` walk crossed every filesystem boundary while
+  Git's own discovery stops at one, so inside a userns box it tried
+  to lstat `/home/.git` across an autofs boundary and took the EPERM
+  as unknown provenance, and on the host the relay's re-judgement of
+  the same layer file found the Git harness marker across the state
+  image boundary and refused a marker Git had rightly never seen.
+  Both editions now stop the walk when a directory's device differs
+  from the source parent's, before inspecting that directory's
+  `.git`. A marker on the same device keeps the old behaviour whole,
+  stale-marker refusal included, and a source genuinely inside a
+  worktree still refuses, since a checkout's `.git` stands on the
+  checkout's own device. The user guide also stops claiming that
+  writing registry commands run outside the box, which its own host
+  relay section had contradicted since the relay landed.
+
 ## [0.28.1] - 2026-12-28
 
 ### Fixed

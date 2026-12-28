@@ -27826,6 +27826,82 @@ def test_write_handoff_refuses_stale_ancestor_git_marker(
     assert not wrkslots._handoff_sidecar_path(config, "slot01", 1).exists()
 
 
+def test_write_handoff_accepts_a_source_across_a_filesystem_boundary(
+    tmp_path: Path,
+) -> None:
+    """A .git marker above a filesystem boundary is not the source's marker.
+
+    Git's own discovery stops at the boundary, and the ancestor walk has
+    to stop with it: a boxed agent's private home layer is mounted under
+    an autofs /home whose .git won't even lstat, and on the host that
+    same layer file sits in a state image under a Git harness. The stale
+    marker here is the one the neighbouring test refuses on the same
+    device; with a tmpfs between it and the source, the source is
+    external and the handoff writes.
+    """
+
+    skip_without_mount_namespaces()
+    project, _repository, _remote = make_project(tmp_path)
+    assert create(project).returncode == 0
+    external = tmp_path / "mounted-source"
+    external.mkdir()
+    (external / ".git").write_text(
+        "gitdir: /definitely/missing/handoff-source-gitdir\n", encoding="utf-8"
+    )
+    mountpoint = external / "layer"
+    mountpoint.mkdir()
+    source = mountpoint / "notes" / "HANDOFF.md"
+    argv = [
+        sys.executable,
+        "-m",
+        "wrkslots.tests.idle_validation_host",
+        "--project-root",
+        str(project),
+        "write-handoff",
+        "slot01",
+        "--agent",
+        "codex-1",
+        "--owner-pid",
+        str(os.getpid()),
+        "--expected-generation",
+        "1",
+        "--from-file",
+        str(source),
+    ]
+
+    accepted = subprocess.run(
+        [
+            "unshare",
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "sh",
+            "-c",
+            'mount -t tmpfs tmpfs "$1" && mkdir "$1/notes"'
+            ' && printf "%s\\n" "slot-specific continuation" > "$1/notes/HANDOFF.md"'
+            ' && shift && exec "$@"',
+            "sh",
+            str(mountpoint),
+            *argv,
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+        # Direct, not relayed: the fixture project and its tmpfs exist
+        # only in this namespace, and the relay has its own tests. A
+        # suite run inside a real slot box would otherwise relay the
+        # fixture to a host that can't see it.
+        env=source_environment({"WRKSLOTS_SANDBOX": "cgroup"}),
+    )
+
+    assert accepted.returncode == 0, accepted.stderr
+    config = wrkslots._load_config(str(project), "testhost")
+    sidecar = wrkslots._handoff_sidecar_path(config, "slot01", 1)
+    assert json.loads(sidecar.read_text(encoding="utf-8"))["contents_utf8"] == (
+        "slot-specific continuation\n"
+    )
+
+
 def test_historical_unprovenanced_read_is_manual_only_when_legacy_absent(
     tmp_path: Path,
 ) -> None:
@@ -34085,7 +34161,7 @@ def test_repair_updates_the_pre_packaging_control_symlink(tmp_path: Path) -> Non
         check=False,
     )
     assert old_command.returncode == 0, old_command.stderr
-    assert old_command.stdout.startswith("wrkslots 0.28.1\ncommit ")
+    assert old_command.stdout.startswith("wrkslots 0.28.2\ncommit ")
 
     repaired = _repair(project)
 

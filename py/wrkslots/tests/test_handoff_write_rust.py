@@ -386,6 +386,55 @@ def test_write_handoff_inside_git_tree_refuses(tmp_path: Path) -> None:
     assert _sidecar(rust_root) is None
 
 
+def test_write_handoff_accepts_a_source_across_a_filesystem_boundary(
+    tmp_path: Path,
+) -> None:
+    """The ancestor walk stops at a filesystem boundary, as Git does.
+
+    A stale .git marker above a tmpfs isn't the source's marker, so the
+    Rust writer accepts a handoff inside the tmpfs the way the Python
+    lifecycle test of the same name proves for the other edition.
+    """
+
+    probe = subprocess.run(
+        ["unshare", "--user", "--map-root-user", "--mount", "true"],
+        capture_output=True, text=True, check=False,
+    )
+    if probe.returncode != 0:
+        pytest.skip(f"unprivileged mount namespaces are unavailable: {probe.stderr.strip()}")
+    rust_root = _fixture(tmp_path / "rust")
+    external = tmp_path / "mounted-source"
+    external.mkdir()
+    (external / ".git").write_text("gitdir: /definitely/missing/handoff-source-gitdir\n")
+    mountpoint = external / "layer"
+    mountpoint.mkdir()
+    source = mountpoint / "notes" / "HANDOFF.md"
+    env = dict(os.environ)
+    env["WRKSLOTSD_FIXTURE_WRITER"] = "1"
+    # Direct, not relayed: the fixture and its tmpfs exist only in
+    # this namespace, and the relay has its own tests.
+    env["WRKSLOTS_SANDBOX"] = "cgroup"
+    argv = [
+        str(rust_wrkslotsd()), "write-handoff", "slot-a", "--agent", "agent-slot-a",
+        "--owner-pid", str(os.getpid()), "--expected-generation", "1",
+        "--from-file", str(source), "--root", str(rust_root),
+    ]
+    result = subprocess.run(
+        [
+            "unshare", "--user", "--map-root-user", "--mount", "sh", "-c",
+            'mount -t tmpfs tmpfs "$1" && mkdir "$1/notes"'
+            ' && printf "%s\\n" "slot-specific continuation" > "$1/notes/HANDOFF.md"'
+            ' && shift && exec "$@"',
+            "sh", str(mountpoint), *argv,
+        ],
+        cwd=AU_ROOT, capture_output=True, text=True, check=False, timeout=900, env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    doc = _sidecar(rust_root)
+    assert doc is not None
+    assert doc["contents_utf8"] == "slot-specific continuation\n"
+
+
 def test_write_handoff_refuses_without_fixture_attestation(tmp_path: Path) -> None:
     rust_root = _fixture(tmp_path / "plain")
     source = _source(tmp_path / "rust-src")

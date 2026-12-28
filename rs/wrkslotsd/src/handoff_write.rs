@@ -82,8 +82,34 @@ fn git_toplevel(directory: &Path) -> Result<Option<PathBuf>> {
 }
 
 fn ancestor_git_marker(source: &Path) -> Result<Option<PathBuf>> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    // The walk stops at a filesystem boundary, before inspecting the
+    // directory across it, because Git's own discovery stops there
+    // too: a marker above the boundary isn't this file's marker, and
+    // inside a slot box the directory above the private home layer
+    // may be an autofs /home whose .git won't even lstat. A marker on
+    // the source parent's own device keeps the full judgement, stale
+    // markers included, since a checkout's .git stands on the
+    // checkout's device.
+    let mut device: Option<u64> = None;
     let mut current = Some(source.parent().unwrap_or(Path::new(".")));
     while let Some(directory) = current {
+        let here = directory
+            .metadata()
+            .map(|meta| meta.dev())
+            .map_err(|error| {
+                format!(
+                    "cannot determine Git provenance for handoff input {}: cannot inspect ancestor directory {}: {error}",
+                    source.display(),
+                    directory.display()
+                )
+            })?;
+        match device {
+            None => device = Some(here),
+            Some(first) if here != first => return Ok(None),
+            Some(_) => {}
+        }
         let marker = directory.join(".git");
         match marker.symlink_metadata() {
             Ok(meta) if meta.file_type().is_symlink() => {

@@ -11959,9 +11959,30 @@ def _canonical_handoff_source(
 
 
 def _ancestor_git_marker(path: Path, label: str) -> Path | None:
-    """Find an ancestor .git marker without following or trusting it."""
+    """Find an ancestor .git marker without following or trusting it.
 
+    The walk stops at a filesystem boundary, before inspecting the
+    directory across it, because Git's own discovery stops there too:
+    a marker above the boundary isn't this file's marker, and inside
+    a slot box the directory above the private home layer may be an
+    autofs /home whose .git won't even lstat. A marker on the source
+    parent's own device keeps the full judgement, stale markers
+    included, since a checkout's .git stands on the checkout's device.
+    """
+
+    device: int | None = None
     for directory in (path.parent, *path.parent.parents):
+        try:
+            current = directory.stat().st_dev
+        except OSError as exc:
+            raise Refusal(
+                f"cannot determine Git provenance for {label} {path}: "
+                f"cannot inspect ancestor directory {directory}: {exc}"
+            ) from exc
+        if device is None:
+            device = current
+        elif current != device:
+            return None
         marker = directory / ".git"
         try:
             metadata = marker.lstat()
