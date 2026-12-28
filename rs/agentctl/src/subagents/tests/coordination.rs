@@ -3718,25 +3718,112 @@ fn an_archived_repeat_tolerates_the_revive_journal_and_refuses_the_rest() {
 
 #[test]
 fn doctor_retires_an_orphaned_exited_restart_journal() {
-    let (fixture, _) = setup(&["coord", "gone"]);
+    // The journal's exact generation sits in the archive, but a
+    // newer generation of the same name sits there too, and no live
+    // record stands. Both sanctioned routes must refuse in the
+    // words that send the operator to each other before doctor
+    // earns its repair, and an unrelated grant must refuse beside
+    // them, because the org snapshot reads the whole registry.
+    let (fixture, _) = setup(&["coord", "lead", "worker", "gone"]);
     let manager = fixture.manager();
-    fs::create_dir_all(registry(&fixture).join("archive")).unwrap();
-    fs::rename(directory(&fixture, "gone"), registry(&fixture).join("archive/gone-gone-generation")).unwrap();
+    designate(&fixture, &manager, "coord");
+    raw_managed(&fixture, "worker", "lead");
+    let archive = registry(&fixture).join("archive");
+    let archived = |token: &str, pane: &str, modified: u64| {
+        let mut record = document(&fixture, "gone");
+        record["token"] = json!(token);
+        record["pane_id"] = json!(pane);
+        record["tab_id"] = json!(format!("{pane}-tab"));
+        record["lifecycle"] = json!("stopped");
+        let directory = archive.join(format!("gone-{token}"));
+        agent::create_private_directory(&directory, "archived agent", true, true).unwrap();
+        agent::atomic_json(&directory.join("agent.json"), &record).unwrap();
+        fs::File::open(&directory)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(modified))
+            .unwrap();
+        directory
+    };
+    let exact = archived("gone-generation", "gone-pane", 1_700_000_000);
+    let newest = archived("gone-newer", "gone-newer-pane", 1_700_000_100);
+    assert_eq!(
+        crate::subagents::revive::newest_archive(&archive, "gone"),
+        Some(newest.clone()),
+        "the fixture is only the loop while the newest archive isn't the journal's"
+    );
+    fs::remove_dir_all(directory(&fixture, "gone")).unwrap();
     ordinary_restart(&fixture, "gone", "gone-generation", "exited");
-    // Both sanctioned routes loop before the repair.
-    let restart = manager.restart("gone", true, Duration::from_secs(1), Duration::from_secs(1)).unwrap_err().to_string();
-    assert!(restart.contains("unknown agent"), "{restart}");
-    let revive = manager.revive_archived("gone", false, None, Duration::from_secs(1)).unwrap_err().to_string();
-    assert!(revive.contains("rerun that restart"), "{revive}");
-    // Revive may have restored the record before refusing; put the
-    // fixture back to the orphaned shape the doctor judges.
-    if directory(&fixture, "gone").exists() {
-        let _ = fs::remove_dir_all(registry(&fixture).join("archive/gone-gone-generation"));
-        fs::rename(directory(&fixture, "gone"), registry(&fixture).join("archive/gone-gone-generation")).unwrap();
-    }
+    let journal = registry(&fixture).join(".restarts/gone-generation.json");
+    let journal_bytes = fs::read(&journal).unwrap();
+
+    // Route one: the restart rerun every fence names needs a live
+    // record, and there isn't one.
+    let error = manager
+        .restart(
+            "gone",
+            false,
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unknown agent \"gone\""), "{error}");
+
+    // Route two: revive --archived reads the newest archive, then
+    // its stranger fence refuses the standing journal and sends
+    // the operator back to that same restart rerun. A real run,
+    // not a plan, and nothing moves.
+    let error = manager
+        .revive_archived("gone", false, None, Duration::from_secs(30))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent 'gone' has an interrupted restart in its exited phase")
+            && error.contains("rerun that restart"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+    assert!(exact.is_dir() && newest.is_dir());
+    assert!(manager.read_record("gone").is_err());
+
+    // The pin's price: a grant that touches neither the journal
+    // nor its name refuses all the same.
+    let error = manager
+        .manager_grant("lead", Some("Own the span."), None, &sender(), owner())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("restart of \"gone\" is incomplete"),
+        "{error}"
+    );
+
     let report = manager.repair_orphan_restart_journals().unwrap();
     assert_eq!(report["retired"].as_array().unwrap().len(), 1, "{report}");
-    assert!(!registry(&fixture).join(".restarts/gone-generation.json").exists());
+    assert!(!journal.exists());
+    let custody = report["retired"][0]["custody"].as_str().unwrap();
+    assert_eq!(
+        fs::read(custody).unwrap(),
+        journal_bytes,
+        "the journal moves whole"
+    );
+    assert!(exact.is_dir() && newest.is_dir());
+    // The repair unblocks what the pin blocked.
+    let granted = manager
+        .manager_grant("lead", Some("Own the span."), None, &sender(), owner())
+        .unwrap();
+    assert_eq!(granted["granted"], true, "{granted}");
+    assert!(!manager.pending_journal_names().unwrap().contains("gone"));
+
+    // A journal with no exact archive stays standing.
     ordinary_restart(&fixture, "lost", "lost-generation", "exited");
-    assert_eq!(manager.repair_orphan_restart_journals().unwrap()["retired"].as_array().unwrap().len(), 0);
+    let lost = registry(&fixture).join(".restarts/lost-generation.json");
+    let lost_bytes = fs::read(&lost).unwrap();
+    assert_eq!(
+        manager.repair_orphan_restart_journals().unwrap()["retired"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(fs::read(&lost).unwrap(), lost_bytes);
 }
