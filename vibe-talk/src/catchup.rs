@@ -630,8 +630,9 @@ pub const DAILY_REPAIR_SYSTEM_PROMPT: &str = concat!(
     "must not add, drop, reorder, or change any claim, and you must not state a meaning ",
     "the definitions don't give you. Copy the draft exactly, sentence for sentence and ",
     "line for line, except where a sentence uses one of the terms to explain; those ",
-    "sentences are the only ones that may change, and even there the claim's own ",
-    "words and citations stay in their order, with no negation or number the ",
+    "sentences are the only ones that may change, and even there the claim's every ",
+    "word, mark and citation stays in its order, grammar and punctuation included, ",
+    "with no hedge, quantity, negation, number, unit or meaning-bearing mark the ",
     "definitions don't carry. Where the draft first uses a term to explain in ",
     "prose — a heading naming it doesn't count where prose follows, and where no ",
     "prose uses it the heading itself takes the gloss — work what it means into ",
@@ -3186,8 +3187,9 @@ mod tests {
         // The prompt promises what the check asks for, so a model that
         // follows it doesn't spend the one call on a refusal.
         for wanted in [
-            "words and citations stay in their order",
-            "no negation or number the definitions don't carry",
+            "every word, mark and citation stays in its order",
+            "grammar and punctuation included",
+            "no hedge, quantity, negation, number, unit or meaning-bearing mark",
             "first uses a term to explain in prose",
             "a heading naming it doesn't count where prose follows",
             "the heading itself takes the gloss",

@@ -728,8 +728,10 @@ enabled = true
 # definition the warm-up didn't keep can gloss a term the draft used bare. That call
 # carries the draft and a bounded packet of definitions, never the messages again, and
 # the server checks the rewrite sentence by sentence -- sections, ordered citations,
-# every sentence without a target copied exactly, the draft's words and citations kept
-# in their order inside a changed sentence with no negation or number its definitions
+# every sentence without a target copied exactly, the draft's every word, mark and
+# citation kept in their order inside a changed sentence, grammar and punctuation
+# included, with no hedge, quantity, negation, number, unit or meaning-bearing mark
+# its definitions
 # don't carry, and each target glossed with its definition's substance or replaced by
 # plain words where the reader first meets it -- before it replaces the draft. A draft
 # too large to check is counted as one, since a check that never ran holds no terms of

@@ -53,7 +53,7 @@ if TYPE_CHECKING:
 
 CHANNEL = "100000000000000303"
 DAY = 24 * 60 * 60_000
-EXTRACTOR = "shown-glossary-terms-plus-reported-unknowns/v12"
+EXTRACTOR = "shown-glossary-terms-plus-reported-unknowns/v13"
 
 Json = dict[str, object]
 

@@ -3421,9 +3421,11 @@ fn folded_word(word: &str) -> String {
 }
 
 /// Whether a folded word is grammar rather than anything a claim
-/// says. Grammar insertions stay free under the repair check, which
-/// is a named limit rather than an oversight: `may survive` weakens
-/// a claim the check accepts, because modals aren't content here.
+/// says, for the substance and foreign-word checks. The claim check
+/// itself no longer sets grammar aside (`#3464 daily-repair-pass`):
+/// a preposition or a modal left out of the subsequence was a word
+/// the rewrite could move, drop or swap for free, and `before the
+/// gate` came back `after the gate` as repaired.
 fn is_grammar(folded: &str) -> bool {
     const GRAMMAR: &[&str] = &[
         "a", "an", "and", "are", "as", "at", "be", "been", "by", "can", "could", "d", "did", "do",
@@ -3448,10 +3450,14 @@ struct ScannedWord {
     cant: bool,
 }
 
-/// A word or a citation, in the order the text carries them.
+/// A word, a citation or a mark, in the order the text carries them.
 enum ScannedToken {
     Word(ScannedWord),
     Citation(String),
+    /// One punctuation character where it stands. A `%`, a `<` or a
+    /// currency sign is part of what a claim says, and a scan that
+    /// only knew alphanumeric runs couldn't see one leave.
+    Mark(std::ops::Range<usize>, char),
 }
 
 /// Scan `text` once: the citation spans
@@ -3475,8 +3481,13 @@ fn scan_tokens(text: &str) -> Vec<ScannedToken> {
             let at = from + offset;
             if held.is_alphanumeric() {
                 start.get_or_insert(at);
-            } else if let Some(begin) = start.take() {
+                continue;
+            }
+            if let Some(begin) = start.take() {
                 tokens.push(ScannedToken::Word(scanned_word(text, begin..at)));
+            }
+            if !held.is_whitespace() {
+                tokens.push(ScannedToken::Mark(at..at + held.len_utf8(), held));
             }
         }
         if let Some(begin) = start {
@@ -3860,12 +3871,13 @@ fn word_counts(words: &[String]) -> BTreeMap<&str, usize> {
     counts
 }
 
-/// One token of a claim: a content word in its folded form, or a
-/// citation under its own id.
+/// One token of a claim: a word in its folded form, grammar
+/// included, a citation under its own id, or a mark.
 #[derive(PartialEq, Eq)]
 enum ClaimToken {
     Word(String),
     Citation(String),
+    Mark(char),
 }
 
 /// Where the standing targets occur in `text`, every spelling and
@@ -3882,21 +3894,25 @@ fn intersects(span: &std::ops::Range<usize>, held: &[std::ops::Range<usize>]) ->
         .any(|other| span.start < other.end && other.start < span.end)
 }
 
-/// A sentence's content words and citations interleaved in textual
-/// order, with words a target span covers set aside. Citations never
-/// go, since a target matching inside a citation id shouldn't erase
-/// the citation it matched in.
+/// A sentence's words, marks and citations interleaved in textual
+/// order, with what a target span covers set aside. Grammar stands
+/// in here beside the content (`#3464 daily-repair-pass`), because
+/// the prompt promises a copy and a gloss is an insertion, so keeping
+/// every word costs an honest repair nothing it wasn't already asked
+/// for. Citations never go, since a target matching inside a citation
+/// id shouldn't erase the citation it matched in.
 fn claim_tokens(text: &str, excluded: &[std::ops::Range<usize>]) -> Vec<ClaimToken> {
     scan_tokens(text)
         .into_iter()
         .filter_map(|token| match token {
             ScannedToken::Citation(id) => Some(ClaimToken::Citation(id)),
-            ScannedToken::Word(word)
-                if !is_grammar(&word.folded) && !intersects(&word.span, excluded) =>
-            {
+            ScannedToken::Word(word) if !intersects(&word.span, excluded) => {
                 Some(ClaimToken::Word(word.folded))
             }
-            ScannedToken::Word(_) => None,
+            ScannedToken::Mark(span, mark) if !intersects(&span, excluded) => {
+                Some(ClaimToken::Mark(mark))
+            }
+            _ => None,
         })
         .collect()
 }
@@ -3904,8 +3920,14 @@ fn claim_tokens(text: &str, excluded: &[std::ops::Range<usize>]) -> Vec<ClaimTok
 /// Whether a changed sentence still makes the draft's claim (`#3464
 /// daily-repair-pass`).
 ///
-/// The old sentence's content words and citations, targets aside,
-/// have to stand in the new sentence in their old order. That's the
+/// The old sentence's words, marks and citations, targets aside,
+/// have to stand in the new sentence in their old order. Grammar
+/// stands in there beside the content since the second delta review,
+/// because a word left out of the subsequence is a word the rewrite
+/// may move, drop or trade for free: `in the cache` came back `by the
+/// cache`, a modal left, and a `%` vanished unseen, all behind honest
+/// glosses. The prompt promises a copy, so keeping every word costs
+/// an honest repair nothing it wasn't already asked for. That's the
 /// whole rule, and it's shaped like the work: a gloss is an insertion,
 /// and a plain-words replacement removes only the target, so neither
 /// needs a word of the claim to move or go. Counting retained words
@@ -3930,8 +3952,9 @@ fn claim_tokens(text: &str, excluded: &[std::ops::Range<usize>]) -> Vec<ClaimTok
 /// Honest shapes fail, and the prompt prices them in advance by
 /// promising the claim's wording stays. A verb that conjugates
 /// irregularly around a replacement (`held` and `holds` don't fold
-/// together), a number reformatted (`6,000` to `6000`) and any
-/// reordering for readability all leave the draft standing.
+/// together), a number reformatted (`6,000` to `6000`), an article
+/// adjusted around a plain-words replacement, emphasis dropped, and
+/// any reordering for readability all leave the draft standing.
 fn claim_kept(old: &str, new: &str, targets: &[&Definition]) -> bool {
     let wanted = claim_tokens(old, &target_spans(old, targets));
     let mut held = claim_tokens(new, &[]).into_iter();
@@ -3943,17 +3966,34 @@ fn claim_kept(old: &str, new: &str, targets: &[&Definition]) -> bool {
         .all(|token| held.by_ref().any(|standing| &standing == token))
 }
 
-/// What a word counts as where negations and numbers answer, where it
-/// counts as either.
+/// What a word counts as where the load-bearing check answers, where
+/// it counts as anything there (`#3464 daily-repair-pass`).
 ///
 /// Negations share one key, so the comparison reads counts alone: a
 /// definition saying `doesn't file` has to permit a gloss saying
 /// `does not file`. A spelled cardinal canonicalizes to digits for
 /// the mirror reason, while a word carrying a numeric character keys
 /// by its own lowercase form, so `3a` and `999` aren't each other.
-/// `one`, `first` and `second` stay out. They're pronouns and
-/// ordinals as often as quantities, and refusing them would cost
-/// honest glosses for very little.
+/// Everything else keys by itself, because `may` in a definition
+/// doesn't permit `must` in the claim.
+///
+/// Hedges, quantities and units stand beside negations and numbers
+/// now, in quantity rather than one example each. Order alone can't
+/// stop an insertion, and the delta review weakened, widened and
+/// reversed claims behind honest glosses with `may`, `probably`,
+/// `roughly`, `several`, `most` and `only`, while `one`, `first` and
+/// `second` had been left out on purpose as pronouns and ordinals.
+/// They're quantities where a claim is concerned — `the first lane`
+/// isn't `the lane`, and `one reload` isn't `a reload` — and a gloss
+/// that needs one can take it from its definition, which is where
+/// `one tracked unit of work` already keeps it. Comparatives and
+/// focus words belong here for the same reason: `more`, `fewer`,
+/// `only` and `even` each say how much of a claim to believe. Units
+/// do too, since a number the draft held bare gains a meaning when a
+/// rewrite puts `ms` or `days` behind it. Prepositions deliberately
+/// don't. The subsequence keeps the draft's own, and a gloss
+/// paraphrasing `waiting until` as `waiting for` shouldn't fail for
+/// the word that carries no quantity either way.
 fn load_bearing_key(word: &ScannedWord) -> Option<String> {
     const NEGATIONS: &[&str] = &[
         "ain", "aint", "aren", "arent", "cannot", "cant", "couldn", "couldnt", "didn", "didnt",
@@ -3966,8 +4006,179 @@ fn load_bearing_key(word: &ScannedWord) -> Option<String> {
     if word.cant || NEGATIONS.contains(&word.raw.as_str()) {
         return Some("negation".to_owned());
     }
+    // Modals and hedges, quantities and comparatives, focus words,
+    // fractions and ordinals, and units. One list, because the check
+    // treats them alike: the draft's own stand, a definition's may
+    // travel once, and nobody else's arrive.
+    const LOAD_BEARING: &[&str] = &[
+        "may",
+        "might",
+        "could",
+        "should",
+        "would",
+        "can",
+        "will",
+        "must",
+        "shall",
+        "ought",
+        "perhaps",
+        "maybe",
+        "possibly",
+        "probably",
+        "likely",
+        "unlikely",
+        "apparently",
+        "seemingly",
+        "reportedly",
+        "allegedly",
+        "presumably",
+        "arguably",
+        "roughly",
+        "about",
+        "around",
+        "approximately",
+        "approx",
+        "circa",
+        "nearly",
+        "almost",
+        "often",
+        "sometimes",
+        "usually",
+        "typically",
+        "generally",
+        "mostly",
+        "largely",
+        "partly",
+        "rarely",
+        "seldom",
+        "occasionally",
+        "frequently",
+        "always",
+        "certainly",
+        "definitely",
+        "clearly",
+        "obviously",
+        "surely",
+        "undoubtedly",
+        "all",
+        "few",
+        "many",
+        "several",
+        "most",
+        "some",
+        "any",
+        "each",
+        "every",
+        "both",
+        "either",
+        "more",
+        "less",
+        "fewer",
+        "least",
+        "better",
+        "worse",
+        "larger",
+        "smaller",
+        "higher",
+        "lower",
+        "faster",
+        "slower",
+        "earlier",
+        "later",
+        "longer",
+        "shorter",
+        "biggest",
+        "largest",
+        "smallest",
+        "highest",
+        "lowest",
+        "fastest",
+        "slowest",
+        "earliest",
+        "latest",
+        "only",
+        "just",
+        "even",
+        "still",
+        "already",
+        "yet",
+        "half",
+        "halves",
+        "quarter",
+        "quarters",
+        "double",
+        "twice",
+        "triple",
+        "single",
+        "pair",
+        "whole",
+        "entire",
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "fifth",
+        "sixth",
+        "seventh",
+        "eighth",
+        "ninth",
+        "tenth",
+        "eleventh",
+        "twelfth",
+        "ms",
+        "sec",
+        "secs",
+        "seconds",
+        "minute",
+        "minutes",
+        "hour",
+        "hours",
+        "day",
+        "days",
+        "week",
+        "weeks",
+        "month",
+        "months",
+        "year",
+        "years",
+        "byte",
+        "bytes",
+        "kb",
+        "mb",
+        "gb",
+        "tb",
+        "kib",
+        "mib",
+        "gib",
+        "percent",
+        "percentage",
+        "dollar",
+        "dollars",
+        "euro",
+        "euros",
+        "pound",
+        "pounds",
+        "cent",
+        "cents",
+        "km",
+        "cm",
+        "mm",
+        "kg",
+        "mg",
+        "hz",
+        "khz",
+        "mhz",
+        "ghz",
+        "rpm",
+        "px",
+        "times",
+    ];
+    if LOAD_BEARING.contains(&word.raw.as_str()) {
+        return Some(word.raw.clone());
+    }
     let spelled = match word.raw.as_str() {
         "zero" => Some("0"),
+        "one" => Some("1"),
         "two" => Some("2"),
         "three" => Some("3"),
         "four" => Some("4"),
@@ -3997,6 +4208,8 @@ fn load_bearing_key(word: &ScannedWord) -> Option<String> {
         "hundred" => Some("100"),
         "thousand" => Some("1000"),
         "million" => Some("1000000"),
+        "billion" => Some("1000000000"),
+        "trillion" => Some("1000000000000"),
         _ => None,
     };
     if let Some(digits) = spelled {
@@ -4008,17 +4221,31 @@ fn load_bearing_key(word: &ScannedWord) -> Option<String> {
         .then(|| word.raw.clone())
 }
 
-/// The negations and numbers `text` carries, counted, with words a
-/// target span covers set aside where the caller asks for that.
+/// The load-bearing words and marks `text` carries, counted, with
+/// what a target span covers set aside where the caller asks for
+/// that. The marks here are the ones that carry a quantity or a
+/// comparison; a comma or a dash is how a gloss gets into a sentence,
+/// and the subsequence already keeps the draft's own.
 fn load_bearing_counts(text: &str, excluded: &[std::ops::Range<usize>]) -> BTreeMap<String, usize> {
+    const MARKS: &[char] = &[
+        '%', '$', '€', '£', '¥', '<', '>', '≤', '≥', '≠', '=', '+', '×', '÷', '±', '#', '°', '^',
+        '|', '\\', '@', '&', '/', '~',
+    ];
     let mut counts = BTreeMap::new();
     for token in scan_tokens(text) {
-        if let ScannedToken::Word(word) = token {
-            if !intersects(&word.span, excluded) {
-                if let Some(key) = load_bearing_key(&word) {
-                    *counts.entry(key).or_default() += 1;
-                }
+        let key = match token {
+            ScannedToken::Word(word) if !intersects(&word.span, excluded) => {
+                load_bearing_key(&word)
             }
+            ScannedToken::Mark(span, mark)
+                if MARKS.contains(&mark) && !intersects(&span, excluded) =>
+            {
+                Some(format!("mark:{mark}"))
+            }
+            _ => None,
+        };
+        if let Some(key) = key {
+            *counts.entry(key).or_default() += 1;
         }
     }
     counts
@@ -4047,17 +4274,20 @@ fn definitions_load_bearing<'a>(
     counts
 }
 
-/// Whether a changed sentence kept its negations and numbers, in both
-/// directions (`#3464 daily-repair-pass`).
+/// Whether a changed sentence kept its load-bearing words and marks,
+/// in both directions (`#3464 daily-repair-pass`).
 ///
 /// Keeping the draft's words in their order doesn't stop an inserted
 /// `not` or `999`, which is exactly how the delta review flipped a
 /// claim behind an honest gloss, so additions answer here beside
-/// drops. The two directions take different baselines, and the
+/// drops. Negations and numbers were the whole of this until the
+/// second delta review weakened and widened claims with hedges,
+/// quantities, units and marks instead, and [`load_bearing_key`] says
+/// what stands beside them now. The two directions take different baselines, and the
 /// asymmetry carries weight. Drops are judged against the old
 /// sentence with its target spans removed, because the subsequence
-/// already covers content negations and only `can't` needs this
-/// second look, while a numeric target like `step 3A` mustn't fail
+/// already covers a dropped word or mark and this look agrees with
+/// it, while a numeric target like `step 3A` mustn't fail
 /// its own replacement. Additions are judged against the whole old
 /// sentence, targets included, since a numeric target used twice and
 /// kept twice would otherwise exceed a packet allowance of one.
@@ -4067,7 +4297,7 @@ fn definitions_load_bearing<'a>(
 /// `not` can't launder a flip in another target's sentence. Two
 /// limits stay. Supporting provenance isn't in the plan, so a
 /// supporting definition of a different target still counts here, and
-/// counting is all this does, so a packet negation can still be spent
+/// counting is all this does, so a packet `may` or negation can still be spent
 /// in the wrong run of the right sentence. Requiring it to stand
 /// inside an inserted run holding definition words is a real option;
 /// it costs alignment edge cases wherever a gloss word coincides with
@@ -4180,9 +4410,10 @@ fn added_words_are_the_packets(old: &str, new: &str, packet: &[Definition]) -> b
 /// included, so a citation can't move between claims or shed a
 /// second use. The gloss itself is a sentence-scoped diff: the same
 /// sentences in the same order, every sentence that used no target
-/// copied exactly, every changed sentence keeping the draft's content
-/// words and citations in their old order with no negation or number
-/// added beyond its definitions or dropped at all, and each target
+/// copied exactly, every changed sentence keeping the draft's words, marks
+/// and citations in their old order with no hedge, quantity, negation,
+/// number, unit or meaning-bearing mark added beyond its definitions
+/// or dropped at all, and each target
 /// answering for the sentence the reader first met it in — glossed
 /// with its definition's substance where it still stands there, or
 /// replaced by at least one definition word the rewrite added where
@@ -4195,12 +4426,12 @@ fn added_words_are_the_packets(old: &str, new: &str, packet: &[Definition]) -> b
 /// deciding sense is the second model call this pass exists not to
 /// make, and so do an inserted `zeta`, an antonym beside an intact
 /// claim, since the small foreign-word allowance ordinary paraphrase
-/// needs can't tell those from `to finish filing`, and a grammar
-/// insertion like `may survive` costs nothing at all. A packet
-/// negation can also be spent in
+/// needs can't tell those from `to finish filing`. A packet
+/// hedge or negation can also be spent in
 /// the wrong run of the right sentence, because that check counts.
 /// The other direction costs something too: an irregular verb, a
-/// reformatted number or a claim reordered for readability fails even
+/// reformatted number, an article adjusted around a replacement or a
+/// claim reordered for readability fails even
 /// where the rewording was honest. That cost lands on the draft
 /// standing, which is the safe side for an unattended summary.
 ///
@@ -6355,8 +6586,12 @@ mod tests {
                 "{inserted} beside an honest gloss: {new}"
             );
         }
-        // Pronouns and ordinals stay ordinary words.
-        assert!(load_bearing_kept(
+        // `one`, `first` and `second` were ordinary words here until
+        // the second delta review, on the grounds that they're
+        // pronouns and ordinals as often as quantities. In a claim
+        // they're quantities, so they need a definition that carries
+        // them like everything else.
+        assert!(!load_bearing_kept(
             old,
             &format!(
                 "Bookmarks survive one reload, the first after the second quiesce — {gloss} [m:1]."
@@ -6401,7 +6636,7 @@ mod tests {
         ));
         // The named limit, priced rather than hidden: counting lets a
         // packet negation be spent in the claim's run instead of the
-        // gloss's, and a grammar insertion costs nothing at all.
+        // gloss's.
         assert!(load_bearing_kept(
             old,
             "The lane did not run quiesce, waiting while the writer files three batches, before the check.",
@@ -6409,11 +6644,11 @@ mod tests {
             &none,
         ));
 
-        // Drops. The subsequence covers content negations, while
-        // `can't` vanishes as grammar and needs this look.
+        // Drops. The subsequence covers `can't` itself now that
+        // grammar and marks stand in it, and this look agrees.
         let old = "The lane can't run quiesce before the check.";
         let new = format!("The lane can run quiesce, {gloss}, before the check.");
-        assert!(claim_kept(old, &new, &targets));
+        assert!(!claim_kept(old, &new, &targets));
         assert!(!load_bearing_kept(old, &new, &targets, &none));
         assert!(load_bearing_kept(
             old,
@@ -6455,6 +6690,248 @@ mod tests {
             &targets,
             &supporting,
         ));
+    }
+
+    #[test]
+    fn grammar_hedges_and_marks_cant_change_a_claim_behind_a_gloss() {
+        // `#3464 daily-repair-pass`, the second delta review. Keeping
+        // content words in order left every grammar word free to move,
+        // leave or trade places, and counting only negations and
+        // numbers let a hedge, a quantity, a unit or a `%` arrive
+        // behind an honest gloss. The shapes stand in quantity here,
+        // because one example of each is how a check stops at the
+        // case somebody happened to probe.
+        let quiesce = learned(
+            "quiesce",
+            "waiting until the cache writer has filed everything it was handed",
+        );
+        let gloss = "waiting until the cache writer has filed everything it was handed";
+        let targets = [&quiesce];
+        let none = BTreeMap::new();
+
+        // Grammar the draft held. A preposition traded, a modal or a
+        // copula dropped, an article gone: each used to pass, since
+        // none of those words reached the subsequence at all.
+        for (old, new) in [
+            (
+                "Quiesce held the lane in the cache.",
+                format!("Quiesce, {gloss}, held the lane by the cache."),
+            ),
+            (
+                "Quiesce filed the bookmarks for the lane.",
+                format!("Quiesce, {gloss}, filed the bookmarks from the lane."),
+            ),
+            (
+                "Quiesce held the lane with the gate.",
+                format!("Quiesce, {gloss}, held the lane until the gate."),
+            ),
+            (
+                "Bookmarks may survive a reload after quiesce.",
+                format!("Bookmarks survive a reload after quiesce — {gloss}."),
+            ),
+            (
+                "The lane can run quiesce before the check.",
+                format!("The lane run quiesce, {gloss}, before the check."),
+            ),
+            (
+                "The gate is green after quiesce.",
+                format!("The gate green after quiesce — {gloss}."),
+            ),
+            (
+                "The lane was held by quiesce.",
+                format!("The lane held by quiesce — {gloss}."),
+            ),
+            (
+                "Bookmarks survive a reload after quiesce.",
+                format!("Bookmarks survive reload after quiesce — {gloss}."),
+            ),
+            (
+                "Quiesce held the lane, and the gate landed it.",
+                format!("Quiesce, {gloss}, held the lane, or the gate landed it."),
+            ),
+        ] {
+            assert!(!claim_kept(old, &new, &targets), "{old} -> {new}");
+        }
+        // Marks the draft held, which an alphanumeric scan never saw.
+        for (old, new) in [
+            (
+                "Quiesce cut 5% of the checks.",
+                format!("Quiesce, {gloss}, cut 5 of the checks."),
+            ),
+            (
+                "Quiesce saved $5 a night.",
+                format!("Quiesce, {gloss}, saved 5 a night."),
+            ),
+            (
+                "Quiesce held <5 checks back.",
+                format!("Quiesce, {gloss}, held 5 checks back."),
+            ),
+            (
+                "Quiesce cut 1/2 the checks.",
+                format!("Quiesce, {gloss}, cut 1 2 the checks."),
+            ),
+            (
+                "Quiesce held the lane (the cache one) back.",
+                format!("Quiesce, {gloss}, held the lane the cache one back."),
+            ),
+        ] {
+            assert!(!claim_kept(old, &new, &targets), "{old} -> {new}");
+        }
+        // An honest gloss still gets into the sentence however it
+        // punctuates itself, and a plain-words replacement still
+        // removes only its target.
+        for new in [
+            format!("Bookmarks survive a reload after quiesce — {gloss} [m:1]."),
+            format!("Bookmarks survive a reload after quiesce ({gloss}) [m:1]."),
+            format!("Bookmarks survive a reload after quiesce, {gloss}, [m:1]."),
+            "Bookmarks survive a reload after the wait [m:1].".to_owned(),
+        ] {
+            assert!(
+                claim_kept(
+                    "Bookmarks survive a reload after quiesce [m:1].",
+                    &new,
+                    &targets
+                ),
+                "{new}"
+            );
+        }
+
+        // Insertions. Order can't stop any of these, which is the
+        // point of asserting both halves, and a definition that
+        // doesn't carry the word doesn't permit it however honest the
+        // gloss beside it is.
+        let old = "Bookmarks survive a reload after quiesce [m:1].";
+        for inserted in [
+            "may",
+            "might",
+            "could",
+            "should",
+            "would",
+            "will",
+            "must",
+            "probably",
+            "perhaps",
+            "maybe",
+            "likely",
+            "apparently",
+            "reportedly",
+            "roughly",
+            "about",
+            "nearly",
+            "almost",
+            "often",
+            "sometimes",
+            "usually",
+            "always",
+            "certainly",
+            "one",
+            "first",
+            "second",
+            "all",
+            "few",
+            "many",
+            "several",
+            "most",
+            "some",
+            "any",
+            "each",
+            "every",
+            "both",
+            "more",
+            "less",
+            "fewer",
+            "only",
+            "just",
+            "even",
+            "half",
+            "twice",
+            "whole",
+            "better",
+            "faster",
+            "ms",
+            "minutes",
+            "days",
+            "mb",
+            "percent",
+            "dollars",
+            "times",
+            "%",
+            "$",
+            "<",
+            ">",
+            "=",
+            "#",
+            "+",
+            "/",
+            "~",
+            "@",
+            "&",
+        ] {
+            let new =
+                format!("Bookmarks {inserted} survive a reload after quiesce — {gloss} [m:1].");
+            assert!(
+                claim_kept(old, &new, &targets),
+                "{inserted}: order lets this through"
+            );
+            assert!(
+                !load_bearing_kept(old, &new, &targets, &none),
+                "{inserted} beside an honest gloss: {new}"
+            );
+        }
+
+        // What a definition carries travels once, in its own spelling,
+        // and a second one doesn't. `may` in the packet doesn't permit
+        // `must` either, since only negations share a key.
+        let batch = learned(
+            "quiesce",
+            "waiting while the writer may file several batches, probably the first 5% in 3 ms",
+        );
+        let targets = [&batch];
+        let old = "The lane ran quiesce before the check.";
+        let honest = "The lane ran quiesce, waiting while the writer may file several \
+                      batches, probably the first 5% in 3 ms, before the check.";
+        assert!(claim_kept(old, honest, &targets));
+        assert!(load_bearing_kept(old, honest, &targets, &none));
+        for extra in [
+            honest.replace("The lane ran", "The lane may ran"),
+            honest.replace("The lane ran", "The lane several ran"),
+            honest.replace("before the check", "before the 5% check"),
+            honest.replace("The lane ran", "The lane must ran"),
+        ] {
+            assert!(!load_bearing_kept(old, &extra, &targets, &none), "{extra}");
+        }
+        // The named limit, unchanged and priced: counting lets the
+        // packet's `may` be spent in the claim's run instead of the
+        // gloss's, exactly as it did with a negation.
+        assert!(load_bearing_kept(
+            old,
+            "The lane may ran quiesce, waiting while the writer files several batches, \
+             probably the first 5% in 3 ms, before the check.",
+            &targets,
+            &none,
+        ));
+
+        // Through the real validator, where a refusal has to keep its
+        // name: a hedge, a quantity and a traded preposition behind
+        // an honest gloss all read as the claim changing.
+        let (draft, _, check, plan, unknowns) = repair_fixture();
+        let glossed = draft.replace(
+            "after quiesce [m:111]",
+            &format!("after quiesce — {gloss} [m:111]"),
+        );
+        let judge = |rewrite: &str| {
+            validate_summary_rewrite(&draft, rewrite, &check, &plan, &unknowns, &[])
+        };
+        assert_eq!(judge(&glossed), Ok(()));
+        for rewrite in [
+            glossed.replace("Bookmarks survive", "Bookmarks may survive"),
+            glossed.replace("Bookmarks survive", "Most Bookmarks survive"),
+            glossed.replace("Bookmarks survive", "Bookmarks probably survive"),
+            glossed.replace("a reload after", "one reload after"),
+            glossed.replace("a reload after", "a reload % after"),
+        ] {
+            assert_eq!(judge(&rewrite), Err("claim_changed"), "{rewrite}");
+        }
     }
 
     #[test]
@@ -6505,9 +6982,11 @@ mod tests {
         }
         // Sense isn't judged, and neither is a stray word the paraphrase
         // allowance can't tell from ordinary glue. An inserted `zeta`,
-        // definition words without sense, an antonym beside an intact
-        // claim, and a grammar insertion that weakens one all stand;
-        // the changelog and the validator's own documentation say so.
+        // definition words without sense and an antonym beside an
+        // intact claim all stand; the changelog and the validator's
+        // own documentation say so. A modal stood here too until the
+        // second delta review, and it refuses now beside the other
+        // hedges.
         for (why, rewrite) in [
             (
                 "zeta beside an intact claim",
@@ -6523,10 +7002,6 @@ mod tests {
             (
                 "an antonym beside an intact claim",
                 glossed.replace("a reload after", "a reload vanish after"),
-            ),
-            (
-                "a modal the check reads as grammar",
-                glossed.replace("Bookmarks survive", "Bookmarks may survive"),
             ),
         ] {
             assert_eq!(judge(&rewrite), Ok(()), "{why}: {rewrite}");

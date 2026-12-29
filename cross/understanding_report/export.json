@@ -152,7 +152,7 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v13",
             "record_version": 8,
             "attribution": {
               "summary": {
@@ -297,7 +297,7 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v13",
             "record_version": 8,
             "attribution": {
               "summary": {
@@ -554,7 +554,7 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v13",
             "record_version": 8,
             "attribution": {},
             "configured_model": "",
@@ -679,7 +679,7 @@
         },
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v13",
             "record_version": 8,
             "attribution": {
               "summary": {
@@ -823,7 +823,7 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v13",
             "record_version": 8,
             "attribution": {
               "summary": {
@@ -968,7 +968,7 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v13",
             "record_version": 8,
             "attribution": {},
             "configured_model": "",
@@ -1093,7 +1093,7 @@
         },
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v13",
             "record_version": 8,
             "attribution": {
               "summary": {
@@ -1360,7 +1360,7 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v13",
         "record_version": 8,
         "attribution": {
           "summary": {
@@ -1831,7 +1831,7 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v13",
         "record_version": 8,
         "attribution": {},
         "configured_model": "",
@@ -2065,7 +2065,7 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v13",
         "record_version": 8,
         "attribution": {
           "summary": {

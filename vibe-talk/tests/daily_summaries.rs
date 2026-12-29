@@ -5469,6 +5469,23 @@ async fn a_trivial_or_malformed_rewrite_leaves_the_draft_standing_through_the_ha
             GLOSSED_QUIESCE.replace("Bookmarks survive", "999 Bookmarks survive"),
             "claim_changed",
         ),
+        // The second delta review's shapes, which the first check read
+        // as grammar or didn't see at all.
+        (
+            "a hedge nobody gave it",
+            GLOSSED_QUIESCE.replace("Bookmarks survive", "Bookmarks probably survive"),
+            "claim_changed",
+        ),
+        (
+            "a quantity nobody gave it",
+            GLOSSED_QUIESCE.replace("Bookmarks survive", "Most Bookmarks survive"),
+            "claim_changed",
+        ),
+        (
+            "a mark nobody gave it",
+            GLOSSED_QUIESCE.replace("a reload after", "a reload % after"),
+            "claim_changed",
+        ),
     ];
     for (why, rewrite, reason) in cases {
         let (state, summarizer, dir, ids) =
@@ -5516,7 +5533,7 @@ async fn a_trivial_or_malformed_rewrite_leaves_the_draft_standing_through_the_ha
             text.contains("Bookmarks survive a reload after quiesce"),
             "{why}: the draft's own claim stands in {text}"
         );
-        for flipped in ["do not survive", "vanish", "999"] {
+        for flipped in ["do not survive", "vanish", "999", "probably", "Most", "%"] {
             assert!(!text.contains(flipped), "{why}: {flipped} in {text}");
         }
         assert_eq!(

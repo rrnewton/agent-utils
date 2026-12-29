@@ -1289,7 +1289,7 @@
           "attribution": "summary gemini_api/model-b · chunks messages_api/model-a",
           "candidates": 9,
           "day": "2026-12-29",
-          "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+          "extractor": "shown-glossary-terms-plus-reported-unknowns/v13",
           "measurement": "reported",
           "outcome": "summarised",
           "period_end_ms": 1798563600000,

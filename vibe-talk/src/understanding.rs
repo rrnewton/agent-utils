@@ -199,7 +199,15 @@ pub const RECORD_VERSION: u32 = 8;
 /// day nobody measured. The record shape moved with it
 /// ([`RECORD_VERSION`] 8) for the attribution field, absent from an
 /// older record.
-pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v12";
+///
+/// `v13` (`#3464 daily-repair-pass`) changes what counts as repaired.
+/// Grammar and marks stand in the claim subsequence beside the
+/// content, and hedges, quantities, units and meaning-bearing marks
+/// answer as counts beside negations and numbers, so a rewrite that
+/// weakened or widened a claim behind an honest gloss leaves the
+/// draft standing where `v12` filed it repaired. No field moves, so
+/// the record shape and export schema stay put.
+pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v13";
 /// The aggregate export's own schema name (`#3457`). A report
 /// generator refuses a schema it doesn't know rather than formatting
 /// counts whose meaning moved under it. `v2` is the drafts too large
