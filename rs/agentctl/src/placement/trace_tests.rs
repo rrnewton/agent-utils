@@ -2,7 +2,7 @@
 //! no earlier test named or proved. Each test carries the design's own name, so the table in
 //! `ai_docs/plans/2026-12-28-remote-lane-placement-section13-trace.md` finds it verbatim.
 
-use super::super::census::{Attribution, ChannelHolds, ReconSource};
+use super::super::census::{Attribution, ChannelHolds, Measured, ReconSource};
 use super::super::channel::{
     ChannelConfig, ColdHome, Destination, ExportReceipt, ExportRequest, OutputsChannel,
     ReceiptStatus, UNDECLARED,
@@ -2590,7 +2590,7 @@ fn a_node_report_whose_lease_names_another_incarnation_is_not_merged() {
 #[test]
 fn an_unattributed_row_counts_bytes_and_holds_no_reservation() {
     let policy = PlacementPolicy::proposal();
-    let orphan = Row::unattributed("pool-0", "/lane/orphan", 4096, &policy, START);
+    let orphan = Row::unattributed("machine-0", "pool-0", "/lane/orphan", 4096, &policy, START);
     assert!(orphan.is_unattributed());
     assert_eq!(
         orphan.reservation,
@@ -2625,7 +2625,7 @@ fn an_unattributed_row_counts_bytes_and_holds_no_reservation() {
 #[test]
 fn an_unattributed_row_starts_no_doubt_clock_and_a_node_report_cannot_make_a_lane_one() {
     let policy = PlacementPolicy::proposal();
-    let mut orphan = Row::unattributed("pool-0", "/lane/orphan", 4096, &policy, START);
+    let mut orphan = Row::unattributed("machine-0", "pool-0", "/lane/orphan", 4096, &policy, START);
     // Whatever the platform is asked and however it answers, there is nothing to doubt.
     orphan.record_platform(ReservationState::Unknown, START + 1);
     orphan.record_platform(ReservationState::Unknown, START + 10 * policy.doubt_budget);
@@ -4580,4 +4580,76 @@ fn a_half_built_bundle_that_cannot_be_cleared_makes_the_window_not_call() {
     lab.host().heal_bundle();
     lab.advance(2 * policy.poll_interval);
     assert_eq!(lab.node().sections.export.state, ExportState::Exported);
+}
+
+// ---------- delta review 2: unattributed rows, owner kinds, and whose numbers govern ----------
+
+#[test]
+fn a_lane_cannot_establish_itself_as_unattributed_or_as_a_kind_nobody_named() {
+    for kind in ["unattributed", "", "orphan"] {
+        let mut lab = Lab::new();
+        let refusal = lab
+            .establish_with(|request| request.owner.kind = kind.to_owned())
+            .expect_err("an owner kind the census would not accept is refused");
+        assert_eq!(
+            (refusal.step, refusal.reason),
+            (Step::Preflight, Reason::DeclarationInvalid),
+            "{kind:?}"
+        );
+        assert!(
+            lab.p.rows.load(INC).is_none(),
+            "refused before anything was created: {kind:?}"
+        );
+    }
+    for kind in ["lane", "run", "gate", "cache", "outputs", "salvage"] {
+        let mut lab = Lab::new();
+        assert!(
+            lab.establish_with(|request| request.owner.kind = kind.to_owned())
+                .is_ok(),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn an_unattributed_tree_is_keyed_by_machine_and_path_and_not_by_pool() {
+    let policy = PlacementPolicy::proposal();
+    let row = |machine: &str, pool: &str| {
+        Row::unattributed(machine, pool, "/lane/orphan", 4096, &policy, START)
+    };
+    assert_ne!(
+        row("machine-a", "pool-0").incarnation,
+        row("machine-b", "pool-0").incarnation,
+        "the same path on two machines is two trees"
+    );
+    assert_eq!(
+        row("machine-a", "pool-0").incarnation,
+        row("machine-a", "pool-9").incarnation,
+        "the pool it was measured in is not part of its identity"
+    );
+}
+
+#[test]
+fn the_doubt_budget_is_the_one_pinned_at_establish_whatever_the_caller_names() {
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    let pinned = lab.policy();
+    lab.p.backend.faults.platform_unreadable = true;
+    lab.advance(pinned.lane_lease);
+    let at = lab.p.now();
+    let row = lab.p.census_pass(INC).unwrap();
+    assert!(row.pinned_policy.is_some());
+    let mut short = pinned.clone();
+    short.doubt_budget = 1;
+    let mut huge = pinned.clone();
+    huge.doubt_budget = Secs::MAX;
+    assert!(
+        row.ask(at + 1, &short).is_none(),
+        "a caller's one-second budget is not what the contract pinned"
+    );
+    assert!(row.ask(at + pinned.doubt_budget, &short).is_some());
+    assert!(
+        row.ask(at + pinned.doubt_budget, &huge).is_some(),
+        "nor does a huge figure from the caller stretch it, or overflow what follows"
+    );
 }

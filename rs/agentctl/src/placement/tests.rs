@@ -2478,8 +2478,15 @@ fn incarnation_isolation() {
 #[test]
 fn unattributed_tree_gets_its_own_row_keyed_without_boot() {
     let policy = PlacementPolicy::proposal();
-    let first = Row::unattributed("pool-0", "/lane/orphan", 4096, &policy, START);
-    let after_reboot = Row::unattributed("pool-0", "/lane/orphan", 8192, &policy, START + 600);
+    let first = Row::unattributed("machine-0", "pool-0", "/lane/orphan", 4096, &policy, START);
+    let after_reboot = Row::unattributed(
+        "machine-0",
+        "pool-0",
+        "/lane/orphan",
+        8192,
+        &policy,
+        START + 600,
+    );
     assert_eq!(
         first.incarnation, after_reboot.incarnation,
         "the same tree is the same row across a boot"

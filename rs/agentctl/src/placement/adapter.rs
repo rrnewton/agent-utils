@@ -363,6 +363,12 @@ impl<B: Backend> Placement<B> {
     ) -> Result<(), Refusal> {
         let step = Step::Preflight;
         let refuse = |reason, detail: &str| Err(Refusal::new(step, reason, detail));
+        if !super::census::ESTABLISHABLE_KINDS.contains(&request.owner.kind.as_str()) {
+            return refuse(
+                Reason::DeclarationInvalid,
+                "the owner kind is not one a request may establish",
+            );
+        }
         if self.checks.on(Check::PublicRepoEgress)
             && request.public_repo
             && request.egress == EgressPlan::NoRoute

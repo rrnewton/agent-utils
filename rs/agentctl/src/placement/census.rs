@@ -22,6 +22,12 @@ pub(crate) const RULE_VERSION: u32 = 1;
 /// The owner kind of a row found on a node with no declaration behind it.
 pub(crate) const UNATTRIBUTED_KIND: &str = "unattributed";
 
+/// The kinds a request may establish. `unattributed` is what the census finds, never what a lane
+/// declares itself to be: a lane that could establish itself as one would hold no cap slot and
+/// raise no doubt.
+pub(crate) const ESTABLISHABLE_KINDS: [&str; 6] =
+    ["lane", "run", "gate", "cache", "outputs", "salvage"];
+
 /// A measured figure: bytes, or a named gap. A gap is never zero.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -732,9 +738,12 @@ impl Row {
         }
     }
 
-    /// A row for bytes found on a node that no declaration claims. It is keyed by pool and path,
-    /// never by boot id, so the same tree read after a reboot is the same row.
+    /// A row for bytes found on a node that no declaration claims. It is keyed by machine and
+    /// path, never by boot id, so the same tree read after a reboot is the same row and the same
+    /// path on two machines is two rows. The pool is where the bytes were measured, not part of
+    /// the key.
     pub(crate) fn unattributed(
+        machine_id: &str,
         pool_id: &str,
         path: &str,
         observed: u64,
@@ -749,7 +758,7 @@ impl Row {
             run_id: None,
         };
         let mut row = Self::intent(
-            &format!("unattributed:{pool_id}:{path}"),
+            &format!("unattributed:{machine_id}:{path}"),
             owner,
             "census",
             &[],
@@ -812,8 +821,17 @@ impl Row {
         self.tombstoned_at.is_none()
     }
 
+    /// The numbers that govern this row: the policy pinned in its contract when it has one, so a
+    /// caller's current numbers (a changed configuration, or an absurd figure) neither shorten
+    /// nor stretch what the node was told. A row with no contract yet (an intent, bytes found
+    /// on a node) is judged by the caller's, whose arithmetic here saturates.
+    fn governing<'a>(&'a self, current: &'a PlacementPolicy) -> &'a PlacementPolicy {
+        self.pinned_policy.as_ref().unwrap_or(current)
+    }
+
     fn stale(&self, now: Secs, policy: &PlacementPolicy) -> bool {
-        self.observation.observed_at != 0 && now - self.observation.observed_at > policy.age_limit
+        self.observation.observed_at != 0
+            && now.saturating_sub(self.observation.observed_at) > self.governing(policy).age_limit
     }
 
     /// Disk occupancy: counted bytes summed over allocations. Zero once tombstoned. Readings older
@@ -958,7 +976,7 @@ impl Row {
         (self.active()
             && !self.is_unattributed()
             && self.reservation == ReservationState::Unknown
-            && now - since >= policy.doubt_budget)
+            && now.saturating_sub(since) >= self.governing(policy).doubt_budget)
             .then(|| Ask {
                 incarnation: self.incarnation.clone(),
                 because: format!(
@@ -1142,6 +1160,36 @@ mod tests {
             stale,
             12 * GIB + 4 * GIB + (1 << 20),
             "stale: its last known value, not the old reading"
+        );
+    }
+
+    #[test]
+    fn a_reading_is_stale_at_the_pinned_age_limit_whatever_limit_the_caller_names() {
+        let policy = PlacementPolicy::proposal();
+        let mut row = row();
+        row.pinned_policy = Some(policy.clone());
+        row.allocations[0].referenced = Measured::Bytes(30 * GIB);
+        row.allocations[0].last_known_referenced = Some(12 * GIB);
+        row.observation.observed_at = 1_000;
+        let mut short = policy.clone();
+        short.age_limit = 1;
+        let mut huge = policy.clone();
+        huge.age_limit = Secs::MAX;
+        assert_eq!(
+            row.disk_occupancy(1_000 + policy.age_limit, &short),
+            30 * GIB + 4 * GIB + (1 << 20),
+            "a caller's one-second limit does not make a fresh reading stale"
+        );
+        assert_eq!(
+            row.disk_occupancy(1_000 + policy.age_limit + 1, &huge),
+            12 * GIB + 4 * GIB + (1 << 20),
+            "a huge limit does not keep a stale one fresh, and nothing overflows"
+        );
+        // A row with no contract yet is judged by the caller's number.
+        row.pinned_policy = None;
+        assert_eq!(
+            row.disk_occupancy(1_000 + policy.age_limit + 1, &huge),
+            30 * GIB + 4 * GIB + (1 << 20)
         );
     }
 
