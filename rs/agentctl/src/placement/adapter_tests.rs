@@ -257,10 +257,7 @@ fn the_two_credentials_are_separate_files_delivered_at_write_contract_and_outsid
     let declaration: Declaration = load(&store, DECLARATION).unwrap();
     let manifest: Manifest = load(&store, MANIFEST).unwrap();
     let anchor = contract_digest_of(&declaration, &manifest);
-    assert_eq!(
-        lab.row().extensions.get("chain_anchor"),
-        Some(&serde_json::json!(anchor))
-    );
+    assert_eq!(lab.row().contract_anchor.as_ref(), Some(&anchor));
     let mut store = lab.p.backend.store();
     super::super::nodefiles::save(
         &mut store,

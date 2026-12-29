@@ -448,14 +448,18 @@ fn the_ask_precedence_for_an_unread_reading() {
     assert!(read(&row(true), &copy_only).ask);
     // (2) swept or refused raises none.
     let mut swept = row(true);
-    swept
-        .extensions
-        .insert("node_outcome".to_owned(), serde_json::json!("swept"));
+    swept.swept = true;
     swept.teardown_phase = TeardownPhase::Exporting;
     assert!(!read(&swept, &[]).ask, "a swept incarnation never exports");
     let mut refused_row = row(true);
-    refused_row.establish = Establish::Refused;
+    refused_row.refused = true;
     refused_row.teardown_phase = TeardownPhase::Exporting;
+    // The coordinator's own `Refused` (a begin nobody acknowledged, a teardown-due refusal) is not
+    // the node's word: a lane that really tore down still asks.
+    let mut coordinator_refused = row(true);
+    coordinator_refused.establish = Establish::Refused;
+    coordinator_refused.teardown_phase = TeardownPhase::Exporting;
+    assert!(read(&coordinator_refused, &[]).ask);
     assert!(!read(&refused_row, &[]).ask);
     // (3) a teardown phase the coordinator saw, or its clock past E.
     let mut seen = row(true);
@@ -580,4 +584,216 @@ fn early_disappearance_reconciles_the_channel() {
         Some(RescueState::Empty),
         "a clean lane's proof of an empty rescue"
     );
+}
+
+// ---- what the census keeps, and how the readings settle (review blocker 4) ----
+
+#[test]
+fn the_census_row_keeps_what_the_node_wrote_and_what_the_coordinator_expects_as_fields() {
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    lab.advance(lab.policy().poll_interval);
+    let row = lab.p.census_pass(INC).expect("row");
+    assert!(
+        row.begun,
+        "the reaper's acknowledgement of begin is a field of the row"
+    );
+    assert!(!row.swept && !row.refused);
+    assert_eq!(row.assignment_id, "assignment-1");
+    assert_eq!(row.owner_record, "lane-owner");
+    assert_eq!(row.declared_outputs, request().outputs);
+    assert!(row.contract_anchor.is_some());
+    assert!(!row.tamper);
+    assert!(row.bound.is_some());
+    assert!(
+        row.extensions.is_empty(),
+        "extensions is for unknown keys alone: {:?}",
+        row.extensions
+    );
+    // A swept incarnation is terminal in the row too.
+    let mut swept = Lab::new();
+    swept.crash_before_bind();
+    let sweep_after = swept.policy().sweep_after;
+    swept.advance(sweep_after + 3 * swept.policy().poll_interval);
+    let row = swept.p.census_pass(INC).expect("row");
+    assert!(row.swept);
+    assert_eq!(row.last_outcome.as_deref(), Some("swept"));
+}
+
+#[test]
+fn the_first_node_merge_keeps_the_measured_clock_offset() {
+    let mut lab = Lab::new();
+    lab.p.backend.node_clock.advance(100); // the node's clock runs ahead of the coordinator's
+    let _ = lab.est();
+    assert_eq!(
+        lab.row().machine.clock_offset,
+        100,
+        "measured when the node was ready"
+    );
+    lab.advance(lab.policy().poll_interval);
+    let row = lab.p.census_pass(INC).expect("row");
+    assert_eq!(
+        row.machine.clock_offset, 100,
+        "a node report never erases it"
+    );
+}
+
+#[test]
+fn an_unread_output_is_listed_once() {
+    let mut both = row(true);
+    both.export.receipts.push(ReceiptRef {
+        output_id: "handoff".to_owned(),
+        sha256: "aa".to_owned(),
+        destination: manifold("m/handoff"),
+        expires_at: START + HOUR,
+        operation_id: "export:inc-1:1".to_owned(),
+    });
+    both.export.remaining.push(Remaining {
+        output_id: Some("handoff".to_owned()),
+        name: "output-not-held".to_owned(),
+        detail: "the destination no longer holds it".to_owned(),
+    });
+    let reading = read(&both, &[]);
+    assert!(
+        reading
+            .objects
+            .iter()
+            .all(|object| object.output_id != "handoff"),
+        "the latest answer says it is not held: it is missing, not also an object"
+    );
+    assert!(missing_names(&reading)
+        .contains(&(Some("handoff".to_owned()), "output-not-held".to_owned())));
+}
+
+#[test]
+fn an_unread_ask_keys_on_the_nodes_own_flags_through_the_census() {
+    // A node that swept itself says so in its report; the census keeps it, and a later `gone`
+    // raises no ask for an incarnation that never exported.
+    let mut lab = Lab::new();
+    lab.crash_before_bind();
+    let sweep_after = lab.policy().sweep_after;
+    lab.advance(sweep_after + 3 * lab.policy().poll_interval);
+    lab.p.backend.platform_expires();
+    let row = lab.p.census_pass(INC).expect("row");
+    let reading = row.export_reconciliation.expect("a reading");
+    assert_eq!(reading.channel_holds, ChannelHolds::Unread);
+    assert!(
+        !reading.ask,
+        "a swept incarnation never exports: nothing to ask about"
+    );
+}
+
+fn plant(lab: &Lab, revision: u64, result: JournalResult) {
+    use super::super::export::{HarvestAuth, JournalSink};
+    let (key, body) = copy(revision, result);
+    let mut sink = lab.p.backend.journal.clone();
+    let auth = HarvestAuth {
+        expires: i64::MAX,
+        prefix: "journal/".to_owned(),
+    };
+    let key = key.replace(PREFIX, &lab.node().sections.export.journal.prefix);
+    sink.put_if_absent(&auth, &key, &body).expect("planted");
+}
+
+#[test]
+fn the_second_read_settles_on_the_newer_copy_and_carries_only_its_own_ask() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    // The node's teardown is seen (so an unread reading asks), but nothing was harvested.
+    lab.p.backend.journal.set_unreachable(true);
+    let effective = lab.lease().effective;
+    let now = lab.p.backend.node_clock.now();
+    lab.advance(effective - now - 1);
+    lab.advance(policy.poll_interval);
+    let _ = lab.p.census_pass(INC).expect("row");
+    lab.p.backend.journal.set_unreachable(false);
+    lab.p.backend.platform_expires();
+    let row = lab.p.census_pass(INC).expect("row");
+    let first = row
+        .export_reconciliation
+        .clone()
+        .expect("a reading at gone");
+    assert_eq!(
+        first.channel_holds,
+        ChannelHolds::Unread,
+        "nothing was harvested: {first:?}"
+    );
+    assert!(
+        first.ask,
+        "but teardown was seen, so the unread reading asks"
+    );
+    // A newer copy arrives during the grace window: the settled reading rests on it.
+    let newer = first.journal_as_of.unwrap_or(0) + 50;
+    plant(&lab, newer, listing(Vec::new()));
+    lab.p.backend.coord.advance(policy.harvest_grace + 1);
+    let settled = lab
+        .p
+        .census_pass(INC)
+        .expect("row")
+        .export_reconciliation
+        .expect("a reading");
+    assert!(settled.finished);
+    assert_eq!(
+        settled.journal_as_of,
+        Some(newer),
+        "the later read settles on the newer copy"
+    );
+    assert_eq!(settled.channel_holds, ChannelHolds::Nothing);
+    assert!(
+        !settled.ask,
+        "its ask is its own, not carried from the reading it replaced"
+    );
+}
+
+#[test]
+fn a_later_read_that_finds_nothing_newer_keeps_the_earlier_content_and_is_final() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    lab.advance(policy.lane_lease + HOUR);
+    lab.p.backend.platform_expires();
+    let first = lab
+        .p
+        .census_pass(INC)
+        .expect("row")
+        .export_reconciliation
+        .expect("a reading");
+    assert_eq!(first.channel_holds, ChannelHolds::All);
+    // The destination stops answering for good: the second read cannot improve on the first.
+    lab.p.backend.journal.set_unreachable(true);
+    lab.p.backend.coord.advance(policy.harvest_grace + 1);
+    let settled = lab
+        .p
+        .census_pass(INC)
+        .expect("row")
+        .export_reconciliation
+        .expect("a reading");
+    assert!(settled.finished, "the grace is over: it ends here");
+    assert_eq!(settled.channel_holds, ChannelHolds::All);
+    assert_eq!(settled.journal_as_of, first.journal_as_of);
+    assert_eq!(settled.objects, first.objects);
+}
+
+#[test]
+fn an_unreachable_destination_reaches_a_final_reading_after_the_grace() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    lab.p.backend.platform_expires();
+    lab.p.backend.journal.set_unreachable(true);
+    let row = lab.p.census_pass(INC).expect("row");
+    assert_eq!(
+        row.export_reconciliation, None,
+        "inside the grace it is retried"
+    );
+    lab.p.backend.coord.advance(policy.harvest_grace + 1);
+    let row = lab.p.census_pass(INC).expect("row");
+    let reading = row.export_reconciliation.expect("a reading");
+    assert!(reading.finished, "it does not retry forever");
+    assert_eq!(reading.channel_holds, ChannelHolds::Unread);
+    assert_eq!(reading.source, Some(ReconSource::DestinationUnreadable));
 }

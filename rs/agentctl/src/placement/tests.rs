@@ -2260,11 +2260,7 @@ fn accident_boundary_flags_tamper_against_the_anchor() {
     let _ = lab.est();
     lab.advance(lab.policy().poll_interval);
     assert!(
-        !lab.p
-            .census_pass(INC)
-            .unwrap()
-            .extensions
-            .contains_key("tamper"),
+        !lab.p.census_pass(INC).unwrap().tamper,
         "clean until touched"
     );
     // An accident-only boundary does not stop the lane writing the declaration; the next tick
@@ -2275,7 +2271,7 @@ fn accident_boundary_flags_tamper_against_the_anchor() {
         .expect("an accident-only boundary does not prevent the write");
     lab.p.backend.tick_now();
     let row = lab.p.census_pass(INC).unwrap();
-    assert_eq!(row.extensions.get("tamper"), Some(&serde_json::json!(true)));
+    assert!(row.tamper);
 }
 
 #[test]

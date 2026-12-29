@@ -10,8 +10,9 @@ use super::backend::{
     Input, InputKind, InputOutcome, Node, PlacementRequest, Reservation, ReserveRequest,
 };
 use super::census::{
-    AllocState, Allocation, Backing, BackingClass, Category, DiskState, Establish, ExportState,
-    Identity, Measured, Reachable, RescueState, ReservationState, Row, TeardownPhase,
+    AllocState, Allocation, Backing, BackingClass, Category, ChannelHolds, DiskState, Establish,
+    ExportState, Identity, Measured, NodeFlags, Reachable, ReconSource, Reconciliation,
+    RescueState, ReservationState, Row, TeardownPhase,
 };
 use super::channel::{ChannelConfig, ColdHome};
 use super::export::Journal;
@@ -608,10 +609,10 @@ impl<B: Backend> Placement<B> {
             );
             return Err(self.unwind(&node, &mut row, refusal));
         }
-        row.extensions.insert(
-            "bound".to_owned(),
-            serde_json::json!({ "cwd": bound.cwd, "cgroup": bound.cgroup }),
-        );
+        row.bound = Some(super::census::BoundFact {
+            cwd: bound.cwd.clone(),
+            cgroup: bound.cgroup.clone(),
+        });
         self.save(&row);
 
         // DeliverBrief: begin first, then the plan.
@@ -822,14 +823,10 @@ impl<B: Backend> Placement<B> {
         };
         row.lease = Some(node_lease);
         row.allocations = allocations.clone();
-        row.extensions.insert(
-            "declared_outputs".to_owned(),
-            serde_json::json!(request.outputs),
-        );
-        row.extensions.insert(
-            "chain_anchor".to_owned(),
-            serde_json::json!(contract_digest_of(&declaration, &manifest)),
-        );
+        row.declared_outputs = request.outputs.clone();
+        row.assignment_id = request.assignment_id.clone();
+        row.owner_record = request.owner_record.clone();
+        row.contract_anchor = Some(contract_digest_of(&declaration, &manifest));
         (
             Contract {
                 declaration: declaration.clone(),
@@ -1110,21 +1107,23 @@ impl<B: Backend> Placement<B> {
         match node {
             Ok(observation) => {
                 // The immutable contract files must still hash to the coordinator's anchor.
-                let anchor = row
-                    .extensions
-                    .get("chain_anchor")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned);
-                if anchor.is_some_and(|anchor| anchor != observation.contract_digest) {
-                    row.extensions
-                        .insert("tamper".to_owned(), serde_json::json!(true));
+                if row
+                    .contract_anchor
+                    .as_ref()
+                    .is_some_and(|anchor| *anchor != observation.contract_digest)
+                {
+                    row.tamper = true;
                 }
-                if let Some(outcome) = observation.last_outcome.clone() {
-                    row.extensions
-                        .insert("node_outcome".to_owned(), serde_json::json!(outcome));
+                // A stale revision is refused, never merged: its flags do not merge either.
+                let flags = NodeFlags {
+                    begun: observation.begun,
+                    swept: observation.swept,
+                    refused: observation.refused,
+                    last_outcome: observation.last_outcome.clone(),
+                };
+                if row.merge_node(observation.sections, now).is_ok() {
+                    row.merge_flags(flags);
                 }
-                // A stale revision is refused, never merged.
-                let _ = row.merge_node(observation.sections, now);
             }
             Err(_) => row.node = Reachable::No,
         }
@@ -1150,24 +1149,51 @@ impl<B: Backend> Placement<B> {
         if prior.is_some() && !after_grace {
             return;
         }
-        let Ok(copies) = self.backend.journal_copies(&row.export.journal.prefix) else {
-            return;
+        let declared = row.declared_outputs.clone();
+        let copies = match self.backend.journal_copies(&row.export.journal.prefix) {
+            Ok(copies) => copies,
+            Err(_) if after_grace => {
+                // The destination still cannot be read once the grace is over: the reading ends
+                // here, on the best of what is known, and says why it is unread.
+                let mut reading = reconcile(row, &[], &declared, now, &self.policy, true);
+                if reading.channel_holds == ChannelHolds::Unread {
+                    reading.source = Some(ReconSource::DestinationUnreadable);
+                }
+                row.export_reconciliation = Some(settle(prior, reading));
+                return;
+            }
+            Err(_) => return, // retried on the next pass
         };
-        let declared: Vec<super::channel::DeclaredOutput> = row
-            .extensions
-            .get("declared_outputs")
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
-        let mut reading = reconcile(row, &copies, &declared, now, &self.policy, after_grace);
-        if let Some(prior) = prior {
-            reading.ask |= prior.ask;
-        }
-        row.export_reconciliation = Some(reading);
+        let reading = reconcile(row, &copies, &declared, now, &self.policy, after_grace);
+        row.export_reconciliation = Some(settle(prior, reading));
     }
 
     /// Seconds of the coordinator's clock.
     pub(crate) fn now(&self) -> Secs {
         self.backend.now()
+    }
+}
+
+/// The reading a second read settles on: the one that rests on the newer copy of the journal. A
+/// later read that finds nothing newer (or nothing at all) keeps the earlier reading's content,
+/// and the settled reading carries only its own ask, never one inherited from the reading it
+/// replaced.
+fn settle(prior: Option<Reconciliation>, next: Reconciliation) -> Reconciliation {
+    let Some(prior) = prior else {
+        return next;
+    };
+    let rank = |reading: &Reconciliation| {
+        reading
+            .journal_as_of
+            .map_or(-1, |revision| revision as i128)
+    };
+    if rank(&prior) > rank(&next) {
+        Reconciliation {
+            read_at: next.read_at,
+            finished: next.finished,
+            ..prior
+        }
+    } else {
+        next
     }
 }

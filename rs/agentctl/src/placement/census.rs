@@ -368,6 +368,9 @@ pub(crate) enum ReconSource {
     UnreadableCopy,
     /// The newest copy carries the node's own `mb` error and no older one parses.
     NodeError,
+    /// The journal destination could not be read at all once the grace was over, so what the
+    /// reading rests on is the node's last report.
+    DestinationUnreadable,
 }
 
 /// One object the reconciliation names, with where it is.
@@ -501,6 +504,36 @@ pub(crate) struct Row {
     pub(crate) export: ExportSection,
     /// Coordinator-owned: what the channel holds after the node vanished.
     pub(crate) export_reconciliation: Option<Reconciliation>,
+    /// Node-owned: the reaper acknowledged `begin`.
+    #[serde(default)]
+    pub(crate) begun: bool,
+    /// Node-owned: the incarnation was swept (terminal).
+    #[serde(default)]
+    pub(crate) swept: bool,
+    /// Node-owned: the reaper executed a refusal.
+    #[serde(default)]
+    pub(crate) refused: bool,
+    /// Node-owned: the last typed outcome a waiting `stop` can read.
+    #[serde(default)]
+    pub(crate) last_outcome: Option<String>,
+    /// The assignment the exports are made under.
+    #[serde(default)]
+    pub(crate) assignment_id: String,
+    /// The exact-key owner record the exports are kept under.
+    #[serde(default)]
+    pub(crate) owner_record: String,
+    /// What the lane declared, as the coordinator wrote it into the contract.
+    #[serde(default)]
+    pub(crate) declared_outputs: Vec<super::channel::DeclaredOutput>,
+    /// The digest of the declaration and manifest the coordinator expects the node to read.
+    #[serde(default)]
+    pub(crate) contract_anchor: Option<String>,
+    /// The node read different contract bytes than the anchor.
+    #[serde(default)]
+    pub(crate) tamper: bool,
+    /// The directory and cgroup `Bind` proved.
+    #[serde(default)]
+    pub(crate) bound: Option<BoundFact>,
     /// Coordinator-owned: written BEFORE the `StartReaper` verb and never cleared. A row where it
     /// is false provably never armed a reaper.
     pub(crate) arming_started: bool,
@@ -523,6 +556,29 @@ pub(crate) struct Row {
     /// The only place an unknown key may live.
     #[serde(default)]
     pub(crate) extensions: BTreeMap<String, serde_json::Value>,
+}
+
+/// What `Bind` proved about the harness.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BoundFact {
+    /// The harness's working directory.
+    pub(crate) cwd: String,
+    /// The lane cgroup recorded.
+    pub(crate) cgroup: String,
+}
+
+/// The node-written flags the coordinator keeps beside the sections.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct NodeFlags {
+    /// The reaper acknowledged `begin`.
+    pub(crate) begun: bool,
+    /// The incarnation was swept.
+    pub(crate) swept: bool,
+    /// The reaper executed a refusal.
+    pub(crate) refused: bool,
+    /// The last typed outcome.
+    pub(crate) last_outcome: Option<String>,
 }
 
 /// An ask raised for a human: one, re-raised daily, never auto-closed.
@@ -586,6 +642,16 @@ impl Row {
             observation: Observation::default(),
             recorded_at: now,
             tombstoned_at: None,
+            begun: false,
+            swept: false,
+            refused: false,
+            last_outcome: None,
+            assignment_id: String::new(),
+            owner_record: String::new(),
+            declared_outputs: Vec::new(),
+            contract_anchor: None,
+            tamper: false,
+            bound: None,
             extensions: BTreeMap::new(),
         }
     }
@@ -698,7 +764,12 @@ impl Row {
         self.teardown_phase = report.teardown_phase;
         self.export = report.export;
         self.teardown_disk = report.teardown_disk;
-        self.machine = report.machine;
+        // The clock offset is the coordinator's own measurement: the node's report does not carry
+        // one, and merging must never erase it.
+        self.machine = Machine {
+            clock_offset: self.machine.clock_offset,
+            ..report.machine
+        };
         for reading in report.allocations {
             let kept = reading.referenced.bytes().or(reading.last_known_referenced);
             if let Some(slot) = self
@@ -727,6 +798,16 @@ impl Row {
         self.node = Reachable::Yes;
         self.recorded_at = now;
         Ok(())
+    }
+
+    /// Keep the node-written flags that came with an accepted report.
+    pub(crate) fn merge_flags(&mut self, flags: NodeFlags) {
+        self.begun |= flags.begun;
+        self.swept |= flags.swept; // terminal on the node, so terminal here
+        self.refused |= flags.refused;
+        if flags.last_outcome.is_some() {
+            self.last_outcome = flags.last_outcome;
+        }
     }
 
     /// Record the platform's answer. A positive "gone" tombstones the row; an unknown starts the

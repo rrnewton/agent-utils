@@ -139,13 +139,10 @@ fn ask_for_unread(row: &Row, any_copy: bool, now: Secs, _policy: &PlacementPolic
     if any_copy {
         return true;
     }
-    let outcome = row
-        .extensions
-        .get("node_outcome")
-        .and_then(|value| value.as_str());
-    if matches!(outcome, Some("swept" | "refused"))
-        || row.establish == super::census::Establish::Refused
-    {
+    // Only what the node itself wrote counts: the coordinator's own `Establish::Refused` also
+    // covers a begin nobody acknowledged and a teardown-due refusal, where the lane really tore
+    // down.
+    if row.swept || row.refused {
         return false;
     }
     let past_effective = row
@@ -158,19 +155,6 @@ fn ask_for_unread(row: &Row, any_copy: bool, now: Secs, _policy: &PlacementPolic
 /// `missing` built by one rule, once per declared output with the rescue bundle included, taking
 /// the first case that applies.
 fn node_reported(row: &Row, declared: &[DeclaredOutput]) -> (Vec<ReconObject>, Vec<Remaining>) {
-    let objects = row
-        .export
-        .receipts
-        .iter()
-        .map(|receipt| ReconObject {
-            output_id: receipt.output_id.clone(),
-            sha256: receipt.sha256.clone(),
-            destination: receipt.destination.clone(),
-            expires_at: receipt.expires_at,
-            operation_id: receipt.operation_id.clone(),
-            confirmed: false,
-        })
-        .collect();
     let mut missing: Vec<Remaining> = Vec::new();
     for output in declared {
         let id = Some(output.output_id.clone());
@@ -220,6 +204,26 @@ fn node_reported(row: &Row, declared: &[DeclaredOutput]) -> (Vec<ReconObject>, V
                 .to_owned(),
         });
     }
+    // Every output is listed once: an output the latest answer lists as not held is missing, and
+    // an earlier receipt for it is not offered as an object beside that.
+    let objects = row
+        .export
+        .receipts
+        .iter()
+        .filter(|receipt| {
+            !missing
+                .iter()
+                .any(|entry| entry.output_id.as_deref() == Some(receipt.output_id.as_str()))
+        })
+        .map(|receipt| ReconObject {
+            output_id: receipt.output_id.clone(),
+            sha256: receipt.sha256.clone(),
+            destination: receipt.destination.clone(),
+            expires_at: receipt.expires_at,
+            operation_id: receipt.operation_id.clone(),
+            confirmed: false,
+        })
+        .collect();
     (objects, missing)
 }
 
