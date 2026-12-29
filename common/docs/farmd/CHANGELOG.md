@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.68.1] - 2026-12-29
+
+### Added
+
+- HTCondor owner-limit sums and pause preemption: enforce aggregate CPU/memory caps across all concurrent jobs in `START`, and vacate running jobs natively via `PREEMPT = (FarmVetoed =?= True)` (plus backfill `SLOT_TYPE_2_PREEMPT`) when the owner pauses the machine.
+
 ## [0.68.0] - 2026-12-29
 
 ### Added

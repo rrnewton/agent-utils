@@ -1705,7 +1705,9 @@ pub(crate) fn start_expr(slot: &str, tier: &str, staleness: u64, governed: bool)
     } else {
         String::new()
     };
-    format!("{common} && TARGET.RequestCpus <= FarmEnvelopeCpus && TARGET.RequestMemory <= FarmEnvelopeMemoryMiB{band}")
+    format!(
+        "{common} && TARGET.RequestCpus <= FarmEnvelopeCpus && TARGET.RequestMemory <= FarmEnvelopeMemoryMiB && (ifThenElse(PartitionableSlot =?= True, (TotalSlotCpus ?: 0) - (Cpus ?: 0), 0) + TARGET.RequestCpus) <= FarmEnvelopeCpus && (ifThenElse(PartitionableSlot =?= True, (TotalSlotMemory ?: 0) - (Memory ?: 0), 0) + TARGET.RequestMemory) <= FarmEnvelopeMemoryMiB{band}"
+    )
 }
 
 fn collector_requirements(cfg: &PoolConfig) -> String {
@@ -1904,7 +1906,7 @@ fn node_extra(cfg: &PoolConfig, node: &Node, w: &WorkerConfig) -> String {
              SLOT_TYPE_2_BACKFILL = True\n\
              NUM_SLOTS_TYPE_2 = 1\n\
              SLOT_TYPE_2_START = {}\n\
-             SLOT_TYPE_2_PREEMPT = size(ResourceConflict?:\"\") > 0\n",
+             SLOT_TYPE_2_PREEMPT = size(ResourceConflict?:\"\") > 0 || (FarmVetoed =?= True)\n",
             start_expr(
                 "backfill",
                 tier,
@@ -1933,7 +1935,7 @@ fn node_extra(cfg: &PoolConfig, node: &Node, w: &WorkerConfig) -> String {
          SLOT_WEIGHT = max({{Cpus, Memory / 4096}})\n\
          START = False\n\
          SUSPEND = False\n\
-         PREEMPT = False\n\
+         PREEMPT = (FarmVetoed =?= True)\n\
          KILL = False\n\
          CONTINUE = True\n\
          WANT_SUSPEND = False\n\
@@ -1979,7 +1981,7 @@ fn background_extra(cfg: &PoolConfig, node: &Node, w: &WorkerConfig) -> Option<S
     let root = cfg.state_root.join(&node.name);
     let root = root.display();
     let tier = w.data_tier.as_deref().unwrap();
-    Some(format!("{}FarmPlacement = \"background\"\nUSER_JOB_WRAPPER = {root}/shared/launcher-wrapper\nSHARED_PORT_PORT = {}\nCCB_ADDRESS = {}:{}\nPRIVATE_NETWORK_NAME = {}-bg-private\nNUM_CPUS = {conc}\nMEMORY = {}\nDISK = 1073741824\nSLOT_TYPE_1 = cpus={conc}, memory={}, disk=1073741824\nSLOT_TYPE_1_PARTITIONABLE = True\nNUM_SLOTS_TYPE_1 = 1\nMODIFY_REQUEST_EXPR_REQUESTMEMORY = quantize(RequestMemory, {{ 128 }})\nSLOT_WEIGHT = max({{Cpus, Memory / 4096}})\nSLOT_TYPE_1_START = {}\nSTART = False\nSUSPEND = False\nPREEMPT = False\nKILL = False\nCONTINUE = True\nWANT_SUSPEND = False\nWANT_VACATE = True\nSTARTD_CRON_JOBLIST = FARMD_CAPACITY\nSTARTD_CRON_FARMD_CAPACITY_EXECUTABLE = {root}/shared/capacity-cron\nSTARTD_CRON_FARMD_CAPACITY_PERIOD = 30\nSTARTD_CRON_FARMD_CAPACITY_MODE = Periodic\nSTARTD_CRON_AUTOPUBLISH = If_Changed\nSTARTD_CRON_FARMD_CAPACITY_RECONFIG = False\nSTARTD_CRON_FARMD_CAPACITY_KILL = True\n",
+    Some(format!("{}FarmPlacement = \"background\"\nUSER_JOB_WRAPPER = {root}/shared/launcher-wrapper\nSHARED_PORT_PORT = {}\nCCB_ADDRESS = {}:{}\nPRIVATE_NETWORK_NAME = {}-bg-private\nNUM_CPUS = {conc}\nMEMORY = {}\nDISK = 1073741824\nSLOT_TYPE_1 = cpus={conc}, memory={}, disk=1073741824\nSLOT_TYPE_1_PARTITIONABLE = True\nNUM_SLOTS_TYPE_1 = 1\nMODIFY_REQUEST_EXPR_REQUESTMEMORY = quantize(RequestMemory, {{ 128 }})\nSLOT_WEIGHT = max({{Cpus, Memory / 4096}})\nSLOT_TYPE_1_START = {}\nSTART = False\nSUSPEND = False\nPREEMPT = (FarmVetoed =?= True)\nKILL = False\nCONTINUE = True\nWANT_SUSPEND = False\nWANT_VACATE = True\nSTARTD_CRON_JOBLIST = FARMD_CAPACITY\nSTARTD_CRON_FARMD_CAPACITY_EXECUTABLE = {root}/shared/capacity-cron\nSTARTD_CRON_FARMD_CAPACITY_PERIOD = 30\nSTARTD_CRON_FARMD_CAPACITY_MODE = Periodic\nSTARTD_CRON_AUTOPUBLISH = If_Changed\nSTARTD_CRON_FARMD_CAPACITY_RECONFIG = False\nSTARTD_CRON_FARMD_CAPACITY_KILL = True\n",
         node_attrs(w,&node.name,tier),node.port+1000,bracket(cfg.forwarding_host.as_deref().unwrap_or(&cfg.server.address)),cfg.server.port,node.name,conc * 128,conc * 128,
         start_expr("background",tier,cfg.capacity_staleness_secs,true)))
 }
@@ -9131,5 +9133,29 @@ done < "$dir/names"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pool_templates_enforce_aggregate_owner_limits_and_pause_preempt() {
+        let d = dir("owner-limits-pause");
+        let (p, _) = pool(&d);
+        let t = pool_templates(&p).unwrap();
+        assert!(t.contains("PREEMPT = (FarmVetoed =?= True)\n"), "{t}");
+        assert!(
+            t.contains(
+                "SLOT_TYPE_2_PREEMPT = size(ResourceConflict?:\"\") > 0 || (FarmVetoed =?= True)\n"
+            ),
+            "{t}"
+        );
+        let s = start_expr("primary", "internal", 120, false);
+        assert!(
+            s.contains("(ifThenElse(PartitionableSlot =?= True, (TotalSlotCpus ?: 0) - (Cpus ?: 0), 0) + TARGET.RequestCpus) <= FarmEnvelopeCpus"),
+            "{s}"
+        );
+        assert!(
+            s.contains("(ifThenElse(PartitionableSlot =?= True, (TotalSlotMemory ?: 0) - (Memory ?: 0), 0) + TARGET.RequestMemory) <= FarmEnvelopeMemoryMiB"),
+            "{s}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
