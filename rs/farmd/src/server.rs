@@ -2062,8 +2062,67 @@ fn fresh(cfg: &ServerConfig, w: &WorkerRecord, now: u64) -> bool {
     w.last_seen_ms <= now && now - w.last_seen_ms <= cfg.worker_stale_ms
 }
 
+const LARGE_JOB_CPU_MILLICORES: u64 = 16_000;
+const LARGE_JOB_PROTECTION_MS: u64 = 10 * 60 * 1000;
+
+fn protection_starts(cfg: &ServerConfig, j: &Job) -> u64 {
+    let delay = if j.spec.resources.millicores() >= LARGE_JOB_CPU_MILLICORES {
+        cfg.protected_after_ms.min(LARGE_JOB_PROTECTION_MS)
+    } else {
+        cfg.protected_after_ms
+    };
+    j.submitted_ms.saturating_add(delay)
+}
+
 fn protected(cfg: &ServerConfig, j: &Job, now: u64) -> bool {
-    !j.spec.background() && now.saturating_sub(j.submitted_ms) >= cfg.protected_after_ms
+    !j.spec.background() && now >= protection_starts(cfg, j)
+}
+
+fn fits_beside_reservation(
+    ad: &Advertisement,
+    reservation: &Job,
+    candidate: &Job,
+    backfill: &governor::DeclaredWork,
+) -> bool {
+    let reserved = &reservation.spec.resources;
+    let request = &candidate.spec.resources;
+    if reserved.millicores() < LARGE_JOB_CPU_MILLICORES
+        || request.millicores() >= reserved.millicores()
+        || reserved.exclusive
+        || request.exclusive
+        || candidate.spec.background()
+    {
+        return false;
+    }
+    let declared_cpu = if ad.cpu_millicores == 0 {
+        ad.cpus.saturating_mul(1000)
+    } else {
+        ad.cpu_millicores
+    };
+    let cpu = ad
+        .governor
+        .as_ref()
+        .map_or(declared_cpu, |g| declared_cpu.min(g.envelope_cpu_millicores));
+    let memory = ad
+        .governor
+        .as_ref()
+        .map_or(ad.memory_bytes, |g| ad.memory_bytes.min(g.envelope_memory_bytes));
+    backfill.primary_slots.saturating_add(2) <= ad.slots
+        && backfill
+            .primary_cpu
+            .saturating_add(reserved.millicores())
+            .saturating_add(request.millicores())
+            <= cpu
+        && backfill
+            .memory()
+            .saturating_add(reserved.memory_bytes)
+            .saturating_add(request.memory_bytes)
+            <= memory
+        && backfill
+            .disk
+            .saturating_add(reserved.disk_bytes)
+            .saturating_add(request.disk_bytes)
+            <= ad.disk_bytes
 }
 
 /// Whose turn it is, given the first job of each submitter in its own order:
@@ -3533,22 +3592,41 @@ fn handle(
                     eligible.push((i, std::cmp::Reverse(job_priority(state, j)?)));
                 }
             }
-            // Aged protection before class credits. A protected job that
-            // statically fits this worker but not its free capacity reserves
-            // it: the worker drains instead of taking small work forever.
-            // Workers it cannot statically fit still take disjoint work.
+            // A protected job reserves the resources it will need after the
+            // work already running at protection time drains. Account for jobs
+            // admitted since then before filling any remaining room.
             if let Some(j) = all.iter().find(|j| {
                 j.state == "queued"
                     && protected(cfg, j, now)
                     && envelope_fit(&ad, j)
-                    && !current_fit(&ad, j)
+                    && (j.spec.resources.millicores() >= LARGE_JOB_CPU_MILLICORES
+                        || !current_fit(&ad, j))
                     && image_allowed(state, &who.id, j)
                     && !submitter_full(&who.id, &ad, j, &all)
             }) {
-                return Ok((
-                    json!({"job": null, "why": format!("protected job {} reserved: draining", j.id)}),
-                    no_blob(),
-                ));
+                let since = protection_starts(cfg, j);
+                let mut backfill = governor::DeclaredWork::default();
+                for job in mine
+                    .iter()
+                    .filter(|job| job.attempts.last().is_some_and(|a| a.started_ms >= since))
+                {
+                    let resources = &job.spec.resources;
+                    backfill.add(
+                        job.spec.admission_key(),
+                        resources.millicores(),
+                        resources.memory_bytes,
+                        resources.disk_bytes,
+                    );
+                }
+                eligible.retain(|(i, _)| {
+                    all[*i].id == j.id || fits_beside_reservation(&ad, j, &all[*i], &backfill)
+                });
+                if eligible.is_empty() {
+                    return Ok((
+                        json!({"job": null, "why": format!("protected job {} reserved: draining", j.id)}),
+                        no_blob(),
+                    ));
+                }
             }
             let own_order = |&(i, priority): &(usize, std::cmp::Reverse<i32>)| {
                 let j = &all[i];
@@ -6038,6 +6116,31 @@ mod tests {
             "a cold protected job drained the worker"
         );
         validate_ad(&cold).unwrap();
+
+        let cfg = ServerConfig::new(PathBuf::from("/tmp/unused"));
+        let mut reserved = job(16_000);
+        reserved.spec.resources.cpus = 16;
+        reserved.spec.resources.memory_bytes = 40;
+        let mut small = job(2_000);
+        small.spec.resources.cpus = 2;
+        small.spec.resources.memory_bytes = 20;
+        assert!(!protected(&cfg, &reserved, 599_999));
+        assert!(protected(&cfg, &reserved, 600_000));
+        assert!(!protected(&cfg, &small, 600_000));
+
+        let mut worker = ad.clone();
+        worker.governor = None;
+        worker.cpus = 18;
+        worker.cpu_millicores = 18_000;
+        worker.memory_bytes = 60;
+        worker.slots = 3;
+        let mut admitted = governor::DeclaredWork::default();
+        assert!(fits_beside_reservation(&worker, &reserved, &small, &admitted));
+        worker.cpu_millicores = 17_500;
+        assert!(!fits_beside_reservation(&worker, &reserved, &small, &admitted));
+        worker.cpu_millicores = 18_000;
+        admitted.add("ci", 2_000, 20, 32u64 << 20);
+        assert!(!fits_beside_reservation(&worker, &reserved, &small, &admitted));
     }
 
     #[test]
