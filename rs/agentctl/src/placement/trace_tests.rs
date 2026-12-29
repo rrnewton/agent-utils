@@ -1026,31 +1026,79 @@ fn receipts_only_grow_and_delete_never_rests_on_them() {
     lab.host().write_file("/work/outputs/result.txt", 128);
     dirty(&lab, 1);
     to_teardown(&mut lab);
-    // One object lands, the rest is refused: a partial that remembers what it holds.
-    lab.p.backend.channel.stop_after = Some(1);
+    let declared: std::collections::BTreeSet<String> = lab
+        .row()
+        .declared_outputs
+        .iter()
+        .map(|output| output.output_id.clone())
+        .collect();
+    assert_eq!(
+        declared.len(),
+        3,
+        "the handoff, the evidence and the bundle"
+    );
+    let held = |lab: &Lab| -> Vec<String> {
+        lab.node()
+            .sections
+            .export
+            .receipts
+            .iter()
+            .map(|receipt| receipt.output_id.clone())
+            .collect()
+    };
+    // Two objects land, the third is refused: a partial that remembers what it holds.
+    lab.p.backend.channel.stop_after = Some(2);
     lab.advance(policy.poll_interval);
     let first = lab.node().sections.export.receipts.clone();
-    assert_eq!(first.len(), 1);
-    // Every object is refused: the receipts stay, and nothing may be deleted on their account.
+    assert_eq!(first.len(), 2);
+    assert_eq!(lab.node().sections.export.state, ExportState::Partial);
+    // The third lands now, but a destination that held one of the first two cannot be read back,
+    // so the answer is again a partial. The receipts of the two windows together name every
+    // declared output, and still nothing may be deleted on their account.
     lab.p.backend.channel.stop_after = None;
-    lab.p.backend.channel.refuse_all = Some("down".to_owned());
-    lab.advance(2 * policy.poll_interval);
+    lab.p
+        .backend
+        .channel
+        .unreadable
+        .insert(first[0].destination.locator.clone());
+    lab.advance(policy.poll_interval);
     let node = lab.node();
-    assert_eq!(node.sections.export.state, ExportState::Refused);
-    assert!(
-        node.sections.export.receipts.starts_with(&first),
-        "they only grow"
+    let second = node.sections.export.receipts.clone();
+    assert!(second.starts_with(&first), "they only grow");
+    assert_eq!(
+        held(&lab)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        declared,
+        "the receipts cover every declared output"
+    );
+    assert_eq!(
+        node.sections.export.state,
+        ExportState::Partial,
+        "while the answer in hand is not whole"
     );
     assert!(
         lab.lane_bytes() > 0,
-        "an answer that is not exported deletes nothing"
+        "an answer that is not exported deletes nothing, whatever the receipts hold"
     );
-    // A whole answer: delete follows the answer, and the receipts have grown to cover it.
+    assert_eq!(lab.count(&Action::Deleted), 0);
+    // A refusal of everything keeps them and deletes nothing either.
+    lab.p.backend.channel.refuse_all = Some("down".to_owned());
+    lab.advance(policy.poll_interval);
+    let node = lab.node();
+    assert_eq!(node.sections.export.state, ExportState::Refused);
+    assert!(
+        node.sections.export.receipts.starts_with(&second),
+        "they only grow"
+    );
+    assert_eq!(lab.count(&Action::Deleted), 0);
+    // A whole answer: delete follows the answer, and the receipts did not shrink for it.
     lab.p.backend.channel.refuse_all = None;
+    lab.p.backend.channel.unreadable.clear();
     lab.advance(2 * policy.poll_interval);
     let node = lab.node();
     assert_eq!(node.sections.export.state, ExportState::Exported);
-    assert!(node.sections.export.receipts.len() >= first.len());
+    assert!(node.sections.export.receipts.starts_with(&second));
     assert_eq!(node.sections.teardown_disk, DiskState::DeletedVerified);
 }
 
@@ -1130,6 +1178,8 @@ fn the_node_credential_is_minted_bound_and_every_reaper_call_runs_under_it() {
 
 #[test]
 fn retry_is_a_fresh_window_that_carries_its_own_rescue() {
+    // A lane whose rescue changes between two windows: the retry builds its own bundle from its
+    // own evidence, and what lands, and what the row holds, is that one.
     let mut lab = Lab::new();
     let policy = lab.policy();
     let _ = lab.est();
@@ -1137,11 +1187,23 @@ fn retry_is_a_fresh_window_that_carries_its_own_rescue() {
     dirty(&lab, 2);
     lab.p.backend.channel.refuse_all = Some("down".to_owned());
     to_teardown(&mut lab);
+    let declaration: Declaration = load(&lab.p.backend.store(), DECLARATION).unwrap();
+    let bundle_path = lab.host().disk(&format!(
+        "{}/{}",
+        declaration.incarnation_root,
+        declaration.bundle().path
+    ));
     lab.advance(policy.poll_interval);
+    let first_bundle = std::fs::read_to_string(&bundle_path).expect("the first window built one");
+    assert_eq!(lab.node().sections.export.state, ExportState::Refused);
+    assert!(lab.node().sections.export.receipts.is_empty());
+    dirty(&lab, 3); // what the lane's repository holds now is not what it held then
     lab.p.backend.channel.refuse_all = None;
     lab.advance(2 * policy.poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.state, ExportState::Exported);
+    assert_eq!(export.rescue, Some(RescueState::Present));
     let requests = &lab.p.backend.channel.requests;
-    assert!(requests.len() >= 2);
     let (first, last) = (&requests[0].0, &requests[requests.len() - 1].0);
     assert_ne!(first.op, last.op, "a fresh id");
     assert!(last.t0 > first.t0, "a fresh window");
@@ -1149,11 +1211,73 @@ fn retry_is_a_fresh_window_that_carries_its_own_rescue() {
         first.empty_rescue.is_none() && last.empty_rescue.is_none(),
         "each carries the bundle's case"
     );
-    assert_eq!(
-        lab.node().sections.export.rescue,
-        Some(RescueState::Present)
+    let (first_attempt, last_attempt) = (
+        &export.attempts[0],
+        &export.attempts[export.attempts.len() - 1],
     );
+    let (first_evidence, last_evidence) = (
+        first_attempt.evidence.clone().expect("a digest"),
+        last_attempt.evidence.clone().expect("a digest"),
+    );
+    assert_ne!(
+        first_evidence, last_evidence,
+        "the digest was taken again, over what the lane holds now"
+    );
+    // The fake builds a bundle from the digest it is given, so each bundle names its own.
+    let bundle_of = |evidence: &str| format!("bundle:head-1:{evidence}");
+    assert_eq!(first_bundle, bundle_of(&first_evidence));
+    let sha = |text: String| -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    // The receipt the row holds for the bundle is the retry's: its hash is the hash of what the
+    // retry built, not of the first window's bundle, and the attempt that placed it is the last.
+    let bundle = export
+        .receipts
+        .iter()
+        .find(|receipt| receipt.output_id == declaration.bundle().output_id)
+        .expect("a receipt for the bundle");
+    assert_eq!(bundle.operation_id, last.op);
+    assert_eq!(bundle.sha256, sha(bundle_of(&last_evidence)));
+    assert_ne!(bundle.sha256, sha(first_bundle));
+
+    // A clean retry carries a proof of its own window: quiesced and captured after that window
+    // began and before the reading its call was made on.
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    lab.lane_works();
+    lab.p.backend.channel.refuse_all = Some("down".to_owned());
+    to_teardown(&mut lab);
+    lab.advance(policy.poll_interval);
+    lab.p.backend.channel.refuse_all = None;
+    lab.advance(2 * policy.poll_interval);
     assert_eq!(lab.node().sections.export.state, ExportState::Exported);
+    assert_eq!(lab.node().sections.export.rescue, Some(RescueState::Empty));
+    let requests = &lab.p.backend.channel.requests;
+    let (first, last) = (&requests[0].0, &requests[requests.len() - 1].0);
+    let (first_proof, last_proof) = (
+        first
+            .empty_rescue
+            .as_ref()
+            .expect("the first carries a proof"),
+        last.empty_rescue.as_ref().expect("so does the retry"),
+    );
+    for (request, proof) in [(first, first_proof), (last, last_proof)] {
+        assert!(
+            request.t0 <= proof.quiesced_at,
+            "quiesced inside its window"
+        );
+        assert!(proof.quiesced_at <= proof.captured_at);
+        assert!(proof.captured_at <= request.at, "read before the call");
+    }
+    assert!(
+        last_proof.quiesced_at > first_proof.quiesced_at
+            && last_proof.captured_at > first_proof.captured_at,
+        "the retry's proof is not the first window's, carried forward"
+    );
 }
 
 #[test]
@@ -1190,12 +1314,114 @@ fn the_rescue_and_the_evidence_cover_every_local_ref_and_the_stash() {
     assert_eq!(rescue, Some(RescueState::Present));
     let (proof, bundles, _) = run(GitState {
         refs: vec!["refs/heads/side".to_owned()],
-        ..clean
+        ..clean.clone()
     });
     assert!(
         proof.is_none() && bundles == 1,
         "another local ref is rescued"
     );
+
+    // The evidence digest the attempt records covers each of them: varied one at a time from the
+    // same clean lane, every variant reads differently, and the same state reads the same. With
+    // the channel down the lane stays, so the bundle it built can be read as well.
+    let inspect = |state: GitState| -> (String, Option<String>) {
+        let mut lab = Lab::new();
+        let _ = lab.est();
+        lab.lane_works();
+        lab.host().set_git(CHECKOUT, &state);
+        lab.p.backend.channel.refuse_all = Some("down".to_owned());
+        to_teardown(&mut lab);
+        lab.advance(lab.policy().poll_interval);
+        let declaration: Declaration = load(&lab.p.backend.store(), DECLARATION).unwrap();
+        let bundle = std::fs::read_to_string(lab.host().disk(&format!(
+            "{}/{}",
+            declaration.incarnation_root,
+            declaration.bundle().path
+        )))
+        .ok();
+        let evidence = lab.node().sections.export.attempts[0]
+            .evidence
+            .clone()
+            .expect("the attempt recorded its digest");
+        (evidence, bundle)
+    };
+    let (base, base_bundle) = inspect(clean.clone());
+    assert_eq!(
+        inspect(clean.clone()).0,
+        base,
+        "the same state reads the same"
+    );
+    assert!(base_bundle.is_none(), "a clean lane builds none");
+    let variants = [
+        (
+            "head",
+            GitState {
+                head: "head-2".to_owned(),
+                ..clean.clone()
+            },
+        ),
+        (
+            "upstream",
+            GitState {
+                upstream: "origin/other".to_owned(),
+                ..clean.clone()
+            },
+        ),
+        (
+            "unpushed commits",
+            GitState {
+                unpushed: 1,
+                ..clean.clone()
+            },
+        ),
+        (
+            "tracked change",
+            GitState {
+                dirty: true,
+                ..clean.clone()
+            },
+        ),
+        (
+            "untracked content",
+            GitState {
+                untracked_bytes: 64,
+                ..clean.clone()
+            },
+        ),
+        (
+            "stash",
+            GitState {
+                stash: 1,
+                ..clean.clone()
+            },
+        ),
+        (
+            "another ref",
+            GitState {
+                refs: vec!["refs/heads/side".to_owned()],
+                ..clean.clone()
+            },
+        ),
+    ];
+    let mut seen = vec![base.clone()];
+    for (what, state) in variants {
+        let head = state.head.clone();
+        let (evidence, bundle) = inspect(state);
+        assert!(
+            !seen.contains(&evidence),
+            "{what} does not change the digest (or equals another variant's)"
+        );
+        seen.push(evidence.clone());
+        // A lane that is not clean gets a bundle, and the bundle is the one built from that
+        // digest: the rescue and the evidence are one set of facts.
+        if what != "head" && what != "upstream" {
+            assert_eq!(
+                bundle.as_deref(),
+                Some(format!("bundle:{head}:{evidence}").as_str()),
+                "{what}"
+            );
+        }
+    }
 }
 
 // ---- ordering inside a tick ----
@@ -1298,8 +1524,41 @@ fn the_stub_handoff_is_written_after_the_freeze_and_before_the_evidence_digest_u
         recorded, without,
         "the stub is part of what the digest covers"
     );
-    // The checkout holds none of it.
+    // The checkout holds none of it: a lane that was clean proved it, with the stub in the tree,
+    // and the proof is read from the checkout the stub would have dirtied.
     assert!(!lab.host().disk("/work/checkout/handoff.md").exists());
+    let first = lab.p.backend.channel.requests[0].0.clone();
+    let proof = first.empty_rescue.expect("a clean lane proves it is clean");
+    assert!(proof.porcelain_status.is_empty() && proof.ahead == 0);
+    // The order of it, from what the node was asked, in the first window: freeze, then the stub
+    // written into a frozen lane, then the digest that covers it.
+    let events = lab.host().events();
+    let freeze = events.iter().position(|e| e == "freeze").expect("frozen");
+    // (The lane's own handoff, written while it ran, precedes the freeze and is not the stub.)
+    let after = &events[freeze..];
+    let stub = after
+        .iter()
+        .position(|e| e.starts_with("write /work/outputs/handoff.md"))
+        .expect("the stub was written after the freeze");
+    let digest = after
+        .iter()
+        .position(|e| e == "evidence")
+        .expect("the digest was taken");
+    assert!(stub < digest, "before the evidence digest: {events:?}");
+    assert!(
+        after[stub].ends_with("frozen=true"),
+        "written into a frozen lane: {events:?}"
+    );
+    // And the check is not vacuous: a file in the checkout is dirt to the proof.
+    lab.host().write_file("/work/checkout/handoff.md", 8);
+    let facts = lab
+        .host()
+        .git_facts(&declaration.checkout())
+        .expect("a checkout");
+    assert!(
+        !facts.porcelain.is_empty(),
+        "a stub written into the checkout would have been seen"
+    );
 }
 
 #[test]

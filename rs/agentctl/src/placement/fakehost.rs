@@ -79,6 +79,10 @@ struct HostFile {
     /// How many times the declared outputs were captured.
     #[serde(default)]
     captures: u32,
+    /// What the reaper asked of this node, in order: a freeze, a write (with whether the lane
+    /// was frozen when it happened), a digest of the evidence.
+    #[serde(default)]
+    events: Vec<String>,
 }
 
 /// The fake node.
@@ -208,6 +212,31 @@ impl FakeHost {
         fs::write(path, serde_json::to_string(state).expect("serializes")).expect("writable");
     }
 
+    /// Whether a file lies in the checkout that git would call untracked. The fake's tracked
+    /// tree is `src/` (what the platform adopted); the file holding the fake's own git state is
+    /// not content. Anything else in the checkout, such as a stub the reaper wrote there, is dirt.
+    fn checkout_holds_files(&self, checkout: &str) -> bool {
+        fn any_file(dir: &Path, skip_top: &[&str], top: bool) -> bool {
+            fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if top && skip_top.contains(&name.as_str()) {
+                        return false;
+                    }
+                    let path = entry.path();
+                    if path.is_dir() {
+                        any_file(&path, skip_top, false)
+                    } else {
+                        true
+                    }
+                })
+        }
+        any_file(&self.disk(checkout), &["src", GIT_STATE], true)
+    }
+
     fn git(&self, slot_root: &str) -> Option<GitState> {
         let text = fs::read_to_string(self.disk(slot_root).join(GIT_STATE)).ok()?;
         serde_json::from_str(&text).ok()
@@ -241,6 +270,11 @@ impl FakeHost {
     /// Make freezing the lane cgroup fail.
     pub(crate) fn make_freeze_fail(&self, fails: bool) {
         self.edit(|file| file.freeze_fails = fails);
+    }
+
+    /// What the reaper asked of this node, in order.
+    pub(crate) fn events(&self) -> Vec<String> {
+        self.load().events
     }
 
     /// How many times the lane was frozen.
@@ -335,6 +369,7 @@ impl NodeHost for FakeHost {
         self.edit(|file| {
             file.frozen = true;
             file.freezes += 1;
+            file.events.push("freeze".to_owned());
         });
         Ok(())
     }
@@ -392,7 +427,13 @@ impl NodeHost for FakeHost {
         if let Some(parent) = disk.parent() {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
-        fs::write(disk, text).map_err(|error| error.to_string())
+        fs::write(disk, text).map_err(|error| error.to_string())?;
+        self.edit(|file| {
+            let frozen = file.frozen;
+            file.events
+                .push(format!("write {node_path} frozen={frozen}"));
+        });
+        Ok(())
     }
 
     fn lane_commit(&self, checkout: &str) -> String {
@@ -406,7 +447,7 @@ impl NodeHost for FakeHost {
         if state.dirty {
             porcelain.push_str("1 .M N... tracked-change\n");
         }
-        if state.untracked_bytes > 0 {
+        if state.untracked_bytes > 0 || self.checkout_holds_files(checkout) {
             porcelain.push_str("? untracked-file\n");
         }
         let unpushed_refs = if state.refs.is_empty() && state.unpushed > 0 {
@@ -432,6 +473,7 @@ impl NodeHost for FakeHost {
         outputs: &[DeclaredOutput],
         bundle_rel: &str,
     ) -> String {
+        self.edit(|file| file.events.push("evidence".to_owned()));
         let mut hasher = Sha256::new();
         if let Some(facts) = self.git_facts(checkout) {
             let state = self.git(checkout).expect("facts came from a state");
