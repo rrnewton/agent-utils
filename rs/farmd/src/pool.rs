@@ -2031,7 +2031,7 @@ fn podman_unit(
     // tmpfs charges the same cgroup. A two-node run won't prove them.
     let memory = if node.is_some() { "4g" } else { "8g" };
     let state_pre = if node.is_none() {
-        format!("ExecStartPre=/usr/bin/mkdir -p -m 700 {root}/farmd-state\n         ExecStartPre=/usr/bin/chmod 700 {root}/farmd-state\n         ")
+        format!("ExecStartPre=/usr/bin/mkdir -p -m 700 {root}/farmd-state {root}/config.d\n         ExecStartPre=/usr/bin/chmod 700 {root}/farmd-state {root}/config.d\n         ")
     } else {
         String::new()
     };
@@ -2161,6 +2161,19 @@ fn shim(cfg: &PoolConfig, tool: &str) -> String {
     )
 }
 
+fn reconfig_server_shim(cfg: &PoolConfig) -> String {
+    let root = cfg.state_root.display();
+    let server = &cfg.server.name;
+    format!(
+        "#!/bin/sh\n\
+         # Ask the server's condor_master to reload config.d drop-ins via\n\
+         # SIGHUP without granting network ADMINISTRATOR privilege (#703).\n\
+         exec env -u CONTAINER_HOST -u CONTAINER_CONNECTION -u CONTAINERS_CONF \\\n\
+         \x20 -u PODMAN_CONNECTIONS_CONF CONTAINERS_CONF_OVERRIDE={root}/containers.conf \\\n\
+         \x20 /usr/bin/podman kill --signal HUP farmd-condor-{server}\n"
+    )
+}
+
 /// Every file a standing pool needs, printed with the path it belongs
 /// at and nothing installed. The header says what the operator still
 /// owes, because a template that reads as a deployment invites
@@ -2175,7 +2188,8 @@ pub fn pool_templates(path: &Path) -> Result<String, String> {
     let farmd = cfg.farmd_binary.display().to_string();
     let mut files: Vec<(String, String)> = Vec::new();
     let server_extra = format!(
-        "SHARED_PORT_PORT = {}\nCOLLECTOR_REQUIREMENTS = {}\nIGNORE_INVALIDATE = {}\n{}",
+        "LOCAL_CONFIG_DIR = {root}/{}/config.d\nCLASSAD_LIFETIME = 90\nSHARED_PORT_PORT = {}\nCOLLECTOR_REQUIREMENTS = {}\nIGNORE_INVALIDATE = {}\n{}",
+        cfg.server.name,
         cfg.server.port,
         collector_requirements(&cfg),
         if cfg.ignore_invalidate {
@@ -2292,11 +2306,16 @@ pub fn pool_templates(path: &Path) -> Result<String, String> {
         "condor_submit_dag",
         "condor_q",
         "condor_rm",
+        "condor_vacate_job",
         "condor_status",
         "condor_history",
     ] {
         files.push((format!("{root}/bin/{tool}  (mode 755)"), shim(&cfg, tool)));
     }
+    files.push((
+        format!("{root}/bin/condor-reconfig-server  (mode 755)"),
+        reconfig_server_shim(&cfg),
+    ));
     files.push((
         format!("{root}/backend.json"),
         format!(
@@ -9131,5 +9150,33 @@ done < "$dir/names"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pool_templates_wire_server_config_dir_classad_lifetime_and_revocation_shims() {
+        let d = dir("revoke-703");
+        let (p, _) = pool(&d);
+        let t = pool_templates(&p).unwrap();
+        assert!(
+            t.contains("LOCAL_CONFIG_DIR = /srv/pool/server1/config.d\n"),
+            "server must load config.d drop-ins for revocation (#703):\n{t}"
+        );
+        assert!(
+            t.contains("CLASSAD_LIFETIME = 90\n"),
+            "server must bound stale collector ad lifetime (#703):\n{t}"
+        );
+        assert!(
+            t.contains("/srv/pool/bin/condor_vacate_job"),
+            "missing condor_vacate_job shim (#703):\n{t}"
+        );
+        assert!(
+            t.contains("/srv/pool/bin/condor-reconfig-server"),
+            "missing SIGHUP reconfig shim (#703):\n{t}"
+        );
+        assert!(
+            t.contains("podman kill --signal HUP farmd-condor-server1"),
+            "reconfig shim must signal condor_master without ADMINISTRATOR privilege:\n{t}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

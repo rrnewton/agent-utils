@@ -1976,17 +1976,27 @@ impl HtCondorScheduler {
         }
         // Never trust a node's cache advertisement to authorize private
         // images. Even an external-approved job needs the server's grant.
-        let set: Vec<String> = self
-            .cfg
-            .inventory
-            .iter()
-            .filter(|node| {
-                s.oci_image.as_deref().is_none_or(|image| {
-                    crate::image_store::may_run(&self.cfg.state_dir, node, image)
+        // Also exclude nodes persisted in `<state_dir>/revoked-nodes.json`
+        // (#703); a corrupt revocation list fails closed to empty.
+        let revoked = read_revoked_nodes(&self.cfg.state_dir);
+        let set: Vec<String> = match revoked {
+            Ok(ref denied) => self
+                .cfg
+                .inventory
+                .iter()
+                .filter(|node| !denied.contains(node.as_str()))
+                .filter(|node| {
+                    s.oci_image.as_deref().is_none_or(|image| {
+                        crate::image_store::may_run(&self.cfg.state_dir, node, image)
+                    })
                 })
-            })
-            .map(|n| format!("\"{n}\""))
-            .collect();
+                .map(|n| format!("\"{n}\""))
+                .collect(),
+            Err(why) => {
+                eprintln!("farmd htcondor: {why}; refusing all nodes");
+                Vec::new()
+            }
+        };
         if set.is_empty() {
             reqs.push("false".into());
         } else {
@@ -2571,6 +2581,30 @@ pub(crate) fn read_cap(path: &Path, cap: u64) -> Option<Vec<u8>> {
     let mut b = Vec::new();
     f.take(cap + 1).read_to_end(&mut b).ok()?;
     Some(b)
+}
+
+/// Read `<state_dir>/revoked-nodes.json` written by bounded revocation (#703).
+/// Absent file means no revoked nodes; unreadable or malformed file returns
+/// `Err` so callers fail closed.
+fn read_revoked_nodes(state_dir: &Path) -> Result<std::collections::BTreeSet<String>, String> {
+    let path = state_dir.join("revoked-nodes.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(std::collections::BTreeSet::new());
+        }
+        Err(e) => return Err(format!("revoked-nodes read {}: {e}", path.display())),
+    };
+    let list: Vec<String> = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("revoked-nodes parse {}: {e}", path.display()))?;
+    let mut out = std::collections::BTreeSet::new();
+    for id in list {
+        if !safe_id(&id) {
+            return Err(format!("revoked-nodes bad id: {id:?}"));
+        }
+        out.insert(id);
+    }
+    Ok(out)
 }
 
 /// The live attempt for `generation`, closing any earlier live one as
@@ -7050,6 +7084,59 @@ mod tests {
         job.spec.profile = "p".into();
         let plain = backend.submit_text(&job, 0, 1, 1, None, &[]);
         assert!(!plain.contains("FarmCachedOciDigests"), "{plain}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submit_text_excludes_revoked_nodes_and_fails_closed_on_corrupt_list() {
+        let dir = std::env::temp_dir().join(format!("farmd-condor-revoked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = HtCondorScheduler::new(CondorConfig {
+            backend: "htcondor".into(),
+            state_dir: dir.clone(),
+            submitter: "alice".into(),
+            condor_config: dir.join("condor_config"),
+            condor_bin_dir: None,
+            schedd: None,
+            inventory: vec!["ep1".into(), "ep2".into()],
+            upload_quota_bytes: 1 << 20,
+            upload_quota_files: 64,
+            log_cap_bytes: 1 << 20,
+            command_timeout_secs: 15,
+            capacity_staleness_secs: Some(120),
+        });
+        let job: Job = serde_json::from_value(json!({
+            "schema":"farmd/job/v1","id":"job-000011","sequence":11,"submitter":"alice","body_sha256":"0".repeat(64),
+            "state":"queued","submitted_ms":0,"updated_ms":0,"attempts":[],"cancel_requested":false,
+            "log_bytes":0,"log_truncated":false,"artifacts":[],"missing_outputs":[],"stale_rejections":[],
+            "result_reason":null,"exit_code":null,"progress":null,
+            "spec":{
+                "idempotency_key":"rev-test","label":"rev-test","class":"ci","profile":"p",
+                "input":{"kind":"none"},
+                "resources":{"cpus":1,"memory_bytes":1073741824,"disk_bytes":1073741824,"exclusive":false},
+                "network":"none","classification":"internal-only","timeout_secs":60,"max_attempts":1
+            }
+        }))
+        .unwrap();
+
+        std::fs::write(dir.join("revoked-nodes.json"), r#"["ep1"]"#).unwrap();
+        let text = backend.submit_text(&job, 0, 0, 1, None, &[]);
+        let req = text
+            .lines()
+            .find(|l| l.starts_with("requirements = "))
+            .unwrap();
+        assert!(req.contains("member(FarmNode, {\"ep2\"})"), "{req}");
+        assert!(!req.contains("\"ep1\""), "{req}");
+
+        // Corrupt revocation list fails closed to false.
+        std::fs::write(dir.join("revoked-nodes.json"), "not-json").unwrap();
+        let closed = backend.submit_text(&job, 0, 0, 1, None, &[]);
+        let req_closed = closed
+            .lines()
+            .find(|l| l.starts_with("requirements = "))
+            .unwrap();
+        assert!(req_closed.contains(" && false && "), "{req_closed}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
