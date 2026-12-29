@@ -9,12 +9,38 @@ use std::sync::Arc;
 /// The incarnation lock file, under its own directory.
 const LOCK: &str = "locks/incarnation.lock";
 
+/// What looking at a file found. A file that is not there is not the same as one that is there
+/// and cannot be read, and the reaper acts differently on each.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Found {
+    /// No such file.
+    Missing,
+    /// The file's text.
+    Text(String),
+    /// The file is there and was read, and its bytes are not text.
+    NotText(Vec<u8>),
+    /// The file is there (or may be) and the read itself failed: permissions, a device error.
+    Failed(String),
+}
+
 /// Files on the node, addressed by a path relative to the incarnation's contract directory.
 pub(crate) trait NodeStore {
-    /// The file's text, when it exists.
-    fn read(&self, rel: &str) -> Option<String>;
+    /// What the file is: missing, text, bytes that are not text, or unreadable.
+    fn inspect(&self, rel: &str) -> Found;
+    /// The file's text, when it exists and is text; a caller that must tell missing from
+    /// unreadable uses [`NodeStore::inspect`].
+    fn read(&self, rel: &str) -> Option<String> {
+        match self.inspect(rel) {
+            Found::Text(text) => Some(text),
+            _ => None,
+        }
+    }
     /// Write atomically.
-    fn write(&mut self, rel: &str, content: &str) -> Result<(), String>;
+    fn write(&mut self, rel: &str, content: &str) -> Result<(), String> {
+        self.write_bytes(rel, content.as_bytes())
+    }
+    /// Write atomically, whatever the bytes are.
+    fn write_bytes(&mut self, rel: &str, content: &[u8]) -> Result<(), String>;
     /// Create a file only if it does not exist yet; `Ok(false)` when it does.
     fn create_new(&mut self, rel: &str, content: &str) -> Result<bool, String>;
     /// Remove a file and make the removal durable; a missing file is fine. An error means the
@@ -174,9 +200,9 @@ impl Durable {
 }
 
 /// Write `content` to `path`, forced to disk before returning.
-fn write_file(path: &Path, content: &str, durable: &Durable) -> Result<(), String> {
+fn write_file(path: &Path, content: &[u8], durable: &Durable) -> Result<(), String> {
     let mut file = fs::File::create(path).map_err(|error| error.to_string())?;
-    std::io::Write::write_all(&mut file, content.as_bytes()).map_err(|error| error.to_string())?;
+    std::io::Write::write_all(&mut file, content).map_err(|error| error.to_string())?;
     durable.file("file", &file, path)
 }
 
@@ -256,11 +282,18 @@ impl FsStore {
 }
 
 impl NodeStore for FsStore {
-    fn read(&self, rel: &str) -> Option<String> {
-        fs::read_to_string(self.path(rel)).ok()
+    fn inspect(&self, rel: &str) -> Found {
+        match fs::read(self.path(rel)) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => Found::Text(text),
+                Err(error) => Found::NotText(error.into_bytes()),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Found::Missing,
+            Err(error) => Found::Failed(error.to_string()),
+        }
     }
 
-    fn write(&mut self, rel: &str, content: &str) -> Result<(), String> {
+    fn write_bytes(&mut self, rel: &str, content: &[u8]) -> Result<(), String> {
         let path = self.path(rel);
         self.make_parent(&path)?;
         let temp = path.with_extension("tmp");
@@ -276,7 +309,7 @@ impl NodeStore for FsStore {
         // Written whole under another name and then linked in, so a reader sees the file
         // complete or not at all, and `link` fails when the name is taken.
         let temp = path.with_extension("tmp");
-        write_file(&temp, content, &self.durable)?;
+        write_file(&temp, content.as_bytes(), &self.durable)?;
         let linked = fs::hard_link(&temp, &path);
         let _ = fs::remove_file(&temp);
         match linked {
@@ -361,20 +394,25 @@ pub(crate) struct FlakyStore<S: NodeStore> {
     pub(crate) writes_left: Option<usize>,
     /// Every removal fails: the disk will not forget a file.
     pub(crate) remove_fails: bool,
+    /// Files that are there and cannot be read: a read of one of them fails.
+    pub(crate) unreadable: Vec<String>,
 }
 
 impl<S: NodeStore> NodeStore for FlakyStore<S> {
-    fn read(&self, rel: &str) -> Option<String> {
-        self.inner.read(rel)
+    fn inspect(&self, rel: &str) -> Found {
+        if self.unreadable.iter().any(|path| path == rel) {
+            return Found::Failed("the node disk could not read the file".to_owned());
+        }
+        self.inner.inspect(rel)
     }
-    fn write(&mut self, rel: &str, content: &str) -> Result<(), String> {
+    fn write_bytes(&mut self, rel: &str, content: &[u8]) -> Result<(), String> {
         if let Some(left) = self.writes_left {
             if left == 0 {
                 return Err("the node disk stopped writing".to_owned());
             }
             self.writes_left = Some(left - 1);
         }
-        self.inner.write(rel, content)
+        self.inner.write_bytes(rel, content)
     }
     fn create_new(&mut self, rel: &str, content: &str) -> Result<bool, String> {
         self.inner.create_new(rel, content)

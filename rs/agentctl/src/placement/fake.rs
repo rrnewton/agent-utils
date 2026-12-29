@@ -23,7 +23,7 @@ use super::nodefiles::{
 };
 use super::policy::PlacementPolicy;
 use super::reaper::{files_digest, start_chain, tick, Rejection, TickEnv, TickReport};
-use super::store::{FlakyStore, FsStore, NodeStore, SyncLog};
+use super::store::{FlakyStore, Found, FsStore, NodeStore, SyncLog};
 use super::types::{Reason, Refusal, Secs, Step};
 use std::path::PathBuf;
 
@@ -122,6 +122,8 @@ pub(crate) struct Faults {
     pub(crate) store_writes_before_failure: Option<usize>,
     /// Every removal of a node file fails.
     pub(crate) store_remove_fails: bool,
+    /// Node files (relative paths) that are there and cannot be read.
+    pub(crate) store_unreadable: Vec<String>,
 }
 
 impl Faults {
@@ -175,6 +177,7 @@ impl Faults {
             store_init_refused: false,
             store_writes_before_failure: None,
             store_remove_fails: false,
+            store_unreadable: Vec::new(),
         }
     }
 }
@@ -454,6 +457,7 @@ impl FakeBackend {
             inner: self.store(),
             writes_left: self.faults.store_writes_before_failure.take(),
             remove_fails: self.faults.store_remove_fails,
+            unreadable: self.faults.store_unreadable.clone(),
         };
         let mut host = TimedHost {
             wall: self.node_clock.clone(),
@@ -909,7 +913,7 @@ impl Backend for FakeBackend {
         // A lease file that is there and does not parse is a thing to report, not a node that
         // does not answer: the row's last copy stands in for it, and the flag says so.
         let lease = load::<super::lease::Lease>(&store, LEASE);
-        let lease_unreadable = lease.is_none() && store.read(LEASE).is_some();
+        let lease_unreadable = lease.is_none() && store.inspect(LEASE) != Found::Missing;
         if lease.is_none() && !lease_unreadable {
             return Err(Unreadable("no lease".to_owned()));
         }

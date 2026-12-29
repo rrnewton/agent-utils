@@ -6,7 +6,7 @@ use super::channel::{Actor, DeclaredOutput};
 use super::export::{ExportSection, Journal};
 use super::lease::Lease;
 use super::policy::PlacementPolicy;
-use super::store::NodeStore;
+use super::store::{Found, NodeStore};
 use super::types::Secs;
 use serde::{Deserialize, Serialize};
 
@@ -313,9 +313,13 @@ pub(crate) fn save<T: Serialize>(
     )
 }
 
-/// Queue a request for the node. The name carries a sequence so requests apply in order; the
-/// file is created exclusively, so a number another process already took is skipped and none is
-/// ever reused.
+/// Queue a request for the node. The name carries a sequence so requests apply in order, and
+/// within one process no number is issued twice: the counter is written before the request, and
+/// the file is created exclusively, so a name that is taken is skipped. This is a claim about ONE
+/// writer. The kind is part of the name, so two processes that read the same counter can each
+/// create a different-kind file under the same number; both then apply, in name order after the
+/// number. The coordinator is the only writer, and a lane cannot write the inbox across the
+/// boundary the contract names, so the fake does not serialize writers across processes.
 pub(crate) fn push_request(
     store: &mut dyn NodeStore,
     request: &InboxRequest,
@@ -330,10 +334,17 @@ pub(crate) fn push_request(
             .max()
             .unwrap_or(0)
     };
-    let issued = store
-        .read(INBOX_SEQ)
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .unwrap_or(0);
+    // A counter that is there and cannot be read, or does not hold a number, is not a counter of
+    // zero: a number issued before would be issued again. The request is not made.
+    let issued = match store.inspect(INBOX_SEQ) {
+        Found::Missing => 0,
+        Found::Text(text) => text
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "the request counter does not hold a number".to_owned())?,
+        Found::NotText(_) => return Err("the request counter is not text".to_owned()),
+        Found::Failed(error) => return Err(format!("the request counter is unreadable: {error}")),
+    };
     let next = highest(INBOX).max(highest(REJECTED)).max(issued) + 1;
     let kind = match request {
         InboxRequest::Stop => "stop",

@@ -3783,6 +3783,7 @@ fn request_numbers_are_never_issued_twice_and_a_counter_that_cannot_be_written_m
         inner: lab.p.backend.store(),
         writes_left: Some(0),
         remove_fails: false,
+        unreadable: Vec::new(),
     };
     assert!(push_request(&mut flaky, &InboxRequest::Stop).is_err());
     assert_eq!(
@@ -4365,4 +4366,150 @@ fn a_chain_that_does_not_reach_the_anchor_is_tamper() {
         .lane_writes_contract_file(ROW, &serde_json::to_string_pretty(&node).unwrap())
         .unwrap();
     assert!(lab.p.census_pass(INC).unwrap().tamper);
+}
+
+// ---------- delta review 2: a missing file is not an unreadable one ----------
+
+fn put_inbox_bytes(lab: &Lab, name: &str, bytes: &[u8]) {
+    let dir = lab.p.backend.host().contract_dir().join("inbox");
+    std::fs::create_dir_all(&dir).expect("the inbox directory");
+    std::fs::write(dir.join(name), bytes).expect("a request file the test planted");
+}
+
+#[test]
+fn a_request_whose_bytes_are_not_text_keeps_its_bytes_and_a_later_one_applies_after_it() {
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    lab.lane_works();
+    let bytes: Vec<u8> = vec![b'{', 0xff, 0xfe, b'"', 0x80, 0x00];
+    put_inbox_bytes(&lab, "00000005-stop.json", &bytes);
+    let mut store = lab.p.backend.store();
+    let stop = serde_json::to_string(&InboxRequest::Stop).unwrap();
+    assert_eq!(
+        store.create_new("inbox/00000006-stop.json", &stop),
+        Ok(true)
+    );
+    let report = lab.p.backend.tick_now();
+    let kept = lab
+        .p
+        .backend
+        .host()
+        .contract_dir()
+        .join("inbox/rejected/00000005-stop.json.unreadable");
+    assert_eq!(
+        std::fs::read(kept).expect("its bytes are kept"),
+        bytes,
+        "byte for byte, not a lossy copy"
+    );
+    assert!(
+        inbox_names(&lab).is_empty(),
+        "it is consumed, not left to be skipped each fire"
+    );
+    let at = |wanted: &Action| report.actions.iter().position(|action| action == wanted);
+    let rejected = at(&Action::Rejected(
+        "00000005-stop.json".to_owned(),
+        "unreadable".to_owned(),
+    ))
+    .expect("the rejection is reported");
+    let applied =
+        at(&Action::Applied("00000006-stop.json".to_owned())).expect("the later request applies");
+    assert!(rejected < applied, "in the order of their numbers");
+}
+
+#[test]
+fn a_request_that_cannot_be_read_ends_the_tick_and_no_later_request_applies_around_it() {
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    lab.lane_works();
+    let mut store = lab.p.backend.store();
+    let begin = serde_json::to_string(&InboxRequest::Begin).unwrap();
+    let stop = serde_json::to_string(&InboxRequest::Stop).unwrap();
+    assert_eq!(
+        store.create_new("inbox/00000005-begin.json", &begin),
+        Ok(true)
+    );
+    assert_eq!(
+        store.create_new("inbox/00000006-stop.json", &stop),
+        Ok(true)
+    );
+    lab.p.backend.faults.store_unreadable = vec!["inbox/00000005-begin.json".to_owned()];
+    let report = lab.p.backend.tick_now();
+    assert_eq!(
+        report.blocked,
+        Some(Blocked::InboxUnreadable(
+            "inbox/00000005-begin.json".to_owned()
+        )),
+        "the tick says what stopped it"
+    );
+    assert!(
+        !report
+            .actions
+            .iter()
+            .any(|action| matches!(action, Action::Applied(_) | Action::Rejected(..))),
+        "nothing was applied or rejected around it: {:?}",
+        report.actions
+    );
+    assert_eq!(inbox_names(&lab).len(), 2, "both stay for the next fire");
+    assert!(
+        lab.node().teardown_start.is_none(),
+        "the later stop did not apply"
+    );
+    assert!(lab.p.backend.store().list("inbox/rejected").is_empty());
+
+    // The disk answers again: both apply, in order.
+    lab.p.backend.faults.store_unreadable.clear();
+    let report = lab.p.backend.tick_now();
+    let applied: Vec<_> = report
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Applied(name) => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(applied, vec!["00000005-begin.json", "00000006-stop.json"]);
+    assert!(inbox_names(&lab).is_empty());
+}
+
+#[test]
+fn a_request_counter_that_is_not_a_number_refuses_the_request_instead_of_starting_again() {
+    use super::super::nodefiles::{push_request, INBOX_SEQ};
+    let lab = Lab::new();
+    let mut store = lab.p.backend.store();
+    store.write(INBOX_SEQ, "not a number").unwrap();
+    assert!(
+        push_request(&mut store, &InboxRequest::Stop).is_err(),
+        "a corrupt counter is not zero"
+    );
+    assert!(store.list("inbox").is_empty(), "no request was made");
+    std::fs::write(
+        lab.p.backend.host().contract_dir().join(INBOX_SEQ),
+        [0xff, 0xfe],
+    )
+    .unwrap();
+    assert!(
+        push_request(&mut store, &InboxRequest::Stop).is_err(),
+        "nor is one that is not text"
+    );
+    assert!(store.list("inbox").is_empty());
+    store.write(INBOX_SEQ, " 7\n").unwrap();
+    push_request(&mut store, &InboxRequest::Stop).unwrap();
+    assert_eq!(store.list("inbox"), vec!["00000008-stop.json".to_owned()]);
+}
+
+#[test]
+fn a_lease_whose_bytes_are_not_text_is_tamper_and_the_node_still_answers() {
+    let mut lab = Lab::new();
+    lab.p.backend.caps.contract_boundary = Boundary::AccidentOnly;
+    let _ = lab.est();
+    lab.advance(lab.policy().poll_interval);
+    let path = lab.p.backend.host().contract_dir().join(LEASE);
+    std::fs::write(path, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+    let row = lab.p.census_pass(INC).unwrap();
+    assert_eq!(
+        row.node,
+        Reachable::Yes,
+        "a lease nobody can read is not a silent node"
+    );
+    assert!(row.tamper);
 }

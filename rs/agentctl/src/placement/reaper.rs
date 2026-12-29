@@ -16,7 +16,7 @@ use super::nodefiles::{
     INBOX, LEASE, MANIFEST, NODE_CREDENTIAL, REJECTED, ROW,
 };
 use super::policy::PlacementPolicy;
-use super::store::NodeStore;
+use super::store::{Found, NodeStore};
 use super::types::{Reason, Secs};
 use serde::{Deserialize, Serialize};
 
@@ -138,6 +138,9 @@ pub(crate) enum Blocked {
     RowWriteFailed,
     /// The incarnation lock could not be taken or released: an I/O error, not a busy lock.
     LockFailed(String),
+    /// A request file is there and could not be read: the tick ended before it, and no later
+    /// request was applied around it.
+    InboxUnreadable(String),
 }
 
 /// The result of one tick.
@@ -466,7 +469,9 @@ fn run_tick(
 /// A durable write failed: no later step runs, step (6) included, and nothing the tick held in
 /// memory is persisted. The lock is released by the caller.
 fn write_failed(ctx: &mut TickCtx<'_>, mut report: TickReport) -> TickReport {
-    report.blocked = Some(Blocked::RowWriteFailed);
+    if !matches!(report.blocked, Some(Blocked::InboxUnreadable(_))) {
+        report.blocked = Some(Blocked::RowWriteFailed);
+    }
     // Fire again one poll after the tick ended, not after it began: a tick that spent time before
     // it failed must not ask to be woken in the past, and one that could not write must not leave
     // the scheduler with a default of zero.
@@ -494,15 +499,26 @@ fn apply_inbox(
     });
     for name in names {
         let path = format!("{INBOX}/{name}");
-        let Some(request) = load::<InboxRequest>(ctx.store, &path) else {
-            // Never silently dropped: what could not be read is kept beside the rejections, with
-            // its own bytes. A file that vanished between the listing and the read has none to
-            // keep and is left for the next fire; a copy that cannot be written ends the tick.
-            let Some(raw) = ctx.store.read(&path) else {
-                continue;
-            };
+        // A file that vanished between the listing and the read has nothing to apply and is left
+        // for the next fire. One that is there and cannot be read ends the tick, so no later
+        // request is applied around it. One whose bytes are not a request, text or not, is never
+        // silently dropped: it is kept beside the rejections with its own bytes, and a copy that
+        // cannot be written ends the tick.
+        let (parsed, raw) = match ctx.store.inspect(&path) {
+            Found::Missing => continue,
+            Found::Failed(_) => {
+                report.blocked = Some(Blocked::InboxUnreadable(path));
+                return Err(WriteFailed);
+            }
+            Found::NotText(bytes) => (None, bytes),
+            Found::Text(text) => (
+                serde_json::from_str::<InboxRequest>(&text).ok(),
+                text.into_bytes(),
+            ),
+        };
+        let Some(request) = parsed else {
             ctx.store
-                .write(&format!("{REJECTED}/{name}.unreadable"), &raw)
+                .write_bytes(&format!("{REJECTED}/{name}.unreadable"), &raw)
                 .map_err(|_| WriteFailed)?;
             report
                 .actions
