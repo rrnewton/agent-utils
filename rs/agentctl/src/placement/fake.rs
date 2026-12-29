@@ -27,6 +27,10 @@ use super::store::{FlakyStore, FsStore, NodeStore, SyncLog};
 use super::types::{Reason, Refusal, Secs, Step};
 use std::path::PathBuf;
 
+/// How long a fire the unit's period is not known to is told to wait: no timer is armed, so there
+/// is no period of its own, and the policy of no incarnation is read for one.
+const UNARMED_PERIOD: Secs = 60;
+
 /// The holder name node-side verbs take the incarnation lock under.
 pub(crate) const VERB_HOLDER: &str = "node-verb";
 
@@ -482,7 +486,7 @@ impl FakeBackend {
                 timer_period: self
                     .sched
                     .as_ref()
-                    .map_or(self.policy.poll_interval, |sched| sched.period),
+                    .map_or(UNARMED_PERIOD, |sched| sched.period),
             };
             tick(&mut env)
         };
@@ -565,6 +569,11 @@ impl FakeBackend {
         }
         self.faults.reaper_dead = true;
         self.faults.node_unreachable = true;
+    }
+
+    /// The period of the armed timer, when one is armed.
+    pub(crate) fn timer_period(&self) -> Option<Secs> {
+        self.sched.as_ref().map(|sched| sched.period)
     }
 
     /// How many platform reservations are held or unknown.
@@ -734,10 +743,18 @@ impl Backend for FakeBackend {
                 "the scheduler entry did not arm",
             ));
         }
-        let period = self
-            .faults
-            .scheduler_period
-            .unwrap_or(self.policy.poll_interval);
+        // The unit's period is the pinned policy's poll, read from the contract the node holds:
+        // the backend's own copy of the policy is not the incarnation's.
+        let pinned = load::<Declaration>(&self.store(), DECLARATION)
+            .map(|declaration| declaration.policy.poll_interval);
+        let Some(pinned) = pinned else {
+            return Err(Refusal::new(
+                Step::StartReaper,
+                Reason::ReaperAbsent,
+                "the contract the timer would serve is unreadable",
+            ));
+        };
+        let period = self.faults.scheduler_period.unwrap_or(pinned);
         let now = self.node_clock.now();
         self.sched = Some(Sched {
             armed_at: now,

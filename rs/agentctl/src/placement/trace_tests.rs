@@ -2,7 +2,7 @@
 //! no earlier test named or proved. Each test carries the design's own name, so the table in
 //! `ai_docs/plans/2026-12-28-remote-lane-placement-section13-trace.md` finds it verbatim.
 
-use super::super::census::{ChannelHolds, ReconSource};
+use super::super::census::{Attribution, ChannelHolds, ReconSource};
 use super::super::channel::{
     ChannelConfig, ColdHome, Destination, ExportReceipt, ExportRequest, OutputsChannel,
     ReceiptStatus, UNDECLARED,
@@ -1815,8 +1815,10 @@ fn the_declaration_pins_the_policy_and_the_reaper_runs_on_it() {
     );
     // The coordinator's own copy of the numbers changes after establish. The node never reads
     // it: the warning comes at the pinned `warn_lead`, not at the new one.
-    lab.p.backend.policy.warn_lead = 60;
-    lab.p.backend.policy.sweep_after = 1;
+    for copy in [&mut lab.p.policy, &mut lab.p.backend.policy] {
+        copy.warn_lead = 60;
+        copy.sweep_after = 1;
+    }
     let early = lab.lease().effective
         - pinned.warn_lead
         - lab.p.backend.node_clock.now()
@@ -1833,11 +1835,82 @@ fn the_declaration_pins_the_policy_and_the_reaper_runs_on_it() {
         1,
         "warned at the pinned lead, whatever the coordinator's copy now says"
     );
+    assert_eq!(lab.node().last_outcome, None);
+}
+
+#[test]
+fn a_lane_that_never_began_is_swept_at_the_pinned_sweep_after_whatever_the_coordinator_now_says() {
+    let mut lab = Lab::new();
+    lab.crash_before_bind();
+    let pinned = lab.policy();
+    for copy in [&mut lab.p.policy, &mut lab.p.backend.policy] {
+        copy.sweep_after = 1;
+    }
+    lab.advance(pinned.sweep_after / 2);
+    assert!(!lab.node().swept, "not before the pinned `sweep_after`");
+    lab.advance(pinned.sweep_after / 2 + 3 * pinned.poll_interval);
+    assert!(lab.node().swept, "and then at it");
+}
+
+#[test]
+fn the_coordinators_own_waits_after_establish_are_the_pinned_ones() {
+    let mut lab = Lab::new();
+    let pinned = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
     assert_eq!(
-        lab.node().last_outcome,
-        None,
-        "and a never-delivered sweep at the changed `sweep_after` never ran either"
+        lab.row().pinned_policy.as_ref(),
+        Some(&pinned),
+        "the row keeps what the contract pinned"
     );
+    // The grace for a harvest put in flight when the node died.
+    lab.p.backend.platform_expires();
+    let first = lab.p.census_pass(INC).expect("row");
+    assert!(!first.export_reconciliation.expect("a reading").finished);
+    lab.p.policy.harvest_grace = 1;
+    lab.p.backend.coord.advance(2);
+    let early = lab.p.census_pass(INC).expect("row");
+    assert!(
+        !early.export_reconciliation.expect("a reading").finished,
+        "two seconds is not the pinned grace, whatever the policy now says"
+    );
+    lab.p.backend.coord.advance(pinned.harvest_grace);
+    let late = lab.p.census_pass(INC).expect("row");
+    assert!(late.export_reconciliation.expect("a reading").finished);
+    // How long `stop` waits for the node's typed outcome.
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    lab.p.backend.faults.reaper_dead = true;
+    lab.p.policy.stop_wait = 0;
+    lab.p.policy.poll_interval = 7;
+    let before = lab.p.backend.coord.now();
+    let _ = lab.p.stop(INC);
+    let waited = lab.p.backend.coord.now() - before;
+    let polls = pinned.stop_wait / pinned.poll_interval;
+    assert_eq!(
+        waited,
+        (polls + 1) * pinned.poll_interval,
+        "the pinned wait, in the pinned poll"
+    );
+}
+
+#[test]
+fn the_timer_period_is_the_pinned_poll_and_never_the_backends_own_copy_of_the_policy() {
+    let mut lab = Lab::new();
+    let pinned = lab.policy();
+    lab.p.backend.policy.poll_interval = 7;
+    let _ = lab.est();
+    assert_eq!(
+        lab.p.backend.timer_period(),
+        Some(pinned.poll_interval),
+        "the unit carries the contract's poll"
+    );
+    // With no declaration to read, a timer is not armed at all.
+    let mut lab = Lab::new();
+    lab.p.backend.policy.poll_interval = 7;
+    lab.p.backend.faults.node_write_fails = true;
+    assert!(lab.establish().is_err());
+    assert_eq!(lab.p.backend.timer_period(), None);
 }
 
 #[test]
@@ -1990,6 +2063,44 @@ fn an_unattributed_row_counts_bytes_and_holds_no_reservation() {
 }
 
 #[test]
+fn an_unattributed_row_starts_no_doubt_clock_and_a_node_report_cannot_make_a_lane_one() {
+    let policy = PlacementPolicy::proposal();
+    let mut orphan = Row::unattributed("pool-0", "/lane/orphan", 4096, &policy, START);
+    // Whatever the platform is asked and however it answers, there is nothing to doubt.
+    orphan.record_platform(ReservationState::Unknown, START + 1);
+    orphan.record_platform(ReservationState::Unknown, START + 10 * policy.doubt_budget);
+    assert_eq!(
+        orphan.doubt_since, None,
+        "no clock for a reservation nobody holds"
+    );
+    assert!(orphan
+        .ask(START + 100 * policy.doubt_budget, &policy)
+        .is_none());
+    assert_eq!(
+        orphan.disk_occupancy(START, &policy),
+        4096,
+        "its bytes still count"
+    );
+    // A lane's own row keeps its slot however its allocations read: it is a lane by what it was
+    // established as, not by what a later report says of its paths.
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    let mut own = lab.row();
+    for allocation in &mut own.allocations {
+        allocation.attribution = Attribution::Unattributed;
+    }
+    assert!(!own.is_unattributed());
+    assert_eq!(
+        own.reservation_occupancy(),
+        1,
+        "still a held reservation of ours"
+    );
+    own.lease = None; // with no lease known, the clock starts at once
+    own.record_platform(ReservationState::Unknown, START);
+    assert!(own.doubt_since.is_some(), "and its doubt clock runs");
+}
+
+#[test]
 fn every_durable_write_of_a_lifecycle_is_forced_file_then_name_then_directory() {
     let mut lab = Lab::new();
     let est = lab.est();
@@ -1999,17 +2110,44 @@ fn every_durable_write_of_a_lifecycle_is_forced_file_then_name_then_directory() 
         !lab.p.backend.sync_log.events().is_empty(),
         "creating the contract wrote through the store"
     );
-    // A request, so the log has an inbox file that is created and then consumed.
+    // A request that the reaper applies, so the log has an inbox file that is created and then
+    // consumed: shortening the lease is always granted.
+    let first_ours = lab.lease().ours;
+    let mark = lab.p.backend.sync_log.events().len();
     lab.p
         .backend
         .request(
             &est.node,
             &InboxRequest::Renew {
-                new_ours: lab.lease().ours + 60,
+                new_ours: first_ours - 60,
             },
         )
         .unwrap();
     lab.advance(policy.poll_interval);
+    assert_eq!(
+        lab.lease().ours,
+        first_ours - 60,
+        "the request was applied and not rejected"
+    );
+    let applied = lab.p.backend.sync_log.events()[mark..].to_vec();
+    let lease_written = applied
+        .iter()
+        .position(|e| e.starts_with("rename ") && e.ends_with("lease.json"))
+        .expect("the lease was written for this request");
+    let consumed = applied
+        .iter()
+        .position(|e| e.starts_with("unlink ") && e.ends_with("-renew.json"))
+        .expect("this request was consumed");
+    assert!(
+        lease_written < consumed,
+        "the request is removed only after the lease it changed is named"
+    );
+    assert!(
+        applied[lease_written..consumed]
+            .iter()
+            .any(|e| e.starts_with("dir ")),
+        "and the directory is forced in between"
+    );
     to_teardown(&mut lab);
     lab.advance(40 * policy.poll_interval);
     assert_eq!(
@@ -2025,26 +2163,6 @@ fn every_durable_write_of_a_lifecycle_is_forced_file_then_name_then_directory() 
     );
     let kinds = |word: &str| events.iter().filter(|e| e.starts_with(word)).count();
     assert!(kinds("rename ") >= 8 && kinds("link ") >= 1 && kinds("unlink ") >= 1);
-    // The request is removed only after the lease it changed is durable.
-    let lease_named = events
-        .iter()
-        .rposition(|e| e.starts_with("rename ") && e.ends_with("lease.json"))
-        .expect("the lease was written");
-    let removed = events
-        .iter()
-        .position(|e| e.starts_with("unlink ") && e.contains("inbox"))
-        .expect("the request was consumed");
-    let first_lease_dir = events[..removed]
-        .iter()
-        .rposition(|e| e.starts_with("rename ") && e.ends_with("lease.json"))
-        .expect("a lease write precedes the removal");
-    assert!(
-        events[first_lease_dir..removed]
-            .iter()
-            .any(|e| e.starts_with("dir ")),
-        "the directory is forced between the lease write and the request's removal"
-    );
-    assert!(lease_named > removed || first_lease_dir < removed);
 }
 
 // ---------- the chain, the partial rows and the clocks, name by name ----------

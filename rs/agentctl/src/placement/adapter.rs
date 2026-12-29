@@ -950,6 +950,7 @@ impl<B: Backend> Placement<B> {
         row.assignment_id = request.assignment_id.clone();
         row.owner_record = request.owner_record.clone();
         row.contract_anchor = Some(contract_digest_of(&declaration, &manifest));
+        row.pinned_policy = Some(declaration.policy.clone());
         (
             Contract {
                 declaration: declaration.clone(),
@@ -1168,10 +1169,19 @@ impl<B: Backend> Placement<B> {
             self.census_pass(incarnation);
             return StopOutcome::NodeUnreachable;
         }
-        let polls = self.policy.stop_wait / self.policy.poll_interval.max(1);
+        // The waits are the ones the contract pinned for this incarnation.
+        let (stop_wait, poll_interval) = {
+            let row = self.rows.load(incarnation);
+            let pinned = row
+                .as_ref()
+                .and_then(|row| row.pinned_policy.as_ref())
+                .unwrap_or(&self.policy);
+            (pinned.stop_wait, pinned.poll_interval)
+        };
+        let polls = stop_wait / poll_interval.max(1);
         let mut outcome = StopOutcome::NodeUnreachable;
         for poll in 0..=polls {
-            self.backend.wait(self.policy.poll_interval);
+            self.backend.wait(poll_interval);
             let Ok(observation) = self.backend.observe_node(&live.reservation) else {
                 outcome = StopOutcome::NodeUnreachable;
                 continue;
@@ -1280,7 +1290,11 @@ impl<B: Backend> Placement<B> {
             return;
         }
         let gone_at = row.tombstoned_at.unwrap_or(now);
-        let after_grace = now >= gone_at + self.policy.harvest_grace;
+        let policy = row
+            .pinned_policy
+            .clone()
+            .unwrap_or_else(|| self.policy.clone());
+        let after_grace = now >= gone_at + policy.harvest_grace;
         if prior.is_some() && !after_grace {
             return;
         }
@@ -1293,7 +1307,7 @@ impl<B: Backend> Placement<B> {
             Err(_) if after_grace => {
                 // The destination still cannot be read once the grace is over: the reading ends
                 // here, on the best of what is known, and says why it is unread.
-                let mut reading = reconcile(row, &[], &declared, now, &self.policy, true);
+                let mut reading = reconcile(row, &[], &declared, now, &policy, true);
                 if reading.channel_holds == ChannelHolds::Unread {
                     reading.source = Some(ReconSource::DestinationUnreadable);
                     // The copies could not even be listed, so nothing rules out that teardown
@@ -1306,7 +1320,7 @@ impl<B: Backend> Placement<B> {
             }
             Err(_) => return, // retried on the next pass
         };
-        let reading = reconcile(row, &copies, &declared, now, &self.policy, after_grace);
+        let reading = reconcile(row, &copies, &declared, now, &policy, after_grace);
         row.export_reconciliation = Some(settle(prior, reading));
     }
 

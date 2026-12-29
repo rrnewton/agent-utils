@@ -112,6 +112,22 @@ fn policy_validation_refuses_the_numbers_that_cannot_hold_together() {
             "journal retention zero",
             Box::new(|p| p.journal_retention = 0),
         ),
+        ("sweep_after zero", Box::new(|p| p.sweep_after = 0)),
+        ("lane_lease negative", Box::new(|p| p.lane_lease = -1)),
+        ("quiesce zero", Box::new(|p| p.quiesce = 0)),
+        ("delete negative", Box::new(|p| p.delete = -5)),
+        ("verify zero", Box::new(|p| p.verify = 0)),
+        ("begin_wait zero", Box::new(|p| p.begin_wait = 0)),
+        ("stop_wait negative", Box::new(|p| p.stop_wait = -1)),
+        ("doubt_budget zero", Box::new(|p| p.doubt_budget = 0)),
+        ("age_limit negative", Box::new(|p| p.age_limit = -1)),
+        (
+            "salvage_retention zero",
+            Box::new(|p| p.salvage_retention = 0),
+        ),
+        ("skew_step negative", Box::new(|p| p.skew_step = -1)),
+        ("warn_lead negative", Box::new(|p| p.warn_lead = -1)),
+        ("haircut negative", Box::new(|p| p.haircut = Some(-1))),
     ];
     for (name, change) in cases {
         let mut lab = Lab::new();

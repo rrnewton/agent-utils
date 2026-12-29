@@ -183,6 +183,35 @@ impl PlacementPolicy {
     /// The part of the judgement that needs no channel: what the node's reaper checks in the
     /// policy it finds pinned in the contract before it acts on it.
     pub(crate) fn validate_numbers(&self) -> Result<(), String> {
+        // The numbers are signed, so a pinned zero or negative budget is a policy of its own
+        // (a `sweep_after` of zero sweeps at once): each must be what its meaning needs.
+        let positive = [
+            ("lane_lease", self.lane_lease),
+            ("quiesce", self.quiesce),
+            ("export", self.export),
+            ("delete", self.delete),
+            ("verify", self.verify),
+            ("begin_wait", self.begin_wait),
+            ("stop_wait", self.stop_wait),
+            ("sweep_after", self.sweep_after),
+            ("doubt_budget", self.doubt_budget),
+            ("age_limit", self.age_limit),
+            ("min_export_window", self.min_export_window),
+            ("salvage_retention", self.salvage_retention),
+        ];
+        if let Some((name, _)) = positive.iter().find(|(_, value)| *value <= 0) {
+            return Err(format!("{name} must be positive"));
+        }
+        let not_negative = [
+            ("skew_residual", self.skew_residual),
+            ("skew_step", self.skew_step),
+            ("warn_lead", self.warn_lead),
+            ("min_useful", self.min_useful),
+            ("haircut", self.haircut.unwrap_or(0)),
+        ];
+        if let Some((name, _)) = not_negative.iter().find(|(_, value)| *value < 0) {
+            return Err(format!("{name} must not be negative"));
+        }
         if self.min_export_window >= self.export {
             return Err("min_export_window must be below the export budget".to_owned());
         }

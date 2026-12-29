@@ -18,6 +18,8 @@ pub(crate) const SCHEMA: &str = "agentctl-remote-lane-row/v1";
 
 /// The counting rule this code implements: `max(face, referenced, limit)` over present figures.
 pub(crate) const RULE_VERSION: u32 = 1;
+/// The owner kind of a row found on a node with no declaration behind it.
+pub(crate) const UNATTRIBUTED_KIND: &str = "unattributed";
 
 /// A measured figure: bytes, or a named gap. A gap is never zero.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -538,6 +540,11 @@ pub(crate) struct Row {
     /// The digest of the declaration and manifest the coordinator expects the node to read.
     #[serde(default)]
     pub(crate) contract_anchor: Option<String>,
+    /// The policy the contract pinned, as the coordinator wrote it: what the coordinator's own
+    /// waits after establish (`harvest_grace`, `stop_wait`, the poll it waits in) are judged on,
+    /// so a policy that changes later moves neither side of an incarnation already running.
+    #[serde(default)]
+    pub(crate) pinned_policy: Option<PlacementPolicy>,
     /// The node read different contract bytes than the anchor.
     #[serde(default)]
     pub(crate) tamper: bool,
@@ -691,6 +698,7 @@ impl Row {
             owner_record: String::new(),
             declared_outputs: Vec::new(),
             contract_anchor: None,
+            pinned_policy: None,
             tamper: false,
             bound: None,
             extensions: BTreeMap::new(),
@@ -707,7 +715,7 @@ impl Row {
         now: Secs,
     ) -> Self {
         let owner = Owner {
-            kind: "unattributed".to_owned(),
+            kind: UNATTRIBUTED_KIND.to_owned(),
             registry: String::new(),
             agent: String::new(),
             slot: None,
@@ -808,11 +816,9 @@ impl Row {
     /// Whether the row is bytes found on a node with no declaration behind them: every
     /// allocation is path and pool only.
     pub(crate) fn is_unattributed(&self) -> bool {
-        !self.allocations.is_empty()
-            && self
-                .allocations
-                .iter()
-                .all(|allocation| allocation.attribution == Attribution::Unattributed)
+        // By what the row was found as, never by what a later report says of its allocations: a
+        // lane's own held reservation does not stop counting because its allocations read zero.
+        self.owner.kind == UNATTRIBUTED_KIND
     }
 
     /// Merge the node-owned sections, refusing a report whose revision is not newer than the
@@ -893,6 +899,9 @@ impl Row {
     pub(crate) fn record_platform(&mut self, state: ReservationState, now: Secs) {
         self.reservation = state;
         match state {
+            // Nothing was asked of the platform for bytes found with no declaration behind them,
+            // so there is no answer to doubt and no clock to start.
+            ReservationState::Unknown if self.is_unattributed() => {}
             ReservationState::Unknown => {
                 // Before `G` (or `C`, where one was reported) an unknown costs nothing, since the
                 // bytes are counted anyway; with no lease known the clock starts at once.
@@ -917,6 +926,7 @@ impl Row {
     pub(crate) fn ask(&self, now: Secs, policy: &PlacementPolicy) -> Option<Ask> {
         let since = self.doubt_since?;
         (self.active()
+            && !self.is_unattributed()
             && self.reservation == ReservationState::Unknown
             && now - since >= policy.doubt_budget)
             .then(|| Ask {
