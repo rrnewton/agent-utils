@@ -168,12 +168,12 @@ impl<F: SessionFactory> SessionPoolSummarizer<F> {
         }
     }
 
-    async fn complete(
+    async fn complete_with_winner(
         &self,
         kind: SummaryKind,
         prompt: &str,
         priority: Priority,
-    ) -> Result<String, SummaryError> {
+    ) -> Result<(String, String), SummaryError> {
         let chain = self.config.chain_for(kind);
         let order = self.health.order(kind, &chain, Instant::now());
         let mut last: Option<SummaryError> = None;
@@ -181,7 +181,7 @@ impl<F: SessionFactory> SessionPoolSummarizer<F> {
             match self.pool.complete(model, prompt, priority).await {
                 Ok(text) => {
                     self.health.record_success(kind, model, Instant::now());
-                    return Ok(text);
+                    return Ok((model.clone(), text));
                 }
                 Err(error) => {
                     self.health.cool(kind, model, Instant::now());
@@ -195,6 +195,17 @@ impl<F: SessionFactory> SessionPoolSummarizer<F> {
         let error = last.unwrap_or(SummaryError::NotConfigured("summaries.llm.models"));
         self.health.record_all_failed(kind, &error, Instant::now());
         Err(error)
+    }
+
+    async fn complete(
+        &self,
+        kind: SummaryKind,
+        prompt: &str,
+        priority: Priority,
+    ) -> Result<String, SummaryError> {
+        self.complete_with_winner(kind, prompt, priority)
+            .await
+            .map(|(_, text)| text)
     }
 }
 
@@ -240,6 +251,22 @@ impl<F: SessionFactory> Summarizer for SessionPoolSummarizer<F> {
         let combined = format!("{system}\n\n{prompt}");
         self.complete(SummaryKind::SideAgent, &combined, Priority::Interactive)
             .await
+    }
+
+    async fn complete_prompt_with_meta(
+        &self,
+        system: &str,
+        prompt: &str,
+    ) -> Result<super::PromptCompletion, SummaryError> {
+        let combined = format!("{system}\n\n{prompt}");
+        let (model, text) = self
+            .complete_with_winner(SummaryKind::SideAgent, &combined, Priority::Interactive)
+            .await?;
+        Ok(super::PromptCompletion {
+            text,
+            backend: self.backend().to_owned(),
+            model: Some(model),
+        })
     }
 
     async fn summarize(&self, request: &SummaryRequest<'_>) -> Result<Summary, SummaryError> {

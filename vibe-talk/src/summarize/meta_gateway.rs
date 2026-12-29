@@ -328,13 +328,13 @@ impl MetaGatewaySummarizer {
 
     /// One call over the kind's fallback chain: try each ready model in order, cool a model
     /// that fails, log every switch, and go loud only through the health thresholds. `#1564`.
-    async fn complete(
+    async fn complete_with_winner(
         &self,
         priority: Priority,
         kind: SummaryKind,
         system: &str,
         prompt: &str,
-    ) -> Result<String, SummaryError> {
+    ) -> Result<(String, String), SummaryError> {
         let chain = self.config.chain_for(kind);
         let now = std::time::Instant::now();
         let order = self.health.order(kind, &chain, now);
@@ -347,7 +347,7 @@ impl MetaGatewaySummarizer {
                 Ok(text) => {
                     self.health
                         .record_success(kind, model, std::time::Instant::now());
-                    return Ok(text);
+                    return Ok((model.clone(), text));
                 }
                 Err(error) => {
                     self.health.cool(kind, model, std::time::Instant::now());
@@ -362,6 +362,18 @@ impl MetaGatewaySummarizer {
         self.health
             .record_all_failed(kind, &error, std::time::Instant::now());
         Err(error)
+    }
+
+    async fn complete(
+        &self,
+        priority: Priority,
+        kind: SummaryKind,
+        system: &str,
+        prompt: &str,
+    ) -> Result<String, SummaryError> {
+        self.complete_with_winner(priority, kind, system, prompt)
+            .await
+            .map(|(_, text)| text)
     }
 
     /// One call to one model: wait for a slot, send, and retry what the gateway asked to be
@@ -827,6 +839,26 @@ impl Summarizer for MetaGatewaySummarizer {
             prompt,
         )
         .await
+    }
+
+    async fn complete_prompt_with_meta(
+        &self,
+        system: &str,
+        prompt: &str,
+    ) -> Result<super::PromptCompletion, SummaryError> {
+        let (model, text) = self
+            .complete_with_winner(
+                Priority::Interactive,
+                crate::config::SummaryKind::SideAgent,
+                system,
+                prompt,
+            )
+            .await?;
+        Ok(super::PromptCompletion {
+            text,
+            backend: self.backend().to_owned(),
+            model: Some(model),
+        })
     }
 
     async fn complete_followup(

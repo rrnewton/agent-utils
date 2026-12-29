@@ -410,7 +410,11 @@ impl MuseExecSummarizer {
     }
 
     /// One call over the kind's fallback chain, as on the HTTP backends. `#1564`.
-    async fn complete(&self, kind: SummaryKind, prompt: &str) -> Result<String, SummaryError> {
+    async fn complete_with_winner(
+        &self,
+        kind: SummaryKind,
+        prompt: &str,
+    ) -> Result<(String, String), SummaryError> {
         let _permit = self
             .slots
             .acquire()
@@ -436,7 +440,7 @@ impl MuseExecSummarizer {
                         "the muse harness answered one summariser call"
                     );
                     self.health.record_success(kind, model, Instant::now());
-                    return Ok(text);
+                    return Ok((model.clone(), text));
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -459,6 +463,12 @@ impl MuseExecSummarizer {
         let error = last.unwrap_or(SummaryError::NotConfigured("summaries.llm.models"));
         self.health.record_all_failed(kind, &error, Instant::now());
         Err(error)
+    }
+
+    async fn complete(&self, kind: SummaryKind, prompt: &str) -> Result<String, SummaryError> {
+        self.complete_with_winner(kind, prompt)
+            .await
+            .map(|(_, text)| text)
     }
 }
 
@@ -510,6 +520,26 @@ impl Summarizer for MuseExecSummarizer {
             format!("{system}\n\n{prompt}")
         };
         self.complete(SummaryKind::SideAgent, &whole).await
+    }
+
+    async fn complete_prompt_with_meta(
+        &self,
+        system: &str,
+        prompt: &str,
+    ) -> Result<super::PromptCompletion, SummaryError> {
+        let whole = if system.trim().is_empty() {
+            prompt.to_owned()
+        } else {
+            format!("{system}\n\n{prompt}")
+        };
+        let (model, text) = self
+            .complete_with_winner(SummaryKind::SideAgent, &whole)
+            .await?;
+        Ok(super::PromptCompletion {
+            text,
+            backend: self.backend().to_owned(),
+            model: Some(model),
+        })
     }
 
     async fn summarize(&self, request: &SummaryRequest<'_>) -> Result<Summary, SummaryError> {

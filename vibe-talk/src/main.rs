@@ -826,6 +826,16 @@ async fn main() -> anyhow::Result<()> {
                     "summaries and thread names come from one AI gateway call apiece, with NO tools; the \
                      text of the messages being summarised is sent to this gateway"
                 ),
+                vibe_talk::config::LlmBackend::GeminiApi => tracing::info!(
+                    backend = llm.backend.as_str(),
+                    model = %llm.model,
+                    base_url = %llm.base_url,
+                    max_tokens = llm.max_tokens,
+                    requests_per_minute = llm.requests_per_minute,
+                    burst = llm.burst,
+                    "summaries and thread names come from one Google Gemini API call apiece, with NO tools; the \
+                     text of the messages being summarised is sent to this model provider"
+                ),
             }
         }
     }

@@ -131,6 +131,10 @@ impl QuotaResetReader for AgentUsageQuotaReader {
 pub struct FailoverBackend {
     /// Human-readable label for logs and health reports (e.g. `"claude_session:claude-haiku-5-5"`).
     pub label: String,
+    /// Backend slug (e.g. `"codex_session"`, `"claude_session"`, `"gemini_api"`).
+    pub backend_slug: &'static str,
+    /// Configured model name for this entry.
+    pub model: String,
     /// Quota-reader provider name (`"claude"`, `"codex"`), when applicable.
     pub provider: Option<&'static str>,
     /// The underlying summariser.
@@ -327,7 +331,9 @@ impl FailoverSummarizer {
         let mut any_quota_exhausted = false;
         let mut any_rate_limited = false;
         let mut soonest_wait: Option<Duration> = None;
-        for status in &guard.statuses {
+        let mut exhausted_labels: Vec<String> = Vec::new();
+        let mut soonest_quota_wait: Option<Duration> = None;
+        for (idx, status) in guard.statuses.iter().enumerate() {
             match status.benched_until {
                 Some(until) if now < until => {
                     let rem = until.saturating_duration_since(now);
@@ -336,7 +342,16 @@ impl FailoverSummarizer {
                         None => rem,
                     });
                     match status.failure_kind {
-                        Some(FailureKind::QuotaExhausted) => any_quota_exhausted = true,
+                        Some(FailureKind::QuotaExhausted) => {
+                            any_quota_exhausted = true;
+                            if let Some(b) = self.backends.get(idx) {
+                                exhausted_labels.push(b.label.clone());
+                            }
+                            soonest_quota_wait = Some(match soonest_quota_wait {
+                                Some(best) => best.min(rem),
+                                None => rem,
+                            });
+                        }
                         Some(FailureKind::RateLimitOrOverload) => any_rate_limited = true,
                         _ => {}
                     }
@@ -401,9 +416,20 @@ impl FailoverSummarizer {
                 },
             };
         }
+        let partial_headline = if !exhausted_labels.is_empty() {
+            let wait_text = soonest_quota_wait
+                .map(format_duration)
+                .unwrap_or_else(|| "soon".to_owned());
+            Some(format!(
+                "Using {active_model} ({} out of tokens; next reset in {wait_text})",
+                exhausted_labels.join(", ")
+            ))
+        } else {
+            None
+        };
         SummarizerHealthReport {
             overall: "ok".to_owned(),
-            headline: None,
+            headline: partial_headline,
             per_kind: vec![KindHealth {
                 kind: "failover".to_owned(),
                 chain,
@@ -438,7 +464,10 @@ impl FailoverSummarizer {
         ))
     }
 
-    async fn run_with_failover<T, F, Fut>(&self, mut call: F) -> Result<T, SummaryError>
+    async fn run_with_failover_indexed<T, F, Fut>(
+        &self,
+        mut call: F,
+    ) -> Result<(usize, T), SummaryError>
     where
         F: FnMut(Arc<dyn Summarizer>) -> Fut,
         Fut: std::future::Future<Output = Result<T, SummaryError>>,
@@ -457,7 +486,7 @@ impl FailoverSummarizer {
             match call(backend).await {
                 Ok(value) => {
                     self.record_success(idx);
-                    return Ok(value);
+                    return Ok((idx, value));
                 }
                 Err(error) => {
                     let kind = classify_failure(&error);
@@ -474,6 +503,16 @@ impl FailoverSummarizer {
             }
         }
         Err(last_error.unwrap_or_else(|| self.all_benched_error(Instant::now())))
+    }
+
+    async fn run_with_failover<T, F, Fut>(&self, call: F) -> Result<T, SummaryError>
+    where
+        F: FnMut(Arc<dyn Summarizer>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, SummaryError>>,
+    {
+        self.run_with_failover_indexed(call)
+            .await
+            .map(|(_, value)| value)
     }
 }
 
@@ -502,6 +541,21 @@ impl Summarizer for FailoverSummarizer {
 
     fn backend(&self) -> &'static str {
         BACKEND
+    }
+
+    fn active_backend(&self) -> String {
+        let guard = self.state.lock().expect("failover state poisoned");
+        self.backends
+            .get(guard.active_index)
+            .map(|b| b.backend_slug.to_owned())
+            .unwrap_or_else(|| BACKEND.to_owned())
+    }
+
+    fn active_model(&self) -> Option<String> {
+        let guard = self.state.lock().expect("failover state poisoned");
+        self.backends
+            .get(guard.active_index)
+            .map(|b| b.model.clone())
     }
 
     fn policy_input(&self) -> &str {
@@ -546,6 +600,24 @@ impl Summarizer for FailoverSummarizer {
             |backend| async move { backend.complete_prompt(system, prompt).await },
         )
         .await
+    }
+
+    async fn complete_prompt_with_meta(
+        &self,
+        system: &str,
+        prompt: &str,
+    ) -> Result<super::PromptCompletion, SummaryError> {
+        let (idx, inner) = self
+            .run_with_failover_indexed(|backend| async move {
+                backend.complete_prompt_with_meta(system, prompt).await
+            })
+            .await?;
+        let winner = &self.backends[idx];
+        Ok(super::PromptCompletion {
+            text: inner.text,
+            backend: winner.backend_slug.to_owned(),
+            model: inner.model,
+        })
     }
 
     async fn complete_followup(
@@ -752,16 +824,22 @@ mod tests {
             vec![
                 FailoverBackend {
                     label: "claude_session:claude-haiku-5-5".to_owned(),
+                    backend_slug: "claude_session",
+                    model: "claude-haiku-5-5".to_owned(),
                     provider: Some("claude"),
                     summarizer: claude.clone(),
                 },
                 FailoverBackend {
                     label: "codex_session:gpt-5.4-mini".to_owned(),
+                    backend_slug: "codex_session",
+                    model: "gpt-5.4-mini".to_owned(),
                     provider: Some("codex"),
                     summarizer: codex.clone(),
                 },
                 FailoverBackend {
                     label: "fallback_session:small".to_owned(),
+                    backend_slug: "fallback_session",
+                    model: "small".to_owned(),
                     provider: None,
                     summarizer: third.clone(),
                 },
@@ -777,6 +855,17 @@ mod tests {
         assert_eq!(
             failover.summarize(&req).await.unwrap().text,
             "Codex summary."
+        );
+        assert_eq!(failover.active_backend(), "codex_session");
+        assert_eq!(failover.active_model().as_deref(), Some("gpt-5.4-mini"));
+        let partial = failover.summarizer_health().unwrap();
+        assert_eq!(partial.overall, "ok");
+        assert!(
+            partial.headline.as_deref().unwrap_or("").starts_with(
+                "Using codex_session:gpt-5.4-mini (claude_session:claude-haiku-5-5 out of tokens"
+            ),
+            "partial exhaustion headline should name active and exhausted backends: {:?}",
+            partial.headline
         );
         assert_eq!(claude.calls(), 1);
         assert_eq!(codex.calls(), 1);
@@ -836,11 +925,15 @@ mod tests {
             vec![
                 FailoverBackend {
                     label: "claude_session:claude-haiku-5-5".to_owned(),
+                    backend_slug: "claude_session",
+                    model: "claude-haiku-5-5".to_owned(),
                     provider: Some("claude"),
                     summarizer: primary.clone(),
                 },
                 FailoverBackend {
                     label: "codex_session:gpt-5.4-mini".to_owned(),
+                    backend_slug: "codex_session",
+                    model: "gpt-5.4-mini".to_owned(),
                     provider: Some("codex"),
                     summarizer: secondary.clone(),
                 },
@@ -869,11 +962,15 @@ mod tests {
             vec![
                 FailoverBackend {
                     label: "claude_session:claude-haiku-5-5".to_owned(),
+                    backend_slug: "claude_session",
+                    model: "claude-haiku-5-5".to_owned(),
                     provider: Some("claude"),
                     summarizer: broken.clone(),
                 },
                 FailoverBackend {
                     label: "codex_session:gpt-5.4-mini".to_owned(),
+                    backend_slug: "codex_session",
+                    model: "gpt-5.4-mini".to_owned(),
                     provider: Some("codex"),
                     summarizer: healthy.clone(),
                 },
@@ -901,11 +998,15 @@ mod tests {
             vec![
                 FailoverBackend {
                     label: "claude_session:claude-haiku-5-5".to_owned(),
+                    backend_slug: "claude_session",
+                    model: "claude-haiku-5-5".to_owned(),
                     provider: Some("claude"),
                     summarizer: primary.clone(),
                 },
                 FailoverBackend {
                     label: "codex_session:gpt-5.4-mini".to_owned(),
+                    backend_slug: "codex_session",
+                    model: "gpt-5.4-mini".to_owned(),
                     provider: Some("codex"),
                     summarizer: secondary.clone(),
                 },
@@ -955,11 +1056,15 @@ mod tests {
             vec![
                 FailoverBackend {
                     label: "claude_session:claude-haiku-5-5".to_owned(),
+                    backend_slug: "claude_session",
+                    model: "claude-haiku-5-5".to_owned(),
                     provider: Some("claude"),
                     summarizer: claude.clone(),
                 },
                 FailoverBackend {
                     label: "codex_session:gpt-5.4-mini".to_owned(),
+                    backend_slug: "codex_session",
+                    model: "gpt-5.4-mini".to_owned(),
                     provider: Some("codex"),
                     summarizer: codex.clone(),
                 },
@@ -1022,5 +1127,79 @@ mod tests {
         let mut backed_off = healthy.clone();
         backed_off.backoff_until = Some(now + 120);
         assert_eq!(reset_from_sample(&backed_off, now), Some(now + 120));
+    }
+
+    #[tokio::test]
+    async fn failover_preserves_inner_override_model_and_explicit_unknown() {
+        struct OverrideBackend {
+            model: Option<&'static str>,
+        }
+
+        #[async_trait]
+        impl Summarizer for OverrideBackend {
+            fn describe(&self) -> &'static str {
+                "override"
+            }
+            fn backend(&self) -> &'static str {
+                "messages_api"
+            }
+            async fn summarize(&self, _req: &SummaryRequest<'_>) -> Result<Summary, SummaryError> {
+                Ok(Summary {
+                    text: "ok".to_owned(),
+                    cut_at: None,
+                })
+            }
+            async fn complete_prompt(&self, _s: &str, _p: &str) -> Result<String, SummaryError> {
+                Ok("inner answer".to_owned())
+            }
+            async fn complete_prompt_with_meta(
+                &self,
+                _s: &str,
+                _p: &str,
+            ) -> Result<super::super::PromptCompletion, SummaryError> {
+                Ok(super::super::PromptCompletion {
+                    text: "inner answer".to_owned(),
+                    backend: "messages_api".to_owned(),
+                    model: self.model.map(str::to_owned),
+                })
+            }
+        }
+
+        let with_override = FailoverSummarizer::with_quota_reader(
+            vec![FailoverBackend {
+                label: "messages_api:default-model".to_owned(),
+                backend_slug: "messages_api",
+                model: "default-model".to_owned(),
+                provider: None,
+                summarizer: Arc::new(OverrideBackend {
+                    model: Some("side-agent-fallback-model"),
+                }),
+            }],
+            FixedQuotaReader::new(60),
+            Duration::from_secs(60),
+        );
+        let done = with_override
+            .complete_prompt_with_meta("sys", "prompt")
+            .await
+            .unwrap();
+        assert_eq!(done.backend, "messages_api");
+        assert_eq!(done.model.as_deref(), Some("side-agent-fallback-model"));
+
+        let with_unknown = FailoverSummarizer::with_quota_reader(
+            vec![FailoverBackend {
+                label: "messages_api:default-model".to_owned(),
+                backend_slug: "messages_api",
+                model: "default-model".to_owned(),
+                provider: None,
+                summarizer: Arc::new(OverrideBackend { model: None }),
+            }],
+            FixedQuotaReader::new(60),
+            Duration::from_secs(60),
+        );
+        let done_unknown = with_unknown
+            .complete_prompt_with_meta("sys", "prompt")
+            .await
+            .unwrap();
+        assert_eq!(done_unknown.model, None);
     }
 }

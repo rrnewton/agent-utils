@@ -9929,7 +9929,9 @@ const { apply: applyClientConfig, applySummarizerWarning, renderPushDelivery } =
   syncModeSelector: () => documentsSelector.sync(),
 });
 summariesHealthRef = (event) => {
-  applySummarizerWarning(event && event.overall !== "ok" ? String(event.headline || "") : "");
+  applySummarizerWarning(
+    event && (event.overall !== "ok" || event.headline) ? String(event.headline || "") : "",
+  );
 };
 
 
