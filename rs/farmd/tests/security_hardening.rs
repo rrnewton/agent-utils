@@ -583,6 +583,111 @@ fn high1_wire_authenticates_header_before_reading_or_parsing_body() {
 }
 
 #[test]
+fn approved_worker_can_upload_a_native_sized_artifact_over_http() {
+    let tmp = TempDir::new("large-worker-upload");
+    let (_srv, wire, http, key) = start_server(&tmp.0, &tmp.0);
+    let mint = |id: &str, role: &str| {
+        let out = Command::new(bin())
+            .args(["token", "mint", "--state"])
+            .arg(&tmp.0)
+            .args(["--id", id, "--role", role])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let submitter = mint("submitter", "submitter");
+    let approved = mint("build-worker", "worker");
+    let other = mint("other-worker", "worker");
+    let grant = tmp.0.join("https-upload-workers.json");
+    let set_grant = |token: &str| {
+        std::fs::write(
+            &grant,
+            json!({"build-worker": farmd::sha256_hex(token.as_bytes())}).to_string(),
+        )
+        .unwrap();
+    };
+    let reject_before_body = |token: Option<&str>, content_len: usize, status| {
+        let mut stream = TcpStream::connect(&http).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /farm-api/v1/wire HTTP/1.1\r\nHost: {http}\r\n"
+        )
+        .unwrap();
+        if let Some(token) = token {
+            write!(stream, "Authorization: Bearer {token}\r\n").unwrap();
+        }
+        write!(stream, "Content-Length: {content_len}\r\n\r\n").unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        assert!(line.starts_with(&format!("HTTP/1.1 {status} ")), "{line}");
+    };
+    let artifact = vec![0x9b; 40_987_255];
+    let large_len = artifact.len().div_ceil(3) * 4;
+    reject_before_body(None, large_len, 401);
+    reject_before_body(Some(&approved), large_len, 413);
+    set_grant(&other);
+    reject_before_body(Some(&approved), large_len, 413);
+    set_grant(&approved);
+    reject_before_body(Some(&other), large_len, 413);
+    reject_before_body(Some(&submitter), large_len, 413);
+    reject_before_body(Some(&approved), 96 << 20, 413);
+    let (status, _) = http_post_json(
+        &http,
+        "/farm-api/v1/wire",
+        &json!({"verb": "ping", "body": {"padding": "x".repeat(4 << 20)}}),
+        &[("Authorization", &format!("Bearer {approved}"))],
+    );
+    assert_eq!(status, 413);
+
+    let ad = json!({"ad": {"labels": [], "profiles": [{"name": "check", "classes": ["ci"]}],
+        "allowed_submitters": [], "slots": 1, "cpus": 1, "memory_bytes": 1024, "disk_bytes": 1024,
+        "free_cpus": 1, "free_memory_bytes": 1024, "free_disk_bytes": 1024,
+        "running": 0, "vetoed": false, "can_claim": true}});
+    farmd::request(&wire, &key, Some(&approved), "claim", ad.clone(), &[]).unwrap();
+    let job = farmd::request(
+        &wire,
+        &key,
+        Some(&submitter),
+        "submit",
+        json!({"idempotency_key": "large-artifact", "label": "large-artifact",
+            "class": "ci", "profile": "check", "input": {"kind": "none"},
+            "resources": {"cpus": 1, "memory_bytes": 0, "disk_bytes": 0, "exclusive": false},
+            "requirements": [], "timeout_secs": 120, "max_attempts": 1,
+            "outputs": ["outputs.tar.zst"]}),
+        &[],
+    )
+    .unwrap()
+    .0;
+    let claim = farmd::request(&wire, &key, Some(&approved), "claim", ad, &[])
+        .unwrap()
+        .0;
+    assert_eq!(claim["job"]["id"], job["job"]["id"]);
+    let (result, _) = farmd::request(
+        &format!("http://{http}/farm-api/v1"),
+        &key,
+        Some(&approved),
+        "upload",
+        json!({"job_id": job["job"]["id"], "generation": claim["generation"],
+            "path": "outputs.tar.zst"}),
+        &artifact,
+    )
+    .unwrap();
+    let sha = farmd::sha256_hex(&artifact);
+    assert_eq!(
+        result["job"]["artifacts"][0],
+        json!({"path": "outputs.tar.zst", "sha256": sha, "bytes": artifact.len()})
+    );
+    assert_eq!(
+        farmd::sha256_hex(&std::fs::read(tmp.0.join("blobs").join(&sha)).unwrap()),
+        sha
+    );
+}
+
+#[test]
 fn shared_address_workers_do_not_exhaust_the_unanswered_challenge_limit() {
     let tmp = TempDir::new("worker-challenge");
     let (_srv, _, addr, _) = start_server(&tmp.0, &tmp.0);

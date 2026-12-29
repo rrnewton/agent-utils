@@ -54,3 +54,23 @@ and gaps.
 ~/.local/share/farmd/bundle-demo.sh ~/.local/bin/farmd "$(mktemp -d)"
 ~/.local/share/farmd/container-demo.sh ~/.local/bin/farmd "$(mktemp -d)" name@sha256:DIGEST
 ```
+
+## Large HTTPS artifacts
+
+The ordinary HTTP wire limit for a worker is 4 MiB including the JSON
+envelope. For workers that upload native build archives, the server operator
+can publish `https-upload-workers.json` in the private server state directory.
+This is a JSON object mapping an approved worker ID to the `sha256` field of
+its current worker token record. Use an atomic rename and owner-only
+permissions. The file takes SHA-256 digests, never bearer token values.
+
+An approved credential can send an `upload` up to the server's artifact cap
+and at most 64 MiB of raw artifact bytes. Base64 adds about one third to the
+body length. The lease, output declaration, storage quota, and two-request
+large-body concurrency limit still apply. A missing or invalid grant uses the
+ordinary limit. Remove the entry to withdraw access, and replace its digest
+if a new credential has been approved for that worker.
+
+Before accepting native jobs through a public HTTPS endpoint, verify a
+native-sized upload through the actual proxy route and compare the stored
+artifact hash with the source.
