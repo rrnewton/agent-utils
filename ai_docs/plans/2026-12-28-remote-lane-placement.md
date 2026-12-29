@@ -1,11 +1,14 @@
 # remote-lane-placement: a cloud lane carries the local disk contract (slot, lease, census, teardown)
 
-Status: design, revision 8, after six cold reviews and two sibling answers. The
-first build is a fake backend, compiled only into tests, with no provisioning, no
-credential, no dispatch and no network. Issue: #3484 remote-lane-placement. The
-interfaces this note shares with the admission, outputs and census designs
-(#3485, #3486, #3487) are proposals awaiting those owners and say so where they
-appear.
+Status: design, revision 9, after six cold reviews and two sibling answers, and one
+change the outputs owner's own cold review forced on revision 8: an export id covers
+**one attempt** and is then spent, so a retry is a new id (section 8; the old text
+reused one id per incarnation). The first build is a fake backend, compiled only into
+tests, with no provisioning, no credential, no dispatch and no network. Issue: #3484
+remote-lane-placement. The interfaces this note shares with the admission, outputs and
+census designs (#3485, #3486, #3487) are proposals awaiting those owners and say so
+where they appear; #3486 exported-output-channel's cold-review fix (minibeads
+`47ed3e4`) now settles the attempt rule below.
 
 Scope, stated once: this is the **disk half** of the local `--slot` contract: a
 bounded, declared, leased, counted, torn-down working area. A local `--slot` is
@@ -533,23 +536,27 @@ Time in code comes from an injected clock. No test sleeps or reads wall time.
 The reaper runs the teardown (section 5). In order:
 
 1. **Quiesce** (section 4): freeze the lane cgroup, verify every holder is inside it.
-2. **Export.** One synchronous export-then-verify call to the exported-outputs channel.
-   This interface is a **proposal awaiting its owner**:
+2. **Export.** One synchronous export-then-verify call to the exported-outputs channel
+   **per attempt** (revision 9). The shape below is still our proposal, but the attempt
+   rule is the channel owner's contract, not ours to bend:
 
    ```text
    export_and_verify(ExportRequest {
-       operation_id,      // stable per incarnation: there is one export per incarnation
+       operation_id,      // ONE ATTEMPT: export:<incarnation>:<n>, n counted from 1 (see "One id per attempt")
        lane, owner,       // owner identity that survives the machine
-       slot_root, commit, // the commit the lane produced, read after quiesce
-       rescue: Required,  // present, or proven empty (below)
-       deadline,          // per attempt: attempt start + export budget; not part of the frame below
+       slot_root, commit, // the commit the lane produced, read after quiesce, read again for each attempt
+       rescue: Required,  // present, or proven empty (below); each attempt carries its own
+       deadline,          // per attempt: attempt start + export budget
    }) -> ExportAnswer
    enum ExportAnswer {
        Exported { objects: [{ name, sha256, destination, expiry }], left_behind: [..] },
-       Refused  { reason: Option<request-level>, objects: [{ name, reason }] },  // request-level: operation-frame-mismatch, slot-root-missing, rescue-missing
+       Refused  { reason: Option<request-level>, objects: [{ name, reason }] },  // request-level: export-operation-spent, slot-root-missing, rescue-missing (the owner names more, e.g. rescue-bundle-malformed; any request-level reason we do not know is a Refused: the slot stays and the next fire tries a fresh id)
        Partial  { exported: [..], remaining: [{ name, reason }] },
    }
-   status(operation_id) -> ExportAnswer   // what the channel holds, for reconciliation
+   // The same call can also come back as an ERROR rather than an answer: the owner's general
+   // spent-operation error, for a reused id carrying a different payload or another assignment.
+   status(operation_id) -> ExportAnswer   // what the channel holds under that ONE id, for reconciliation;
+                                          // an id it never saw reads as refused with nothing held, not as an error
    ```
 
    The channel collects declared outputs only. **The rescue** is a declared output the
@@ -565,20 +572,68 @@ The reaper runs the teardown (section 5). In order:
    storage), never to a public remote, and is charged against a separate salvage quota, not
    the evidence bound, so a lane that filled its evidence quota cannot lose commits to
    arithmetic. Other undeclared bytes stay behind, named with sizes in `left_behind`, and die
-   with the slot. A crash mid-export leaves an incomplete receipt, and the retry reuses
-   `operation_id`, so no object lands twice. The id is **framed**: the channel binds it to the
-   lane, owner, slot root and commit of its first request and refuses a different request under
-   the same id (the request-level reason `operation-frame-mismatch` on `Refused`), even when the first attempt landed nothing, and leaves the stored request and `status(operation_id)` untouched, so the coordinator's reconciliation after `gone` still describes the original request. The
-   deadline and the rescue content are not part of the frame, so a retry can always supply the
-   bundle or the proof of an empty rescue that the earlier attempt lacked. Teardown happens once per incarnation,
-   so the id needs no lease revision, and a renewal cannot straddle a retry: renewals are refused once
-   teardown has begun.
+   with the slot. Teardown happens once per incarnation, so an id needs no lease revision,
+   and a renewal cannot straddle a retry: renewals are refused once teardown has begun.
+
+   **One id per attempt (revision 9).** Revision 8 reused one id for every retry and relied on
+   the channel resuming from its journal. The channel's owner found that wrong: after a refusal
+   the slot is kept and the lane's files can change (a bundle appears, a handoff is rewritten),
+   a destination can vanish, and a proof ages, so answering a second call from the first call's
+   journal printed `exported` over bytes nobody had re-read. The contract is now that an id
+   covers one attempt, whatever that attempt answered and even if it never returned (no outcome
+   event lets the channel tell a crash from a partial). A reused id with the same request answers
+   the request-level `export-operation-spent` and collects nothing; a reused id carrying a
+   different payload or another assignment fails earlier, as the owner's general spent-operation
+   error. The channel no longer has an `operation-frame-mismatch` answer, and this design drops
+   it. What follows for us:
+
+   - **The id.** `export:<incarnation>:<n>`, `n` the attempt, counted from 1. The channel takes an
+     opaque id of at most 512 bytes with no control characters, so the incarnation id keeps the
+     whole under that; a test pins the longest incarnation id this design allows.
+   - **Written before it is called.** The reaper opens attempt `n` in the node row's `export`
+     section (state `in_flight`) and only then calls. A row write that fails sends nothing
+     (`RowWriteFailed`), the intent-first rule of section 6. The reaper never calls the channel
+     twice under one id. If it dies mid-call, or the call returns nothing, the attempt stays
+     `in_doubt` for good, and the next fire opens `n + 1`.
+   - **Every retry is a new attempt.** Each fire that finds the export not `Exported` (refused,
+     partial, or an in-doubt attempt) reads the slot again: the commit after quiesce, the
+     rescue (a bundle that passes `git bundle verify`, or a proof of an empty rescue captured
+     inside that attempt's own window), and the declared outputs. Content addressing in the
+     channel keeps the same bytes from landing twice, so a fresh id costs a re-read, not a
+     second copy. A staged bundle may be presented again only after its digest and the commit
+     read for the new attempt both match; otherwise it is rebuilt.
+   - **A spent answer is not an answer.** If a call comes back `export-operation-spent`, our
+     counter was behind the channel (a restored node row, say). The reaper records the attempt
+     as `spent`, leaves `export.state` as it was, sets `n` past every id it has seen, and tries
+     again at once with the new id, at most three calls in one fire (the next fire carries on). The owner's general spent-operation error
+     is handled the same way and also names an `ExportIdCollision` in the report, since it means
+     another writer is using our id space, which the incarnation prefix should rule out; two
+     collisions in a row raise one ask. Neither counts as the export refusing anything.
+   - **The row stays bounded.** Attempts grow with every fire for as long as the node lives, so
+     the row keeps `n` and the detail of the last eight attempts, and older attempts are the
+     range `1..n-8`, which is enough because an id is derived from `n`. After the horizon `H`
+     the reaper starts at most one attempt per `policy.stranded_retry` (default one hour), so a
+     stranded export on a long-lived node does not grow `n` by hundreds a day.
 
    There is no `Lost` answer: a synchronous call on a vanished node returns nothing. When the
-   platform later reports the reservation gone, the coordinator calls `status(operation_id)`
-   and records in `export_reconciliation` what the channel actually holds (all of it,
-   some, or nothing). That row field is coordinator-written; the node's `export` section stays
-   the node's.
+   platform later reports the reservation gone, the coordinator reads `status` for **every**
+   attempt id and records in `export_reconciliation` what the channel actually holds (all of
+   it, some, or nothing). Landed bytes can sit under any attempt's id, and the channel
+   attributes an object to one operation even when a later attempt re-exported the same bytes,
+   so no single id describes the export. The reading is the union over the ids, by hash:
+   `all` when the union covers every declared output and the rescue, which is exact;
+   `some` or `nothing` otherwise, and those two are floors, because an attempt the coordinator
+   cannot name is invisible to it. It names the ids it can: `1..n` from the last node row it
+   read back, then a forward probe past `n` for attempts the node made after that
+   observation, which stops after four consecutive ids that read as nothing held (an attempt
+   written ahead of a crash and never called leaves a one-id gap, so the probe has to step
+   over gaps). An id the channel never saw reads as refused with nothing held, which is
+   indistinguishable from an attempt that was refused outright, so the probe's limit is a
+   count, not a proof. The row records how far it read (`ids_read`, `probed_to`), so a
+   `nothing` says "nothing under ids 1..N". That row field is coordinator-written; the node's
+   `export` section stays the node's. A channel call that lists every operation it framed for
+   an incarnation would replace the probe; that is a request to the owner, not something
+   this design assumes.
 3. **Delete,** only on `Exported`: first kill what is left in the frozen lane cgroup, because a frozen
    process keeps its descriptors and a process holding a deleted file keeps its bytes; then the lane roots (slot, including an adopted checkout, state,
    cache, outputs, eden) with bytes before and after. The contract directory and the node row are exempt: they survive until the node is gone.
@@ -587,13 +642,14 @@ The reaper runs the teardown (section 5). In order:
 5. **Halt**, by the coordinator, only after the row says the export finished. **Confirm
    gone**, a separate later check.
 
-`Refused` and `Partial` keep the slot and the row standing, and the reaper retries every fire
-until the horizon `H`. Only when `H` arrives with the answer still not `Exported` does the
+`Refused` and `Partial` keep the slot and the row standing, and the reaper retries every fire,
+each retry a fresh attempt id, until the horizon `H`. Only when `H` arrives with the answer still not `Exported` does the
 export become `stranded`, and the reaper does not delete even then: the platform may release
 the node at any time after `G`, so deleting early buys nothing and destroys the only copy of
 whatever was not exported. Bytes keep counting until `confirm_gone`, and the named objects are
 the loss report. This matches the admission design's rule that expiry is not deletion. The
-reaper keeps retrying after `H` while the node lives; the label changes once, at `H`.
+reaper keeps retrying after `H` while the node lives, at the slower `policy.stranded_retry`
+cadence; the label changes once, at `H`.
 
 ### Confirmed gone, and doubt
 
@@ -659,10 +715,14 @@ unknown key may live is an opaque `extensions` object.
                  begun_at, swept, refused },   // begun_at, swept and refused are node-written
   reservation: { state: held | gone | unknown, last_inspect, doubt_since },   // the platform's answer
   node:        { reachable: yes | no | unknown, last_seen },                 // the node's answer
-  export:      { state: none | exported | refused | partial | stranded, operation_id,
+  export:      { state: none | exported | refused | partial | stranded,
+                 n,                                                       // the highest attempt opened; id = export:<incarnation>:<n>
+                 attempts: [{ n, operation_id, started_at,                // the last eight; older ones are the range 1..n-8
+                              answer: in_flight | exported | refused | partial | spent | in_doubt }],
                  receipts: [{ ref, sha256 }], rescue: present | empty | missing,
                  left_behind: [{ path, bytes }], remaining: [{ path, bytes, reason }] },   // node
-  export_reconciliation: { channel_holds: all | some | nothing, at },        // coordinator, after gone
+  export_reconciliation: { channel_holds: all | some | nothing,            // some and nothing are floors (section 8)
+                           ids_read, probed_to, at },                      // coordinator, after gone
   teardown:    { disk: not-started | pending-delete | deleted-unverified | deleted-verified, proof },
 
   lease:    { ours, guaranteed_until, effective, revision,
@@ -742,7 +802,8 @@ zero at reserve or after delete never means free.
   slot and are listed with sizes.
 - **Identity.** `owner` is the exact-key record the admission and outputs designs are agreeing;
   `purpose` lets a refusal name holders in words. The establish operation id doubles as the bundle
-  id across pools; the export operation id is separate. Platform reservation and session ids are
+  id across pools; each export attempt has an id of its own (`export:<incarnation>:<n>`), separate
+  from it. Platform reservation and session ids are
   recorded outright.
 - **Observations are ordered by revision, not by clock.** `node_revision` is monotonic on the node,
   and an observation is accepted only with a revision greater than the stored one, so a skewed clock
@@ -829,7 +890,10 @@ For each case: what counts the bytes, who may retry, what a human sees.
 | `stop` while the node is reachable | the row | the reaper does teardown; `stop` waits `stop_wait` | a typed outcome; the session halts only after export finished |
 | `stop` while the node is unreachable | the row | the node timer acts at `<E>`, the scheduled expiry | `NodeUnreachable`: the session was NOT halted |
 | Session halted after export, node lives on | the row stays live | the reaper deletes anyway | `HaltedDiskPending` |
-| Export refused or partial | the slot stays | the reaper, every fire until `H` | `ExportIncomplete`; at `H` the row goes `stranded` |
+| Export refused or partial | the slot stays | the reaper, every fire until `H`, each time under a fresh attempt id | `ExportIncomplete`; at `H` the row goes `stranded` |
+| Reaper dies between writing an attempt and its call, or mid-call | the row: that attempt stays `in_doubt` | the next fire, under `n + 1`; the id is never called again | `ExportIncomplete`; the attempt list shows the in-doubt id |
+| The channel says the id is spent (our counter was behind) | the row: the attempt is `spent`, the export state unchanged | the same fire, under a fresh id, at most three calls | nothing, unless two collisions in a row raise one ask |
+| Reconciliation after `gone` | the row, plus what the channel holds under every attempt id | the coordinator, once per census pass until read | `channel_holds` with the ids it read; `some` and `nothing` are floors |
 | Clean lane, nothing unpushed | the row | none needed | a receipt with an empty rescue record |
 | Delete unverified, a holder remains | the row stays `deleted-unverified` | the next reaper fire | the path and holder named |
 | Platform says held, node unreachable | the row: `reservation: held`, `node: unreachable` | the census pass each cycle | two answers, two gaps |
@@ -880,7 +944,7 @@ succeed, so faults are not in the meta-test.
 | Boundary | `lane_cannot_write_the_contract_under_other_uid`, `accident_boundary_flags_tamper_against_the_anchor`, `a_full_lane_pool_cannot_block_the_reapers_writes` (the fake bounds the lane pool and shows the node's own writes still land; preallocation itself is not modelled) |
 | Quiesce | `quiesce_freezes_the_lane_cgroup_and_accepts_frozen_holders`, `escaped_writer_blocks_export_and_is_named`, `halt_never_precedes_export`, `unreachable_node_stop_does_not_halt` |
 | Lease | `lease_arithmetic_properties` (`effective <= min(O,G) - M`; phases fit inside `H`), `timeline_matches_the_worked_example` (the only test that may hard-code policy numbers) |
-| Outputs | `export_three_answers`, `retry_may_supply_the_rescue_the_first_attempt_lacked`, `different_request_under_a_used_operation_id_is_refused` (also asserts `status(operation_id)` still answers for the original request), `rescue_object_is_required_or_proven_empty`, `rescue_touches_no_branch`, `clean_lane_exports_an_empty_rescue_record`, `undeclared_bytes_stay_behind`, `partial_export_retries_until_the_horizon_then_strands`, `stranded_outputs_are_not_deleted` |
+| Outputs | `export_three_answers`, `retry_is_a_fresh_attempt_that_carries_its_own_rescue`, `every_retry_uses_a_fresh_operation_id`, `the_attempt_is_written_before_the_call` (a failed row write sends nothing), `a_crash_mid_call_leaves_an_in_doubt_attempt_and_the_next_fire_opens_the_next_n`, `a_reused_id_is_spent_whatever_the_first_attempt_answered` (the fake spends ids as the owner's channel does, including an attempt that never returned), `a_spent_answer_bumps_n_and_retries_without_changing_the_export_state` (at most three calls a fire), `the_general_spent_error_bumps_names_a_collision_and_asks_after_two`, `reconciliation_reads_every_attempt_and_unions_by_hash`, `reconciliation_probes_past_a_one_id_gap_and_stops_after_four_empty_ids`, `a_floor_is_never_reported_as_all`, `the_operation_id_fits_the_owners_bound` (512 bytes, no control characters, for the longest incarnation id), `attempt_detail_is_bounded_to_eight_and_older_ids_derive_from_n`, `stranded_retries_slow_to_the_policy_cadence`, `rescue_object_is_required_or_proven_empty`, `rescue_touches_no_branch`, `clean_lane_exports_an_empty_rescue_record`, `undeclared_bytes_stay_behind`, `partial_export_retries_until_the_horizon_then_strands`, `stranded_outputs_are_not_deleted` |
 | Teardown and stop | `stop_outcomes_are_typed_and_never_claim_release`, `delete_unverified_names_the_holder` |
 | Gone and doubt | `confirm_gone_needs_positive_evidence_at_any_time`, `observation_error_is_unknown`, `platform_held_node_unreachable_has_two_answers`, `doubt_becomes_one_ask`, `gone_is_a_tombstone`, `gone_is_a_tombstone_and_a_loss_report_is_never_pruned` |
 | Census | `reflinked_fake_charges_the_larger_figure`, `released_allocation_counts_zero_and_contract_counts_until_the_row_is_gone`, `contract_counts_until_the_row_is_gone`, `a_gap_never_reads_as_zero`, `intent_row_counts_face_before_any_pool_exists`, `stale_reading_is_a_gap`, `axes_coexist`, `two_occupancies_are_separate`, `unattributed_tree_gets_its_own_row_keyed_without_boot`, `stale_node_revision_is_refused`, `census_row_loads_fail_closed`, `incarnation_isolation`, `reaper_refuses_foreign_incarnation` |
@@ -916,7 +980,12 @@ second lane started the same way needs no new procedure.
   design uses a new name only for a genuinely new condition.
 - **Exported outputs (#3486 exported-output-channel).** The call and `status` in section 8, including the
   required-or-proven-empty rescue charged to a separate salvage quota, and one operation id per
-  incarnation. The quota it charges and the surviving owner identity belong to the ledger owner record.
+  attempt (`export:<incarnation>:<n>`): the owner's contract since its own cold review, not our
+  proposal. The quota it charges and the surviving owner identity belong to the ledger owner record.
+  Two requests stay open with the owner: a call that lists every operation it framed for an
+  incarnation (it would replace the reconciliation's forward probe), and whether the freshness
+  window a proof must sit inside slides with each attempt or stays fixed at the teardown's start,
+  since our retries run after the nominal export window.
 - **Census (#3487 antlir-output-routing and the census it builds on).** The row in section 9, reshaped by
   that owner's review. It keeps antlir's provable, inferred and unattributed meanings and its allocated,
   referenced and exclusive numbers.
@@ -942,7 +1011,11 @@ lane lease, 60 s poll, 15 min sweep, 60 minute minimum and 6 h doubt window are 
 measurement; the owner record's exact keys, the outputs call and the census row wait on their owners; and
 it does not cover containment beyond the lane cgroup, materialized checkouts (vendored trees, mirrors),
 multi-repository lanes or a cap enforced across registries. Under an accident-only contract boundary, I8
-holds for cooperative lanes only.
+holds for cooperative lanes only. One limit follows from one id per export attempt: when a node is lost
+mid-teardown, the coordinator can only name the attempt ids it last read back plus a short forward probe, so
+a `some` or `nothing` reconciliation is a floor. The 60 s poll, 24 h lease and the other numbers above also
+bound how many attempts a lane can make, so `n` (and the one-per-`policy.stranded_retry` cadence after the
+horizon) is as unmeasured as they are.
 
 ## 17. Non-goals
 
