@@ -8,7 +8,9 @@ use super::super::channel::{
     Destination, EmptyRescue, ExportStatusReport, ExportedEntry, OperationsReport, ReceiptStatus,
     RefusedEntry,
 };
-use super::super::export::{Journal, JournalObject, JournalResult, ReceiptRef, Remaining};
+use super::super::export::{
+    ExportSection, Journal, JournalObject, JournalResult, ReceiptRef, Remaining,
+};
 use super::super::reconcile::reconcile;
 use super::*;
 
@@ -23,12 +25,14 @@ fn row(armed: bool) -> Row {
         &[(Category::Slot, GIB)],
         &policy,
         START,
-        request().actor,
-        Journal {
-            destination: "bucket-0".to_owned(),
-            prefix: PREFIX.to_owned(),
-            config_digest: String::new(),
-        },
+        ExportSection::fresh(
+            request().actor,
+            Journal {
+                destination: "bucket-0".to_owned(),
+                prefix: PREFIX.to_owned(),
+                config_digest: String::new(),
+            },
+        ),
     );
     row.arming_started = armed;
     row
@@ -224,7 +228,10 @@ fn an_accepted_empty_rescue_counts_as_held() {
     let reading = read(&row(true), &[copy(2, listing(vec![only_proof]))]);
     assert_eq!(reading.channel_holds, ChannelHolds::Some);
     assert_eq!(reading.rescue, Some(RescueState::Empty));
-    assert_eq!(missing_names(&reading), vec![(Some("handoff".to_owned()), "output-missing".to_owned())]);
+    assert_eq!(
+        missing_names(&reading),
+        vec![(Some("handoff".to_owned()), "output-missing".to_owned())]
+    );
 }
 
 #[test]
@@ -240,7 +247,11 @@ fn an_empty_listing_is_nothing_with_the_declared_outputs_missing_as_never_framed
         ]
     );
     assert_eq!(reading.rescue, Some(RescueState::Missing));
-    assert_eq!(reading.source, Some(ReconSource::Harvested), "an empty listing is a reading, not a gap");
+    assert_eq!(
+        reading.source,
+        Some(ReconSource::Harvested),
+        "an empty listing is a reading, not a gap"
+    );
 }
 
 #[test]
@@ -277,7 +288,11 @@ fn identical_bytes_under_two_names_both_appear_in_objects() {
         None,
     );
     let reading = read(&row(true), &[copy(2, listing(vec![twin]))]);
-    let ids: Vec<_> = reading.objects.iter().map(|o| o.output_id.as_str()).collect();
+    let ids: Vec<_> = reading
+        .objects
+        .iter()
+        .map(|o| o.output_id.as_str())
+        .collect();
     assert_eq!(ids, vec!["handoff", "rescue"]);
 }
 
@@ -335,7 +350,11 @@ fn copies_are_ordered_by_node_revision_never_by_a_clock() {
     };
     let newer = copy(6, listing(vec![good_operation()]));
     let reading = read(&row(true), &[older_but_later_clock, newer]);
-    assert_eq!(reading.journal_as_of, Some(6), "the higher revision wins whatever the clock says");
+    assert_eq!(
+        reading.journal_as_of,
+        Some(6),
+        "the higher revision wins whatever the clock says"
+    );
     assert_eq!(reading.channel_holds, ChannelHolds::All);
 }
 
@@ -352,18 +371,28 @@ fn an_unreadable_listing_with_a_node_error_reads_as_node_error() {
     assert!(reading.ask, "a copy of any kind proves teardown began");
     // It differs from an empty listing (nothing) and from a copy that does not parse.
     let torn = ("journal/inc-1/5.json".to_owned(), "garbage".to_owned());
-    assert_eq!(read(&row(true), &[torn]).source, Some(ReconSource::UnreadableCopy));
+    assert_eq!(
+        read(&row(true), &[torn]).source,
+        Some(ReconSource::UnreadableCopy)
+    );
 }
 
 #[test]
-fn unread_lists_every_output_once_the_bundle_included_a_remaining_entry_wins_and_a_settled_rescue_is_omitted() {
+fn unread_lists_every_output_once_the_bundle_included_a_remaining_entry_wins_and_a_settled_rescue_is_omitted(
+) {
     // (e) nothing known: every declared output, the bundle included, is unjudged.
     let reading = read(&row(true), &[]);
     assert_eq!(
         missing_names(&reading),
         vec![
-            (Some("handoff".to_owned()), "journal-not-harvested".to_owned()),
-            (Some("rescue".to_owned()), "journal-not-harvested".to_owned()),
+            (
+                Some("handoff".to_owned()),
+                "journal-not-harvested".to_owned()
+            ),
+            (
+                Some("rescue".to_owned()),
+                "journal-not-harvested".to_owned()
+            ),
         ]
     );
     // (a) a `remaining` entry the node wrote wins, whatever its code, and is listed nowhere else.
@@ -378,7 +407,10 @@ fn unread_lists_every_output_once_the_bundle_included_a_remaining_entry_wins_and
         missing_names(&reading),
         vec![
             (Some("handoff".to_owned()), "output-missing".to_owned()),
-            (Some("rescue".to_owned()), "journal-not-harvested".to_owned()),
+            (
+                Some("rescue".to_owned()),
+                "journal-not-harvested".to_owned()
+            ),
         ]
     );
     // (b)+(c) a node-reported receipt is an object, not missing; a settled rescue is omitted.
@@ -394,7 +426,10 @@ fn unread_lists_every_output_once_the_bundle_included_a_remaining_entry_wins_and
     let reading = read(&settled, &[]);
     assert!(reading.missing.is_empty());
     assert_eq!(reading.objects.len(), 1);
-    assert!(!reading.objects[0].confirmed, "what the node last reported is not confirmed");
+    assert!(
+        !reading.objects[0].confirmed,
+        "what the node last reported is not confirmed"
+    );
     // (d) the bundle the row said is missing keeps that code.
     let mut lost = row(true);
     lost.export.rescue = Some(RescueState::Missing);
@@ -439,7 +474,10 @@ fn the_ask_precedence_for_an_unread_reading() {
         ..lease_for(&early)
     });
     assert!(!read(&early, &[]).ask);
-    assert!(!read(&row(true), &[]).ask, "no lease and no phase: nothing is known to be due");
+    assert!(
+        !read(&row(true), &[]).ask,
+        "no lease and no phase: nothing is known to be due"
+    );
 }
 
 fn lease_for(_: &Row) -> super::super::lease::Lease {
@@ -457,7 +495,10 @@ fn the_reading_is_final_only_after_the_grace_and_is_then_kept() {
     lab.advance(policy.lane_lease + HOUR);
     lab.p.backend.platform_expires();
     let first = lab.p.census_pass(INC).expect("row");
-    let reading = first.export_reconciliation.clone().expect("a reading at gone");
+    let reading = first
+        .export_reconciliation
+        .clone()
+        .expect("a reading at gone");
     assert!(!reading.finished, "the first reading is inside the grace");
     assert_eq!(reading.channel_holds, ChannelHolds::All);
     // Inside the grace a later pass reads nothing new.
@@ -508,8 +549,14 @@ fn early_disappearance_reconciles_the_channel() {
     assert_eq!(
         missing_names(&reading),
         vec![
-            (Some("handoff".to_owned()), "journal-not-harvested".to_owned()),
-            (Some("rescue".to_owned()), "journal-not-harvested".to_owned()),
+            (
+                Some("handoff".to_owned()),
+                "journal-not-harvested".to_owned()
+            ),
+            (
+                Some("rescue".to_owned()),
+                "journal-not-harvested".to_owned()
+            ),
         ]
     );
     // The platform takes it back right after the export window and its harvest: the copy says
@@ -528,5 +575,9 @@ fn early_disappearance_reconciles_the_channel() {
     let reading = row.export_reconciliation.expect("a reading at gone");
     assert_eq!(reading.channel_holds, ChannelHolds::All);
     assert_eq!(reading.source, Some(ReconSource::Harvested));
-    assert_eq!(reading.rescue, Some(RescueState::Empty), "a clean lane's proof of an empty rescue");
+    assert_eq!(
+        reading.rescue,
+        Some(RescueState::Empty),
+        "a clean lane's proof of an empty rescue"
+    );
 }

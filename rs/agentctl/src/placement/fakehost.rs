@@ -214,12 +214,6 @@ impl FakeHost {
         self.edit(|file| file.bundle_fails = fails);
     }
 
-    /// Mark a declared file as a bundle that does not verify.
-    pub(crate) fn malform(&self, node_path: &str) {
-        let marker = format!("{}.malformed", self.disk(node_path).display());
-        fs::write(marker, "x").expect("writable");
-    }
-
     fn facts_of(&self, path: &Path) -> Option<FileFacts> {
         let bytes = fs::read(path).ok()?;
         let marker = format!("{}.malformed", path.display());
@@ -248,33 +242,6 @@ fn dir_bytes(path: &Path) -> u64 {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn digest_tree(path: &Path) -> String {
-    let mut hasher = Sha256::new();
-    fn walk(path: &Path, hasher: &mut Sha256) {
-        if path.is_file() {
-            hasher.update(
-                path.file_name()
-                    .map(|n| n.as_encoded_bytes())
-                    .unwrap_or_default(),
-            );
-            hasher.update(fs::read(path).unwrap_or_default());
-        } else {
-            let mut entries: Vec<PathBuf> = fs::read_dir(path)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.path())
-                .collect();
-            entries.sort();
-            for entry in entries {
-                walk(&entry, hasher);
-            }
-        }
-    }
-    walk(path, &mut hasher);
-    hex(&hasher.finalize())
 }
 
 impl NodeHost for FakeHost {

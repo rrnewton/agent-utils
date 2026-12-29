@@ -31,12 +31,17 @@ pub(crate) fn lexical(path: &str, absolute: bool) -> Result<Vec<&str>, String> {
         path.strip_prefix('/')
             .ok_or_else(|| format!("{path:?}: not absolute"))?
     } else if path.starts_with('/') {
-        return Err(format!("{path:?}: absolute where a relative path is required"));
+        return Err(format!(
+            "{path:?}: absolute where a relative path is required"
+        ));
     } else {
         path
     };
     let segments: Vec<&str> = body.split('/').collect();
-    if segments.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
         return Err(format!("{path:?}: an empty, `.` or `..` segment"));
     }
     Ok(segments)
@@ -57,8 +62,7 @@ pub(crate) fn check(
     let root = lexical(incarnation_root, true).map_err(|e| format!("incarnation_root {e}"))?;
     let mut parsed: Vec<(Category, &str, Vec<&str>)> = Vec::new();
     for (category, path) in allocations {
-        let segments =
-            lexical(path, true).map_err(|e| format!("{category:?} allocation {e}"))?;
+        let segments = lexical(path, true).map_err(|e| format!("{category:?} allocation {e}"))?;
         parsed.push((*category, path, segments));
     }
     // Pairwise disjoint by whole components: no two equal, none containing another.
@@ -127,11 +131,17 @@ pub(crate) fn check(
         }
     }
     if bundles != 1 {
-        return Err(format!("exactly one rescue-bundle is required, found {bundles}"));
+        return Err(format!(
+            "exactly one rescue-bundle is required, found {bundles}"
+        ));
     }
     match outputs.iter().find(|output| output.output_id == handoff) {
         Some(output) if output.kind == OutputKind::LargeEvidence => {}
-        Some(_) => return Err(format!("handoff {handoff:?} is not a large-evidence output")),
+        Some(_) => {
+            return Err(format!(
+                "handoff {handoff:?} is not a large-evidence output"
+            ))
+        }
         None => return Err(format!("handoff {handoff:?} is not a declared output")),
     }
     Ok(Derived {
@@ -190,17 +200,26 @@ mod tests {
         // Exactly one slot and exactly one outputs allocation.
         let mut two = allocs();
         two.push((Category::Slot, "/inc/second".to_owned()));
-        assert!(judge(&two, &outputs()).unwrap_err().contains("more than one Slot"));
-        let none: Vec<_> = allocs().into_iter().filter(|(c, _)| *c != Category::Outputs).collect();
+        assert!(judge(&two, &outputs())
+            .unwrap_err()
+            .contains("more than one Slot"));
+        let none: Vec<_> = allocs()
+            .into_iter()
+            .filter(|(c, _)| *c != Category::Outputs)
+            .collect();
         assert!(judge(&none, &outputs()).unwrap_err().contains("no Outputs"));
 
         // Not absolute, and not strictly under the root.
         let mut relative = allocs();
         relative[2].1 = "state".to_owned();
-        assert!(judge(&relative, &outputs()).unwrap_err().contains("not absolute"));
+        assert!(judge(&relative, &outputs())
+            .unwrap_err()
+            .contains("not absolute"));
         let mut elsewhere = allocs();
         elsewhere[0].1 = "/elsewhere/checkout".to_owned();
-        assert!(judge(&elsewhere, &outputs()).unwrap_err().contains("strict descendant"));
+        assert!(judge(&elsewhere, &outputs())
+            .unwrap_err()
+            .contains("strict descendant"));
         let mut equal_to_root = allocs();
         equal_to_root[0].1 = "/inc".to_owned();
         assert!(judge(&equal_to_root, &outputs()).is_err());
@@ -228,7 +247,8 @@ mod tests {
     }
 
     #[test]
-    fn the_contract_allocation_is_disjoint_from_every_lane_root_so_no_lane_write_or_delete_reaches_the_credentials() {
+    fn the_contract_allocation_is_disjoint_from_every_lane_root_so_no_lane_write_or_delete_reaches_the_credentials(
+    ) {
         let overlap = |index: usize, path: &str| {
             let mut a = allocs();
             a[index].1 = path.to_owned();
@@ -256,18 +276,46 @@ mod tests {
             change(&mut outs);
             judge(&allocs(), &outs).unwrap_err()
         };
-        assert!(case(&|o| o.push(out("handoff", "outputs/x", OutputKind::LargeEvidence))).contains("duplicate output id"));
-        assert!(case(&|o| o.push(out("x", "outputs/handoff.md", OutputKind::LargeEvidence))).contains("duplicate output path"));
-        assert!(case(&|o| o.push(out("r2", "outputs/r2", OutputKind::RescueBundle))).contains("exactly one rescue-bundle"));
-        assert!(case(&|o| { o.pop(); }).contains("exactly one rescue-bundle"));
-        assert!(case(&|o| o.push(out("t", "outputs/t", OutputKind::CoordinationText))).contains("permits only"));
-        assert!(case(&|o| o.push(out("s", "outputs/s", OutputKind::SmallText))).contains("permits only"));
+        assert!(
+            case(&|o| o.push(out("handoff", "outputs/x", OutputKind::LargeEvidence)))
+                .contains("duplicate output id")
+        );
+        assert!(
+            case(&|o| o.push(out("x", "outputs/handoff.md", OutputKind::LargeEvidence)))
+                .contains("duplicate output path")
+        );
+        assert!(
+            case(&|o| o.push(out("r2", "outputs/r2", OutputKind::RescueBundle)))
+                .contains("exactly one rescue-bundle")
+        );
+        assert!(case(&|o| {
+            o.pop();
+        })
+        .contains("exactly one rescue-bundle"));
+        assert!(
+            case(&|o| o.push(out("t", "outputs/t", OutputKind::CoordinationText)))
+                .contains("permits only")
+        );
+        assert!(
+            case(&|o| o.push(out("s", "outputs/s", OutputKind::SmallText)))
+                .contains("permits only")
+        );
         let mut handoff_is_bundle = outputs();
         handoff_is_bundle.swap(0, 1);
-        assert!(check("/inc", &allocs(), &handoff_is_bundle, "rescue", &actor()).unwrap_err().contains("not a large-evidence"));
-        assert!(check("/inc", &allocs(), &outputs(), "absent", &actor()).unwrap_err().contains("not a declared output"));
+        assert!(
+            check("/inc", &allocs(), &handoff_is_bundle, "rescue", &actor())
+                .unwrap_err()
+                .contains("not a large-evidence")
+        );
+        assert!(check("/inc", &allocs(), &outputs(), "absent", &actor())
+            .unwrap_err()
+            .contains("not a declared output"));
         let mut partial_actor = actor();
         partial_actor.generation_digest.clear();
-        assert!(check("/inc", &allocs(), &outputs(), "handoff", &partial_actor).unwrap_err().contains("actor"));
+        assert!(
+            check("/inc", &allocs(), &outputs(), "handoff", &partial_actor)
+                .unwrap_err()
+                .contains("actor")
+        );
     }
 }

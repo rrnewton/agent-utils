@@ -40,7 +40,9 @@ impl OutputFiles for MemFiles {
         slot_root == ROOT
     }
     fn facts(&self, slot_root: &str, rel: &str) -> Option<FileFacts> {
-        (slot_root == ROOT).then(|| self.0.borrow().get(rel).cloned()).flatten()
+        (slot_root == ROOT)
+            .then(|| self.0.borrow().get(rel).cloned())
+            .flatten()
     }
 }
 
@@ -142,31 +144,51 @@ fn clean_proof(rig: &Rig) -> EmptyRescue {
 }
 
 fn names(receipt: &ExportReceipt) -> Vec<String> {
-    receipt.refused.iter().map(|entry| entry.name.clone()).collect()
+    receipt
+        .refused
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect()
 }
 
 #[test]
 fn export_three_answers() {
     let mut rig = fresh_rig(manifold(true));
-    let first = rig.channel.export(&rig.auth, "a1", &request(&rig, 1)).unwrap();
+    let first = rig
+        .channel
+        .export(&rig.auth, "a1", &request(&rig, 1))
+        .unwrap();
     assert_eq!(first.status, ReceiptStatus::Exported);
     assert!(first.teardown_allowed && first.refused.is_empty());
     assert_eq!(first.exported.len(), 3);
-    assert!(first.exported.iter().all(|entry| entry.destination.off_node()));
+    assert!(first
+        .exported
+        .iter()
+        .all(|entry| entry.destination.off_node()));
 
     let mut partial = fresh_rig(manifold(true));
     partial.files.remove("outputs/handoff.md");
-    let answer = partial.channel.export(&partial.auth, "a1", &request(&partial, 1)).unwrap();
+    let answer = partial
+        .channel
+        .export(&partial.auth, "a1", &request(&partial, 1))
+        .unwrap();
     assert_eq!(answer.status, ReceiptStatus::Partial);
     assert!(!answer.teardown_allowed);
     assert_eq!(names(&answer), ["output-missing"]);
     assert_eq!(answer.refused[0].output_id.as_deref(), Some("handoff"));
 
     let mut refused = fresh_rig(manifold(true));
-    for rel in ["outputs/ev.txt", "outputs/handoff.md", "outputs/rescue.bundle"] {
+    for rel in [
+        "outputs/ev.txt",
+        "outputs/handoff.md",
+        "outputs/rescue.bundle",
+    ] {
         refused.files.remove(rel);
     }
-    let answer = refused.channel.export(&refused.auth, "a1", &request(&refused, 1)).unwrap();
+    let answer = refused
+        .channel
+        .export(&refused.auth, "a1", &request(&refused, 1))
+        .unwrap();
     assert_eq!(answer.status, ReceiptStatus::Refused);
     assert!(answer.exported.is_empty());
     assert!(names(&answer).contains(&"rescue-missing".to_owned()));
@@ -176,22 +198,36 @@ fn export_three_answers() {
 fn a_reused_id_is_spent_whatever_the_first_attempt_answered() {
     let mut rig = fresh_rig(manifold(true));
     rig.files.remove("outputs/handoff.md");
-    let first = rig.channel.export(&rig.auth, "a1", &request(&rig, 1)).unwrap();
+    let first = rig
+        .channel
+        .export(&rig.auth, "a1", &request(&rig, 1))
+        .unwrap();
     assert_eq!(first.status, ReceiptStatus::Partial);
     rig.files.put("outputs/handoff.md", "sha-handoff", 10);
-    let again = rig.channel.export(&rig.auth, "a1", &request(&rig, 1)).unwrap();
+    let again = rig
+        .channel
+        .export(&rig.auth, "a1", &request(&rig, 1))
+        .unwrap();
     assert_eq!(again.status, ReceiptStatus::Refused);
     assert_eq!(names(&again), [SPENT_NAME]);
     assert!(again.exported.is_empty() && !again.teardown_allowed);
     // A fresh id under the same frame exports what is there now.
-    let retry = rig.channel.export(&rig.auth, "a1", &request(&rig, 2)).unwrap();
+    let retry = rig
+        .channel
+        .export(&rig.auth, "a1", &request(&rig, 2))
+        .unwrap();
     assert_eq!(retry.status, ReceiptStatus::Exported);
     let listing = rig.channel.export_operations("a1", "export:inc:").unwrap();
-    assert_eq!(listing.operations.len(), 2, "the spent answer framed nothing");
+    assert_eq!(
+        listing.operations.len(),
+        2,
+        "the spent answer framed nothing"
+    );
 }
 
 #[test]
-fn the_spent_fingerprint_ignores_t0_at_and_deadline_and_covers_commit_owner_expiry_rescue_slot_root_declarations_assignment_actor_and_claim_generation() {
+fn the_spent_fingerprint_ignores_t0_at_and_deadline_and_covers_commit_owner_expiry_rescue_slot_root_declarations_assignment_actor_and_claim_generation(
+) {
     let mut rig = fresh_rig(manifold(true));
     rig.channel.create_assignment("a2", declared()).unwrap();
     let base = request(&rig, 1);
@@ -204,14 +240,27 @@ fn the_spent_fingerprint_ignores_t0_at_and_deadline_and_covers_commit_owner_expi
     let receipt = rig.channel.export(&rig.auth, "a1", &moved).unwrap();
     assert_eq!(names(&receipt), [SPENT_NAME]);
 
-    let changed: Vec<(&str, Box<dyn Fn(&mut ExportRequest)>)> = vec![
+    type Change = Box<dyn Fn(&mut ExportRequest)>;
+    let changed: Vec<(&str, Change)> = vec![
         ("commit", Box::new(|r| r.commit = "other".to_owned())),
-        ("owner record", Box::new(|r| r.owner_record = "someone".to_owned())),
+        (
+            "owner record",
+            Box::new(|r| r.owner_record = "someone".to_owned()),
+        ),
         ("expiry", Box::new(|r| r.expires_at += 1)),
-        ("rescue", Box::new(|r| r.rescue = RescueRequirement::NotRequired)),
+        (
+            "rescue",
+            Box::new(|r| r.rescue = RescueRequirement::NotRequired),
+        ),
         ("slot root", Box::new(|r| r.slot_root = "/other".to_owned())),
-        ("actor digest", Box::new(|r| r.actor.generation_digest = "digest-2".to_owned())),
-        ("claim generation", Box::new(|r| r.expected_claim_generation = Some(3))),
+        (
+            "actor digest",
+            Box::new(|r| r.actor.generation_digest = "digest-2".to_owned()),
+        ),
+        (
+            "claim generation",
+            Box::new(|r| r.expected_claim_generation = Some(3)),
+        ),
     ];
     for (what, change) in changed {
         let mut other = request(&rig, 1);
@@ -224,7 +273,10 @@ fn the_spent_fingerprint_ignores_t0_at_and_deadline_and_covers_commit_owner_expi
     }
     // The same id under another assignment is a different fingerprint.
     let other_assignment = rig.channel.export(&rig.auth, "a2", &request(&rig, 1));
-    assert!(matches!(other_assignment, Err(ChannelError::SpentOperation(_))));
+    assert!(matches!(
+        other_assignment,
+        Err(ChannelError::SpentOperation(_))
+    ));
     // The declarations are part of the frame: changing them changes it.
     let mut shorter = declared();
     shorter.pop();
@@ -234,7 +286,8 @@ fn the_spent_fingerprint_ignores_t0_at_and_deadline_and_covers_commit_owner_expi
 }
 
 #[test]
-fn at_exactly_300_seconds_is_accepted_and_beyond_it_is_refused_with_the_id_unspent_and_absent_from_the_listing() {
+fn at_exactly_300_seconds_is_accepted_and_beyond_it_is_refused_with_the_id_unspent_and_absent_from_the_listing(
+) {
     let mut rig = fresh_rig(manifold(true));
     let mut edge = request(&rig, 1);
     edge.at = rig.clock.now() + AT_BOUND;
@@ -250,16 +303,24 @@ fn at_exactly_300_seconds_is_accepted_and_beyond_it_is_refused_with_the_id_unspe
     assert_eq!(listing.operations.len(), 1);
     // The id is still free: the same attempt with an honest `at` now frames.
     assert_eq!(
-        rig.channel.export(&rig.auth, "a1", &request(&rig, 2)).unwrap().status,
+        rig.channel
+            .export(&rig.auth, "a1", &request(&rig, 2))
+            .unwrap()
+            .status,
         ReceiptStatus::Exported
     );
-    assert_eq!(rig.channel.calls, 2, "a refused bound never reached the door");
+    assert_eq!(
+        rig.channel.calls, 2,
+        "a refused bound never reached the door"
+    );
 }
 
 #[test]
 fn the_clock_check_precedes_the_spent_id_check() {
     let mut rig = fresh_rig(manifold(true));
-    rig.channel.export(&rig.auth, "a1", &request(&rig, 1)).unwrap();
+    rig.channel
+        .export(&rig.auth, "a1", &request(&rig, 1))
+        .unwrap();
     let mut late = request(&rig, 1);
     late.at = rig.clock.now() - AT_BOUND - 5;
     assert_eq!(
@@ -277,11 +338,16 @@ fn the_proof_of_an_empty_rescue_must_sit_inside_the_window() {
         request.empty_rescue = Some(clean_proof(rig));
         request
     };
-    let ok = rig.channel.export(&rig.auth, "a1", &fresh(&rig, 1)).unwrap();
+    let ok = rig
+        .channel
+        .export(&rig.auth, "a1", &fresh(&rig, 1))
+        .unwrap();
     assert_eq!(ok.status, ReceiptStatus::Exported);
     assert!(ok.empty_rescue.is_some());
     assert!(
-        ok.exported.iter().all(|entry| entry.kind != OutputKind::RescueBundle),
+        ok.exported
+            .iter()
+            .all(|entry| entry.kind != OutputKind::RescueBundle),
         "a clean lane has no bundle in either list"
     );
     assert!(ok.refused.is_empty());
@@ -289,12 +355,18 @@ fn the_proof_of_an_empty_rescue_must_sit_inside_the_window() {
     let mut early = fresh(&rig, 2);
     early.empty_rescue.as_mut().unwrap().quiesced_at = early.t0 - 1;
     let answer = rig.channel.export(&rig.auth, "a1", &early).unwrap();
-    assert!(names(&answer).contains(&"rescue-missing".to_owned()), "quiesced before t0");
+    assert!(
+        names(&answer).contains(&"rescue-missing".to_owned()),
+        "quiesced before t0"
+    );
 
     let mut late = fresh(&rig, 3);
     late.empty_rescue.as_mut().unwrap().captured_at = late.at + 1;
     let answer = rig.channel.export(&rig.auth, "a1", &late).unwrap();
-    assert!(names(&answer).contains(&"rescue-missing".to_owned()), "captured after at");
+    assert!(
+        names(&answer).contains(&"rescue-missing".to_owned()),
+        "captured after at"
+    );
 
     let mut past = fresh(&rig, 4);
     past.quiesce_seconds = 0;
@@ -303,12 +375,18 @@ fn the_proof_of_an_empty_rescue_must_sit_inside_the_window() {
     past.empty_rescue.as_mut().unwrap().quiesced_at = past.t0;
     past.empty_rescue.as_mut().unwrap().captured_at = past.t0;
     let answer = rig.channel.export(&rig.auth, "a1", &past).unwrap();
-    assert!(names(&answer).contains(&"rescue-missing".to_owned()), "sent past the deadline");
+    assert!(
+        names(&answer).contains(&"rescue-missing".to_owned()),
+        "sent past the deadline"
+    );
 
     let mut dirty = fresh(&rig, 5);
     dirty.empty_rescue.as_mut().unwrap().stash_entries = 1;
     let answer = rig.channel.export(&rig.auth, "a1", &dirty).unwrap();
-    assert!(names(&answer).contains(&"rescue-missing".to_owned()), "a stash entry is not empty");
+    assert!(
+        names(&answer).contains(&"rescue-missing".to_owned()),
+        "a stash entry is not empty"
+    );
 }
 
 #[test]
@@ -319,7 +397,11 @@ fn a_bundle_past_the_deadline_is_not_refused_by_the_door() {
     late.export_seconds = 0;
     late.t0 = late.at - 600;
     let answer = rig.channel.export(&rig.auth, "a1", &late).unwrap();
-    assert_eq!(answer.status, ReceiptStatus::Exported, "the door checks neither for a present bundle");
+    assert_eq!(
+        answer.status,
+        ReceiptStatus::Exported,
+        "the door checks neither for a present bundle"
+    );
     assert_eq!(answer.deadline, Some(late.t0));
 }
 
@@ -330,23 +412,36 @@ fn a_bundle_that_arrives_wins_over_the_record_and_a_malformed_one_is_named() {
     both.empty_rescue = Some(clean_proof(&rig));
     let answer = rig.channel.export(&rig.auth, "a1", &both).unwrap();
     assert!(answer.empty_rescue.is_none(), "the bundle wins");
-    assert!(answer.exported.iter().any(|entry| entry.kind == OutputKind::RescueBundle));
+    assert!(answer
+        .exported
+        .iter()
+        .any(|entry| entry.kind == OutputKind::RescueBundle));
 
     rig.files.malform("outputs/rescue.bundle");
     rig.files.put("outputs/ev.txt", "sha-ev-2", 100);
-    let answer = rig.channel.export(&rig.auth, "a1", &request(&rig, 2)).unwrap();
+    let answer = rig
+        .channel
+        .export(&rig.auth, "a1", &request(&rig, 2))
+        .unwrap();
     assert_eq!(names(&answer), ["rescue-bundle-malformed"]);
     assert_eq!(answer.status, ReceiptStatus::Partial);
 }
 
 #[test]
-fn an_export_with_neither_a_bundle_nor_a_proof_is_refused_rescue_missing_and_a_missing_root_is_named() {
+fn an_export_with_neither_a_bundle_nor_a_proof_is_refused_rescue_missing_and_a_missing_root_is_named(
+) {
     let mut rig = fresh_rig(manifold(true));
     rig.files.remove("outputs/rescue.bundle");
-    let answer = rig.channel.export(&rig.auth, "a1", &request(&rig, 1)).unwrap();
+    let answer = rig
+        .channel
+        .export(&rig.auth, "a1", &request(&rig, 1))
+        .unwrap();
     assert_eq!(answer.status, ReceiptStatus::Partial);
     assert_eq!(names(&answer), ["rescue-missing"]);
-    assert!(answer.refused[0].output_id.is_none(), "a request-level code carries no output id");
+    assert!(
+        answer.refused[0].output_id.is_none(),
+        "a request-level code carries no output id"
+    );
 
     let mut elsewhere = request(&rig, 2);
     elsewhere.slot_root = "/nowhere".to_owned();
@@ -358,45 +453,79 @@ fn an_export_with_neither_a_bundle_nor_a_proof_is_refused_rescue_missing_and_a_m
 fn the_destination_is_decided_by_kind_and_the_cold_home() {
     // A Manifold home with a client lands cold kinds off the node.
     let mut rig_m = fresh_rig(manifold(true));
-    let answer = rig_m.channel.export(&rig_m.auth, "a1", &request(&rig_m, 1)).unwrap();
-    let stores: Vec<&str> = answer.exported.iter().map(|e| e.destination.store.as_str()).collect();
+    let answer = rig_m
+        .channel
+        .export(&rig_m.auth, "a1", &request(&rig_m, 1))
+        .unwrap();
+    let stores: Vec<&str> = answer
+        .exported
+        .iter()
+        .map(|e| e.destination.store.as_str())
+        .collect();
     assert_eq!(stores, ["manifold", "manifold", "manifold"]);
-    assert!(answer.exported[0].destination.locator.starts_with("bkt/cold/"));
-    assert!(answer.cold_storage.contains("cold"), "the sentence says cold either way");
+    assert!(answer.exported[0]
+        .destination
+        .locator
+        .starts_with("bkt/cold/"));
+    assert!(
+        answer.cold_storage.contains("cold"),
+        "the sentence says cold either way"
+    );
 
     // No bucket: the objects stay on the node, and the sentence still says cold.
     let local = ChannelConfig {
-        cold_home: ColdHome::Local { cold_root: "/cold".to_owned() },
+        cold_home: ColdHome::Local {
+            cold_root: "/cold".to_owned(),
+        },
         manifold_client: false,
     };
     let mut rig_l = fresh_rig(local);
-    let answer = rig_l.channel.export(&rig_l.auth, "a1", &request(&rig_l, 1)).unwrap();
-    assert!(answer.exported.iter().all(|e| e.destination.store == "local-only"));
+    let answer = rig_l
+        .channel
+        .export(&rig_l.auth, "a1", &request(&rig_l, 1))
+        .unwrap();
+    assert!(answer
+        .exported
+        .iter()
+        .all(|e| e.destination.store == "local-only"));
     assert!(answer.exported.iter().all(|e| !e.destination.off_node()));
     assert!(answer.cold_storage.contains("cold"));
 
     // A bucket but no client that lands objects: refused by name.
     let mut rig_n = fresh_rig(manifold(false));
-    let answer = rig_n.channel.export(&rig_n.auth, "a1", &request(&rig_n, 1)).unwrap();
+    let answer = rig_n
+        .channel
+        .export(&rig_n.auth, "a1", &request(&rig_n, 1))
+        .unwrap();
     assert_eq!(answer.status, ReceiptStatus::Refused);
-    assert!(names(&answer).iter().all(|name| name == "manifold-client-refused"));
+    assert!(names(&answer)
+        .iter()
+        .all(|name| name == "manifold-client-refused"));
 
     // An unreachable bucket: a named refusal with no destination.
     let mut rig_u = fresh_rig(manifold(true));
     rig_u.channel.bucket_unreachable = true;
-    let answer = rig_u.channel.export(&rig_u.auth, "a1", &request(&rig_u, 1)).unwrap();
-    assert!(names(&answer).iter().all(|name| name == "destination-unreachable"));
+    let answer = rig_u
+        .channel
+        .export(&rig_u.auth, "a1", &request(&rig_u, 1))
+        .unwrap();
+    assert!(names(&answer)
+        .iter()
+        .all(|name| name == "destination-unreachable"));
 
     // Coordination text goes to the tree, which is on the node.
     let mut rig_c = fresh_rig(manifold(true));
-    rig_c.channel.create_assignment(
-        "text",
-        vec![DeclaredOutput {
-            output_id: "note".to_owned(),
-            path: "outputs/note.md".to_owned(),
-            kind: OutputKind::CoordinationText,
-        }],
-    ).unwrap();
+    rig_c
+        .channel
+        .create_assignment(
+            "text",
+            vec![DeclaredOutput {
+                output_id: "note".to_owned(),
+                path: "outputs/note.md".to_owned(),
+                kind: OutputKind::CoordinationText,
+            }],
+        )
+        .unwrap();
     rig_c.files.put("outputs/note.md", "sha-note", 5);
     let mut note = request(&rig_c, 1);
     note.rescue = RescueRequirement::NotRequired;
@@ -412,8 +541,19 @@ fn the_store_tag_is_read_by_exact_match_and_an_unknown_or_missing_store_fails_cl
         locator: locator.to_owned(),
     };
     assert!(tagged("manifold", "b/p/s").off_node());
-    for store in ["tree", "cold", "local-only", "", "Manifold", "manifold ", "manifold-ish"] {
-        assert!(!tagged(store, "manifold/looks/like/it").off_node(), "store {store:?}");
+    for store in [
+        "tree",
+        "cold",
+        "local-only",
+        "",
+        "Manifold",
+        "manifold ",
+        "manifold-ish",
+    ] {
+        assert!(
+            !tagged(store, "manifold/looks/like/it").off_node(),
+            "store {store:?}"
+        );
     }
     assert_eq!(tagged("tree", "x").label(), "tree:x");
 }
@@ -421,15 +561,26 @@ fn the_store_tag_is_read_by_exact_match_and_an_unknown_or_missing_store_fails_cl
 #[test]
 fn a_deduplicated_object_lands_in_the_current_receipt_and_its_expiry_must_cover_ours() {
     let mut rig = fresh_rig(manifold(true));
-    rig.channel.export(&rig.auth, "a1", &request(&rig, 1)).unwrap();
-    let again = rig.channel.export(&rig.auth, "a1", &request(&rig, 2)).unwrap();
-    assert_eq!(again.status, ReceiptStatus::Exported, "the same bytes land in this receipt too");
+    rig.channel
+        .export(&rig.auth, "a1", &request(&rig, 1))
+        .unwrap();
+    let again = rig
+        .channel
+        .export(&rig.auth, "a1", &request(&rig, 2))
+        .unwrap();
+    assert_eq!(
+        again.status,
+        ReceiptStatus::Exported,
+        "the same bytes land in this receipt too"
+    );
     assert_eq!(again.exported.len(), 3);
     // Bytes already held under a shorter expiry refuse; a recomputed expiry would have done this.
     let mut longer = request(&rig, 3);
     longer.expires_at += 10;
     let answer = rig.channel.export(&rig.auth, "a1", &longer).unwrap();
-    assert!(names(&answer).iter().all(|name| name == "output-expiry-shorter-than-requested"));
+    assert!(names(&answer)
+        .iter()
+        .all(|name| name == "output-expiry-shorter-than-requested"));
     assert_eq!(answer.status, ReceiptStatus::Refused);
 }
 
@@ -439,26 +590,54 @@ fn the_salvage_quota_is_separate_from_the_evidence_bound() {
     let mut seed = StoreSeed::proposal();
     seed.quotas.evidence = 50; // below the evidence file and the handoff
     rig.channel
-        .init_store(seed, vec![("reg".to_owned(), "reaper".to_owned())], &manifold(true).cold_home)
+        .init_store(
+            seed,
+            vec![("reg".to_owned(), "reaper".to_owned())],
+            &manifold(true).cold_home,
+        )
         .unwrap();
-    let answer = rig.channel.export(&rig.auth, "a1", &request(&rig, 1)).unwrap();
+    let answer = rig
+        .channel
+        .export(&rig.auth, "a1", &request(&rig, 1))
+        .unwrap();
     assert_eq!(answer.status, ReceiptStatus::Partial);
-    assert!(answer.exported.iter().any(|e| e.kind == OutputKind::RescueBundle), "the bundle still lands");
+    assert!(
+        answer
+            .exported
+            .iter()
+            .any(|e| e.kind == OutputKind::RescueBundle),
+        "the bundle still lands"
+    );
     assert_eq!(names(&answer), ["quota-exceeded"]);
 }
 
 #[test]
 fn the_listing_is_one_snapshot_in_journal_order_filtered_by_prefix() {
     let mut rig = fresh_rig(manifold(true));
-    rig.channel.export(&rig.auth, "a1", &request(&rig, 1)).unwrap();
-    rig.channel.export(&rig.auth, "a1", &request(&rig, 2)).unwrap();
+    rig.channel
+        .export(&rig.auth, "a1", &request(&rig, 1))
+        .unwrap();
+    rig.channel
+        .export(&rig.auth, "a1", &request(&rig, 2))
+        .unwrap();
     let mut other = request(&rig, 1);
     other.op = "export:inc2:1".to_owned();
     rig.channel.export(&rig.auth, "a1", &other).unwrap();
     let listing = rig.channel.export_operations("a1", "export:inc:").unwrap();
-    let ids: Vec<&str> = listing.operations.iter().map(|op| op.operation_id.as_str()).collect();
-    assert_eq!(ids, ["export:inc:1", "export:inc:2"], "the closing colon keeps inc2 out");
-    assert!(listing.operations.iter().all(|op| op.assignment_id.as_deref() == Some("a1")));
+    let ids: Vec<&str> = listing
+        .operations
+        .iter()
+        .map(|op| op.operation_id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        ["export:inc:1", "export:inc:2"],
+        "the closing colon keeps inc2 out"
+    );
+    assert!(listing
+        .operations
+        .iter()
+        .all(|op| op.assignment_id.as_deref() == Some("a1")));
     assert_eq!(listing.op_prefix, "export:inc:");
     assert!(matches!(
         rig.channel.export_operations("nope", "export:inc:"),
@@ -469,7 +648,10 @@ fn the_listing_is_one_snapshot_in_journal_order_filtered_by_prefix() {
 #[test]
 fn status_rereads_destinations_and_an_unseen_id_reads_refused_with_nothing_held() {
     let mut rig = fresh_rig(manifold(true));
-    let receipt = rig.channel.export(&rig.auth, "a1", &request(&rig, 1)).unwrap();
+    let receipt = rig
+        .channel
+        .export(&rig.auth, "a1", &request(&rig, 1))
+        .unwrap();
     let held = rig.channel.export_status("export:inc:1");
     assert_eq!(held.status, ReceiptStatus::Exported);
     assert!(held.teardown_allowed && held.remaining.is_empty());
@@ -478,20 +660,34 @@ fn status_rereads_destinations_and_an_unseen_id_reads_refused_with_nothing_held(
     let after = rig.channel.export_status("export:inc:1");
     assert_eq!(after.status, ReceiptStatus::Partial);
     assert_eq!(after.exported.len(), 2);
-    assert_eq!(after.remaining[0].output_id.as_deref(), Some(receipt.exported[0].output_id.as_str()));
+    assert_eq!(
+        after.remaining[0].output_id.as_deref(),
+        Some(receipt.exported[0].output_id.as_str())
+    );
     // A transient read failure at listing time only ever under-reports.
     let mut flaky = fresh_rig(manifold(true));
-    let first = flaky.channel.export(&flaky.auth, "a1", &request(&flaky, 1)).unwrap();
-    flaky.channel.unreadable.insert(first.exported[1].destination.locator.clone());
+    let first = flaky
+        .channel
+        .export(&flaky.auth, "a1", &request(&flaky, 1))
+        .unwrap();
+    flaky
+        .channel
+        .unreadable
+        .insert(first.exported[1].destination.locator.clone());
     let report = flaky.channel.export_status("export:inc:1");
     assert_eq!(report.exported.len(), 2);
     assert_eq!(report.remaining.len(), 1);
     flaky.channel.unreadable.clear();
-    assert_eq!(flaky.channel.export_status("export:inc:1").status, ReceiptStatus::Exported);
+    assert_eq!(
+        flaky.channel.export_status("export:inc:1").status,
+        ReceiptStatus::Exported
+    );
 
     let unseen = rig.channel.export_status("export:inc:99");
     assert_eq!(unseen.status, ReceiptStatus::Refused);
-    assert!(unseen.exported.is_empty() && unseen.remaining.is_empty() && unseen.assignment_id.is_none());
+    assert!(
+        unseen.exported.is_empty() && unseen.remaining.is_empty() && unseen.assignment_id.is_none()
+    );
 }
 
 #[test]
@@ -512,7 +708,10 @@ fn the_unknown_assignment_text_is_pinned_as_a_template_matched_with_the_assignme
     assert_eq!(UNKNOWN_AFTER, " in this store;");
     let text = unknown_assignment_text("lane-7");
     assert!(is_unknown_assignment(&text, "lane-7"));
-    assert!(!is_unknown_assignment(&text, "lane-8"), "the id sits between the halves");
+    assert!(
+        !is_unknown_assignment(&text, "lane-8"),
+        "the id sits between the halves"
+    );
     assert!(!is_unknown_assignment("something else entirely", "lane-7"));
     let mut rig = fresh_rig(manifold(true));
     let Err(ChannelError::UnknownAssignment(message)) =
@@ -531,7 +730,9 @@ fn the_unknown_assignment_text_is_pinned_as_a_template_matched_with_the_assignme
 #[test]
 fn an_expired_credential_and_an_unauthorized_actor_are_errors_and_frame_nothing() {
     let mut rig = fresh_rig(manifold(true));
-    let expired = Auth { expires: rig.clock.now() };
+    let expired = Auth {
+        expires: rig.clock.now(),
+    };
     assert_eq!(
         rig.channel.export(&expired, "a1", &request(&rig, 1)),
         Err(ChannelError::Other("credential-expired".to_owned()))
@@ -553,10 +754,19 @@ fn an_expired_credential_and_an_unauthorized_actor_are_errors_and_frame_nothing(
 fn the_door_may_frame_an_operation_and_then_fail() {
     let mut rig = fresh_rig(manifold(true));
     rig.channel.fail_after_framing = Some("store-write-failed".to_owned());
-    assert!(rig.channel.export(&rig.auth, "a1", &request(&rig, 1)).is_err());
-    assert!(rig.channel.framed("export:inc:1"), "the id is spent although no receipt came back");
+    assert!(rig
+        .channel
+        .export(&rig.auth, "a1", &request(&rig, 1))
+        .is_err());
+    assert!(
+        rig.channel.framed("export:inc:1"),
+        "the id is spent although no receipt came back"
+    );
     rig.channel.fail_after_framing = None;
-    let again = rig.channel.export(&rig.auth, "a1", &request(&rig, 1)).unwrap();
+    let again = rig
+        .channel
+        .export(&rig.auth, "a1", &request(&rig, 1))
+        .unwrap();
     assert_eq!(names(&again), [SPENT_NAME]);
 }
 
@@ -564,10 +774,17 @@ fn the_door_may_frame_an_operation_and_then_fail() {
 fn the_store_seed_is_refused_for_another_cold_home_and_the_digest_follows_the_configuration() {
     let config = manifold(true);
     let mut rig = fresh_rig(config.clone());
-    let other = ColdHome::Manifold { bucket: "other".to_owned(), prefix: "cold".to_owned() };
+    let other = ColdHome::Manifold {
+        bucket: "other".to_owned(),
+        prefix: "cold".to_owned(),
+    };
     assert!(rig
         .channel
-        .init_store(StoreSeed::proposal(), vec![("reg".to_owned(), "reaper".to_owned())], &other)
+        .init_store(
+            StoreSeed::proposal(),
+            vec![("reg".to_owned(), "reaper".to_owned())],
+            &other
+        )
         .is_err());
     assert_eq!(config.digest(), manifold(true).digest());
     assert_ne!(config.digest(), manifold(false).digest());
@@ -578,10 +795,20 @@ fn the_store_seed_is_refused_for_another_cold_home_and_the_digest_follows_the_co
 #[test]
 fn the_door_collects_the_declared_outputs_and_the_request_carries_none() {
     let mut rig = fresh_rig(manifold(true));
-    let answer = rig.channel.export(&rig.auth, "a1", &request(&rig, 1)).unwrap();
-    let ids: Vec<&str> = answer.exported.iter().map(|e| e.output_id.as_str()).collect();
+    let answer = rig
+        .channel
+        .export(&rig.auth, "a1", &request(&rig, 1))
+        .unwrap();
+    let ids: Vec<&str> = answer
+        .exported
+        .iter()
+        .map(|e| e.output_id.as_str())
+        .collect();
     assert_eq!(ids, ["evidence", "handoff", "rescue"]);
-    assert!(answer.exported.iter().all(|e| e.owner == "lane-owner" && e.commit == "c0ffee"));
+    assert!(answer
+        .exported
+        .iter()
+        .all(|e| e.owner == "lane-owner" && e.commit == "c0ffee"));
     assert!(answer.exported.iter().all(|e| e.expires_at == 5_000_000));
     assert_eq!(answer.deadline, Some(request(&rig, 1).deadline()));
 }

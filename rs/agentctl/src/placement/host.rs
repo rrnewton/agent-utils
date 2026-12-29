@@ -77,8 +77,12 @@ pub(crate) trait NodeHost {
     ) -> String;
     /// Build the rescue bundle at `bundle_abs` from the checkout, touching no branch, and verify
     /// it. The digest it was built from is `evidence`.
-    fn build_bundle(&mut self, checkout: &str, bundle_abs: &str, evidence: &str)
-        -> Result<(), String>;
+    fn build_bundle(
+        &mut self,
+        checkout: &str,
+        bundle_abs: &str,
+        evidence: &str,
+    ) -> Result<(), String>;
     /// The declared outputs' manifest: size and hash, or `None` when absent.
     fn read_outputs(
         &self,

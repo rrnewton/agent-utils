@@ -350,7 +350,10 @@ mod tests {
                         assert!(timeline.quiesce_end < timeline.export_deadline);
                         assert!(timeline.export_deadline < timeline.delete_end);
                         assert!(timeline.delete_end < timeline.verify_end);
-                        assert!(timeline.verify_end < timeline.harvest_end && timeline.harvest_end < timeline.end);
+                        assert!(
+                            timeline.verify_end < timeline.harvest_end
+                                && timeline.harvest_end < timeline.end
+                        );
                     }
                     Err(reason) => {
                         assert_eq!(reason, Reason::LeaseTooShort);

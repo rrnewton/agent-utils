@@ -20,8 +20,8 @@ pub(crate) mod host;
 pub(crate) mod lease;
 pub(crate) mod nodefiles;
 pub(crate) mod policy;
-pub(crate) mod reconcile;
 pub(crate) mod reaper;
+pub(crate) mod reconcile;
 pub(crate) mod store;
 pub(crate) mod types;
 

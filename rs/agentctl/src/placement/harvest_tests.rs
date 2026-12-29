@@ -2,9 +2,7 @@
 //! node by a create-only credential after each window, so a coordinator that lost the node can
 //! still read what the channel holds. Each test is named for what it proves.
 
-use super::super::export::{
-    HarvestAuth, JournalObject, JournalResult, JournalSink, PutOutcome,
-};
+use super::super::export::{HarvestAuth, JournalObject, JournalResult, JournalSink, PutOutcome};
 use super::super::nodefiles::{save, HarvestCredential, HARVEST_CREDENTIAL};
 use super::*;
 
@@ -64,7 +62,10 @@ fn the_harvest_writes_a_locked_snapshot_under_the_pinned_prefix_after_the_window
     assert_eq!(export.harvest.acked, Some(covers));
     assert_eq!(export.harvest.error, None);
     assert!(export.journal.prefix.starts_with(&policy.journal_prefix));
-    assert!(export.journal.prefix.contains(INC), "the key includes the incarnation");
+    assert!(
+        export.journal.prefix.contains(INC),
+        "the key includes the incarnation"
+    );
     let found = copies(&lab);
     assert_eq!(found.len(), 1);
     let (key, object) = &found[0];
@@ -79,9 +80,7 @@ fn the_harvest_writes_a_locked_snapshot_under_the_pinned_prefix_after_the_window
         .exported
         .iter()
         .all(|entry| entry.destination.off_node()));
-    assert!(harvest_actions(&lab)
-        .iter()
-        .any(|action| *action == Action::HarvestAcked(covers)));
+    assert!(harvest_actions(&lab).contains(&Action::HarvestAcked(covers)));
 }
 
 #[test]
@@ -94,7 +93,11 @@ fn a_failed_harvest_is_retried_every_fire_including_after_torn_down_and_never_ga
     lab.advance(policy.lane_lease + HOUR);
     let node = lab.node();
     assert_eq!(node.sections.export.state, ExportState::Exported);
-    assert_eq!(node.sections.teardown_disk, DiskState::DeletedVerified, "the delete did not wait");
+    assert_eq!(
+        node.sections.teardown_disk,
+        DiskState::DeletedVerified,
+        "the delete did not wait"
+    );
     assert_eq!(
         node.sections.export.harvest.error.as_deref(),
         Some("destination-unreachable")
@@ -104,7 +107,10 @@ fn a_failed_harvest_is_retried_every_fire_including_after_torn_down_and_never_ga
         .iter()
         .filter(|action| matches!(action, Action::HarvestFailed(_)))
         .count();
-    assert!(failures >= 2, "a failed harvest is tried again at the next fire: {failures}");
+    assert!(
+        failures >= 2,
+        "a failed harvest is tried again at the next fire: {failures}"
+    );
     lab.p.backend.journal.set_unreachable(false);
     lab.advance(2 * policy.poll_interval);
     let export = lab.node().sections.export;
@@ -130,7 +136,10 @@ fn the_harvest_put_is_create_if_absent_and_already_exists_counts_as_acknowledged
     lab.p.backend.journal.fail_after_create.set(false);
     lab.advance(2 * policy.poll_interval);
     let export = lab.node().sections.export;
-    assert_eq!(export.harvest.acked, export.harvest.covers, "\"already exists\" is the ack");
+    assert_eq!(
+        export.harvest.acked, export.harvest.covers,
+        "\"already exists\" is the ack"
+    );
     assert_eq!(lab.p.backend.journal.puts(), 1, "nothing was written twice");
     assert_eq!(export.harvest.error, None);
 }
@@ -144,7 +153,10 @@ fn a_lost_acknowledgement_converges_even_after_torn_down() {
     lab.p.backend.journal.fail_after_create.set(true);
     to_teardown(&mut lab);
     lab.advance(policy.poll_interval); // exactly one teardown fire
-    assert_eq!(lab.node().sections.teardown_disk, DiskState::DeletedVerified);
+    assert_eq!(
+        lab.node().sections.teardown_disk,
+        DiskState::DeletedVerified
+    );
     assert_eq!(lab.node().sections.export.harvest.acked, None);
     lab.p.backend.journal.fail_after_create.set(false);
     lab.advance(HOUR);
@@ -186,8 +198,17 @@ fn an_expired_harvest_credential_fails_the_harvest_with_credential_expired_and_r
     let export = lab.node().sections.export;
     assert_eq!(export.harvest.error.as_deref(), Some("credential-expired"));
     assert_eq!(export.harvest.acked, None);
-    assert!(lab.p.backend.journal.refusals().iter().all(|r| r.ends_with("credential-expired")));
-    assert_eq!(lab.node().sections.teardown_disk, DiskState::DeletedVerified);
+    assert!(lab
+        .p
+        .backend
+        .journal
+        .refusals()
+        .iter()
+        .all(|r| r.ends_with("credential-expired")));
+    assert_eq!(
+        lab.node().sections.teardown_disk,
+        DiskState::DeletedVerified
+    );
     // A fresh credential (the coordinator's renewal) lets the next fire acknowledge it.
     stale.expires = lab.p.backend.node_clock.now() + 10 * HOUR;
     save(&mut store, HARVEST_CREDENTIAL, &stale).unwrap();
@@ -210,7 +231,10 @@ fn the_harvest_credential_is_create_only_and_scoped_to_its_own_incarnation_prefi
         prefix: scope.clone(),
     };
     let inside = format!("{scope}7.json");
-    assert_eq!(sink.put_if_absent(&auth, &inside, "{}"), Ok(PutOutcome::Created));
+    assert_eq!(
+        sink.put_if_absent(&auth, &inside, "{}"),
+        Ok(PutOutcome::Created)
+    );
     assert_eq!(
         sink.put_if_absent(&auth, &inside, "{\"other\":1}"),
         Ok(PutOutcome::AlreadyExists),
@@ -225,7 +249,13 @@ fn the_harvest_credential_is_create_only_and_scoped_to_its_own_incarnation_prefi
         sink.put_if_absent(&auth, &outside, "{}"),
         Err("outside-credential-scope".to_owned())
     );
-    assert!(lab.p.backend.journal.refusals().iter().any(|r| r.starts_with(&outside)));
+    assert!(lab
+        .p
+        .backend
+        .journal
+        .refusals()
+        .iter()
+        .any(|r| r.starts_with(&outside)));
 }
 
 #[test]
@@ -238,13 +268,20 @@ fn the_harvest_is_bounded_by_its_own_budget() {
     lab.advance(policy.lane_lease + HOUR);
     let export = lab.node().sections.export;
     assert_eq!(export.harvest.error.as_deref(), Some("harvest-timeout"));
-    assert_eq!(export.harvest.acked, None, "a put that ran over its budget is not an ack");
+    assert_eq!(
+        export.harvest.acked, None,
+        "a put that ran over its budget is not an ack"
+    );
     assert_eq!(lab.p.backend.journal.puts(), 1);
     lab.p.backend.journal.set_takes(0);
     lab.advance(2 * policy.poll_interval);
     let export = lab.node().sections.export;
     assert_eq!(export.harvest.acked, export.harvest.covers);
-    assert_eq!(lab.p.backend.journal.puts(), 1, "the retry found the object and wrote nothing");
+    assert_eq!(
+        lab.p.backend.journal.puts(),
+        1,
+        "the retry found the object and wrote nothing"
+    );
 }
 
 #[test]
@@ -261,5 +298,8 @@ fn an_unknown_assignment_after_seeding_is_harvested_as_a_node_error() {
         panic!("an error object was expected, got {:?}", found[0].1.result);
     };
     assert_eq!(error, "unknown-assignment");
-    assert!(detail.contains("assignment"), "the first line of the channel's text: {detail}");
+    assert!(
+        detail.contains("assignment"),
+        "the first line of the channel's text: {detail}"
+    );
 }

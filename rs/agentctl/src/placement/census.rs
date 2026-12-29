@@ -6,8 +6,8 @@
 //! the coordinator writes its sections, and node-owned sections arrive only through
 //! [`Row::merge_node`], which refuses a stale revision.
 
-use super::lease::Lease;
 use super::export::ExportSection;
+use super::lease::Lease;
 use super::policy::PlacementPolicy;
 use super::types::Secs;
 use serde::{Deserialize, Serialize};
@@ -326,18 +326,6 @@ pub(crate) enum RescueState {
     Missing,
 }
 
-/// A named object with a size, for loss reports.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Sized {
-    /// Where it was.
-    pub(crate) path: String,
-    /// How big.
-    pub(crate) bytes: u64,
-    /// Why it was not exported, for `remaining`.
-    pub(crate) reason: Option<String>,
-}
-
 /// The disk state of teardown, node-owned.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -564,8 +552,7 @@ impl Row {
         requested: &[(Category, u64)],
         policy: &PlacementPolicy,
         now: Secs,
-        actor: super::channel::Actor,
-        journal: super::export::Journal,
+        export: ExportSection,
     ) -> Self {
         Self {
             schema: SCHEMA.to_owned(),
@@ -585,7 +572,7 @@ impl Row {
             delivered_at: None,
             late_ready: false,
             teardown_phase: TeardownPhase::None,
-            export: ExportSection::fresh(actor, journal),
+            export,
             export_reconciliation: None,
             arming_started: false,
             teardown_disk: DiskState::NotStarted,
@@ -626,16 +613,18 @@ impl Row {
             &[],
             policy,
             now,
-            super::channel::Actor {
-                registry: String::new(),
-                lane: String::new(),
-                generation_digest: String::new(),
-            },
-            super::export::Journal {
-                destination: String::new(),
-                prefix: String::new(),
-                config_digest: String::new(),
-            },
+            ExportSection::fresh(
+                super::channel::Actor {
+                    registry: String::new(),
+                    lane: String::new(),
+                    generation_digest: String::new(),
+                },
+                super::export::Journal {
+                    destination: String::new(),
+                    prefix: String::new(),
+                    config_digest: String::new(),
+                },
+            ),
         );
         let mut allocation = Allocation::at_intent(Category::Slot, observed);
         allocation.path = Some(path.to_owned());
@@ -826,7 +815,10 @@ mod tests {
         }
     }
 
-    fn reading(holds: ChannelHolds, missing: Vec<super::super::export::Remaining>) -> Reconciliation {
+    fn reading(
+        holds: ChannelHolds,
+        missing: Vec<super::super::export::Remaining>,
+    ) -> Reconciliation {
         Reconciliation {
             channel_holds: holds,
             source: Some(ReconSource::Harvested),
@@ -854,8 +846,7 @@ mod tests {
             ],
             &PlacementPolicy::proposal(),
             100,
-            actor(),
-            journal(),
+            ExportSection::fresh(actor(), journal()),
         )
     }
 
@@ -1132,13 +1123,11 @@ mod tests {
     #[test]
     fn gone_is_a_tombstone_and_a_loss_report_is_never_pruned() {
         let mut row = row();
-        row.export
-            .remaining
-            .push(super::super::export::Remaining {
-                output_id: Some("evidence".to_owned()),
-                name: "quota-exceeded".to_owned(),
-                detail: "evidence/trace.bin".to_owned(),
-            });
+        row.export.remaining.push(super::super::export::Remaining {
+            output_id: Some("evidence".to_owned()),
+            name: "quota-exceeded".to_owned(),
+            detail: "evidence/trace.bin".to_owned(),
+        });
         row.record_platform(ReservationState::Gone, 500);
         assert!(!row.active());
         assert_eq!(row.tombstoned_at, Some(500));
@@ -1160,6 +1149,9 @@ mod tests {
             detail: "tree:x".to_owned(),
         };
         row.export_reconciliation = Some(reading(ChannelHolds::All, vec![gap]));
-        assert!(!row.prunable(), "a missing entry is a loss report even beside `all`");
+        assert!(
+            !row.prunable(),
+            "a missing entry is a loss report even beside `all`"
+        );
     }
 }

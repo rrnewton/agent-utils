@@ -104,7 +104,10 @@ fn the_attempt_is_written_before_the_requiesce_and_the_call() {
     assert_eq!(export.attempts[0].answer, AttemptAnswer::InFlight);
     assert_eq!(export.attempts[0].quiesced_at, None, "null until W1b");
     assert_eq!(lab.node().sections.teardown_phase, TeardownPhase::Quiescing);
-    assert_eq!(lab.p.backend.channel.calls, 0, "the id never reached the channel");
+    assert_eq!(
+        lab.p.backend.channel.calls, 0,
+        "the id never reached the channel"
+    );
 }
 
 #[test]
@@ -120,7 +123,11 @@ fn a_failed_write_ends_the_tick_before_step_6_and_a_recorded_answer_is_never_per
     assert_eq!(report.blocked, Some(Blocked::RowWriteFailed));
     assert_eq!(lab.p.backend.channel.calls, 1);
     let export = lab.node().sections.export;
-    assert_eq!(export.state, ExportState::None, "Exported was never persisted");
+    assert_eq!(
+        export.state,
+        ExportState::None,
+        "Exported was never persisted"
+    );
     assert_eq!(export.attempts[0].answer, AttemptAnswer::InFlight);
     assert_eq!(lab.node().sections.teardown_phase, TeardownPhase::Exporting);
     assert!(lab.lane_bytes() > 0, "delete never started");
@@ -130,7 +137,10 @@ fn a_failed_write_ends_the_tick_before_step_6_and_a_recorded_answer_is_never_per
     assert_eq!(lab.host().scope_kills(), 1);
     let export = lab.node().sections.export;
     assert_eq!(export.attempts[0].answer, AttemptAnswer::InDoubt);
-    assert_eq!(export.attempts[0].reason.as_ref().unwrap().kind, "reaper-died");
+    assert_eq!(
+        export.attempts[0].reason.as_ref().unwrap().kind,
+        "reaper-died"
+    );
     assert_eq!(export.state, ExportState::Exported);
     assert_eq!(ops(&lab), [operation_id(INC, 1), operation_id(INC, 2)]);
 }
@@ -156,7 +166,8 @@ fn a_crash_at_each_point_between_w1_and_w2_opens_the_next_n() {
 }
 
 #[test]
-fn exported_is_durable_before_delete_starts_and_a_crash_after_it_resumes_delete_without_exporting() {
+fn exported_is_durable_before_delete_starts_and_a_crash_after_it_resumes_delete_without_exporting()
+{
     let mut lab = Lab::new();
     let _ = lab.est();
     lab.lane_works();
@@ -208,7 +219,11 @@ fn a_spent_receipt_allows_a_continuation_inside_the_same_window() {
     assert_eq!(window.closed_as, Some(ClosedAs::Exported));
     assert_eq!(export.asks.spent.windows, 0, "the window closed exported");
     // The continuation re-presents the window's instants: one freeze, one quiesced_at.
-    assert_eq!(lab.host().freezes(), 1, "a continuation does not quiesce again");
+    assert_eq!(
+        lab.host().freezes(),
+        1,
+        "a continuation does not quiesce again"
+    );
     let attempts = &export.attempts;
     assert_eq!(attempts[0].quiesced_at, attempts[1].quiesced_at);
     assert_eq!(attempts[0].evidence, attempts[1].evidence);
@@ -249,7 +264,11 @@ fn a_spent_error_is_recorded_apart_from_a_spent_receipt() {
         ]
     );
     let first = lab.node().sections.export.attempts[0].clone();
-    assert_eq!(first.reason.unwrap().kind, "spent-error", "an anomaly, named");
+    assert_eq!(
+        first.reason.unwrap().kind,
+        "spent-error",
+        "an anomaly, named"
+    );
 }
 
 #[test]
@@ -264,7 +283,10 @@ fn a_spent_window_feeds_the_spent_counter_and_resets_the_refusal_counter() {
     lab.advance(policy.spent_ask_after as i64 * policy.poll_interval);
     let export = lab.node().sections.export;
     assert_eq!(export.asks.spent.windows, policy.spent_ask_after);
-    assert!(export.asks.spent.raised, "one ask after spent_ask_after windows in a row");
+    assert!(
+        export.asks.spent.raised,
+        "one ask after spent_ask_after windows in a row"
+    );
     assert_eq!(
         lab.p
             .backend
@@ -285,7 +307,8 @@ fn a_spent_window_feeds_the_spent_counter_and_resets_the_refusal_counter() {
 }
 
 #[test]
-fn a_clock_bound_refusal_closes_the_attempt_not_called_with_the_id_unspent_and_feeds_the_refusal_counter() {
+fn a_clock_bound_refusal_closes_the_attempt_not_called_with_the_id_unspent_and_feeds_the_refusal_counter(
+) {
     let mut lab = Lab::new();
     let _ = lab.est();
     lab.lane_works();
@@ -300,10 +323,19 @@ fn a_clock_bound_refusal_closes_the_attempt_not_called_with_the_id_unspent_and_f
         .attempts
         .iter()
         .all(|a| a.reason.as_ref().unwrap().kind == "clock-bound"));
-    assert_eq!(lab.p.backend.channel.calls, 0, "the CLI refused before the store was touched");
-    assert!(!lab.p.backend.channel.framed(&operation_id(INC, 1)), "the id is unspent");
+    assert_eq!(
+        lab.p.backend.channel.calls, 0,
+        "the CLI refused before the store was touched"
+    );
+    assert!(
+        !lab.p.backend.channel.framed(&operation_id(INC, 1)),
+        "the id is unspent"
+    );
     assert_eq!(export.asks.refusal.reason.as_deref(), Some("clock"));
-    assert!(export.asks.refusal.raised, "one ask after refusal_ask_after windows");
+    assert!(
+        export.asks.refusal.raised,
+        "one ask after refusal_ask_after windows"
+    );
     // The channel's clock recovers: the next window exports, and the retries had never stopped.
     lab.p.backend.channel.skew = 0;
     lab.advance(2 * policy.poll_interval);
@@ -322,7 +354,10 @@ fn a_wall_clock_step_back_during_capture_breaks_the_chain_and_calls_nothing() {
     lab.advance(lab.policy().poll_interval);
     let export = lab.node().sections.export;
     assert_eq!(export.attempts[0].answer, AttemptAnswer::NotCalled);
-    assert_eq!(export.attempts[0].reason.as_ref().unwrap().kind, "clock-step");
+    assert_eq!(
+        export.attempts[0].reason.as_ref().unwrap().kind,
+        "clock-step"
+    );
     assert_eq!(lab.p.backend.channel.calls, 0);
     assert_eq!(export.window.unwrap().closed_as, Some(ClosedAs::NotCalled));
 }
@@ -339,7 +374,10 @@ fn a_window_with_too_little_left_calls_nothing() {
     lab.advance(policy.poll_interval);
     let export = lab.node().sections.export;
     assert_eq!(export.attempts[0].answer, AttemptAnswer::NotCalled);
-    assert_eq!(export.attempts[0].reason.as_ref().unwrap().kind, "window-spent");
+    assert_eq!(
+        export.attempts[0].reason.as_ref().unwrap().kind,
+        "window-spent"
+    );
     assert_eq!(lab.p.backend.channel.calls, 0);
 }
 
@@ -354,7 +392,11 @@ fn each_window_quiesces_again_and_captures_after_its_own_t0() {
     lab.advance(3 * policy.poll_interval);
     let export = lab.node().sections.export;
     assert!(export.n >= 3);
-    assert_eq!(u64::from(lab.host().freezes()), export.n, "one freeze per window");
+    assert_eq!(
+        u64::from(lab.host().freezes()),
+        export.n,
+        "one freeze per window"
+    );
     for attempt in &export.attempts {
         let (q, c, at) = (
             attempt.quiesced_at.unwrap(),
@@ -369,7 +411,11 @@ fn each_window_quiesces_again_and_captures_after_its_own_t0() {
         );
     }
     let starts: BTreeSet<_> = export.attempts.iter().map(|a| a.window_start).collect();
-    assert_eq!(starts.len(), export.attempts.len(), "each window has its own t0");
+    assert_eq!(
+        starts.len(),
+        export.attempts.len(),
+        "each window has its own t0"
+    );
 }
 
 #[test]
@@ -384,10 +430,20 @@ fn a_hung_call_is_abandoned_at_the_client_timeout_in_doubt_and_the_lock_released
     lab.advance(policy.poll_interval);
     let export = lab.node().sections.export;
     assert_eq!(export.attempts[0].answer, AttemptAnswer::InDoubt);
-    assert_eq!(export.attempts[0].reason.as_ref().unwrap().kind, "client-timeout");
+    assert_eq!(
+        export.attempts[0].reason.as_ref().unwrap().kind,
+        "client-timeout"
+    );
     assert_eq!(export.window.unwrap().closed_as, Some(ClosedAs::InDoubt));
-    assert_eq!(export.state, ExportState::None, "an answer that came back late is not an answer");
-    assert!(lab.p.backend.store().try_lock("a-later-holder"), "the lock was released");
+    assert_eq!(
+        export.state,
+        ExportState::None,
+        "an answer that came back late is not an answer"
+    );
+    assert!(
+        lab.p.backend.store().try_lock("a-later-holder"),
+        "the lock was released"
+    );
 }
 
 #[test]
@@ -431,7 +487,8 @@ fn escaped_writer_in_a_window_closes_the_attempt_not_called_and_names_the_pids()
 }
 
 #[test]
-fn the_stub_handoff_is_written_after_the_freeze_under_the_outputs_allocation_and_never_dirties_the_checkout() {
+fn the_stub_handoff_is_written_after_the_freeze_under_the_outputs_allocation_and_never_dirties_the_checkout(
+) {
     let mut lab = Lab::new();
     let _ = lab.est();
     lab.lane_works();
@@ -441,14 +498,20 @@ fn the_stub_handoff_is_written_after_the_freeze_under_the_outputs_allocation_and
     std::fs::remove_file(lab.host().disk("/work/outputs/handoff.md")).unwrap();
     lab.advance(lab.policy().poll_interval);
     let handoff = lab.host().disk("/work/outputs/handoff.md");
-    assert_eq!(std::fs::read_to_string(handoff).unwrap(), "teardown: expiry");
+    assert_eq!(
+        std::fs::read_to_string(handoff).unwrap(),
+        "teardown: expiry"
+    );
     assert!(lab.host().frozen());
     let request = &lab.p.backend.channel.requests[0].0;
     assert!(
         request.empty_rescue.is_some(),
         "a clean lane still proves an empty rescue: the stub is outside the checkout"
     );
-    assert_eq!(request.slot_root, "/work", "the channel is handed the incarnation root");
+    assert_eq!(
+        request.slot_root, "/work",
+        "the channel is handed the incarnation root"
+    );
 }
 
 #[test]
@@ -461,7 +524,10 @@ fn a_clean_lane_that_wrote_its_own_handoff_still_proves_an_empty_rescue() {
     lab.p.backend.channel.refuse_all = Some("down".to_owned());
     lab.advance(lab.policy().poll_interval);
     let after = std::fs::read(lab.host().disk("/work/outputs/handoff.md")).unwrap();
-    assert_eq!(before, after, "the stub is written only if the file is absent");
+    assert_eq!(
+        before, after,
+        "the stub is written only if the file is absent"
+    );
     assert!(lab.p.backend.channel.requests[0].0.empty_rescue.is_some());
 }
 
@@ -474,10 +540,16 @@ fn a_failed_stub_write_closes_the_attempt_not_called() {
     lab.advance(lab.policy().poll_interval);
     let export = lab.node().sections.export;
     assert_eq!(export.attempts[0].answer, AttemptAnswer::NotCalled);
-    assert_eq!(export.attempts[0].reason.as_ref().unwrap().kind, "stub-write");
+    assert_eq!(
+        export.attempts[0].reason.as_ref().unwrap().kind,
+        "stub-write"
+    );
     assert_eq!(lab.p.backend.channel.calls, 0);
     lab.advance(lab.policy().poll_interval);
-    assert_eq!(lab.node().sections.export.asks.refusal.reason.as_deref(), Some("stub"));
+    assert_eq!(
+        lab.node().sections.export.asks.refusal.reason.as_deref(),
+        Some("stub")
+    );
 }
 
 #[test]
@@ -491,7 +563,11 @@ fn a_staged_bundle_is_presented_again_only_when_the_whole_evidence_digest_matche
     to_just_before_expiry(&mut lab);
     lab.advance(3 * policy.poll_interval);
     assert!(lab.node().sections.export.n >= 3);
-    assert_eq!(lab.host().rescues_made(), 1, "the same digest: the staged bundle is presented again");
+    assert_eq!(
+        lab.host().rescues_made(),
+        1,
+        "the same digest: the staged bundle is presented again"
+    );
     // A stash entry changes the digest: the next window rebuilds.
     lab.host().set_git(
         CHECKOUT,
@@ -520,7 +596,10 @@ fn a_staged_bundle_is_presented_again_only_when_the_whole_evidence_digest_matche
     lab.advance(policy.poll_interval);
     assert_eq!(lab.host().rescues_made(), 3);
     let request = &lab.p.backend.channel.requests[0].0;
-    assert!(request.empty_rescue.is_none(), "a dirty lane sends a bundle, not the record");
+    assert!(
+        request.empty_rescue.is_none(),
+        "a dirty lane sends a bundle, not the record"
+    );
 }
 
 #[test]
@@ -536,14 +615,27 @@ fn the_evidence_excludes_the_rescue_path_and_marks_an_absent_output() {
         path: "outputs/result.txt".to_owned(),
         kind: OutputKind::LargeEvidence,
     });
-    let digest = |outs: &[DeclaredOutput]| host.evidence(CHECKOUT, "/work", outs, "outputs/rescue.bundle");
+    let digest =
+        |outs: &[DeclaredOutput]| host.evidence(CHECKOUT, "/work", outs, "outputs/rescue.bundle");
     let before = digest(&with_result);
     host.write_file("/work/outputs/rescue.bundle", 99);
-    assert_eq!(before, digest(&with_result), "a staged bundle cannot change its own digest");
+    assert_eq!(
+        before,
+        digest(&with_result),
+        "a staged bundle cannot change its own digest"
+    );
     host.write_file("/work/outputs/result.txt", 11);
-    assert_ne!(before, digest(&with_result), "a declared output is part of the evidence");
+    assert_ne!(
+        before,
+        digest(&with_result),
+        "a declared output is part of the evidence"
+    );
     std::fs::remove_file(host.disk("/work/outputs/result.txt")).unwrap();
-    assert_ne!(before, digest(&with_result), "an absent output is marked absent");
+    assert_ne!(
+        before,
+        digest(&with_result),
+        "an absent output is marked absent"
+    );
 }
 
 #[test]
@@ -586,13 +678,19 @@ fn a_missing_declared_output_is_a_partial_that_never_deletes_and_keeps_retrying(
         .remaining
         .iter()
         .any(|r| r.output_id.as_deref() == Some("evidence") && r.name == "output-missing"));
-    assert!(lab.lane_bytes() > 0, "nothing is deleted until the export is whole");
+    assert!(
+        lab.lane_bytes() > 0,
+        "nothing is deleted until the export is whole"
+    );
     assert!(export.n >= 3, "retried every fire, each under a fresh id");
     // The lane writes it late: the next window exports.
     lab.host().write_file("/work/outputs/result.txt", 128);
     lab.advance(2 * policy.poll_interval);
     assert_eq!(lab.node().sections.export.state, ExportState::Exported);
-    assert_eq!(lab.node().sections.teardown_disk, DiskState::DeletedVerified);
+    assert_eq!(
+        lab.node().sections.teardown_disk,
+        DiskState::DeletedVerified
+    );
 }
 
 #[test]
@@ -617,8 +715,14 @@ fn a_destination_on_the_node_is_a_partial_and_never_authorizes_delete() {
         .remaining
         .iter()
         .any(|r| r.name == "destination-on-node" && r.output_id.as_deref() == Some("evidence")));
-    assert!(export.receipts.is_empty(), "an on-node entry is never added to the receipts");
-    assert!(lab.lane_bytes() > 0, "a clean lane with a local-only output never deletes");
+    assert!(
+        export.receipts.is_empty(),
+        "an on-node entry is never added to the receipts"
+    );
+    assert!(
+        lab.lane_bytes() > 0,
+        "a clean lane with a local-only output never deletes"
+    );
 }
 
 #[test]
@@ -631,7 +735,10 @@ fn an_exported_entry_with_a_wrong_hash_is_a_receipt_mismatch_and_not_added() {
     lab.advance(policy.lane_lease - policy.margin() + 2 * policy.poll_interval);
     let export = lab.node().sections.export;
     assert_eq!(export.state, ExportState::Partial);
-    assert!(export.remaining.iter().all(|r| r.name == "receipt-mismatch"));
+    assert!(export
+        .remaining
+        .iter()
+        .all(|r| r.name == "receipt-mismatch"));
     assert!(export.receipts.is_empty());
     assert_eq!(
         export.attempts.last().unwrap().answer,
@@ -670,7 +777,11 @@ fn stranded_outputs_are_not_deleted_and_the_label_changes_once_at_the_horizon() 
     lab.lane_works();
     lab.p.backend.channel.refuse_all = Some("down".to_owned());
     lab.advance(policy.lane_lease - policy.margin() + 3 * policy.poll_interval);
-    assert_eq!(lab.node().sections.export.state, ExportState::Partial, "before the horizon");
+    assert_eq!(
+        lab.node().sections.export.state,
+        ExportState::Partial,
+        "before the horizon"
+    );
     let horizon = lab.lease().horizon();
     let now = lab.p.backend.node_clock.now();
     lab.advance(horizon - now + 2 * policy.poll_interval);
@@ -687,7 +798,10 @@ fn stranded_outputs_are_not_deleted_and_the_label_changes_once_at_the_horizon() 
         1,
         "the label changes once"
     );
-    assert_ne!(lab.node().sections.teardown_disk, DiskState::DeletedVerified);
+    assert_ne!(
+        lab.node().sections.teardown_disk,
+        DiskState::DeletedVerified
+    );
 }
 
 #[test]
@@ -705,13 +819,20 @@ fn stranded_retries_follow_the_cadence_measured_from_the_persisted_window_start(
     // Half a cadence later no window has opened; a fire between windows still writes the row.
     let revision = lab.node().sections.observation.node_revision;
     lab.advance(policy.stranded_retry / 2);
-    assert_eq!(lab.node().sections.export.n, after_horizon, "no window between retries");
+    assert_eq!(
+        lab.node().sections.export.n,
+        after_horizon,
+        "no window between retries"
+    );
     assert!(lab.node().reaper.last_fire > 0);
     assert!(lab.node().sections.observation.node_revision >= revision);
     // A full cadence later one more has opened, and only one per cadence.
     lab.advance(policy.stranded_retry);
     let n = lab.node().sections.export.n;
-    assert!(n > after_horizon && n <= after_horizon + 2, "{after_horizon} -> {n}");
+    assert!(
+        n > after_horizon && n <= after_horizon + 2,
+        "{after_horizon} -> {n}"
+    );
     assert_eq!(lab.node().sections.export.state, ExportState::Stranded);
 }
 
@@ -729,7 +850,10 @@ fn partial_answers_after_stranding_leave_the_label_alone_and_only_exported_repla
     lab.p.backend.channel.refuse_all = None;
     lab.advance(policy.stranded_retry + 2 * policy.poll_interval);
     assert_eq!(lab.node().sections.export.state, ExportState::Exported);
-    assert_eq!(lab.node().sections.teardown_disk, DiskState::DeletedVerified);
+    assert_eq!(
+        lab.node().sections.teardown_disk,
+        DiskState::DeletedVerified
+    );
 }
 
 #[test]
@@ -759,8 +883,14 @@ fn attempt_detail_is_bounded_to_the_policy_number_and_older_ids_derive_from_n() 
     assert_eq!(export.attempts.len(), policy.export_attempt_detail as usize);
     assert_eq!(export.attempts.last().unwrap().n, export.n);
     let oldest = export.attempts[0].n;
-    assert_eq!(oldest, export.n - u64::from(policy.export_attempt_detail) + 1);
-    assert_eq!(operation_id(INC, oldest - 1), format!("export:inc-1:{}", oldest - 1));
+    assert_eq!(
+        oldest,
+        export.n - u64::from(policy.export_attempt_detail) + 1
+    );
+    assert_eq!(
+        operation_id(INC, oldest - 1),
+        format!("export:inc-1:{}", oldest - 1)
+    );
 }
 
 #[test]
@@ -796,7 +926,10 @@ fn rescue_missing_leaves_the_slot_standing_and_is_reported() {
     let export = lab.node().sections.export;
     assert_eq!(export.rescue, Some(RescueState::Missing));
     assert_ne!(export.state, ExportState::Exported);
-    assert!(lab.lane_bytes() > 0, "a lane with no rescue cannot be deleted");
+    assert!(
+        lab.lane_bytes() > 0,
+        "a lane with no rescue cannot be deleted"
+    );
 }
 
 #[test]
@@ -811,5 +944,8 @@ fn rescue_touches_no_branch() {
     lab.advance(lab.policy().poll_interval);
     assert_eq!(lab.host().rescues_made(), 1);
     let after = std::fs::read(lab.host().disk("/work/checkout/.fake-git.json")).unwrap();
-    assert_eq!(before, after, "the checkout's refs and status are untouched");
+    assert_eq!(
+        before, after,
+        "the checkout's refs and status are untouched"
+    );
 }

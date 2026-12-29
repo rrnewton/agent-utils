@@ -350,19 +350,6 @@ pub(crate) trait OutputFiles {
     fn facts(&self, slot_root: &str, rel: &str) -> Option<FileFacts>;
 }
 
-/// No files at all, for tests that never reach a file.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct NoFiles;
-
-impl OutputFiles for NoFiles {
-    fn root_exists(&self, _: &str) -> bool {
-        false
-    }
-    fn facts(&self, _: &str, _: &str) -> Option<FileFacts> {
-        None
-    }
-}
-
 /// The channel's single cold home.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) enum ColdHome {
@@ -449,7 +436,6 @@ struct OpRecord {
 
 struct Held {
     expires_at: Secs,
-    bytes: u64,
 }
 
 /// An in-memory channel with programmable behaviour.
@@ -498,7 +484,11 @@ pub(crate) struct FakeChannel {
 
 impl FakeChannel {
     /// A channel over `files`, reading `clock` as its own.
-    pub(crate) fn new(config: ChannelConfig, files: Box<dyn OutputFiles>, clock: ManualClock) -> Self {
+    pub(crate) fn new(
+        config: ChannelConfig,
+        files: Box<dyn OutputFiles>,
+        clock: ManualClock,
+    ) -> Self {
         Self {
             config,
             files,
@@ -576,7 +566,8 @@ impl FakeChannel {
 
     /// Remove a destination from the cold store, as a prune does.
     pub(crate) fn prune(&mut self, locator: &str) {
-        self.held.retain(|(_, held_locator), _| held_locator != locator);
+        self.held
+            .retain(|(_, held_locator), _| held_locator != locator);
     }
 
     /// Whether `op` was framed.
@@ -656,7 +647,9 @@ impl FakeChannel {
             .collect();
         let mut remaining: Vec<RefusedEntry> = Vec::new();
         for output in &declared {
-            let held = exported.iter().any(|entry| entry.output_id == output.output_id);
+            let held = exported
+                .iter()
+                .any(|entry| entry.output_id == output.output_id);
             let settled_empty =
                 output.kind == OutputKind::RescueBundle && receipt.empty_rescue.is_some();
             if held || settled_empty {
@@ -677,7 +670,10 @@ impl FakeChannel {
                 remaining.push(entry.clone());
             }
         }
-        let status = match (remaining.is_empty(), exported.is_empty() && receipt.empty_rescue.is_none()) {
+        let status = match (
+            remaining.is_empty(),
+            exported.is_empty() && receipt.empty_rescue.is_none(),
+        ) {
             (true, _) => ReceiptStatus::Exported,
             (false, true) => ReceiptStatus::Refused,
             (false, false) => ReceiptStatus::Partial,
@@ -756,10 +752,9 @@ impl OutputsChannel for FakeChannel {
                 assignment_id,
             )));
         };
-        if !lanes
-            .iter()
-            .any(|(registry, lane)| *registry == request.actor.registry && *lane == request.actor.lane)
-        {
+        if !lanes.iter().any(|(registry, lane)| {
+            *registry == request.actor.registry && *lane == request.actor.lane
+        }) {
             return Err(ChannelError::Other("actor-not-authorized".to_owned()));
         }
         let declared = assignment.declared.clone();
@@ -844,7 +839,9 @@ impl OutputsChannel for FakeChannel {
         let operations = self
             .ops
             .iter()
-            .filter(|(id, record)| id.starts_with(op_prefix) && record.assignment_id == assignment_id)
+            .filter(|(id, record)| {
+                id.starts_with(op_prefix) && record.assignment_id == assignment_id
+            })
             .map(|(id, record)| self.report(record, id))
             .collect();
         Ok(OperationsReport {
@@ -948,7 +945,10 @@ impl FakeChannel {
                 held.expires_at
             } else {
                 if self.stop_after.is_some_and(|limit| landed >= limit) {
-                    entry_refusal("channel-stopped", "the channel stopped taking objects".to_owned());
+                    entry_refusal(
+                        "channel-stopped",
+                        "the channel stopped taking objects".to_owned(),
+                    );
                     continue;
                 }
                 let spent = self.charged.get(&output.kind).copied().unwrap_or(0);
@@ -961,7 +961,6 @@ impl FakeChannel {
                     key,
                     Held {
                         expires_at: request.expires_at,
-                        bytes: facts.bytes,
                     },
                 );
                 landed += 1;
@@ -1024,7 +1023,9 @@ impl FakeChannel {
             teardown_allowed: status == ReceiptStatus::Exported,
             exported,
             refused,
-            empty_rescue: accepted_empty.then(|| request.empty_rescue.clone()).flatten(),
+            empty_rescue: accepted_empty
+                .then(|| request.empty_rescue.clone())
+                .flatten(),
             deadline: Some(request.deadline()),
             undeclared: UNDECLARED.to_owned(),
             cold_storage: COLD_SENTENCE.to_owned(),

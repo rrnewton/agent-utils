@@ -5,9 +5,9 @@
 
 use super::census::{ExportState, RescueState};
 use super::channel::{
-    Actor, Auth, ChannelError, Destination, EmptyRescue, ExportReceipt, ExportRequest,
-    FileFacts, OperationsReport, OutputKind, ReceiptStatus, RescueRequirement, SPENT_NAME,
-    is_unknown_assignment,
+    is_unknown_assignment, Actor, Auth, ChannelError, Destination, EmptyRescue, ExportReceipt,
+    ExportRequest, FileFacts, OperationsReport, OutputKind, ReceiptStatus, RescueRequirement,
+    SPENT_NAME,
 };
 use super::clock::{Clock, ManualClock};
 use super::lease::Lease;
@@ -380,22 +380,6 @@ impl FakeJournal {
             .collect()
     }
 
-    /// Replace an object's body, as corruption would.
-    pub(crate) fn corrupt(&self, key: &str, body: &str) {
-        self.inner
-            .borrow_mut()
-            .objects
-            .insert(key.to_owned(), body.to_owned());
-    }
-
-    /// Plant an object as something other than the node's harvest, under no credential.
-    pub(crate) fn plant(&self, key: &str, body: &str) {
-        self.inner
-            .borrow_mut()
-            .objects
-            .insert(key.to_owned(), body.to_owned());
-    }
-
     /// How many puts were accepted.
     pub(crate) fn puts(&self) -> u32 {
         self.inner.borrow().puts
@@ -603,12 +587,15 @@ pub(crate) fn w0(
 
 /// Whether a window is due now: none has opened; or before the horizon, on every fire; or at
 /// and after it, once `stranded_retry` has passed since the last window began.
-pub(crate) fn window_due(row: &NodeRow, now: Secs, lease: &Lease, policy: &PlacementPolicy) -> bool {
+pub(crate) fn window_due(
+    row: &NodeRow,
+    now: Secs,
+    lease: &Lease,
+    policy: &PlacementPolicy,
+) -> bool {
     match row.sections.export.window.as_ref() {
         None => true,
-        Some(window) => {
-            now < lease.horizon() || now - window.start >= policy.stranded_retry
-        }
+        Some(window) => now < lease.horizon() || now - window.start >= policy.stranded_retry,
     }
 }
 
@@ -661,11 +648,7 @@ pub(crate) fn check_receipt(
             continue;
         }
         let id = Some(output.output_id.clone());
-        if receipt
-            .refused
-            .iter()
-            .any(|entry| entry.output_id == id)
-        {
+        if receipt.refused.iter().any(|entry| entry.output_id == id) {
             continue; // the receipt's own entry wins
         }
         let failure = |name: &str, detail: String| Remaining {
@@ -681,10 +664,9 @@ pub(crate) fn check_receipt(
             None => verdict
                 .remaining
                 .push(failure("receipt-missing", "in neither list".to_owned())),
-            Some(entry) if !entry.destination.off_node() => verdict.remaining.push(failure(
-                "destination-on-node",
-                entry.destination.label(),
-            )),
+            Some(entry) if !entry.destination.off_node() => verdict
+                .remaining
+                .push(failure("destination-on-node", entry.destination.label())),
             Some(entry) => {
                 let expected = manifest
                     .get(&output.output_id)
@@ -718,14 +700,6 @@ fn is_spent_receipt(receipt: &ExportReceipt) -> bool {
         && receipt.refused.len() == 1
         && receipt.refused[0].name == SPENT_NAME
         && receipt.refused[0].output_id.is_none()
-}
-
-/// What a window's steps ended in.
-enum Step {
-    /// Go on.
-    Go,
-    /// The attempt closed `not_called` (already recorded); the window ends.
-    Closed,
 }
 
 /// Close the attempt that never reached the channel: W2 with the reason, the window closed in the
@@ -824,7 +798,13 @@ pub(crate) fn run_window(
     // (2) Quiesce, again: every window freezes the lane and verifies its holders.
     if let Err(error) = ctx.host.freeze_lane() {
         report.blocked = Some(Blocked::Unverified(vec![error.clone()]));
-        return close_not_called(ctx, row, n, AttemptReason::with("freeze-failed", &error), report);
+        return close_not_called(
+            ctx,
+            row,
+            n,
+            AttemptReason::with("freeze-failed", &error),
+            report,
+        );
     }
     let lane = ctx.host.lane_pids();
     let escaped: BTreeSet<u32> = roots
@@ -893,8 +873,8 @@ pub(crate) fn run_window(
             });
         }
         Some(_) => {
-            let reusable =
-                row.staged_rescue.as_deref() == Some(evidence.as_str()) && ctx.host.file_exists(&bundle_abs);
+            let reusable = row.staged_rescue.as_deref() == Some(evidence.as_str())
+                && ctx.host.file_exists(&bundle_abs);
             if !reusable {
                 row.staged_rescue = None;
                 if ctx
@@ -917,7 +897,10 @@ pub(crate) fn run_window(
     if let Some(proof) = empty.as_mut() {
         proof.captured_at = captured_at;
     }
-    if over(ctx, policy.quiesce + policy.export - policy.min_export_window) {
+    if over(
+        ctx,
+        policy.quiesce + policy.export - policy.min_export_window,
+    ) {
         return close_not_called(ctx, row, n, AttemptReason::named("step-timeout"), report);
     }
 
@@ -988,9 +971,8 @@ pub(crate) fn run_window(
             .window
             .clone()
             .expect("the window is open");
-        let may_continue = spent
-            && window.calls < policy.export_calls_per_window
-            && window.closed_as.is_none();
+        let may_continue =
+            spent && window.calls < policy.export_calls_per_window && window.closed_as.is_none();
         if !may_continue {
             return Ok(());
         }
@@ -1086,7 +1068,9 @@ fn record_answer(
                 .iter()
                 .any(|entry| entry.name == "rescue-missing");
             let (answer, state) = match (receipt.status, failed) {
-                (ReceiptStatus::Exported, false) => (AttemptAnswer::Exported, ExportState::Exported),
+                (ReceiptStatus::Exported, false) => {
+                    (AttemptAnswer::Exported, ExportState::Exported)
+                }
                 (ReceiptStatus::Exported, true) | (ReceiptStatus::Partial, _) => {
                     (AttemptAnswer::Partial, ExportState::Partial)
                 }
@@ -1117,13 +1101,11 @@ fn record_answer(
                     export.undeclared = Some(receipt.undeclared.clone());
                     row.sections.teardown_phase = super::census::TeardownPhase::Deleting;
                 }
-                ExportState::Partial if answer == AttemptAnswer::Partial
-                    && receipt.status == ReceiptStatus::Exported =>
+                ExportState::Partial
+                    if answer == AttemptAnswer::Partial
+                        && receipt.status == ReceiptStatus::Exported =>
                 {
-                    export.remaining = verdict
-                        .remaining
-                        .into_iter()
-                        .collect();
+                    export.remaining = verdict.remaining.into_iter().collect();
                     if verdict.bundle_passed {
                         export.rescue = Some(RescueState::Present);
                     } else if receipt.empty_rescue.is_some() {
@@ -1189,10 +1171,10 @@ pub(crate) fn harvest(
     let policy = ctx.policy;
     let started = ctx.mono.now();
     let taken_at = ctx.clock.now();
-    let result = match ctx
-        .channel
-        .export_operations(&declaration.assignment_id, &op_prefix(&declaration.incarnation))
-    {
+    let result = match ctx.channel.export_operations(
+        &declaration.assignment_id,
+        &op_prefix(&declaration.incarnation),
+    ) {
         Ok(listing) => JournalResult::Listing(listing),
         Err(ChannelError::UnknownAssignment(text))
             if is_unknown_assignment(&text, &declaration.assignment_id) =>

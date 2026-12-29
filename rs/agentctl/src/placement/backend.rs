@@ -3,8 +3,8 @@
 //! only through `request` and `observe_node`.
 
 use super::census::{Allocation, NodeSections, Owner, ReservationState};
-use super::lease::{Expiry, ExpiryKind, Lease};
 use super::channel::{Actor, ChannelConfig, ColdHome, DeclaredOutput, StoreSeed};
+use super::lease::{Expiry, ExpiryKind, Lease};
 use super::nodefiles::{Credential, Declaration, HarvestCredential, InboxRequest, Manifest};
 use super::types::{Refusal, Secs};
 

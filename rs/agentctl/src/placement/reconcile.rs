@@ -3,9 +3,7 @@
 //! `swept` and the node's `refused` flag are node-written and a disconnected coordinator is the
 //! case the harvest exists for, so this reads only what the coordinator can actually know.
 
-use super::census::{
-    ChannelHolds, ReconObject, ReconSource, Reconciliation, RescueState, Row,
-};
+use super::census::{ChannelHolds, ReconObject, ReconSource, Reconciliation, RescueState, Row};
 use super::channel::{DeclaredOutput, ExportStatusReport, OutputKind, ReceiptStatus};
 use super::export::{JournalObject, JournalResult, Remaining};
 use super::policy::PlacementPolicy;
@@ -178,7 +176,12 @@ fn node_reported(row: &Row, declared: &[DeclaredOutput]) -> (Vec<ReconObject>, V
         let id = Some(output.output_id.clone());
         let bundle = output.kind == OutputKind::RescueBundle;
         // (a) an entry in the node row's `remaining`, whatever its code, listed nowhere else.
-        if let Some(entry) = row.export.remaining.iter().find(|entry| entry.output_id == id) {
+        if let Some(entry) = row
+            .export
+            .remaining
+            .iter()
+            .find(|entry| entry.output_id == id)
+        {
             missing.push(entry.clone());
             continue;
         }

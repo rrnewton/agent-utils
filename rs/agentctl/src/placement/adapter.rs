@@ -4,11 +4,11 @@
 //! disable exactly one and a meta-test can prove each scenario fails for the reason it names.
 //! What a backend does that the adapter can only handle is a fault, programmed in the fake.
 
+use super::backend::StoreSetup;
 use super::backend::{
     Backend, Capabilities, CheckoutFacts, Contract, ContractPool, DeliveryPlan, EgressPlan, Fence,
     Input, InputKind, InputOutcome, Node, PlacementRequest, Reservation, ReserveRequest,
 };
-use super::backend::StoreSetup;
 use super::census::{
     AllocState, Allocation, Backing, BackingClass, Category, DiskState, Establish, ExportState,
     Identity, Measured, Reachable, RescueState, ReservationState, Row, TeardownPhase,
@@ -17,12 +17,12 @@ use super::channel::{ChannelConfig, ColdHome};
 use super::export::Journal;
 use super::geometry;
 use super::lease::{ExpiryKind, Lease};
-use super::reconcile::reconcile;
 use super::nodefiles::{
     contract_digest_of, Credential, Declaration, HarvestCredential, InboxRequest, Manifest,
     ManifestEntry,
 };
 use super::policy::PlacementPolicy;
+use super::reconcile::reconcile;
 use super::types::{Reason, Refusal, Secs, Step};
 use std::collections::BTreeMap;
 use std::fs;
@@ -257,10 +257,7 @@ pub(crate) fn incarnation_root_of(checkout_root: &str) -> String {
 
 /// Every allocation's path, decided from the request alone so preflight can judge the geometry
 /// before anything exists.
-fn plan_paths(
-    request: &PlacementRequest,
-    policy: &PlacementPolicy,
-) -> Vec<(Category, String)> {
+fn plan_paths(request: &PlacementRequest, policy: &PlacementPolicy) -> Vec<(Category, String)> {
     let checkout = policy
         .envspecs
         .get(&request.envspec)
@@ -447,8 +444,7 @@ impl<B: Backend> Placement<B> {
             &requested,
             &self.policy,
             now,
-            request.actor.clone(),
-            journal,
+            super::export::ExportSection::fresh(request.actor.clone(), journal),
         );
         self.rows
             .write(&row)

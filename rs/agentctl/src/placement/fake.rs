@@ -255,7 +255,8 @@ impl FakeBackend {
             },
             manifold_client: true,
         };
-        let mut channel = FakeChannel::new(config.clone(), Box::new(host.clone()), node_clock.clone());
+        let mut channel =
+            FakeChannel::new(config.clone(), Box::new(host.clone()), node_clock.clone());
         channel.clocks = vec![coord.clone(), node_clock.clone(), mono.clone()];
         let journal = FakeJournal::new(node_clock.clone());
         journal.spend_on_put(vec![coord.clone(), node_clock.clone(), mono.clone()], 0);
@@ -840,7 +841,9 @@ impl Backend for FakeBackend {
 
     fn journal_copies(&self, prefix: &str) -> Result<Vec<(String, String)>, Unreadable> {
         if *self.journal.unreachable.borrow() {
-            return Err(Unreadable("the journal destination does not answer".to_owned()));
+            return Err(Unreadable(
+                "the journal destination does not answer".to_owned(),
+            ));
         }
         Ok(self.journal.read_prefix(prefix))
     }
@@ -892,7 +895,13 @@ impl FakeBackend {
                 setup.coordinator_lanes.clone(),
                 &setup.cold_home,
             )
-            .map_err(|error| Refusal::new(step, Reason::NodeWriteFailed, format!("store-init-refused: {error}")))?;
+            .map_err(|error| {
+                Refusal::new(
+                    step,
+                    Reason::NodeWriteFailed,
+                    format!("store-init-refused: {error}"),
+                )
+            })?;
         let mut outputs = setup.outputs.clone();
         if self.faults.store_drops_output {
             outputs.pop();

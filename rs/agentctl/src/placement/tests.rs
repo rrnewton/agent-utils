@@ -7,8 +7,8 @@ use super::backend::{
     PlacementRequest,
 };
 use super::census::{
-    AllocState, BackingClass, Category, DiskState, Establish, ExportState, Owner,
-    Reachable, RescueState, ReservationState, Row, TeardownPhase,
+    AllocState, BackingClass, Category, DiskState, Establish, ExportState, Owner, Reachable,
+    RescueState, ReservationState, Row, TeardownPhase,
 };
 use super::channel::{Actor, DeclaredOutput, OutputKind};
 use super::clock::Clock;
@@ -2454,12 +2454,14 @@ fn incarnation_isolation() {
         &[(Category::Slot, GIB)],
         &policy,
         START,
-        request().actor,
-        super::export::Journal {
-            destination: String::new(),
-            prefix: String::new(),
-            config_digest: String::new(),
-        },
+        super::export::ExportSection::fresh(
+            request().actor,
+            super::export::Journal {
+                destination: String::new(),
+                prefix: String::new(),
+                config_digest: String::new(),
+            },
+        ),
     );
     lab.p.rows.write(&other).unwrap();
     let before = lab.p.rows.load("inc-2").unwrap();
