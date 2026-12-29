@@ -4881,6 +4881,90 @@ def _act_failed_send_and_draft(driver: Driver) -> None:
     driver.settle(300)
 
 
+# `#3507 uncertain-send-blocks-later`. The uncertain send and the one that went after it, written
+# to be read in the picture.
+UNCERTAIN_SEND_TEXT = "the release job is rerunning; I will watch the arm64 shard from here"
+AFTER_UNCERTAIN_TEXT = "the cache is warm again, so the next build should be quick"
+AFTER_UNCERTAIN_ID = "8800000000000000357"
+
+
+def _act_uncertain_send_later_goes(driver: Driver) -> None:
+    """`#3507 uncertain-send-blocks-later`: a may-have-posted row, with the message written
+    after it already sent above it rather than queued behind it.
+
+    The reply route is this state's one faked surface, beside one word of the real client
+    configuration, so the throwaway server the profiles share collects nothing. The channel's
+    service doesn't honour a post's key upstream, as Slack doesn't — where it does, a lost
+    answer rightly retries on its own and never turns uncertain. A gateway then answers the
+    first post, the outcome route has no record of it and names no boot — the real server would
+    prove it never received a post this state kept from it, and the page would rightly send it
+    again — and the second post is answered as posted. Both sends go through the real composer.
+    """
+    from urllib.parse import unquote, urlsplit
+
+    def config(route: Route) -> None:
+        body = cast(object, route.fetch().json())
+        if not isinstance(body, dict):
+            route.fulfill(status=502, content_type="application/json", body="{}")
+            return
+        body["idempotent_posts_supported"] = False
+        providers = body.get("providers")
+        if isinstance(providers, list):
+            for provider in providers:
+                if isinstance(provider, dict):
+                    provider["idempotent_posts_supported"] = False
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+
+    driver.page.route("**/api/v1/client-config", config)
+    _act_open_channel(driver)
+    posts = {"n": 0}
+
+    def reply(route: Route) -> None:
+        path = urlsplit(route.request.url).path
+        if path.endswith("/reply/outcome"):
+            route.fulfill(status=404, content_type="application/json",
+                          body=json.dumps({"error": "post_unknown",
+                                           "detail": "this server has no record of that post"}))
+            return
+        posts["n"] += 1
+        if posts["n"] == 1:
+            route.fulfill(status=504, content_type="text/html", body="<html>Gateway Timeout</html>")
+            return
+        channel_id = unquote(path.split("/")[-2])
+        posted = {"id": AFTER_UNCERTAIN_ID, "channel_id": channel_id, "author": "ada",
+                  "author_id": "2000000000000000098", "author_is_bot": False,
+                  "timestamp": "2026-11-18T11:59:00Z", "spoken_time": "", "reply_to": None,
+                  "content": AFTER_UNCERTAIN_TEXT}
+        route.fulfill(status=200, content_type="application/json",
+                      body=json.dumps({"posted": posted, "parts": [posted]}))
+
+    driver.page.route("**/api/v1/channels/*/reply*", reply)
+    driver.page.route("**/api/v1/channels/*/reply/outcome*", reply)
+    try:
+        driver.page.fill("#channel-compose-text", UNCERTAIN_SEND_TEXT)
+        driver.click("channel-send")
+        driver.page.wait_for_function(
+            "() => document.querySelector('#outgoing-log > li[data-send-state=\"unconfirmed\"]') !== null",
+            timeout=10_000,
+        )
+        driver.page.fill("#channel-compose-text", AFTER_UNCERTAIN_TEXT)
+        driver.click("channel-send")
+        driver.page.wait_for_function(
+            f"() => !!document.querySelector('#discord-log > li[data-id=\"{AFTER_UNCERTAIN_ID}\"]')",
+            timeout=10_000,
+        )
+    finally:
+        driver.page.unroute("**/api/v1/channels/*/reply*", reply)
+        driver.page.unroute("**/api/v1/channels/*/reply/outcome*", reply)
+        driver.page.unroute("**/api/v1/client-config", config)
+    driver.js(
+        "(() => { const a = document.getElementById('scroll-area'); a.scrollTop = a.scrollHeight; "
+        "if (window.__visible('status-line')) document.getElementById('dismiss-status').click(); "
+        "return true; })()"
+    )
+    driver.settle(300)
+
+
 def _act_send_dismissed(driver: Driver) -> None:
     """`#193 compose-draft-loss`: the refused send dismissed, and the Undo chip that names it."""
     _act_failed_send_and_draft(driver)
@@ -11489,6 +11573,48 @@ SCENES: tuple[Scene, ...] = (
                 "no other message is marked",
                 "[...document.querySelectorAll('#discord-log .draft-marker')]"
                 ".filter((m) => m.getClientRects().length).length === 1",
+            ),
+            (
+                "nothing runs off the side of the screen",
+                "document.scrollingElement.scrollWidth <= innerWidth",
+            ),
+        ),
+    ),
+    Scene(
+        name="49b-uncertain-send-later-goes",
+        what="#3507 a send that may have posted, saying later messages still go out, with the message "
+        "written after it already sent in the list above it and nothing queued",
+        act=_act_uncertain_send_later_goes,
+        profiles=("android-412", "laptop-1280"),
+        expect=(
+            ("the Discord pane is up", "window.__visible('pane-discord')"),
+            (
+                # THE claim: the uncertain row stands for the reader, in words, with the two
+                # actions a send that may have landed offers.
+                "the may-have-posted row is on screen whole, says later messages still go out, "
+                "and offers Retry and Dismiss alone",
+                "(() => { const row = document.querySelector('#outgoing-log > li[data-send-state=\"unconfirmed\"]'); "
+                "if (!row) return false; const r = row.getBoundingClientRect(); "
+                "const area = document.getElementById('scroll-area').getBoundingClientRect(); "
+                "const names = [...row.querySelectorAll('.outgoing-actions button')].map((b) => b.textContent); "
+                "return names.join(',') === 'Retry,Dismiss' "
+                "&& /May have posted\\. Check the thread, then Retry or Dismiss\\. "
+                "Messages you send after it still go out\\./.test(row.textContent) "
+                "&& r.top >= area.top && r.bottom <= area.bottom; })()",
+            ),
+            (
+                "the message written after it stands sent in the list, on screen, and nothing waits",
+                f"(() => {{ const m = document.querySelector('#discord-log > li[data-id=\"{AFTER_UNCERTAIN_ID}\"]'); "
+                "if (!m) return false; const r = m.getBoundingClientRect(); "
+                "const area = document.getElementById('scroll-area').getBoundingClientRect(); "
+                "return /the cache is warm again/.test(m.textContent) "
+                "&& !document.querySelector('#outgoing-log > li[data-send-state=\"queued\"]') "
+                "&& r.bottom > area.top && r.top < area.bottom; })()",
+            ),
+            (
+                "each action is a target a thumb can use",
+                "[...document.querySelectorAll('#outgoing-log .outgoing-actions button')]"
+                ".every((b) => b.getBoundingClientRect().height >= 40)",
             ),
             (
                 "nothing runs off the side of the screen",

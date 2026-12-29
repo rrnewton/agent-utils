@@ -118,3 +118,17 @@ test("`#2869 vibe-talk-sends-not-stuck-offline`: an offline hold and a confirmat
   assert.equal(behind({ at: 4000, offline: true, unsent: false }), "“hello” goes first, and goes again in 3 s.");
   assert.equal(behind({ at: 4000, offline: false, unsent: false, confirmOnly: true }), "“hello” goes first, and asks again in 3 s.");
 });
+
+test("`#3507 uncertain-send-blocks-later`: an uncertain row with nothing armed says later messages still go", () => {
+  const { outgoingStatusWords } = NOTICES;
+  const entry = { id: "a", channel: "c", state: "unconfirmed", text: "hello", parts: [], observedParts: [], detail: "the connection failed" };
+  const words = (held, canRetry = true) => outgoingStatusWords(held, null, undefined, undefined, false, 1000, true, canRetry, "");
+  assert.equal(words({ ...entry, outcomeUnknown: true }),
+    "May have posted. Check the thread, then Retry or Dismiss. Messages you send after it still go out.");
+  assert.equal(words(entry),
+    "Delivery unconfirmed. Retrying cannot post it twice. Messages you send after it still go out. the connection failed");
+  assert.equal(words(entry, false),
+    "Delivery unconfirmed. Check history before retrying to avoid a duplicate. Messages you send after it still go out. the connection failed");
+  // A refused send still holds its queue, so its row makes no such promise.
+  assert.equal(words({ ...entry, state: "failed" }), "Not sent. the connection failed");
+});

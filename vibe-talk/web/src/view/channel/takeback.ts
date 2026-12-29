@@ -25,6 +25,7 @@ export interface TakeBackEntry {
   mayHavePosted?: boolean;
   retriesUsed?: number;
   confirmAsks?: number;
+  confirmUnsettled?: number;
   confirmOwn?: boolean;
   parts: readonly { readonly id: string }[];
   observedParts: readonly string[];
@@ -38,6 +39,7 @@ export interface DismissalHold {
   /** Held to ask again, never to post again (`#2869`), with its ask count and chain. */
   confirmOnly?: boolean;
   confirmAsks?: number;
+  confirmUnsettled?: number;
   confirmOwn?: boolean;
   identity: unknown;
   retriesUsed: number;
@@ -257,7 +259,8 @@ export function createSendTakeBack<Column = unknown>(deps: SendTakeBackDependenc
     // itself is not: Put back after a reload, or from Settings later, leaves it to Retry.
     const waiting = deps.retryOf(id);
     const hold: DismissalHold | null = waiting ? { at: waiting.at, offline: waiting.offline, unsent: waiting.unsent,
-      confirmOnly: waiting.confirmOnly, confirmAsks: entry.confirmAsks || 0, confirmOwn: entry.confirmOwn,
+      confirmOnly: waiting.confirmOnly, confirmAsks: entry.confirmAsks || 0,
+      confirmUnsettled: entry.confirmUnsettled || 0, confirmOwn: entry.confirmOwn,
       identity: waiting.identity, retriesUsed: entry.retriesUsed || 0 } : null;
     deps.drop(id);
     deps.undo.offer({ id, hold, at: deps.nextUndoAt() });
@@ -299,6 +302,7 @@ export function createSendTakeBack<Column = unknown>(deps: SendTakeBackDependenc
       if (hold && hold.identity === deps.identity()) {
         entry.retriesUsed = hold.retriesUsed;
         entry.confirmAsks = hold.confirmAsks;
+        entry.confirmUnsettled = hold.confirmUnsettled;
         entry.confirmOwn = hold.confirmOwn;
         // The hold keeps the nature it was armed with (`#2730`): its own timer fires it whatever
         // the connection is then observed to be, so no `online` event is waited for.

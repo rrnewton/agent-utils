@@ -24,6 +24,14 @@ const OUTGOING_TIMEOUT_MS = 60000;
 const OUTGOING_OUTCOME_MS = 120000;
 const OUTGOING_OUTCOME_WAIT_S = 20;
 const OUTGOING_PROGRESS_MS = 2000;
+// `#3507 uncertain-send-blocks-later`. How many confirmation asks may fail to settle an accepted
+// post, while the page has observed the server reachable, before the row goes to the reader as
+// may-have-posted and stops holding what is behind it. The asks run on the retry waits (3 s, 6 s,
+// 12 s, then 20 s), so six gives an ordinary slow confirmation about a minute of waits, plus
+// whatever the asks themselves took, before order yields. Asks that never reached the server
+// don't count: nothing behind the send could have gone anywhere then either, and `#2869`'s
+// confirm-on-reconnect must not be spent in a tunnel.
+const OUTGOING_CONFIRM_ASKS = 6;
 
 /** What a composer or reply box asks the outbox to send: the legacy request shape, unchanged. */
 export interface OutgoingRequest {
@@ -86,8 +94,10 @@ export interface DispatchEntry {
   showTimes: boolean;
   detail: string;
   retriesUsed?: number;
-  /** Confirmation asks armed for this send since its last post (`#2869`). */
+  /** Confirmation asks armed for this send since its last post (`#2869`); this count shapes the waits. */
   confirmAsks?: number;
+  /** Confirmation asks since its last post that couldn't settle it while the server was reachable (`#3507`). */
+  confirmUnsettled?: number;
   /** This page's own attempt was accepted by the server (`#2869`): its confirmation asks may settle it. */
   confirmOwn?: boolean;
   /** When automatic retrying of this send began (`#2614`); cleared when it is sent or retried by hand. */
@@ -356,6 +366,10 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     if (!deps.channelWritable(entry.channel)) {
       entry.detail = "This channel is read-only.";
       persistOutgoingMessages();
+      // `#3507 uncertain-send-blocks-later`: the hold this retry cancelled may have been the
+      // only thing holding the queue behind an uncertain send, so what's behind it gets judged
+      // on its own terms rather than standing queued.
+      pumpOutgoing();
       renderOutgoingEverywhere();
       return undefined;
     }
@@ -384,10 +398,32 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
   // a reload keeps it):
   //
   //   * A message goes only when every earlier message to the same destination — the channel, and the
-  //     thread in it or none — has been SENT. One still sending, waiting to retry, waiting for the
-  //     connection, or failed and waiting for the reader holds every later one to that destination,
-  //     whose row says what it is waiting behind and why. When that one is sent the queue drains in
-  //     order; when it is dismissed, or edited back into its box, the next one goes.
+  //     thread in it or none — has been SENT, with the one exception below. One still sending,
+  //     waiting to retry, waiting for the connection, still being confirmed, or failed and waiting
+  //     for the reader holds every later one to that destination, whose row says what it is waiting
+  //     behind and why. When that one is sent the queue drains in order; when it is dismissed, or
+  //     edited back into its box, the next one goes.
+  //   * `#3507 uncertain-send-blocks-later` (owner UI P0 item 175). A send that may already have
+  //     posted, with nothing armed to move it, holds nobody: the may-have-posted row, one a closed
+  //     page left unconfirmed, and the unsent rest of a partial post the server wouldn't call
+  //     resumable. `#2614` left that case holding its own thread, so nothing written after it went
+  //     until the reader adjudicated a row the page itself couldn't, and a reload made it worse,
+  //     since retry holds aren't saved. The boundary is the state the page holds the send in, not
+  //     a proof about the post. A send in `failed` — a permanent refusal among them — keeps its
+  //     place, because holding the queue is what keeps its Retry landing where it was written. A
+  //     post the server positively said wasn't sent can still be passed over once its hold goes
+  //     away without an attempt, through a reload, a changed sign-in or a read-only channel, since
+  //     it stands unconfirmed then and nothing here remembers the proof. That is the right side to
+  //     err on: the page no longer knows, and the row doesn't claim it does. An uncertain send may
+  //     already stand in its place, which is where later messages belong after it. If it hadn't
+  //     landed and the reader retries it once they've gone, it lands after them under its own key —
+  //     the reader's decision when they make it. Nothing re-posts on its own that didn't before.
+  //     A confirmation that never settles reaches the same state rather than holding the lane
+  //     forever (`planConfirmRetry`): after OUTGOING_CONFIRM_ASKS asks that couldn't settle it
+  //     while the server was reachable, the reader gets the may-have-posted row and the queue
+  //     drains. From the reader's seat a row stuck asking piles messages up exactly as one stuck
+  //     on may-have-posted does, whatever its words, and asking posts nothing, so stopping the
+  //     asks can't post anything twice.
   //   * Never two POSTs on the wire to one destination at once, whatever their order — a send put back
   //     from Dismiss waits for the one already going out.
   //   * Other destinations are not held: a thread does not wait for the main channel or another thread.
@@ -398,7 +434,8 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
   //     so it is never placed and holds only its own top-level lane.
   //   * The rest of a post cut in parts, after a 207, goes where the server said the parts after the
   //     first went (`continueIn`, `#263 post-split-per-provider`), so it is in that thread's lane as
-  //     well as its own: a message written later into that thread waits for it too.
+  //     well as its own: a message written later into that thread waits for it too, where an
+  //     automatic remainder is armed for it.
   //   * A message with nothing left to send — a 207 that handed nothing back — can post nothing more,
   //     so it holds nothing up.
   //
@@ -429,10 +466,24 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
   }
 
   /**
+   * Whether `entry` may already have posted and nothing in the page will move it (`#3507
+   * uncertain-send-blocks-later`): unconfirmed, with no automatic hold armed — no re-post, no hold
+   * for the connection, no confirmation ask still to make, and a hold waiting out a hidden page
+   * counts as armed. An unconfirmed send the page is still moving answers false here, which is
+   * what keeps an ordinary transient failure, and a slow confirmation, from breaking the order.
+   * No attempt test is wanted beside those two: an attempt runs as `sending`, turns unconfirmed
+   * only in its own tail, and decides its hold before anything draws a row, so a row drawn there
+   * already tells the truth about the queue behind it.
+   */
+  function uncertainAndIdle(entry: DispatchEntry): boolean {
+    return entry.state === "unconfirmed" && !outgoingRetries.has(entry.id);
+  }
+
+  /**
    * The message `entry` has to wait for before it can go, or null when it can go now: by the rules
-   * above, the first earlier message in one of its lanes not yet sent, an earlier reply in its channel
-   * not yet placed, or a POST in one of its lanes already on the wire. For a reply still to be placed,
-   * only an earlier one not yet placed either: one read places both.
+   * above, the first earlier message in one of its lanes not yet sent and not merely uncertain, an
+   * earlier reply in its channel not yet placed, or a POST in one of its lanes already on the wire.
+   * For a reply still to be placed, only an earlier one not yet placed either: one read places both.
    */
   /** Whether two sends answer the same parent, so an unplaced one may be bound for the other's thread. */
   function sameReplyParent(a: DispatchEntry, b: DispatchEntry): boolean {
@@ -448,6 +499,11 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         continue;
       }
       if (other.channel !== entry.channel || other.state === "sent" || !other.remaining) continue;
+      // `#3507 uncertain-send-blocks-later`: passed over in every lane it posts in, and as an
+      // unplaced reply too, since a reply whose delivery nobody can confirm was posted somewhere
+      // or nowhere and either way nothing here will settle it. What follows keeps its own order:
+      // the first send behind it that the page still moves holds the rest as it always did.
+      if (uncertainAndIdle(other)) continue;
       if (needsPlacing(other)) {
         // `#2614 vibe-talk-send-auto-retry`. An unplaced reply once held its whole channel. It now
         // holds only what may share its destination: sends answering the same parent, sends bound
@@ -804,6 +860,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
           // (`#2869` leg A): nothing was posted, so this attempt simply posts, as a fresh one.
           entry.resolveOnly = null;
           entry.confirmAsks = 0;
+          entry.confirmUnsettled = 0;
           entry.confirmOwn = false;
         } else if (!found) {
           Object.assign(entry, { state: "unconfirmed", detail: entry.resolveOnly.detail });
@@ -825,6 +882,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       } else {
         // A fresh post of this page's: its confirmation asks start their count again (`#2869`).
         entry.confirmAsks = 0;
+        entry.confirmUnsettled = 0;
         entry.confirmOwn = false;
       }
       let payload = payloadFound;
@@ -1015,17 +1073,27 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       entry.confirming = false;
       entry.resolveOnly = null;
       if (confirmAgain && !job.stopped) {
-        planConfirmRetry(entry, startedAt, confirmOffline);
-        entry.retryingSince = entry.retryingSince || startedAt;
-        entry.outcomeUnknown = false;
+        if (planConfirmRetry(entry, startedAt, confirmOffline)) {
+          entry.retryingSince = entry.retryingSince || startedAt;
+          entry.outcomeUnknown = false;
+        } else {
+          // `#3507 uncertain-send-blocks-later`. The confirmation budget is spent, so this is now
+          // the reader's row, in the words a lost answer would have left it in: may-have-posted,
+          // where a post already confirmed in part keeps its own delivery-unconfirmed words for
+          // the rest. The pump that follows this attempt drains what was queued behind it.
+          entry.retryingSince = undefined;
+          if (!(entry.postedCount > 0)) entry.outcomeUnknown = true;
+        }
       } else if (transient && !job.stopped) {
         const armed = planOutgoingRetry(entry, startedAt, proof, retryAfterMs, networkFailure);
         if (armed) {
           entry.retryingSince = entry.retryingSince || startedAt;
           entry.outcomeUnknown = false;
         } else if (proof === "unknown" && !fromPartial && !(entry.postedCount > 0)) {
-          // `#2614`. Unknown never re-posts on its own; only this send's thread waits. A post
-          // already confirmed in part keeps its own words for the rest.
+          // `#2614`. Unknown never re-posts on its own. It doesn't hold its thread either
+          // (`#3507 uncertain-send-blocks-later`): the pump that follows this attempt drains
+          // what was queued behind it. A post already confirmed in part keeps its own words
+          // for the rest.
           entry.outcomeUnknown = true;
           entry.retryingSince = undefined;
         }
@@ -1210,12 +1278,30 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
    * re-post would take, counted from when the attempt that could not confirm it started. Asking
    * posts nothing, so no proof is asked for; the count of asks is its own, so a later re-post's
    * waits are not spent by asking.
+   *
+   * Answers whether a hold was armed. `#3507 uncertain-send-blocks-later` bounds the asks that
+   * couldn't settle the post while the server was reachable — the outcome route answering 5xx,
+   * an ask timing out, or a server still calling the post in flight after a whole ask chain —
+   * because that hold otherwise keeps its destination's queue for as long as the server stays
+   * broken in that one narrow way. Stopping is safe in a way stopping a re-post wouldn't need to
+   * be: the send goes to the reader rather than back on the wire, its key doesn't change, and the
+   * server's own lane still has the accepted post ahead of anything posted after it. A copy the
+   * stream later delivers, or a load's settle ask, can still settle the row, and both need the
+   * hold gone (`settleFromServer`). Offline asks don't spend the budget, so a long tunnel keeps
+   * `#2869`'s confirm-on-reconnect. A send the page is still re-posting keeps no such bound: its
+   * attempts are the thing that will land it, and a destination refusing them transiently would
+   * refuse what stands behind it too.
    */
-  function planConfirmRetry(entry: DispatchEntry, startedAt: number, offline: boolean): void {
+  function planConfirmRetry(entry: DispatchEntry, startedAt: number, offline: boolean): boolean {
+    if (!offline) {
+      entry.confirmUnsettled = (entry.confirmUnsettled || 0) + 1;
+      if (entry.confirmUnsettled >= OUTGOING_CONFIRM_ASKS) return false;
+    }
     const used = entry.confirmAsks || 0;
     entry.confirmAsks = used + 1;
     const at = Math.max(startedAt + outgoingRetryWait(used), now() + OUTGOING_RETRY_FLOOR_MS);
     holdOutgoingMessage(entry, { at, offline, unsent: false, confirmOnly: true });
+    return true;
   }
 
   /**
@@ -1260,6 +1346,9 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       outgoingRetries.delete(id);
       entry.detail = "Sign-in changed before this message was sent again.";
       persistOutgoingMessages();
+      // `#3507 uncertain-send-blocks-later`: dropping the hold may have taken away the only
+      // thing holding the queue, so the queue is judged again here rather than at the next send.
+      pumpOutgoing();
       renderOutgoingEverywhere();
       return;
     }

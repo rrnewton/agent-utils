@@ -497,22 +497,37 @@ unfinished sends without sending them again automatically.
 
 **Messages leave in the order you wrote them** (`#277 send-order`). Messages to the same place — the
 channel, or one thread in it — go one at a time, in the order they were written. While an earlier
-one is still sending, waiting to go again, or not sent, the ones after it wait, and each says what
-it is waiting behind and why ("Waiting to send… “A” goes first, and goes again in 6 s."). When the
-earlier one is sent they follow in order; **Dismiss** or **Edit** on it lets the next one go. A
-message that is waiting can itself be edited or dismissed, but not sent ahead of the one in front of
-it. A thread does not wait for the channel or for another thread, nor one channel for another. A
-reply to a message that came in live, whose thread is not known yet, can still go anywhere in its
+one is still sending, waiting to go again, still being confirmed, or not sent, the ones after it
+wait, and each says what it is waiting behind and why ("Waiting to send… “A” goes first, and goes
+again in 6 s."). When the earlier one is sent they follow in order; **Dismiss** or **Edit** on it
+lets the next one go. A send that may already have posted is the exception
+(`#3507 uncertain-send-blocks-later`): when the app couldn't confirm it and nothing is going to
+try again on its own, the messages after it go out rather than waiting for you to check the thread,
+and its row says so. A confirmation that never settles can't keep the queue for good either. After
+six asks that couldn't settle an accepted post while the server was reachable — the outcome route
+answering errors, say, while everything else works — the row becomes may-have-posted and what's
+behind it drains. Asks that never reached the server don't count towards that, so a long stretch
+offline still confirms on reconnect rather than handing you a row to adjudicate. A send the app
+holds as not sent, a permanent refusal among them, does still hold its queue, because that's what
+keeps its **Retry** landing where you wrote it; the line is the state the app holds the send in,
+so a post once known not to have landed is passed over too once a reload or a changed sign-in
+leaves it merely unconfirmed. The uncertain send still never re-posts by itself. If it hadn't
+landed after all and you retry it once the later messages have gone, it lands after them. A message that is waiting can
+itself be edited or dismissed, but not sent ahead of the one in front of it. A thread does not wait
+for the channel or for another thread, nor one channel for another. A reply to a message that came
+in live, whose thread is not known yet, can still go anywhere in its
 channel, so everything written after it there waits until it has been placed and sent, dismissed or
 edited, even when finding out where it goes failed; a read that failed for a moment is tried again
 on its own. Where the chat service can recognise a repeated request, a send whose answer was lost
 goes again on its own, under the same request id, after 3, 6 and 12 seconds and then every 20
 seconds, six times in all, each wait counted from when the failed try started, so a try a slow
 service took half a minute to fail goes again at once; then it waits for **Retry**. Reopening the
-app keeps the order: a message that was waiting still waits, and goes once the one ahead of it is
-retried, dismissed or edited. The server keeps the same order: it posts to each destination one at a
-time, in the order the posts reached it, the parts of a long post together. A post holds its
-destination until the chat service answers it, even after the app has stopped waiting for it, so a
+app sends nothing on its own and keeps the order: a message that was waiting behind one the app
+holds as not sent still waits, while the next message behind an unconfirmed one waits for a
+**Retry** of its own, with everything after it still behind it. The server keeps the same order: it
+posts to each destination one at a time, in the order the posts reached it, the parts of a long
+post together. A post holds its destination until the chat service answers it, even after the app
+has stopped waiting for it, so a
 retry cannot overtake the attempt it repeats — up to the server's own deadline for one request to
 the chat service (`request_timeout_seconds`, 20 seconds by default). Past that deadline the server
 stops waiting, and the next post can reach a slow bridge that is still working on the first.

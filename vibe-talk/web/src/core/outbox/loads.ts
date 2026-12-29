@@ -96,7 +96,10 @@ function loadOutgoingMessages(): void {
     // a Dismiss or Edit. So does a reply still to be placed that was waiting behind another. One
     // with nothing ahead of it any more is NOT sent on its own: nobody asked this page to send it,
     // so it is left to Retry, as before. In order, so a message restored to the queue holds the ones
-    // written after it.
+    // written after it. `#3507 uncertain-send-blocks-later` puts the ordinary case in that second
+    // arm, since retry holds aren't saved and the head comes back unconfirmed with nothing armed:
+    // the next message waits for a Retry of its own, and what stood behind it still waits behind
+    // it, so one tap drains the rest.
     for (const entry of queued) {
       Object.assign(entry, { state: "sending", phase: "queued", detail: "" });
       if (outgoingBlocker(entry)) {

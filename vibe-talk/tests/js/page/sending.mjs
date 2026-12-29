@@ -12,7 +12,7 @@ import { CHANNEL, CSS, RETRY_FIRST_MS, SEND_UNDO_MS, SLOW_SEND, THREADS_MAIN_STO
   outgoingSpinner, parityData, parityPage, passTime, pickThread, posted, postedWhere, pressHere,
   putBackOf, reReadChannel, reloadWith, reopenedChannel, replyButton, replyInStream, retryWait,
   retryingFirst, rowOf, savedOutgoing, sendBehind, sendChannel, sentOk, serviceOf, settleSend, showDiscord,
-  shownIds, signIn, sourceConstant, sseMessage, sseUpdate, test, threadBadge, threadData, threadedService,
+  optionalSourceConstant, shownIds, signIn, sourceConstant, sseMessage, sseUpdate, test, threadBadge, threadData, threadedService,
   unpackedRow } from "./fixture.mjs";
 
 const RETRY_FLOOR_MS = sourceConstant("OUTGOING_RETRY_FLOOR_MS");
@@ -160,9 +160,11 @@ for (const where of ["at the foot", "mid-list"]) {
 //
 // `#277 send-order`. The owner: "I write A then B but B lands first." A's POST failed, A went to
 // wait for its automatic retry, and B — queued behind A only while A's POST was on the wire — went
-// at once; A's retry landed after it. These hold B behind A for as long as A is not sent, through
-// its retries, a reload, and a refusal, and let it go when A lands, or is dismissed or edited back
-// into its box. Every text here is invented.
+// at once; A's retry landed after it. These hold B behind A while the page will still move A, and
+// behind a refusal, and let it go when A lands, or is dismissed or edited back into its box. A
+// send that may already have posted is the exception (`#3507 uncertain-send-blocks-later`, owner
+// UI P0 item 175): nothing in the page will move it, so it holds nobody. Every text here is
+// invented.
 
 /** A bridge's own word that a send failed, answered at once: the owner's failure. */
 const BRIDGE_FAILED = 'Example Chat returned HTTP 502: {"message":"Example Chat message send failed"}';
@@ -239,11 +241,16 @@ test("`#277 send-order`: three behind one that keeps failing wait in the order w
   assert.equal(outgoingRows(page).length, 0);
 });
 
-test("`#277 send-order`: a reload keeps a message waiting behind the one before it, and it goes once that one is retried", async () => {
+test("`#3507 uncertain-send-blocks-later`: a reload sends nothing on its own, and the queue behind an unconfirmed head drains on one Retry of its own", async () => {
+  // `#277 send-order` kept B queued behind A across the reload, to go once A was retried. A's
+  // retry hold isn't saved, though, so A comes back unconfirmed with nothing armed: the one
+  // state that no longer blocks. The reopened page still posts nothing by itself (`#2614`), so B
+  // waits for its own Retry instead, and C still waits behind B.
   const page = await keyedChannel();
   page.replyResponse = errorResponse(502, "chat_error", BRIDGE_FAILED);
   await sendChannel(page, "A, before the reload");
   await sendBehind(page, "B, behind it");
+  await sendBehind(page, "C, behind B");
   assert.equal(page.repliesPosted.length, 1);
   const key = posted(page)[0].idempotency_key;
 
@@ -255,21 +262,38 @@ test("`#277 send-order`: a reload keeps a message waiting behind the one before 
   for (const wait of [0, 1, 2, 3].map(retryWait)) again.expireTimers(wait);
   await settleSend(again);
   assert.equal(again.repliesPosted.length, 0, "reopening the app sent a message on its own");
-  const [first, second] = outgoingRows(again);
+  const [first, second, third] = outgoingRows(again);
   assert.equal(first.getAttribute("data-send-state"), "unconfirmed");
-  assert.equal(second.getAttribute("data-send-state"), "queued", "the reload forgot that B waits behind A");
-  assert.match(second.text(),
-    /Waiting to send… “A, before the reload” goes first, and its delivery is unconfirmed\. Retry or Dismiss it to let this one go\./);
-  assert.deepEqual(outgoingActions(second), ["Edit", "Dismiss"],
+  assert.match(first.text(), /Messages you send after it still go out\./,
+    "the unconfirmed row still reads as one to clear before writing anything else");
+  assert.equal(second.getAttribute("data-send-state"), "failed",
+    "B stayed queued behind a send that may already have posted");
+  assert.match(second.text(), /Not sent\. This page closed before this message was sent\./);
+  assert.deepEqual(outgoingActions(second), ["Retry", "Edit", "Dismiss"],
+    "B cannot be sent or taken back on its own terms");
+  assert.equal(third.getAttribute("data-send-state"), "queued", "C stopped waiting behind B");
+  assert.match(third.text(),
+    /Waiting to send… “B, behind it” goes first, and was not sent\. Retry, Edit or Dismiss it to let this one go\./);
+  assert.deepEqual(outgoingActions(third), ["Edit", "Dismiss"],
     "a message waiting its turn offers to send out of turn, or cannot be taken back");
 
+  // One tap, on B rather than on the uncertain head, drains the rest in order.
   postedAsSent(again);
-  await outgoingRetry(first).click();
+  await outgoingRetry(second).click();
   await settleSend(again);
   await settleSend(again);
-  assert.deepEqual(sentTexts(again), ["A, before the reload", "B, behind it"]);
-  assert.equal(posted(again)[0].idempotency_key, key, "A's retry after the reload went under another key");
-  assert.notEqual(posted(again)[1].idempotency_key, key);
+  assert.deepEqual(sentTexts(again), ["B, behind it", "C, behind B"],
+    "the queue behind the unconfirmed head did not drain, or the head went with it");
+  assert.deepEqual(outgoingRows(again).map((row) => row.getAttribute("data-send-state")),
+    ["unconfirmed"], "the uncertain head did not stay standing for the reader");
+
+  // Retried at last, A lands after them under the key its first attempt carried. That is the
+  // order cost, and it's the reader's decision at the moment they make it.
+  await outgoingRetry(outgoingRows(again)[0]).click();
+  await settleSend(again);
+  assert.deepEqual(sentTexts(again), ["B, behind it", "C, behind B", "A, before the reload"]);
+  assert.equal(posted(again)[2].idempotency_key, key, "A's retry after the reload went under another key");
+  assert.notEqual(posted(again)[0].idempotency_key, key);
   assert.equal(outgoingRows(again).length, 0);
 });
 
@@ -455,7 +479,10 @@ test("`#2614 vibe-talk-send-auto-retry`: written while the browser reports offli
   assert.equal(outgoingRows(page).length, 0);
 });
 
-test("`#2614 vibe-talk-send-auto-retry`: an unknown outcome never re-posts on its own, and only its thread waits", async () => {
+test("`#3507 uncertain-send-blocks-later`: an unknown outcome never re-posts on its own, and it doesn't hold its thread either", async () => {
+  // `#2614` left this send holding its own thread, so nothing written after it went until the
+  // reader adjudicated a row the page itself couldn't. Owner UI P0 item 175 overturns that half
+  // alone: the unknown send still never re-posts by itself.
   const page = newPage();
   const data = threadData();
   page.threadingSupported = true;
@@ -468,19 +495,234 @@ test("`#2614 vibe-talk-send-auto-retry`: an unknown outcome never re-posts on it
   page.outcomeResponse = async () => json(404, { error: "post_unknown", detail: "no record of that post" });
   await sendChannel(page, "lost, maybe posted");
   const lost = outgoingRows(page)[0];
-  assert.match(lost.text(), /May have posted\. Check the thread, then Retry or Dismiss\./,
-    "an unknown outcome was armed to post the same words twice");
+  assert.match(lost.text(),
+    /May have posted\. Check the thread, then Retry or Dismiss\. Messages you send after it still go out\./,
+    "an unknown outcome was armed to post the same words twice, or still reads as a queue to clear");
+  assert.deepEqual(outgoingActions(lost), ["Retry", "Dismiss"],
+    "a send that may have landed offers Edit, which would drop its key");
   postedAsSent(page);
   await sendBehind(page, "behind the lost one");
+  assert.deepEqual(postedWhere(page).map(([text]) => text), ["lost, maybe posted", "behind the lost one"],
+    "a message written after a may-have-posted row waited behind it");
   await threadBadge(page.el("discord-log").children[1]).click();
   await page.settle();
   await sendChannel(page, "into the thread");
-  assert.deepEqual(postedWhere(page).map(([text]) => text), ["lost, maybe posted", "into the thread"],
+  assert.deepEqual(postedWhere(page).map(([text]) => text),
+    ["lost, maybe posted", "behind the lost one", "into the thread"],
     "an unknown outcome held another thread, or re-posted itself");
   page.expireTimers(120000);
   await settleSend(page);
-  assert.deepEqual(postedWhere(page).map(([text]) => text), ["lost, maybe posted", "into the thread"],
+  assert.deepEqual(postedWhere(page).map(([text]) => text),
+    ["lost, maybe posted", "behind the lost one", "into the thread"],
     "the lost send went again on its own after its wait");
+});
+
+test("`#3507 uncertain-send-blocks-later`: messages already queued when the head's answer is lost drain in order, with no tap", async () => {
+  const page = await unkeyedChannel();
+  const finish = delayedReply(page);
+  await sendBehind(page, "A, on the wire");
+  await sendBehind(page, "B, written second");
+  await sendBehind(page, "C, written third");
+  assert.equal(page.repliesPosted.length, 1, "the premise: B and C wait while A is on the wire");
+  assert.deepEqual(outgoingRows(page).map((row) => row.getAttribute("data-send-state")),
+    ["sending", "queued", "queued"]);
+  const key = posted(page)[0].idempotency_key;
+
+  // A gateway answers for the server, and the server has no record of the post: nothing in the
+  // page will move A again, so B and C stop waiting for it.
+  postedAsSent(page);
+  page.outcomeResponse = async () => json(404, { error: "post_unknown", detail: "no record of that post" });
+  finish(await gatewayLost());
+  await settleSend(page);
+  await settleSend(page);
+  assert.deepEqual(sentTexts(page), ["A, on the wire", "B, written second", "C, written third"],
+    "the queue behind a send that may have posted did not drain in the order written");
+  const rows = outgoingRows(page);
+  assert.deepEqual(rows.map((row) => row.getAttribute("data-send-state")), ["unconfirmed"],
+    "a sent message was left in the outbox, or the uncertain head went with the queue");
+  assert.match(rows[0].text(), /May have posted\. Check the thread, then Retry or Dismiss\./);
+  page.expireTimers(120000);
+  await settleSend(page);
+  assert.equal(page.repliesPosted.length, 3, "the uncertain head re-posted on its own");
+
+  // The reader's Retry is an ordinary send on the wire again, so a message written during it
+  // waits as it always would: never two POSTs to one destination at once.
+  const finishRetry = delayedReply(page);
+  void outgoingRetry(rows[0]).click();
+  await page.settle();
+  await sendBehind(page, "D, written during the Retry");
+  assert.equal(page.repliesPosted.length, 4, "a new send went out beside the Retry");
+  postedAsSent(page);
+  finishRetry(json(200, { posted: message({ id: "9350700000000000002", content: "A, on the wire" }) }));
+  await settleSend(page);
+  await settleSend(page);
+  assert.deepEqual(sentTexts(page),
+    ["A, on the wire", "B, written second", "C, written third", "A, on the wire", "D, written during the Retry"]);
+  assert.equal(posted(page)[3].idempotency_key, key, "the reader's Retry went under another key");
+  assert.equal(outgoingRows(page).length, 0);
+});
+
+test("`#3507 uncertain-send-blocks-later`: two uncertain sends in a row hold nothing, and an uncertain remainder doesn't either", async () => {
+  const page = await unkeyedChannel();
+  page.replyResponse = gatewayLost;
+  page.outcomeResponse = async () => json(404, { error: "post_unknown", detail: "no record of that post" });
+  await sendChannel(page, "A, maybe posted");
+  await sendBehind(page, "B, maybe posted too");
+  assert.deepEqual(sentTexts(page), ["A, maybe posted", "B, maybe posted too"],
+    "the second send never reached the wire, so it couldn't turn uncertain itself");
+  assert.deepEqual(outgoingRows(page).map((row) => row.getAttribute("data-send-state")),
+    ["unconfirmed", "unconfirmed"]);
+  postedAsSent(page);
+  await sendBehind(page, "C, after both");
+  assert.deepEqual(sentTexts(page), ["A, maybe posted", "B, maybe posted too", "C, after both"],
+    "two uncertain sends held what came after them");
+
+  // A post that landed in part, where the server won't call the remainder resumable: no automatic
+  // remainder is armed (the resumable shape, which is armed, still holds its thread — the
+  // `#277` continuing-in-a-thread walk below).
+  page.replyResponse = async () => json(207, {
+    error: "partially_posted", posted: 1, unsent: "the rest of the long one", detail: SLOW_SEND,
+    retryable: true, resumable: false,
+  });
+  await sendChannel(page, "the start of the long one. the rest of the long one");
+  const partial = outgoingRows(page).find((row) => row.text().includes("the rest of the long one"));
+  assert.equal(partial.getAttribute("data-send-state"), "unconfirmed");
+  assert.match(partial.text(),
+    /1 part confirmed\. Delivery unconfirmed\. .*Messages you send after it still go out\./,
+    "the uncertain remainder doesn't say later messages still go");
+  postedAsSent(page);
+  await sendBehind(page, "D, after the remainder");
+  assert.equal(sentTexts(page).at(-1), "D, after the remainder",
+    "an uncertain remainder held the next message to the same place");
+  assert.ok(outgoingRows(page).some((row) => row.text().includes("the rest of the long one")),
+    "the remainder left the outbox without the reader deciding");
+});
+
+test("`#3507 uncertain-send-blocks-later`: an accepted send whose confirmation is still being asked for keeps its place", async () => {
+  // The control the change must not break. This head is unconfirmed too, but the page is still
+  // moving it — the server accepted the post and a confirmation hold asks again — so passing it
+  // would break the order on an ordinary slow confirmation.
+  const page = await unkeyedChannel();
+  page.replyResponse = async () => json(202, { state: "accepted", server_ms: 3 });
+  // The ask fails with a server answer rather than a dead connection: an offline hold would fire
+  // on the next real answer of any kind (`#2730`), which is a different walk.
+  const answers = [
+    async () => json(503, { error: "chat_error", detail: "the outcome could not be read" }),
+    async () => json(200, { posted: message({ id: "9350700000000000001", content: "accepted, confirming" }) }),
+  ];
+  page.outcomeResponse = () => answers.shift()();
+  await sendChannel(page, "accepted, confirming");
+  assert.equal(outgoingRows(page)[0].getAttribute("data-send-state"), "retrying",
+    "the premise: a confirmation hold is armed for the accepted send");
+  postedAsSent(page);
+  await sendBehind(page, "behind the confirming one");
+  assert.deepEqual(sentTexts(page), ["accepted, confirming"],
+    "a send the page is still confirming was passed over");
+  const behind = outgoingRows(page)[1];
+  assert.equal(behind.getAttribute("data-send-state"), "queued");
+  assert.match(behind.text(), /“accepted, confirming” goes first, and asks again in \d+ s\./);
+
+  page.expireTimers(RETRY_FIRST_MS);
+  await settleSend(page);
+  await settleSend(page);
+  assert.deepEqual(sentTexts(page), ["accepted, confirming", "behind the confirming one"],
+    "the queue didn't drain once the confirmation landed, or the accepted send re-posted");
+  assert.equal(outgoingRows(page).length, 0);
+});
+
+test("`#3507 uncertain-send-blocks-later`: a confirmation that never settles goes to the reader, and the queue behind it drains", async () => {
+  // Its row reads "Confirming… Asking again in 20 s." rather than may-have-posted, but from the
+  // reader's seat the pile-up is the owner's item 175 all the same, so the asks are bounded.
+  // The outcome route answers 503 every time while everything else the server does works, which
+  // is the narrow breakage the old hold kept the destination for. Asks that never reach the
+  // server aren't spent, because a budget spent in a tunnel would give up `#2869`'s
+  // confirm-on-reconnect; the core walk holds that half, since any stray answer here fires an
+  // offline hold (`#2730`).
+  const page = await unkeyedChannel();
+  const budget = optionalSourceConstant("OUTGOING_CONFIRM_ASKS") ?? 6;
+  page.replyResponse = async () => json(202, { state: "accepted", server_ms: 3 });
+  page.outcomeResponse = async () =>
+    json(503, { error: "chat_error", detail: "the outcome could not be read" });
+  await sendChannel(page, "accepted, never confirmed");
+  const key = posted(page)[0].idempotency_key;
+  assert.equal(outgoingRows(page)[0].getAttribute("data-send-state"), "retrying",
+    "the premise: a confirmation hold is armed");
+  postedAsSent(page);
+  await sendBehind(page, "behind the unconfirmable one");
+  assert.deepEqual(sentTexts(page), ["accepted, never confirmed"],
+    "the later message went beside a confirmation still inside its budget");
+  const asks = () => page.outcomeAsks.filter((ask) => ask.path.endsWith(`wait=${OUTGOING_OUTCOME_WAIT_S}`)).length;
+
+  // Every ask but the one that spends the budget.
+  const failures = budget;
+  for (let hold = 0; hold < failures - 2; hold += 1) {
+    assert.ok(page.expireTimers(retryWait(hold)) >= 1, `confirmation hold ${hold} was not armed`);
+    await settleSend(page);
+  }
+  assert.equal(asks(), failures - 1);
+  assert.equal(outgoingRows(page)[0].getAttribute("data-send-state"), "retrying",
+    "the confirmation gave up before its budget");
+  assert.match(outgoingRows(page)[0].text(), /Confirming… Asking again in \d+ s\./);
+  assert.deepEqual(sentTexts(page), ["accepted, never confirmed"],
+    "the queue drained while the page was still confirming inside its budget");
+
+  assert.ok(page.expireTimers(retryWait(failures - 2)) >= 1, "the last confirmation hold was not armed");
+  await settleSend(page);
+  await settleSend(page);
+  assert.equal(asks(), failures);
+  assert.deepEqual(sentTexts(page), ["accepted, never confirmed", "behind the unconfirmable one"],
+    "the queue didn't drain once the confirmation budget was spent, or the accepted send re-posted");
+  const rows = outgoingRows(page);
+  assert.deepEqual(rows.map((row) => row.getAttribute("data-send-state")), ["unconfirmed"]);
+  assert.match(rows[0].text(),
+    /May have posted\. Check the thread, then Retry or Dismiss\. Messages you send after it still go out\./,
+    "the send the page stopped confirming didn't become the reader's may-have-posted row");
+  for (const wait of [0, 1, 2, 3].map(retryWait)) page.expireTimers(wait);
+  await settleSend(page);
+  assert.equal(asks(), failures, "the page kept asking after giving the row to the reader");
+  assert.equal(page.repliesPosted.length, 2, "stopping the asks posted something on its own");
+
+  // The reader's Retry carries the original key, so the server answers it with the post it
+  // accepted rather than making a second one.
+  await outgoingRetry(rows[0]).click();
+  await settleSend(page);
+  assert.equal(posted(page)[2].idempotency_key, key, "the Retry after the budget went under another key");
+  assert.equal(outgoingRows(page).length, 0);
+});
+
+test("`#3507 uncertain-send-blocks-later`: a Retry tapped while a later message is posting waits for the wire", async () => {
+  // The reverse of the walk above, where a new send waits behind a Retry already on the wire.
+  // Passing an uncertain send over must not put two POSTs to one destination out at once when
+  // the reader then decides the uncertain one should go after all.
+  const page = await unkeyedChannel();
+  page.replyResponse = gatewayLost;
+  page.outcomeResponse = async () => json(404, { error: "post_unknown", detail: "no record of that post" });
+  await sendChannel(page, "A, maybe posted");
+  const key = posted(page)[0].idempotency_key;
+  assert.equal(outgoingRows(page)[0].getAttribute("data-send-state"), "unconfirmed");
+
+  const finish = delayedReply(page);
+  await sendBehind(page, "B, on the wire");
+  assert.equal(page.repliesPosted.length, 2, "the premise: B is posting past the uncertain send");
+  assert.deepEqual(outgoingRows(page).map((row) => row.getAttribute("data-send-state")),
+    ["unconfirmed", "sending"]);
+
+  void outgoingRetry(outgoingRows(page)[0]).click();
+  await page.settle();
+  assert.equal(page.repliesPosted.length, 2, "the Retry went out beside the later message");
+  const waiting = outgoingRows(page)[0];
+  assert.equal(waiting.getAttribute("data-send-state"), "queued");
+  assert.match(waiting.text(), /Waiting to send… “B, on the wire” goes first, and is still sending\./,
+    "the Retry doesn't say what it waits for");
+
+  postedAsSent(page);
+  finish(json(200, { posted: message({ id: "9350700000000000003", content: "B, on the wire" }) }));
+  await settleSend(page);
+  await settleSend(page);
+  assert.deepEqual(sentTexts(page), ["A, maybe posted", "B, on the wire", "A, maybe posted"],
+    "the Retry didn't go once the wire was free");
+  assert.equal(posted(page)[2].idempotency_key, key, "the waiting Retry went under another key");
+  assert.equal(outgoingRows(page).length, 0);
 });
 
 test("`#2614 vibe-talk-send-auto-retry`: retrying for minutes says so, by the page clock alone", async () => {
@@ -607,7 +849,7 @@ test("`#277 send-order`: a send put back goes where it was written and holds wha
   await page.settle();
   const back = rowWith("V, lost second");
   assert.equal(back.getAttribute("data-send-state"), "unconfirmed");
-  assert.match(back.text(), /Delivery unconfirmed\. Retrying cannot post it twice\. Dismissed while it waited its turn to go again, after a try whose delivery was not confirmed\./);
+  assert.match(back.text(), /Delivery unconfirmed\. Retrying cannot post it twice\. Messages you send after it still go out\. Dismissed while it waited its turn to go again, after a try whose delivery was not confirmed\./);
   assert.doesNotMatch(back.text(), /so it was not sent/);
   assert.deepEqual(outgoingActions(back), ["Retry", "Dismiss"]);
   assert.equal(page.repliesPosted.length, 2, "putting it back sent it");

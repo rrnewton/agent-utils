@@ -6428,6 +6428,12 @@ const TUNING_BANDS = {
     "seconds one ask of the outcome route waits for a post in flight (#448 send-dedupe): the server " +
     "caps it at 25, under the usual 30-second proxy idle timeout; under five the page asks again and " +
     "again for one slow post"],
+  OUTGOING_CONFIRM_ASKS: [2, 12,
+    "confirmation asks that may fail to settle an accepted post, while the server is reachable, " +
+    "before the reader gets the may-have-posted row and the queue behind it drains (#3507 " +
+    "uncertain-send-blocks-later). One ask turns an ordinary outcome-route blip into a row to " +
+    "adjudicate by hand; past twelve, on waits capped at twenty seconds and with each ask chain " +
+    "able to run its whole budget, the destination stays constipated for many minutes"],
   OUTGOING_PROGRESS_MS: [1000, 5000,
     "how often a slow send asks which part is going (#448 send-dedupe). Faster spends a request a " +
     "moment on words; slower and a three-part post is half done before the row says so"],

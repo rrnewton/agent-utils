@@ -1144,6 +1144,155 @@ test("`#2869 vibe-talk-sends-not-stuck-offline`: an accepted send with no confir
   assert.equal(calls.filter((call) => !call.path.includes("/reply/outcome")).length, 1, "asking again posted the send again");
 });
 
+// --- a send that may have posted holds nobody (`#3507 uncertain-send-blocks-later`) -----------------
+//
+// The page walks in ../page/sending.mjs cover the queue, the reload and the rows. These two hold
+// the dispatch shapes a page walk can't reach cleanly: a reply still to be placed behind an
+// uncertain send, a retry hold that goes away without an attempt, and offline confirmation asks.
+
+/** Dispatch over a fake transport, with its timers, credential and channel under the test. */
+function dispatchWalk(answer) {
+  const { createOutboxDispatch, createOutboxStore } = OUTBOX;
+  const saved = new Map();
+  const storage = {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: (key) => saved.delete(key),
+  };
+  const store = createOutboxStore({ storage, makeRoom: () => {}, keepsOwnPosts: () => false });
+  const calls = [];
+  const timers = [];
+  const page = { token: "tok", identity: "me", writable: true, online: true, placed: [] };
+  const dispatch = createOutboxDispatch({
+    store, observations: new Map(), now: () => 100000,
+    clock: { setTimeout: (fn) => { const timer = { fn }; timers.push(timer); return timer; },
+      clearTimeout: (timer) => { const at = timers.indexOf(timer); if (at >= 0) timers.splice(at, 1); } },
+    cancellation: { create: () => null }, random: () => 0.5,
+    api: async (path, options) => {
+      calls.push({ path, body: options.body });
+      return answer(path, options.body, calls);
+    },
+    token: () => page.token, identity: () => page.identity, online: () => page.online, serverBoot: () => "boot-test",
+    channelWritable: () => page.writable, originView: () => "main", persist: () => store.save(),
+    renderOutgoing: () => {}, renderRows: () => {},
+    placeReplyTarget: async (entry) => { page.placed.push(entry.text); return "thread"; },
+    parentThreadOf: () => "thread",
+    postsOnce: () => false, serviceOf: () => "upstream",
+    readableFailure: (error) => String(error.message || ""), readableCause: (detail) => String(detail || ""),
+    refusalWords: () => "", redact: (text) => text, threadOf: () => null,
+    noteOwnSent: () => {}, armSentReceipt: () => {}, selectedChannel: () => "c", inDiscord: () => false,
+    followsNewest: () => false, noteSelfAuthor: () => {}, noteStartsRead: () => {}, appendPart: () => {},
+    scrollToNewest: () => {}, markSentRead: () => {}, reportColumnReply: () => {},
+    columnReplies: new Map(), quietly: (run) => run(),
+  });
+  const flush = async () => { for (let turn = 0; turn < 50; turn += 1) await new Promise((done) => setImmediate(done)); };
+  const entry = (text) => [...store.values()].find((held) => held.text === text);
+  const posts = () => calls.filter((call) => !call.path.includes("/reply/outcome")).map((call) => call.body.text);
+  return { dispatch, store, calls, timers, page, flush, entry, posts };
+}
+
+test("`#3507 uncertain-send-blocks-later`: a reply still to be placed places and posts behind an uncertain send in its thread", async () => {
+  const walk = dispatchWalk((path, body) => {
+    if (path.includes("/reply/outcome")) {
+      throw Object.assign(new Error("no record"), { status: 404, code: "post_unknown", body: {} });
+    }
+    if (body.text === "A, maybe posted") {
+      throw Object.assign(new Error("gateway"), { gatewayStatus: 504 });
+    }
+    return { parts: [{ id: "p-b", content: body.text, channel_id: "c", author_id: "me" }] };
+  });
+  await walk.dispatch.queue({ channel: "c", threadId: "thread", replyTo: "m1", text: "A, maybe posted", marksRead: null });
+  await walk.flush();
+  const a = walk.entry("A, maybe posted");
+  assert.equal(a.state, "unconfirmed");
+  assert.equal(walk.dispatch.retryOf(a.id), undefined, "the premise: nothing is armed for the uncertain send");
+
+  // The stream left this reply's parent unplaced, and placement finds the thread A went to.
+  void walk.dispatch.queue({
+    channel: "c", threadId: null, replyTo: "m1", text: "B, unplaced", marksRead: null, placement: "unknown",
+  });
+  await walk.flush();
+  assert.deepStrictEqual(walk.page.placed, ["B, unplaced"], "the reply was never placed");
+  assert.deepStrictEqual(walk.posts(), ["A, maybe posted", "B, unplaced"],
+    "a placed reply waited behind a send that may already be in its thread");
+  assert.equal(walk.calls.at(-1).body.thread_id, "thread");
+  assert.equal(walk.entry("B, unplaced").state, "sent");
+  assert.equal(a.state, "unconfirmed", "the uncertain send was settled or sent by the reply behind it");
+});
+
+test("`#3507 uncertain-send-blocks-later`: a retry hold dropped without an attempt lets the queue behind it be judged", async () => {
+  // Both ways a hold can go away with no attempt behind it. The head stays unconfirmed either
+  // way; what stood behind it must not stand queued behind a blocker that no longer blocks.
+  for (const [name, spoil, detail] of [
+    ["the sign-in changed", (page) => { page.token = "other"; page.identity = "someone-else"; },
+      "Sign-in changed before this message was sent. Sign in and retry when ready."],
+    ["the channel turned read-only", (page) => { page.writable = false; }, "This channel is read-only."],
+  ]) {
+    const walk = dispatchWalk((path, body) => {
+      if (body.text === "A, not posted") return { error: "post_failed", detail: "the service did not answer" };
+      return { parts: [{ id: "p-b", content: body.text, channel_id: "c", author_id: "me" }] };
+    });
+    await walk.dispatch.queue({ channel: "c", threadId: null, replyTo: null, text: "A, not posted", marksRead: null });
+    await walk.flush();
+    const a = walk.entry("A, not posted");
+    assert.ok(walk.dispatch.retryOf(a.id), `${name}: the premise is a retry armed on a positive not-posted`);
+    void walk.dispatch.queue({ channel: "c", threadId: null, replyTo: null, text: "B, behind it", marksRead: null });
+    await walk.flush();
+    const b = walk.entry("B, behind it");
+    assert.equal(walk.dispatch.blocker(b), a, `${name}: B wasn't waiting behind the armed retry`);
+
+    spoil(walk.page);
+    for (const timer of walk.timers.splice(0)) timer.fn();
+    await walk.flush();
+    assert.equal(a.state, "unconfirmed", `${name}: the head didn't stay uncertain`);
+    assert.equal(walk.dispatch.retryOf(a.id), undefined, `${name}: the hold wasn't dropped`);
+    assert.equal(b.state, "failed", `${name}: B stood queued behind a send nothing will move`);
+    assert.equal(b.detail, detail, `${name}: B wasn't judged on its own terms`);
+    assert.deepStrictEqual(walk.posts(), ["A, not posted"], `${name}: something posted anyway`);
+  }
+});
+
+test("`#3507 uncertain-send-blocks-later`: confirmation asks that never reach the server don't spend the budget", async () => {
+  // `#2869`'s confirm-on-reconnect, kept. The page walk spends the budget on 503s, but it can't
+  // hold an offline ask still, because any answer at all fires an offline hold (`#2730`).
+  const walk = dispatchWalk((path, body) => {
+    if (path.includes("/reply/outcome")) {
+      throw Object.assign(new Error("the outcome could not be read"), { status: 503, code: "chat_error" });
+    }
+    if (body.text === "A, accepted") return { state: "accepted", server_ms: 3 };
+    return { parts: [{ id: "p-b", content: body.text, channel_id: "c", author_id: "me" }] };
+  });
+  const asks = () => walk.calls.filter((call) => call.path.includes("/reply/outcome?wait=") && !call.path.endsWith("wait=0")).length;
+  const fire = async () => { for (const timer of walk.timers.splice(0)) timer.fn(); await walk.flush(); };
+  walk.page.online = false;
+  await walk.dispatch.queue({ channel: "c", threadId: null, replyTo: null, text: "A, accepted", marksRead: null });
+  await walk.flush();
+  const a = walk.entry("A, accepted");
+  void walk.dispatch.queue({ channel: "c", threadId: null, replyTo: null, text: "B, behind it", marksRead: null });
+  await walk.flush();
+  assert.deepStrictEqual(walk.posts(), ["A, accepted"], "the premise: B waits behind the confirmation");
+
+  // Far more offline asks than any budget in the tuning band allows.
+  for (let round = 0; round < 20; round += 1) await fire();
+  assert.ok(asks() > 12, `the offline asks didn't keep coming: ${asks()}`);
+  assert.ok(walk.dispatch.retryOf(a.id), "offline asks spent the confirmation budget");
+  assert.equal(a.outcomeUnknown, false, "a tunnel turned the accepted send into the reader's row");
+  assert.deepStrictEqual(walk.posts(), ["A, accepted"], "B went while nothing could reach the server");
+
+  // Reachable again, and still unconfirmable: now the asks count, and the queue frees itself.
+  walk.page.online = true;
+  const askedOffline = asks();
+  for (let round = 0; round < 20 && walk.dispatch.retryOf(a.id); round += 1) await fire();
+  assert.equal(walk.dispatch.retryOf(a.id), undefined, "reachable asks never spent the budget");
+  assert.ok(asks() - askedOffline >= 2 && asks() - askedOffline <= 12,
+    `the reachable budget is ${asks() - askedOffline} asks, outside its tuning band`);
+  assert.equal(a.state, "unconfirmed");
+  assert.equal(a.outcomeUnknown, true, "the row didn't go to the reader as may-have-posted");
+  assert.deepStrictEqual(walk.posts(), ["A, accepted", "B, behind it"],
+    "the queue didn't drain, or stopping the asks re-posted the accepted send");
+  assert.equal(walk.entry("B, behind it").state, "sent");
+});
+
 test("`#624 voice-page-modularity`: the outbox composition makes the store, the dismissed sends and the Undo together, and the connection coming back resumes retries", () => {
   const { createOutboxComposition } = OUTBOX;
   const log = [];

@@ -96,13 +96,16 @@ export function outgoingStatusWords(entry: OutgoingStatusEntry, blocker: Outgoin
     }
     return `${prefix}Retrying in ${seconds} s · ${who} didn't answer.`;
   }
+  // `#3507 uncertain-send-blocks-later`: nothing is armed for either row below, so neither holds
+  // the queue. The row says that, because the old reading invited the reader to clear it before
+  // writing anything else to that place.
   if (entry.outcomeUnknown) {
-    return `${prefix}May have posted. Check the thread, then Retry or Dismiss.`;
+    return `${prefix}May have posted. Check the thread, then Retry or Dismiss. Messages you send after it still go out.`;
   }
   if (entry.state === "unconfirmed") {
     return canRetry
-      ? `${prefix}Delivery unconfirmed. Retrying cannot post it twice. ${entry.detail}`
-      : `${prefix}Delivery unconfirmed. Check history before retrying to avoid a duplicate. ${entry.detail}`;
+      ? `${prefix}Delivery unconfirmed. Retrying cannot post it twice. Messages you send after it still go out. ${entry.detail}`
+      : `${prefix}Delivery unconfirmed. Check history before retrying to avoid a duplicate. Messages you send after it still go out. ${entry.detail}`;
   }
   return `${prefix}Not sent. ${entry.detail}`;
 }
@@ -143,11 +146,14 @@ export function waitingBehindWords(ahead: OutgoingStatusEntry, retry: OutgoingRe
     const seconds = Math.max(1, Math.round((waiting.at - now) / 1000));
     return `${which}, and goes again in ${seconds} s.`;
   }
-  if (ahead.outcomeUnknown) return `${which}, and may have posted. Check its thread, then Retry or Dismiss it to let this one go.`;
+  // No uncertain head reaches here (`#3507 uncertain-send-blocks-later`): one the page is still
+  // moving answered with its hold above, and one with nothing armed isn't a blocker at all, so
+  // the head left is a send the page holds as failed. That boundary is the state, not a proof
+  // about every post that was once known not to have landed: one of those is passed over once its
+  // hold goes away and it stands unconfirmed.
   // Only the actions its row offers, so the reader is never sent to a button that is not there.
   const actions = ["Retry", ...(aheadEditable ? ["Edit"] : [])];
   const choice = `${actions.join(", ")} or Dismiss it to let this one go.`;
-  if (ahead.state === "unconfirmed") return `${which}, and its delivery is unconfirmed. ${choice}`;
   // `#315 removed-reply-target`. Refused, not undecided: Retry sends it nowhere either.
   if (ahead.placement === "unknown" && ahead.replyTo && removed) {
     return `${which}, and was not sent: the message it answers was removed. ` +
