@@ -2837,6 +2837,8 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
      */
     readAloud: { backend: "provider", label: "Voice provider", playback: "audio", local_only: false,
       pacing: { min: 50, max: 200, step: 1, own_max: 200 } },
+    /** `#552 wit-tts-provider`: the catalogue `/read-aloud/voices` lists, by name; empty unless a test names voices. */
+    witVoices: [],
     /** The conversational provider description comes from the backend trait. */
     voiceProviderName: "Example voice provider",
     /**
@@ -4065,6 +4067,10 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       if (String(path) === "/api/v1/voice-end") {
         page.endPosts.push(JSON.parse(options.body));
         return json(204, null);
+      }
+      if (String(path) === "/api/v1/read-aloud/voices") {
+        return json(200, { voices: page.witVoices.map((name) => ({ name })),
+          default: { name: page.witVoices[0] || "", standing: page.witVoices.length ? "listed" : "unset" } });
       }
       if (String(path).startsWith("/api/v1/client-config")) {
         return page.clientConfig(path, options);
@@ -5522,6 +5528,21 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     document.createRange = () => ({
       setStart(node, offset) { this.start = [node, offset]; },
       setEnd(node, offset) { this.end = [node, offset]; },
+      // A range's own text and box, as a browser gives them (`#3505` pauses on a lit
+      // sentence, and the pause holds its words where they stand): the sentences here sit in
+      // one text node, and the box is that node's element's.
+      toString() {
+        if (!this.start || !this.end) return "";
+        return this.start[0] === this.end[0]
+          ? String(this.start[0].textContent ?? "").slice(this.start[1], this.end[1])
+          : String(this.start[0].textContent ?? "").slice(this.start[1]) +
+            String(this.end[0].textContent ?? "").slice(0, this.end[1]);
+      },
+      getBoundingClientRect() {
+        let node = this.start && this.start[0];
+        while (node && typeof node.getBoundingClientRect !== "function") node = node.parentNode;
+        return node ? node.getBoundingClientRect() : { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
+      },
     });
     return highlights;
   };

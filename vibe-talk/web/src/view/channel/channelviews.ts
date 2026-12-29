@@ -57,6 +57,14 @@ export interface HeldViewContext {
   readMode: string;
 }
 
+
+/** `#3505 reader-exact-resume`: a carried read whole, heard time and sentence included. */
+interface ReaderCarry {
+  id: string; parts: string[]; part: number; block: number | null; chunk: number | null;
+  paused: boolean; heardMs?: number; heardDone?: boolean; sentence?: number | null;
+  channel?: string; voice?: string; pace?: number | null;
+}
+
 /** What the channel views are handed by the page. */
 export interface ChannelViewsDependencies {
   el(id: string): HTMLElement;
@@ -176,8 +184,11 @@ export interface ChannelViewsDependencies {
    * reason said in place, where that view does not draw the message). Optional: a page or test
    * without a reader carries nothing.
    */
-  readerSnapshot?(): { id: string; parts: string[]; part: number; block: number | null; chunk: number | null; paused: boolean } | null;
-  resumeReader?(snapshot: { id: string; parts: string[]; part: number; block: number | null; chunk: number | null; paused: boolean }): boolean;
+  readerSnapshot?(): ReaderCarry | null;
+  resumeReader?(snapshot: ReaderCarry): boolean;
+  /** `#3505`: shelve a read no thread carries, and cue a kept one this view draws. */
+  shelveReader?(): boolean;
+  tryRestoreReader?(): void;
   readRunsForget(key: string): void;
   viewKey(view?: string, threadId?: string | null): string;
   rememberView(view: { view: string; thread: string | null; summary: unknown; origin: string | null }): void;
@@ -624,11 +635,16 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
     // `#1838 vibe-talk-reader-continues-into-thread`: a read playing as the reader drills into a
     // thread — or back out of one — is captured before the switch below stops it, and taken up
     // again once the new view is drawn and its entry paid (`finishCarry`), at the chunk or block
-    // it was on. Any other switch, and a document read, carries nothing and stops as before.
+    // it was on, still playing. `#3505 reader-exact-resume`: any other switch shelves a message
+    // read held at its exact place instead of ending it, and the view just drawn cues it again
+    // where it draws the message; a document read stops, as before.
     const carry = deps.readerSnapshot && (view === "thread" || from === "thread")
       ? deps.readerSnapshot() : null;
     const finishCarry = (): void => {
-      if (carry === null) return;
+      if (carry === null) {
+        deps.tryRestoreReader?.();
+        return;
+      }
       if (!deps.resumeReader || !deps.resumeReader(carry)) deps.setReadingMode(false);
     };
     const came = { freshAt: deps.loadState().freshAt, freshness: deps.loadState().freshness };
@@ -667,7 +683,7 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
     deps.entryState().landing = null;
     if (view === "thread") deps.readRunsForget(deps.viewKey());
     ++deps.loadState().generation;
-    deps.stopReading();
+    if (carry !== null || !deps.shelveReader?.()) deps.stopReading();
     // `#1838`: a carried read keeps its mode through the switch; `finishCarry` either resumes
     // it in the new view or, failing safe, turns the mode off there.
     deps.setReadingMode(carry !== null);

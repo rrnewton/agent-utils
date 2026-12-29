@@ -937,6 +937,16 @@ says (`chars`, in the prepare answer) at the voice's speaking rate, measured fro
 that arrived whole. It uses the CSS Custom Highlight API and changes nothing in the drawn body; a
 browser without the API lights the block alone.
 
+The reader keeps its exact place however you leave it (`#3505 reader-exact-resume`). Tapping
+a document link by accident and pressing Back finds the reader just where it was, mid-paragraph
+with its sentence lit, except paused; Voice, another channel, Main and All, and a reload all
+shelve it the same way, as Settings, Help and a voice toggle do, while a thread drill-in still
+carries it playing. One press of Resume goes on from the words heard — scaled into a pace you
+changed while it was held — and that press is also the first audio the cue asks for. A kept place
+lasts two hours. Another voice won't take it up but doesn't throw it away either, so choosing
+that voice back cues it; edited or deleted words, and a cue that couldn't be cut into blocks,
+start at the message rather than by stale indexes.
+
 Under the arrows the strip draws the read as a **timeline of its blocks**
 (`#380 read-aloud-timeline`), the longer ones wider: the blocks heard tinted, the one being read
 filled. A tap on one reads from there. Widths follow the square root of how long each block is, and

@@ -10,10 +10,10 @@ import { join } from "node:path";
 import { WEB } from "../../../web/page_sources.mjs";
 
 import { cycleView, BASE_CSS, BOTTOM_SLACK_PX, CHANNEL, CODER, COLLAPSE_OVER_CHARS, CSS_CODE, DESKTOP_QUERY,
-  DISCORD_POLL_MS, HTML_CODE, MODULE_CODE, NOISE_MATCHING, OWN, OWN_READ_APPLY_ARM_MS, PAGE_ELEMENTS, PULL_ARM_PX,
+  DISCORD_POLL_MS, HTML_CODE, MODULE_CODE, NOISE_MATCHING, OTHER_CHANNEL, OWN, OWN_READ_APPLY_ARM_MS, PAGE_ELEMENTS, PULL_ARM_PX,
   RUN_THREAD, SCRIPT, SCRIPT_CODE, SPEECH_PIECES, assertMarkupContains, atBottomOf, bookmarkAt,
   PAGE_CODE, brokenModule, brokenScript, channelRow, cssBlock, cssBlockIn, cssBlockOutside, cssRules,
-  delayedReply, deliver, doneButton, errorResponse, focusOn, foldButton, helpEntry, hold,
+  delayedReply, deliver, forwardTimeline, pollOnce, doneButton, errorResponse, focusOn, foldButton, helpEntry, hold,
   inReadingMode, joined, json, keyboardPageAtTop, longMessage, mainOnlyThreadPage, markupPlace,
   message, newPage, openReplyOn, optionText, outgoingRetry, outgoingRows, outgoingSpinner,
   parkMidway, parseSanitizedHtml, passTime, pcm, pickThread, press, pressHere, pullDown, reReadChannel, readAloudMessages,
@@ -22,7 +22,8 @@ import { cycleView, BASE_CSS, BOTTOM_SLACK_PX, CHANNEL, CODER, COLLAPSE_OVER_CHA
   settingsGroup, showDiscord, shownIds, signIn, sourceConstant, speakRelay, splitPost, sseMessage,
   startTalking, takesASide, tallChannel, test, threadBadge, threadButton, threadData, threadOptions,
   threadPage, timelineAnswer, turnSummariesOn, turnTodoOn, unreadChip, viewOf, wavHeader, whoOf,
-  withLiveChannel, chooseMode, chooseReadMode, enterChannel, enterDocs, enterVoice} from "./fixture.mjs";
+  withLiveChannel, chooseMode, chooseReadMode, enterChannel, enterDocs, enterVoice,
+  readChannel, serveByChannel, untilDeepLink} from "./fixture.mjs";
 
 // Device speech is selected by the backend; cloud audio remains covered by the existing tests.
 const DEVICE_SPEECH = { backend: "browser", label: "Device voice", playback: "browser", local_only: true, pacing: { min: 50, max: 200, step: 1, own_max: 200 } };
@@ -8657,4 +8658,958 @@ test("`#3448 reader-bar-view-buttons`: the document jumps belong to the open doc
   await chooseMode(page, "discord");
   await page.settle();
   assert.equal(page.el("doc-jumps").hidden, true, "Channel grew jumps from the list");
+});
+
+// --- `#3505 reader-exact-resume`: the exact paragraph and sentence, across every crossing -------
+
+/** The sentences the device-voice reload walks: one utterance each, none too short to stand alone. */
+const RESUME_SENTENCES = [
+  "The first sentence of the deployment note names the lane and its owner.",
+  "The second sentence keeps the rollout window and the checklist together.",
+  "The third sentence is the one the reader was on when the page went away.",
+  "The fourth sentence records the fallback if the lane stays red tonight.",
+  "The fifth sentence closes the note and thanks everyone who was watching.",
+];
+
+/** A device-voice page reading `RESUME_SENTENCES`, left speaking sentence `at` (0-based). */
+async function deviceReadAt(store, at, messages) {
+  const page = devicePage(undefined, store);
+  await signIn(page);
+  const rows = await inReadingMode(page, messages);
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  for (let index = 0; index < at; index += 1) {
+    page.deviceSpeech.utterances[index].end();
+    await page.settle();
+  }
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[at],
+    "the premise: the read is not on the sentence the reload has to keep");
+  return page;
+}
+
+/** `page` reloaded on the device voice, its window's storage kept where `sameWindow`. */
+function deviceReload(page, store, messages, sameWindow = true) {
+  return reloadWith(store, messages, (p) => {
+    if (sameWindow) p.session = page.session;
+    p.readAloud = DEVICE_SPEECH;
+    p.enableDeviceSpeech();
+  });
+}
+
+test("`#3505 reader-exact-resume`: a reload cues the device reader held at the exact sentence, and Resume says it", async () => {
+  const store = new Map();
+  const messages = [message({ id: "1000000000000000001", content: RESUME_SENTENCES.join(" ") }),
+    message({ id: "1000000000000000002", author_id: "1000000000000000012", content: "A later message nobody read." })];
+  const page = await deviceReadAt(store, 2, messages);
+
+  // The page goes away mid-sentence, as a phone reclaiming the app takes it. A reload makes
+  // no sound of its own — browsers don't let it — so the reader stands held where the voice
+  // left off, and Resume is what says the sentence again.
+  const again = deviceReload(page, store, messages);
+  const rows = await reopenedChannel(again);
+  await again.settle();
+  assert.deepEqual(again.deviceSpeech.utterances, [], "the reload spoke before the reader asked it to");
+  assert.equal(again.el("read-aloud-label").text(), "Resume", "the reload left no reader to resume");
+  assert.equal(rows[0].getAttribute("data-reading"), "true", "the reloaded row is not the one being read");
+  assert.equal(again.el("read-aloud").getAttribute("data-active"), "true", "the reload left reading mode");
+  await again.el("read-aloud").click();
+  await again.settle();
+  assert.deepEqual(again.deviceSpeech.utterances.map((one) => one.text), [RESUME_SENTENCES[2]],
+    "Resume after the reload did not say the exact sentence the page left on");
+  again.deviceSpeech.utterances[0].end();
+  await again.settle();
+  assert.equal(again.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[3],
+    "the resumed read did not go on from the sentence it resumed at");
+
+  // A brand-new window on the same device finds the same place: the record is the device's
+  // too, as the UI record is, and this window's own copy only decides a reload of it.
+  const fresh = deviceReload(again, store, messages, false);
+  await reopenedChannel(fresh);
+  await fresh.settle();
+  assert.equal(fresh.el("read-aloud-label").text(), "Resume", "a fresh window found no reader");
+  await fresh.el("read-aloud").click();
+  await fresh.settle();
+  assert.equal(fresh.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[3],
+    "a fresh window resumed somewhere other than where the last window left the read");
+});
+
+test("`#3505 reader-exact-resume`: a stopped or finished read leaves nothing for a reload to restore", async () => {
+  const messages = [message({ id: "1000000000000000001", content: RESUME_SENTENCES.join(" ") })];
+  // Stopped by the reader, mid-sentence.
+  const stoppedStore = new Map();
+  const stopped = await deviceReadAt(stoppedStore, 1, messages);
+  await stopped.el("read-aloud-stop").click();
+  await stopped.settle();
+  const stoppedAgain = deviceReload(stopped, stoppedStore, messages);
+  await reopenedChannel(stoppedAgain);
+  await stoppedAgain.settle();
+  assert.notEqual(stoppedAgain.el("read-aloud-label").text(), "Resume",
+    "a read the reader stopped came back on the reload");
+  assert.deepEqual(stoppedAgain.deviceSpeech.utterances, []);
+
+  // Heard to its end, and archived by it.
+  const doneStore = new Map();
+  const done = await deviceReadAt(doneStore, 4, messages);
+  done.deviceSpeech.utterances.at(-1).end();
+  await done.settle();
+  const doneAgain = deviceReload(done, doneStore, messages);
+  await reopenedChannel(doneAgain);
+  await doneAgain.settle();
+  assert.notEqual(doneAgain.el("read-aloud-label").text(), "Resume",
+    "a read heard to its end came back on the reload");
+});
+
+test("`#3505 reader-exact-resume`: a damaged or foreign reader record restores nothing and throws nothing", async () => {
+  const messages = [message({ id: "1000000000000000001", content: RESUME_SENTENCES.join(" ") })];
+  const store = new Map();
+  const page = await deviceReadAt(store, 2, messages);
+  const key = [...store.keys()].find((one) => String(one).includes("reader-place"));
+  assert.ok(key, "the premise: the read wrote no place down");
+  const kept = JSON.parse(store.get(key));
+  for (const [why, record] of [
+    ["damaged", "{not json"],
+    ["another credential", JSON.stringify({ ...kept, identity: "someone-else" })],
+    ["another channel", JSON.stringify({ ...kept, channel: "9990000000000000009" })],
+    ["another voice", JSON.stringify({ ...kept, playback: "audio", voice: "audio|agent|" })],
+    ["a chosen catalogue voice", JSON.stringify({ ...kept, playback: "audio", voice: "audio|wit|Ada" })],
+    ["a place hours old", JSON.stringify({ ...kept, at: kept.at - 2 * 60 * 60 * 1000 - 1 })],
+    ["a place past the message", JSON.stringify({ ...kept, parts: ["9990000000000000009"], id: "9990000000000000009" })],
+  ]) {
+    const copy = new Map(store);
+    copy.set(key, record);
+    const again = reloadWith(copy, messages, (p) => {
+      p.session = new Map([[key, record]]);
+      p.readAloud = DEVICE_SPEECH;
+      p.enableDeviceSpeech();
+    });
+    await reopenedChannel(again);
+    await again.settle();
+    assert.notEqual(again.el("read-aloud-label").text(), "Resume", `${why}: the record restored a reader anyway`);
+    assert.deepEqual(again.deviceSpeech.utterances, [], `${why}: something spoke`);
+    assert.equal(again.el("error").textContent, "", `${why}: the record put an error on the page`);
+  }
+});
+
+/** Three paragraphs of three sentences each, as the server renders and lists them. */
+const RESUME_PARAGRAPHS = [
+  "Alpha one opens the first paragraph here. Alpha two keeps its thought going on. Alpha three closes the first paragraph down.",
+  "Bravo one opens the second paragraph here. Bravo two is the sentence being heard. Bravo three closes the second one down.",
+  "Charlie one opens the third paragraph here. Charlie two keeps its thought going on. Charlie three closes the whole note down.",
+];
+const RESUME_BLOCKS = RESUME_PARAGRAPHS.map((text) => ({ kind: "paragraph", spoken: true, chars: text.length }));
+const resumeMessages = () => [message({ id: BLOCKED_ID, content: RESUME_PARAGRAPHS.join("\n\n"),
+  content_html: RESUME_PARAGRAPHS.map((text) => `<p>${text}</p>`).join("\n") + "\n" })];
+
+/** Arm a page for the cloud resume fixture: streamed audio, highlights and the three paragraphs. */
+function armCloudResume(p) {
+  p.enableStreamedAudio();
+  p.enableAbort();
+  p.speechBlocks[BLOCKED_ID] = RESUME_BLOCKS;
+  return p.enableHighlights();
+}
+
+/**
+ * A cloud page reading the long message, taken `heard` seconds (raw audio clock) into its
+ * second paragraph, whose two seconds arrived whole. `before` runs after sign-in, for a pace
+ * the read is asked for under.
+ */
+async function cloudReadInBravo(page, messages, highlights, heard = 1, before = null) {
+  await signIn(page);
+  if (before) await before(page);
+  const rows = await inReadingMode(page, messages);
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  await page.el("read-next").click();
+  await page.settle();
+  const stream = page.audioStreams.at(-1);
+  assert.equal(blockOf(stream.url), "1", "the premise: Next didn't reach the second paragraph");
+  stream.controller.bytes(joined(wavHeader(1000, 1), pcm(...new Array(2000).fill(0x2000))));
+  await page.settle();
+  stream.controller.drop();
+  await page.settle();
+  const speech = [...page.audio.sources].filter((source) => source.buffer.getChannelData(0)[0] !== 0).at(-1);
+  page.audio.currentTime = speech.startedAt + heard;
+  page.expireTimers(150);
+  await page.settle();
+  return { rows, speech, highlights };
+}
+
+/** Type a pace into its box, as the reader does. */
+async function typePace(page, pace) {
+  const box = page.el("read-speed-box");
+  box.value = String(pace);
+  await box.dispatch("change");
+  await page.settle();
+  assert.equal(box.value, `${pace}%`, `the premise: the pace isn't ${pace}%`);
+}
+
+test("`#3505 reader-exact-resume`: a reload cues the cloud reader at its exact paragraph and sentence, dropping only what was heard", async () => {
+  const store = new Map();
+  const messages = resumeMessages();
+  const page = newPage(store);
+  const highlights = armCloudResume(page);
+  // One second of the second paragraph is heard: its middle, in its second sentence.
+  await cloudReadInBravo(page, messages, highlights);
+  assert.equal(litSentence(highlights), "Bravo two is the sentence being heard.",
+    "the premise: the voice isn't in the second paragraph's second sentence");
+
+  // The reload. The reader stands held in the second paragraph with its sentence lit, and
+  // the cue bought no audio at all: preparing a ticket names the blocks for nothing, and a
+  // reader who never resumes mustn't be charged for the block. Resume is the ask.
+  let againHighlights = null;
+  const again = reloadWith(store, messages, (p) => {
+    p.session = page.session;
+    againHighlights = armCloudResume(p);
+  });
+  const againRows = await reopenedChannel(again);
+  await again.settle();
+  assert.equal(again.el("read-aloud-label").text(), "Resume", "the reload left no cloud reader to resume");
+  assert.equal(again.el("read-steer-count").text(), "2 of 3", "the reload cued another paragraph");
+  assert.equal(litBlock(againRows[0]), `p:${RESUME_PARAGRAPHS[1]}`, "the reload lit another paragraph");
+  assert.equal(litSentence(againHighlights), "Bravo two is the sentence being heard.",
+    "the reload didn't light the exact sentence the voice left on");
+  assert.deepEqual(again.audioStreams, [], "the reload bought audio before any gesture");
+  assert.deepEqual(again.speakCalls, [], "the reload bought the whole message before any gesture");
+  assert.equal(again.audio.state, "suspended", "the reload started the audio clock unasked");
+
+  // One press of Resume asks for that paragraph, named a resume rather than a fresh tap,
+  // and the same two seconds arrive again. Exactly the second already heard is dropped, so
+  // what stands scheduled is the second that wasn't — no earlier sentence, and none skipped.
+  await again.el("read-aloud").click();
+  await again.settle();
+  const resumed = again.audioStreams.at(-1);
+  assert.ok(resumed, "Resume asked for no audio");
+  assert.equal(blockOf(resumed.url), "1", "Resume asked for another paragraph");
+  assert.equal(reasonOf(resumed.url), "resume", "the ask doesn't name itself a resume");
+  resumed.controller.bytes(joined(wavHeader(1000, 1), pcm(...new Array(2000).fill(0x2000))));
+  await again.settle();
+  resumed.controller.drop();
+  await again.settle();
+  const kept = [...again.audio.sources].filter((source) => source.buffer.getChannelData(0)[0] !== 0);
+  assert.deepEqual(kept.map((source) => source.buffer.length), [1000],
+    "the resumed paragraph didn't drop exactly what had been heard");
+  assert.equal(again.audio.state, "running", "Resume didn't start the cued paragraph");
+  assert.equal(again.el("read-aloud-label").text(), "Pause");
+});
+
+test("`#3505 reader-exact-resume`: a drill-in after the clock crosses a paragraph captures that paragraph, not the one a timer last announced", async () => {
+  const { page, due } = await readScheduledMinutesAhead();
+  // Ten seconds into the second block. No announcement wakeup has run — on a loaded phone
+  // that timer is exactly what arrives late — so the segment a timer last named is still
+  // the first block, while the audio clock knows better.
+  page.audio.currentTime = due[1] + 10;
+  const snapshot = page.pure("readAloudOwner().readerSnapshot()");
+  assert.equal(snapshot.block, 1, "the capture named the paragraph the voice had already left");
+  assert.equal(snapshot.heardMs, 10_000, "the capture didn't keep how much of that paragraph was heard");
+  assert.equal(snapshot.heardDone, false);
+
+  // And what the switch resumes is that paragraph from there. The old capture said the first
+  // block was heard whole and carried its whole minute of heard time into the next one, so
+  // the resumed read dropped the second paragraph entire.
+  assert.equal(page.pure(`readAloudOwner().resumeReader(${JSON.stringify(snapshot)})`), true);
+  await page.settle();
+  const resumed = page.audioStreams.at(-1);
+  assert.equal(blockOf(resumed.url), "1", "the switch resumed another paragraph");
+  assert.equal(reasonOf(resumed.url), "view-switch");
+  resumed.controller.bytes(joined(wavHeader(10, 1), pcm(...new Array(600).fill(0x2000))));
+  await page.settle();
+  resumed.controller.drop();
+  await page.settle();
+  const kept = [...page.audio.sources].filter((source) => source.buffer.getChannelData(0)[0] !== 0).at(-1);
+  assert.equal(kept.buffer.length, 500, "the resumed paragraph didn't drop exactly its ten heard seconds");
+  assert.equal(page.el("read-steer-count").text(), "2 of 3");
+});
+
+test("`#3505 reader-exact-resume`: a read held while its jump was still loading carries its target and its hold", async () => {
+  const { page, rows } = await blockedRead();
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.el("read-aloud-label").text(), "Resume", "the premise: the read isn't held");
+  // Next while held, with the re-prepare held open: the paint stands on the second block and
+  // no audio exists yet, which is when a drill-in used to capture the top of the message,
+  // unheld.
+  page.setClock(page.clock() + 601_000);
+  let releasePrepare = () => {};
+  page.prepareHold = () => new Promise((resolve) => { releasePrepare = resolve; });
+  await page.el("read-next").click();
+  const snapshot = page.pure("readAloudOwner().readerSnapshot()");
+  assert.equal(snapshot.block, 1, "the pending jump's target wasn't captured");
+  assert.equal(snapshot.paused, true, "a held read was captured as playing");
+  assert.deepEqual([...snapshot.parts], [BLOCKED_ID]);
+  releasePrepare();
+  page.prepareHold = null;
+  await page.settle();
+  assert.equal(page.el("read-aloud-label").text(), "Resume", "the jump didn't cue up held");
+});
+
+test("`#3505 reader-exact-resume`: a pause in an earlier paragraph can't outvote the clock, and pagehide keeps the exact heard time", async () => {
+  const { page, due } = await readScheduledMinutesAhead();
+  // Held fifty seconds into the first block, resumed, and then taken ten seconds into the
+  // second with no wakeup run. The pause's fields belonged to the first paragraph; carrying
+  // them forward would have dropped fifty seconds of a paragraph only ten seconds heard.
+  page.audio.currentTime = due[0] + 50;
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.el("read-aloud-label").text(), "Resume", "the premise: the read isn't held");
+  await page.el("read-aloud").click();
+  await page.settle();
+  page.audio.currentTime = due[1] + 10;
+  const snapshot = page.pure("readAloudOwner().readerSnapshot()");
+  assert.equal(snapshot.block, 1);
+  assert.equal(snapshot.heardMs, 10_000, "an earlier paragraph's pause named this one's place");
+
+  // The page's last moments write the exact heard time, not the sentence tick's last look.
+  page.audio.currentTime = due[1] + 12.345;
+  for (const listener of page.windowListenersFor("pagehide")) listener({});
+  const kept = JSON.parse([...page.session.entries()].find(([key]) => String(key).includes("reader-place"))[1]);
+  assert.equal(kept.block, 1);
+  assert.equal(kept.heardMs, 12_345, "pagehide didn't keep exactly what had been heard");
+});
+
+test("`#3505 reader-exact-resume`: an accidental document link and Back leave the reader just where it was, except paused", async () => {
+  // The owner's own accident, walked as he makes it: a long message playing in its second
+  // paragraph, a document link inside that message tapped with partial attention, then Back.
+  // The first cut of this issue carried a thread drill-in and called that the case; entering
+  // Documents stopped a message read outright, and the stop erased the place the reload work
+  // had just taught the page to keep, so this walk fails on that tip and on the base alike.
+  const key = "github:octo/widgets@main:docs/guide.md";
+  const href = "https://github.com/octo/widgets/blob/main/docs/guide.md";
+  const messages = [message({ id: BLOCKED_ID, content: RESUME_PARAGRAPHS.join("\n\n"),
+    content_html: `<p>${RESUME_PARAGRAPHS[0]}</p>\n<p>${RESUME_PARAGRAPHS[1]}</p>\n` +
+      `<p>Charlie one opens the third paragraph here, and <a href="${href}" data-doc="${key}" ` +
+      `target="_blank" rel="noopener noreferrer nofollow">the guide</a> is linked from it. ` +
+      "Charlie two keeps its thought going on. Charlie three closes the whole note down.</p>\n" })];
+  const page = newPage(new Map(), SCRIPT, (p) => p.enableHistory());
+  const highlights = armCloudResume(page);
+  page.documents = [{ key, title: "The guide", content: "# The guide\n\nAll the words.\n", outline: ["The guide"] }];
+  await cloudReadInBravo(page, messages, highlights);
+  assert.equal(litSentence(highlights), "Bravo two is the sentence being heard.",
+    "the premise: the voice isn't mid-paragraph when the link is tapped");
+  assert.equal(page.el("read-aloud-label").text(), "Pause", "the premise: the read isn't playing");
+  const streamsBefore = page.audioStreams.length;
+
+  // The accidental tap, on the link itself.
+  const link = rowWithId(page, BLOCKED_ID).descendants().find((node) => node.tagName === "a");
+  assert.ok(link, "fixture: the long message drew no document link");
+  const tap = { button: 0, prevented: false, preventDefault() { this.prevented = true; }, stopPropagation() {} };
+  await link.dispatch("click", tap);
+  await page.settle();
+  assert.equal(tap.prevented, true, "the document link was left to the browser");
+  await untilDeepLink(page, () => !page.el("docs-reader").hidden && page.el("doc-title").text().includes("The guide"));
+  assert.equal(page.tab(), "docs", "the link didn't drill into the document view");
+  assert.equal(page.pure("readAloudOwner().nowPlaying"), null, "the message kept playing over the document");
+  assert.equal(page.pure("readAloudOwner().readingMode"), false, "Documents kept the channel's reading mode");
+
+  // Back, the reader's own. The reader stands just where it left off, except paused: the
+  // same paragraph counted and lit, its exact sentence lit inside it, reading mode back, and
+  // no audio bought for a Resume nobody has pressed yet.
+  await page.browserBack();
+  await untilDeepLink(page, () => !page.el("pane-discord").hidden && page.el("read-aloud-label").text() === "Resume");
+  await page.settle();
+  assert.equal(page.tab(), "discord", "Back landed somewhere other than the channel");
+  assert.equal(page.el("read-aloud-label").text(), "Resume", "Back left no reader to resume");
+  assert.equal(page.el("read-aloud").getAttribute("data-active"), "true", "Back left reading mode off");
+  assert.equal(page.el("read-steer-count").text(), "2 of 3", "Back cued another paragraph");
+  assert.equal(litBlock(rowWithId(page, BLOCKED_ID)), `p:${RESUME_PARAGRAPHS[1]}`,
+    "Back lit another paragraph than the one being heard");
+  assert.equal(litSentence(highlights), "Bravo two is the sentence being heard.",
+    "Back didn't light the exact sentence the voice left on");
+  assert.equal(page.audioStreams.length, streamsBefore, "the return bought audio before Resume");
+  assert.equal(page.audio.state, "suspended", "the return started the audio clock unasked");
+  assert.deepEqual(page.dismissCalls, [], "the accident archived the message");
+
+  // A single press of Resume, and only that: the same paragraph, from the second already
+  // heard, so the long message isn't started again and nothing is skipped.
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.audioStreams.length, streamsBefore + 1, "Resume didn't ask for exactly one block");
+  const resumed = page.audioStreams.at(-1);
+  assert.equal(blockOf(resumed.url), "1", "Resume asked for another paragraph");
+  assert.equal(reasonOf(resumed.url), "resume");
+  resumed.controller.bytes(joined(wavHeader(1000, 1), pcm(...new Array(2000).fill(0x2000))));
+  await page.settle();
+  resumed.controller.drop();
+  await page.settle();
+  const scheduled = [...page.audio.sources].filter((source) => source.buffer.getChannelData(0)[0] !== 0).at(-1);
+  assert.equal(scheduled.buffer.length, 1000,
+    "Resume didn't drop exactly the second that had been heard before the accident");
+  assert.equal(page.audio.state, "running");
+  assert.equal(page.el("read-aloud-label").text(), "Pause");
+});
+
+test("`#3505 reader-exact-resume`: on a Bluetooth route the sentence and the heard time read the speaker clock", async () => {
+  // A headset renders a quarter of a second before it speaks. The paragraph was always judged
+  // with that latency out, and the sentence and the heard milliseconds weren't, so one snapshot
+  // could name two sentences and a resume dropped a word nobody had heard.
+  const page = newPage(new Map());
+  const highlights = armCloudResume(page);
+  // 0.85 s rendered of a two-second paragraph whose first sentence ends near 0.71 s: the raw
+  // clock is into Bravo two, and the speaker, 250 ms behind it, is still on Bravo one.
+  await cloudReadInBravo(page, resumeMessages(), highlights, 0);
+  page.audio.outputLatency = 0.25;
+  const speech = [...page.audio.sources].filter((source) => source.buffer.getChannelData(0)[0] !== 0).at(-1);
+  page.audio.currentTime = speech.startedAt + 0.85;
+  page.expireTimers(150);
+  await page.settle();
+  assert.equal(litSentence(highlights), "Bravo one opens the second paragraph here.",
+    "the light ran a quarter of a second ahead of the speaker");
+  const snapshot = page.pure("readAloudOwner().readerSnapshot()");
+  assert.equal(snapshot.block, 1);
+  assert.equal(snapshot.sentence, 0, "the kept sentence came from another clock than the light");
+  assert.equal(snapshot.heardMs, 600, "the kept place counted audio the headset hadn't spoken yet");
+
+  // The boundary a timer hasn't announced, judged the same way: ten seconds heard in the
+  // second block while the raw clock stands a quarter of a second past that.
+  const ahead = await readScheduledMinutesAhead({ outputLatency: 0.25 });
+  ahead.page.audio.currentTime = ahead.due[1] + 10.25;
+  const crossed = ahead.page.pure("readAloudOwner().readerSnapshot()");
+  assert.equal(crossed.block, 1);
+  assert.equal(crossed.heardMs, 10_000, "a crossing capture dropped the route's latency unheard");
+  // And a press steps from the paragraph being heard, not the one a timer last announced:
+  // its own page, since the capture above already put that read in the right block.
+  const stepping = await readScheduledMinutesAhead();
+  stepping.page.audio.currentTime = stepping.due[1] + 10;
+  await stepping.page.el("read-next").click();
+  await stepping.page.settle();
+  assert.equal(blockOf(stepping.page.audioStreams.at(-1).url), "2",
+    "Next stepped from the paragraph the voice had already left");
+});
+
+test("`#3505 reader-exact-resume`: a pace changed while held resumes at the words heard, and another cloud voice restores nothing", async () => {
+  const store = new Map();
+  const messages = resumeMessages();
+  const page = newPage(store);
+  const highlights = armCloudResume(page);
+  await cloudReadInBravo(page, messages, highlights, 1, (p) => typePace(p, 100));
+  // Held one second into the second paragraph, and only then is the pace doubled. The held
+  // read waits for its resume, as `#567` has it do, which is exactly where the old record lost
+  // the plot: it kept a thousand milliseconds and said nothing about what pace they were.
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.el("read-aloud-label").text(), "Resume", "the premise: the read isn't held");
+  await typePace(page, 200);
+  page.expireTimers(sourceConstant("READ_SPEED_SETTLE_MS"));
+  await page.settle();
+  const key = [...store.keys()].find((one) => String(one).includes("reader-place"));
+  const kept = JSON.parse(store.get(key));
+  assert.equal(kept.pace, 100, "the record didn't name the pace its milliseconds were measured at");
+  assert.equal(kept.voice, "audio|agent|", "the record didn't name the exact voice");
+  assert.equal(kept.heardMs, 1000);
+
+  // A reload at 200%. The same paragraph and sentence cue held for nothing, and Resume drops
+  // one second of words — five hundred milliseconds of the faster audio, whose whole paragraph
+  // is now one second. Dropping the old thousand would have skipped the paragraph entire.
+  let againHighlights = null;
+  const again = reloadWith(store, messages, (p) => {
+    p.session = page.session;
+    againHighlights = armCloudResume(p);
+  });
+  await reopenedChannel(again);
+  await again.settle();
+  assert.equal(again.el("read-speed-box").value, "200%", "the premise: the reload didn't keep the new pace");
+  assert.equal(again.el("read-aloud-label").text(), "Resume");
+  assert.equal(again.el("read-steer-count").text(), "2 of 3");
+  assert.equal(litSentence(againHighlights), "Bravo two is the sentence being heard.");
+  assert.deepEqual(again.audioStreams, [], "the cue bought audio before Resume");
+  await again.el("read-aloud").click();
+  await again.settle();
+  const resumed = again.audioStreams.at(-1);
+  assert.equal(blockOf(resumed.url), "1");
+  assert.ok(again.prepareCalls.some((asked) => asked.speed === 2),
+    `nothing was prepared at the new pace: ${JSON.stringify(again.prepareCalls)}`);
+  resumed.controller.bytes(joined(wavHeader(1000, 1), pcm(...new Array(1000).fill(0x2000))));
+  await again.settle();
+  resumed.controller.drop();
+  await again.settle();
+  const scheduled = [...again.audio.sources].filter((source) => source.buffer.getChannelData(0)[0] !== 0);
+  assert.deepEqual(scheduled.map((source) => source.buffer.length), [500],
+    "the resume dropped old-pace milliseconds into new-pace audio");
+
+  // The same place in another cloud voice's mouth isn't a place at all. Playback is "audio"
+  // either way, which is why the record names the voice and not only the route.
+  for (const [why, voice] of [["a Wit.ai voice", "audio|wit|"], ["a chosen Wit.ai voice", "audio|wit|Ada"]]) {
+    const copy = new Map(store);
+    copy.set(key, JSON.stringify({ ...kept, voice }));
+    const other = reloadWith(copy, messages, (p) => {
+      p.session = new Map([[key, copy.get(key)]]);
+      armCloudResume(p);
+    });
+    await reopenedChannel(other);
+    await other.settle();
+    assert.notEqual(other.el("read-aloud-label").text(), "Resume", `${why}: the place cued anyway`);
+    assert.deepEqual(other.audioStreams, [], `${why}: something was asked for`);
+  }
+});
+
+test("`#3505 reader-exact-resume`: Voice and another channel shelve the reader held, and a stale place never cues hours later", async () => {
+  const messages = [message({ id: "1000000000000000001", channel_id: CHANNEL.id, content: RESUME_SENTENCES.join(" ") })];
+  const elsewhere = [message({ id: "1000000000000000009", channel_id: OTHER_CHANNEL.id, content: "Build noise nobody read." })];
+  const page = devicePage();
+  page.channels = [{ ...CHANNEL }, { ...OTHER_CHANNEL }];
+  serveByChannel(page, { [CHANNEL.id]: messages, [OTHER_CHANNEL.id]: elsewhere });
+  await signIn(page);
+  const rows = await inReadingMode(page, []);
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  page.deviceSpeech.utterances[0].end();
+  await page.settle();
+  page.deviceSpeech.utterances[1].end();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[2],
+    "the premise: the read isn't on its third sentence");
+
+  // Voice: the sound goes, the place doesn't. Coming back cues it held, and Resume says the
+  // exact sentence, as the document return does.
+  await chooseMode(page, "voice");
+  await page.settle();
+  assert.equal(page.pure("readAloudOwner().nowPlaying"), null, "the message kept playing over the call");
+  await chooseMode(page, "discord");
+  await page.settle();
+  assert.equal(page.el("read-aloud-label").text(), "Resume", "Voice lost the reader");
+  assert.equal(page.deviceSpeech.utterances.length, 3, "the return spoke before Resume");
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[2],
+    "Resume after Voice didn't say the exact sentence");
+
+  // Another channel: the read belonged to the one left, so nothing plays or cues here, and
+  // coming back inside the sitting finds it held where it was.
+  await readChannel(page, OTHER_CHANNEL.id);
+  assert.equal(page.pure("readAloudOwner().nowPlaying"), null, "the read played on over another channel");
+  assert.notEqual(page.el("read-aloud-label").text(), "Resume", "another channel cued this channel's reader");
+  await readChannel(page, CHANNEL.id);
+  // The channel's own read lands behind its saved rows; the reader cues when it does, rather
+  // than from the cache, so an edit made meanwhile is the text it judges.
+  await untilDeepLink(page, () => page.el("read-aloud-label").text() === "Resume");
+  assert.equal(page.el("read-aloud-label").text(), "Resume", "coming back to the channel lost the reader");
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[2]);
+
+  // Hours later is another sitting. The same departure, with the clock taken past the
+  // place's age while the other channel stands, cues nothing on the return — and the record
+  // goes, so no later reading that lands can stand it up either.
+  await readChannel(page, OTHER_CHANNEL.id);
+  page.setClock(page.clock() + 2 * 60 * 60 * 1000 + 60_000);
+  await readChannel(page, CHANNEL.id);
+  await untilDeepLink(page, () => ![...page.storage.keys()].some((key) => String(key).includes("reader-place")));
+  await page.settle();
+  assert.notEqual(page.el("read-aloud-label").text(), "Resume", "a stale place cued hours later");
+  assert.equal([...page.storage.keys()].some((key) => String(key).includes("reader-place")), false,
+    "the stale record stayed for a later reading to cue");
+});
+
+test("`#3505 reader-exact-resume`: Main and All keep the reader held, and an edited message cues at its start", async () => {
+  const messages = [message({ id: "1000000000000000001", content: RESUME_SENTENCES.join(" ") })];
+  const page = devicePage();
+  page.threadingSupported = true;
+  await signIn(page);
+  const rows = await inReadingMode(page, messages);
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  page.deviceSpeech.utterances[0].end();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[1], "the premise: not the second sentence");
+  // A thread drill-in still carries a read playing; a switch between Main and All shelves it
+  // held, because the reader changed what they're looking at and didn't ask for sound over it.
+  await pickThread(page, page.el("thread-select").value === "main" ? "flat" : "main");
+  await page.settle();
+  assert.equal(page.el("read-aloud-label").text(), "Resume", "the view switch ended the reader");
+  assert.equal(page.deviceSpeech.utterances.length, 2, "the switch spoke before Resume");
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[1],
+    "Resume after the view switch didn't say the exact sentence");
+
+  // The message is edited while the page is away: its old chunk names other words now, so
+  // the reader cues at the start, rather than landing nowhere in particular.
+  const store = new Map();
+  const before = await deviceReadAt(store, 2, messages);
+  const edited = [message({ id: "1000000000000000001",
+    content: "A rewritten opening sentence replaces the whole note. " + RESUME_SENTENCES.slice(1).join(" ") })];
+  const again = deviceReload(before, store, edited);
+  await reopenedChannel(again);
+  await again.settle();
+  assert.equal(again.el("read-aloud-label").text(), "Resume", "an edit lost the reader outright");
+  await again.el("read-aloud").click();
+  await again.settle();
+  assert.match(again.deviceSpeech.utterances.at(-1).text, /rewritten opening sentence/,
+    "the edited message resumed by a stale chunk");
+});
+
+test("`#3505 reader-exact-resume`: a cue whose preparation fails still buys no audio until Resume", async () => {
+  // The whole-message route has no blocks to cue by, and its blob is the vendor's work done in
+  // one ask, so deferring only the streamed block would have left the dearest ask at the cue.
+  const store = new Map();
+  const messages = resumeMessages();
+  const page = newPage(store);
+  const highlights = armCloudResume(page);
+  await cloudReadInBravo(page, messages, highlights);
+  const again = reloadWith(store, messages, (p) => {
+    p.session = page.session;
+    armCloudResume(p);
+    p.prepareFails = true;
+  });
+  await reopenedChannel(again);
+  await again.settle();
+  assert.equal(again.el("read-aloud-label").text(), "Resume", "a failed preparation lost the reader");
+  assert.deepEqual(again.speakCalls, [], "the cue fetched the whole message before any gesture");
+  assert.deepEqual(again.audioStreams, []);
+  await again.el("read-aloud").click();
+  await again.settle();
+  assert.deepEqual(again.speakCalls, [BLOCKED_ID], "Resume didn't ask for the message");
+  assert.equal(again.el("read-aloud-label").text(), "Pause");
+});
+
+test("`#3505 reader-exact-resume`: Settings, Help and sign-in shelve a device read, and the return cues it", async () => {
+  // The screens that take a device read's sound away used to take its place with it: an
+  // ordinary stop in `showScreen`, which the first delta's "however you leave it" never
+  // reached. Each leg walks on a sentence, so a return that cued an older place fails too.
+  const messages = [message({ id: "1000000000000000001", content: RESUME_SENTENCES.join(" ") })];
+  const page = await deviceReadAt(new Map(), 2, messages);
+
+  await page.el("open-settings").click();
+  await page.settle();
+  assert.equal(page.screen(), "settings", "the premise: Settings isn't up");
+  assert.equal(page.pure("readAloudOwner().nowPlaying"), null, "the device read played over Settings");
+  await page.el("close-settings").click();
+  await page.settle();
+  assert.equal(page.el("read-aloud-label").text(), "Resume", "Settings lost the reader");
+  assert.equal(page.deviceSpeech.utterances.length, 3, "the return spoke before Resume");
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[2],
+    "Resume after Settings didn't say the exact sentence");
+  page.deviceSpeech.utterances.at(-1).end();
+  await page.settle();
+
+  // Help from the list itself, not through Settings, so its own departure is what's judged.
+  await press(page, page.el("scroll-area"), "?", { shiftKey: true });
+  await page.settle();
+  assert.equal(page.screen(), "help", "the premise: Help isn't up");
+  assert.equal(page.pure("readAloudOwner().nowPlaying"), null, "the device read played over Help");
+  await page.el("close-help").click();
+  await page.settle();
+  assert.equal(page.el("read-aloud-label").text(), "Resume", "Help lost the reader");
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[3],
+    "Resume after Help didn't say the sentence the read had reached by then");
+  page.deviceSpeech.utterances.at(-1).end();
+  await page.settle();
+
+  // The sign-in screen shown over a standing read. Forgetting a token is a different act —
+  // it clears the channel first, deliberately — and this is the screen change alone.
+  page.pure("showScreen('signin')");
+  await page.settle();
+  assert.equal(page.pure("readAloudOwner().nowPlaying"), null, "the device read played over sign-in");
+  page.pure("showScreen('main')");
+  await page.settle();
+  assert.equal(page.el("read-aloud-label").text(), "Resume", "sign-in lost the reader");
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[4],
+    "Resume after sign-in didn't say the exact sentence");
+});
+
+test("`#3505 reader-exact-resume`: a cloud read the device voice took over cues after a document link, and a thread carry keeps it", async () => {
+  // Who spoke and what stood selected are different facts. The record used to name only the
+  // device, so the cloud selection that was still standing wouldn't cue its chunks after a
+  // document link, and a thread carry refused the capture without saving it anywhere.
+  const key = "github:octo/widgets@main:docs/guide.md";
+  const href = "https://github.com/octo/widgets/blob/main/docs/guide.md";
+  const messages = [message({ id: "1000000000000000001", content: RESUME_SENTENCES.join(" "),
+    content_html: `<p>${RESUME_SENTENCES.join(" ")} And <a href="${href}" data-doc="${key}" ` +
+      `target="_blank" rel="noopener noreferrer nofollow">the guide</a> is linked from it.</p>\n` })];
+  const page = newPage(new Map(), SCRIPT, (p) => p.enableHistory());
+  page.enableStreamedAudio();
+  page.enableDeviceSpeech();
+  page.documents = [{ key, title: "The guide", content: "# The guide\n\nAll the words.\n", outline: ["The guide"] }];
+  await signIn(page);
+  const rows = await inReadingMode(page, messages);
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  // The cloud voice answers with silence (`#548`), and the reader takes the device voice.
+  page.audioStreams[0].controller.bytes(joined(wavHeader(24000, 1), silentPcm(20400)));
+  page.audioStreams[0].controller.drop();
+  await page.settle();
+  assert.equal(page.el("read-on-device").hidden, false, "the premise: the device voice wasn't offered");
+  await page.el("read-on-device").click();
+  await page.settle();
+  page.deviceSpeech.utterances[0].end();
+  await page.settle();
+  page.deviceSpeech.utterances[1].end();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[2],
+    "the premise: the device read isn't on its third sentence");
+  assert.equal(page.el("settings-audio-source").value, "agent",
+    "the premise: Read with device voice changed the selection");
+  const kept = JSON.parse([...page.storage.entries()].find(([name]) => String(name).includes("reader-place"))[1]);
+
+  // The owner's accident on this read: the document link, then Back.
+  const link = rowWithId(page, "1000000000000000001").descendants().find((node) => node.tagName === "a");
+  const tap = { button: 0, prevented: false, preventDefault() { this.prevented = true; }, stopPropagation() {} };
+  await link.dispatch("click", tap);
+  await page.settle();
+  await untilDeepLink(page, () => !page.el("docs-reader").hidden && page.el("doc-title").text().includes("The guide"));
+  await page.browserBack();
+  await untilDeepLink(page, () => !page.el("pane-discord").hidden && page.el("read-aloud-label").text() === "Resume");
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.length, 3, "the return spoke before Resume");
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[2],
+    "Back didn't give the device reader its exact sentence back under the cloud selection");
+  assert.deepEqual([kept.voice, kept.selectedVoice], ["browser|device|", "audio|agent|"],
+    "the record didn't name both the voice that spoke and the selection it spoke under");
+  page.deviceSpeech.utterances.at(-1).end();
+  await page.settle();
+
+  // A thread switch's own sequence — capture, stop, take up in the new view — carries the
+  // device chunks playing, rather than refusing a voice the selection doesn't name.
+  const snapshot = page.pure("readAloudOwner().readerSnapshot()");
+  page.pure("readAloudOwner().stopReading()");
+  assert.equal(page.pure(`readAloudOwner().resumeReader(${JSON.stringify(snapshot)})`), true,
+    "the thread carry refused the device read it had captured");
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[3],
+    "the carry didn't take the device read up at its exact sentence");
+});
+
+test("`#3505 reader-exact-resume`: changing a Wit.ai voice while a read plays keeps its capture, and choosing it back cues it", async () => {
+  // A real catalogue, not a mutated record: Ada reads, Bryn is chosen in Settings while Ada
+  // is still speaking, and a thread switch then captures a read the standing voice can't
+  // take up. That refusal used to be the end of the place.
+  const page = newPage(new Map());
+  const highlights = armCloudResume(page);
+  page.readAloud = { backend: "wit", label: "Wit.ai", playback: "audio", local_only: false,
+    pacing: { min: 50, max: 200, step: 1, own_max: 200 } };
+  page.witVoices = ["Ada", "Bryn"];
+  const choose = async (name) => {
+    const picker = page.el("settings-wit-voice");
+    picker.value = name;
+    await picker.dispatch("change");
+    await page.settle();
+    assert.equal(picker.value, name, `the premise: the picker isn't on ${name}`);
+  };
+  await cloudReadInBravo(page, resumeMessages(), highlights, 1, async (p) => {
+    await p.settle();
+    assert.equal(p.el("settings-wit-voice").disabled, false, "the premise: the catalogue didn't load");
+    await choose("Ada");
+  });
+  assert.equal(litSentence(highlights), "Bravo two is the sentence being heard.",
+    "the premise: Ada isn't mid-paragraph");
+
+  await page.el("open-settings").click();
+  await page.settle();
+  assert.notEqual(page.pure("readAloudOwner().nowPlaying"), null,
+    "the premise: a cloud read didn't play on over Settings");
+  await choose("Bryn");
+  await page.el("close-settings").click();
+  await page.settle();
+  assert.notEqual(page.pure("readAloudOwner().nowPlaying"), null,
+    "choosing a voice for later reads stopped the read in progress");
+
+  // The thread switch's sequence. Bryn can't take Ada's heard milliseconds up, and the
+  // capture waits held instead of going with the stop.
+  const snapshot = page.pure("readAloudOwner().readerSnapshot()");
+  assert.equal(snapshot.voice, "audio|wit|Ada", "the capture didn't name the voice that spoke");
+  page.pure("readAloudOwner().stopReading()");
+  assert.equal(page.pure(`readAloudOwner().resumeReader(${JSON.stringify(snapshot)})`), false,
+    "another catalogue voice took the place up anyway");
+  const keptEntry = [...page.storage.entries()].find(([name]) => String(name).includes("reader-place"));
+  assert.ok(keptEntry, "the refused carry discarded the capture outright");
+  const kept = JSON.parse(keptEntry[1]);
+  assert.deepEqual([kept.voice, kept.block, kept.heardMs, kept.paused], ["audio|wit|Ada", 1, 1000, true],
+    "the refused carry discarded the exact place it had captured");
+  assert.notEqual(page.el("read-aloud-label").text(), "Resume", "Bryn cued Ada's reader");
+
+  // Choosing Ada back cues it on that act alone: no poll is run, and the label is read
+  // before Settings closes, so neither a reading landing nor the return can take credit.
+  await page.el("open-settings").click();
+  await page.settle();
+  await choose("Ada");
+  assert.equal(page.el("read-aloud-label").text(), "Resume",
+    "choosing the voice back didn't cue the waiting reader");
+  await page.el("close-settings").click();
+  await page.settle();
+  assert.equal(page.el("read-steer-count").text(), "2 of 3", "the return cued another paragraph");
+  assert.equal(litSentence(highlights), "Bravo two is the sentence being heard.");
+  const streams = page.audioStreams.length;
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.audioStreams.length, streams + 1, "Resume didn't ask for exactly one block");
+  assert.equal(blockOf(page.audioStreams.at(-1).url), "1", "Resume asked for another paragraph");
+});
+
+test("`#3505 reader-exact-resume`: toggling the voice source shelves a standing read, and toggling back cues it with no poll", async () => {
+  const page = devicePage();
+  page.readAloud = { backend: "conversation", label: "Internal voice preview", playback: "audio",
+    local_only: false, pacing: { min: 50, max: 200, step: 1, own_max: 200 } };
+  await signIn(page);
+  const rows = await inReadingMode(page, [message({ id: "1000000000000000001", content: RESUME_SENTENCES.join(" ") })]);
+  await page.el("audio-source").click();
+  await page.settle();
+  assert.equal(page.el("settings-audio-source").value, "device", "the premise: the device voice isn't selected");
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  page.deviceSpeech.utterances[0].end();
+  await page.settle();
+  page.deviceSpeech.utterances[1].end();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[2], "the premise: not the third sentence");
+
+  // Away while it speaks, then straight back. No channel reading runs between the presses,
+  // which is the quiet channel's case: the toggle itself has to cue what it made possible.
+  await page.el("audio-source").click();
+  await page.settle();
+  assert.equal(page.pure("readAloudOwner().nowPlaying"), null, "the device read played on under the cloud voice");
+  assert.notEqual(page.el("read-aloud-label").text(), "Resume", "the cloud voice cued the device place");
+  await page.el("audio-source").click();
+  await page.settle();
+  assert.equal(page.el("read-aloud-label").text(), "Resume", "toggling back left the reader waiting for a poll");
+  assert.equal(page.deviceSpeech.utterances.length, 3, "the toggle spoke before Resume");
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[2],
+    "Resume after the toggle didn't say the exact sentence");
+});
+
+test("`#3505 reader-exact-resume`: an unchanged delta is a landed reading, and a waiting reader cues on it", async () => {
+  // The no-draw refresh returned before the rows-landed signal, so a reader waiting for a
+  // reading waited for the channel to change. Shelving on the channel itself is the one
+  // waiting state no return or toggle has already answered, which is what isolates the poll.
+  const messages = [message({ id: "1000000000000000001", content: RESUME_SENTENCES.join(" ") })];
+  const page = devicePage();
+  page.threadingSupported = true;
+  page.messages = messages;
+  page.threads = [];
+  const server = forwardTimeline(page);
+  await signIn(page);
+  const rows = await inReadingMode(page, messages);
+  await pollOnce(page);
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  page.deviceSpeech.utterances[0].end();
+  await page.settle();
+  page.deviceSpeech.utterances[1].end();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[2], "the premise: not the third sentence");
+  assert.equal(page.pure("readAloudOwner().shelveReader()"), true);
+  await page.settle();
+  assert.notEqual(page.el("read-aloud-label").text(), "Resume", "the premise: something cued the reader already");
+  const reads = server.reads.length;
+  const drawn = page.el("discord-log").children[0];
+  await pollOnce(page);
+  assert.ok(server.reads.length > reads && server.reads.at(-1).after !== null,
+    `the premise: the poll wasn't a delta (${JSON.stringify(server.reads.slice(reads))})`);
+  assert.equal(page.el("discord-log").children[0], drawn, "the premise: the unchanged delta redrew its rows");
+  assert.equal(page.el("read-aloud-label").text(), "Resume", "a quiet channel left the waiting reader waiting");
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[2]);
+});
+
+test("`#3505 reader-exact-resume`: an edit landing during playback isn't digested as words the voice said", async () => {
+  // The place used to recompute its digest from the messages as drawn at every tick, so an
+  // edit that landed mid-read replaced the digest along with the words and the return
+  // resumed by the old chunk into the new text. The digest belongs to the read's start.
+  const messages = [message({ id: "1000000000000000001", content: RESUME_SENTENCES.join(" ") })];
+  const page = await deviceReadAt(new Map(), 2, messages);
+  const rewritten = [
+    "A rewritten opening sentence replaces the whole note entirely.",
+    "The rewritten second sentence keeps another thought going on.",
+    "The rewritten third sentence stands where the old one was heard.",
+    "The rewritten fourth sentence records a different fallback tonight.",
+  ];
+  page.messages = [{ ...messages[0], content: rewritten.join(" ") }];
+  await reReadChannel(page);
+  assert.match(rowWithId(page, "1000000000000000001").text(), /rewritten opening/,
+    "the premise: the edit didn't land during playback");
+  assert.notEqual(page.pure("readAloudOwner().nowPlaying"), null,
+    "the premise: the edit stopped the read it landed under");
+
+  await chooseMode(page, "voice");
+  await page.settle();
+  await chooseMode(page, "discord");
+  await page.settle();
+  assert.equal(page.el("read-aloud-label").text(), "Resume", "the edit lost the reader outright");
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, rewritten[0],
+    "the return resumed by a chunk of the old words into the rewritten message");
+
+  // And the restarted read is a read of the new words, not a place forever judged against
+  // the old digest: its next departure keeps the sentence it had reached in them.
+  page.deviceSpeech.utterances.at(-1).end();
+  await page.settle();
+  await chooseMode(page, "voice");
+  await page.settle();
+  await chooseMode(page, "discord");
+  await page.settle();
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, rewritten[1],
+    "a later departure started the rewritten message over again");
+});
+
+test("`#3505 reader-exact-resume`: a later part deleted meanwhile restarts at the message that remains", async () => {
+  // A deleted part digests as null, and null used to read as unedited — the one change the
+  // digest most needed to catch was the one it excused.
+  const store = new Map();
+  const first = message({ id: "1000000000000000001", timestamp: "2026-08-19T14:00:00Z",
+    content: RESUME_SENTENCES.slice(0, 3).join(" ") });
+  const messages = [first, message({ id: "1000000000000000002", timestamp: "2026-08-19T14:00:01Z",
+    content: RESUME_SENTENCES.slice(3).join(" ") })];
+  const page = await deviceReadAt(store, 2, messages);
+  const kept = JSON.parse([...store.entries()].find(([name]) => String(name).includes("reader-place"))[1]);
+  assert.deepEqual(kept.parts, ["1000000000000000001", "1000000000000000002"],
+    "the premise: the read didn't hold both parts of the combined row");
+
+  const again = deviceReload(page, store, [first]);
+  await reopenedChannel(again);
+  await again.settle();
+  assert.equal(again.el("read-aloud-label").text(), "Resume", "the deletion lost the reader outright");
+  await again.el("read-aloud").click();
+  await again.settle();
+  assert.equal(again.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[0],
+    "the reload resumed by indexes into a row that no longer holds all its messages");
+  assert.equal(again.el("error").textContent, "", "the deleted part was asked for anyway");
+});
+
+test("`#3505 reader-exact-resume`: a cue preparation couldn't cut into blocks resumes at the message's start", async () => {
+  // Preparation fails at the cue and succeeds at Resume, which is where the old shape did
+  // its damage: whole parts beside a paragraph's heard offset, so the jump took block null
+  // plus that offset into the first paragraph. An unstreamed read reopens at its message.
+  const store = new Map();
+  const messages = resumeMessages();
+  const page = newPage(store);
+  const highlights = armCloudResume(page);
+  await cloudReadInBravo(page, messages, highlights);
+  const again = reloadWith(store, messages, (p) => {
+    p.session = page.session;
+    armCloudResume(p);
+    p.prepareFails = true;
+  });
+  await reopenedChannel(again);
+  await again.settle();
+  assert.equal(again.el("read-aloud-label").text(), "Resume", "a failed preparation lost the reader");
+  assert.deepEqual(again.audioStreams, [], "the cue bought audio before any gesture");
+  assert.deepEqual(again.speakCalls, [], "the cue fetched the whole message before any gesture");
+
+  again.prepareFails = false;
+  await again.el("read-aloud").click();
+  await again.settle();
+  const resumed = again.audioStreams.at(-1);
+  assert.ok(resumed, "Resume asked for no streamed block once preparation worked again");
+  assert.equal(blockOf(resumed.url), "0", "Resume didn't start at the message's first paragraph");
+  resumed.controller.bytes(joined(wavHeader(1000, 1), pcm(...new Array(2000).fill(0x2000))));
+  await again.settle();
+  resumed.controller.drop();
+  await again.settle();
+  const scheduled = [...again.audio.sources].filter((source) => source.buffer.getChannelData(0)[0] !== 0);
+  assert.deepEqual(scheduled.map((source) => source.buffer.length), [2000],
+    "Resume dropped the middle paragraph's heard time into the first paragraph");
 });

@@ -35,6 +35,10 @@ export interface ScreenShowingDependencies {
   browserReading(): boolean;
   /** Stop the read aloud (`readAloudOwner().stopReading`). */
   stopReading(): void;
+  /** `#3505`: shelve a message read held at its exact place; false where none stands. */
+  shelveReader?(): boolean;
+  /** `#3505`: cue a shelved reader held, where its message stands drawn again. */
+  tryRestoreReader?(): void;
   /** Close Settings' pop-out over Recently dismissed (`dismissedSendsView.close`, `#348 settings-dynamic-lists`). */
   closeDismissedSends(): void;
   /** Draw Settings' Recently dismissed (`dismissedSendsView.render`, `#193 compose-draft-loss`). */
@@ -141,7 +145,13 @@ export function createScreenShowing(deps: ScreenShowingDependencies): ScreenShow
     el(`screen-${name}`).hidden = false;
     if (!main) {
       // And a device-voice read Read with device voice started under the cloud voice (`#548`).
-      if (deps.browserReading()) deps.stopReading();
+      // `#3505 reader-exact-resume`: its sound goes with the main screen, as it always did,
+      // and its place doesn't. Settings, Help and sign-in shelve a message read held through
+      // the one departure, because the ordinary stop here erased exactly what a document
+      // link had learned to keep; a document read, and nothing, still stop ordinarily. A
+      // cloud read plays on over these screens, also as before, which is what lets a
+      // catalogue voice change in Settings while it speaks.
+      if (deps.browserReading() && !deps.shelveReader?.()) deps.stopReading();
       deps.disarmClear();
     }
     // `#348 settings-dynamic-lists`. The pop-out over Recently dismissed is Settings', and goes with it.
@@ -194,6 +204,11 @@ export function createScreenShowing(deps: ScreenShowingDependencies): ScreenShow
     // `#402 who-is-who-channel-box`. Who is who in the box's channel, as the census stands now.
     if (name === "settings" && previous !== "settings") deps.renderIdentities();
     if (name !== previous || deps.focusLost()) deps.settleFocus();
+    // `#3505`: the main screen is up and its lists are laid out, so a reader shelved on
+    // the way into Settings, Help or sign-in cues itself held on the return. A quiet
+    // channel owes no delta to cue it by, and the restore waits by itself where the view,
+    // channel, voice or drawn message isn't the place's.
+    if (main) deps.tryRestoreReader?.();
     // `#304 back-gesture-in-app`. A screen opened has an entry to go back through, and one left has none.
     deps.scheduleBackSync();
   }

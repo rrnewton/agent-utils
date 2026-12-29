@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-aloud continues into the thread and back out, in real Chromium.
+"""Read-aloud continues into the thread, back out and across a reload, in real Chromium.
 
 `#1838 vibe-talk-reader-continues-into-thread`. The owner (thread 170, 2026-11-18): "I was
 playing a message in read mode and I clicked the thread button at the top of the message to
@@ -12,15 +12,26 @@ whose reply 205 heads a five-reply thread, read by the device voice (a `speechSy
 in before the page loads: each utterance recorded with its text, and when it started and
 ended, one sentence an utterance as the page chunks it, and no utterance ending until the
 walk ends it or the page cancels it, `#2476`). At 412x915 by touch and 1280x800
-with a mouse, in the dark scheme:
+with a mouse, in the light scheme and the dark:
 
   in All, the long reply 205 is placed at a measured offset and read; mid-way through its
   second chunk its Thread button is tapped -> the thread opens with 205 at that offset (the
   `#1818` anchor), the reader is still playing, and the first thing said in the thread is the
-  chunk it was on (or the one before) -> the read goes on to the thread's next reply, as Read
-  with Autoplay does in that view -> Back while that reply plays: it is said again in All ->
-  drilling in once more and then switching to Main, which does not show the reply, stops the
-  read cleanly and says so on the status line. No page error at any step.
+  exact chunk it was on (`#3505 reader-exact-resume`) -> the read goes on to the thread's next
+  reply, as Read with Autoplay does in that view -> Back while that reply plays: it is said
+  again in All -> the page reloads mid-sentence, as a phone reclaiming the app takes it: the
+  reader stands held on that reply with no sound of its own, and Resume says the exact
+  sentence it left on -> Settings opened over that sentence and closed again: the sound
+  goes with the main screen, the place doesn't, and Resume says the same sentence
+  (`#3505`) -> drilling in once more and then switching to Main, which does not
+  show the reply, stops the read cleanly and says so on the status line. No page error at
+  any step.
+
+The same sizes and schemes then walk the owner's own accident on a streamed cloud voice
+(`#3505`), because a device strip can't show the sentence Back has to give back: a long
+message plays into its middle paragraph, the document link inside it is tapped, and Back
+finds the reader paused there with its exact sentence lit and no block asked for. Resume is
+the first ask, and a reload mid-paragraph reopens it held in that sentence.
 
 Pass --screenshots DIR to keep a PNG of each state for review; --web-root DIR to run the same
 walk against another copy of the page.
@@ -30,8 +41,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import mimetypes
 import os
+import struct
 import tempfile
 import threading
 import time
@@ -39,7 +52,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import page_sources
@@ -78,6 +91,48 @@ NEXT_TEXT = (
     "Following reply part two adds the one detail the note had asked for. "
     "Following reply part three agrees to watch the lane tonight."
 )
+
+# `#3505 reader-exact-resume`, the owner's own accident on a streamed cloud voice: a long
+# message whose middle paragraph is mostly one sentence, so a loaded host can't stall this
+# process past it, and a document link inside its last paragraph. The device walk above can
+# show a strip and a row; only streamed audio lights a sentence, which is what Back has to
+# give back.
+LONG = "401"
+CLOUD_SENTENCE = ("Bravo two is the sentence being heard while the reader follows the deployment "
+                  "note through its middle paragraph, with the checklist, the fallback and the "
+                  "verification pass all still in view.")
+CLOUD_PARAGRAPHS = [
+    ("Alpha one opens the long deployment note for the lane. "
+     "Alpha two says why the rollout window moved to the evening."),
+    f"Bravo one opens it. {CLOUD_SENTENCE} Bravo three closes it.",
+    ("Charlie one opens the third paragraph, and the guide is linked from it for anyone "
+     "following along today. Charlie two closes the note and thanks everyone watching."),
+]
+DOC_KEY = "github:octo/widgets@main:docs/guide.md"
+DOC_HREF = "https://github.com/octo/widgets/blob/main/docs/guide.md"
+CLOUD_HTML = (f"<p>{CLOUD_PARAGRAPHS[0]}</p>\n<p>{CLOUD_PARAGRAPHS[1]}</p>\n"
+              "<p>Charlie one opens the third paragraph, and "
+              f'<a href="{DOC_HREF}" data-doc="{DOC_KEY}" target="_blank" '
+              'rel="noopener noreferrer nofollow">the guide</a> is linked from it for anyone '
+              "following along today. Charlie two closes the note and thanks everyone watching.</p>\n")
+# Every block is this long on the audio clock and arrives whole at once: the walk judges
+# where the reader stands, never how fast a voice generates (`read_aloud_blocks_browser`
+# owns that), and a generous block leaves its middle sentence speaking for most of it.
+CLOUD_BLOCK_SECONDS = 20
+CLOUD_RATE = 8000
+
+
+def wav_header(rate: int) -> bytes:
+    return (b"RIFF" + struct.pack("<I", 0xFFFFFFFF) + b"WAVEfmt "
+            + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16)
+            + b"data" + struct.pack("<I", 0xFFFFFFFF))
+
+
+def cloud_audio() -> bytes:
+    samples = CLOUD_BLOCK_SECONDS * CLOUD_RATE
+    tone = struct.pack(f"<{samples}h", *(
+        int(6000 * math.sin(2 * math.pi * 330 * i / CLOUD_RATE)) for i in range(samples)))
+    return wav_header(CLOUD_RATE) + tone
 
 # A `speechSynthesis` the walk conducts (`#2476
 # thread-reader-resume-timer-speech`). Each utterance is recorded with its
@@ -155,12 +210,22 @@ BODY = ("The lane is being watched and the notes are kept in the thread so the c
 
 @dataclass
 class FakeApi:
+    cloud: bool = False
     stopping: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
     messages: list[Json] = field(default_factory=list)
     dismissed: list[str] = field(default_factory=list)
+    # Each block the page asked a voice for, as (message, block, reason): a cue that bought
+    # audio before Resume stands here, where no strip could hide it.
+    speech_reads: list[tuple[str, str, str]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        if self.cloud:
+            row = message(0, LONG, "\n\n".join(CLOUD_PARAGRAPHS), "human",
+                          thread(lone(LONG), LONG, 0))
+            row["content_html"] = CLOUD_HTML
+            self.messages = [row]
+            return
         rows: list[Json] = [
             message(0, ROOT, f"Release notes are drafted; comments in the thread, please. {BODY}",
                     "coder", thread(NOTES, ROOT, 5)),
@@ -187,13 +252,34 @@ class FakeApi:
             "channels": [CHANNEL], "live_poll_seconds": 30, "live_delivery": "poll",
             "threading_supported": True, "channel_registration_supported": False,
             "device_voice_pacing": {"min": 50, "max": 200, "step": 1, "own_max": 200},
-            "read_aloud": {"pacing": {"min": 50, "max": 200, "step": 1, "own_max": 200}, "backend": "browser", "label": "Browser voice", "playback": "browser",
-                           "local_only": True},
+            "read_aloud": ({"pacing": {"min": 50, "max": 200, "step": 1, "own_max": 200},
+                            "backend": "conversation", "label": "Test voice", "playback": "audio",
+                            "local_only": False} if self.cloud else
+                           {"pacing": {"min": 50, "max": 200, "step": 1, "own_max": 200}, "backend": "browser", "label": "Browser voice", "playback": "browser",
+                            "local_only": True}),
             "conversational_voice": {"name": "Test voice provider"},
             "replay_enabled": False, "self_author_id": None, "owner_author_id": OWNER_ID,
             "channel_discovery_supported": False, "upstream_read_mark_supported": False,
-            "speech_prep_enabled": False, "discuss_available": True,
+            "speech_prep_enabled": self.cloud, "discuss_available": True,
         }
+
+    def prepared(self, ids: list[str]) -> Json:
+        out: list[Json] = []
+        for one in ids:
+            if one == LONG:
+                out.append({"message_id": one, "url": f"/api/v1/speech/ticket-{one}",
+                            "blocks": [{"kind": "paragraph", "spoken": True, "chars": len(text)}
+                                       for text in CLOUD_PARAGRAPHS]})
+            else:
+                out.append({"message_id": one, "url": f"/api/v1/speech/ticket-{one}"})
+        return {"prepared": out, "expires_in_seconds": 600}
+
+    def document_row(self) -> Json:
+        return {"key": DOC_KEY, "kind": "github", "url": DOC_HREF, "file_name": "guide.md",
+                "title": "The guide", "fetched": True, "version": "v1", "fetched_ms": 1,
+                "moved_to": None, "mention_count": 1, "first_mentioned_ms": 1,
+                "last_mentioned_ms": 1,
+                "mentions": [{"channel_id": CHANNEL["id"], "message_id": LONG, "posted_ms": 1}]}
 
     def timeline(self, query: dict[str, list[str]]) -> Json:
         view = query.get("view", ["main"])[0]
@@ -226,6 +312,22 @@ def handler_for(api: FakeApi, web_root: Path) -> type[BaseHTTPRequestHandler]:
             path = unquote(parts.path)
             if not path.startswith("/api/"):
                 self.asset(path)
+            elif path.startswith("/api/v1/speech/ticket-") and not path.endswith(("/timing", "/failure")):
+                query = parse_qs(parts.query)
+                with api.lock:
+                    api.speech_reads.append((path.rsplit("ticket-", 1)[1],
+                                             (query.get("block") or [""])[0],
+                                             (query.get("reason") or [""])[0]))
+                content = cloud_audio()
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                try:
+                    self.wfile.write(content)
+                except OSError:
+                    pass
             elif not self.authorized():
                 return
             elif path == "/api/v1/client-config":
@@ -234,6 +336,14 @@ def handler_for(api: FakeApi, web_root: Path) -> type[BaseHTTPRequestHandler]:
                 self.json(200, {"conversations": []})
             elif path == "/api/v1/transcript":
                 self.json(200, {"turns": [], "has_more": False, "next_before": None})
+            elif path == "/api/v1/documents":
+                self.json(200, {"documents": [api.document_row()], "total": 1, "revision": 1})
+            elif path == "/api/v1/documents/search":
+                self.json(200, {"hits": [], "searched": 1})
+            elif path.startswith("/api/v1/documents/"):
+                self.json(200, {"document": api.document_row(),
+                                "content": "# The guide\n\nAll the words the reader came for.\n",
+                                "outline": ["The guide"]})
             elif path.endswith("/timeline"):
                 self.json(200, api.timeline(parse_qs(parts.query)))
             elif path.endswith("/stream"):
@@ -244,10 +354,18 @@ def handler_for(api: FakeApi, web_root: Path) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:  # noqa: N802
             parts = urlsplit(self.path)
             path = unquote(parts.path)
-            if not self.authorized():
-                return
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            if path.endswith("/dismiss"):
+            if path.endswith(("/timing", "/failure")):
+                self.json(200, {})
+            elif not self.authorized():
+                return
+            elif path.endswith("/speech/prepare"):
+                asked = json.loads(body or b"{}")
+                self.json(200, api.prepared([str(one) for one in asked.get("ids", [])]))
+            elif path == "/api/v1/documents/fetch":
+                self.json(200, {"key": DOC_KEY, "fetching": False,
+                                "held": {"version": "v1", "fetched_ms": 1}})
+            elif path.endswith("/dismiss"):
                 try:
                     asked = json.loads(body or b"{}").get("messages") or []
                 except ValueError:
@@ -509,8 +627,9 @@ def reader_resume_walk(walk: Walk) -> None:
     spoken, live = walk.speaking("the resumed read isn't speaking in the thread", since=said_at_tap)
     resumed = spoken[said_at_tap:]
     first_resumed = next((str(one["text"]) for one in resumed if one["started"] is not None), "")
-    walk.check(first_resumed in chunks and spoken[live]["text"] in chunks,
-               f"the thread resumed on {first_resumed!r}, not the chunk being read {chunks[1]!r} or the one before")
+    # `#3505`: the exact sentence, where this used to allow the one before.
+    walk.check(first_resumed == chunks[1] and spoken[live]["text"] == chunks[1],
+               f"the thread resumed on {first_resumed!r}, not the exact chunk being read {chunks[1]!r}")
     walk.check(page.evaluate("() => document.getElementById('read-aloud').getAttribute('data-active')") == "true",
                "Read mode was left by the drill-in")
     walk.check(page.evaluate(f"() => document.querySelector('#discord-log > li[data-id=\"{ANCHOR}\"]')"
@@ -546,6 +665,58 @@ def reader_resume_walk(walk: Walk) -> None:
     walk.notes.append("Back while the next reply played: it was said again in All")
     walk.shot("4-all-resumed")
 
+    # `#3505 reader-exact-resume`. The page goes away mid-sentence, as a phone reclaiming an
+    # installed app takes it, and reloads. A browser won't let a page make sound before a
+    # gesture, so the reader stands held on that reply instead — its row marked, Resume on
+    # the transport, nothing said — and Resume says the exact sentence it left on. The
+    # reload is Chromium's own, so the token, the UI record and the reader's place all come
+    # back through the storage a real reclaim would leave behind.
+    next_second = NEXT_TEXT.split(". ")[1] + "."
+    walk.play_on_to(next_second, "the read did not reach the reply's second sentence in All")
+    page.reload(wait_until="load")
+    walk.wait_for(f"() => !!document.querySelector('#discord-log > li[data-ids~=\"{NEXT}\"]')",
+                  "the channel did not reopen after the reload")
+    walk.wait_for("() => document.getElementById('read-aloud-label')?.textContent === 'Resume'",
+                  "the reload left no reader to resume")
+    walk.settled()
+    walk.check(walk.spoken() == [], f"the reload spoke before the reader asked it to: {walk.spoken()}")
+    walk.check(page.evaluate(f"() => document.querySelector('#discord-log > li[data-id=\"{NEXT}\"]')"
+                             "?.getAttribute('data-reading')") == "true",
+               "the reloaded page isn't marking the reply that was being read")
+    walk.check(page.evaluate("() => document.getElementById('read-aloud').getAttribute('data-active')") == "true",
+               "Read mode was left by the reload")
+    walk.shot("5-reloaded-held")
+    page.click("#read-aloud")
+    walk.wait_for(STARTED_JS, "Resume after the reload said nothing",
+                  {"from": 0, "texts": [next_second]})
+    walk.speaking("Resume after the reload didn't say the exact sentence", next_second, since=0)
+    walk.check(len(walk.spoken()) == 1,
+               f"Resume said {walk.spoken()}, not the one sentence the page left on")
+    walk.shot("6-reloaded-resumed")
+    walk.notes.append("a reload mid-sentence reopened held on that reply, and Resume said it exactly")
+
+    # `#3505 reader-exact-resume`. Settings takes a device read's sound away, as Help and
+    # sign-in do, and it used to take the place with it. The return cues the same sentence
+    # held with nothing said, and Resume is what says it.
+    said_at_settings = len(walk.speaking("the reply stopped before Settings", next_second, since=0)[0])
+    page.click("#open-settings")
+    walk.wait_for("() => !document.getElementById('screen-settings').hidden", "Settings did not open")
+    walk.settled()
+    walk.check(len(walk.spoken()) == said_at_settings, "the device read spoke over Settings")
+    page.click("#close-settings")
+    walk.wait_for("() => document.getElementById('read-aloud-label')?.textContent === 'Resume'",
+                  "Settings lost the reader")
+    walk.settled()
+    walk.check(len(walk.spoken()) == said_at_settings,
+               f"the return from Settings spoke before Resume: {walk.spoken()}")
+    walk.shot("6b-settings-held")
+    page.click("#read-aloud")
+    walk.wait_for(STARTED_JS, "Resume after Settings said nothing",
+                  {"from": said_at_settings, "texts": [next_second]})
+    walk.speaking("Resume after Settings didn't say the exact sentence", next_second,
+                  since=said_at_settings)
+    walk.notes.append("Settings shelved the device read held, and Resume said its exact sentence")
+
     # Drill in once more (the read resumes), then switch to Main, which does not show the
     # reply: the read stops cleanly and says so in place. The reopening's own
     # resume is waited for by name, because the heading can draw before the
@@ -553,12 +724,12 @@ def reader_resume_walk(walk: Walk) -> None:
     # then had to allow one extra utterance it couldn't account for.
     walk.settled()
     said_before_reopen = len(walk.speaking("the next reply stopped in All before the reopening",
-                                           next_first, since=said_at_back)[0])
+                                           next_second, since=0)[0])
     walk.tap_badge(NEXT)
     walk.wait_for("() => !document.getElementById('thread-heading').hidden", "the thread did not reopen")
     walk.wait_for(STARTED_JS, "the reader did not resume when the thread reopened",
-                  {"from": said_before_reopen, "texts": [next_first]})
-    said_at_picker = len(walk.speaking("the reopening's resume isn't speaking", next_first,
+                  {"from": said_before_reopen, "texts": [next_second]})
+    said_at_picker = len(walk.speaking("the reopening's resume isn't speaking", next_second,
                                        since=said_before_reopen)[0])
     page.select_option("#thread-select", "main")
     walk.wait_for("() => (document.getElementById('status')?.textContent || '')"
@@ -569,8 +740,107 @@ def reader_resume_walk(walk: Walk) -> None:
     walk.settled()
     walk.check(len(walk.spoken()) == said_at_picker,
                "a read started on a message Main does not show")
-    walk.shot("5-main-stopped")
+    walk.shot("7-main-stopped")
     walk.notes.append("switching to Main without the reply stopped the read and said so in place")
+
+
+LIT_SENTENCE_JS = """() => {
+  try {
+    const lit = CSS.highlights.get('read-aloud-sentence');
+    return lit && lit.size > 0 ? [...lit][0].toString() : '';
+  } catch { return ''; }
+}"""
+LABEL_JS = "() => document.getElementById('read-aloud-label')?.textContent"
+
+
+def cloud_document_walk(walk: Walk, api: FakeApi) -> None:
+    """`#3505`: the owner's accident on streamed audio, with the sentence lit to prove it.
+
+    A long message plays into its middle paragraph, the document link inside
+    it is tapped, and Back has to find the reader just where it was except
+    paused — the same paragraph counted, its exact sentence lit, and no
+    block asked for until Resume. A reload then makes the same promise
+    through Chromium's own storage.
+    """
+    page = walk.page
+    page.fill("#api-token", TOKEN)
+    page.click("#save-token")
+    page.wait_for_selector("#view-switch", state="visible", timeout=10_000)
+    walk.wait_for(f"() => !!document.querySelector('#discord-log > li[data-ids~=\"{LONG}\"] a[data-doc]')",
+                  "the long message did not open with its document link")
+    page.click("#read-aloud")
+    walk.wait_for("() => document.getElementById('read-steer-count')?.textContent === '1 of 3'",
+                  "the streamed read did not start on the first paragraph")
+    page.click("#read-next")
+    walk.wait_for("() => document.getElementById('read-steer-count')?.textContent === '2 of 3'",
+                  "Next did not reach the middle paragraph")
+    walk.wait_for(f"() => ({LIT_SENTENCE_JS})() === {json.dumps(CLOUD_SENTENCE)}",
+                  "the middle sentence was never lit while the cloud voice played it")
+    walk.check(page.evaluate(LABEL_JS) == "Pause", "the premise: the cloud read isn't playing")
+    walk.shot("8-cloud-reading")
+
+    # The accidental tap, on the link itself.
+    page.locator(f"#discord-log > li[data-ids~=\"{LONG}\"] a[data-doc]").first.click()
+    walk.wait_for("() => !document.getElementById('docs-reader').hidden && "
+                  "(document.getElementById('doc-title')?.textContent || '').includes('The guide')",
+                  "the link didn't drill into the document view")
+    walk.settled()
+    walk.shot("9-cloud-document")
+    with api.lock:
+        asked_before_back = list(api.speech_reads)
+
+    page.go_back(wait_until="load")
+    walk.wait_for("() => document.getElementById('read-aloud-label')?.textContent === 'Resume'",
+                  "Back left no reader to resume")
+    walk.wait_for(f"() => ({LIT_SENTENCE_JS})() === {json.dumps(CLOUD_SENTENCE)}",
+                  "Back didn't light the exact sentence the voice left on")
+    walk.settled()
+    walk.check(page.evaluate("() => document.getElementById('read-steer-count')?.textContent") == "2 of 3",
+               "Back cued another paragraph")
+    walk.check(page.evaluate("() => document.getElementById('read-aloud').getAttribute('data-active')") == "true",
+               "Back left reading mode off, as the owner reported")
+    with api.lock:
+        walk.check(api.speech_reads == asked_before_back,
+                   f"the return bought audio before Resume: {api.speech_reads} after {asked_before_back}")
+    walk.shot("10-cloud-back-held")
+
+    # A single press of Resume: that paragraph alone, named a resume.
+    page.click("#read-aloud")
+    walk.wait_for("() => document.getElementById('read-aloud-label')?.textContent === 'Pause'",
+                  "Resume didn't start the cued paragraph")
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        with api.lock:
+            if len(api.speech_reads) > len(asked_before_back):
+                break
+        page.wait_for_timeout(25)
+    with api.lock:
+        new_reads = api.speech_reads[len(asked_before_back):]
+    walk.check(new_reads[:1] == [(LONG, "1", "resume")],
+               f"Resume asked for {new_reads}, not the middle paragraph as a resume")
+    walk.shot("11-cloud-resumed")
+    walk.notes.append("a document link and Back gave the streamed reader back paused, sentence lit, "
+                      "and Resume was its first audio ask")
+
+    # And a reload while it plays again: held in the same sentence, still buying nothing.
+    walk.wait_for(f"() => ({LIT_SENTENCE_JS})() === {json.dumps(CLOUD_SENTENCE)}",
+                  "the resumed read didn't light its sentence again")
+    walk.settled()
+    with api.lock:
+        asked_before_reload = list(api.speech_reads)
+    page.reload(wait_until="load")
+    walk.wait_for("() => document.getElementById('read-aloud-label')?.textContent === 'Resume'",
+                  "the reload left no cloud reader to resume")
+    walk.wait_for(f"() => ({LIT_SENTENCE_JS})() === {json.dumps(CLOUD_SENTENCE)}",
+                  "the reload didn't light the exact sentence")
+    walk.settled()
+    walk.check(page.evaluate("() => document.getElementById('read-steer-count')?.textContent") == "2 of 3",
+               "the reload cued another paragraph")
+    with api.lock:
+        walk.check(api.speech_reads == asked_before_reload,
+                   f"the reload bought audio before a gesture: {api.speech_reads}")
+    walk.shot("12-cloud-reloaded-held")
+    walk.notes.append("a reload mid-paragraph reopened the streamed reader held in its sentence")
 
 
 def serve(api: FakeApi, web_root: Path) -> tuple[ThreadingHTTPServer, threading.Thread, str]:
@@ -612,45 +882,49 @@ def main() -> int:
     sizes = (("412x915", 412, 915, True), ("1280x800", 1280, 800, False))
     report: list[str] = []
     with sync_playwright() as playwright:
+      schemes: tuple[Literal["light", "dark"], ...] = ("light", "dark")
+      for scheme in schemes:
         for size, width, height, phone in sizes:
-            api = FakeApi()
-            server, thread_, url = serve(api, web_root)
-            try:
-                with tempfile.TemporaryDirectory(prefix="vibe-talk-chrome-reader-resume-") as profile:
-                    if phone:
-                        context = playwright.chromium.launch_persistent_context(
-                            profile, headless=True, executable_path=args.browser_executable,
-                            viewport={"width": width, "height": height}, color_scheme="dark",
-                            user_agent=("Mozilla/5.0 (Linux; Android 15; Pixel 7) AppleWebKit/537.36 "
-                                        "(KHTML, like Gecko) Chrome/151.0.0.0 Mobile Safari/537.36"),
-                            device_scale_factor=2.625, is_mobile=True, has_touch=True,
-                        )
-                        browser_waits.hot_host_timeouts(context)
-                    else:
-                        context = playwright.chromium.launch_persistent_context(
-                            profile, headless=True, executable_path=args.browser_executable,
-                            viewport={"width": width, "height": height}, color_scheme="dark",
-                        )
-                        browser_waits.hot_host_timeouts(context)
-                    page = context.pages[0]
-                    errors: list[str] = []
-                    page.on("pageerror", lambda error: errors.append(str(error)))
-                    page.add_init_script(DEVICE_VOICE)
-                    page.add_init_script(
-                        "try { localStorage.setItem('vibe-talk.welcome.dismissed', '1'); "
-                        "} catch (e) {}")
-                    page.goto(url, wait_until="load")
-                    walk = Walk(page, phone, size, args.screenshots)
-                    reader_resume_walk(walk)
-                    check(not errors, f"{size}: the page threw: {errors}")
-                    version = context.browser.version if context.browser else "Chromium"
-                    context.close()
-                    report.append(f"{version} at {size}: " + "; ".join(walk.notes))
-            finally:
-                api.stopping.set()
-                server.shutdown()
-                server.server_close()
-                thread_.join()
+            size = f"{size}-{scheme}"
+            for cloud in (False, True):
+                api = FakeApi(cloud=cloud)
+                server, thread_, url = serve(api, web_root)
+                try:
+                    with tempfile.TemporaryDirectory(prefix="vibe-talk-chrome-reader-resume-") as profile:
+                        if phone:
+                            context = playwright.chromium.launch_persistent_context(
+                                profile, headless=True, executable_path=args.browser_executable,
+                                viewport={"width": width, "height": height}, color_scheme=scheme,
+                                user_agent=("Mozilla/5.0 (Linux; Android 15; Pixel 7) AppleWebKit/537.36 "
+                                            "(KHTML, like Gecko) Chrome/151.0.0.0 Mobile Safari/537.36"),
+                                device_scale_factor=2.625, is_mobile=True, has_touch=True,
+                            )
+                            browser_waits.hot_host_timeouts(context)
+                        else:
+                            context = playwright.chromium.launch_persistent_context(
+                                profile, headless=True, executable_path=args.browser_executable,
+                                viewport={"width": width, "height": height}, color_scheme=scheme,
+                            )
+                            browser_waits.hot_host_timeouts(context)
+                        page = context.pages[0]
+                        errors: list[str] = []
+                        page.on("pageerror", lambda error: errors.append(str(error)))
+                        page.add_init_script(DEVICE_VOICE)
+                        page.add_init_script(
+                            "try { localStorage.setItem('vibe-talk.welcome.dismissed', '1'); "
+                            "} catch (e) {}")
+                        page.goto(url, wait_until="load")
+                        walk = Walk(page, phone, size, args.screenshots)
+                        cloud_document_walk(walk, api) if cloud else reader_resume_walk(walk)
+                        check(not errors, f"{size}: the page threw: {errors}")
+                        version = context.browser.version if context.browser else "Chromium"
+                        context.close()
+                        report.append(f"{version} at {size} {'cloud' if cloud else 'device'}: " + "; ".join(walk.notes))
+                finally:
+                    api.stopping.set()
+                    server.shutdown()
+                    server.server_close()
+                    thread_.join()
     for line in report:
         print(line)
     return 0

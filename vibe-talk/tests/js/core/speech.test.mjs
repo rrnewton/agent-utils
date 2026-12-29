@@ -314,3 +314,104 @@ test("`#3238`: one intent, held before audio, and stale callbacks do nothing", (
   assert.equal(resyncThrough(2), 1);
   assert.equal(resyncThrough(-1), 0);
 });
+
+test("`#3505 reader-exact-resume`: the audio clock names the block being heard, and a damaged place restores nothing", () => {
+  const { dueSegment, readerPlaceOf, READER_PLACE_KEY } = SPEECH_PIECES;
+  const at = (startsAt) => ({ startsAt, endsAt: startsAt === null ? 0 : startsAt + 60, finished: true, gaps: [] });
+  const timelines = [at(0.5), at(60.5), at(120.5)];
+  // Before anything is due, and inside each block: the clock decides, with no timer consulted.
+  assert.equal(dueSegment(timelines, 0, 0, 0), 0);
+  assert.equal(dueSegment(timelines, 60.4, 0, 0), 0);
+  assert.equal(dueSegment(timelines, 70.5, 0, 0), 1, "the clock crossed a boundary the capture didn't see");
+  assert.equal(dueSegment(timelines, 999, 0, 0), 2);
+  // A sample due isn't a sample heard: the route's latency stands between them.
+  assert.equal(dueSegment(timelines, 61, 0.75, 0), 0, "a block counted before it reached the speaker");
+  assert.equal(dueSegment(timelines, 61.25, 0.75, 0), 1);
+  // A jump's target stands a cushion ahead of the clock, and an unstarted block names nothing.
+  assert.equal(dueSegment([undefined, undefined, at(10)], 0, 0, 2), 2);
+  assert.equal(dueSegment([at(0), at(null)], 999, 0, 0), 0);
+  assert.equal(dueSegment([], 999, 0, 0), 0);
+
+  assert.equal(READER_PLACE_KEY, "vibe-talk.voice.reader-place");
+  const kept = { v: 1, identity: "abc", channel: "111", playback: "audio", voice: "audio|wit|Ada",
+    pace: 100, digest: "0123abcd", readingMode: true,
+    id: "205", parts: ["205", "206"], part: 1, block: 3, chunk: null, sentence: 2,
+    heardMs: 4210, heardDone: false, paused: true, at: 1798000000000 };
+  assert.deepEqual(readerPlaceOf(JSON.stringify(kept)), kept);
+  for (const [why, raw] of [
+    ["nothing kept", null], ["damaged", "{no"], ["an older shape", JSON.stringify({ ...kept, v: 2 })],
+    ["no credential", JSON.stringify({ ...kept, identity: "" })],
+    ["another voice's cut", JSON.stringify({ ...kept, playback: "wit" })],
+    ["no exact voice", JSON.stringify({ ...kept, voice: "" })],
+    ["a pace of nothing", JSON.stringify({ ...kept, pace: 0 })],
+    ["a digest that isn't one", JSON.stringify({ ...kept, digest: "words" })],
+    ["a part past the row", JSON.stringify({ ...kept, part: 2 })],
+    ["a row that isn't the read", JSON.stringify({ ...kept, parts: ["206"] })],
+    ["a negative block", JSON.stringify({ ...kept, block: -1 })],
+    ["a fractional sentence", JSON.stringify({ ...kept, sentence: 1.5 })],
+    ["a day of heard audio", JSON.stringify({ ...kept, heardMs: 86_400_001 })],
+    ["a hold that isn't one", JSON.stringify({ ...kept, paused: "yes" })],
+  ]) assert.equal(readerPlaceOf(raw), null, `${why} restored a reader`);
+});
+
+test("`#3505 reader-exact-resume`: a kept place expires, heard words scale into a new pace, and an edit changes the digest", () => {
+  const { READER_PLACE_MAX_AGE_MS, readerPlaceFresh, heardMsAtPace, readerContentDigest } = SPEECH_PIECES;
+  const at = 1798000000000;
+  assert.equal(READER_PLACE_MAX_AGE_MS, 2 * 60 * 60 * 1000);
+  assert.equal(readerPlaceFresh({ at }, at), true);
+  assert.equal(readerPlaceFresh({ at }, at + READER_PLACE_MAX_AGE_MS), true, "the boundary itself went stale");
+  assert.equal(readerPlaceFresh({ at }, at + READER_PLACE_MAX_AGE_MS + 1), false, "a place hours old still cued");
+  assert.equal(readerPlaceFresh({ at }, at - 60_000), true, "a clock put back a minute lost the reader");
+  assert.equal(readerPlaceFresh({ at }, at - 60 * 60 * 1000), false, "a place dated ahead stayed fresh until its date");
+  // The words are the fact: ten seconds of them at 100% is five at 200%, and the way back.
+  assert.equal(heardMsAtPace(10_000, 100, 200), 5_000);
+  assert.equal(heardMsAtPace(5_000, 200, 100), 10_000);
+  assert.equal(heardMsAtPace(10_000, 120, 120), 10_000);
+  assert.equal(heardMsAtPace(10_000, null, null), 10_000);
+  assert.equal(heardMsAtPace(10_000, null, 200), 5_000, "an unchosen pace didn't count as the 100% the box shows");
+  assert.equal(heardMsAtPace(0, 100, 200), 0);
+  const digest = readerContentDigest(["Alpha.", "Bravo."]);
+  assert.match(digest, /^[0-9a-f]{8}$/);
+  assert.equal(readerContentDigest(["Alpha.", "Bravo."]), digest);
+  assert.notEqual(readerContentDigest(["Alpha.", "Bravo, edited."]), digest, "an edit kept the old indexes");
+  assert.notEqual(readerContentDigest(["Alpha.Bravo."]), digest, "a message boundary wasn't a fact");
+  assert.equal(readerContentDigest(["Alpha.", null]), null, "words nobody could read were digested anyway");
+});
+
+test("`#3505 reader-exact-resume`: missing words count as changed, and a device tail cues under its cloud selection", () => {
+  const { readerPlaceEdited, readerVoiceStands, readerPlaceOf, readerContentDigest } = SPEECH_PIECES;
+  const digest = readerContentDigest(["Alpha.", "Bravo."]);
+  assert.equal(readerPlaceEdited(digest, digest), false);
+  assert.equal(readerPlaceEdited(digest, readerContentDigest(["Alpha.", "Bravo, edited."])), true);
+  // The deleted later part, and a digest nobody could take at the start: neither is proof
+  // the indexes still name the words that were read.
+  assert.equal(readerPlaceEdited(digest, null), true, "a deleted part read as unedited");
+  assert.equal(readerPlaceEdited(null, digest), true, "words nobody digested were trusted anyway");
+  assert.equal(readerPlaceEdited(null, null), true);
+
+  // The exact voice, as before, for every place that names no selection apart from it.
+  assert.equal(readerVoiceStands({ voice: "audio|wit|Ada" }, "audio|wit|Ada"), true);
+  assert.equal(readerVoiceStands({ voice: "audio|wit|Ada" }, "audio|wit|Bryn"), false);
+  assert.equal(readerVoiceStands({ voice: "browser|device|" }, "audio|agent|"), false,
+    "a record from before the selection field cued under any cloud voice");
+  // A device tail: the device that spoke, or the cloud selection it spoke under, and no
+  // other cloud voice. A cloud place never borrows the exception in the other direction.
+  const tail = { voice: "browser|device|", selectedVoice: "audio|agent|" };
+  assert.equal(readerVoiceStands(tail, "audio|agent|"), true, "the tail waited for a toggle nobody would make");
+  assert.equal(readerVoiceStands(tail, "browser|device|"), true);
+  assert.equal(readerVoiceStands(tail, "audio|wit|Ada"), false);
+  assert.equal(readerVoiceStands({ voice: "audio|agent|", selectedVoice: "browser|device|" }, "browser|device|"), false,
+    "cloud milliseconds landed in the device voice's chunks");
+
+  // The selection rides the record, stays optional for one written before it, and a damaged
+  // one restores nothing.
+  const kept = { v: 1, identity: "abc", channel: "111", playback: "browser", voice: "browser|device|",
+    selectedVoice: "audio|agent|", pace: 100, digest, readingMode: true,
+    id: "205", parts: ["205"], part: 0, block: null, chunk: 2, sentence: null,
+    heardMs: 0, heardDone: false, paused: true, at: 1798000000000 };
+  assert.deepEqual(readerPlaceOf(JSON.stringify(kept)), kept);
+  const { selectedVoice: _gone, ...older } = kept;
+  assert.deepEqual(readerPlaceOf(JSON.stringify(older)), older, "an older record stopped restoring");
+  assert.equal(readerPlaceOf(JSON.stringify({ ...kept, selectedVoice: "" })), null);
+  assert.equal(readerPlaceOf(JSON.stringify({ ...kept, selectedVoice: 7 })), null);
+});

@@ -1,5 +1,5 @@
 // Read-aloud transport and its controls, owned together (`#624 voice-page-modularity`).
-import { browserSpeechChunks, chunkStartSilenceMs, createBlockAskLedger, createReaderIntent, createPreparedSpeech, documentBlockGroups, documentGroupsAlign, documentListedBlockForModel, documentModelBlockForListed, documentModelPieceForListed, heardPosition, isGestureReason, isRecoverableReadFailure, joinBytes, readClock, readGroupIndex, readGroupTarget, readPieces, readSectionStarts, readTimelineWeights, recoveryWait, resyncThrough, sentenceEnds, silenceFrameCount, speechElapsedMs, speechPosition, speechSegments, ticketEnded, ticketTooShortForBlocks, wavLayout } from "../../core/speech/index.ts";
+import { READER_PLACE_KEY, browserSpeechChunks, chunkStartSilenceMs, createBlockAskLedger, createReaderIntent, createPreparedSpeech, documentBlockGroups, documentGroupsAlign, documentListedBlockForModel, documentModelBlockForListed, documentModelPieceForListed, dueSegment, heardMsAtPace, heardPosition, isGestureReason, isRecoverableReadFailure, joinBytes, readClock, readGroupIndex, readGroupTarget, readPieces, readSectionStarts, readTimelineWeights, readerContentDigest, readerPlaceEdited, readerPlaceFresh, readerPlaceOf, readerVoiceStands, recoveryWait, resyncThrough, sentenceEnds, silenceFrameCount, speechElapsedMs, speechPosition, speechSegments, ticketEnded, ticketTooShortForBlocks, wavLayout } from "../../core/speech/index.ts";
 import { READ_NO_SPEECH_MS, cloudFailureText } from "../../present/call/index.ts";
 import { spokenSentenceLength } from "../../foundation/index.ts";
 import { DEVICE_SETTINGS, DEFAULT_READ_STEER_WIDTH_PX, clampReadSteerWidth, nearestPace, readPace } from "../../core/settings/index.ts";
@@ -11,7 +11,7 @@ import { createFollowPause, createStartScrollWatch, followBand, followBehavior, 
 import type { Message } from "../../contract/index.ts";
 import type { ApiRequestOptions } from "../../core/api/index.ts";
 import type { DeviceSettings, ReadAudioSource } from "../../core/settings/index.ts";
-import type { PreparedBlock, PreparedEntry, ReadReason, SpeechMoment } from "../../core/speech/index.ts";
+import type { PreparedBlock, PreparedEntry, ReadReason, ReaderPlaceRecord, SpeechMoment } from "../../core/speech/index.ts";
 
 /**
  * `#2625 vibe-talk-read-aloud-block0-asked-twice`. How many times one prepared ticket may be
@@ -22,7 +22,7 @@ import type { PreparedBlock, PreparedEntry, ReadReason, SpeechMoment } from "../
  */
 export const READ_REASK_LIMIT = 3;
 import type { Pacing } from "../../core/settings/index.ts";
-import type { AudioPort, SpeechSynthesisPort } from "../../ports/index.ts";
+import type { AudioPort, SpeechSynthesisPort, StoragePort } from "../../ports/index.ts";
 import type { ElementById } from "../dom/index.ts";
 
 interface VoiceConfig {
@@ -47,7 +47,7 @@ interface Point { x: number; y: number }
  * maps back (`documentModelBlockForListed`). For a message read there is no
  * model and `block` stays the prepared list's own index.
  */
-interface ReadFrom { part: number; block: number | null; piece?: number; offset?: number; recovery?: number; hold?: boolean; chunk?: number; reason?: ReadReason; heardMs?: number; skipHeard?: boolean; /** `#3416`: a fresh autoplay advance cued held, so it still lands as an advance. */ advance?: boolean }
+interface ReadFrom { part: number; block: number | null; piece?: number; offset?: number; recovery?: number; hold?: boolean; chunk?: number; /** `#3505`: the sentence lit in the block being resumed, so a held cue lights it before audio arrives. */ sentence?: number | null; reason?: ReadReason; heardMs?: number; skipHeard?: boolean; /** `#3505`: cue this held read without asking for its audio; Resume is the ask. */ deferAudio?: boolean; /** `#3505`: the digest of the words this read started with, carried through its rebuilds; undefined captures the rows now, as a fresh read does. */ digest?: string | null; /** `#3505`: the selection a device read spoke under, where a restore names it. */ selectedVoice?: string; /** `#3505`: this message is read by the device voice whatever selection stands, because the device is who left the place. */ deviceVoice?: boolean; /** `#3416`: a fresh autoplay advance cued held, so it still lands as an advance. */ advance?: boolean }
 
 /**
  * `#1838 vibe-talk-reader-continues-into-thread`. A read captured before a view switch, so the
@@ -65,6 +65,16 @@ export interface ReaderSnapshot {
   /** `#2625`: how much of the block's audio had been heard at the capture, and whether that was all of it. */
   heardMs?: number;
   heardDone?: boolean;
+  /** `#3505`: the sentence the voice was in inside `block`, or null where none was lit. */
+  sentence?: number | null;
+  /** `#3505`: the channel the read belongs to, which travels with it however the page moves. */
+  channel?: string;
+  /** `#3505`: the exact voice reading it (`readVoiceIdentity`), and the pace `heardMs` was measured at. */
+  voice?: string;
+  /** `#3505`: the selection the read started under, and the digest of the words it started with. */
+  selectedVoice?: string;
+  digest?: string | null;
+  pace?: number | null;
 }
 interface Timeline { startsAt: number | null; endsAt: number; finished: boolean; gaps: readonly (readonly [number, number])[]; speechStartsAt?: number | null; speechEndsAt?: number | null; offset?: number; speechOffset?: number }
 interface ReadPlayer {
@@ -146,6 +156,17 @@ interface Playing {
   heardMs?: number;
   /** `#2625`: whether that was all of the current part's audio. */
   heardDone?: boolean;
+  /** `#3505`: the sentence this read was cued at, until its audio can time one itself. */
+  sentence?: number | null;
+  /** `#3505`: the channel, exact voice and pace this read was asked for under. */
+  channel?: string;
+  voice?: string;
+  selectedVoice?: string;
+  /** `#3505`: the words this read started with (`readerDigestOf`), never recomputed from the rows as they move. */
+  digest?: string | null;
+  pace?: number | null;
+  /** `#3505`: cued held with no audio asked for yet; Resume makes the ask (`resumeReading`). */
+  cued?: boolean;
   utterance?: SpeechSynthesisUtterance | null;
   speechTimer?: ReturnType<typeof setTimeout> | null;
   chunk?: number;
@@ -270,6 +291,12 @@ export interface ReadAloudDependencies<Column = unknown> {
   composerHeld?(): boolean;
   withThreadQuery(path: string, threadId: string | null): string;
   token(): string;
+  /**
+   * `#3505 reader-exact-resume`. Where the reader's place outlives the page: the device's
+   * storage and this window's, as the UI record keeps its own, and the credential's
+   * fingerprint the record is scoped to. Absent where a host keeps no place.
+   */
+  readerPlace?: { device(): StoragePort; window(): StoragePort; identity(): string };
 }
 
 export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
@@ -415,7 +442,10 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * `#567 pace-stepper`. The pace changed while a message is being read: once it rests, the read takes
    * the new pace up where it is. The device voice says the sentence being read again at the new rate
    * (its pause and resume, `#554`); the cloud voice reads the block being read again on tickets at the
-   * new pace (a jump to where it is). A held read waits: its resume uses the pace then.
+   * new pace. `#3505 reader-exact-resume`: that block is the one the speaker clock has reached, not
+   * the one a timer last announced, and the new audio is entered at the words already heard there
+   * (`heardMsAtPace`) rather than at its top — a pace press isn't a replay the reader asked for. A
+   * held read waits: its resume uses the pace then, by the same scaling.
    */
   function retakeReadAtPace() {
     if (readSpeedSettleTimer !== null) clearTimeout(readSpeedSettleTimer);
@@ -435,7 +465,13 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         }
         return;
       }
-      if (playing.streamed === true && Array.isArray(playing.segments!)) jumpReading(playing.segment || 0);
+      if (playing.streamed === true && Array.isArray(playing.segments!)) {
+        syncDueSegment(playing);
+        const heldAt = heardInSegment(playing);
+        const at = playing.segment || 0;
+        if (heldAt.done && at + 1 < playing.segments!.length) jumpReading(at + 1);
+        else jumpReading(at, "jump", heardMsAtPace(heldAt.heardMs, playing.pace ?? null, paceToRead()));
+      }
     }, READ_SPEED_SETTLE_MS);
   }
 
@@ -471,6 +507,34 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
 
   /** Is a tap on a message a request to hear it? Session-only, and only in the channel view. */
   let readingMode = false;
+  /**
+   * `#3505 reader-exact-resume`. The read a tap asked for, as a snapshot, while its audio is
+   * still on its way: its parts and where it's headed, which `pendingRead` alone can't say.
+   * The hold isn't kept here, because the reader may hold or resume the read while it loads;
+   * the one intent answers that at the capture.
+   */
+  let pendingPlace: ReaderSnapshot | null = null;
+  /** `#3505`: whether a kept reader is waiting to be cued where its message is drawn again. */
+  let readerRestoreDone = false;
+  /**
+   * `#3505 reader-exact-resume`. The place this page last kept, in memory beside storage: a
+   * browser that refuses storage still gives a reader back after a document, Voice or another
+   * channel, even though a reload there can't. Storage is what a fresh page judges.
+   */
+  let keptReaderPlace: ReaderPlaceRecord | null = null;
+  /** `#3505`: true only inside `shelveReader`'s own stop, which mustn't erase what it just kept. */
+  let keepingReaderPlace = false;
+  /**
+   * `#3505`: whether a channel reading has landed on this page yet. Until one has, the rows
+   * on screen are the device's saved copy, and a place judged against them would cue by
+   * indexes into words the server may have edited since.
+   */
+  let readerChannelReadLanded = false;
+  /** `#3505`: whether the server has said which voice reads, so a kept place can be judged. */
+  let readVoiceKnown = false;
+  /** `#3505`: the place last written down, so the sentence tick doesn't rewrite an unchanged one. */
+  let readerPlaceWritten = "";
+  let readerPlaceHeard = 0;
 
   // Playback is a capability declared by the backend. Older servers use the audio route. A device
   // voice is explicitly selected; it never falls back to a remote speech service.
@@ -553,6 +617,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (selected && !witNames.has(selected)) {
       useWitVoice("");
       if (witNames.size) sayWitVoices(true);
+      // `#3505`: the configured voice stands again, and a place waiting for it cues now.
+      tryRestoreReader();
       return;
     }
     useWitVoice(selected);
@@ -565,6 +631,11 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (announce) {
       deps.setStatus(witVoice ? `Wit.ai voice set to ${witVoice}.` : "Wit.ai will use the configured voice.");
     }
+    // `#3505 reader-exact-resume`: a read standing plays on in the voice it started in —
+    // this choice is for later reads — and a place shelved under another catalogue voice
+    // cues the moment that voice stands again, rather than waiting for a reading to land
+    // on a quiet channel.
+    tryRestoreReader();
   }
 
   /** Say what the picker holds; `lost` when the saved voice is not in it. */
@@ -596,6 +667,10 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     catalogue = fetchWitVoices(version).finally(() => {
       if (version === catalogueVersion) {
         catalogue = null;
+        // `#3505`: the chosen voice is only known now, so a kept place can be judged at last.
+        // It goes first because the restore is what turns reading mode back on, and the
+        // catalogue fix below then re-prepares speech that settling had stranded empty.
+        tryRestoreReader();
         if (readingMode && readAudioSource === "wit" && preparedSpeech.size() === 0) {
           void prepareSpeech();
         }
@@ -646,6 +721,32 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     }
   }
 
+  /**
+   * `#3505 reader-exact-resume`. The exact voice a read is (or would be) spoken by: its
+   * playback, its source and a chosen catalogue voice, as `speakingRateKey` tells voices
+   * apart for the learned rate. Playback alone couldn't: the agent voice and a chosen Wit.ai
+   * voice both arrive as audio, and heard milliseconds in one mouth aren't a place in the
+   * other. A device tail after a cloud failure names the device, because that's who read.
+   */
+  function readVoiceIdentity(playback = readAloudPlayback === "browser" ? "browser" : "audio"): string {
+    if (playback === "browser") return "browser|device|";
+    return `audio|${readAudioSource === "wit" ? "wit" : "agent"}|${readAudioSource === "wit" ? witVoice : ""}`;
+  }
+
+  /**
+   * `#3505 reader-exact-resume`. The voice the reader has SELECTED, whatever is speaking
+   * just now: a device tail, and Read with device voice, both speak under a cloud selection
+   * that stays selected, and a temporary playback switch mustn't rename that selection.
+   */
+  function selectedVoiceIdentity(): string {
+    return readAudioSource === "device" ? "browser|device|" : readVoiceIdentity("audio");
+  }
+
+  /** `#3505`: the digest of `parts` as the page holds them now — only a read's start, or a place being judged, asks. */
+  function readerDigestOf(parts: readonly string[]): string | null {
+    return readerContentDigest(parts.map((part) => readableMessage(part)?.content));
+  }
+
   /** Select where message audio is produced. The toggle itself never waits for either provider. */
   function setReadAudioSource(source: unknown, announce = true) {
     // A stored "agent" from another server-audio backend means the Wit.ai
@@ -653,7 +754,12 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     readAudioSource = source === "wit" && witReadAloud ? "wit"
       : source === "agent" && witReadAloud ? "wit"
       : (source === "agent" || source === "wit") && agentReadAloud ? "agent" : "device";
-    stopReading();
+    // `#3505 reader-exact-resume`: a message read standing when the source changes is
+    // shelved held at its exact place, under the voice that spoke and the selection it
+    // spoke under, so toggling back cues it. The ordinary stop here used to erase that
+    // place, which made the toggle a way to lose a long message by accident. A document
+    // read, and nothing at all, still take the ordinary stop.
+    if (!shelveReader()) stopReading();
     forgetPreparedSpeech();
     const serverSpeech = readAudioSource === "wit" ? witReadAloud
       : readAudioSource === "agent" ? agentReadAloud : null;
@@ -708,6 +814,12 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     const moved = pacing && chosen !== null && readSpeed !== chosen
       ? ` Pace is now ${readSpeed}%: this voice reads at ${pacing.min}% to ${pacing.max}%.` : "";
     if (announce || moved) deps.setStatus(`Messages will use ${readAloudLabel}.${moved}`);
+    // `#3505`: a kept place can be judged now, by the voices it names, and it is judged
+    // here rather than at the next reading that lands. A toggle away doesn't erase a
+    // shelved reader; a toggle back cues it on the press, since a quiet channel might
+    // otherwise supply no delta to cue it by.
+    readVoiceKnown = true;
+    tryRestoreReader();
   }
 
   /** The device's speech engine, or null where it has none that can list voices, speak and cancel (`browserPorts`). */
@@ -1049,6 +1161,13 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     nowPlaying = { id, kind: docPayload !== null ? "document" : "message", playback: "browser",
       audio: { pause: () => { engine.cancel(); if (typeof engine.resume === "function") engine.resume(); } }, urls: [],
       utterance: null, speechTimer: null, parts, chunk: startAt, paused: false, stale: false,
+      channel: deps.selectedChannelId(), voice: readVoiceIdentity("browser"), pace: paceToRead(),
+      // `#3505`: who spoke and what stood selected are different facts for a device tail,
+      // and the digest names the words the chunks above were cut from. A tail starts its
+      // own read of the rows as they stand, so it captures here rather than inheriting
+      // the cloud read's digest; a restore passes the digest it already judged.
+      selectedVoice: from?.selectedVoice ?? selectedVoiceIdentity(),
+      digest: docPayload !== null ? null : from?.digest !== undefined ? from.digest : readerDigestOf(parts),
       pauseTransport: null, resumeTransport: null,
       ...(docPayload !== null
         ? { document: docPayload, segments: segments!, segment: flat[startAt]!.segment, blocks: [listed!] }
@@ -1085,6 +1204,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       // Where the read is, at chunk granularity: a resume that cannot simply resume the engine
       // speaks this chunk again, and no other (`#434 read-aloud-pause`).
       nowPlaying!.chunk = index;
+      // `#3505`: the sentence is the place on this voice, written as it changes.
+      saveReaderPlace();
       const saying = flat[index]!;
       // `#1039 documents-read-parity`: a document's block changes under its chunks, as a cloud
       // read's does at its `playing` boundaries: the count and the strip move with it.
@@ -1186,6 +1307,9 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       setReadState("ready");
       nowPlaying = { ...nowPlaying!, paused: true, wasHeld: true };
       mediaSessionState("paused");
+      // `#3505`: a held cue speaks no utterance to draw its row by, so the row is marked here.
+      if (docPayload === null) deps.eachColumn(deps.renderChannelRows);
+      saveReaderPlace(true);
     } else {
       speakPart(startAt);
     }
@@ -1632,6 +1756,16 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // `#2058`: an ordinary stop takes the optimistic paint with it; a jump's own
     // teardown keeps it, because the paint IS the position the restart is chasing.
     if (!readJumping) jumpPaint = null;
+    // `#3505`: an ordinary stop of a standing message read leaves nothing for a reload to
+    // restore. A stop with nothing standing — the boot's voice selection, a view change
+    // before the config lands — mustn't clear the place the page hasn't judged yet, a jump's
+    // own teardown keeps it because the rebuilt read is about to write it again, and
+    // `shelveReader`'s stop keeps it because walking away from a read isn't ending it.
+    if (!readJumping) {
+      if (!keepingReaderPlace && ((nowPlaying !== null && nowPlaying.kind !== "document") ||
+          (pendingRead !== null && !String(pendingRead).startsWith("doc:")))) clearReaderPlace();
+      pendingPlace = null;
+    }
     // `#1872`: an ordinary stop (not a retry's own restart, which jumps) frees every
     // segment's one retry for the next read the reader starts.
     if (!readJumping) segmentRetries.clear();
@@ -1748,18 +1882,24 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   }
 
   /**
-   * `#1838 vibe-talk-reader-continues-into-thread`. The read in progress, captured before a view
-   * switch stops it, for `resumeReader` to take up in the view the switch opens. A message read
-   * only: a document read belongs to its own surface and is not carried. A read still being
-   * fetched (`pendingRead`) is captured from its start. Null when nothing is playing or asked for.
+   * `#1838 vibe-talk-reader-continues-into-thread`, made exact by `#3505 reader-exact-resume`.
+   * The read in progress, captured for `resumeReader` to take up in the view a switch opens,
+   * and written down for a reload to reopen with (`saveReaderPlace`): one snapshot for every
+   * crossing, so they can't disagree about where the reader was. The audio clock names the
+   * paragraph (`syncDueSegment`), never the segment a timer last announced, and the sentence
+   * is the one the light would draw. A message read only: a document read belongs to its own
+   * surface and is not carried. A read still on its way keeps its parts, where it's headed and
+   * whether the reader had held it. Null when nothing is playing or asked for.
    */
   function readerSnapshot(): ReaderSnapshot | null {
     if (nowPlaying !== null) {
       if (nowPlaying.kind === "document") return null;
       const playing = nowPlaying;
+      syncDueSegment(playing);
       const segment = playing.segments && typeof playing.segment === "number"
         ? playing.segments[playing.segment] : undefined;
       const heldAt = heardInSegment(playing);
+      const found = segment && playing.playback !== "browser" ? sentenceAt(playing) : null;
       return {
         id: String(playing.id),
         parts: Array.isArray(playing.parts) ? playing.parts.map(String) : [String(playing.id)],
@@ -1767,43 +1907,263 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         block: segment ? segment.block : null,
         chunk: typeof playing.chunk === "number" ? playing.chunk : null,
         paused: playing.paused === true,
-        heardMs: Math.max(playing.heardMs ?? 0, heldAt.heardMs),
-        heardDone: playing.heardDone === true || heldAt.done,
+        // The timeline's own answer, with a cue's kept place as its fallback
+        // (`heardInSegment`): a pause's fields from an earlier paragraph can't outvote it.
+        heardMs: heldAt.heardMs,
+        heardDone: heldAt.done,
+        sentence: found === null ? (playing.sentence ?? null) : found.index,
+        channel: playing.channel || deps.selectedChannelId(),
+        voice: playing.voice || readVoiceIdentity(playing.playback === "browser" ? "browser" : "audio"),
+        selectedVoice: playing.selectedVoice,
+        digest: playing.digest,
+        pace: playing.pace !== undefined ? playing.pace : paceToRead(),
       };
     }
-    if (pendingRead !== null) {
-      return { id: String(pendingRead), parts: [String(pendingRead)], part: 0, block: null, chunk: null, paused: false };
+    if (pendingRead !== null && !String(pendingRead).startsWith("doc:")) {
+      // `#3505`: the parts and target the tap asked for, and the hold the reader may have
+      // taken while the audio was loading, which only the one intent knows.
+      const place = pendingPlace !== null && pendingPlace.id === String(pendingRead) ? pendingPlace
+        : { id: String(pendingRead), parts: [String(pendingRead)], part: 0, block: null, chunk: null, paused: false };
+      return { ...place, paused: place.paused || readingPaused() };
     }
     return null;
   }
 
   /**
+   * `#3505 reader-exact-resume`. Write the reader's place down where a reload can find it:
+   * this window's storage and the device's, scoped to the credential and the channel. The
+   * sentence tick calls this as the voice moves, so an unchanged place isn't rewritten six
+   * times a second; a changed paragraph, sentence or hold is, and so is a second of audio.
+   * `force` is the page's last moments, where the exact heard time matters.
+   */
+  function saveReaderPlace(force = false, given: ReaderSnapshot | null = null): void {
+    const snapshot = given ?? readerSnapshot();
+    if (snapshot === null) return;
+    // The read's own channel, never whichever one the page has moved on to: the selection
+    // changes before a channel switch shelves the read it leaves, and a tick that asked the
+    // page would file that reader under the new channel.
+    const channel = snapshot.channel || deps.selectedChannelId();
+    if (!channel) return;
+    // The voice actually reading and the selection it spoke under, which a device tail
+    // after a cloud failure keeps apart: its chunks mean nothing to the cloud voice, and
+    // the cloud selection standing again is still what cues those chunks back.
+    const voice = snapshot.voice || readVoiceIdentity();
+    const selectedVoice = snapshot.selectedVoice ??
+      (voice.startsWith("browser|") ? selectedVoiceIdentity() : voice);
+    const playback = voice.startsWith("browser|") ? "browser" : "audio";
+    const pace = snapshot.pace !== undefined ? snapshot.pace : paceToRead();
+    const key = [snapshot.id, snapshot.parts.join(","), snapshot.part, snapshot.block,
+      snapshot.chunk, snapshot.sentence ?? null, snapshot.paused, snapshot.heardDone === true,
+      readingMode, voice, selectedVoice, snapshot.digest ?? "", pace, channel].join("|");
+    if (!force && key === readerPlaceWritten &&
+        Math.abs((snapshot.heardMs ?? 0) - readerPlaceHeard) < 1000) return;
+    readerPlaceWritten = key;
+    readerPlaceHeard = snapshot.heardMs ?? 0;
+    const store = deps.readerPlace;
+    keptReaderPlace = {
+      v: 1, identity: store ? store.identity() : "this-page", channel, playback, voice, selectedVoice, pace,
+      // The words the read started with, carried on the snapshot. Recomputing here digested
+      // an edit that landed during playback as if the old audio had said it, and the place
+      // then resumed by indexes into words nobody heard. Only a snapshot with no digest at
+      // all — no read this code started makes one — is captured as the rows stand.
+      digest: snapshot.digest !== undefined ? snapshot.digest : readerDigestOf(snapshot.parts),
+      readingMode,
+      id: snapshot.id, parts: snapshot.parts, part: snapshot.part, block: snapshot.block,
+      chunk: snapshot.chunk, sentence: snapshot.sentence ?? null,
+      heardMs: snapshot.heardMs ?? 0, heardDone: snapshot.heardDone === true,
+      paused: snapshot.paused, at: Date.now(),
+    };
+    if (!store) return;
+    const record = JSON.stringify(keptReaderPlace);
+    for (const where of [store.window, store.device]) {
+      try { where().setItem(READER_PLACE_KEY, record); } catch (_error) {
+        // A browser that refuses storage still reads, and this page still remembers; only a
+        // reload there can't reopen where the reader left off.
+      }
+    }
+  }
+
+  /**
+   * `#3505 reader-exact-resume`. Walk away from a message read without ending it: its exact
+   * place is kept held, its sound stops, and `tryRestoreReader` cues it again wherever its
+   * message is drawn next. This is the owner's accident — a document link tapped with partial
+   * attention, then Back — and it's the same departure as Voice, another channel, a switch
+   * between Main and All, a screen that takes a device read's sound away (Settings, Help,
+   * sign-in) and a change of voice source, so they all come here rather than each deciding
+   * again. False where
+   * no message read stands, which leaves a document read (and nothing at all) to the caller's
+   * ordinary stop.
+   */
+  function shelveReader(): boolean {
+    const snapshot = readerSnapshot();
+    if (snapshot === null) return false;
+    // Held, whatever it was doing: coming back to sound nobody asked for would be its own
+    // accident, and one Resume is the whole of what the reader owes it.
+    saveReaderPlace(true, { ...snapshot, paused: true });
+    readerRestoreDone = false;
+    keepingReaderPlace = true;
+    try {
+      stopReading();
+    } finally {
+      keepingReaderPlace = false;
+    }
+    return true;
+  }
+
+  /** `#3505`: no read stands to reopen with — the reader stopped it, or heard it to its end. */
+  function clearReaderPlace(): void {
+    readerPlaceWritten = "";
+    readerPlaceHeard = 0;
+    keptReaderPlace = null;
+    const store = deps.readerPlace;
+    if (!store) return;
+    for (const where of [store.window, store.device]) {
+      try { where().removeItem(READER_PLACE_KEY); } catch (_error) { /* refused storage keeps nothing either */ }
+    }
+  }
+
+  /**
    * `#1838`. Take a captured read up again in the view now on screen, at the smallest unit it
    * was on — that one unit is said again, and the read then goes on through this view as any
-   * read started here would (autoplay included). Pace and voice are the page's own, untouched.
-   * False, with the read stopped and the reason said on the status line, when this view does
-   * not draw the message: a switch that cannot carry the read fails safe, never silently.
+   * read started here would (autoplay included). The voice is the page's own, and `#3505
+   * reader-exact-resume` won't drop one voice's heard milliseconds into another's mouth: a
+   * capture another voice made isn't taken up, though the capture itself is never thrown
+   * away — it waits held for that voice to stand again. A device tail under a cloud
+   * selection is the exception `readerVoiceStands` names, and the device voice takes it up
+   * by its own chunks. Words that changed or went missing since the read started restart
+   * at the message, with the parts that remain. A pace the reader changed while the
+   * read was away is theirs to resume at, so what was heard is scaled into it
+   * (`heardMsAtPace`) rather than measured again in the faster audio. False, with the read
+   * stopped and the reason said on the status line, when this view does not draw the message:
+   * a switch that cannot carry the read fails safe, never silently.
    */
-  function resumeReader(snapshot: ReaderSnapshot): boolean {
+  function resumeReader(snapshot: ReaderSnapshot, reason: ReadReason = "view-switch", deferAudio = false): boolean {
+    if (snapshot.voice && !readerVoiceStands(snapshot, selectedVoiceIdentity())) {
+      // Changing a catalogue voice while a read played used to lose it here outright: the
+      // switch had already stopped the read, the stop erased its place, and this refusal
+      // saved nothing. Shelved held instead, the exact place cues again the moment the
+      // reader chooses that voice back.
+      saveReaderPlace(true, { ...snapshot, paused: true });
+      readerRestoreDone = false;
+      readingMode = false;
+      setReadState("idle");
+      deps.setStatus("That read was in another voice; its place is kept held.");
+      return false;
+    }
     const drawn = readingRowsOf(snapshot.id).length > 0 ||
       listRows("discord-log").some((row) => idsOf(row as HTMLElement).includes(snapshot.id));
     if (!drawn) {
+      // `#3505`: the sound stops, as it must, and the place waits held for a view that draws
+      // the message again — a thread that doesn't hold it isn't a reason to lose the reader.
+      saveReaderPlace(true, { ...snapshot, paused: true });
+      readerRestoreDone = false;
       readingMode = false;
       setReadState("idle");
       deps.setStatus("Reading stopped: that message is not in this view.");
       return false;
     }
-    deps.guardQuietly(() => readAloud(snapshot.parts, {
-      part: snapshot.part, block: snapshot.block,
-      ...(snapshot.chunk !== null ? { chunk: snapshot.chunk } : {}),
-      hold: snapshot.paused,
-      // `#2625`: carried over the switch at the place it had heard to — a block heard whole
-      // is skipped, a block part-heard is played from there, not from its top.
-      reason: "view-switch",
-      heardMs: snapshot.heardMs ?? 0,
-      skipHeard: snapshot.heardDone === true,
+    // `#3505`: the digest names the words the read started with, so an edit during
+    // playback, a later part deleted (which digests as null), or a digest nobody could
+    // take all restart at the message rather than by stale indexes. The parts that remain
+    // are what's read — asking a voice for a deleted message would lose the rest too —
+    // and the restarted read captures the words as they stand, or every later departure
+    // would judge it edited against the old digest and start it over again.
+    let place = snapshot;
+    if (snapshot.digest !== undefined && readerPlaceEdited(snapshot.digest, readerDigestOf(snapshot.parts))) {
+      const remaining = snapshot.parts.filter((part) => typeof readableMessage(part)?.content === "string");
+      place = { ...snapshot,
+        parts: remaining[0] === snapshot.id ? remaining : [snapshot.id, ...remaining.filter((part) => part !== snapshot.id)],
+        part: 0, block: null, chunk: null, sentence: null, heardMs: 0, heardDone: false,
+        digest: undefined };
+    }
+    deps.guardQuietly(() => readAloud(place.parts, {
+      part: place.part, block: place.block,
+      ...(place.chunk !== null ? { chunk: place.chunk } : {}),
+      sentence: place.sentence ?? null,
+      hold: place.paused,
+      // `#2625`: carried at the place it had heard to — a block heard whole is skipped, a
+      // block part-heard is played from there, not from its top.
+      reason,
+      heardMs: heardMsAtPace(place.heardMs ?? 0, place.pace !== undefined ? place.pace : null, paceToRead()),
+      skipHeard: place.heardDone === true,
+      deferAudio,
+      digest: place.digest,
+      selectedVoice: place.selectedVoice,
+      // The device voice left this place, so the device voice takes it up, whatever
+      // selection stands over it.
+      deviceVoice: place.voice !== undefined && place.voice.startsWith("browser|"),
     }))();
     return true;
+  }
+
+  /**
+   * `#3505 reader-exact-resume`. Cue a kept reader held at the exact paragraph and sentence it
+   * left, once the voice is known, its channel is on screen and the message is drawn. One
+   * restore serves every return — Back from a document, Voice left behind, a channel come
+   * back to, a reload — because `shelveReader` and the page's last moments keep the same
+   * record, and a second cue path would be a second answer. Called as the config lands, as
+   * the channel view and the main screen come up, as a voice choice changes and as each
+   * reading of a channel lands, an unchanged delta included; it simply waits where
+   * any of those isn't true yet, another channel's reader and another voice's included,
+   * since either may be what's standing next.
+   *
+   * Held is what a return can honestly offer, and it's what the owner asked for: "just where
+   * I left off except paused". A browser won't let a reopened page make sound before a
+   * gesture anyway. The cue asks for no audio either (`deferAudio`): preparing a ticket costs
+   * the vendor nothing and names the blocks the strip and the light stand on, while the block
+   * itself is bought by Resume, so a reader who never resumes was never charged for. A place
+   * older than `READER_PLACE_MAX_AGE_MS` is dropped rather than cued, a damaged record or
+   * another credential's settles the question with no reader, and a message edited meanwhile
+   * cues at its start, because its old indexes name other words now.
+   */
+  /** `#3505`: a channel reading has landed, so a kept place may be judged against its rows. */
+  function readerRowsLanded(): void {
+    readerChannelReadLanded = true;
+    tryRestoreReader();
+  }
+
+  function tryRestoreReader(): void {
+    if (readerRestoreDone || !readVoiceKnown || !readerChannelReadLanded) return;
+    if (deps.currentView !== "discord") return;
+    // A read standing is the reader's latest move, not a reason to forget the kept one: a
+    // Discuss summary read over the channel ends, and the next reading that lands asks again.
+    if (nowPlaying !== null || pendingRead !== null || readJumpPending || readRecovering) return;
+    // The chosen catalogue voice arrives with the catalogue; judging before it would call
+    // every chosen-voice place another voice's.
+    if (readAudioSource === "wit" && catalogue !== null) return;
+    const store = deps.readerPlace;
+    let kept = keptReaderPlace;
+    if (kept === null && store) {
+      let raw: string | null = null;
+      for (const where of [store.window, store.device]) {
+        try { raw = where().getItem(READER_PLACE_KEY); } catch (_error) { raw = null; }
+        if (raw !== null) break;
+      }
+      kept = readerPlaceOf(raw);
+    }
+    if (kept === null || (store !== undefined && kept.identity !== store.identity())) {
+      readerRestoreDone = true;
+      return;
+    }
+    if (!readerPlaceFresh(kept, Date.now())) {
+      clearReaderPlace();
+      readerRestoreDone = true;
+      return;
+    }
+    if (!readerVoiceStands(kept, selectedVoiceIdentity())) return;
+    if (kept.channel !== deps.selectedChannelId()) return;
+    if (readingRowsOf(kept.id).length === 0 &&
+        !listRows("discord-log").some((row) => idsOf(row as HTMLElement).includes(kept.id))) return;
+    readerRestoreDone = true;
+    readingMode = kept.readingMode;
+    // `resumeReader` judges the digest, as it does a thread carry's, so an edit or a
+    // deleted part restarts at the message by one rule on every return.
+    resumeReader({ id: kept.id, parts: kept.parts, part: kept.part, block: kept.block, chunk: kept.chunk,
+      // Held, whatever the page left it doing: the gesture Resume takes is the reader's.
+      paused: true, heardMs: kept.heardMs, heardDone: kept.heardDone, sentence: kept.sentence,
+      channel: kept.channel, voice: kept.voice, selectedVoice: kept.selectedVoice,
+      digest: kept.digest, pace: kept.pace },
+    "resume", true);
   }
 
   /** Fetch the audio for one message. Bytes, not JSON, so it cannot go through `api`. */
@@ -3220,45 +3580,75 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     litSentenceText = wordsOf(ranges[0]!.toString());
   }
 
-  function showReadingSentence() {
-    if (!sentenceHighlightSupported()) return;
-    if (sentenceTimer !== null) clearTimeout(sentenceTimer);
-    sentenceTimer = null;
-    const playing = nowPlaying;
-    // No players, no timeline to time a sentence by (a device-voice document, `#1039`): stay dark.
-    if (playing === null || !playing.segments || playing.segments!.length < 2 || !playing.players) {
-      clearReadingSentence();
-      return;
+  /**
+   * `#3505 reader-exact-resume`. Put `playing` in the block the audio clock has actually
+   * reached (`dueSegment`), painting the boundary where `paint`. Blocks are scheduled well
+   * ahead and a timer announces each one, so on a loaded phone the segment a timer last named
+   * can still be the paragraph the voice has left; the clock, and the route's latency, are
+   * the fact. A capture doesn't paint, because a view being left shouldn't be scrolled by a
+   * follow on its way out.
+   */
+  /**
+   * `#3505 reader-exact-resume`. Now at the speaker, on the audio clock: its raw time less the
+   * route's output latency, which on a Bluetooth headset is 150–300 ms of audio already
+   * rendered and not yet heard. `dueSegment` and the player's own `playing` announcement have
+   * always judged the paragraph this way; the sentence light and the heard time read the raw
+   * clock, so a snapshot could store a sentence from one clock beside heard milliseconds from
+   * the other, and a resume dropped a word or so nobody had heard. Every "where is the voice"
+   * question asks this one now.
+   */
+  function speakerNow(): number {
+    return readAloudContext === null ? 0
+      : readAloudContext.currentTime - (readAloudContext.outputLatency || 0);
+  }
+
+  function syncDueSegment(playing: Playing, paint = false): number {
+    const standing = typeof playing.segment === "number" ? playing.segment : 0;
+    if (!playing.segments || !playing.players || readAloudContext === null) return standing;
+    const timelines = playing.players.map((player) =>
+      player && typeof player.timeline === "function" ? player.timeline() : null);
+    const due = Math.min(
+      dueSegment(timelines, readAloudContext.currentTime, readAloudContext.outputLatency || 0, standing),
+      playing.segments.length - 1);
+    if (due !== standing) {
+      playing.segment = due;
+      // What a pause kept belonged to the paragraph the voice has left.
+      playing.heardMs = 0;
+      playing.heardDone = false;
+      playing.sentence = null;
+      if (paint && nowPlaying === playing) showReadingPosition();
     }
-    sentenceTimer = setTimeout(showReadingSentence, SENTENCE_STEP_MS);
-    const segment = playing.segments![playing.segment!]!;
-    // A device-voice document read (`#1039 documents-read-parity`) has segments and no players:
-    // the sentence light stays off, which the missing timeline below already says.
-    const player = playing.players ? playing.players[playing.segment!] : undefined;
+    return due;
+  }
+
+  /**
+   * The sentence the voice is in inside `playing`'s current block, with the rows that draw
+   * it, or null where no sentence stands to be lit: a block of one sentence, a table the page
+   * can't match, or audio that hasn't arrived. Shared by the light and by the capture
+   * (`#3505`), so the place written down is the sentence the reader could see lit.
+   */
+  function sentenceAt(playing: Playing) {
+    const segment = playing.segments ? playing.segments[playing.segment!] : undefined;
+    if (!segment || segment.block === null || !playing.players) return null;
+    const player = playing.players[playing.segment!];
     // `#540 read-aloud-desktop`. In every row drawn for the read — the thread list's, the right column's —
     // not only the left column's list: the same sentence of the same block in each.
     // The rows the reader can see first: the sentence is timed from the first, and a row drawn from
     // part of the message (a split card's rest) may cut it into other sentences.
-    const lit = segment && segment.block !== null ? litRowsFor(playing.parts, segment) : [];
+    const lit = litRowsFor(playing.parts, segment);
     const timeline = player && typeof player.timeline === "function" ? player.timeline() : null;
     const piece = lit.length > 0 ? lit[0]!.piece : null;
     const row = lit.length > 0 && lit[0]!.row;
     const sentences = lit.length > 0 ? lit[0]!.sentences : [];
     if ((sentences.length < 2 && !piece && !row) || sentences.length < 1 || !timeline || timeline.startsAt === null ||
-        readAloudContext === null) {
-      if (litSentence !== "") CSS.highlights.delete(SENTENCE_HIGHLIGHT);
-      litSentence = "";
-      litSentenceText = "";
-      litSentenceRange = null;
-      return;
-    }
+        readAloudContext === null) return null;
     const listed = playing.blocks![segment.part] && playing.blocks![segment.part]![segment.block!]!;
     const chars = Number(listed && listed.chars) || sentences.reduce((sum, one) => sum + one.length, 0);
     // `reader-highlight-sync`: speech alone, never backward inside one read's segment. A
     // burst chunk past a short estimate used to drop the share and light an earlier sentence
     // (measured: 3 -> 1); the share now holds where it reached until the voice catches it.
     // A jump, step or fresh read is another ticket or segment, and starts where it lands.
-    const measured = speechPosition(timeline, readAloudContext.currentTime, chars * speakingPerChar()).through;
+    const measured = speechPosition(timeline, speakerNow(), chars * speakingPerChar()).through;
     const through = resyncThrough(measured);
     const total = sentences.reduce((sum, one) => sum + one.length, 0);
     let reached = 0;
@@ -3270,6 +3660,13 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         break;
       }
     }
+    return { segment, lit, sentences, index };
+  }
+
+  /** Light sentence `index` of `segment` in every row that draws it, following it where `follow`. */
+  function lightSentence(playing: Playing, segment: SpeechSegment,
+      lit: ReturnType<typeof litRowsFor>, sentences: Sentence[], index: number, follow: boolean): void {
+    if (!sentenceHighlightSupported() || index < 0 || index >= sentences.length) return;
     // The rows lit, by their first sentence's text node: a row the poll drew again is lit again.
     const key = `${playing.id} ${segment.part} ${segment.block} ${index}`;
     if (key === litSentence && lit.every((one) => litSentenceNodes.includes(one!.sentences[0]!.from[0]!))) return;
@@ -3280,11 +3677,13 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       range.setEnd(to[0]!, to[1]!);
       return range;
     });
+    if (ranges.length === 0) return;
     CSS.highlights.set(SENTENCE_HIGHLIGHT, new Highlight(...ranges));
     litSentence = key;
     litSentenceNodes = lit.map((one) => one!.sentences[0]!.from[0]!);
     litSentenceRange = ranges[0] || null;
     litSentenceText = litSentenceRange ? wordsOf(litSentenceRange.toString()) : "";
+    if (!follow) return;
     // `#1588`: follow the row while it fits the port (a jump centres the row, #837, and
     // centring its first sentence would pull it off centre); only a row taller than
     // the port is followed by its sentence, which drifts down inside it — by the tall
@@ -3297,6 +3696,35 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       const tallRow = area !== null && tallerThanSeen(followRow, area);
       followReading(tallRow ? litSentenceRange : followRow, 24, tallRow);
     }
+  }
+
+  function showReadingSentence() {
+    if (!sentenceHighlightSupported()) return;
+    if (sentenceTimer !== null) clearTimeout(sentenceTimer);
+    sentenceTimer = null;
+    const playing = nowPlaying;
+    // No players, no timeline to time a sentence by (a device-voice document, `#1039`): stay dark.
+    if (playing === null || !playing.segments || !playing.players) {
+      clearReadingSentence();
+      return;
+    }
+    sentenceTimer = setTimeout(showReadingSentence, SENTENCE_STEP_MS);
+    // `#3505`: the clock names the paragraph before the light or the kept place asks which
+    // sentence is in it, and the place is written as the voice moves — a page a phone
+    // reclaims without a last moment still reopens within a sentence of where it was taken.
+    // A read of one block ticks for the place alone; it lights no sentence, as before.
+    syncDueSegment(playing, true);
+    saveReaderPlace();
+    if (playing.segments!.length < 2) return;
+    const found = sentenceAt(playing);
+    if (found === null) {
+      if (litSentence !== "") CSS.highlights.delete(SENTENCE_HIGHLIGHT);
+      litSentence = "";
+      litSentenceText = "";
+      litSentenceRange = null;
+      return;
+    }
+    lightSentence(playing, found.segment, found.lit, found.sentences, found.index, true);
   }
 
   /** Text as it reads: each run of spaces one, the ends trimmed. */
@@ -4028,7 +4456,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     return {
       id: jumpPaint.id, kind: jumpPaint.document ? "document" as const : "message" as const,
       document: jumpPaint.document, segments: jumpPaint.segments, segment: jumpPaint.segment,
-      blocks: jumpPaint.blocks, parts: jumpPaint.parts, paused: false,
+      blocks: jumpPaint.blocks, parts: jumpPaint.parts, paused: false, digest: jumpPaint.digest,
     } as Playing;
   }
 
@@ -4046,7 +4474,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // position, block light and scroll move in this frame, paused or playing, and
     // the restart below only makes the voice follow. A later press overwrites this
     // paint and bumps the ticket, so audio in flight for the old position is dropped.
-    jumpPaint = { id: playing.id, segment: at, segments: playing.segments!, blocks: playing.blocks, parts: playing.parts, document: playing.document };
+    jumpPaint = { id: playing.id, segment: at, segments: playing.segments!, blocks: playing.blocks, parts: playing.parts, document: playing.document, digest: playing.digest };
     playing.segment = at;
     showReadingPosition();
     noteReadStop("jump");
@@ -4065,7 +4493,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       // `#1039 documents-read-parity`: a document read is rebuilt from its retained payload.
       deps.guardQuietly(() => playing.kind === "document" && playing.document
         ? readDocument(playing.document, documentFrom())
-        : readAloud(playing.parts, { part: segment.part, block: segment.block, hold, reason, heardMs }))();
+        // `#3505`: a jump is the same read, so it carries the words that read started with.
+        : readAloud(playing.parts, { part: segment.part, block: segment.block, hold, reason, heardMs, digest: playing.digest }))();
     } finally {
       readJumping = false;
     }
@@ -4112,6 +4541,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   function rememberFinished(parts: string[], segments: readonly SpeechSegment[] | undefined, chunk: number | undefined, whereItStood = false) {
     if (!deps.rememberFinishedRead) return;
     // `#3239`: a read left part-way returns where it stood, not to its end.
+    // `#3505`: the clock names where it stood, as a capture's does.
+    if (whereItStood && nowPlaying !== null) syncDueSegment(nowPlaying);
     const standing = whereItStood && nowPlaying !== null && segments
       ? segments[nowPlaying.segment || 0] : null;
     const last = standing ?? (segments && segments.length > 0 ? segments[segments.length - 1]! : null);
@@ -4147,6 +4578,9 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     const finished = nowPlaying !== null && nowPlaying.kind !== "document" ? nowPlaying : null;
     const heard = finished === null ? null : sentenceHeardNow(finished) ?? heardFromCopy(finished);
     if (heard !== null) armReadEndReact(heard);
+    // `#3505`: a read heard to its end isn't a place to reopen at. Autoplay's next read,
+    // where one starts, writes its own.
+    if (finished !== null) { clearReaderPlace(); pendingPlace = null; }
     readJumping = goingOn;
     readEnding = true;
     try {
@@ -4228,7 +4662,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * and the audio follows it, so the block light, the strip count and the follow scroll
    * read this while `nowPlaying` is torn down, and the rebuilt read takes over from it.
    */
-  let jumpPaint: { id: string; segment: number; segments: SpeechSegment[]; blocks: Playing["blocks"]; parts: string[]; document: DocumentPayload | undefined } | null = null;
+  let jumpPaint: { id: string; segment: number; segments: SpeechSegment[]; blocks: Playing["blocks"]; parts: string[]; document: DocumentPayload | undefined; digest?: string | null } | null = null;
   /**
    * `scrubber-full-width`. True from `recoverRead` stopping a read cut off until its retry is under way
    * (then `readJumpPending`) or abandoned: the strip stays up through the wait, as through a jump's.
@@ -4238,6 +4672,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   /** Previous (-1) or Next (+1). Previous on the first block starts it again. */
   function stepReading(delta: number) {
     const playing = effectivePlaying();
+    // `#3505`: a press steps from the paragraph being heard, as a capture names it.
+    if (playing !== null && nowPlaying === playing) syncDueSegment(playing);
     // `#2623`: a device read has no segments to step, but its first chunk still goes back.
     if (playing !== null && !playing.segments) {
       if (delta < 0 && playing.chunk === 0) return goBackToPrevious();
@@ -4333,6 +4769,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // `#3239`: where Back leaves is where Forward returns, and a row the
     // page no longer draws still reads - landing is best effort.
     const leaving = effectivePlaying();
+    if (leaving !== null && nowPlaying === leaving) syncDueSegment(leaving);
     if (leaving !== null && deps.rememberForwardRead) {
       const segment = leaving.segments ? leaving.segments[leaving.segment || 0] : null;
       deps.rememberForwardRead(leaving.parts, {
@@ -4365,6 +4802,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    */
   function stepSection(delta: number) {
     const playing = effectivePlaying();
+    if (playing !== null && nowPlaying === playing) syncDueSegment(playing);
     if (playing === null || !playing.segments) return false;
     const target = readGroupTarget(sectionStartsOf(playing), playing.segment!, delta);
     return target === -1 ? false : jumpReading(target);
@@ -4530,11 +4968,15 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   function heardInSegment(playing: Playing): { heardMs: number; done: boolean } {
     const player = playing.players && typeof playing.segment === "number" ? playing.players[playing.segment] : undefined;
     const timeline = player && typeof player.timeline === "function" ? player.timeline() : null;
-    if (timeline === null || readAloudContext === null) return { heardMs: playing.heardMs ?? 0, done: false };
+    // `#3505`: a held cue whose audio hasn't arrived has no timeline yet, and it stands
+    // exactly where it was cued — not at its paragraph's top.
+    if (timeline === null || timeline.startsAt === null || readAloudContext === null) {
+      return { heardMs: playing.heardMs ?? 0, done: playing.heardDone === true };
+    }
     const segment = playing.segments ? playing.segments[playing.segment || 0] : null;
     const listed = segment && segment.block !== null && playing.blocks ? playing.blocks[segment.part]?.[segment.block] : null;
     const chars = Number(listed && listed.chars) || 0;
-    return heardPosition(timeline, readAloudContext.currentTime, chars * speakingPerChar() * 1000);
+    return heardPosition(timeline, speakerNow(), chars * speakingPerChar() * 1000);
   }
 
   function pauseReading() {
@@ -4543,6 +4985,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       if (readerIntent.state() === "idle") readerIntent.begin();
       readerIntent.pause();
       renderReadTransport();
+      saveReaderPlace(true);
     }
     const playing = nowPlaying;
     if (playing === null || playing.paused) return;
@@ -4570,6 +5013,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     mediaSessionState("paused");
     // The strip and the transport, React with them (`renderReadSteer` draws the transport too).
     renderReadSteer();
+    // `#3505`: a hold is a place, written at the instant of the hold.
+    saveReaderPlace(true);
   }
 
   /**
@@ -4656,7 +5101,10 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // played from where it was heard to, not from its top.
     const heldAt = heardInSegment(playing);
     const done = playing.heardDone === true || heldAt.done;
-    const heardMs = Math.max(playing.heardMs ?? 0, heldAt.heardMs);
+    // `#3505`: the fresh ticket is at the pace standing now, which a reader who changed it
+    // while held chose on purpose; what they heard at the old one is scaled into it.
+    const heardMs = heardMsAtPace(Math.max(playing.heardMs ?? 0, heldAt.heardMs),
+      playing.pace !== undefined ? playing.pace : null, paceToRead());
     if (Array.isArray(playing.segments!) && playing.segments![at]!) {
       if (done) {
         // Heard to its end and nothing after it: the read is over, not to be asked again.
@@ -4668,7 +5116,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       const payload = playing.document;
       deps.guardQuietly(() => readDocument(payload, { part: 0, block: null, reason: "resume", heardMs }))();
     } else if (Array.isArray(playing.parts) && playing.parts.length > 0) {
-      deps.guardQuietly(() => readAloud(playing.parts, { part: 0, block: null, reason: "resume", heardMs }))();
+      deps.guardQuietly(() => readAloud(playing.parts, { part: 0, block: null, reason: "resume", heardMs, digest: playing.digest }))();
     }
   }
 
@@ -4716,6 +5164,15 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     const ticket = readingTicket;
     const id = parts[0]!;
     pendingRead = id;
+    // `#3505`: a reload during a recovery wait reopens where the read was cut off.
+    pendingPlace = payload === null ? {
+      id, parts: parts.map(String), part: from.part, block: from.block,
+      chunk: typeof from.chunk === "number" ? from.chunk : null, paused: from.hold === true,
+      heardMs: from.heardMs ?? 0, sentence: from.sentence ?? null,
+      channel: deps.selectedChannelId(), voice: readVoiceIdentity(), pace: paceToRead(),
+      selectedVoice: selectedVoiceIdentity(), digest: from.digest,
+    } : null;
+    saveReaderPlace(true);
     if (payload !== null) pendingDocument = payload;
     setReadState("working");
     if (payload === null) deps.eachColumn(deps.renderChannelRows);
@@ -4760,6 +5217,13 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     heldSentence = null;
     heldAnchor = null;
     if (heldLightWatch !== null) heldLightWatch.disconnect();
+    // `#3505`: a cued return asked for no audio, so this press is the ask — by the same held
+    // restart a stale ticket takes, which enters the block at the words heard, scaled into a
+    // pace changed meanwhile, and prepares again only where the ticket has ended.
+    if (playing.cued === true) {
+      restartHeldBlock(playing);
+      return;
+    }
     // What it was held on has gone (see `heldReadStale`): read the held block again instead of
     // resuming onto a dead URL or a closed context and failing the whole read. A transport that
     // repairs itself (the device voice re-speaks its held chunk) is left to it.
@@ -4927,15 +5391,21 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     ready: (PreparedEntry | null)[]; objectUrls: string[]; segments: SpeechSegment[];
     sources: string[]; first: number; recovery: number; hold: boolean; onEnded: () => void;
     kind: "message" | "document"; payload: DocumentPayload | null;
-    reason: ReadReason; heardMs: number;
+    reason: ReadReason; heardMs: number; sentence?: number | null;
+    /** `#3505`: the read's channel, and a cue that asks for no audio until Resume. */
+    channel?: string; deferAudio?: boolean; digest?: string | null; selectedVoice?: string;
   }) {
-    const { id, parts, ticket, tapBegan, streamed, ready, objectUrls, segments, sources, hold, onEnded, kind, payload, reason, heardMs } = read;
-    let { first } = read;
+    const { id, parts, ticket, tapBegan, streamed, ready, objectUrls, segments, sources, hold, onEnded, kind, payload, reason } = read;
+    let { first, heardMs } = read;
+    let cuedSentence = read.sentence ?? null;
     // `#2625 vibe-talk-read-aloud-block0-asked-twice`. The re-ask cap: machinery (a resume,
     // a view switch, a retry) may ask one ticket for the same block at most
     // READ_REASK_LIMIT times without a fresh gesture; a gesture asks freely and resets
     // the count. Past the cap the read skips the block instead of asking again.
-    if (streamed && segments.length > 0) {
+    // `#3505`: a deferred cue asks for nothing, so it spends none of the cap either — Back
+    // and forth through a document mustn't skip the paragraph by the fourth return.
+    const deferred = read.deferAudio === true && hold;
+    if (!deferred && streamed && segments.length > 0) {
       const gesture = isGestureReason(reason);
       while (first < segments.length) {
         const segment = segments[first]!;
@@ -4943,6 +5413,9 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         const key = `${entry ? entry.url : sources[first]!}|${segment.block === null ? "" : segment.block}`;
         if (blockAskLedger.ask(key, gesture)) break;
         first += 1;
+        // `#3505`: what was heard belonged to the block the cap skipped.
+        heardMs = 0;
+        cuedSentence = null;
       }
       if (first >= segments.length) {
         // The read really is over, so it stops pretending to be rebuilt
@@ -5150,7 +5623,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         // a late `playing` from an earlier part has nothing to pull the light back to. Its timing
         // below is still recorded.
         if (nowPlaying !== null && nowPlaying!.id === id && at > (nowPlaying!.segment ?? -1)) {
-          nowPlaying = { ...nowPlaying!, segment: at };
+          nowPlaying = { ...nowPlaying!, segment: at, heardMs: 0, heardDone: false, sentence: null };
           showReadingPosition();
         }
         if (audibleAt[at]! !== null || !streamed) return;
@@ -5227,7 +5700,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
             // report still names the listed block under the old ticket.
             const from = modelFromSegment(segment);
             recoverRead(parts,
-              { part: segment.part, block: from.block, piece: from.piece, recovery: recovery + 1 },
+              { part: segment.part, block: from.block, piece: from.piece, recovery: recovery + 1, digest: read.digest },
               wait, payload, segment.block);
             return;
           }
@@ -5269,7 +5742,21 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       });
       return audio;
     };
-    if (streamed) {
+    if (deferred) {
+      // `#3505 reader-exact-resume`. The cue's player holds no audio and has asked for none:
+      // a streamed player's construction is the fetch, and the whole-message route's blob is
+      // the vendor's work done, so neither may stand here for a reader who may never resume.
+      // The strip, the paragraph and the sentence light need only the prepared blocks, and
+      // Resume rebuilds the read by the held restart (`resumeReading`). One placeholder at
+      // the standing segment answers the transport exactly as a player with nothing arrived
+      // does — no timeline, a quiet clock, nothing to stop.
+      players[first] = {
+        pause: () => quietReadAloudContext(true),
+        play: () => Promise.resolve(),
+        addEventListener: () => {},
+        timeline: () => ({ startsAt: null, endsAt: 0, finished: false, gaps: [] }),
+      };
+    } else if (streamed) {
       addPlayer(first);
     } else {
       sources.forEach((_source, at) => addPlayer(at));
@@ -5280,7 +5767,11 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // pause checks these deadlines (`heldReadStale`, `#434`).
     const tickets = ready.map((entry) => (entry && entry.until ? { url: entry.url, until: entry.until } : null));
     nowPlaying = { id, kind, ...(payload !== null ? { document: payload } : {}),
-      audio: players[first]!, urls: objectUrls, players, parts, segments, segment: first, blocks, streamed, tickets, paused: false };
+      audio: players[first]!, urls: objectUrls, players, parts, segments, segment: first, blocks, streamed, tickets, paused: false,
+      heardMs, heardDone: false, sentence: cuedSentence, playback: "audio",
+      channel: read.channel || deps.selectedChannelId(), voice: readVoiceIdentity("audio"),
+      selectedVoice: read.selectedVoice ?? selectedVoiceIdentity(), digest: read.digest ?? null,
+      pace: paceToRead(), cued: deferred };
     // `#2058`: the real read has taken over from the jump's optimistic paint.
     jumpPaint = null;
     if (pendingDocument === payload) pendingDocument = null;
@@ -5304,7 +5795,10 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       if (!isDocument) showReadingSentence();
     } else {
       releaseMediaSession();
+      // `#3505`: one block ticks for its kept place alone, lighting no sentence.
+      if (!isDocument) showReadingSentence();
     }
+    saveReaderPlace(true);
     // `#1588`: a fresh read starting (autoplay's next message included) brings its row
     // into the band — after the redraw above, whose scroll-keeping would otherwise
     // undo it. A step, jump or recovery restart (first/recovery/hold) is the reader's
@@ -5322,11 +5816,32 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       pendingAdvance = false;
       landReadStart(id, advanceStart);
     }
-    const begun = startPlayer(first);
+    const begun = deferred ? Promise.resolve() : startPlayer(first);
     // A jump made while held cues this block up held (`#434 read-aloud-pause`): the hold lands in
     // the same tick the player starts, before a streamed part's cushion or an element's first
     // sound can be heard.
-    if (hold || readerIntent.held()) pauseReading();
+    if (hold || readerIntent.held()) {
+      pauseReading();
+      // `#3505`: a held cue lights the sentence it stands in before any audio arrives to
+      // time one by. Without this a reload showed the paragraph and not the sentence, and
+      // the light only came when Resume started the clock.
+      const cued = nowPlaying;
+      const segment = cued !== null && cued.segments ? cued.segments[cued.segment || 0] : undefined;
+      if (cued !== null && cued.kind !== "document" && segment && segment.block !== null &&
+          typeof cued.sentence === "number" && (cued.segments?.length ?? 0) > 1) {
+        const lit = litRowsFor(cued.parts, segment);
+        if (lit.length > 0) {
+          lightSentence(cued, segment, lit, lit[0]!.sentences, cued.sentence, false);
+          // React and the held-light watch answer for that sentence too, not for the whole
+          // paragraph a pause before the audio arrived could only name.
+          if (litSentenceText !== "") {
+            heldSentence = { id: cued.parts[segment.part] ?? cued.id, text: litSentenceText,
+              box: heldSentence?.box ?? null };
+            watchHeldLight();
+          }
+        }
+      }
+    }
     await begun;
   }
 
@@ -5388,13 +5903,35 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // BEFORE the await, and this is the point: everything below is remote, and the reader is owed an
     // answer now rather than when ElevenLabs is finished.
     pendingRead = id;
+    // `#3505`: this read is the reader's latest move, and its place is written before the
+    // audio is — a page taken during the fetch reopens on what was asked for, held where the
+    // reader had held it.
+    readerRestoreDone = true;
+    // The digest is taken here, where the read starts, and then carried unchanged. The
+    // prepared blocks a cloud read plays name kinds and character counts rather than
+    // their text, so the messages as they stand at the ask are the closest words the page
+    // can name; what matters is that a tick minutes later never renames them. A rebuild
+    // of the same read — a jump, a recovery, a restore already judged — passes its own.
+    const digest = from?.digest !== undefined ? from.digest : readerDigestOf(parts);
+    const selectedVoice = from?.selectedVoice ?? selectedVoiceIdentity();
+    const deviceVoice = from?.deviceVoice === true;
+    pendingPlace = {
+      id, parts, part: from?.part ?? 0, block: from?.block ?? null,
+      chunk: typeof from?.chunk === "number" ? from.chunk : null,
+      paused: from?.hold === true, heardMs: from?.heardMs ?? 0,
+      heardDone: from?.skipHeard === true, sentence: from?.sentence ?? null,
+      channel, voice: deviceVoice ? readVoiceIdentity("browser") : readVoiceIdentity(),
+      selectedVoice, digest, pace: paceToRead(),
+    };
+    saveReaderPlace(true);
     setReadState("working");
     // In both columns: the row asked for may be in either. `#229 desktop-two-column`.
     deps.eachColumn(deps.renderChannelRows);
-    if (readAloudPlayback !== "audio") {
+    if (deviceVoice || readAloudPlayback !== "audio") {
       try {
-        if (readAloudPlayback !== "browser") throw new Error("This speech playback method is not supported by this page.");
-        readWithBrowserSpeech(parts, id, ticket, null, from);
+        if (!deviceVoice && readAloudPlayback !== "browser") throw new Error("This speech playback method is not supported by this page.");
+        readWithBrowserSpeech(parts, id, ticket, null,
+          { ...(from ?? { part: 0, block: null }), digest, selectedVoice });
         pendingAdvance = false;
       } catch (error) {
         if (ticket === readingTicket) {
@@ -5437,8 +5974,12 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       }
       deps.guardQuietly(prepareSpeech)();
     }
+    // `#3505`: a deferred cue buys no audio on either route. Preparing above is free and
+    // names the blocks; the whole-message blob below is the vendor's work, and Resume's
+    // restart is what asks for it, preparing again first as any held restart does.
+    const deferred = from?.deferAudio === true && from.hold === true;
     let blobs;
-    if (streamed) {
+    if (streamed || deferred) {
       blobs = null;
     } else {
     try {
@@ -5469,7 +6010,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // `objectUrls` is what has to be REVOKED later, and a streamed URL is not one of them: it belongs
     // to the server and revoking it would be meaningless. Keeping the two apart is what stops the
     // cleanup either leaking blobs or throwing on something it does not own.
-    const objectUrls = streamed ? [] : blobs!.map((blob) => URL.createObjectURL(blob));
+    const objectUrls = streamed || deferred ? [] : blobs!.map((blob) => URL.createObjectURL(blob));
     const selection = speechSelection();
     // `#376 read-aloud-blocks`. What is played, in order: every block of every message in the row, or
     // the whole message where it is one block or was not prepared in blocks.
@@ -5481,22 +6022,37 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     const sources = streamed
       ? segments.map((segment) => `${ready[segment.part]!.url}?selection=${selection}` +
         (segment.block === null ? "" : `&block=${segment.block}`) + `&reason=${reason}`)
-      : objectUrls;
+      : deferred ? segments.map(() => "") : objectUrls;
+    // `#3505 reader-exact-resume`: a read preparation couldn't cut into blocks has no
+    // inside to resume from, so a cue (or a carry naming a block) stands at the message's
+    // start with nothing heard. Keeping the collapsed whole parts beside the old
+    // block-relative offset was worse than either: Resume's preparation succeeding then
+    // dropped a paragraph's heard time into the first paragraph, and its blob failing
+    // again dropped the same offset into the whole message. An unstreamed read reopens at
+    // its message, as the issue promises.
+    const collapsed = !streamed && (deferred || (from !== null && from.block !== null));
     // Where this read starts: the block a jump asked for, else the first.
-    let first = from === null ? 0 : Math.max(0, segments.findIndex((segment) =>
+    let first = collapsed || from === null ? 0 : Math.max(0, segments.findIndex((segment) =>
       segment.part === from.part && (from.block === null || segment.block === null || segment.block >= from.block)));
     // `#2625`: a carried read whose block was heard whole starts at the next one — that
     // block is not asked for again. Nothing unheard left: the read is simply over.
-    if (from?.skipHeard && first >= 0) {
-      if (first + 1 < segments.length) first += 1;
-      else { setReadState("ready"); return; }
+    let heardMs = collapsed ? 0 : from?.heardMs ?? 0;
+    let sentence = collapsed ? null : from?.sentence ?? null;
+    if (!collapsed && from?.skipHeard && first >= 0) {
+      if (first + 1 < segments.length) {
+        first += 1;
+        // `#3505`: what was heard was the paragraph just skipped, whole. Carrying its heard
+        // time into the next one dropped that paragraph entire.
+        heardMs = 0;
+        sentence = null;
+      } else { clearReaderPlace(); pendingPlace = null; setReadState("ready"); return; }
     }
     // `#487 read-aloud-recovery`. How many times this read has been started again after a part failed
     // on the way, since a part last played to its end.
     const recovery = from !== null && Number.isInteger(from.recovery) ? from.recovery! : 0;
     await playPreparedRead({
       id, parts, ticket, tapBegan, streamed, ready, objectUrls, segments, sources, first, recovery,
-      reason, heardMs: from?.heardMs ?? 0,
+      reason, heardMs, sentence, channel, deferAudio: deferred, digest, selectedVoice,
       kind: "message", payload: null,
       // A jump made while held cues its block up held (`#434 read-aloud-pause`).
       hold: from !== null && from.hold === true,
@@ -5691,6 +6247,10 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   get readStopLog() { return readStopLog.slice(); },
   readerSnapshot,
   resumeReader,
+  tryRestoreReader,
+  readerRowsLanded,
+  shelveReader,
+  saveReaderPlace,
   readOnDevice,
   readAloudAudioContext,
   quietReadAloudContext,

@@ -1123,6 +1123,13 @@ function readAloudOwner() {
     composerHeld: () => heldComposer() !== null,
     get withThreadQuery() { return withThreadQuery; },
     get token() { return token; },
+    // `#3505 reader-exact-resume`: the reader's place, in this window's storage and the
+    // device's, scoped to the credential — as the UI record keeps its own.
+    readerPlace: {
+      device: () => deviceStorageOnUse(),
+      window: () => windowStorage(),
+      identity: () => tokenFingerprint(token()),
+    },
   });
   return pageReadAloud;
 }
@@ -1833,6 +1840,8 @@ const screenShowing = createScreenShowing({
   disarmClear: () => voiceTranscript().disarmClear(),
   browserReading: () => readAloudOwner().readAloudPlayback === "browser" || (readAloudOwner().nowPlaying !== null && readAloudOwner().nowPlaying.playback === "browser"),
   stopReading: () => readAloudOwner().stopReading(),
+  shelveReader: () => readAloudOwner().shelveReader(),
+  tryRestoreReader: () => readAloudOwner().tryRestoreReader(),
   closeDismissedSends: () => dismissedSendsView.close(false),
   renderDismissedSends: () => dismissedSendsView.render(),
   // `#3359`: the jumps of the lists the layout shows, each in its own column,
@@ -2619,6 +2628,8 @@ const channelViews = createChannelViews({
   setReadingMode: (on) => { readAloudOwner().readingMode = on; },
   readerSnapshot: () => readAloudOwner().readerSnapshot(),
   resumeReader: (snapshot) => readAloudOwner().resumeReader(/** @type {any} */ (snapshot)),
+  shelveReader: () => readAloudOwner().shelveReader(),
+  tryRestoreReader: () => readAloudOwner().tryRestoreReader(),
   readRunsForget: (key) => readRuns.forget(key),
   viewKey: (view, threadId) => viewKey(view, threadId),
   rememberView: (view) => uiState.remember(/** @type {any} */ (view)),
@@ -6957,6 +6968,13 @@ const messagePopouts = createMessagePopouts({
   },
 });
 window.addEventListener("pagehide", () => messagePopouts.staleAll());
+// `#3505 reader-exact-resume`. The last moments a phone promises: the reader's exact heard
+// time is written here, because a reclaim after a hide is the ordinary way this page ends
+// and the sentence tick alone would reopen it up to a second early.
+window.addEventListener("pagehide", () => readAloudOwner().saveReaderPlace(true));
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") readAloudOwner().saveReaderPlace(true);
+});
 if (typeof MutationObserver !== "undefined" && document.documentElement) {
   new MutationObserver(() => messagePopouts.mirror()).observe(document.documentElement, { attributes: true });
 }
@@ -8930,6 +8948,8 @@ const timelineView = createTimelineView({
   renderChannelFreshness, preservingScroll, columnWork, catchUpHeldView, catchUpFromAll, syncUnreadReplies, followInOtherColumn, keepEntryLanding,
   entryLandingMark, payThreadEntry, saveChannelScope, requestVisibleSummaries,
   syncPendingReplies: (options) => pendingReplies.sync(options),
+  // `#3505`: a kept reader waits for its rows, and each landed reading asks again.
+  readerRowsLanded: () => readAloudOwner().readerRowsLanded(),
   seamsAfterMidnight, applySearch, columnSteps: () => /** @type {any} */ (columnSteps()), inColumn, inOtherColumn,
   replyTally, unseenReplies, followPlacement,
   unplacedCount: () => unplacedArrivals.count(), unplacedNext: () => unplacedArrivals.next(),
@@ -10015,7 +10035,7 @@ const { signIn, saveToken, forgetToken, setTokenState, noTokenSentence } = creat
   token: () => token(),
   signedOutByRename: () => signedOutByRename(),
   config: () => readClientConfig(),
-  applyClientConfig: (config) => { applyClientConfig(config); discussView.sync(); },
+  applyClientConfig: (config) => { applyClientConfig(config); discussView.sync(); readAloudOwner().tryRestoreReader(); },
   forgetMessages: () => forgetMessages(),
   showError: (text) => showError(text),
   setStatus: (text) => setStatus(text),

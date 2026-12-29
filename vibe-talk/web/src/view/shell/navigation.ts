@@ -220,6 +220,13 @@ export interface NavReadOwner {
   readonly pendingRead: unknown;
   readingMode: boolean;
   stopReading(): void;
+  /**
+   * `#3505 reader-exact-resume`: keep a message read's exact place held as the reader walks
+   * away from it (false where none stands), and cue a kept one where its message is drawn
+   * again. Optional: a page without a reader simply stops, as before.
+   */
+  shelveReader?(): boolean;
+  tryRestoreReader?(): void;
 }
 
 /** What the page injects: the core factories, created owners' ports, and every page act, all thunked. */
@@ -2252,6 +2259,11 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
   function changeSelectedChannel(): Promise<void> {
     // From the left column, whichever column the key that asked for it was in. `#229 desktop-two-column`.
     if (deps.inSide()) return deps.inColumn(deps.mainColumn(), changeSelectedChannel);
+    // `#3505 reader-exact-resume`: a message read belongs to the channel being left, so it's
+    // shelved held at its exact place before that channel's rows go — it used to play on over
+    // the new channel, and its kept place was filed under whichever channel the tick found.
+    // Coming back cues it again where its message is drawn, within the place's age.
+    deps.readAloudOwner().shelveReader?.();
     noteDeepLinkReaderMove();
     // `#277 reply-in-column`. A reply open in a column answers a message of the channel being left.
     deps.putDockedReplyAway();
@@ -2390,20 +2402,25 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     deps.renderChannelFreshness();
     // A channel word ("fetching the channel…") is not the Documents reader's news.
     if (name === "docs") deps.dismissStatus();
-    // Leaving the channel takes the reading with it: audio that goes on playing over the transcript
+    // Leaving the channel takes the sound with it: audio that goes on playing over the transcript
     // is audio the reader cannot see the source of, on a list where the next thing it does is
-    // archive a message.
-    // `#1039 documents-read-parity`: kind-aware. Entering Documents stops a message read (and
-    // clears its mode) but keeps a document read — that view is its source; entering the channel
-    // or the call stops a document read, whose strip and source are the reader's.
+    // archive a message. `#3505 reader-exact-resume`: the place stays, though. A document link
+    // tapped with partial attention is the owner's accident, and Documents and Voice both shelve
+    // a message read held at its exact paragraph and sentence — shelved before the mode goes,
+    // since the record carries it — so Back finds the reader just where it was, except paused.
+    // `#1039 documents-read-parity`: kind-aware still. Entering Documents keeps a document read
+    // — that view is its source; entering the channel or the call stops a document read, whose
+    // strip and source are the reader's, and a shelved message read under it survives that stop.
     const readOwner = deps.readAloudOwner();
     const nowReading = readOwner.nowPlaying;
     const documentReading = Boolean(
       (nowReading && nowReading.kind === "document") ||
       (!nowReading && typeof readOwner.pendingRead === "string" && readOwner.pendingRead.startsWith("doc:")));
     if (!discord) {
+      if (name !== "docs" || !documentReading) {
+        if (!readOwner.shelveReader?.()) readOwner.stopReading();
+      }
       readOwner.readingMode = false;
-      if (name !== "docs" || !documentReading) readOwner.stopReading();
     } else if (documentReading) {
       readOwner.stopReading();
     }
@@ -2433,6 +2450,10 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     // the next Space as another press and switched straight back. Only on the main screen: a view
     // changed behind Settings must not take the focus from the control the reader is on there.
     if (leaving !== name && deps.screens().screen() === "main") deps.settleFocus();
+    // `#3505`: the channel is up, its rows and place restored, so a reader shelved on the way
+    // out cues itself held where it left off. A message this view doesn't draw waits for the
+    // reading that lands behind it, as a reload's does.
+    if (discord) readOwner.tryRestoreReader?.();
     // `#304 back-gesture-in-app`. The call's view waits in front of whatever the channel had open.
     scheduleBackSync();
   }

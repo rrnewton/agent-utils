@@ -280,6 +280,11 @@ export interface TimelineViewDependencies {
    * the thread on its way: read it now. Absent: no boxes.
    */
   syncPendingReplies?(options?: { read?: boolean }): void;
+  /**
+   * `#3505 reader-exact-resume`: rows have landed, so a reader the page reopened with may
+   * find its message drawn now. Absent: no kept reader.
+   */
+  readerRowsLanded?(): void;
   saveChannelScope(): void;
   requestVisibleSummaries(): void;
   seamsAfterMidnight(): void;
@@ -750,7 +755,11 @@ export function createTimelineView(deps: TimelineViewDependencies): TimelineView
   const keepEntryLanding = deps.keepEntryLanding;
   const entryLandingMark = deps.entryLandingMark;
   const payThreadEntry = deps.payThreadEntry;
-  const syncPendingReplies = (options?: { read?: boolean }): void => { if (deps.syncPendingReplies) deps.syncPendingReplies(options); };
+  const syncPendingReplies = (options?: { read?: boolean }): void => {
+    if (deps.syncPendingReplies) deps.syncPendingReplies(options);
+    // `#3505`: every landed reading settles here, which is when a kept reader can be cued.
+    if (deps.readerRowsLanded) deps.readerRowsLanded();
+  };
   const saveChannelScope = deps.saveChannelScope;
   const requestVisibleSummaries = deps.requestVisibleSummaries;
   const seamsAfterMidnight = deps.seamsAfterMidnight;
@@ -1544,6 +1553,11 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
       // between the rows, past midnight, are the other (`#250 date-separators`).
       renderChannelNavigation();
       seamsAfterMidnight();
+      // `#3505 reader-exact-resume`: nothing changed is still a reading that landed. A
+      // shelved reader waiting for one — a read that stood over it has ended, say — can't
+      // be left waiting for a quiet channel to change, and the rows it would cue against
+      // are exactly the rows this delta just proved current.
+      if (deps.readerRowsLanded) deps.readerRowsLanded();
       return;
     }
     // Where the reader is now, not where they were when the read went out. `#280 scroll-stability`.
@@ -3138,7 +3152,12 @@ async function loadDiscord(options?: TimelineReadOptions): Promise<void> {
     drawChannelPage(payload, area, landedReadPosition(area, keepPosition, position.wasAtNewest));
   } catch (error) {
     if (hold.preempted) return;
-    if (currentDiscordLoad(generation, channel, false)) noteChannelReadFailure(error);
+    if (currentDiscordLoad(generation, channel, false)) {
+      noteChannelReadFailure(error);
+      // `#3505`: the reading settled, though it brought nothing — an offline reopen still
+      // cues its reader from the rows it left up, as a timeline failure already did.
+      if (deps.readerRowsLanded) deps.readerRowsLanded();
+    }
     throw error;
   } finally {
     await finishDiscordLoad(column);
@@ -3178,6 +3197,10 @@ function drawChannelPage(payload: TimelineResponse, area: HTMLElement, at: Retur
   // be asked about again. The summaries owner's `summariesAsked` is what stops that being a second
   // request for a message already answered, which matters most here: this runs every DISCORD_POLL_MS.
   requestVisibleSummaries();
+  // `#3505 reader-exact-resume`: an unthreaded channel's landed page is a landed reading too.
+  // It never passed through `syncPendingReplies`, so a reader kept for such a channel cued
+  // only from the saved copy at boot, and one shelved for another channel never cued at all.
+  if (deps.readerRowsLanded) deps.readerRowsLanded();
 }
 
 // --- the to-do view: what you have not dealt with yet ---------------------------------------------
