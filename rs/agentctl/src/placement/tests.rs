@@ -2531,3 +2531,6 @@ fn renewal_applied_in_a_tick_governs_that_ticks_expiry_decision() {
         "no second fire was needed"
     );
 }
+
+#[path = "export_tests.rs"]
+mod export_tests;

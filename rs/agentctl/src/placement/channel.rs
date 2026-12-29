@@ -472,6 +472,8 @@ pub(crate) struct FakeChannel {
     pub(crate) fail_after_framing: Option<String>,
     /// Clocks that move forward by `export_takes` on every call, so an export can be long.
     pub(crate) clocks: Vec<ManualClock>,
+    /// Clocks that step BACK by `export_takes` on every call (a wall clock that was corrected).
+    pub(crate) clocks_back: Vec<ManualClock>,
     /// How long one call takes on those clocks.
     pub(crate) export_takes: Secs,
     /// Calls that got past the clock bound.
@@ -511,6 +513,7 @@ impl FakeChannel {
             stop_after: None,
             fail_after_framing: None,
             clocks: Vec::new(),
+            clocks_back: Vec::new(),
             export_takes: 0,
             calls: 0,
             puts: 0,
@@ -731,6 +734,9 @@ impl OutputsChannel for FakeChannel {
         self.requests.push((request.clone(), *auth));
         for clock in &self.clocks {
             clock.advance(self.export_takes);
+        }
+        for clock in &self.clocks_back {
+            clock.advance(-self.export_takes);
         }
         if self.clock.now() >= auth.expires {
             return Err(ChannelError::Other("credential-expired".to_owned()));

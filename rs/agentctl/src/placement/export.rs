@@ -1081,6 +1081,10 @@ fn record_answer(
                 .find(|entry| entry.output_id.is_none());
             let reason = request_level.map(|entry| AttemptReason::with(&entry.name, &entry.detail));
             let failed = !verdict.remaining.is_empty();
+            let rescue_missing = verdict
+                .remaining
+                .iter()
+                .any(|entry| entry.name == "rescue-missing");
             let (answer, state) = match (receipt.status, failed) {
                 (ReceiptStatus::Exported, false) => (AttemptAnswer::Exported, ExportState::Exported),
                 (ReceiptStatus::Exported, true) | (ReceiptStatus::Partial, _) => {
@@ -1124,19 +1128,20 @@ fn record_answer(
                         export.rescue = Some(RescueState::Present);
                     } else if receipt.empty_rescue.is_some() {
                         export.rescue = Some(RescueState::Empty);
+                    } else if rescue_missing {
+                        export.rescue = Some(RescueState::Missing);
                     }
                     export.undeclared = Some(receipt.undeclared.clone());
                 }
                 ExportState::Partial => {
+                    if rescue_missing {
+                        export.rescue = Some(RescueState::Missing);
+                    }
                     export.remaining = verdict.remaining.into_iter().collect();
                     export.undeclared = Some(receipt.undeclared.clone());
                 }
                 _ => {
-                    if verdict
-                        .remaining
-                        .iter()
-                        .any(|entry| entry.name == "rescue-missing")
-                    {
+                    if rescue_missing {
                         export.rescue = Some(RescueState::Missing);
                     }
                     export.remaining = verdict.remaining.into_iter().collect();
