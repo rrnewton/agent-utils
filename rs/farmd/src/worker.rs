@@ -302,7 +302,7 @@ const UPDATE_TRIAL_WAIT: Duration = Duration::from_secs(600);
 /// to survive. After too many failed starts it puts the previous program back
 /// and hands this process over to it.
 pub(crate) fn begin_update_trial(exe: &Path) {
-    use crate::update_trial::{start_as, TrialStart, MAX_TRIAL_STARTS};
+    use crate::update_trial::{MAX_TRIAL_STARTS, TrialStart, start_as};
     match start_as(exe, env!("CARGO_PKG_VERSION"), Some(std::process::id())) {
         Ok(TrialStart::Settled) => {}
         Ok(TrialStart::Trial { start }) => {
@@ -644,7 +644,7 @@ fn device_refusal(
                 return Some(format!(
                     "device-unprobed: {} has no cached host probe; refusing rather than guessing",
                     g.path
-                ))
+                ));
             }
         }
     }
@@ -1361,7 +1361,9 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
             .find(|(_, p)| p.executor.delegated_cgroup)
             .map(|(name, _)| name)
         {
-            return Err(format!("delegated-cgroup-trusted-submitters-required: profile {name} names a delegated cgroup but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
+            return Err(format!(
+                "delegated-cgroup-trusted-submitters-required: profile {name} names a delegated cgroup but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"
+            ));
         }
         if let Some(name) = cfg
             .profiles
@@ -1369,7 +1371,9 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
             .find(|(_, p)| p.executor.seccomp == "unconfined")
             .map(|(name, _)| name)
         {
-            return Err(format!("seccomp-trusted-submitters-required: profile {name} names unconfined seccomp but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
+            return Err(format!(
+                "seccomp-trusted-submitters-required: profile {name} names unconfined seccomp but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"
+            ));
         }
         if let Some(name) = cfg
             .profiles
@@ -1377,7 +1381,9 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
             .find(|(_, p)| p.executor.unmask_proc)
             .map(|(name, _)| name)
         {
-            return Err(format!("unmask-trusted-submitters-required: profile {name} names unmasked /proc but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
+            return Err(format!(
+                "unmask-trusted-submitters-required: profile {name} names unmasked /proc but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"
+            ));
         }
         if let Some(name) = cfg
             .profiles
@@ -1385,7 +1391,9 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
             .find(|(_, p)| p.executor.systempaths_unconfined)
             .map(|(name, _)| name)
         {
-            return Err(format!("systempaths-trusted-submitters-required: profile {name} names unconfined system paths but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
+            return Err(format!(
+                "systempaths-trusted-submitters-required: profile {name} names unconfined system paths but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"
+            ));
         }
         if let Some(name) = cfg
             .profiles
@@ -1393,7 +1401,9 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
             .find(|(_, p)| p.executor.wall_timeout_only())
             .map(|(name, _)| name)
         {
-            return Err(format!("limits-trusted-submitters-required: profile {name} names wall-timeout-only, so job code runs with no CPU, memory, or pids bound, but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
+            return Err(format!(
+                "limits-trusted-submitters-required: profile {name} names wall-timeout-only, so job code runs with no CPU, memory, or pids bound, but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"
+            ));
         }
     }
     let resolved = cfg.governor.as_ref().map(|g| g.resolve()).transpose()?;
@@ -1771,18 +1781,20 @@ fn start_image_probes(cfg: &WorkerConfig, cache: Arc<Mutex<ImageCache>>) {
     }
     let spawned = std::thread::Builder::new()
         .name("image-probe".into())
-        .spawn(move || loop {
-            let round = Instant::now();
-            probe_image_round(
-                &groups,
-                |ex| ex.probe_image().map(|_| ()),
-                |names, started, result| lock_recover(&cache).record(names, started, result),
-            );
-            // A round can still outlast the minute where workers
-            // wouldn't spawn and the rest walked the groups in turn;
-            // the next one then starts at once, since its verdicts
-            // are already that old.
-            std::thread::sleep(IMAGE_PROBE_CADENCE.saturating_sub(round.elapsed()));
+        .spawn(move || {
+            loop {
+                let round = Instant::now();
+                probe_image_round(
+                    &groups,
+                    |ex| ex.probe_image().map(|_| ()),
+                    |names, started, result| lock_recover(&cache).record(names, started, result),
+                );
+                // A round can still outlast the minute where workers
+                // wouldn't spawn and the rest walked the groups in turn;
+                // the next one then starts at once, since its verdicts
+                // are already that old.
+                std::thread::sleep(IMAGE_PROBE_CADENCE.saturating_sub(round.elapsed()));
+            }
         });
     if let Err(e) = spawned {
         eprintln!(
@@ -1959,6 +1971,10 @@ fn unanswered(e: &str) -> bool {
     ]
     .iter()
     .any(|start| e.starts_with(start))
+}
+
+fn challenge_throttled(error: &str) -> bool {
+    error == "server-auth: /challenge answered HTTP 429"
 }
 
 /// Ask again while the farm doesn't answer, for at most `limit`, so that a
@@ -2681,8 +2697,10 @@ pub fn run_with_token_file(
                     .as_ref()
                     .map(|(mode, _, _)| mode.as_str())
                     .unwrap_or("startup");
-                eprintln!("farmd worker: mode transition {prev} -> {} (reason={}, pause={:?}, budget={}%)",
-                    budget.effective_mode, budget.reason, budget.pause, budget.percent);
+                eprintln!(
+                    "farmd worker: mode transition {prev} -> {} (reason={}, pause={:?}, budget={}%)",
+                    budget.effective_mode, budget.reason, budget.pause, budget.percent
+                );
             }
             #[cfg(target_os = "linux")]
             if changed
@@ -2764,7 +2782,9 @@ pub fn run_with_token_file(
                                     rec.from_version, rec.to_version
                                 );
                                 if let Err(e) = crate::self_update::reexec_self(&exe) {
-                                    eprintln!("farmd worker: reexec failed ({e}); exiting for supervisor restart");
+                                    eprintln!(
+                                        "farmd worker: reexec failed ({e}); exiting for supervisor restart"
+                                    );
                                     std::process::exit(75);
                                 }
                             }
@@ -2953,7 +2973,9 @@ pub fn run_with_token_file(
                     .as_ref()
                     .is_some_and(|(_, since)| since.elapsed() > UPDATE_TRIAL_WAIT)
                 {
-                    eprintln!("farmd worker: the farm never answered after the update; exiting so that this start counts as failed");
+                    eprintln!(
+                        "farmd worker: the farm never answered after the update; exiting so that this start counts as failed"
+                    );
                     std::process::exit(75);
                 }
             }
@@ -3077,11 +3099,7 @@ impl ResolvedBudget {
 /// the owner's own processes, background work to everything else.
 #[cfg(not(windows))]
 fn job_nice(background: bool) -> libc::c_int {
-    if background {
-        19
-    } else {
-        5
-    }
+    if background { 19 } else { 5 }
 }
 
 pub(crate) fn is_gpu_job_request(
@@ -3524,7 +3542,7 @@ fn stage_job_cas_inputs(
     generation: u64,
     attempt: &Path,
 ) -> Result<(Vec<(PathBuf, String)>, Option<PathBuf>), String> {
-    use crate::cas_resolver::{resolve_artifact, PeerLease, PresignedFallback, ResolutionTier};
+    use crate::cas_resolver::{PeerLease, PresignedFallback, ResolutionTier, resolve_artifact};
     if job.resolved_artifact_inputs.is_empty() {
         return Ok((Vec::new(), None));
     }
@@ -4476,6 +4494,12 @@ struct Lease {
     lease_ms: u64,
 }
 
+enum Renewal {
+    Confirmed,
+    Retry,
+    Throttled,
+}
+
 /// The attempt's sole hold on its lease: dropping it — normally, by an
 /// early return, or while a panic unwinds `execute` — stops renewal, so
 /// the slot `catch_unwind` frees is never paired with a lease renewed
@@ -4516,12 +4540,16 @@ impl LeaseGuard {
 
     fn start_renewal(&self, ctx: Ctx) -> Result<(), String> {
         self.spawn_renewal(move |lease| match lease.renew_locked(&ctx) {
-            Ok(_) => true,
+            Ok(_) => Renewal::Confirmed,
             Err(err) => {
                 if !lease.stale.load(Ordering::SeqCst) {
                     eprintln!("farmd worker: renew {}: {err}", lease.job_id);
                 }
-                false
+                if challenge_throttled(&err) {
+                    Renewal::Throttled
+                } else {
+                    Renewal::Retry
+                }
             }
         })
     }
@@ -4529,11 +4557,15 @@ impl LeaseGuard {
     /// Start immediately to account for time between claim and dispatch.
     /// A short retry after a failed request leaves time in the same lease.
     /// Holding the gate across a request prevents renewal after guard drop.
-    fn spawn_renewal(&self, renew: impl Fn(&Lease) -> bool + Send + 'static) -> Result<(), String> {
+    fn spawn_renewal(
+        &self,
+        renew: impl Fn(&Lease) -> Renewal + Send + 'static,
+    ) -> Result<(), String> {
         let lease = self.0.clone();
         std::thread::Builder::new()
             .spawn(move || {
                 let mut due = Instant::now();
+                let mut backoff = Duration::from_secs(1);
                 let retry = (lease.interval / 4)
                     .clamp(Duration::from_millis(25), Duration::from_millis(500));
                 while !lease.stop.load(Ordering::SeqCst) && !lease.stale.load(Ordering::SeqCst) {
@@ -4546,10 +4578,23 @@ impl LeaseGuard {
                     if lease.stop.load(Ordering::SeqCst) || lease.stale.load(Ordering::SeqCst) {
                         break;
                     }
-                    due = if renew(&lease) {
-                        now + lease.interval
-                    } else {
-                        Instant::now() + retry
+                    due = match renew(&lease) {
+                        Renewal::Confirmed => {
+                            backoff = Duration::from_secs(1);
+                            now + lease.interval
+                        }
+                        Renewal::Retry => Instant::now() + retry,
+                        Renewal::Throttled => {
+                            let now = Instant::now();
+                            let left = lease
+                                .confirmed_until
+                                .lock()
+                                .unwrap()
+                                .saturating_duration_since(now);
+                            let wait = crate::https_wire::worker_retry_delay(backoff);
+                            backoff = (backoff * 2).min(Duration::from_secs(8));
+                            now + wait.min(left / 2)
+                        }
                     };
                 }
             })
@@ -4597,9 +4642,7 @@ impl Lease {
             json!({"job_id": self.job_id, "generation": self.generation,
                    "progress": self.phase.lock().unwrap().clone()}),
             &[],
-            remaining.min(Duration::from_millis(
-                (self.lease_ms / 3).clamp(100, 10_000),
-            )),
+            remaining.min(Duration::from_millis((self.lease_ms / 3).min(10_000))),
         ) {
             Ok((body, _)) => {
                 *until = started + Duration::from_millis(self.lease_ms);
@@ -5047,14 +5090,14 @@ pub(crate) fn collect_outputs(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                 if crate::WRAPPER_SIGNALLED.load(std::sync::atomic::Ordering::SeqCst) =>
             {
-                return Err("cancelled during collection".into())
+                return Err("cancelled during collection".into());
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
             Err(_) => {
                 return Err(format!(
                     "artifact-collection-timeout: outputs unread within {}s (hung storage?)",
                     bound.as_secs()
-                ))
+                ));
             }
         }
     }
@@ -6658,7 +6701,11 @@ mod tests {
             .spawn_renewal(move |_| {
                 let call = calls.fetch_add(1, Ordering::SeqCst);
                 events.send(call).unwrap();
-                call > 0
+                if call > 0 {
+                    Renewal::Confirmed
+                } else {
+                    Renewal::Retry
+                }
             })
             .unwrap();
         assert_eq!(observed.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
@@ -6686,7 +6733,7 @@ mod tests {
         lease
             .spawn_renewal(move |_| {
                 counted.fetch_add(1, Ordering::SeqCst);
-                true
+                Renewal::Confirmed
             })
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -6730,12 +6777,14 @@ mod tests {
             touch(&dir, 1_700_000_100 + i);
         }
         fn touch(dir: &Path, at: u64) {
-            assert!(Command::new("touch")
-                .args(["-d", &format!("@{at}")])
-                .arg(dir)
-                .status()
-                .unwrap()
-                .success());
+            assert!(
+                Command::new("touch")
+                    .args(["-d", &format!("@{at}")])
+                    .arg(dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         }
         let cfg: WorkerConfig = serde_json::from_value(json!({"state_dir": state, "slots": 1,
             "cpus": 1, "memory_bytes": 1, "disk_bytes": 1, "profiles": {}}))
@@ -8876,10 +8925,12 @@ mod tests {
                 image_digest: "b".repeat(64),
             },
         )]);
-        assert!(advertise(&cfg, &[], None, &[], &claims)
-            .profiles
-            .iter()
-            .any(|x| x.manifest.is_some()));
+        assert!(
+            advertise(&cfg, &[], None, &[], &claims)
+                .profiles
+                .iter()
+                .any(|x| x.manifest.is_some())
+        );
         let _ = std::fs::remove_dir_all(&state);
     }
 
@@ -9084,14 +9135,14 @@ mod tests {
     #[test]
     fn dag_artifact_lifecycle_publish_locality_schedule_peer_fetch_and_fallback() {
         use crate::cas_resolver::{
-            mint_peer_token, PeerCasServer, PeerLease, PresignedFallback, ResolutionTier,
+            PeerCasServer, PeerLease, PresignedFallback, ResolutionTier, mint_peer_token,
         };
         use crate::dag::{
-            plan_artifact_edges, validate_graph, ArtifactInput, ArtifactOutput, GraphManifest,
-            GraphNode, GRAPH_SCHEMA,
+            ArtifactInput, ArtifactOutput, GRAPH_SCHEMA, GraphManifest, GraphNode,
+            plan_artifact_edges, validate_graph,
         };
         use crate::scheduler::{
-            select_best_worker_for_artifacts, ArtifactRequirement, WorkerLocality,
+            ArtifactRequirement, WorkerLocality, select_best_worker_for_artifacts,
         };
         use std::collections::BTreeSet;
         use std::io::{Read, Write};
@@ -9298,9 +9349,11 @@ mod tests {
         );
         assert!(staged_t1[0].read_only);
         assert_eq!(staged_t1[0].mount_as, "/inputs/bins-web.tar.zst");
-        assert!(staged_t1[0]
-            .podman_volume_arg()
-            .ends_with(":/inputs/bins-web.tar.zst:ro"));
+        assert!(
+            staged_t1[0]
+                .podman_volume_arg()
+                .ends_with(":/inputs/bins-web.tar.zst:ro")
+        );
         assert_eq!(std::fs::read(&staged_t1[0].cas_path).unwrap(), payload);
 
         // 6. Drop peer server; second run on EU shard hits Tier 0 LocalCas with zero network.
@@ -9360,7 +9413,7 @@ mod tests {
 
     #[test]
     fn live_worker_stages_and_caches_dag_cas_inputs_across_tier0_and_server() {
-        use crate::dag::{ArtifactInput, ArtifactOutput, GraphManifest, GraphNode, GRAPH_SCHEMA};
+        use crate::dag::{ArtifactInput, ArtifactOutput, GRAPH_SCHEMA, GraphManifest, GraphNode};
         use crate::scheduler::{ReferenceScheduler, Scheduler};
 
         let dir = std::env::temp_dir().join(format!(
@@ -9581,8 +9634,8 @@ mod tests {
 
     #[test]
     fn live_three_tier_peer_cas_same_zone_cross_zone_and_tampered_fallback() {
-        use crate::cas_resolver::{derive_peer_hmac_secret, LocalCasStore, PeerCasServer};
-        use crate::dag::{ArtifactInput, ArtifactOutput, GraphManifest, GraphNode, GRAPH_SCHEMA};
+        use crate::cas_resolver::{LocalCasStore, PeerCasServer, derive_peer_hmac_secret};
+        use crate::dag::{ArtifactInput, ArtifactOutput, GRAPH_SCHEMA, GraphManifest, GraphNode};
         use crate::scheduler::{ReferenceScheduler, Scheduler};
         use crate::server::{dirs, identity, mint, serve};
         use std::io::{Read, Write};
@@ -10024,9 +10077,11 @@ mod tests {
             timeout_secs: 5,
             interval_secs: 60,
         };
-        assert!(run_cuda_smoke_probe(&fail_probe)
-            .unwrap_err()
-            .contains("cuda-probe-exit-2"));
+        assert!(
+            run_cuda_smoke_probe(&fail_probe)
+                .unwrap_err()
+                .contains("cuda-probe-exit-2")
+        );
 
         let empty_probe = shared::CudaProbeConfig {
             enabled: true,
@@ -10034,9 +10089,11 @@ mod tests {
             timeout_secs: 5,
             interval_secs: 60,
         };
-        assert!(run_cuda_smoke_probe(&empty_probe)
-            .unwrap_err()
-            .contains("cuda-probe-empty"));
+        assert!(
+            run_cuda_smoke_probe(&empty_probe)
+                .unwrap_err()
+                .contains("cuda-probe-empty")
+        );
 
         let hang_probe = shared::CudaProbeConfig {
             enabled: true,
@@ -10044,9 +10101,11 @@ mod tests {
             timeout_secs: 1,
             interval_secs: 60,
         };
-        assert!(run_cuda_smoke_probe(&hang_probe)
-            .unwrap_err()
-            .contains("cuda-probe-timeout"));
+        assert!(
+            run_cuda_smoke_probe(&hang_probe)
+                .unwrap_err()
+                .contains("cuda-probe-timeout")
+        );
 
         // 2. Worker config with cuda_probe enabled: fail-closed when pending/failed, open when passed.
         let marker = dir.join("probe-ran.marker");
@@ -10315,18 +10374,20 @@ mod tests {
 
         // Spec validation rejects missing or mutable-tag oci_image.
         assert!(validate_spec(&mk_spec("bad1", "backfill", 2, 1, None, vec![]), false).is_err());
-        assert!(validate_spec(
-            &mk_spec(
-                "bad2",
-                "backfill",
-                2,
-                1,
-                Some("localhost/workload-selfplay:latest"),
-                vec![]
-            ),
-            false
-        )
-        .is_err());
+        assert!(
+            validate_spec(
+                &mk_spec(
+                    "bad2",
+                    "backfill",
+                    2,
+                    1,
+                    Some("localhost/workload-selfplay:latest"),
+                    vec![]
+                ),
+                false
+            )
+            .is_err()
+        );
 
         let sp_spec = mk_spec("sp", "backfill", 2, 1, Some(&selfplay_img), vec![]);
         let ci_spec = mk_spec("ci", "ci", 8, 16, Some(&ci_img), vec![]);

@@ -15,7 +15,7 @@ use base64::Engine as _;
 use ed25519_dalek::{Signature, VerifyingKey};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
@@ -238,13 +238,57 @@ fn post_json(
     deadline: Duration,
     max_response: usize,
 ) -> Result<(u16, Vec<u8>), String> {
-    post_json_auth(base_url, endpoint, None, payload, deadline, max_response)
+    post_json_auth(
+        base_url,
+        endpoint,
+        None,
+        None,
+        payload,
+        deadline,
+        max_response,
+    )
+}
+
+struct DeadlineTcp {
+    inner: TcpStream,
+    end: Instant,
+}
+
+impl DeadlineTcp {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        self.end
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTPS deadline expired")
+            })
+    }
+}
+
+impl Read for DeadlineTcp {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.set_read_timeout(Some(self.remaining()?))?;
+        self.inner.read(buf)
+    }
+}
+
+impl Write for DeadlineTcp {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.set_write_timeout(Some(self.remaining()?))?;
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.remaining()?;
+        self.inner.flush()
+    }
 }
 
 fn post_json_auth(
     base_url: &str,
     endpoint: &str,
     authorization: Option<(&str, &str)>,
+    worker_proof: Option<&str>,
     payload: &Value,
     deadline: Duration,
     max_response: usize,
@@ -284,9 +328,7 @@ fn post_json_auth(
         }
     }
     let tcp = tcp.ok_or_else(|| format!("connect {}:{}: {last_err}", u.host, u.port))?;
-    let rem = remaining()?;
-    let _ = tcp.set_read_timeout(Some(rem));
-    let _ = tcp.set_write_timeout(Some(rem));
+    let tcp = DeadlineTcp { inner: tcp, end };
 
     let body = serde_json::to_vec(payload).unwrap();
     let full_path = format!("{}{}", u.base_path, endpoint);
@@ -303,11 +345,14 @@ fn post_json_auth(
         }
         _ => String::new(),
     };
+    let proof_header = worker_proof
+        .map(|proof| format!("X-Farm-Worker-Challenge: {proof}\r\n"))
+        .unwrap_or_default();
     let req_bytes = format!(
         "POST {full_path} HTTP/1.1\r\n\
          Host: {}\r\n\
          User-Agent: farmd/{}\r\n\
-         {auth_header}\
+         {auth_header}{proof_header}\
          Content-Type: application/json\r\n\
          Accept: application/json\r\n\
          Content-Length: {}\r\n\
@@ -560,7 +605,8 @@ pub(crate) fn get_authenticated(
     max_response: usize,
 ) -> Result<Vec<u8>, String> {
     let start = Instant::now();
-    let nonce = verify_server_challenge(base_url, server_key, deadline)?;
+    let worker_token = endpoint.starts_with("/images/").then_some(token);
+    let nonce = verify_server_challenge_for_worker(base_url, server_key, deadline, worker_token)?;
     let rem = deadline
         .checked_sub(start.elapsed())
         .filter(|d| !d.is_zero())
@@ -596,10 +642,114 @@ fn answered_by_farm(status: u16, endpoint: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// An authenticated request for the worker's existing challenge budget.
+/// The proof cannot authenticate a wire request. The client sends its bearer
+/// credential only after checking the pinned server signature.
+pub(crate) struct WorkerChallengeProof {
+    pub(crate) credential_id: String,
+    pub(crate) nonce: [u8; 32],
+    issued_ms: u64,
+    signature: [u8; 32],
+}
+
+impl WorkerChallengeProof {
+    pub(crate) fn credential_id(token_hash: &str) -> String {
+        sha256_hex(format!("farmd/worker-challenge-id/v1\n{token_hash}").as_bytes())
+    }
+
+    pub(crate) fn parse(value: &str, now: u64) -> Option<Self> {
+        let [credential_id, issued, nonce, signature] =
+            value.split('.').collect::<Vec<_>>().try_into().ok()?;
+        let issued_ms = issued.parse::<u64>().ok()?;
+        if !sha256_id(credential_id) || now.abs_diff(issued_ms) > 30_000 {
+            return None;
+        }
+        Some(Self {
+            credential_id: credential_id.to_owned(),
+            nonce: unhex(nonce)?,
+            issued_ms,
+            signature: unhex(signature)?,
+        })
+    }
+
+    fn message(server_key: &str, issued_ms: u64, nonce: &[u8; 32]) -> String {
+        format!(
+            "farmd/worker-challenge/v1\n{server_key}\n{issued_ms}\n{}",
+            hex_lower(nonce)
+        )
+    }
+
+    fn key(token_hash: &str) -> ring::hmac::Key {
+        ring::hmac::Key::new(ring::hmac::HMAC_SHA256, token_hash.as_bytes())
+    }
+
+    fn sign(token: &str, server_key: &str, issued_ms: u64, nonce: &[u8; 32]) -> String {
+        let token_hash = sha256_hex(token.trim().as_bytes());
+        let credential_id = Self::credential_id(&token_hash);
+        let message = Self::message(server_key, issued_ms, nonce);
+        let signature = ring::hmac::sign(&Self::key(&token_hash), message.as_bytes());
+        format!(
+            "{credential_id}.{issued_ms}.{}.{}",
+            hex_lower(nonce),
+            hex_lower(signature.as_ref())
+        )
+    }
+
+    pub(crate) fn verifies(&self, token_hash: &str, server_key: &str) -> bool {
+        let message = Self::message(server_key, self.issued_ms, &self.nonce);
+        ring::hmac::verify(&Self::key(token_hash), message.as_bytes(), &self.signature).is_ok()
+    }
+}
+
 pub(crate) fn verify_server_challenge(
     base_url: &str,
     server_key: &str,
     deadline: Duration,
+) -> Result<String, String> {
+    verify_server_challenge_for_worker(base_url, server_key, deadline, None)
+}
+
+fn verify_server_challenge_for_worker(
+    base_url: &str,
+    server_key: &str,
+    deadline: Duration,
+    worker_token: Option<&str>,
+) -> Result<String, String> {
+    let end = Instant::now() + deadline;
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let left = end
+            .checked_duration_since(Instant::now())
+            .ok_or("overall deadline before HTTPS challenge")?;
+        let reply = request_server_challenge(base_url, server_key, left, worker_token);
+        if worker_token.is_none()
+            || reply
+                .as_ref()
+                .err()
+                .is_none_or(|e| e != "server-auth: /challenge answered HTTP 429")
+        {
+            return reply;
+        }
+        let wait = worker_retry_delay(backoff);
+        if Instant::now() + wait >= end {
+            return reply;
+        }
+        std::thread::sleep(wait);
+        backoff = (backoff * 2).min(Duration::from_secs(8));
+    }
+}
+
+pub(crate) fn worker_retry_delay(backoff: Duration) -> Duration {
+    let mut random = [0; 2];
+    let _ = random_fill(&mut random);
+    backoff + Duration::from_millis(u64::from(u16::from_le_bytes(random)) % 1000)
+}
+
+fn request_server_challenge(
+    base_url: &str,
+    server_key: &str,
+    deadline: Duration,
+    worker_token: Option<&str>,
 ) -> Result<String, String> {
     if !sha256_id(server_key) {
         return Err("bad-server-key: want 64 lowercase hex characters".into());
@@ -607,9 +757,13 @@ pub(crate) fn verify_server_challenge(
     let mut nonce = [0u8; 32];
     random_fill(&mut nonce)?;
     let challenge = hex_lower(&nonce);
-    let (status, body) = post_json(
+    let proof =
+        worker_token.map(|token| WorkerChallengeProof::sign(token, server_key, now_ms(), &nonce));
+    let (status, body) = post_json_auth(
         base_url,
         "/challenge",
+        None,
+        proof.as_deref(),
         &json!({"schema": WIRE, "challenge": challenge}),
         deadline,
         16 * 1024,
@@ -669,10 +823,11 @@ pub(crate) fn https_request(
     deadline: Duration,
 ) -> Result<(Value, Vec<u8>), String> {
     let start = Instant::now();
-    let nonce = verify_server_challenge(base_url, server_key, deadline)?;
-    let left = deadline
-        .saturating_sub(start.elapsed())
-        .max(Duration::from_secs(1));
+    let worker_token = match verb {
+        "claim" | "renew" | "append-log" | "upload" | "report" | "report-usage" => token,
+        _ => None,
+    };
+    let nonce = verify_server_challenge_for_worker(base_url, server_key, deadline, worker_token)?;
     let mut payload = json!({
         "schema": WIRE,
         "verb": verb,
@@ -682,10 +837,15 @@ pub(crate) fn https_request(
     if !blob.is_empty() {
         payload["blob_b64"] = Value::String(base64::engine::general_purpose::STANDARD.encode(blob));
     }
+    let left = deadline
+        .checked_sub(start.elapsed())
+        .filter(|left| !left.is_zero())
+        .ok_or("overall deadline before HTTPS wire request")?;
     let (status, resp_bytes) = post_json_auth(
         base_url,
         "/wire",
         token.filter(|t| !t.is_empty()).map(|t| (t, nonce.as_str())),
+        None,
         &payload,
         left,
         8 * 1024 * 1024,
@@ -799,13 +959,36 @@ mod tests {
             "{CONNECTION_CODE_PREFIX}{}",
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(expired.to_string().as_bytes())
         );
-        assert!(parse_connection_code(&exp_code)
-            .unwrap_err()
-            .starts_with("connection-code-expired:"));
+        assert!(
+            parse_connection_code(&exp_code)
+                .unwrap_err()
+                .starts_with("connection-code-expired:")
+        );
 
         assert!(is_http_server("https://farm.example.com/farm-api/v1"));
         assert!(is_http_server("http://127.0.0.1:7412/farm-api/v1"));
         assert!(!is_http_server("http://farm.example.com/farm-api/v1"));
         assert!(!is_http_server("192.0.2.1:7411"));
+    }
+}
+
+#[cfg(test)]
+mod worker_challenge_tests {
+    use super::WorkerChallengeProof;
+
+    #[test]
+    fn a_worker_challenge_proof_binds_the_recipient_nonce_and_clock() {
+        let token = "synthetic worker token for a test";
+        let hash = crate::sha256_hex(token.as_bytes());
+        let server_key = "a".repeat(64);
+        let value = WorkerChallengeProof::sign(token, &server_key, 1_000_000, &[1; 32]);
+        let proof = WorkerChallengeProof::parse(&value, 1_000_001).unwrap();
+        assert!(proof.verifies(&hash, &server_key));
+        assert!(!proof.verifies(&hash, &"b".repeat(64)));
+        assert!(!proof.verifies(&"f".repeat(64), &server_key));
+        assert!(WorkerChallengeProof::parse(&value, 1_030_001).is_none());
+        let mut altered = proof;
+        altered.nonce = [2; 32];
+        assert!(!altered.verifies(&hash, &server_key));
     }
 }

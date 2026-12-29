@@ -1,7 +1,7 @@
 //! Regression tests for Pre-Exposure Security Blockers (HIGH-1, HIGH-2, HIGH-3, HIGH-4, HIGH-7).
 #![cfg(not(windows))]
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
@@ -195,13 +195,15 @@ fn high4_token_revoke_purges_pending_pairings() {
     let (_srv, _wire, http_addr, _key) = start_server(&state, &releases);
 
     // Mint an active token AND a pending pairing code for the same ID.
-    assert!(Command::new(bin())
-        .args(["token", "mint", "--state"])
-        .arg(&state)
-        .args(["--id", "victim-1", "--role", "client"])
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        Command::new(bin())
+            .args(["token", "mint", "--state"])
+            .arg(&state)
+            .args(["--id", "victim-1", "--role", "client"])
+            .status()
+            .unwrap()
+            .success()
+    );
     let pair_out = Command::new(bin())
         .args(["token", "mint-pairing", "--state"])
         .arg(&state)
@@ -213,13 +215,15 @@ fn high4_token_revoke_purges_pending_pairings() {
     let pairing_tok = pv["pairing_token"].as_str().unwrap();
 
     // Revoke victim-1.
-    assert!(Command::new(bin())
-        .args(["token", "revoke", "--state"])
-        .arg(&state)
-        .args(["--id", "victim-1"])
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        Command::new(bin())
+            .args(["token", "revoke", "--state"])
+            .arg(&state)
+            .args(["--id", "victim-1"])
+            .status()
+            .unwrap()
+            .success()
+    );
 
     // Pending pairing code for victim-1 MUST now be rejected (HTTP 401).
     let (st, body) = http_post_json(
@@ -685,6 +689,146 @@ fn approved_worker_can_upload_a_native_sized_artifact_over_http() {
         farmd::sha256_hex(&std::fs::read(tmp.0.join("blobs").join(&sha)).unwrap()),
         sha
     );
+}
+
+#[test]
+fn a_changed_forwarded_address_leaves_the_legacy_challenge_uncredited() {
+    let tmp = TempDir::new("challenge-proxy-address");
+    let (_srv, _, addr, _) = start_server(&tmp.0, &tmp.0);
+    let cmd = Command::new(bin())
+        .args(["token", "mint", "--state"])
+        .arg(&tmp.0)
+        .args(["--id", "worker", "--role", "worker"])
+        .output()
+        .unwrap();
+    assert!(cmd.status.success());
+    let auth = format!("Bearer {}", String::from_utf8(cmd.stdout).unwrap().trim());
+    let challenge_headers = [("X-Forwarded-For", "192.0.2.1")];
+    for index in 0..60 {
+        let nonce = format!("{index:064x}");
+        assert_eq!(
+            http_post_json(
+                &addr,
+                "/challenge",
+                &json!({"challenge": nonce}),
+                &challenge_headers
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            http_post_json(
+                &addr,
+                "/wire",
+                &json!({"verb":"ping","body":{}}),
+                &[
+                    ("Authorization", &auth),
+                    ("X-Farm-Challenge", &nonce),
+                    ("X-Forwarded-For", "192.0.2.2")
+                ]
+            )
+            .0,
+            200
+        );
+    }
+    assert_eq!(
+        http_post_json(
+            &addr,
+            "/challenge",
+            &json!({"challenge": format!("{:064x}", 60)}),
+            &challenge_headers
+        )
+        .0,
+        429
+    );
+}
+
+#[test]
+fn a_pending_worker_cannot_move_requests_out_of_the_shared_challenge_budget() {
+    let tmp = TempDir::new("unapproved-worker-budget");
+    let (_server, _, addr, key) = start_server(&tmp.0, &tmp.0);
+    let minted = Command::new(bin())
+        .args(["token", "mint", "--state"])
+        .arg(&tmp.0)
+        .args(["--id", "pending-worker", "--role", "worker", "--waiting"])
+        .output()
+        .unwrap();
+    assert!(minted.status.success());
+    let token = String::from_utf8(minted.stdout).unwrap();
+    let auth = format!("Bearer {}", token.trim());
+    for index in 0..60 {
+        let nonce = format!("{index:064x}");
+        assert_eq!(
+            http_post_json(&addr, "/challenge", &json!({"challenge": nonce}), &[]).0,
+            200
+        );
+        let _ = http_post_json(
+            &addr,
+            "/wire",
+            &json!({"verb":"ping","body":{}}),
+            &[("Authorization", &auth), ("X-Farm-Challenge", &nonce)],
+        );
+    }
+    let refused = farmd::request_with_deadline(
+        &format!("http://{addr}/farm-api/v1"),
+        &key,
+        Some(token.trim()),
+        "claim",
+        json!({}),
+        &[],
+        std::time::Duration::from_millis(250),
+    )
+    .unwrap_err();
+    assert!(refused.contains("HTTP 429"), "{refused}");
+}
+
+#[test]
+fn registered_workers_can_claim_when_the_shared_challenge_window_is_full() {
+    let tmp = TempDir::new("shared-worker-ip");
+    let (_srv, _, addr, key) = start_server(&tmp.0, &tmp.0);
+    let workers = ["work-one", "work-two"].map(|id| {
+        let out = Command::new(bin())
+            .args(["token", "mint", "--state"])
+            .arg(&tmp.0)
+            .args(["--id", id, "--role", "worker"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    });
+    let challenge = |n: u64, headers: &[(&str, &str)]| {
+        let nonce = format!("{n:064x}");
+        http_post_json(&addr, "/challenge", &json!({"challenge": nonce}), headers).0
+    };
+    for n in 0..60 {
+        assert_eq!(challenge(n, &[]), 200);
+    }
+    assert_eq!(challenge(60, &[]), 429);
+    let fake_proof = format!("{:064x}.{}.{:064x}.{:064x}", 0, farmd::now_ms(), 60, 0);
+    assert_eq!(
+        challenge(60, &[("X-Farm-Worker-Challenge", &fake_proof)]),
+        429
+    );
+
+    let url = format!("http://{addr}/farm-api/v1");
+    let ad = json!({"ad": {"labels": [], "profiles": [{"name": "check", "classes": ["ci"]}],
+        "allowed_submitters": [], "slots": 1, "cpus": 1, "memory_bytes": 1024, "disk_bytes": 1024,
+        "free_cpus": 1, "free_memory_bytes": 1024, "free_disk_bytes": 1024,
+        "running": 0, "vetoed": false, "can_claim": true}});
+    for token in workers {
+        let (reply, _) = farmd::request_with_deadline(
+            &url,
+            &key,
+            Some(&token),
+            "claim",
+            ad.clone(),
+            &[],
+            std::time::Duration::from_secs(4),
+        )
+        .unwrap();
+        assert!(reply["job"].is_null());
+    }
+    assert_eq!(challenge(61, &[]), 429);
 }
 
 #[test]
