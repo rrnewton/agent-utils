@@ -10,6 +10,7 @@
 pub(crate) mod adapter;
 pub(crate) mod backend;
 pub(crate) mod census;
+pub(crate) mod channel;
 pub(crate) mod clock;
 pub(crate) mod fake;
 pub(crate) mod fakehost;
@@ -22,5 +23,7 @@ pub(crate) mod reaper;
 pub(crate) mod store;
 pub(crate) mod types;
 
+#[cfg(test)]
+mod channel_tests;
 #[cfg(test)]
 mod tests;
