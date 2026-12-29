@@ -1319,7 +1319,11 @@ fn run(args: &[String], json: bool, via_adv: bool) -> Result<i32, String> {
                             "id",
                             "htcondor-revoke-file",
                             "htcondor-domain",
+                            "htcondor-state",
                             "condor-reconfig",
+                            "condor-vacate-job",
+                            "condor-config",
+                            "schedd",
                         ],
                         &["waiting"],
                     )?;
@@ -1333,14 +1337,22 @@ fn run(args: &[String], json: bool, via_adv: bool) -> Result<i32, String> {
                         }
                         return Ok(0);
                     }
-                    server::token_revoke(Path::new(o.req("state")?), id)?;
+                    let state = Path::new(o.req("state")?);
+                    server::token_revoke(state, id)?;
                     if let Some(revoke_file) = o.get("htcondor-revoke-file") {
                         let domain = o.req("htcondor-domain")?;
-                        server::revoke_htcondor_node(
+                        let hc_state = o.get("htcondor-state").map(Path::new).or(Some(state));
+                        server::revoke_htcondor_node_with_options(
                             Path::new(revoke_file),
                             domain,
                             id,
-                            o.get("condor-reconfig").map(Path::new),
+                            &server::HtCondorRevokeOptions {
+                                state_dir: hc_state,
+                                condor_reconfig: o.get("condor-reconfig").map(Path::new),
+                                condor_vacate_job: o.get("condor-vacate-job").map(Path::new),
+                                condor_config: o.get("condor-config").map(Path::new),
+                                schedd: o.get("schedd"),
+                            },
                         )?;
                     }
                     if json {

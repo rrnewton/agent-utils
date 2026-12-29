@@ -1230,16 +1230,69 @@ pub fn token_list(state: &Path) -> Result<Vec<(String, String)>, String> {
         .collect())
 }
 
-/// Atomically append a revoked node identity (`<id>@<domain>` and
-/// `<id>-bg@<domain>`) to a durable HTCondor revocation drop-in file covering
-/// `DENY_ADVERTISE_STARTD`, `DENY_ADVERTISE_MASTER`, `DENY_CLIENT`, and
-/// `DENY_READ` (#425 Section 5.3 dual revocation), and optionally invoke
-/// `condor_reconfig` so active HTCondor sessions terminate immediately.
+/// Extra options for [`revoke_htcondor_node_with_options`] (#703).
+#[derive(Clone, Debug, Default)]
+pub struct HtCondorRevokeOptions<'a> {
+    /// Coordinator `state_dir` where `revoked-nodes.json` is recorded so new
+    /// submits immediately omit revoked nodes from `Requirements`.
+    pub state_dir: Option<&'a Path>,
+    /// Path to the reconfig command (typically `<root>/bin/condor-reconfig-server`
+    /// sending `SIGHUP` to `condor_master`) so the collector, negotiator, and
+    /// schedd load the updated drop-in immediately.
+    pub condor_reconfig: Option<&'a Path>,
+    /// Path to `condor_vacate_job` (typically `<root>/bin/condor_vacate_job`)
+    /// to evict currently running jobs off the revoked node immediately via
+    /// `-fast`.
+    pub condor_vacate_job: Option<&'a Path>,
+    /// Optional `CONDOR_CONFIG` passed to `condor_vacate_job`.
+    pub condor_config: Option<&'a Path>,
+    /// Optional schedd name (`-name`) passed to `condor_vacate_job`.
+    pub schedd: Option<&'a str>,
+}
+
+/// Revocation of an HTCondor execute node is not immediate; this function
+/// enforces bounded revocation (#425 Section 5.3, #703):
+///
+/// 1. Atomically appends `<id>@<domain>` and `<id>-bg@<domain>` to the
+///    server's `config.d` drop-in (`DENY_ADVERTISE_STARTD`,
+///    `DENY_ADVERTISE_MASTER`, `DENY_CLIENT`, `DENY_READ`) and updates
+///    `NEGOTIATOR_SLOT_CONSTRAINT` to exclude `FarmNode =?= "<id>"` using
+///    strict meta-inequality (`=!=`) so undefined attributes never break
+///    matching.
+/// 2. Optionally records `<id>` in `<state_dir>/revoked-nodes.json` so
+///    subsequent submits omit it from `Requirements` immediately.
+/// 3. Optionally triggers server reconfiguration (e.g. `SIGHUP` via
+///    `condor-reconfig-server`), after which new work stops matching within
+///    one negotiation cycle (`NEGOTIATOR_INTERVAL`, <= 20 s) and stale
+///    collector ads expire within `CLASSAD_LIFETIME` (<= 90 s).
+/// 4. Optionally runs `condor_vacate_job -fast` against jobs running on `<id>`
+///    so running work is evicted from the revoked machine within one schedd
+///    vacate/shadow teardown cycle (<= 30 s, bypassing `MAX_JOB_RETIREMENT_TIME`)
+///    and returned to Idle to rematch on healthy nodes.
 pub fn revoke_htcondor_node(
     revoke_file: &Path,
     domain: &str,
     id: &str,
     condor_reconfig: Option<&Path>,
+) -> Result<(), String> {
+    revoke_htcondor_node_with_options(
+        revoke_file,
+        domain,
+        id,
+        &HtCondorRevokeOptions {
+            condor_reconfig,
+            ..Default::default()
+        },
+    )
+}
+
+/// Bounded-time HTCondor node revocation with optional coordinator state
+/// persistence, server reconfig, and fast job vacate (#703).
+pub fn revoke_htcondor_node_with_options(
+    revoke_file: &Path,
+    domain: &str,
+    id: &str,
+    opts: &HtCondorRevokeOptions<'_>,
 ) -> Result<(), String> {
     if !safe_id(id) {
         return Err(format!("bad-id: {id:?}"));
@@ -1254,13 +1307,23 @@ pub fn revoke_htcondor_node(
         return Err(format!("bad-htcondor-domain: {domain:?}"));
     }
     let mut denied: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut revoked_nodes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if let Ok(existing) = std::fs::read_to_string(revoke_file) {
         for line in existing.lines() {
-            if let Some((_, rhs)) = line.split_once('=') {
-                for tok in rhs.split([',', ' ', '\t']) {
-                    let t = tok.trim();
-                    if !t.is_empty() && t.contains('@') {
-                        denied.insert(t.to_string());
+            if let Some((lhs, rhs)) = line.split_once('=') {
+                let key = lhs.trim();
+                if key.starts_with("DENY_") {
+                    for tok in rhs.split([',', ' ', '\t']) {
+                        let t = tok.trim();
+                        if !t.is_empty() && t.contains('@') {
+                            denied.insert(t.to_string());
+                            if let Some((node_part, _)) = t.split_once('@') {
+                                let base = node_part.strip_suffix("-bg").unwrap_or(node_part);
+                                if safe_id(base) {
+                                    revoked_nodes.insert(base.to_string());
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1268,13 +1331,20 @@ pub fn revoke_htcondor_node(
     }
     denied.insert(format!("{id}@{dom}"));
     denied.insert(format!("{id}-bg@{dom}"));
+    revoked_nodes.insert(id.to_string());
     let list = denied.into_iter().collect::<Vec<_>>().join(", ");
+    let slot_constraint = revoked_nodes
+        .iter()
+        .map(|n| format!("FarmNode =!= \"{n}\""))
+        .collect::<Vec<_>>()
+        .join(" && ");
     let body = format!(
-        "# Managed by farmd dual revocation (#425 Section 5.3) -- do not hand-edit\n\
+        "# Managed by farmd dual revocation (#425 Section 5.3, #703) -- do not hand-edit\n\
          DENY_ADVERTISE_STARTD = $(DENY_ADVERTISE_STARTD), {list}\n\
          DENY_ADVERTISE_MASTER = $(DENY_ADVERTISE_MASTER), {list}\n\
          DENY_CLIENT = $(DENY_CLIENT), {list}\n\
-         DENY_READ = $(DENY_READ), {list}\n"
+         DENY_READ = $(DENY_READ), {list}\n\
+         NEGOTIATOR_SLOT_CONSTRAINT = ({slot_constraint})\n"
     );
     if let Some(parent) = revoke_file.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1283,7 +1353,15 @@ pub fn revoke_htcondor_node(
         }
     }
     atomic_write(revoke_file, body.as_bytes())?;
-    if let Some(reconfig) = condor_reconfig {
+    if let Some(parent) = revoke_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::File::open(parent)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("htcondor-revoke-sync {}: {e}", parent.display()))?;
+    }
+    if let Some(state_dir) = opts.state_dir {
+        record_revoked_htcondor_nodes(state_dir, &revoked_nodes)?;
+    }
+    if let Some(reconfig) = opts.condor_reconfig {
         let out = std::process::Command::new(reconfig)
             .stdin(std::process::Stdio::null())
             .output()
@@ -1296,6 +1374,69 @@ pub fn revoke_htcondor_node(
             ));
         }
     }
+    if let Some(vacate) = opts.condor_vacate_job {
+        let mut cmd = std::process::Command::new(vacate);
+        cmd.stdin(std::process::Stdio::null());
+        if let Some(cfg) = opts.condor_config {
+            cmd.env("CONDOR_CONFIG", cfg);
+        }
+        if let Some(schedd) = opts.schedd {
+            cmd.args(["-name", schedd]);
+        }
+        let constraint = format!(
+            "JobStatus == 2 && (MachineAttrFarmNode0 =?= \"{id}\" || regexp(\"^([^@]+@)?{id}(-bg)?([.]|$)\", RemoteHost ?: \"\"))"
+        );
+        cmd.args(["-fast", "-constraint", &constraint]);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("condor-vacate-job {}: {e}", vacate.display()))?;
+        if !out.status.success() {
+            let combined = format!(
+                "{} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let no_matches = combined.contains("Couldn't find/vacate all jobs")
+                || combined.contains("matches no jobs");
+            if !no_matches {
+                return Err(format!(
+                    "condor-vacate-job failed ({}): {}",
+                    out.status,
+                    combined.trim()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Persist the set of revoked HTCondor node IDs under `<state_dir>/revoked-nodes.json`
+/// so coordinator submissions immediately omit them from `Requirements` (#703).
+fn record_revoked_htcondor_nodes(
+    state_dir: &Path,
+    nodes: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    let path = state_dir.join("revoked-nodes.json");
+    let mut all = nodes.clone();
+    if let Ok(bytes) = std::fs::read(&path) {
+        if let Ok(existing) = serde_json::from_slice::<Vec<String>>(&bytes) {
+            for n in existing {
+                if safe_id(&n) {
+                    all.insert(n);
+                }
+            }
+        }
+    }
+    std::fs::create_dir_all(state_dir)
+        .map_err(|e| format!("revoked-nodes-dir {}: {e}", state_dir.display()))?;
+    let list: Vec<String> = all.into_iter().collect();
+    atomic_write(
+        &path,
+        serde_json::to_string_pretty(&list).unwrap().as_bytes(),
+    )?;
+    std::fs::File::open(state_dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("revoked-nodes-sync {}: {e}", state_dir.display()))?;
     Ok(())
 }
 
@@ -6367,7 +6508,66 @@ mod tests {
             assert!(line.contains("ep2@pool.example.com"), "{line}");
             assert_eq!(line.matches("ep1@pool.example.com").count(), 1, "{line}");
         }
+        let constraint = text
+            .lines()
+            .find(|l| l.starts_with("NEGOTIATOR_SLOT_CONSTRAINT"))
+            .expect("missing NEGOTIATOR_SLOT_CONSTRAINT (#703)");
+        assert_eq!(
+            constraint,
+            "NEGOTIATOR_SLOT_CONSTRAINT = (FarmNode =!= \"ep1\" && FarmNode =!= \"ep2\")"
+        );
         assert!(revoke_htcondor_node(&dropin, "bad domain!", "ep1", None).is_err());
+
+        // With state_dir + fake vacate helper: records revoked-nodes.json and runs -fast vacate.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let state = dir.join("state");
+            let args_log = dir.join("vacate-args.txt");
+            let fake_vacate = dir.join("fake-vacate.sh");
+            std::fs::write(
+                &fake_vacate,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nprintf 'CONDOR_CONFIG=%s\\n' \"$CONDOR_CONFIG\" >> {}\nexit 0\n",
+                    args_log.display(),
+                    args_log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_vacate, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let fake_cfg = dir.join("condor_config");
+            revoke_htcondor_node_with_options(
+                &dropin,
+                "pool.example.com",
+                "ep3",
+                &HtCondorRevokeOptions {
+                    state_dir: Some(&state),
+                    condor_reconfig: None,
+                    condor_vacate_job: Some(&fake_vacate),
+                    condor_config: Some(&fake_cfg),
+                    schedd: Some("server1.pool.example.com"),
+                },
+            )
+            .unwrap();
+            let persisted: Vec<String> =
+                serde_json::from_slice(&std::fs::read(state.join("revoked-nodes.json")).unwrap())
+                    .unwrap();
+            assert_eq!(persisted, vec!["ep1", "ep2", "ep3"]);
+            let logged = std::fs::read_to_string(&args_log).unwrap();
+            assert!(
+                logged.contains("-name\nserver1.pool.example.com\n"),
+                "{logged}"
+            );
+            assert!(logged.contains("-fast\n-constraint\n"), "{logged}");
+            assert!(
+                logged.contains("MachineAttrFarmNode0 =?= \"ep3\""),
+                "{logged}"
+            );
+            assert!(
+                logged.contains(&format!("CONDOR_CONFIG={}", fake_cfg.display())),
+                "{logged}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
