@@ -302,7 +302,7 @@ const UPDATE_TRIAL_WAIT: Duration = Duration::from_secs(600);
 /// to survive. After too many failed starts it puts the previous program back
 /// and hands this process over to it.
 pub(crate) fn begin_update_trial(exe: &Path) {
-    use crate::update_trial::{start_as, TrialStart, MAX_TRIAL_STARTS};
+    use crate::update_trial::{MAX_TRIAL_STARTS, TrialStart, start_as};
     match start_as(exe, env!("CARGO_PKG_VERSION"), Some(std::process::id())) {
         Ok(TrialStart::Settled) => {}
         Ok(TrialStart::Trial { start }) => {
@@ -644,7 +644,7 @@ fn device_refusal(
                 return Some(format!(
                     "device-unprobed: {} has no cached host probe; refusing rather than guessing",
                     g.path
-                ))
+                ));
             }
         }
     }
@@ -1361,7 +1361,9 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
             .find(|(_, p)| p.executor.delegated_cgroup)
             .map(|(name, _)| name)
         {
-            return Err(format!("delegated-cgroup-trusted-submitters-required: profile {name} names a delegated cgroup but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
+            return Err(format!(
+                "delegated-cgroup-trusted-submitters-required: profile {name} names a delegated cgroup but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"
+            ));
         }
         if let Some(name) = cfg
             .profiles
@@ -1369,7 +1371,9 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
             .find(|(_, p)| p.executor.seccomp == "unconfined")
             .map(|(name, _)| name)
         {
-            return Err(format!("seccomp-trusted-submitters-required: profile {name} names unconfined seccomp but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
+            return Err(format!(
+                "seccomp-trusted-submitters-required: profile {name} names unconfined seccomp but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"
+            ));
         }
         if let Some(name) = cfg
             .profiles
@@ -1377,7 +1381,9 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
             .find(|(_, p)| p.executor.unmask_proc)
             .map(|(name, _)| name)
         {
-            return Err(format!("unmask-trusted-submitters-required: profile {name} names unmasked /proc but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
+            return Err(format!(
+                "unmask-trusted-submitters-required: profile {name} names unmasked /proc but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"
+            ));
         }
         if let Some(name) = cfg
             .profiles
@@ -1385,7 +1391,9 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
             .find(|(_, p)| p.executor.systempaths_unconfined)
             .map(|(name, _)| name)
         {
-            return Err(format!("systempaths-trusted-submitters-required: profile {name} names unconfined system paths but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
+            return Err(format!(
+                "systempaths-trusted-submitters-required: profile {name} names unconfined system paths but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"
+            ));
         }
         if let Some(name) = cfg
             .profiles
@@ -1393,7 +1401,9 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
             .find(|(_, p)| p.executor.wall_timeout_only())
             .map(|(name, _)| name)
         {
-            return Err(format!("limits-trusted-submitters-required: profile {name} names wall-timeout-only, so job code runs with no CPU, memory, or pids bound, but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
+            return Err(format!(
+                "limits-trusted-submitters-required: profile {name} names wall-timeout-only, so job code runs with no CPU, memory, or pids bound, but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"
+            ));
         }
     }
     let resolved = cfg.governor.as_ref().map(|g| g.resolve()).transpose()?;
@@ -1771,18 +1781,20 @@ fn start_image_probes(cfg: &WorkerConfig, cache: Arc<Mutex<ImageCache>>) {
     }
     let spawned = std::thread::Builder::new()
         .name("image-probe".into())
-        .spawn(move || loop {
-            let round = Instant::now();
-            probe_image_round(
-                &groups,
-                |ex| ex.probe_image().map(|_| ()),
-                |names, started, result| lock_recover(&cache).record(names, started, result),
-            );
-            // A round can still outlast the minute where workers
-            // wouldn't spawn and the rest walked the groups in turn;
-            // the next one then starts at once, since its verdicts
-            // are already that old.
-            std::thread::sleep(IMAGE_PROBE_CADENCE.saturating_sub(round.elapsed()));
+        .spawn(move || {
+            loop {
+                let round = Instant::now();
+                probe_image_round(
+                    &groups,
+                    |ex| ex.probe_image().map(|_| ()),
+                    |names, started, result| lock_recover(&cache).record(names, started, result),
+                );
+                // A round can still outlast the minute where workers
+                // wouldn't spawn and the rest walked the groups in turn;
+                // the next one then starts at once, since its verdicts
+                // are already that old.
+                std::thread::sleep(IMAGE_PROBE_CADENCE.saturating_sub(round.elapsed()));
+            }
         });
     if let Err(e) = spawned {
         eprintln!(
@@ -1961,6 +1973,10 @@ fn unanswered(e: &str) -> bool {
     .any(|start| e.starts_with(start))
 }
 
+fn challenge_throttled(error: &str) -> bool {
+    error == "server-auth: /challenge answered HTTP 429"
+}
+
 /// Ask again while the farm doesn't answer, for at most `limit`, so that a
 /// finished job's results survive a server restart. A refusal returns at once.
 fn until_answered<T>(
@@ -1976,6 +1992,88 @@ fn until_answered<T>(
                 eprintln!("farmd worker: {what}: {e}; asking again");
                 std::thread::sleep(wait);
                 wait = (wait * 2).min(Duration::from_secs(10));
+            }
+            answer => return answer,
+        }
+    }
+}
+
+/// A worker retains finished outputs when confirmation never arrived. The
+/// attempt is fenced server-side, so recovering files never authorizes a
+/// replay or an upload to a newer generation.
+const UNCONFIRMED_OUTPUTS: &str = "unconfirmed-outputs.json";
+
+struct OutputCustody<'a> {
+    marker: PathBuf,
+    work: &'a Path,
+    outputs: &'a [String],
+}
+
+impl<'a> OutputCustody<'a> {
+    fn begin(
+        attempt: &Path,
+        work: &'a Path,
+        job: &'a Job,
+        generation: u64,
+    ) -> Result<Self, String> {
+        let custody = Self {
+            marker: attempt.join(UNCONFIRMED_OUTPUTS),
+            work,
+            outputs: &job.spec.outputs,
+        };
+        if !custody.outputs.is_empty() {
+            let record =
+                json!({"job_id": job.id, "generation": generation, "outputs": custody.outputs});
+            atomic_write(&custody.marker, record.to_string().as_bytes())?;
+        }
+        Ok(custody)
+    }
+
+    fn confirm_all(&self) {
+        if let Err(error) = std::fs::remove_file(&self.marker) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "farmd worker: cannot clear artifact custody {}: {error}",
+                    self.marker.display()
+                );
+            }
+        }
+    }
+}
+
+impl Drop for OutputCustody<'_> {
+    fn drop(&mut self) {
+        // This guard drops before the work mount. If the lease or worker
+        // ended between spawning and collection, completed files still
+        // pin this attempt through the start-up and routine pruners.
+        if self.outputs.iter().all(|path| {
+            std::fs::symlink_metadata(self.work.join(path))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        }) {
+            self.confirm_all();
+        }
+    }
+}
+
+fn retry_output_upload<T>(
+    deadline: impl Fn() -> Instant,
+    mut upload: impl FnMut(Duration) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut backoff = Duration::from_millis(250);
+    loop {
+        let left = deadline().saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("artifact upload deadline expired".into());
+        }
+        match upload(left) {
+            Err(error) if unanswered(&error) || challenge_throttled(&error) => {
+                let pause = crate::https_wire::worker_retry_delay(backoff);
+                if Instant::now() + pause >= deadline() {
+                    return Err(error);
+                }
+                eprintln!("farmd worker: upload: {error}; retrying");
+                std::thread::sleep(pause);
+                backoff = (backoff * 2).min(Duration::from_secs(10));
             }
             answer => return answer,
         }
@@ -2054,6 +2152,7 @@ fn prune_attempts(cfg: &WorkerConfig, running: &[RunningJob]) {
         .filter(|e| {
             !e.path().join("container.json").exists()
                 && std::fs::symlink_metadata(e.path().join(host_custody::RECORD)).is_err()
+                && std::fs::symlink_metadata(e.path().join(UNCONFIRMED_OUTPUTS)).is_err()
         })
         .map(|e| {
             (
@@ -2681,8 +2780,10 @@ pub fn run_with_token_file(
                     .as_ref()
                     .map(|(mode, _, _)| mode.as_str())
                     .unwrap_or("startup");
-                eprintln!("farmd worker: mode transition {prev} -> {} (reason={}, pause={:?}, budget={}%)",
-                    budget.effective_mode, budget.reason, budget.pause, budget.percent);
+                eprintln!(
+                    "farmd worker: mode transition {prev} -> {} (reason={}, pause={:?}, budget={}%)",
+                    budget.effective_mode, budget.reason, budget.pause, budget.percent
+                );
             }
             #[cfg(target_os = "linux")]
             if changed
@@ -2764,7 +2865,9 @@ pub fn run_with_token_file(
                                     rec.from_version, rec.to_version
                                 );
                                 if let Err(e) = crate::self_update::reexec_self(&exe) {
-                                    eprintln!("farmd worker: reexec failed ({e}); exiting for supervisor restart");
+                                    eprintln!(
+                                        "farmd worker: reexec failed ({e}); exiting for supervisor restart"
+                                    );
                                     std::process::exit(75);
                                 }
                             }
@@ -2953,7 +3056,9 @@ pub fn run_with_token_file(
                     .as_ref()
                     .is_some_and(|(_, since)| since.elapsed() > UPDATE_TRIAL_WAIT)
                 {
-                    eprintln!("farmd worker: the farm never answered after the update; exiting so that this start counts as failed");
+                    eprintln!(
+                        "farmd worker: the farm never answered after the update; exiting so that this start counts as failed"
+                    );
                     std::process::exit(75);
                 }
             }
@@ -3077,11 +3182,7 @@ impl ResolvedBudget {
 /// the owner's own processes, background work to everything else.
 #[cfg(not(windows))]
 fn job_nice(background: bool) -> libc::c_int {
-    if background {
-        19
-    } else {
-        5
-    }
+    if background { 19 } else { 5 }
 }
 
 pub(crate) fn is_gpu_job_request(
@@ -3524,7 +3625,7 @@ fn stage_job_cas_inputs(
     generation: u64,
     attempt: &Path,
 ) -> Result<(Vec<(PathBuf, String)>, Option<PathBuf>), String> {
-    use crate::cas_resolver::{resolve_artifact, PeerLease, PresignedFallback, ResolutionTier};
+    use crate::cas_resolver::{PeerLease, PresignedFallback, ResolutionTier, resolve_artifact};
     if job.resolved_artifact_inputs.is_empty() {
         return Ok((Vec::new(), None));
     }
@@ -4476,6 +4577,12 @@ struct Lease {
     lease_ms: u64,
 }
 
+enum Renewal {
+    Confirmed,
+    Retry,
+    Throttled,
+}
+
 /// The attempt's sole hold on its lease: dropping it — normally, by an
 /// early return, or while a panic unwinds `execute` — stops renewal, so
 /// the slot `catch_unwind` frees is never paired with a lease renewed
@@ -4516,12 +4623,16 @@ impl LeaseGuard {
 
     fn start_renewal(&self, ctx: Ctx) -> Result<(), String> {
         self.spawn_renewal(move |lease| match lease.renew_locked(&ctx) {
-            Ok(_) => true,
+            Ok(_) => Renewal::Confirmed,
             Err(err) => {
                 if !lease.stale.load(Ordering::SeqCst) {
                     eprintln!("farmd worker: renew {}: {err}", lease.job_id);
                 }
-                false
+                if challenge_throttled(&err) {
+                    Renewal::Throttled
+                } else {
+                    Renewal::Retry
+                }
             }
         })
     }
@@ -4529,11 +4640,15 @@ impl LeaseGuard {
     /// Start immediately to account for time between claim and dispatch.
     /// A short retry after a failed request leaves time in the same lease.
     /// Holding the gate across a request prevents renewal after guard drop.
-    fn spawn_renewal(&self, renew: impl Fn(&Lease) -> bool + Send + 'static) -> Result<(), String> {
+    fn spawn_renewal(
+        &self,
+        renew: impl Fn(&Lease) -> Renewal + Send + 'static,
+    ) -> Result<(), String> {
         let lease = self.0.clone();
         std::thread::Builder::new()
             .spawn(move || {
                 let mut due = Instant::now();
+                let mut backoff = Duration::from_secs(1);
                 let retry = (lease.interval / 4)
                     .clamp(Duration::from_millis(25), Duration::from_millis(500));
                 while !lease.stop.load(Ordering::SeqCst) && !lease.stale.load(Ordering::SeqCst) {
@@ -4546,10 +4661,23 @@ impl LeaseGuard {
                     if lease.stop.load(Ordering::SeqCst) || lease.stale.load(Ordering::SeqCst) {
                         break;
                     }
-                    due = if renew(&lease) {
-                        now + lease.interval
-                    } else {
-                        Instant::now() + retry
+                    due = match renew(&lease) {
+                        Renewal::Confirmed => {
+                            backoff = Duration::from_secs(1);
+                            now + lease.interval
+                        }
+                        Renewal::Retry => Instant::now() + retry,
+                        Renewal::Throttled => {
+                            let now = Instant::now();
+                            let left = lease
+                                .confirmed_until
+                                .lock()
+                                .unwrap()
+                                .saturating_duration_since(now);
+                            let wait = crate::https_wire::worker_retry_delay(backoff);
+                            backoff = (backoff * 2).min(Duration::from_secs(8));
+                            now + wait.min(left / 2)
+                        }
                     };
                 }
             })
@@ -4597,9 +4725,7 @@ impl Lease {
             json!({"job_id": self.job_id, "generation": self.generation,
                    "progress": self.phase.lock().unwrap().clone()}),
             &[],
-            remaining.min(Duration::from_millis(
-                (self.lease_ms / 3).clamp(100, 10_000),
-            )),
+            remaining.min(Duration::from_millis((self.lease_ms / 3).min(10_000))),
         ) {
             Ok((body, _)) => {
                 *until = started + Duration::from_millis(self.lease_ms);
@@ -5047,14 +5173,14 @@ pub(crate) fn collect_outputs(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                 if crate::WRAPPER_SIGNALLED.load(std::sync::atomic::Ordering::SeqCst) =>
             {
-                return Err("cancelled during collection".into())
+                return Err("cancelled during collection".into());
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
             Err(_) => {
                 return Err(format!(
                     "artifact-collection-timeout: outputs unread within {}s (hung storage?)",
                     bound.as_secs()
-                ))
+                ));
             }
         }
     }
@@ -5190,6 +5316,17 @@ fn execute(
         .join("attempts")
         .join(format!("{}-g{generation}", job.id));
     let (work, checkout) = (attempt.join("work"), attempt.join("checkout"));
+    if std::fs::symlink_metadata(attempt.join(UNCONFIRMED_OUTPUTS)).is_ok() {
+        return report(
+            ctx,
+            &lease,
+            "could_not_run",
+            &named("artifact custody already exists"),
+            None,
+            vec![],
+            (None, None),
+        );
+    }
     let _ = std::fs::remove_dir_all(&attempt);
     let log_path = attempt.join("job.log");
     let mut log = LogSync {
@@ -5265,6 +5402,15 @@ fn execute(
             }
         }
         _ => None,
+    };
+    let custody = match OutputCustody::begin(&attempt, &work, job, generation) {
+        Ok(custody) => custody,
+        Err(error) => {
+            return fail_setup(
+                &mut log,
+                format!("cannot establish artifact custody: {error}"),
+            );
+        }
     };
     // Admission (profile, submitter, labels, resources, exclusivity)
     // was decided atomically with the accounting before this thread.
@@ -6274,18 +6420,51 @@ fn execute(
             } else {
                 None
             };
-            // One end for all outputs together, or a silent farm would hold the place once for each.
-            let upload_end = Instant::now() + patience;
-            for (out, bytes) in got {
-                artifact_bytes = Some(artifact_bytes.unwrap_or(0) + bytes.len() as u64);
-                let left = upload_end.saturating_duration_since(Instant::now());
-                if let Err(e) = until_answered(left, "upload", || {
-                    ctx.call(
+            // Uploads share the live, confirmed lease. A lost renewal,
+            // cancellation or reclaim bounds retries for the entire batch.
+            let upload_deadline = || {
+                if lease.stale.load(Ordering::SeqCst)
+                    || lease.cancelled.load(Ordering::SeqCst)
+                    || lease.reclaimed.load(Ordering::SeqCst)
+                {
+                    Instant::now()
+                } else {
+                    *lease.confirmed_until.lock().unwrap()
+                }
+            };
+            let got = got
+                .into_iter()
+                .map(|(path, bytes)| {
+                    let digest = crate::sha256_hex(&bytes);
+                    (path, bytes, digest)
+                })
+                .collect::<Vec<_>>();
+            let mut unconfirmed = Vec::new();
+            for (out, bytes, digest) in got {
+                let len = bytes.len() as u64;
+                artifact_bytes = Some(artifact_bytes.unwrap_or(0) + len);
+                let confirmed = retry_output_upload(upload_deadline, |left| {
+                    let (reply, _) = ctx.call_deadline(
                         "upload",
                         json!({"job_id": job.id, "generation": generation, "path": out}),
                         &bytes,
-                    )
-                }) {
+                        left,
+                    )?;
+                    let found = reply["job"]["artifacts"].as_array().is_some_and(|items| {
+                        items.iter().any(|entry| {
+                            entry["path"].as_str() == Some(out.as_str())
+                                && entry["sha256"].as_str() == Some(digest.as_str())
+                                && entry["bytes"].as_u64() == Some(len)
+                        })
+                    });
+                    if found {
+                        Ok(())
+                    } else {
+                        Err("https-protocol: truncated or missing artifact confirmation".into())
+                    }
+                });
+                if let Err(e) = confirmed {
+                    unconfirmed.push(json!({"path": out, "bytes": len, "sha256": digest}));
                     missing.push(out.clone());
                     reason = format!("{reason}; upload {out} refused: {e}");
                 } else if let Some(ref store) = dag_cas_store {
@@ -6293,6 +6472,18 @@ fn execute(
                     // hit Tier 0 LocalCas (0.0s, zero network).
                     let _ = store.put_bytes(&bytes);
                 }
+            }
+            if !unconfirmed.is_empty() {
+                let recovery = json!({"job_id": job.id, "generation": generation,
+                                      "outputs": unconfirmed});
+                if let Err(error) = atomic_write(&custody.marker, recovery.to_string().as_bytes()) {
+                    eprintln!(
+                        "farmd worker: {} cannot update artifact custody: {error}",
+                        job.id
+                    );
+                }
+            } else if missing.is_empty() {
+                custody.confirm_all();
             }
         }
         Err(e) => {
@@ -6353,6 +6544,65 @@ fn execute(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn an_interrupted_attempt_retains_produced_output_until_acknowledged() {
+        let path =
+            std::env::temp_dir().join(format!("farmd-artifact-custody-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let work = path.as_path();
+        let marker = work.join(UNCONFIRMED_OUTPUTS);
+        let outputs = ["summary.json".to_string()];
+        std::fs::write(&marker, b"pending").unwrap();
+        std::fs::write(work.join(&outputs[0]), b"complete game").unwrap();
+        drop(OutputCustody {
+            marker: marker.clone(),
+            work,
+            outputs: &outputs,
+        });
+        assert!(
+            marker.is_file(),
+            "interrupted upload lost its custody record"
+        );
+        let acknowledged = OutputCustody {
+            marker: marker.clone(),
+            work,
+            outputs: &outputs,
+        };
+        acknowledged.confirm_all();
+        drop(acknowledged);
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn a_throttled_upload_retries_but_a_rejected_upload_does_not() {
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut calls = 0;
+        let result = retry_output_upload(
+            || end,
+            |left| {
+                assert!(left <= Duration::from_secs(5));
+                calls += 1;
+                if calls == 1 {
+                    Err("server-auth: /challenge answered HTTP 429".into())
+                } else {
+                    Ok("confirmed")
+                }
+            },
+        );
+        assert_eq!(result.unwrap(), "confirmed");
+        assert_eq!(calls, 2);
+        let result: Result<(), _> = retry_output_upload(
+            || end,
+            |_| {
+                calls += 1;
+                Err("artifact-cap: too large".into())
+            },
+        );
+        assert_eq!(result.unwrap_err(), "artifact-cap: too large");
+        assert_eq!(calls, 3);
+    }
 
     #[test]
     fn a_silent_farm_is_asked_again_and_a_refusal_is_not() {
@@ -6658,7 +6908,11 @@ mod tests {
             .spawn_renewal(move |_| {
                 let call = calls.fetch_add(1, Ordering::SeqCst);
                 events.send(call).unwrap();
-                call > 0
+                if call > 0 {
+                    Renewal::Confirmed
+                } else {
+                    Renewal::Retry
+                }
             })
             .unwrap();
         assert_eq!(observed.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
@@ -6686,7 +6940,7 @@ mod tests {
         lease
             .spawn_renewal(move |_| {
                 counted.fetch_add(1, Ordering::SeqCst);
-                true
+                Renewal::Confirmed
             })
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -6730,12 +6984,14 @@ mod tests {
             touch(&dir, 1_700_000_100 + i);
         }
         fn touch(dir: &Path, at: u64) {
-            assert!(Command::new("touch")
-                .args(["-d", &format!("@{at}")])
-                .arg(dir)
-                .status()
-                .unwrap()
-                .success());
+            assert!(
+                Command::new("touch")
+                    .args(["-d", &format!("@{at}")])
+                    .arg(dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         }
         let cfg: WorkerConfig = serde_json::from_value(json!({"state_dir": state, "slots": 1,
             "cpus": 1, "memory_bytes": 1, "disk_bytes": 1, "profiles": {}}))
@@ -8876,10 +9132,12 @@ mod tests {
                 image_digest: "b".repeat(64),
             },
         )]);
-        assert!(advertise(&cfg, &[], None, &[], &claims)
-            .profiles
-            .iter()
-            .any(|x| x.manifest.is_some()));
+        assert!(
+            advertise(&cfg, &[], None, &[], &claims)
+                .profiles
+                .iter()
+                .any(|x| x.manifest.is_some())
+        );
         let _ = std::fs::remove_dir_all(&state);
     }
 
@@ -9084,14 +9342,14 @@ mod tests {
     #[test]
     fn dag_artifact_lifecycle_publish_locality_schedule_peer_fetch_and_fallback() {
         use crate::cas_resolver::{
-            mint_peer_token, PeerCasServer, PeerLease, PresignedFallback, ResolutionTier,
+            PeerCasServer, PeerLease, PresignedFallback, ResolutionTier, mint_peer_token,
         };
         use crate::dag::{
-            plan_artifact_edges, validate_graph, ArtifactInput, ArtifactOutput, GraphManifest,
-            GraphNode, GRAPH_SCHEMA,
+            ArtifactInput, ArtifactOutput, GRAPH_SCHEMA, GraphManifest, GraphNode,
+            plan_artifact_edges, validate_graph,
         };
         use crate::scheduler::{
-            select_best_worker_for_artifacts, ArtifactRequirement, WorkerLocality,
+            ArtifactRequirement, WorkerLocality, select_best_worker_for_artifacts,
         };
         use std::collections::BTreeSet;
         use std::io::{Read, Write};
@@ -9298,9 +9556,11 @@ mod tests {
         );
         assert!(staged_t1[0].read_only);
         assert_eq!(staged_t1[0].mount_as, "/inputs/bins-web.tar.zst");
-        assert!(staged_t1[0]
-            .podman_volume_arg()
-            .ends_with(":/inputs/bins-web.tar.zst:ro"));
+        assert!(
+            staged_t1[0]
+                .podman_volume_arg()
+                .ends_with(":/inputs/bins-web.tar.zst:ro")
+        );
         assert_eq!(std::fs::read(&staged_t1[0].cas_path).unwrap(), payload);
 
         // 6. Drop peer server; second run on EU shard hits Tier 0 LocalCas with zero network.
@@ -9360,7 +9620,7 @@ mod tests {
 
     #[test]
     fn live_worker_stages_and_caches_dag_cas_inputs_across_tier0_and_server() {
-        use crate::dag::{ArtifactInput, ArtifactOutput, GraphManifest, GraphNode, GRAPH_SCHEMA};
+        use crate::dag::{ArtifactInput, ArtifactOutput, GRAPH_SCHEMA, GraphManifest, GraphNode};
         use crate::scheduler::{ReferenceScheduler, Scheduler};
 
         let dir = std::env::temp_dir().join(format!(
@@ -9581,8 +9841,8 @@ mod tests {
 
     #[test]
     fn live_three_tier_peer_cas_same_zone_cross_zone_and_tampered_fallback() {
-        use crate::cas_resolver::{derive_peer_hmac_secret, LocalCasStore, PeerCasServer};
-        use crate::dag::{ArtifactInput, ArtifactOutput, GraphManifest, GraphNode, GRAPH_SCHEMA};
+        use crate::cas_resolver::{LocalCasStore, PeerCasServer, derive_peer_hmac_secret};
+        use crate::dag::{ArtifactInput, ArtifactOutput, GRAPH_SCHEMA, GraphManifest, GraphNode};
         use crate::scheduler::{ReferenceScheduler, Scheduler};
         use crate::server::{dirs, identity, mint, serve};
         use std::io::{Read, Write};
@@ -10024,9 +10284,11 @@ mod tests {
             timeout_secs: 5,
             interval_secs: 60,
         };
-        assert!(run_cuda_smoke_probe(&fail_probe)
-            .unwrap_err()
-            .contains("cuda-probe-exit-2"));
+        assert!(
+            run_cuda_smoke_probe(&fail_probe)
+                .unwrap_err()
+                .contains("cuda-probe-exit-2")
+        );
 
         let empty_probe = shared::CudaProbeConfig {
             enabled: true,
@@ -10034,9 +10296,11 @@ mod tests {
             timeout_secs: 5,
             interval_secs: 60,
         };
-        assert!(run_cuda_smoke_probe(&empty_probe)
-            .unwrap_err()
-            .contains("cuda-probe-empty"));
+        assert!(
+            run_cuda_smoke_probe(&empty_probe)
+                .unwrap_err()
+                .contains("cuda-probe-empty")
+        );
 
         let hang_probe = shared::CudaProbeConfig {
             enabled: true,
@@ -10044,9 +10308,11 @@ mod tests {
             timeout_secs: 1,
             interval_secs: 60,
         };
-        assert!(run_cuda_smoke_probe(&hang_probe)
-            .unwrap_err()
-            .contains("cuda-probe-timeout"));
+        assert!(
+            run_cuda_smoke_probe(&hang_probe)
+                .unwrap_err()
+                .contains("cuda-probe-timeout")
+        );
 
         // 2. Worker config with cuda_probe enabled: fail-closed when pending/failed, open when passed.
         let marker = dir.join("probe-ran.marker");
@@ -10315,18 +10581,20 @@ mod tests {
 
         // Spec validation rejects missing or mutable-tag oci_image.
         assert!(validate_spec(&mk_spec("bad1", "backfill", 2, 1, None, vec![]), false).is_err());
-        assert!(validate_spec(
-            &mk_spec(
-                "bad2",
-                "backfill",
-                2,
-                1,
-                Some("localhost/workload-selfplay:latest"),
-                vec![]
-            ),
-            false
-        )
-        .is_err());
+        assert!(
+            validate_spec(
+                &mk_spec(
+                    "bad2",
+                    "backfill",
+                    2,
+                    1,
+                    Some("localhost/workload-selfplay:latest"),
+                    vec![]
+                ),
+                false
+            )
+            .is_err()
+        );
 
         let sp_spec = mk_spec("sp", "backfill", 2, 1, Some(&selfplay_img), vec![]);
         let ci_spec = mk_spec("ci", "ci", 8, 16, Some(&ci_img), vec![]);
