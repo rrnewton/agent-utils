@@ -9,7 +9,7 @@ use super::super::channel::{
     OperationsReport, ReceiptStatus, RefusedEntry,
 };
 use super::super::export::{
-    ExportSection, Journal, JournalObject, JournalResult, ReceiptRef, Remaining,
+    ExportSection, HarvestAuth, Journal, JournalObject, JournalResult, ReceiptRef, Remaining,
 };
 use super::super::reconcile::reconcile;
 use super::*;
@@ -627,8 +627,22 @@ fn the_census_row_keeps_what_the_node_wrote_and_what_the_coordinator_expects_as_
     lab.advance(lab.policy().poll_interval);
     let row = lab.p.census_pass(INC).expect("row");
     assert!(
-        row.begun,
-        "the reaper's acknowledgement of begin is a field of the row"
+        row.begun_at.is_some(),
+        "the reaper's acknowledgement of begin, and when, is a field of the row"
+    );
+    assert!(
+        !row.contract_chain_head.is_empty(),
+        "the contract's hash chain is kept"
+    );
+    let reaper = row
+        .contract_reaper
+        .clone()
+        .expect("the reaper's own state is kept");
+    assert!(reaper.armed && reaper.last_fire > 0 && reaper.next_fire >= reaper.last_fire);
+    assert_eq!(
+        row.plans.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(),
+        vec!["placement:inc-1:brief"],
+        "the delivery plan the coordinator wrote before it sent anything"
     );
     assert!(!row.swept && !row.refused);
     assert_eq!(row.assignment_id, "assignment-1");
@@ -716,7 +730,6 @@ fn an_unread_ask_keys_on_the_nodes_own_flags_through_the_census() {
 }
 
 fn plant(lab: &Lab, revision: u64, result: JournalResult) {
-    use super::super::export::{HarvestAuth, JournalSink};
     let (key, body) = copy(revision, result);
     let mut sink = lab.p.backend.journal.clone();
     let auth = HarvestAuth {
@@ -869,4 +882,224 @@ fn the_read_uses_the_recorded_destination_and_prefix_not_the_current_configurati
         .backend
         .journal_copies("bucket-9", &pinned.prefix)
         .is_err());
+}
+
+// ---------- one object per output, a settled ask that does not vanish, a state that is kept ----------
+
+#[test]
+fn two_partial_windows_list_an_output_once_and_the_later_window_names_it() {
+    let first = op(
+        "export:inc-1:1",
+        ReceiptStatus::Partial,
+        vec![entry("handoff", "aa", manifold("m/handoff-1"))],
+        vec![refused("rescue", "rescue-missing")],
+        None,
+    );
+    let second = op(
+        "export:inc-1:2",
+        ReceiptStatus::Partial,
+        vec![
+            entry("handoff", "bb", manifold("m/handoff-2")),
+            entry("evidence", "cc", manifold("m/evidence")),
+        ],
+        vec![refused("rescue", "rescue-missing")],
+        None,
+    );
+    let (_, body) = copy(5, listing(vec![first, second]));
+    let reading = read(&row(true), &[(format!("{PREFIX}5.json"), body)]);
+    let ids: Vec<(&str, &str, &str)> = reading
+        .objects
+        .iter()
+        .map(|o| {
+            (
+                o.output_id.as_str(),
+                o.sha256.as_str(),
+                o.operation_id.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            ("handoff", "bb", "export:inc-1:2"),
+            ("evidence", "cc", "export:inc-1:2")
+        ],
+        "each output once, from the latest window that held it"
+    );
+}
+
+#[test]
+fn an_ask_raised_for_an_unreadable_copy_survives_a_later_reading_that_reads_nothing() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    lab.p.backend.platform_expires();
+    // A copy that does not parse proves teardown began: the first reading asks.
+    let mut sink = lab.p.backend.journal.clone();
+    let auth = HarvestAuth {
+        expires: lab.p.backend.node_clock.now() + 100 * HOUR,
+        destination: "bucket-0".to_owned(),
+        prefix: lab.node().sections.export.journal.prefix,
+    };
+    sink.put_if_absent(&auth, &format!("{}9.json", auth.prefix), "not json")
+        .unwrap();
+    let row = lab.p.census_pass(INC).expect("row");
+    let first = row.export_reconciliation.expect("a reading");
+    assert!(first.ask, "an unreadable copy proves teardown began");
+    assert_eq!(first.newer_unreadable, Some(9));
+    // The destination stops answering, and the grace passes: the final reading says it could not
+    // look, and the ask is not lost by it.
+    lab.p.backend.journal.set_unreachable(true);
+    lab.p.backend.coord.advance(policy.harvest_grace + 1);
+    let row = lab.p.census_pass(INC).expect("row");
+    let last = row.export_reconciliation.expect("a reading");
+    assert!(last.finished);
+    assert_eq!(last.source, Some(ReconSource::DestinationUnreadable));
+    assert!(last.ask, "the ask stands");
+    assert_eq!(
+        last.newer_unreadable,
+        Some(9),
+        "the copy that did not parse stays named"
+    );
+}
+
+#[test]
+fn an_unreadable_destination_asks_unless_the_node_says_nothing_was_exported() {
+    let policy = PlacementPolicy::proposal();
+    for (name, swept, asks) in [("a live lane", false, true), ("a swept one", true, false)] {
+        let mut lab = Lab::new();
+        lab.p.backend.caps.contract_boundary = Boundary::AccidentOnly;
+        let _ = lab.est();
+        lab.p.backend.platform_expires();
+        lab.p.backend.journal.set_unreachable(true);
+        // The first pass sees `gone` and cannot read: it retries, and the grace clock starts.
+        let first = lab.p.census_pass(INC).expect("row");
+        assert!(
+            first.export_reconciliation.is_none(),
+            "{name}: not final before the grace"
+        );
+        let mut row = lab.row();
+        row.swept = swept;
+        lab.p.rows.write(&row).unwrap();
+        lab.p.backend.coord.advance(policy.harvest_grace + 1);
+        let row = lab.p.census_pass(INC).expect("row");
+        let reading = row.export_reconciliation.expect("a reading");
+        assert_eq!(
+            reading.source,
+            Some(ReconSource::DestinationUnreadable),
+            "{name}"
+        );
+        assert_eq!(reading.ask, asks, "{name}");
+    }
+}
+
+#[test]
+fn the_clock_offset_is_measured_again_at_every_accepted_reading() {
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    lab.advance(lab.policy().poll_interval);
+    let before = lab.p.census_pass(INC).unwrap().machine.clock_offset;
+    // The node's clock steps; the next reading that is accepted sees it.
+    lab.p.backend.node_clock.advance(500);
+    lab.p.backend.tick_now();
+    let after = lab.p.census_pass(INC).unwrap().machine.clock_offset;
+    assert_eq!(after, before + 500);
+}
+
+#[test]
+fn the_first_begin_acknowledgement_stands_and_the_chain_and_reaper_state_follow_the_node() {
+    let mut row = row(true);
+    let first = super::super::census::NodeFlags {
+        begun_at: Some(100),
+        chain_head: "head-1".to_owned(),
+        ..Default::default()
+    };
+    row.merge_flags(first);
+    // A later reading carries another time (the lane rewrote the file, or the node was
+    // restarted): when teardown began is when it was first seen to begin, not when it was last read.
+    let later = super::super::census::NodeFlags {
+        begun_at: Some(900),
+        chain_head: "head-2".to_owned(),
+        ..Default::default()
+    };
+    row.merge_flags(later);
+    assert_eq!(row.begun_at, Some(100));
+    assert_eq!(row.contract_chain_head, "head-2");
+    // A node that does not say it began never erases a begin it did say.
+    row.merge_flags(super::super::census::NodeFlags::default());
+    assert_eq!(row.begun_at, Some(100));
+}
+
+#[test]
+fn tamper_is_read_from_the_files_as_they_are_now_not_from_the_last_tick() {
+    let mut lab = Lab::new();
+    lab.p.backend.caps.contract_boundary = Boundary::AccidentOnly;
+    let _ = lab.est();
+    lab.advance(lab.policy().poll_interval);
+    assert!(!lab.p.census_pass(INC).unwrap().tamper);
+    // The lane changes the declaration and no reaper tick has run since.
+    let store = lab.p.backend.store();
+    let text = store.read(super::super::nodefiles::DECLARATION).unwrap();
+    lab.p
+        .backend
+        .lane_writes_contract_file(
+            super::super::nodefiles::DECLARATION,
+            &text.replace("lane-owner", "somebody-else"),
+        )
+        .unwrap();
+    assert!(
+        lab.p.census_pass(INC).unwrap().tamper,
+        "the observation hashed the files it just read"
+    );
+}
+
+#[test]
+fn the_row_store_forces_every_row_and_names_a_row_that_no_longer_parses() {
+    use super::super::store::Fsync;
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct Seen(Mutex<(u32, u32)>);
+    impl Fsync for Seen {
+        fn file(&self, _file: &std::fs::File, _path: &std::path::Path) -> std::io::Result<()> {
+            self.0.lock().unwrap().0 += 1;
+            Ok(())
+        }
+        fn dir(&self, _dir: &std::path::Path) -> std::io::Result<()> {
+            self.0.lock().unwrap().1 += 1;
+            Ok(())
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("plc-rows-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let seen = Arc::new(Seen::default());
+    let rows = super::super::adapter::RowStore::new(&dir).with_fsync(seen.clone());
+    let lab = Lab::new();
+    let mut row = row(true);
+    row.incarnation = "inc-a".to_owned();
+    rows.write(&row).unwrap();
+    let (files, dirs) = *seen.0.lock().unwrap();
+    assert_eq!(files, 1, "the row's file is forced");
+    assert!(dirs >= 1, "and the directory that holds its name");
+    assert_eq!(rows.sync_log().first_break(), None);
+    // A row file that no longer parses is named by the census and never silently dropped, and a
+    // refused row is no exception.
+    std::fs::write(dir.join("rows/inc-b.json"), "{ not a row").unwrap();
+    let mut refused = row.clone();
+    refused.incarnation = "inc-c".to_owned();
+    refused.establish = Establish::Refused;
+    rows.write(&refused).unwrap();
+    let census = rows.census();
+    assert_eq!(
+        census
+            .rows
+            .iter()
+            .map(|r| r.incarnation.as_str())
+            .collect::<Vec<_>>(),
+        vec!["inc-a", "inc-c"]
+    );
+    assert_eq!(census.unreadable.len(), 1);
+    assert_eq!(census.unreadable[0].0, "inc-b");
+    drop(lab);
+    let _ = std::fs::remove_dir_all(&dir);
 }

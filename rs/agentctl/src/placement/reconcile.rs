@@ -8,7 +8,6 @@ use super::channel::{DeclaredOutput, ExportStatusReport, OutputKind, ReceiptStat
 use super::export::{JournalObject, JournalResult, Remaining};
 use super::policy::PlacementPolicy;
 use super::types::Secs;
-use std::collections::BTreeSet;
 
 /// A copy of the journal, by the `node_revision` its key carries.
 struct Copy {
@@ -252,27 +251,25 @@ fn judge_listing(operations: &[ExportStatusReport], declared: &[DeclaredOutput])
         }
         best.map(|(index, _)| index)
     });
-    let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
-    let mut objects = Vec::new();
+    // One object per output: operations run in journal order, so the latest one that holds an
+    // output off the node is the one named, and two partial windows never list it twice.
+    let mut objects: Vec<ReconObject> = Vec::new();
     for op in operations {
         for entry in &op.exported {
             if !entry.destination.off_node() {
                 continue;
             }
-            let key = (
-                entry.output_id.clone(),
-                entry.sha256.clone(),
-                entry.destination.label(),
-            );
-            if seen.insert(key) {
-                objects.push(ReconObject {
-                    output_id: entry.output_id.clone(),
-                    sha256: entry.sha256.clone(),
-                    destination: entry.destination.clone(),
-                    expires_at: entry.expires_at,
-                    operation_id: op.operation_id.clone(),
-                    confirmed: true,
-                });
+            let object = ReconObject {
+                output_id: entry.output_id.clone(),
+                sha256: entry.sha256.clone(),
+                destination: entry.destination.clone(),
+                expires_at: entry.expires_at,
+                operation_id: op.operation_id.clone(),
+                confirmed: true,
+            };
+            match objects.iter_mut().find(|o| o.output_id == entry.output_id) {
+                Some(held) => *held = object,
+                None => objects.push(object),
             }
         }
     }

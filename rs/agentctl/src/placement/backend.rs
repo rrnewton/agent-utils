@@ -287,8 +287,12 @@ pub(crate) type PlatformState = ReservationState;
 pub(crate) struct NodeObservation {
     /// The node-owned sections.
     pub(crate) sections: NodeSections,
-    /// The reaper acknowledged `begin`.
-    pub(crate) begun: bool,
+    /// When the reaper acknowledged `begin`, in the node's clock.
+    pub(crate) begun_at: Option<Secs>,
+    /// The hash chain over the contract files and the lease, as the reaper last wrote it.
+    pub(crate) chain_head: String,
+    /// The reaper's own state.
+    pub(crate) reaper: super::nodefiles::ReaperState,
     /// The incarnation was swept.
     pub(crate) swept: bool,
     /// The reaper executed a refusal.
@@ -297,7 +301,8 @@ pub(crate) struct NodeObservation {
     pub(crate) last_outcome: Option<String>,
     /// Reasons of requests the reaper moved to `inbox/rejected/`.
     pub(crate) rejected: Vec<String>,
-    /// The digest of the declaration and manifest the node last read.
+    /// The digest of the declaration and manifest as the files are NOW: hashed at the reading,
+    /// not the one the reaper stored at its last tick, so a change made since shows at once.
     pub(crate) contract_digest: String,
     /// The reaper's next fire, in the node clock.
     pub(crate) next_fire: Secs,

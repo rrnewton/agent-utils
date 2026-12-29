@@ -24,6 +24,7 @@ use super::nodefiles::{
 };
 use super::policy::PlacementPolicy;
 use super::reconcile::reconcile;
+use super::store::{FsStore, NodeStore};
 use super::types::{Reason, Refusal, Secs, Step};
 use std::collections::BTreeMap;
 use std::fs;
@@ -128,27 +129,59 @@ impl Checks {
 #[derive(Clone, Debug)]
 pub(crate) struct RowStore {
     dir: PathBuf,
+    /// Writes go through the same store the node's files do, so a row is forced to disk (file,
+    /// name, directory) before a write returns, and a failure is an error.
+    store: FsStore,
     /// Make every write fail, as a full or read-only disk would.
     pub(crate) fail_writes: bool,
     /// Let this many more writes succeed, then fail every one after.
     pub(crate) writes_left: std::cell::Cell<Option<u32>>,
 }
 
+/// Every row the store holds, and the files that are rows no longer: a row that does not parse
+/// is never dropped from the census without being named.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CensusRows {
+    /// The rows that parse, by incarnation.
+    pub(crate) rows: Vec<Row>,
+    /// The incarnations whose file does not parse, with why.
+    pub(crate) unreadable: Vec<(String, String)>,
+}
+
 impl RowStore {
-    /// Rows under `dir/rows`.
+    /// Rows under `dir/rows`, forced to disk on every write.
     pub(crate) fn new(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into().join("rows");
         Self {
-            dir: dir.into().join("rows"),
+            store: FsStore::new(&dir),
+            dir,
             fail_writes: false,
             writes_left: std::cell::Cell::new(None),
         }
+    }
+
+    /// The same store with the fsync calls off, recording the order instead: for the fake.
+    pub(crate) fn without_sync(mut self) -> Self {
+        self.store = self.store.without_sync();
+        self
+    }
+
+    /// The same store making its durability calls through `fsync`.
+    pub(crate) fn with_fsync(mut self, fsync: std::sync::Arc<dyn super::store::Fsync>) -> Self {
+        self.store = self.store.with_fsync(fsync);
+        self
+    }
+
+    /// What this store did to make its writes durable.
+    pub(crate) fn sync_log(&self) -> super::store::SyncLog {
+        self.store.sync_log()
     }
 
     fn path(&self, incarnation: &str) -> PathBuf {
         self.dir.join(format!("{incarnation}.json"))
     }
 
-    /// Write a row, read back.
+    /// Write a row, durably.
     pub(crate) fn write(&self, row: &Row) -> Result<(), String> {
         if self.fail_writes {
             return Err("the row store does not write".to_owned());
@@ -159,11 +192,8 @@ impl RowStore {
             }
             self.writes_left.set(Some(left - 1));
         }
-        fs::create_dir_all(&self.dir).map_err(|error| error.to_string())?;
-        let path = self.path(&row.incarnation);
-        let temp = path.with_extension("tmp");
-        fs::write(&temp, row.to_json()).map_err(|error| error.to_string())?;
-        fs::rename(&temp, &path).map_err(|error| error.to_string())
+        let mut store = self.store.clone();
+        store.write(&format!("{}.json", row.incarnation), &row.to_json())
     }
 
     /// Load a row, fail-closed.
@@ -171,16 +201,36 @@ impl RowStore {
         Row::from_json(&fs::read_to_string(self.path(incarnation)).ok()?).ok()
     }
 
-    /// Every row, by incarnation.
+    /// Every row, by incarnation, and the files that failed to parse.
+    pub(crate) fn census(&self) -> CensusRows {
+        let mut census = CensusRows::default();
+        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let name = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match fs::read_to_string(&path)
+                .map_err(|error| error.to_string())
+                .and_then(|text| Row::from_json(&text))
+            {
+                Ok(row) => census.rows.push(row),
+                Err(error) => census.unreadable.push((name, error)),
+            }
+        }
+        census
+            .rows
+            .sort_by(|a, b| a.incarnation.cmp(&b.incarnation));
+        census.unreadable.sort();
+        census
+    }
+
+    /// Every row that parses, by incarnation.
     pub(crate) fn all(&self) -> Vec<Row> {
-        let mut rows: Vec<Row> = fs::read_dir(&self.dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| Row::from_json(&fs::read_to_string(entry.path()).ok()?).ok())
-            .collect();
-        rows.sort_by(|a, b| a.incarnation.cmp(&b.incarnation));
-        rows
+        self.census().rows
     }
 }
 
@@ -292,7 +342,7 @@ impl<B: Backend> Placement<B> {
         Self {
             backend,
             policy,
-            rows: RowStore::new(dir),
+            rows: RowStore::new(dir).without_sync(),
             checks: Checks::all(),
             lives: BTreeMap::new(),
         }
@@ -640,6 +690,17 @@ impl<B: Backend> Placement<B> {
             return Err(self.refuse_held(&mut row, refusal));
         }
         let plan = Self::plan(request);
+        // The plan is the coordinator's to record, and it is recorded before an input is sent.
+        row.plans = plan
+            .inputs
+            .iter()
+            .map(|input| super::census::PlannedInput {
+                key: input.key.clone(),
+                kind: format!("{:?}", input.kind),
+                journaled: input.journaled,
+            })
+            .collect();
+        self.save(&row);
         let outcomes = self.deliver(&reservation, &plan);
         if outcomes.first() != Some(&InputOutcome::Landed) {
             // Not an unwind: the contract stands and the lease runs.
@@ -946,7 +1007,7 @@ impl<B: Backend> Placement<B> {
                         "the node refused the incarnation",
                     ));
                 }
-                if observation.begun {
+                if observation.begun_at.is_some() {
                     if observation.sections.teardown_phase != TeardownPhase::None {
                         return Err(Refusal::new(
                             step,
@@ -1175,13 +1236,21 @@ impl<B: Backend> Placement<B> {
                 }
                 // A stale revision is refused, never merged: its flags do not merge either.
                 let flags = NodeFlags {
-                    begun: observation.begun,
+                    begun_at: observation.begun_at,
+                    chain_head: observation.chain_head.clone(),
+                    reaper: Some(observation.reaper.clone()),
                     swept: observation.swept,
                     refused: observation.refused,
                     last_outcome: observation.last_outcome.clone(),
                 };
+                let node_now = observation.node_now;
                 match row.merge_node(observation.sections, now) {
-                    Ok(()) => row.merge_flags(flags),
+                    Ok(()) => {
+                        row.merge_flags(flags);
+                        // The offset between the two clocks is measured again at every accepted
+                        // reading, so a step in either is seen and not only the one at `ready`.
+                        row.machine.clock_offset = node_now - now;
+                    }
                     // The node's own lease names another incarnation: what answers is not
                     // this lane's directory.
                     Err(MergeRefused::ForeignLease { .. }) => row.tamper = true,
@@ -1224,6 +1293,10 @@ impl<B: Backend> Placement<B> {
                 let mut reading = reconcile(row, &[], &declared, now, &self.policy, true);
                 if reading.channel_holds == ChannelHolds::Unread {
                     reading.source = Some(ReconSource::DestinationUnreadable);
+                    // The copies could not even be listed, so nothing rules out that teardown
+                    // began and an export is in the journal. Only a row the node says it swept
+                    // or refused (nothing was ever exported) is exempt.
+                    reading.ask = reading.ask || !(row.swept || row.refused);
                 }
                 row.export_reconciliation = Some(settle(prior, reading));
                 return;
@@ -1260,6 +1333,18 @@ fn settle(prior: Option<Reconciliation>, next: Reconciliation) -> Reconciliation
             ..prior
         }
     } else {
-        next
+        // A later reading that read no copy either does not lose what the earlier one found:
+        // an ask raised for an unreadable copy stands until a readable one replaces it, and the
+        // newest unreadable copy ever seen stays named.
+        let both_unread = prior.journal_as_of.is_none() && next.journal_as_of.is_none();
+        Reconciliation {
+            ask: next.ask || (both_unread && prior.ask),
+            newer_unreadable: next.newer_unreadable.max(if both_unread {
+                prior.newer_unreadable
+            } else {
+                None
+            }),
+            ..next
+        }
     }
 }

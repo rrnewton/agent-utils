@@ -504,9 +504,19 @@ pub(crate) struct Row {
     pub(crate) export: ExportSection,
     /// Coordinator-owned: what the channel holds after the node vanished.
     pub(crate) export_reconciliation: Option<Reconciliation>,
-    /// Node-owned: the reaper acknowledged `begin`.
+    /// Node-owned: when the reaper acknowledged `begin`, in the node's clock.
     #[serde(default)]
-    pub(crate) begun: bool,
+    pub(crate) begun_at: Option<Secs>,
+    /// Node-owned: the hash chain over the contract files and the lease, as the reaper last
+    /// computed it.
+    #[serde(default)]
+    pub(crate) contract_chain_head: String,
+    /// Node-owned: the reaper's own state (armed, its period, its last and next fire).
+    #[serde(default)]
+    pub(crate) contract_reaper: Option<super::nodefiles::ReaperState>,
+    /// Coordinator-owned: the delivery plan, as written before any input was sent.
+    #[serde(default)]
+    pub(crate) plans: Vec<PlannedInput>,
     /// Node-owned: the incarnation was swept (terminal).
     #[serde(default)]
     pub(crate) swept: bool,
@@ -568,11 +578,26 @@ pub(crate) struct BoundFact {
     pub(crate) cgroup: String,
 }
 
+/// One input of the delivery plan, as the row records it before anything is sent.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PlannedInput {
+    /// The stable key the input is sent under.
+    pub(crate) key: String,
+    /// What it is.
+    pub(crate) kind: String,
+    /// Whether ingress journals it, so history can confirm it.
+    pub(crate) journaled: bool,
+}
+
 /// The node-written flags the coordinator keeps beside the sections.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct NodeFlags {
-    /// The reaper acknowledged `begin`.
-    pub(crate) begun: bool,
+    /// When the reaper acknowledged `begin`.
+    pub(crate) begun_at: Option<Secs>,
+    /// The hash chain over the contract files and the lease.
+    pub(crate) chain_head: String,
+    /// The reaper's own state.
+    pub(crate) reaper: Option<super::nodefiles::ReaperState>,
     /// The incarnation was swept.
     pub(crate) swept: bool,
     /// The reaper executed a refusal.
@@ -655,7 +680,10 @@ impl Row {
             observation: Observation::default(),
             recorded_at: now,
             tombstoned_at: None,
-            begun: false,
+            begun_at: None,
+            contract_chain_head: String::new(),
+            contract_reaper: None,
+            plans: Vec::new(),
             swept: false,
             refused: false,
             last_outcome: None,
@@ -849,7 +877,10 @@ impl Row {
 
     /// Keep the node-written flags that came with an accepted report.
     pub(crate) fn merge_flags(&mut self, flags: NodeFlags) {
-        self.begun |= flags.begun;
+        // The first acknowledgement stands: `begun_at` is when it happened, not when it was read.
+        self.begun_at = self.begun_at.or(flags.begun_at);
+        self.contract_chain_head = flags.chain_head;
+        self.contract_reaper = flags.reaper;
         self.swept |= flags.swept; // terminal on the node, so terminal here
         self.refused |= flags.refused;
         if flags.last_outcome.is_some() {

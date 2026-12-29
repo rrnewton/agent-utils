@@ -2,7 +2,7 @@
 //! node by a create-only credential after each window, so a coordinator that lost the node can
 //! still read what the channel holds. Each test is named for what it proves.
 
-use super::super::export::{HarvestAuth, JournalObject, JournalResult, JournalSink, PutOutcome};
+use super::super::export::{HarvestAuth, JournalObject, JournalResult, PutOutcome};
 use super::super::nodefiles::{save, HarvestCredential, HARVEST_CREDENTIAL};
 use super::*;
 

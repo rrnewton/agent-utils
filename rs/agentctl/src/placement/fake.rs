@@ -899,12 +899,17 @@ impl Backend for FakeBackend {
             .collect();
         Ok(NodeObservation {
             sections,
-            begun: row.begun_at.is_some(),
+            begun_at: row.begun_at,
+            chain_head: row.chain_head.clone(),
+            reaper: row.reaper.clone(),
             swept: row.swept,
             refused: row.refused,
             last_outcome: row.last_outcome.clone(),
             rejected,
-            contract_digest: row.contract_digest.clone(),
+            contract_digest: super::nodefiles::digest(&[
+                store.read(DECLARATION),
+                store.read(MANIFEST),
+            ]),
             next_fire: row.reaper.next_fire,
             node_now: self.node_clock.now(),
         })
