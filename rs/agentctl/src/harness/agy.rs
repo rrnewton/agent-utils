@@ -22,6 +22,7 @@
 use std::path::{Path, PathBuf};
 
 use super::{FollowupPolicy, HarnessAdapter, ScreenMarkers};
+use crate::submission::{composer_from, is_rule, join_rows, ComposerView};
 
 /// Antigravity CLI.
 pub struct Agy;
@@ -32,13 +33,19 @@ pub const TRUST_QUESTION: &str = "Do you trust the contents of this project?";
 pub const TRUST_ACCEPT: &str = "Yes, I trust this folder";
 
 static MARKERS: ScreenMarkers = ScreenMarkers {
-    queue_hints: &[],
+    // Shared with Claude Code; agy-specific queued rows (`▸ ... (alt+m to send immediately)`)
+    // are checked only when `is_agy_screen` confirms an agy composer.
+    queue_hints: &["Press up to edit queued messages"],
     approval: &["do you trust the contents of this project"],
     reply_bullets: &[],
     user_turn_glyphs: &['>'],
     tool_output_glyphs: &['⎿'],
     running_glyphs: &[],
-    composer_placeholders: &["Auto mode: edits & safe commands auto-approved"],
+    composer_placeholders: &[
+        "Auto mode: edits & safe commands auto-approved",
+        "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+        "Press up to edit queued messages",
+    ],
 };
 
 impl HarnessAdapter for Agy {
@@ -102,6 +109,14 @@ impl HarnessAdapter for Agy {
         trust_arguments(cwd, argv)
     }
 
+    fn verified_submission(&self) -> bool {
+        true
+    }
+
+    fn composer_view(&self, rows: &[(Vec<char>, Vec<char>)]) -> Option<ComposerView> {
+        view_framed(rows)
+    }
+
     fn trust_prompt(&self, screen: &str) -> bool {
         screen.contains(TRUST_QUESTION) && screen.contains(TRUST_ACCEPT)
     }
@@ -114,7 +129,11 @@ impl HarnessAdapter for Agy {
     }
 
     fn followup_policy(&self) -> FollowupPolicy {
-        FollowupPolicy::OptIn
+        FollowupPolicy::Always
+    }
+
+    fn followup_tui(&self) -> Option<&'static dyn crate::harness_tui::HarnessTui> {
+        crate::harness_tui::followup_tui(Some("agy"))
     }
 
     fn held_sessions(&self, held: &[PathBuf]) -> Vec<String> {
@@ -171,9 +190,104 @@ fn trust_arguments(cwd: &Path, argv: &[String]) -> Vec<String> {
     vec!["--settings".to_owned(), settings.to_string()]
 }
 
+/// Parse agy's composer between two horizontal rules (`───`), opening with `>`.
+fn view_framed(rows: &[(Vec<char>, Vec<char>)]) -> Option<ComposerView> {
+    let bottom = rows.iter().rposition(|(plain, _)| is_rule(plain))?;
+    let top = rows[..bottom]
+        .iter()
+        .rposition(|(plain, _)| is_rule(plain))?;
+    let body = &rows[top + 1..bottom];
+    let first = body.first()?;
+    let offset = first.0.iter().take_while(|c| c.is_whitespace()).count();
+    if first.0.get(offset) != Some(&'>') {
+        return None;
+    }
+    let (composer, composer_solid) = composer_from(body, offset + 1);
+    Some(ComposerView {
+        transcript: join_rows(&rows[..top]),
+        composer,
+        composer_solid,
+        footer: join_rows(&rows[bottom + 1..]),
+    })
+}
+
+/// Whether `view` (from `composer_view("agy", screen)`) shows a running agy turn in its footer
+/// (strictly below the composer's bottom rule, never in transcript text).
+#[must_use]
+pub fn footer_running(view: &ComposerView) -> bool {
+    view.footer.lines().any(|line| {
+        running_footer(line)
+            || background_tasks(line)
+            || line.contains("Press up to edit queued messages")
+    })
+}
+
+/// Contiguous mid-turn queued-message rows (`▸ <text> (alt+m to send immediately)`) sitting
+/// directly above the top composer rule in `view.transcript` (never earlier quoted transcript).
+/// Only recognized when the footer also indicates a running/queued turn (`footer_running(view)`),
+/// so a quoted queue row at the end of an otherwise idle transcript cannot trigger running/queued
+/// detection or an urgent Escape.
+#[must_use]
+pub fn trailing_queued_rows(view: &ComposerView) -> Vec<String> {
+    if !footer_running(view) {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for line in view.transcript.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !found.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if queued_row(trimmed) {
+            let body = trimmed
+                .trim_start_matches('▸')
+                .trim()
+                .strip_suffix("(alt+m to send immediately)")
+                .unwrap_or(trimmed)
+                .trim();
+            found.push(body.to_owned());
+        } else {
+            break;
+        }
+    }
+    found.reverse();
+    found
+}
+
+/// Whether `line` is agy's mid-turn queued-message row (`▸ <text> (alt+m to send immediately)`).
+#[must_use]
+pub fn queued_row(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('▸') && trimmed.contains("(alt+m to send immediately)")
+}
+
+/// Whether `line` is agy's running-turn footer (`esc to cancel` at the start of the footer
+/// row, never a modal dialog's `Enter to select · Esc to cancel` or `Enter to confirm`).
+#[must_use]
+pub fn running_footer(line: &str) -> bool {
+    let trimmed = line.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("enter to select")
+        || lower.contains("enter to confirm")
+        || lower.contains("to navigate")
+        || lower.contains("tab to amend")
+    {
+        return false;
+    }
+    trimmed.starts_with("esc to cancel")
+        && trimmed["esc to cancel".len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || c == '·')
+}
+
 /// Whether the live footer (the last non-empty row) counts background tasks, as in
 /// `auto · Gemini 4 Neon · high · 1 task(s) · /tasks`.
-fn background_tasks(screen: &str) -> bool {
+#[must_use]
+pub fn background_tasks(screen: &str) -> bool {
     let Some(footer) = screen.lines().rev().find(|line| !line.trim().is_empty()) else {
         return false;
     };

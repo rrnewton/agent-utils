@@ -458,6 +458,7 @@ mod tests {
             "Press up to edit queued messages",
             "Type your message",
             "Auto mode: edits & safe commands auto-approved",
+            "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
         ];
         expected.sort_unstable();
         assert_eq!(placeholders, expected);

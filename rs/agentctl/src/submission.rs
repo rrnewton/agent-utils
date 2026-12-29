@@ -668,6 +668,19 @@ pub fn composer_view(harness: &str, screen: &str) -> Option<ComposerView> {
 /// or not a turn runs. A screen whose last row with text is that hint, and which shows no marker,
 /// gives `None`.
 pub(crate) fn running_turn(screen: &str) -> Option<bool> {
+    running_turn_for(None, screen)
+}
+
+/// Harness-aware running-turn check: `agy` footer/queue rules apply ONLY when `harness` is
+/// explicitly `Some("agy")`, never inferred on another harness's screen.
+pub(crate) fn running_turn_for(harness: Option<&str>, screen: &str) -> Option<bool> {
+    if harness == Some("agy") {
+        let agy_view = composer_view("agy", screen);
+        return Some(agy_view.as_ref().is_some_and(|view| {
+            crate::harness::agy::footer_running(view)
+                || !crate::harness::agy::trailing_queued_rows(view).is_empty()
+        }));
+    }
     let rows = render_screen(screen);
     let Some(last) = rows
         .iter()
@@ -707,8 +720,23 @@ fn queue_marker(screen: &str) -> Option<&'static str> {
 }
 
 /// Whether the `rows` rows that end at the last row with text show a queued-message marker, and
-/// whether they show any marker of a running turn.
-fn markers_within(screen: &str, rows: usize) -> (bool, bool) {
+/// whether they show any marker of a running turn, scoped to `harness`.
+fn markers_within_for(harness: Option<&str>, screen: &str, rows: usize) -> (bool, bool) {
+    if harness == Some("agy") {
+        let agy_view = composer_view("agy", screen);
+        let agy_queued = agy_view.as_ref().is_some_and(|view| {
+            !crate::harness::agy::trailing_queued_rows(view).is_empty()
+                || view
+                    .footer
+                    .lines()
+                    .any(|line| line.contains("Press up to edit queued messages"))
+        });
+        let agy_running = agy_queued
+            || agy_view
+                .as_ref()
+                .is_some_and(crate::harness::agy::footer_running);
+        return (agy_queued, agy_running);
+    }
     let rendered = render_screen(screen);
     let Some(last) = rendered
         .iter()
@@ -732,6 +760,7 @@ fn markers_within(screen: &str, rows: usize) -> (bool, bool) {
 /// showed for this prompt, the most copies of it above the composer.
 #[derive(Clone, Debug, Default)]
 struct ShownBefore {
+    harness: Option<String>,
     queue_marker: bool,
     running_turn: bool,
     /// The prompt without its blanks.
@@ -777,9 +806,14 @@ impl ShownBefore {
     /// shows stands for this prompt, unless the prompt's own text holds that label.
     fn note(&mut self, screen: &str, view: Option<&ComposerView>) {
         let composer_rows = view.map_or(0, |view| view.composer.lines().count());
-        let (queued, running) = markers_within(screen, RUNNING_TURN_ROWS + composer_rows);
+        let (queued, running) = markers_within_for(
+            self.harness.as_deref(),
+            screen,
+            RUNNING_TURN_ROWS + composer_rows,
+        );
         self.queue_marker |= queued || queue_marker(screen).is_some();
-        self.running_turn |= running || running_turn(screen) == Some(true);
+        self.running_turn |=
+            running || running_turn_for(self.harness.as_deref(), screen) == Some(true);
         let Some(view) = view else {
             return;
         };
@@ -1196,7 +1230,8 @@ fn printed(after: &ComposerView, after_screen: &str, shown: &ShownBefore) -> Opt
             return Some(format!("agent queue marker appeared ({marker:?})"));
         }
     }
-    if !shown.running_turn && running_turn(after_screen) == Some(true) {
+    if !shown.running_turn && running_turn_for(shown.harness.as_deref(), after_screen) == Some(true)
+    {
         return Some("agent started reporting an active turn".to_owned());
     }
     None
@@ -2001,7 +2036,7 @@ fn submit_verified_typed(
             // one typed character makes it foreign again.
             if !query_replies_cleared
                 && !runtime.stranded_retry()
-                && running_turn(&screen) == Some(false)
+                && running_turn_for(Some(harness), &screen) == Some(false)
                 && crate::harness::agentterm::only_query_replies(before.composer_solid.trim())
             {
                 query_replies_cleared = true;
@@ -2021,7 +2056,7 @@ fn submit_verified_typed(
                 });
                 if opt_in
                     && runtime.followup_key().is_none()
-                    && running_turn(&screen) != Some(false)
+                    && running_turn_for(Some(harness), &screen) != Some(false)
                 {
                     return refuse(format!(
                         "pane {pane_id}: {evidence}; it started a turn, so this prompt waits for \
@@ -2149,7 +2184,8 @@ fn submit_verified_typed(
         queue_marker: queue_marker(&screen).is_some(),
         // A screen that cannot tell, such as one that shows the paste hint in place of the status
         // row, may be hiding a running turn.
-        running_turn: running_turn(&screen) != Some(false),
+        harness: Some(harness.to_owned()),
+        running_turn: running_turn_for(Some(harness), &screen) != Some(false),
         ..ShownBefore::new(text)
     };
     // Whether a turn was already running before this paste: on such a pane the
