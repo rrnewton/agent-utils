@@ -77,13 +77,62 @@ class FinishDryRunTests(unittest.TestCase):
             "origin", authority.sha256, "refs/remotes/origin/main", head,
         )
         git(self.slot, "push", "origin", "HEAD:refs/heads/published")
-        self.assertEqual(finish_dry_run._unpublished(vcs, checkout, self.slot), [])
+        self.assertEqual(finish_dry_run._unpublished(vcs, checkout, self.slot, self.slot, private_common=True), [])
         git(remote, "update-ref", "-d", "refs/heads/published")
         before = git(self.slot, "show-ref")
         self.assertIn("refs/remotes/origin/published", before)
-        self.assertEqual(finish_dry_run._unpublished(vcs, checkout, self.slot),
+        self.assertEqual(finish_dry_run._unpublished(vcs, checkout, self.slot, self.slot, private_common=True),
                          [("unpublished commit", f"{self.slot}: {head}")])
         self.assertEqual(git(self.slot, "show-ref"), before)
+
+    def test_private_store_includes_side_ref_and_detached_worktree(self):
+        remote = self.base / "remote.git"
+        remote.mkdir()
+        git(remote, "init", "--bare")
+        (self.slot / "source").write_text("base\n")
+        git(self.slot, "add", ".")
+        git(self.slot, "commit", "-m", "base")
+        git(self.slot, "remote", "add", "origin", str(remote))
+        git(self.slot, "push", "origin", "main")
+        start = git(self.slot, "rev-parse", "HEAD")
+        git(self.slot, "switch", "-c", "backup")
+        (self.slot / "source").write_text("side branch\n")
+        git(self.slot, "commit", "-am", "side")
+        side = git(self.slot, "rev-parse", "HEAD")
+        git(self.slot, "switch", "main")
+        nested = self.slot / "detached"
+        git(self.slot, "worktree", "add", "--detach", str(nested), start)
+        (nested / "source").write_text("detached worktree\n")
+        git(nested, "commit", "-am", "detached")
+        detached = git(nested, "rev-parse", "HEAD")
+        vcs = cli._GitVcs()
+        authority = vcs.remote_authority(self.slot, "origin")
+        checkout = cli.Checkout(
+            "checkout", str(self.slot), str(self.slot), "main", start,
+            "origin", authority.sha256, "refs/remotes/origin/main", start,
+        )
+        self.assertCountEqual(
+            finish_dry_run._unpublished(vcs, checkout, self.slot, self.slot, private_common=True),
+            [("unpublished commit", f"{self.slot}: {commit}") for commit in (side, detached)],
+        )
+        self.assertEqual(
+            finish_dry_run._unpublished(vcs, checkout, self.slot, self.slot, private_common=False), [],
+        )
+
+    def test_empty_podman_view_does_not_clear_unknown_store_coverage(self):
+        record = SimpleNamespace(slot="slot", checkouts=())
+        with (
+            patch.object(cli, "_record_slot_directory", return_value=self.slot),
+            patch.object(cli, "_read_self_mount_entries", return_value=()),
+            patch.object(cli, "_capture_process_path_census", return_value=SimpleNamespace(matches=())),
+            patch.object(finish_dry_run, "_container_holders", return_value=[]),
+            patch.object(cli, "_assert_record_paths"),
+            patch.object(cli, "_assert_slot_contents"),
+        ):
+            findings = finish_dry_run.inspect_slot(SimpleNamespace(), record)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0][0], "inspection incomplete")
+        self.assertIn("no complete storage authority", findings[0][1])
 
     def test_mounted_image_and_running_program_block_inspection(self):
         image_mount = self.slot / "image"

@@ -94,7 +94,41 @@ def _checkout_files(vcs: cli._GitVcs, checkout: Path, root: Path) -> list[tuple[
     return findings
 
 
-def _unpublished(vcs: cli._GitVcs, checkout: cli.Checkout, path: Path) -> list[tuple[str, str]]:
+def _private_ref_roots(vcs: cli._GitVcs, path: Path, root: Path) -> list[str]:
+    """Collect all local commit roots when the Git object store would be lost."""
+    refs = _git(vcs, path, "for-each-ref", "--format=%(refname)").splitlines()
+    peeled = _git(
+        vcs, path, "cat-file", "--batch-check=%(objectname) %(objecttype)",
+        input_text="".join(f"{ref}^{{commit}}\n" for ref in refs),
+    ).splitlines()
+    if len(peeled) != len(refs):
+        raise cli.Refusal("the local ref inventory is incomplete")
+    commits = set()
+    for ref, result in zip(refs, peeled, strict=True):
+        sha, _, kind = result.partition(" ")
+        if kind != "commit" or cli.SHA_RE.fullmatch(sha) is None:
+            raise cli.Refusal(f"local ref {ref} could not be accounted for as a commit")
+        commits.add(sha)
+    worktrees = _git(vcs, path, "worktree", "list", "--porcelain", "-z")
+    for item in filter(None, worktrees.split("\0\0")):
+        fields = item.split("\0")
+        if not fields[0].startswith("worktree "):
+            raise cli.Refusal("Git returned an incomplete worktree inventory")
+        worktree = Path(fields[0].removeprefix("worktree "))
+        if not worktree.is_absolute() or not worktree.is_relative_to(root):
+            raise cli.Refusal(f"an external worktree depends on this Git storage: {worktree}")
+        if "bare" in fields:
+            continue
+        heads = [line.removeprefix("HEAD ") for line in fields if line.startswith("HEAD ")]
+        if len(heads) != 1 or cli.SHA_RE.fullmatch(heads[0]) is None:
+            raise cli.Refusal(f"no complete Git head evidence for worktree {worktree}")
+        commits.add(heads[0])
+    return sorted(commits)
+
+
+def _unpublished(
+    vcs: cli._GitVcs, checkout: cli.Checkout, path: Path, root: Path, *, private_common: bool
+) -> list[tuple[str, str]]:
     if _git(vcs, path, "rev-parse", "--is-shallow-repository").strip() != "false":
         raise cli.Refusal("cannot establish publication from a shallow checkout")
     authority = vcs.remote_authority(path, checkout.remote, env_overrides=READ_ONLY_GIT)
@@ -116,12 +150,15 @@ def _unpublished(vcs: cli._GitVcs, checkout: cli.Checkout, path: Path) -> list[t
         input_text="".join(f"{tip}\n" for tip in tips),
     )
     known = {line.removesuffix(" commit") for line in objects.splitlines() if line.endswith(" commit")}
-    head = _git(vcs, path, "rev-parse", "--verify", "HEAD").strip()
-    recorded = _git(vcs, path, "rev-parse", "--verify", f"refs/heads/{checkout.branch}").strip()
+    if private_common:
+        roots = _private_ref_roots(vcs, path, root)
+    else:
+        head = _git(vcs, path, "rev-parse", "--verify", "HEAD").strip()
+        recorded = _git(vcs, path, "rev-parse", "--verify", f"refs/heads/{checkout.branch}").strip()
+        roots = [head, recorded, f"^{checkout.start_point}"]
     commits = _git(
         vcs, path, "rev-list", "--stdin",
-        input_text="".join(f"{ref}\n" for ref in [head, recorded, f"^{checkout.start_point}",
-                                                  *(f"^{tip}" for tip in sorted(known))]),
+        input_text="".join(f"{ref}\n" for ref in [*roots, *(f"^{tip}" for tip in sorted(known))]),
     )
     label = "unverified commit" if known != set(tips) else "unpublished commit"
     return [(label, f"{path}: {commit}") for commit in commits.splitlines()]
@@ -207,6 +244,11 @@ def inspect_slot(config: cli.Config, record: cli.ActiveRecord) -> list[tuple[str
     except (cli.Refusal, OSError) as exc:
         return [("inspection incomplete", f"mount table: {exc}")]
     check("containers", lambda: _container_holders(root))
+    findings.append((
+        "inspection incomplete",
+        "container coverage is limited to the invoking user's Podman store; "
+        "no complete storage authority is configured for this slot",
+    ))
 
     def process_findings() -> list[tuple[str, str]]:
         budget = cli._ReadOnlyCommandBudget.start(
@@ -236,6 +278,7 @@ def inspect_slot(config: cli.Config, record: cli.ActiveRecord) -> list[tuple[str
         cli._stored_path(config, checkout.path, "checkout path"): checkout
         for checkout in record.checkouts
     }
+    private_remotes: dict[Path, str] = {}
     for path, checkout in registered.items():
         if checkout.vcs != "git":
             findings.append(("inspection incomplete", f"{path}: Git checkout required"))
@@ -243,11 +286,19 @@ def inspect_slot(config: cli.Config, record: cli.ActiveRecord) -> list[tuple[str
         try:
             _, repository = cli._stored_repository_path(config, checkout.repository)
             vcs.verify_existing_worktree(repository, path)
+            common = vcs.common_directory(path).resolve(strict=True)
         except (cli.Refusal, cli.StateError, OSError) as exc:
             findings.append(("inspection incomplete", f"{path}: {exc}"))
             continue
         check(str(path), lambda: _checkout_files(vcs, path, root))
-        check(f"{path} publication", lambda: _unpublished(vcs, checkout, path))
+        private_common = common.is_relative_to(root)
+        if not private_common:
+            check(f"{path} publication", lambda: _unpublished(vcs, checkout, path, root, private_common=False))
+        elif common not in private_remotes:
+            private_remotes[common] = checkout.remote_url_sha256
+            check(f"{path} publication", lambda: _unpublished(vcs, checkout, path, root, private_common=True))
+        elif private_remotes[common] != checkout.remote_url_sha256:
+            findings.append(("inspection incomplete", f"{common}: conflicting registered remote authorities"))
         check(f"{path} worktree registrations", lambda: [
             ("inspection incomplete", f"nested worktree {other} needs inspection")
             for other in vcs.listed_worktrees(repository)

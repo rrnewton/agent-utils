@@ -12,7 +12,8 @@ the change that earns it, with every version copy (manifests, runtime constants,
 - `finish SLOT --dry-run` reports one slot's observed loss and use blockers
   without recording a handoff. The check includes unpublished commits,
   changed and ignored files, active processes, mounts and stopped Podman
-  containers. Run it on the host. An incomplete check reports NO.
+  containers. Run it on the host. An incomplete check reports NO, including
+  when the local Podman inventory cannot establish complete store coverage.
 
 ## [0.29.0] - 2026-12-28
 
