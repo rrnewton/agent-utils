@@ -20,7 +20,50 @@ use super::store::NodeStore;
 use super::types::{Reason, Secs};
 use serde::{Deserialize, Serialize};
 
-/// Everything one tick needs.
+/// What the caller of a tick provides: the node's own facilities. The policy is not among them.
+/// The reaper runs on the one pinned in the contract, so a policy changed on the coordinator's
+/// side after establish never moves a margin the lane was promised.
+pub(crate) struct TickEnv<'a> {
+    /// The node's contract files.
+    pub(crate) store: &'a mut dyn NodeStore,
+    /// The node's processes and lane roots.
+    pub(crate) host: &'a mut dyn NodeHost,
+    /// The outputs channel, reached with the node credential.
+    pub(crate) channel: &'a mut dyn OutputsChannel,
+    /// The off-node journal destination, reached with the create-only harvest credential.
+    pub(crate) journal: &'a mut dyn JournalSink,
+    /// The node clock, read at the start of the tick.
+    pub(crate) now: Secs,
+    /// The node clock itself, read again whenever work has taken time.
+    pub(crate) clock: &'a dyn Clock,
+    /// A monotonic clock.
+    pub(crate) mono: &'a dyn Clock,
+    /// The incarnation this reaper serves (`--incarnation ID`).
+    pub(crate) incarnation: &'a str,
+    /// The period of the node's timer, from its unit. A fire that cannot read the contract (the
+    /// lock is busy, the files are unreadable) has no pinned policy, and this is all it knows of
+    /// when to come back.
+    pub(crate) timer_period: Secs,
+}
+
+impl<'a> TickEnv<'a> {
+    /// The tick's working context over the policy pinned in the contract.
+    fn with_policy<'b>(&'b mut self, policy: &'b PlacementPolicy) -> TickCtx<'b> {
+        TickCtx {
+            store: &mut *self.store,
+            host: &mut *self.host,
+            channel: &mut *self.channel,
+            journal: &mut *self.journal,
+            now: self.now,
+            clock: self.clock,
+            mono: self.mono,
+            incarnation: self.incarnation,
+            policy,
+        }
+    }
+}
+
+/// Everything one tick needs, once the contract is read.
 pub(crate) struct TickCtx<'a> {
     /// The node's contract files.
     pub(crate) store: &'a mut dyn NodeStore,
@@ -39,7 +82,7 @@ pub(crate) struct TickCtx<'a> {
     /// The incarnation this reaper serves (`--incarnation ID`); a contract for another one is
     /// never acted on.
     pub(crate) incarnation: &'a str,
-    /// The policy.
+    /// The policy pinned in the contract's declaration at establish.
     pub(crate) policy: &'a PlacementPolicy,
 }
 
@@ -156,52 +199,89 @@ pub(crate) const TICK_HOLDER: &str = "reaper-tick";
 
 /// Run one fire of the reaper. A tick is single-flight: it holds the incarnation lock for its
 /// whole run, and a fire that finds the lock held does nothing but ask to fire again.
-pub(crate) fn tick(ctx: &mut TickCtx<'_>) -> TickReport {
-    if !ctx.store.try_lock(TICK_HOLDER) {
+pub(crate) fn tick(env: &mut TickEnv<'_>) -> TickReport {
+    if !env.store.try_lock(TICK_HOLDER) {
         return TickReport {
-            next_fire: ctx.now + ctx.policy.poll_interval,
-            idle_until: ctx.now,
+            next_fire: env.now + env.timer_period,
+            idle_until: env.now,
             actions: vec![Action::LockBusy],
             blocked: None,
         };
     }
-    let report = tick_locked(ctx);
-    ctx.store.unlock(TICK_HOLDER);
+    let report = tick_locked(env);
+    env.store.unlock(TICK_HOLDER);
     report
 }
 
-fn tick_locked(ctx: &mut TickCtx<'_>) -> TickReport {
+fn tick_locked(env: &mut TickEnv<'_>) -> TickReport {
     let mut report = TickReport::default();
-    let now = ctx.now;
-    let policy = ctx.policy;
-    let (Some(mut row), Some(declaration), Some(manifest)) = (
-        load::<NodeRow>(ctx.store, ROW),
-        load::<Declaration>(ctx.store, DECLARATION),
-        load::<Manifest>(ctx.store, MANIFEST),
+    let now = env.now;
+    let (Some(row), Some(declaration), Some(manifest)) = (
+        load::<NodeRow>(env.store, ROW),
+        load::<Declaration>(env.store, DECLARATION),
+        load::<Manifest>(env.store, MANIFEST),
     ) else {
         // Fail closed: a contract the reaper cannot read is never acted on. If the row is there,
         // record what the files hash to, so the coordinator's anchor shows the difference.
-        if let Some(mut row) = load::<NodeRow>(ctx.store, ROW) {
-            row.contract_digest = digest(&[ctx.store.read(DECLARATION), ctx.store.read(MANIFEST)]);
+        if let Some(mut row) = load::<NodeRow>(env.store, ROW) {
+            row.contract_digest = digest(&[env.store.read(DECLARATION), env.store.read(MANIFEST)]);
             row.last_outcome = Some("contract_unreadable".to_owned());
             row.sections.observation.node_revision += 1;
             row.sections.observation.node_reported_at = now;
-            let _ = save(ctx.store, ROW, &row);
+            let _ = save(env.store, ROW, &row);
         }
-        report.next_fire = now + policy.poll_interval;
+        report.next_fire = now + env.timer_period;
         report.idle_until = report.next_fire;
         return report;
     };
-    let Some(mut lease) = load::<Lease>(ctx.store, LEASE).or(row.sections.lease) else {
-        report.next_fire = now + policy.poll_interval;
-        return report;
-    };
+    let mut ctx = env.with_policy(&declaration.policy);
+    run_tick(&mut ctx, row, &declaration, &manifest)
+}
+
+/// One fire over a readable contract, on the policy that contract pins.
+fn run_tick(
+    ctx: &mut TickCtx<'_>,
+    mut row: NodeRow,
+    declaration: &Declaration,
+    manifest: &Manifest,
+) -> TickReport {
+    let mut report = TickReport::default();
+    let now = ctx.now;
+    let policy = ctx.policy;
     let foreign = declaration.incarnation != ctx.incarnation
         || load::<Credential>(ctx.store, NODE_CREDENTIAL)
             .is_some_and(|c| c.incarnation != ctx.incarnation);
     if foreign {
         row.last_outcome = Some("foreign_incarnation".to_owned());
         row.sections.observation.node_revision += 1;
+        let _ = save(ctx.store, ROW, &row);
+        report.next_fire = now + policy.poll_interval.max(1);
+        report.idle_until = report.next_fire;
+        return report;
+    }
+    // Fail closed on a pinned policy whose own numbers are inconsistent: it is never acted on,
+    // and the row says why.
+    if let Err(detail) = policy.validate_numbers() {
+        row.last_outcome = Some(format!("policy_invalid: {detail}"));
+        row.contract_digest = digest(&[ctx.store.read(DECLARATION), ctx.store.read(MANIFEST)]);
+        row.sections.observation.node_revision += 1;
+        row.sections.observation.node_reported_at = now;
+        let _ = save(ctx.store, ROW, &row);
+        report.next_fire = now + policy.poll_interval.max(1);
+        report.idle_until = report.next_fire;
+        return report;
+    }
+    let Some(mut lease) = load::<Lease>(ctx.store, LEASE).or_else(|| row.sections.lease.clone())
+    else {
+        report.next_fire = now + policy.poll_interval;
+        return report;
+    };
+    // A lease that times another incarnation (left in the directory, or planted) never starts a
+    // teardown of this one.
+    if lease.incarnation != ctx.incarnation {
+        row.last_outcome = Some("foreign_lease".to_owned());
+        row.sections.observation.node_revision += 1;
+        row.sections.observation.node_reported_at = now;
         let _ = save(ctx.store, ROW, &row);
         report.next_fire = now + policy.poll_interval;
         report.idle_until = report.next_fire;
@@ -238,19 +318,19 @@ fn tick_locked(ctx: &mut TickCtx<'_>) -> TickReport {
         }
     }
     read_allocations(ctx, &mut row);
-    if drive(ctx, &mut row, &declaration, &manifest, &lease, &mut report).is_err() {
+    if drive(ctx, &mut row, declaration, manifest, &lease, &mut report).is_err() {
         return write_failed(ctx, report);
     }
     // The harvest runs after everything the tick did, and before step (6).
     if row.sections.export.harvest.covers.is_some()
-        && export::harvest(ctx, &mut row, &declaration, &mut report).is_err()
+        && export::harvest(ctx, &mut row, declaration, &mut report).is_err()
     {
         return write_failed(ctx, report);
     }
     // Step (6): the label that waits for the horizon, then the row and lease.
     export::mark_stranded(&mut row, ctx.clock.now().max(now), &lease, &mut report);
 
-    row.sections.lease = Some(lease);
+    row.sections.lease = Some(lease.clone());
     row.chain_head = chain_head(ctx.store, &lease);
     row.contract_digest = digest(&[ctx.store.read(DECLARATION), ctx.store.read(MANIFEST)]);
     let end = ctx.clock.now().max(now);

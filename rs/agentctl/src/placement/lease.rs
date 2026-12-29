@@ -149,8 +149,11 @@ impl Timeline {
 }
 
 /// One lease revision, as written to the node.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Lease {
+    /// The incarnation this lease times. A lease file that names another one (left behind by an
+    /// earlier incarnation on the same directory, or planted) is never what a teardown runs on.
+    pub(crate) incarnation: String,
     /// `O`.
     pub(crate) ours: Secs,
     /// `G`.
@@ -178,11 +181,13 @@ impl Lease {
         now: Secs,
         policy: &PlacementPolicy,
         expiry: &Expiry,
+        incarnation: &str,
     ) -> Result<Self, Reason> {
         let guaranteed_until = expiry.guarantee(policy)?;
         let ours = now + policy.lane_lease;
         let margin = Margin::from_policy(policy);
         let lease = Self {
+            incarnation: incarnation.to_owned(),
             ours,
             guaranteed_until,
             not_later_than: expiry.not_later_than,
@@ -241,7 +246,7 @@ impl Lease {
             ours: new_ours,
             effective,
             revision: self.revision + 1,
-            ..*self
+            ..self.clone()
         })
     }
 
@@ -252,7 +257,7 @@ impl Lease {
             guaranteed_until: self.guaranteed_until + offset,
             not_later_than: self.not_later_than.map(|c| c + offset),
             effective: self.effective + offset,
-            ..*self
+            ..self.clone()
         }
     }
 
@@ -274,7 +279,7 @@ impl Lease {
             effective: effective.min(self.effective),
             revision: self.revision + 1,
             margin,
-            ..*self
+            ..self.clone()
         })
     }
 }
@@ -282,6 +287,13 @@ impl Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The incarnation these tests grant for.
+    const INC: &str = "inc-lease";
+
+    fn grant(now: Secs, policy: &PlacementPolicy, expiry: &Expiry) -> Result<Lease, Reason> {
+        Lease::grant(now, policy, expiry, INC)
+    }
 
     const HOUR: Secs = 3600;
     const MIN: Secs = 60;
@@ -301,7 +313,7 @@ mod tests {
         let policy = PlacementPolicy::proposal();
         assert_eq!(policy.margin(), 46 * MIN);
         let granted_at = 9 * HOUR; // 09:00 on day one, as seconds since midnight
-        let lease = Lease::grant(granted_at, &policy, &guaranteed(granted_at + 24 * HOUR)).unwrap();
+        let lease = grant(granted_at, &policy, &guaranteed(granted_at + 24 * HOUR)).unwrap();
         let day = 24 * HOUR;
         assert_eq!(lease.horizon(), 9 * HOUR + day);
         assert_eq!(
@@ -336,7 +348,7 @@ mod tests {
                 let mut p = policy.clone();
                 p.lane_lease = ours_hours * HOUR;
                 let g = now + guarantee_hours * HOUR;
-                match Lease::grant(now, &p, &guaranteed(g)) {
+                match grant(now, &p, &guaranteed(g)) {
                     Ok(lease) => {
                         granted += 1;
                         let horizon = (now + p.lane_lease).min(g);
@@ -374,9 +386,9 @@ mod tests {
         let policy = PlacementPolicy::proposal();
         let now = 500;
         let need = policy.margin() + policy.min_useful;
-        assert!(Lease::grant(now, &policy, &guaranteed(now + need)).is_ok());
+        assert!(grant(now, &policy, &guaranteed(now + need)).is_ok());
         assert_eq!(
-            Lease::grant(now, &policy, &guaranteed(now + need - 1)).unwrap_err(),
+            grant(now, &policy, &guaranteed(now + need - 1)).unwrap_err(),
             Reason::LeaseTooShort
         );
     }
@@ -391,7 +403,7 @@ mod tests {
             not_later_than: None,
         };
         assert_eq!(
-            Lease::grant(now, &policy, &unreported).unwrap_err(),
+            grant(now, &policy, &unreported).unwrap_err(),
             Reason::PlatformExpiryUnreported
         );
         let ceiling_only = Expiry {
@@ -400,12 +412,12 @@ mod tests {
             not_later_than: Some(48 * HOUR),
         };
         assert_eq!(
-            Lease::grant(now, &policy, &ceiling_only).unwrap_err(),
+            grant(now, &policy, &ceiling_only).unwrap_err(),
             Reason::PlatformExpiryNotGuaranteed
         );
         let mut allowed = policy.clone();
         allowed.haircut = Some(6 * HOUR);
-        let lease = Lease::grant(now, &allowed, &ceiling_only).unwrap();
+        let lease = grant(now, &allowed, &ceiling_only).unwrap();
         assert_eq!(
             lease.guaranteed_until,
             42 * HOUR,
@@ -413,7 +425,7 @@ mod tests {
         );
         assert_eq!(lease.not_later_than, Some(48 * HOUR));
         // A guarantee with no ceiling is fine, and implies no ceiling.
-        let lease = Lease::grant(now, &policy, &guaranteed(30 * HOUR)).unwrap();
+        let lease = grant(now, &policy, &guaranteed(30 * HOUR)).unwrap();
         assert_eq!(lease.not_later_than, None);
         // A "guaranteed" answer with no time in it is unreported, not trusted.
         let hollow = Expiry {
@@ -422,7 +434,7 @@ mod tests {
             not_later_than: None,
         };
         assert_eq!(
-            Lease::grant(now, &policy, &hollow).unwrap_err(),
+            grant(now, &policy, &hollow).unwrap_err(),
             Reason::PlatformExpiryUnreported
         );
     }
@@ -431,7 +443,7 @@ mod tests {
     fn renewal_is_judged_by_the_node_at_apply_time() {
         let policy = PlacementPolicy::proposal();
         let now = 0;
-        let lease = Lease::grant(now, &policy, &guaranteed(48 * HOUR)).unwrap();
+        let lease = grant(now, &policy, &guaranteed(48 * HOUR)).unwrap();
         assert_eq!(
             lease.horizon(),
             policy.lane_lease,
@@ -456,7 +468,7 @@ mod tests {
         // useful time is refused: the node is already nearly out of time.
         let mut short = policy.clone();
         short.lane_lease = 2 * HOUR;
-        let short_lease = Lease::grant(now, &short, &guaranteed(48 * HOUR)).unwrap();
+        let short_lease = grant(now, &short, &guaranteed(48 * HOUR)).unwrap();
         let almost_out = short_lease.effective - 1;
         assert_eq!(
             short_lease
@@ -473,7 +485,7 @@ mod tests {
     #[test]
     fn a_clock_step_moves_effective_earlier_by_revision_only() {
         let policy = PlacementPolicy::proposal();
-        let lease = Lease::grant(0, &policy, &guaranteed(24 * HOUR)).unwrap();
+        let lease = grant(0, &policy, &guaranteed(24 * HOUR)).unwrap();
         let bigger = lease
             .with_skew(HOUR, policy.skew() + 20 * MIN, &policy)
             .unwrap();
@@ -491,7 +503,7 @@ mod tests {
             policy.skew(),
             policy.skew_residual + policy.skew_step + policy.poll_interval
         );
-        let lease = Lease::grant(0, &policy, &guaranteed(24 * HOUR)).unwrap();
+        let lease = grant(0, &policy, &guaranteed(24 * HOUR)).unwrap();
         // A revision that leaves out the timer's lateness is refused, never applied.
         let without = policy.skew_residual + policy.skew_step;
         assert_eq!(
@@ -512,7 +524,7 @@ mod tests {
     #[test]
     fn phases_are_told_apart() {
         let policy = PlacementPolicy::proposal();
-        let lease = Lease::grant(0, &policy, &guaranteed(24 * HOUR)).unwrap();
+        let lease = grant(0, &policy, &guaranteed(24 * HOUR)).unwrap();
         let timeline = lease.expiry_timeline(&policy);
         assert_eq!(timeline.phase_at(timeline.warn - 1), Phase::Live);
         assert_eq!(timeline.phase_at(timeline.warn), Phase::Warned);

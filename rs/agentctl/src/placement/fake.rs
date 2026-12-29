@@ -22,8 +22,8 @@ use super::nodefiles::{
     HARVEST_CREDENTIAL, LEASE, MANIFEST, NODE_CREDENTIAL, REJECTED, ROW,
 };
 use super::policy::PlacementPolicy;
-use super::reaper::{chain_head, tick, Rejection, TickCtx, TickReport};
-use super::store::{FlakyStore, FsStore, NodeStore};
+use super::reaper::{chain_head, tick, Rejection, TickEnv, TickReport};
+use super::store::{FlakyStore, FsStore, NodeStore, SyncLog};
 use super::types::{Reason, Refusal, Secs, Step};
 use std::path::PathBuf;
 
@@ -186,6 +186,9 @@ struct Sched {
 /// The fake backend.
 pub(crate) struct FakeBackend {
     root: PathBuf,
+    /// What the node's store did to make its writes durable (the fake skips the fsync and keeps
+    /// the order it would have made them in).
+    pub(crate) sync_log: SyncLog,
     /// The coordinator's clock.
     pub(crate) coord: ManualClock,
     /// The node's clock, with its own offset and steps.
@@ -202,7 +205,7 @@ pub(crate) struct FakeBackend {
     pub(crate) mono: ManualClock,
     /// The channel's configuration, as the adapter reads it.
     pub(crate) config: ChannelConfig,
-    policy: PlacementPolicy,
+    pub(crate) policy: PlacementPolicy,
     /// Every backend verb, in the order the adapter called it.
     pub(crate) log: Vec<String>,
     /// Inputs that landed in the session, as (key, text), in order.
@@ -274,6 +277,7 @@ impl FakeBackend {
         journal.spend_on_put(vec![coord.clone(), node_clock.clone(), mono.clone()], 0);
         Self {
             root,
+            sync_log: SyncLog::default(),
             coord,
             node_clock,
             mono,
@@ -320,7 +324,9 @@ impl FakeBackend {
 
     /// The node's contract files, rebuilt from the directory.
     pub(crate) fn store(&self) -> FsStore {
-        FsStore::new(self.host().contract_dir()).without_sync()
+        FsStore::new(self.host().contract_dir())
+            .without_sync()
+            .with_log(self.sync_log.clone())
     }
 
     /// Crash the coordinator at `point` inside `verb`, once.
@@ -451,7 +457,7 @@ impl FakeBackend {
         };
         let now = self.node_clock.now();
         let report = {
-            let mut ctx = TickCtx {
+            let mut env = TickEnv {
                 store: &mut store,
                 host: &mut host,
                 channel: &mut self.channel,
@@ -460,9 +466,12 @@ impl FakeBackend {
                 clock: &self.node_clock,
                 mono: &self.mono,
                 incarnation: &self.incarnation,
-                policy: &self.policy,
+                timer_period: self
+                    .sched
+                    .as_ref()
+                    .map_or(self.policy.poll_interval, |sched| sched.period),
             };
-            tick(&mut ctx)
+            tick(&mut env)
         };
         if let Some(sched) = self.sched.as_mut() {
             sched.last = now;
@@ -972,8 +981,11 @@ impl FakeBackend {
             contract.declaration.actor.clone(),
             contract.declaration.journal.clone(),
         );
-        let sections =
-            NodeRow::empty_sections(contract.allocations.clone(), Some(contract.lease), export);
+        let sections = NodeRow::empty_sections(
+            contract.allocations.clone(),
+            Some(contract.lease.clone()),
+            export,
+        );
         let mut row = NodeRow::fresh(now, sections);
         row.chain_head = chain_head(store, &contract.lease);
         write(store, ROW, &row)?;

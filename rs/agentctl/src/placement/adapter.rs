@@ -11,8 +11,8 @@ use super::backend::{
 };
 use super::census::{
     AllocState, Allocation, Backing, BackingClass, Category, ChannelHolds, DiskState, Establish,
-    ExportState, Identity, Measured, NodeFlags, Reachable, ReconSource, Reconciliation,
-    RescueState, ReservationState, Row, TeardownPhase,
+    ExportState, Identity, Measured, MergeRefused, NodeFlags, Reachable, ReconSource,
+    Reconciliation, RescueState, ReservationState, Row, TeardownPhase,
 };
 use super::channel::{ChannelConfig, ColdHome};
 use super::export::Journal;
@@ -498,7 +498,12 @@ impl<B: Backend> Placement<B> {
             } else {
                 &relaxed
             };
-            match Lease::grant(self.backend.now(), policy, &reservation.expiry) {
+            match Lease::grant(
+                self.backend.now(),
+                policy,
+                &reservation.expiry,
+                &row.incarnation,
+            ) {
                 Ok(lease) => lease,
                 Err(reason) => {
                     let detail = format!(
@@ -812,6 +817,7 @@ impl<B: Backend> Placement<B> {
             handoff: request.handoff.clone(),
             outputs: request.outputs.clone(),
             journal: row.export.journal.clone(),
+            policy: self.policy.clone(),
             allocations: allocations.clone(),
         };
         // Both credentials outlive the horizon: the reaper keeps retrying an export after it and
@@ -837,7 +843,7 @@ impl<B: Backend> Placement<B> {
             assignment_id: request.assignment_id.clone(),
             outputs: request.outputs.clone(),
         };
-        row.lease = Some(node_lease);
+        row.lease = Some(node_lease.clone());
         row.allocations = allocations.clone();
         row.declared_outputs = request.outputs.clone();
         row.assignment_id = request.assignment_id.clone();
@@ -1137,8 +1143,12 @@ impl<B: Backend> Placement<B> {
                     refused: observation.refused,
                     last_outcome: observation.last_outcome.clone(),
                 };
-                if row.merge_node(observation.sections, now).is_ok() {
-                    row.merge_flags(flags);
+                match row.merge_node(observation.sections, now) {
+                    Ok(()) => row.merge_flags(flags),
+                    // The node's own lease names another incarnation: what answers is not
+                    // this lane's directory.
+                    Err(MergeRefused::ForeignLease { .. }) => row.tamper = true,
+                    Err(MergeRefused::Stale(_)) => {}
                 }
             }
             Err(_) => row.node = Reachable::No,

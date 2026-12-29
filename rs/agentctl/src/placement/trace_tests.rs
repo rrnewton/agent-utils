@@ -7,7 +7,7 @@ use super::super::channel::{
 };
 use super::super::export::{check_receipt, operation_id, AttemptAnswer, ClosedAs};
 use super::super::fakehost::GitState;
-use super::super::nodefiles::{Declaration, DECLARATION};
+use super::super::nodefiles::{Declaration, DECLARATION, LEASE};
 use super::super::reaper::Blocked;
 use super::super::types::Refusal;
 use super::*;
@@ -1724,4 +1724,265 @@ fn a_bundle_build_that_cannot_finish_is_abandoned_and_the_half_built_file_is_not
         lab.node().sections.export.rescue,
         Some(RescueState::Present)
     );
+}
+
+// ---------- the four correctness items of the second review: durability, lease incarnation,
+// unattributed rows, the pinned policy ----------
+
+fn rewrite_contract_file(lab: &Lab, name: &str, from: &str, to: &str) {
+    let text = lab.p.backend.store().read(name).expect("the file exists");
+    assert!(text.contains(from), "{from:?} is in {name}");
+    lab.p
+        .backend
+        .lane_writes_contract_file(name, &text.replace(from, to))
+        .expect("an accident-only boundary does not prevent the write");
+}
+
+#[test]
+fn the_declaration_pins_the_policy_and_the_reaper_runs_on_it() {
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    let pinned = lab.policy();
+    let declaration: Declaration = load(&lab.p.backend.store(), DECLARATION).expect("declaration");
+    assert_eq!(
+        declaration.policy, pinned,
+        "the contract carries the policy"
+    );
+    assert_eq!(
+        lab.row().policy_digest,
+        declaration.policy.digest(),
+        "the census row records the digest of what the contract pins"
+    );
+    // The coordinator's own copy of the numbers changes after establish. The node never reads
+    // it: the warning comes at the pinned `warn_lead`, not at the new one.
+    lab.p.backend.policy.warn_lead = 60;
+    lab.p.backend.policy.sweep_after = 1;
+    let early = lab.lease().effective
+        - pinned.warn_lead
+        - lab.p.backend.node_clock.now()
+        - 2 * pinned.poll_interval;
+    lab.advance(early);
+    assert_eq!(
+        lab.count(&Action::Warned),
+        0,
+        "not warned before the pinned lead"
+    );
+    lab.advance(4 * pinned.poll_interval);
+    assert_eq!(
+        lab.count(&Action::Warned),
+        1,
+        "warned at the pinned lead, whatever the coordinator's copy now says"
+    );
+    assert_eq!(
+        lab.node().last_outcome,
+        None,
+        "and a never-delivered sweep at the changed `sweep_after` never ran either"
+    );
+}
+
+#[test]
+fn a_changed_pinned_policy_shows_as_tamper_against_the_anchor() {
+    let mut lab = Lab::new();
+    lab.p.backend.caps.contract_boundary = Boundary::AccidentOnly;
+    let _ = lab.est();
+    lab.advance(lab.policy().poll_interval);
+    assert!(!lab.p.census_pass(INC).unwrap().tamper);
+    // The same bytes written back change nothing.
+    let same = lab.p.backend.store().read(DECLARATION).unwrap();
+    lab.p
+        .backend
+        .lane_writes_contract_file(DECLARATION, &same)
+        .unwrap();
+    lab.p.backend.tick_now();
+    assert!(!lab.p.census_pass(INC).unwrap().tamper);
+    // One pinned number changed is a different contract.
+    let warn = format!("\"warn_lead\": {}", lab.policy().warn_lead);
+    rewrite_contract_file(&lab, DECLARATION, &warn, "\"warn_lead\": 1");
+    lab.p.backend.tick_now();
+    assert!(lab.p.census_pass(INC).unwrap().tamper);
+}
+
+#[test]
+fn a_pinned_policy_whose_numbers_are_inconsistent_is_never_acted_on() {
+    let mut lab = Lab::new();
+    lab.p.backend.caps.contract_boundary = Boundary::AccidentOnly;
+    let _ = lab.est();
+    rewrite_contract_file(
+        &lab,
+        DECLARATION,
+        "\"export_calls_per_window\": 3",
+        "\"export_calls_per_window\": 0",
+    );
+    to_teardown(&mut lab);
+    lab.advance(6 * lab.policy().poll_interval);
+    let outcome = lab.node().last_outcome.unwrap_or_default();
+    assert!(outcome.starts_with("policy_invalid"), "{outcome}");
+    for acted in [Action::Warned, Action::Quiesced, Action::Deleted] {
+        assert_eq!(lab.count(&acted), 0, "{acted:?}");
+    }
+    assert!(!lab.host().frozen());
+}
+
+#[test]
+fn the_lease_names_its_incarnation_and_the_grant_carries_it() {
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    assert_eq!(lab.lease().incarnation, INC);
+    assert_eq!(
+        lab.row().lease.as_ref().map(|l| l.incarnation.as_str()),
+        Some(INC)
+    );
+    // A renewal and a clock revision keep it.
+    let est_lease = lab.lease();
+    let renewed = est_lease
+        .renew(
+            lab.p.backend.node_clock.now(),
+            est_lease.ours - 60,
+            &lab.policy(),
+        )
+        .unwrap();
+    assert_eq!(renewed.incarnation, INC);
+}
+
+#[test]
+fn a_lease_file_naming_another_incarnation_never_starts_a_teardown() {
+    let mut lab = Lab::new();
+    lab.p.backend.caps.contract_boundary = Boundary::AccidentOnly;
+    let _ = lab.est();
+    lab.lane_works();
+    // A lease left in the directory by an earlier incarnation, or planted, with an expiry that
+    // has already passed.
+    let mut stale = lab.lease();
+    stale.incarnation = "an-earlier-incarnation".to_owned();
+    stale.effective = lab.p.backend.node_clock.now() - 1;
+    lab.p
+        .backend
+        .lane_writes_contract_file(LEASE, &serde_json::to_string_pretty(&stale).unwrap())
+        .unwrap();
+    lab.advance(4 * lab.policy().poll_interval);
+    assert_eq!(lab.node().last_outcome.as_deref(), Some("foreign_lease"));
+    for acted in [Action::Warned, Action::Quiesced, Action::Deleted] {
+        assert_eq!(lab.count(&acted), 0, "{acted:?}");
+    }
+    assert!(!lab.host().frozen());
+    assert!(lab.lane_bytes() > 0, "nothing was deleted");
+}
+
+#[test]
+fn a_node_report_whose_lease_names_another_incarnation_is_not_merged() {
+    let mut lab = Lab::new();
+    lab.p.backend.caps.contract_boundary = Boundary::AccidentOnly;
+    let _ = lab.est();
+    lab.advance(lab.policy().poll_interval);
+    assert!(!lab.p.census_pass(INC).unwrap().tamper);
+    let before = lab.row().observation.node_revision;
+    // What the node reports is read from its files; its lease file now names someone else.
+    let mut foreign = lab.lease();
+    foreign.incarnation = "someone-else".to_owned();
+    lab.p
+        .backend
+        .lane_writes_contract_file(LEASE, &serde_json::to_string_pretty(&foreign).unwrap())
+        .unwrap();
+    let row = lab.p.census_pass(INC).unwrap();
+    assert!(
+        row.tamper,
+        "files that are not this incarnation's are tamper"
+    );
+    assert_eq!(
+        row.observation.node_revision, before,
+        "and the report was not merged"
+    );
+}
+
+#[test]
+fn an_unattributed_row_counts_bytes_and_holds_no_reservation() {
+    let policy = PlacementPolicy::proposal();
+    let orphan = Row::unattributed("pool-0", "/lane/orphan", 4096, &policy, START);
+    assert!(orphan.is_unattributed());
+    assert_eq!(
+        orphan.reservation,
+        ReservationState::Unknown,
+        "nothing was asked of the platform, so none is known to be held"
+    );
+    assert_eq!(orphan.reservation_id, None);
+    assert_eq!(
+        orphan.reservation_occupancy(),
+        0,
+        "it takes no cap slot for a reservation nobody holds"
+    );
+    assert_eq!(
+        orphan.disk_occupancy(START, &policy),
+        4096,
+        "but its bytes still count on the disk axis"
+    );
+    assert!(
+        orphan
+            .ask(START + 100 * policy.doubt_budget, &policy)
+            .is_none(),
+        "no unknown platform answer is pending"
+    );
+    // A lane's own row, unknown or held, does take its slot.
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    let own = lab.row();
+    assert!(!own.is_unattributed());
+    assert_eq!(own.reservation_occupancy(), 1);
+}
+
+#[test]
+fn every_durable_write_of_a_lifecycle_is_forced_file_then_name_then_directory() {
+    let mut lab = Lab::new();
+    let est = lab.est();
+    lab.lane_works();
+    let policy = lab.policy();
+    assert!(
+        !lab.p.backend.sync_log.events().is_empty(),
+        "creating the contract wrote through the store"
+    );
+    // A request, so the log has an inbox file that is created and then consumed.
+    lab.p
+        .backend
+        .request(
+            &est.node,
+            &InboxRequest::Renew {
+                new_ours: lab.lease().ours + 60,
+            },
+        )
+        .unwrap();
+    lab.advance(policy.poll_interval);
+    to_teardown(&mut lab);
+    lab.advance(40 * policy.poll_interval);
+    assert_eq!(
+        lab.count(&Action::Verified),
+        1,
+        "the lifecycle ran to the end"
+    );
+    let events = lab.p.backend.sync_log.events();
+    assert_eq!(
+        lab.p.backend.sync_log.first_break(),
+        None,
+        "every write is a forced file, its name, then its directory"
+    );
+    let kinds = |word: &str| events.iter().filter(|e| e.starts_with(word)).count();
+    assert!(kinds("rename ") >= 8 && kinds("link ") >= 1 && kinds("unlink ") >= 1);
+    // The request is removed only after the lease it changed is durable.
+    let lease_named = events
+        .iter()
+        .rposition(|e| e.starts_with("rename ") && e.ends_with("lease.json"))
+        .expect("the lease was written");
+    let removed = events
+        .iter()
+        .position(|e| e.starts_with("unlink ") && e.contains("inbox"))
+        .expect("the request was consumed");
+    let first_lease_dir = events[..removed]
+        .iter()
+        .rposition(|e| e.starts_with("rename ") && e.ends_with("lease.json"))
+        .expect("a lease write precedes the removal");
+    assert!(
+        events[first_lease_dir..removed]
+            .iter()
+            .any(|e| e.starts_with("dir ")),
+        "the directory is forced between the lease write and the request's removal"
+    );
+    assert!(lease_named > removed || first_lease_dir < removed);
 }

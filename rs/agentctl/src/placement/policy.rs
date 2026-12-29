@@ -163,6 +163,26 @@ impl PlacementPolicy {
 
     /// The numbers' own consistency, judged before a lease is written (design section 7).
     pub(crate) fn validate(&self, config: &ChannelConfig) -> Result<(), String> {
+        self.validate_numbers()?;
+        // A Local home has no key space to overlap; it is refused on its own at preflight.
+        if let ColdHome::Manifold {
+            prefix: objects, ..
+        } = &config.cold_home
+        {
+            let prefix = &self.journal_prefix;
+            let journal: Vec<&str> = prefix.trim_end_matches('/').split('/').collect();
+            let objects: Vec<&str> = objects.split('/').filter(|s| !s.is_empty()).collect();
+            let overlaps = |a: &[&str], b: &[&str]| b.len() >= a.len() && b[..a.len()] == *a;
+            if overlaps(&journal, &objects) || overlaps(&objects, &journal) {
+                return Err("journal_prefix overlaps the object key space".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    /// The part of the judgement that needs no channel: what the node's reaper checks in the
+    /// policy it finds pinned in the contract before it acts on it.
+    pub(crate) fn validate_numbers(&self) -> Result<(), String> {
         if self.min_export_window >= self.export {
             return Err("min_export_window must be below the export budget".to_owned());
         }
@@ -187,17 +207,8 @@ impl PlacementPolicy {
         {
             return Err("journal_prefix must be relative, free of `..` and end in `/`".to_owned());
         }
-        // A Local home has no key space to overlap; it is refused on its own at preflight.
-        if let ColdHome::Manifold {
-            prefix: objects, ..
-        } = &config.cold_home
-        {
-            let journal: Vec<&str> = prefix.trim_end_matches('/').split('/').collect();
-            let objects: Vec<&str> = objects.split('/').filter(|s| !s.is_empty()).collect();
-            let overlaps = |a: &[&str], b: &[&str]| b.len() >= a.len() && b[..a.len()] == *a;
-            if overlaps(&journal, &objects) || overlaps(&objects, &journal) {
-                return Err("journal_prefix overlaps the object key space".to_owned());
-            }
+        if self.poll_interval <= 0 {
+            return Err("poll_interval must be positive".to_owned());
         }
         Ok(())
     }

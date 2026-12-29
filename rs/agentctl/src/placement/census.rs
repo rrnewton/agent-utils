@@ -590,6 +590,19 @@ pub(crate) struct Ask {
     pub(crate) because: String,
 }
 
+/// A node report the coordinator did not merge.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum MergeRefused {
+    /// Its revision was not newer than the stored one.
+    Stale(StaleRevision),
+    /// Its lease names another incarnation: the node's files are not this incarnation's, which
+    /// is tamper or a stale directory, never a reading of this lane.
+    ForeignLease {
+        /// The incarnation the lease names.
+        lease_of: String,
+    },
+}
+
 /// A node report refused because its revision was not newer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct StaleRevision {
@@ -700,7 +713,11 @@ impl Row {
         allocation.referenced = Measured::Bytes(observed);
         allocation.last_known_referenced = Some(observed);
         row.allocations.push(allocation);
-        row.reservation = ReservationState::Held;
+        // Nothing was ever asked of the platform for these bytes, so no reservation of ours is
+        // known to be held: the row says the platform's answer is unknown, with no id, and
+        // `reservation_occupancy` does not count it. Its bytes count on the disk axis.
+        row.reservation = ReservationState::Unknown;
+        row.reservation_id = None;
         row.establish = Establish::Live;
         row
     }
@@ -753,9 +770,21 @@ impl Row {
     /// whatever the disk reads.
     pub(crate) fn reservation_occupancy(&self) -> u32 {
         match (self.active(), self.reservation) {
+            // Bytes found on a node that no declaration claims hold no reservation of ours.
+            (true, _) if self.is_unattributed() => 0,
             (true, ReservationState::Held | ReservationState::Unknown) => 1,
             _ => 0,
         }
+    }
+
+    /// Whether the row is bytes found on a node with no declaration behind them: every
+    /// allocation is path and pool only.
+    pub(crate) fn is_unattributed(&self) -> bool {
+        !self.allocations.is_empty()
+            && self
+                .allocations
+                .iter()
+                .all(|allocation| allocation.attribution == Attribution::Unattributed)
     }
 
     /// Merge the node-owned sections, refusing a report whose revision is not newer than the
@@ -764,12 +793,19 @@ impl Row {
         &mut self,
         report: NodeSections,
         now: Secs,
-    ) -> Result<(), StaleRevision> {
+    ) -> Result<(), MergeRefused> {
+        if let Some(lease) = &report.lease {
+            if lease.incarnation != self.incarnation {
+                return Err(MergeRefused::ForeignLease {
+                    lease_of: lease.incarnation.clone(),
+                });
+            }
+        }
         if report.observation.node_revision <= self.observation.node_revision {
-            return Err(StaleRevision {
+            return Err(MergeRefused::Stale(StaleRevision {
                 stored: self.observation.node_revision,
                 offered: report.observation.node_revision,
-            });
+            }));
         }
         self.lease = report.lease;
         self.teardown_phase = report.teardown_phase;
@@ -829,7 +865,7 @@ impl Row {
             ReservationState::Unknown => {
                 // Before `G` (or `C`, where one was reported) an unknown costs nothing, since the
                 // bytes are counted anyway; with no lease known the clock starts at once.
-                let floor = self.lease.map(|lease| {
+                let floor = self.lease.as_ref().map(|lease| {
                     lease.not_later_than.unwrap_or(lease.guaranteed_until)
                         - self.machine.clock_offset
                 });
@@ -1119,13 +1155,16 @@ mod tests {
         let replay = row.merge_node(report(5, 99_999), 300).unwrap_err();
         assert_eq!(
             replay,
-            StaleRevision {
+            MergeRefused::Stale(StaleRevision {
                 stored: 5,
                 offered: 5
-            }
+            })
         );
         let older = row.merge_node(report(4, 99_999), 300).unwrap_err();
-        assert_eq!(older.offered, 4);
+        assert!(matches!(
+            older,
+            MergeRefused::Stale(StaleRevision { offered: 4, .. })
+        ));
         assert_eq!(
             row.observation.node_reported_at, 10_000,
             "the refused report changed nothing"

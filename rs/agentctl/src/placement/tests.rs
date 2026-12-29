@@ -1839,6 +1839,7 @@ fn node_verbs_hold_the_incarnation_lock_for_their_whole_run() {
             prefix: String::new(),
             config_digest: String::new(),
         },
+        policy: PlacementPolicy::proposal(),
         allocations: Vec::new(),
     };
     let busy = lab.p.backend.create_slot(&node, &declaration).unwrap_err();

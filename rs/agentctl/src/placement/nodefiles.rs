@@ -5,6 +5,7 @@ use super::census::{Allocation, Category, DiskState, Identity, Machine, NodeSect
 use super::channel::{Actor, DeclaredOutput};
 use super::export::{ExportSection, Journal};
 use super::lease::Lease;
+use super::policy::PlacementPolicy;
 use super::store::NodeStore;
 use super::types::Secs;
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,10 @@ pub(crate) struct Declaration {
     pub(crate) outputs: Vec<DeclaredOutput>,
     /// The harvest address, pinned at establish.
     pub(crate) journal: Journal,
+    /// The policy the reaper runs on, pinned at establish: every budget, window, margin and
+    /// retry rule it applies is read from here and from nowhere else, and the contract digest
+    /// anchors it, so a changed policy shows as tamper rather than as different behaviour.
+    pub(crate) policy: PlacementPolicy,
     /// One per allocation, with a path each.
     pub(crate) allocations: Vec<Allocation>,
 }

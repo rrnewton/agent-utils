@@ -147,6 +147,7 @@ fn ask_for_unread(row: &Row, any_copy: bool, now: Secs, _policy: &PlacementPolic
     }
     let past_effective = row
         .lease
+        .as_ref()
         .is_some_and(|lease| now >= lease.effective - row.machine.clock_offset);
     row.teardown_phase != super::census::TeardownPhase::None || past_effective
 }
