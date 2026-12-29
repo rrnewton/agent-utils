@@ -13,7 +13,7 @@ use super::super::nodefiles::{Declaration, DECLARATION, LEASE};
 use super::super::reaper::Blocked;
 use super::super::types::Refusal;
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const CHECKOUT: &str = "/work/checkout";
 
@@ -3067,33 +3067,51 @@ fn backticked(text: &str) -> Vec<&str> {
     text.split('`').skip(1).step_by(2).collect()
 }
 
-/// The names of every `#[test]` function in the module's own sources.
-fn test_names() -> BTreeSet<&'static str> {
-    const SOURCES: &[&str] = &[
-        include_str!("adapter_tests.rs"),
-        include_str!("channel_tests.rs"),
-        include_str!("export_tests.rs"),
-        include_str!("geometry.rs"),
-        include_str!("harvest_tests.rs"),
-        include_str!("lease.rs"),
-        include_str!("reconcile_tests.rs"),
-        include_str!("census.rs"),
-        include_str!("store.rs"),
-        include_str!("tests.rs"),
-        include_str!("trace_tests.rs"),
+/// Every `#[test]` function in the module's own sources, by name, with the file it is in
+/// (without `.rs`), and the names of those marked `#[ignore]`. The sources are read line by
+/// line, so a `#[test]` inside a string (as in this helper) is not a test.
+fn test_index() -> (BTreeMap<&'static str, Vec<&'static str>>, Vec<&'static str>) {
+    const SOURCES: &[(&str, &str)] = &[
+        ("adapter_tests", include_str!("adapter_tests.rs")),
+        ("channel_tests", include_str!("channel_tests.rs")),
+        ("export_tests", include_str!("export_tests.rs")),
+        ("geometry", include_str!("geometry.rs")),
+        ("harvest_tests", include_str!("harvest_tests.rs")),
+        ("lease", include_str!("lease.rs")),
+        ("reconcile_tests", include_str!("reconcile_tests.rs")),
+        ("census", include_str!("census.rs")),
+        ("store", include_str!("store.rs")),
+        ("tests", include_str!("tests.rs")),
+        ("trace_tests", include_str!("trace_tests.rs")),
     ];
-    let mut names = BTreeSet::new();
-    for source in SOURCES {
-        for chunk in source.split("#[test]").skip(1) {
-            if let Some(rest) = chunk.split_once("fn ").map(|(_, rest)| rest) {
-                let name = rest.split('(').next().unwrap_or("").trim();
-                if !name.is_empty() {
-                    names.insert(name);
+    let mut names: BTreeMap<&'static str, Vec<&'static str>> = BTreeMap::new();
+    let mut ignored = Vec::new();
+    for (file, source) in SOURCES {
+        let (mut pending, mut skipped) = (false, false);
+        for line in source.lines().map(str::trim) {
+            if line == "#[test]" {
+                (pending, skipped) = (true, false);
+            } else if pending && line.starts_with("#[ignore") {
+                skipped = true;
+            } else if pending && line.starts_with("#[") {
+                // another attribute on the same function
+            } else if pending {
+                pending = false;
+                let declared = line.strip_prefix("pub(crate) ").unwrap_or(line);
+                if let Some(rest) = declared.strip_prefix("fn ") {
+                    let name = rest.split('(').next().unwrap_or("").trim();
+                    if !name.is_empty() {
+                        if skipped {
+                            ignored.push(name);
+                        } else {
+                            names.entry(name).or_default().push(*file);
+                        }
+                    }
                 }
             }
         }
     }
-    names
+    (names, ignored)
 }
 
 #[test]
@@ -3125,7 +3143,11 @@ fn the_section13_table_names_every_design_name_and_cites_only_real_tests() {
         design.len()
     );
 
-    let tests = test_names();
+    let (tests, ignored) = test_index();
+    assert!(
+        ignored.is_empty(),
+        "ignored tests prove nothing: {ignored:?}"
+    );
     let limits: BTreeSet<&str> = TABLE
         .lines()
         .filter_map(|line| line.strip_prefix("- **L"))
@@ -3145,21 +3167,32 @@ fn the_section13_table_names_every_design_name_and_cites_only_real_tests() {
         let name = name[0];
         assert!(!seen.contains(&name), "{name} is in the table twice");
         seen.push(name);
-        let cited = backticked(cited);
-        assert!(!cited.is_empty(), "{name} cites no test");
-        for test in &cited {
+        let names_cited = backticked(cited);
+        assert!(!names_cited.is_empty(), "{name} cites no test");
+        // Each citation is `name` (file), and the file is the one the test is in.
+        for part in cited.split("), ") {
+            let (test, file) = part
+                .trim_start_matches('`')
+                .split_once("` (")
+                .unwrap_or_else(|| panic!("{name}: a citation is `test` (file): {part}"));
+            let file = file.trim_end_matches(')');
             assert!(
-                tests.contains(test),
-                "{name} cites {test}, which is not a test"
+                tests.get(test).is_some_and(|files| files.contains(&file)),
+                "{name} cites {test} in {file}, where there is no test of that name"
             );
         }
         match status {
-            "verbatim" => assert_eq!(cited, vec![name], "a verbatim row cites itself"),
-            "mapped" => assert!(!cited.contains(&name) || cited.len() > 1, "{name}"),
+            // The test of exactly the name comes first; companions that carry clauses its
+            // body does not may follow.
+            "verbatim" => assert_eq!(names_cited[0], name, "a verbatim row cites itself first"),
+            "mapped" => assert!(
+                !names_cited.contains(&name) || names_cited.len() > 1,
+                "{name}"
+            ),
             other => panic!("{name}: unknown status {other}"),
         }
         if status == "verbatim" {
-            assert!(tests.contains(name), "{name} is claimed verbatim");
+            assert!(tests.contains_key(name), "{name} is claimed verbatim");
         }
         if !limit.is_empty() {
             assert!(
@@ -3168,6 +3201,7 @@ fn the_section13_table_names_every_design_name_and_cites_only_real_tests() {
             );
         }
     }
+    assert_eq!(seen, design, "the table follows the design's order");
     let missing: Vec<&&str> = design.iter().filter(|n| !seen.contains(n)).collect();
     assert!(
         missing.is_empty(),

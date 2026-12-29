@@ -4,29 +4,34 @@ Design: [`2026-12-28-remote-lane-placement.md`](2026-12-28-remote-lane-placement
 revision 17. The placement module under `rs/agentctl/src/placement/` is test-only (`#[cfg(test)]`).
 
 Every one of the 236 test names in the design's proof plan is accounted for here, in the design's
-order. **verbatim** means a test of exactly that name exists and asserts all of it. **mapped** means
+order. **verbatim** means a test of exactly that name exists and asserts its own clauses of it; where
+a clause lives in another test, that companion is cited after it. **mapped** means
 the design's name is wider or differently cut than the tests, which are named in the fourth column
 and together assert every clause of it; no test was renamed. A name that reaches a real backend
 carries a named limit (L1 to L3 below) beside the tests that prove its fake-side clauses.
 
-236 names: 201 verbatim, 35 mapped; 6 of them carry a named limit.
+236 names: 201 verbatim, 35 mapped; 5 of them carry a named limit.
 
 This table is checked by a test: `the_section13_table_names_every_design_name_and_cites_only_real_tests`
 (in `trace_tests.rs`) reads this file and the design, and fails when a design name is missing from
-the table, a cited test does not exist, or a limit it names is not defined below.
+the table or out of the design's order, a cited test does not exist, is `#[ignore]`d or is not in the
+file the table says, a verbatim row does not cite the test of its own name first, or a limit it names
+is not defined below. **It checks the accounting, not the coverage:** it cannot tell that a cited test
+asserts a clause its name states. That is judged by reading the tests, and the mutation checks run
+against the module (each behaviour change that should turn a test red was tried) are the evidence for
+it.
 
 ## Named limits
 
 The fake stops where a real backend starts. These are not gaps in the state machine, which the
 fake exercises; each is a thing only a real node or a real service can show.
 
-- **L1, Modelled children only.** The fake models a hung step as a step that runs past a limit the host trait carries; the reaper abandons it at the limit, records the kill of the call scope and releases the lock, and the tests count both. Killing a real child process, preempting a step that does not return, and bounding a real lock hold are the real backend's.
-- **L2, Typed fake, not the CLI.** The fake channel and the fake git are typed. Parsing the `mb` CLI's exit codes and error text into the taxonomy, and the contents of a real git bundle (ref and stash commit ids, mode and untracked content), are the real backend's. The fake varies the evidence digest through head, upstream, refs, stash and the bundle build, and never inspects a bundle.
-- **L3, The harvest sink only puts.** `JournalSink` has one operation, a create-only put, so a harvest credential reading, listing or deleting cannot be expressed against it; its scope (destination, prefix, incarnation), create-only behaviour and expiry are asserted. A real backend's credential must be checked for the same three refusals.
+- **L1, Modelled children only.** The host, channel and journal traits each carry the monotonic seconds a step has left. The fake models a hung step as one that runs past that limit; the reaper (and the channel and journal clients) abandon it there, the tests count the abandonments, the kill of the call scope and the release of the lock, and nothing the step was not allowed to finish is judged as if it had. Killing a real child process, preempting a step that does not return, and bounding a real lock hold are the real backend's.
+- **L2, Typed fake, not the CLI.** The fake channel and the fake git are typed. Parsing the `mb` CLI's exit codes and error text into the taxonomy, and the contents of a real git bundle (ref and stash commit ids, file modes, the bytes of untracked files), are the real backend's. The fake varies the evidence digest through head, upstream, unpushed commits, a tracked change, untracked content, the stash and another ref, one at a time, and reads the bundle it built; it has no commit ids or modes to vary.
 
 ## Design delta to propose
 
-- **D1, `destination_unreadable` reading source.** `ReconSource::DestinationUnreadable` is a reading source the design does not name: it is what the final reading says when the journal destination could not be read after `harvest_grace`. Proposed for the next design revision.
+- **D1, `destination-unreadable` reading source.** `ReconSource::DestinationUnreadable` (serialized `destination-unreadable`) is a reading source the design does not name: it is what the final reading says when the journal destination could not be listed after `harvest_grace`. A reading of it asks unless the node says it swept or refused the incarnation (nothing was ever exported), because the copies could not even be listed and nothing rules out that teardown began. Proposed for the next design revision.
 
 ## Table
 
@@ -141,9 +146,9 @@ fake exercises; each is a thing only a real node or a real service can show.
 | 107 | `a_continuation_is_allowed_by_the_spent_w2_and_checked_just_before_its_w1b_on_the_at_it_writes` | verbatim | `a_continuation_is_allowed_by_the_spent_w2_and_checked_just_before_its_w1b_on_the_at_it_writes` (trace_tests) |  |
 | 108 | `a_continuation_that_fails_its_checks_closes_the_window_in_w2w_with_no_attempt` | verbatim | `a_continuation_that_fails_its_checks_closes_the_window_in_w2w_with_no_attempt` (trace_tests) |  |
 | 109 | `a_counter_k_behind_needs_ceil_k_plus_1_over_calls_windows` | verbatim | `a_counter_k_behind_needs_ceil_k_plus_1_over_calls_windows` (export_tests) |  |
-| 110 | `each_window_quiesces_again_and_captures_after_its_own_t0_and_a_continuation_does_not` | verbatim | `each_window_quiesces_again_and_captures_after_its_own_t0_and_a_continuation_does_not` (trace_tests) |  |
+| 110 | `each_window_quiesces_again_and_captures_after_its_own_t0_and_a_continuation_does_not` | verbatim | `each_window_quiesces_again_and_captures_after_its_own_t0_and_a_continuation_does_not` (trace_tests), `each_window_quiesces_again_and_captures_after_its_own_t0` (export_tests), `a_continuation_never_captures_again_and_every_attempts_deadline_is_its_own_windows` (trace_tests) |  |
 | 111 | `a_proof_quiesced_before_t0_is_refused_by_the_fake_and_so_is_one_captured_after_at_or_past_the_deadline` | mapped | `the_proof_of_an_empty_rescue_must_sit_inside_the_window` (channel_tests) |  |
-| 112 | `a_bundle_past_the_deadline_is_not_refused_by_the_door_and_the_reaper_checks_the_whole_chain_itself` | verbatim | `a_bundle_past_the_deadline_is_not_refused_by_the_door_and_the_reaper_checks_the_whole_chain_itself` (trace_tests) |  |
+| 112 | `a_bundle_past_the_deadline_is_not_refused_by_the_door_and_the_reaper_checks_the_whole_chain_itself` | verbatim | `a_bundle_past_the_deadline_is_not_refused_by_the_door_and_the_reaper_checks_the_whole_chain_itself` (trace_tests), `the_proof_of_an_empty_rescue_must_sit_inside_the_window` (channel_tests) |  |
 | 113 | `a_staged_bundle_is_presented_again_only_when_the_whole_evidence_digest_matches` | verbatim | `a_staged_bundle_is_presented_again_only_when_the_whole_evidence_digest_matches` (export_tests) |  |
 | 114 | `the_rescue_and_the_evidence_cover_every_local_ref_and_the_stash` | verbatim | `the_rescue_and_the_evidence_cover_every_local_ref_and_the_stash` (trace_tests) | L2 |
 | 115 | `a_failed_requiesce_calls_nothing_and_closes_the_attempt_not_called` | verbatim | `a_failed_requiesce_calls_nothing_and_closes_the_attempt_not_called` (trace_tests) |  |
@@ -172,13 +177,13 @@ fake exercises; each is a thing only a real node or a real service can show.
 | 138 | `only_a_manifold_destination_is_off_the_node_and_a_tree_destination_counts_as_local` | mapped | `the_destination_is_decided_by_kind_and_the_cold_home` (channel_tests), `a_destination_on_the_node_is_a_partial_and_never_authorizes_delete` (export_tests), `the_check_reads_the_destination_scheme_and_never_the_cold_storage_sentence` (trace_tests) |  |
 | 139 | `the_store_tag_is_read_by_exact_match_and_an_unknown_or_missing_store_fails_closed` | verbatim | `the_store_tag_is_read_by_exact_match_and_an_unknown_or_missing_store_fails_closed` (channel_tests) |  |
 | 140 | `reconciliation_never_counts_an_on_node_entry_as_held_and_lists_it_lost_with_node` | verbatim | `reconciliation_never_counts_an_on_node_entry_as_held_and_lists_it_lost_with_node` (reconcile_tests) |  |
-| 141 | `a_clean_lane_with_a_local_only_output_is_a_partial_and_never_deletes` | verbatim | `a_clean_lane_with_a_local_only_output_is_a_partial_and_never_deletes` (trace_tests) |  |
+| 141 | `a_clean_lane_with_a_local_only_output_is_a_partial_and_never_deletes` | verbatim | `a_clean_lane_with_a_local_only_output_is_a_partial_and_never_deletes` (trace_tests), `a_destination_on_the_node_is_a_partial_and_never_authorizes_delete` (export_tests) |  |
 | 142 | `a_partial_answers_on_node_entry_is_never_added_to_receipts` | verbatim | `a_partial_answers_on_node_entry_is_never_added_to_receipts` (trace_tests) |  |
 | 143 | `the_capability_is_derived_from_the_configuration_not_from_a_bucket_being_named` | verbatim | `the_capability_is_derived_from_the_configuration_not_from_a_bucket_being_named` (adapter_tests) |  |
 | 144 | `the_journal_address_is_pinned_at_establish_and_a_changed_policy_does_not_redirect_the_read` | verbatim | `the_journal_address_is_pinned_at_establish_and_a_changed_policy_does_not_redirect_the_read` (adapter_tests) |  |
-| 145 | `the_journal_key_includes_the_incarnation_and_the_harvest_credential_is_separate_create_only_prefix_scoped_and_can_neither_read_list_nor_delete` | mapped | `the_harvest_writes_a_locked_snapshot_under_the_pinned_prefix_after_the_window` (harvest_tests), `the_harvest_credential_is_create_only_and_scoped_to_its_own_incarnation_prefix` (harvest_tests), `the_harvest_credential_is_scoped_to_its_destination_as_well_as_its_prefix` (harvest_tests), `the_two_credentials_are_separate_files_delivered_at_write_contract_and_outside_the_hash_chain` (adapter_tests) | L3 |
+| 145 | `the_journal_key_includes_the_incarnation_and_the_harvest_credential_is_separate_create_only_prefix_scoped_and_can_neither_read_list_nor_delete` | mapped | `the_harvest_writes_a_locked_snapshot_under_the_pinned_prefix_after_the_window` (harvest_tests), `the_harvest_credential_is_create_only_and_scoped_to_its_own_incarnation_prefix` (harvest_tests), `the_harvest_credential_is_scoped_to_its_destination_as_well_as_its_prefix` (harvest_tests), `the_two_credentials_are_separate_files_delivered_at_write_contract_and_outside_the_hash_chain` (adapter_tests), `the_harvest_credential_can_neither_read_list_nor_delete` (harvest_tests) |  |
 | 146 | `preflight_takes_the_channel_configuration_as_an_input` | verbatim | `preflight_takes_the_channel_configuration_as_an_input` (adapter_tests) |  |
-| 147 | `reconciliation_applies_to_every_row_that_may_have_armed_a_reaper_and_a_copy_proves_teardown_began` | verbatim | `reconciliation_applies_to_every_row_that_may_have_armed_a_reaper_and_a_copy_proves_teardown_began` (trace_tests) |  |
+| 147 | `reconciliation_applies_to_every_row_that_may_have_armed_a_reaper_and_a_copy_proves_teardown_began` | verbatim | `reconciliation_applies_to_every_row_that_may_have_armed_a_reaper_and_a_copy_proves_teardown_began` (trace_tests), `a_row_that_may_have_armed_is_read_even_without_a_copy` (reconcile_tests), `an_unread_ask_keys_on_the_nodes_own_flags_through_the_census` (reconcile_tests) |  |
 | 148 | `the_incarnation_root_contains_the_checkout_and_the_outputs_allocation_and_a_link_out_is_refused` | verbatim | `the_incarnation_root_contains_the_checkout_and_the_outputs_allocation_and_a_link_out_is_refused` (trace_tests) |  |
 | 149 | `the_harvest_put_is_create_if_absent_and_already_exists_counts_as_acknowledged` | verbatim | `the_harvest_put_is_create_if_absent_and_already_exists_counts_as_acknowledged` (harvest_tests) |  |
 | 150 | `a_lost_acknowledgement_converges_even_after_torn_down` | verbatim | `a_lost_acknowledgement_converges_even_after_torn_down` (harvest_tests) |  |
@@ -188,9 +193,9 @@ fake exercises; each is a thing only a real node or a real service can show.
 | 154 | `the_contract_allocation_is_disjoint_from_every_lane_root_so_no_lane_write_or_delete_reaches_the_credentials` | verbatim | `the_contract_allocation_is_disjoint_from_every_lane_root_so_no_lane_write_or_delete_reaches_the_credentials` (geometry) |  |
 | 155 | `declaration_geometry_is_judged_in_one_basis_from_incarnation_root` | verbatim | `declaration_geometry_is_judged_in_one_basis_from_incarnation_root` (geometry) |  |
 | 156 | `an_escaped_writer_holding_an_outputs_file_blocks_the_export` | mapped | `escaped_writer_in_a_window_closes_the_attempt_not_called_and_names_the_pids` (export_tests), `escaped_writer_blocks_export_and_is_named` (tests) |  |
-| 157 | `the_lane_handle_writes_its_declared_outputs_and_handoff_under_the_outputs_root_and_nowhere_outside_the_lane_roots` | verbatim | `the_lane_handle_writes_its_declared_outputs_and_handoff_under_the_outputs_root_and_nowhere_outside_the_lane_roots` (trace_tests) |  |
+| 157 | `the_lane_handle_writes_its_declared_outputs_and_handoff_under_the_outputs_root_and_nowhere_outside_the_lane_roots` | verbatim | `the_lane_handle_writes_its_declared_outputs_and_handoff_under_the_outputs_root_and_nowhere_outside_the_lane_roots` (trace_tests), `the_lane_handle_follows_no_link_planted_inside_a_lane_root` (trace_tests) |  |
 | 158 | `a_failed_arming_started_write_refuses_row_write_failed_and_never_calls_the_verb` | verbatim | `a_failed_arming_started_write_refuses_row_write_failed_and_never_calls_the_verb` (adapter_tests) |  |
-| 159 | `the_first_copy_for_a_covers_is_the_copy_of_record_and_a_transient_read_failure_only_under_reports` | verbatim | `the_first_copy_for_a_covers_is_the_copy_of_record_and_a_transient_read_failure_only_under_reports` (harvest_tests) |  |
+| 159 | `the_first_copy_for_a_covers_is_the_copy_of_record_and_a_transient_read_failure_only_under_reports` | verbatim | `the_first_copy_for_a_covers_is_the_copy_of_record_and_a_transient_read_failure_only_under_reports` (harvest_tests), `a_later_covers_supersedes_an_under_reporting_copy` (harvest_tests) |  |
 | 160 | `the_receipts_reason_detail_is_the_entrys_own_detail` | verbatim | `the_receipts_reason_detail_is_the_entrys_own_detail` (trace_tests) |  |
 | 161 | `newer_unreadable_is_null_when_no_copy_exists` | verbatim | `newer_unreadable_is_null_when_no_copy_exists` (reconcile_tests) |  |
 | 162 | `the_two_credentials_are_separate_files_delivered_at_write_contract_and_outside_the_hash_chain` | verbatim | `the_two_credentials_are_separate_files_delivered_at_write_contract_and_outside_the_hash_chain` (adapter_tests) |  |
@@ -251,7 +256,7 @@ fake exercises; each is a thing only a real node or a real service can show.
 | 217 | `delete_unverified_names_the_holder` | verbatim | `delete_unverified_names_the_holder` (tests) |  |
 | 218 | `confirm_gone_needs_positive_evidence_at_any_time` | verbatim | `confirm_gone_needs_positive_evidence_at_any_time` (tests) |  |
 | 219 | `observation_error_is_unknown` | verbatim | `observation_error_is_unknown` (tests) |  |
-| 220 | `platform_held_node_unreachable_has_two_answers` | verbatim | `platform_held_node_unreachable_has_two_answers` (census) |  |
+| 220 | `platform_held_node_unreachable_has_two_answers` | verbatim | `platform_held_node_unreachable_has_two_answers` (census), `platform_held_node_unreachable_has_two_answers` (tests) |  |
 | 221 | `doubt_becomes_one_ask` | verbatim | `doubt_becomes_one_ask` (tests) |  |
 | 222 | `gone_is_a_tombstone` | verbatim | `gone_is_a_tombstone` (tests) |  |
 | 223 | `gone_is_a_tombstone_and_a_loss_report_is_never_pruned` | verbatim | `gone_is_a_tombstone_and_a_loss_report_is_never_pruned` (census) |  |
