@@ -2881,13 +2881,16 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
             check(len(reads) == 1, f"a cold start made {len(reads)} history reads: {reads}")
             check("view=flat" in reads[0] and "before=" not in reads[0],
                   f"the cold-start read was not the newest page of All: {reads[0]}")
-            # After the token was proved and the live stream answered: a read begun before the
-            # attach cannot answer for the stream's replay tail (`#43 replay-burst-double-read`).
+            # After the token was proved: `#3207` removed the stream-attach gate from
+            # `payReopenRead()` so the live stream (`applyClientConfig`) and the reopen read
+            # (`payReopenRead`) start concurrently right after `/client-config` answers. Both
+            # must follow `/client-config`, but their TCP arrival order at the loopback server
+            # is not ordered (`#730`).
             with api.lock:
                 order = [r for r in api.requests if "/client-config" in r or "/stream" in r or r in reads]
             kinds = ["config" if "/client-config" in r else "stream" if "/stream" in r else "read" for r in order]
-            check(kinds[:3] == ["config", "stream", "read"],
-                  f"the cold-start read did not wait for sign-in and the stream: {order}")
+            check(len(kinds) >= 3 and kinds[0] == "config" and set(kinds[1:3]) == {"stream", "read"},
+                  f"the cold-start read and stream did not wait for sign-in: {order}")
             deadline = time.monotonic() + STATE_S
             while time.monotonic() < deadline and not current(pill()):
                 page.wait_for_timeout(50)
