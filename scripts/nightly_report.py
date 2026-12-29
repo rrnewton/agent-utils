@@ -35,7 +35,7 @@ SCHEMA = "agent-utils-nightly/v1"
 #: that quietly means less is how the current nightly got its name.
 LANES: tuple[dict[str, object], ...] = (
     {"name": "portable-contract", "venue": "hosted", "scheduled": True,
-     "note": "eight group shards today; they overlap, so a partition comes first"},
+     "note": "generated namespace shards naming exact steps; only shared dependencies repeat"},
     {"name": "rust-msrv", "venue": "hosted", "scheduled": False,
      "note": "runs on push and pull requests only, so a toolchain floor can rot"},
     {"name": "python-minimum", "venue": "hosted", "scheduled": False,
@@ -112,7 +112,11 @@ def _version(command: str) -> str | None:
     path = shutil.which(command)
     if path is None:
         return None
-    done = subprocess.run((path, "--version"), capture_output=True, text=True, check=False)
+    try:
+        done = subprocess.run((path, "--version"), capture_output=True, text=True, errors="replace",
+                              check=False, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     line = (done.stdout or done.stderr).strip().splitlines()
     return line[0] if line else None
 
@@ -131,17 +135,29 @@ def cold_receipt(caches: list[str]) -> dict[str, object]:
         path = Path(raw).expanduser()
         if not path.is_absolute():
             path = REPO_ROOT / path
-        entries = (sorted(p.name for p in path.iterdir()) if path.is_dir()
-                   else ["<not a directory>"] if path.exists() else [])
+        try:
+            entries = (sorted(p.name for p in path.iterdir()) if path.is_dir()
+                       else ["<not a directory>"] if path.exists() else [])
+        except OSError:
+            entries = ["<unreadable>"]
         checked.append({
             "path": raw, "exists": path.exists(),
             "empty": not entries, "entries": entries[:20],
         })
-    head = subprocess.run(
-        ("git", "rev-parse", "HEAD"), cwd=REPO_ROOT,
-        capture_output=True, text=True, check=False,
-    ).stdout.strip()
-    pins = REPO_ROOT / ".github" / "workflows" / "nightly-all.yml"
+    # A receipt that crashes costs the night its evidence, so every
+    # probe here records what it couldn't read instead of raising.
+    try:
+        head = subprocess.run(
+            ("git", "rev-parse", "HEAD"), cwd=REPO_ROOT,
+            capture_output=True, text=True, errors="replace", check=False, timeout=10,
+        ).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        head = ""
+    workflow = REPO_ROOT / ".github" / "workflows" / "nightly-all.yml"
+    try:
+        workflow_hash = hashlib.sha256(workflow.read_bytes()).hexdigest()
+    except OSError:
+        workflow_hash = None
     return {
         "schema": SCHEMA,
         "kind": "cold-receipt",
@@ -151,8 +167,12 @@ def cold_receipt(caches: list[str]) -> dict[str, object]:
         "tools": {name: _version(name) for name in ("rustc", "cargo", "node", "mypy", "git")},
         "caches": checked,
         "cold": all(bool(c["empty"]) for c in checked) if checked else False,
-        "pin_set_sha256": hashlib.sha256(pins.read_bytes()).hexdigest() if pins.exists() else None,
-        "note": "cold means every named cache was empty when this ran; name them all",
+        # The workflow alone, not #3183's pin set: that hash needs
+        # Chromium revisions nobody has installed yet at this point.
+        "workflow_sha256": workflow_hash,
+        "note": ("cold means every named cache was empty when this ran; "
+                 "tools are the PATH versions at that moment, and the graph "
+                 "may provision its own pinned copies afterwards"),
     }
 
 

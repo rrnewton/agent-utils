@@ -374,3 +374,17 @@ def test_backfilled_old_evidence_cannot_invent_a_regression(tmp_path: Path) -> N
     saved.write_text(json.dumps(tonight))
     tomorrow = nightly_report.report([f"lane={lane('newer', current)}"], str(saved))
     assert tomorrow["comparable"] is True and tomorrow["still_red"] == ["lane/g.x"]
+
+
+def test_an_unreadable_cache_is_recorded_not_raised(tmp_path: Path) -> None:
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        receipt = nightly_report.cold_receipt([str(locked)])
+    finally:
+        locked.chmod(0o700)
+    assert not receipt["cold"]
+    assert receipt["caches"][0]["entries"] == ["<unreadable>"]  # type: ignore[index]
+    assert "workflow_sha256" in receipt and "pin_set_sha256" not in receipt
+    assert "PATH versions" in str(receipt["note"])

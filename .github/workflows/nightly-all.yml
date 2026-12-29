@@ -120,6 +120,50 @@ jobs:
       # floating mypy once turned nights red on untouched files.
       - name: install the tooling the contract runs on
         run: python -m pip install --upgrade -c validation/python-tools.txt setuptools mypy playwright pytest pyyaml types-PyYAML websockets
+      # Coldness is a claim about a moment (#3244), so the receipt runs
+      # after the pinned toolchains exist to print their own versions
+      # and before anything fetches into a build cache: cargo below,
+      # Chromium after it, and the graph's own Node and package
+      # provisioning. The pip cache above isn't named, since the
+      # tooling install is what the versions need and it builds nothing
+      # the contract measures.
+      # It doesn't gate the shard. A hosted image that ships a cargo
+      # registry should read cold:false with the entries named, because
+      # turning the night red over the image would train readers to
+      # ignore the receipt, and the tool records unreadable caches
+      # rather than crashing for the same reason. The node version here
+      # is the workflow's, since the graph provisions its pinned Node
+      # into the cache this receipt just proved empty.
+      # Capture shouldn't prevent or overturn the measurement, so the
+      # receipt and both keeps continue on error: a network hiccup
+      # uploading evidence mustn't turn a green contract red, and a
+      # receipt crash mustn't cost the shard before cargo even runs.
+      - name: record whether this shard starts cold
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nightly"
+          python3 scripts/nightly_report.py cold-receipt --json \
+            --cache rs/target --cache vibe-talk/target \
+            --cache ext/minibeads/target --cache .dagrun \
+            --cache .mypy_cache --cache py/.mypy_cache \
+            --cache vibe-talk/contract/node_modules \
+            --cache py/tests/js/browser/node_modules \
+            --cache "${XDG_CACHE_HOME:-$HOME/.cache}/agent-utils/node" --cache ~/.cache/ms-playwright \
+            --cache ~/.cargo/registry --cache ~/.cargo/git --cache ~/.npm \
+            > "$RUNNER_TEMP/nightly/cold-receipt.json"
+          cat "$RUNNER_TEMP/nightly/cold-receipt.json"
+      # Uploaded now rather than beside the evidence, because a shard
+      # cancelled at the 90-minute timeout may never reach an always()
+      # step, and that night is exactly the one whose start wants proof.
+      - name: keep the cold receipt
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-cold-${{ matrix.shard.name }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/nightly/cold-receipt.json
+          if-no-files-found: error
+          retention-days: 90
       - name: fetch locked Rust dependencies
         run: cargo fetch --locked --manifest-path rs/Cargo.toml
 
@@ -197,7 +241,25 @@ jobs:
           BOX_FLAGS: --allow-cgroup-failure
           AGENT_UTILS_CROSS_ALLOW_SKIP: boxing,eight-cpu,pid-namespace
           STEPS: ${{ matrix.shard.steps }}
-        run: python3 scripts/validate.py --steps "$STEPS" --keep-going
+        run: python3 scripts/validate.py --steps "$STEPS" --keep-going --evidence-dir "$RUNNER_TEMP/nightly/evidence"
+
+      # The structured plan and records nightly_report.py reads (#3244,
+      # #3143). Without this the notifier can name the run and nothing
+      # else, and a red night can't be routed or compared with the one
+      # before it. A timed-out shard may not reach this step; its cold
+      # receipt already left. Naming that lane unmeasured still wants
+      # an assembler that reads the plan matrix, since the report only
+      # knows the NAME=DIR pairs a caller hands it; this step is the
+      # capture that assembler will read.
+      - name: keep the shard evidence
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-evidence-${{ matrix.shard.name }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/nightly/evidence
+          if-no-files-found: ignore
+          retention-days: 90
 
       # Same reasoning as the per-push workflow: the gate is a completely-broken detector, so the
       # value of the nightly run is the SERIES, and a series has to be kept to be a series.

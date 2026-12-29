@@ -2563,7 +2563,8 @@ def test_ci_runs_the_whole_graph_past_a_failure() -> None:
     assert 'python3 scripts/validate.py --base "$BASE" --steps "$STEPS" --keep-going' in \
         _runs(validate_job)
     nightly = _job(_workflow("nightly-all.yml"), "contract")
-    assert 'python3 scripts/validate.py --steps "$STEPS" --keep-going' in _runs(nightly)
+    assert any(run.startswith('python3 scripts/validate.py --steps "$STEPS" --keep-going')
+               for run in _runs(nightly))
 
 
 def test_hosted_validation_checks_out_the_pinned_issue_reader_and_pins_mypy() -> None:
@@ -2762,6 +2763,56 @@ def test_no_workflow_takes_whatever_rust_is_newest() -> None:
     }
     assert "1.85.0" in used and len(used) == 2, used
     assert all(re.fullmatch(r"1\.\d+\.\d+", version) for version in used), used
+
+
+def test_the_nightly_records_coldness_before_any_cache_fills() -> None:
+    """#3244: the receipt existed and nothing called it, so a night
+    couldn't prove how it started and kept no records to route."""
+    contract = _job(_workflow("nightly-all.yml"), "contract")
+    steps = _steps(contract)
+    names = [str(step.get("name", "")) for step in steps]
+    receipt = names.index("record whether this shard starts cold")
+    # After the pinned tooling can print its versions, before cargo,
+    # Chromium or the graph provisions anything into a build cache.
+    assert names.index("install the tooling the contract runs on") < receipt
+    for later in ("fetch locked Rust dependencies",
+                  "Chromium only for a shard that opens one",
+                  "the entire portable current-toolchain contract"):
+        assert receipt < names.index(later), later
+    run = str(steps[receipt]["run"])
+    for cache in ("rs/target", "vibe-talk/target", ".dagrun",
+                  "vibe-talk/contract/node_modules",
+                  "py/tests/js/browser/node_modules",
+                  "ext/minibeads/target", ".mypy_cache", "py/.mypy_cache",
+                  '"${XDG_CACHE_HOME:-$HOME/.cache}/agent-utils/node"',
+                  "~/.cache/ms-playwright",
+                  "~/.cargo/registry", "~/.cargo/git", "~/.npm"):
+        assert f"--cache {cache}" in run, cache
+    assert "if" not in steps[receipt]  # every shard, not browser ones alone
+    # The receipt leaves before the long contract can time out, while
+    # the evidence upload survives an ordinary red shard.
+    keep = {str(step.get("name")): step for step in steps}
+    assert names.index("keep the cold receipt") == receipt + 1
+    assert keep["keep the cold receipt"]["with"]["if-no-files-found"] == "error"  # type: ignore[index]
+    assert keep["keep the shard evidence"].get("if") == "always()"
+    validate_run = str(keep["the entire portable current-toolchain contract"]["run"])
+    assert '--evidence-dir "$RUNNER_TEMP/nightly/evidence"' in validate_run
+    # No pull-request cache may ever reach this run.
+    workflow = _workflow("nightly-all.yml")
+    jobs = workflow["jobs"]
+    assert isinstance(jobs, dict)
+    # setup-python's cache: pip restores one just as surely.
+    for job in jobs.values():
+        if not isinstance(job, dict):
+            continue
+        for step in _steps(job):
+            options = step.get("with")
+            assert "actions/cache" not in str(step.get("uses", ""))
+            assert not (isinstance(options, dict) and "cache" in options), step
+    # Capture shouldn't prevent or overturn the measurement.
+    for name in ("record whether this shard starts cold", "keep the cold receipt",
+                 "keep the shard evidence"):
+        assert keep[name].get("continue-on-error") is True, name
 
 
 def test_the_nightly_notifier_survives_a_job_timeout() -> None:
