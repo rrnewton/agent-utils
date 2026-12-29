@@ -368,6 +368,7 @@ fn check(path: &Path) -> Result<Checked, String> {
                             | "declared.json"
                             | "readiness.json"
                             | "manifests.json"
+                            | "cached-oci-digests.json"
                     ) | None
                 )
             {
@@ -490,6 +491,69 @@ struct ReadinessEntry {
     key: Option<String>,
     reason: Option<String>,
     observed_secs: u64,
+}
+
+/// Schema and cap for `capacity/cached-oci-digests.json`, written by the host
+/// launcher beside `readiness.json` and read by `capacity-ad` to publish
+/// `FarmCachedOciDigests` (#702).
+const CACHED_OCI_SCHEMA: &str = "farmd/cached-oci-digests/v1";
+const CACHED_OCI_FILE_CAP: u64 = 64 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CachedOciDigestsFact {
+    schema: String,
+    observed_secs: u64,
+    digests: Vec<String>,
+}
+
+fn publish_cached_oci_digests(cfg: &WorkerConfig, observed_secs: u64, digests: Vec<String>) {
+    let mut clean = BTreeSet::new();
+    for d in digests {
+        if sha256_id(&d) {
+            clean.insert(d);
+        }
+    }
+    let fact = CachedOciDigestsFact {
+        schema: CACHED_OCI_SCHEMA.into(),
+        observed_secs,
+        digests: clean.into_iter().take(256).collect(),
+    };
+    let path = cfg.state_dir.join("capacity/cached-oci-digests.json");
+    let body = serde_json::to_string(&fact).unwrap_or_default();
+    if let Err(why) = atomic_write(&path, body.as_bytes()) {
+        eprintln!("farmd launcher: cached oci digests didn't write: {why}");
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Read `capacity/cached-oci-digests.json` if present, well-formed, and fresh
+/// within `READINESS_FUTURE_SECS` / `READINESS_STALE_SECS`. Anything missing,
+/// torn, or stale reads as empty so the cron overwrites stale digests in the
+/// startd ClassAd.
+fn cached_oci_digests_ad(cfg: &WorkerConfig, now: u64) -> Vec<String> {
+    let path = cfg.state_dir.join("capacity/cached-oci-digests.json");
+    let Some(bytes) = crate::htcondor::read_cap(&path, CACHED_OCI_FILE_CAP)
+        .filter(|b| b.len() as u64 <= CACHED_OCI_FILE_CAP)
+    else {
+        return Vec::new();
+    };
+    let Ok(fact) = serde_json::from_slice::<CachedOciDigestsFact>(&bytes) else {
+        return Vec::new();
+    };
+    if fact.schema != CACHED_OCI_SCHEMA
+        || fact.observed_secs > now.saturating_add(READINESS_FUTURE_SECS)
+        || now.saturating_sub(fact.observed_secs) > READINESS_STALE_SECS
+    {
+        return Vec::new();
+    }
+    let mut clean = BTreeSet::new();
+    for d in fact.digests {
+        if sha256_id(&d) {
+            clean.insert(d);
+        }
+    }
+    clean.into_iter().take(256).collect()
 }
 
 /// The readiness file: one dated verdict per profile, no sweep date
@@ -1571,6 +1635,7 @@ fn capacity_ad_from(cfg: &WorkerConfig, config_sha256: &str, observed: u64) -> S
     // past the quotes around it. The ready list is what matching
     // judges; the unready one, `name:code` each, is the operator's.
     let (ready, unready, ready_observed) = readiness_ad(cfg, observed);
+    let cached_oci_digests = cached_oci_digests_ad(cfg, observed);
     let (env_milli, env_memory) = if vetoed {
         (0, 0)
     } else if let Some(ref budget) = presence_budget {
@@ -1614,6 +1679,7 @@ fn capacity_ad_from(cfg: &WorkerConfig, config_sha256: &str, observed: u64) -> S
          FarmManifestsDataTier = \"{}\"\n\
          FarmManifestsGoverned = {}\n\
          FarmSlots = {}\n\
+         FarmCachedOciDigests = \"{}\"\n\
          FarmReadyProfiles = \"{}\"\n\
          FarmUnreadyProfiles = \"{}\"\n\
          FarmReadyObserved = {ready_observed}\n-\n",
@@ -1629,6 +1695,7 @@ fn capacity_ad_from(cfg: &WorkerConfig, config_sha256: &str, observed: u64) -> S
         m.tier,
         if m.governed { "True" } else { "False" },
         fact.as_ref().map(|f| f.foreground_slots).unwrap_or(cfg.slots),
+        cached_oci_digests.join(","),
         ready.join(","),
         unready.join(","),
     )
@@ -1871,6 +1938,7 @@ fn common(cfg: &PoolConfig, name: &str, address: &str, daemons: &str) -> String 
          NEGOTIATOR_INTERVAL = 20\n\
          NEGOTIATOR_CYCLE_DELAY = 5\n\
          NEGOTIATOR_MIN_INTERVAL = 5\n\
+         NEGOTIATOR_PRE_JOB_RANK = 0\n\
          CLAIM_PARTITIONABLE_LEFTOVERS = True\n\
          SCHEDD_INTERVAL = 15\n\
          CCB_HEARTBEAT_INTERVAL = 30\n\
@@ -2573,6 +2641,7 @@ impl Launcher {
         // running, where absence publishes no ready profile until
         // the first sweep below lands.
         let _ = std::fs::remove_file(cfg.state_dir.join("capacity/readiness.json"));
+        let _ = std::fs::remove_file(cfg.state_dir.join("capacity/cached-oci-digests.json"));
         // The manifest fact clears at the same moment, for the same
         // reason. A restarted launcher mustn't advertise yesterday's
         // image behind today's process, and absence already reads
@@ -2673,6 +2742,9 @@ impl Launcher {
                             }
                             logged = errors;
                         }
+                        let oci_observed = crate::now_ms() / 1000;
+                        let digests = worker::probe_cached_oci_digests_for_worker(&cfg);
+                        publish_cached_oci_digests(&cfg, oci_observed, digests);
                     }
                     if first {
                         // Set even where the config broke between
@@ -9131,5 +9203,80 @@ done < "$dir/names"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pool_templates_zero_negotiator_pre_job_rank_and_publish_cached_oci_digests() {
+        let d = dir("oci-rank-702");
+        let (p, _) = pool(&d);
+        let t = pool_templates(&p).unwrap();
+        assert!(
+            t.contains("NEGOTIATOR_PRE_JOB_RANK = 0\n"),
+            "missing NEGOTIATOR_PRE_JOB_RANK = 0 so job rank can decide (#702):\n{t}"
+        );
+
+        let state = d.join("state");
+        std::fs::create_dir_all(state.join("capacity")).unwrap();
+        let cfg_file = d.join("w.json");
+        std::fs::write(
+            &cfg_file,
+            json!({
+                "state_dir": &state,
+                "data_tier": "internal",
+                "slots": 2,
+                "cpus": 4,
+                "memory_bytes": 8u64 << 30,
+                "disk_bytes": 10u64 << 30,
+                "profiles": {"p": {"argv": ["/bin/true"], "classes": ["ci"]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = worker::load_config(&cfg_file).unwrap();
+        let observed = 1_700_000_000u64;
+        std::fs::write(
+            state.join("capacity/declared.json"),
+            json!({"cpu":0,"memory":0,"background":0,"disk":0,"slots":0,"background_slots":0,"observed_secs":observed})
+                .to_string(),
+        )
+        .unwrap();
+
+        // Missing file emits empty attribute rather than leaving stale ad values.
+        let empty_ad = capacity_ad_from(&cfg, &"c".repeat(64), observed);
+        assert!(
+            empty_ad.contains("FarmCachedOciDigests = \"\"\n"),
+            "{empty_ad}"
+        );
+
+        // Fresh digests are sorted, deduplicated, and bad entries are dropped.
+        let d1 = "1".repeat(64);
+        let d2 = "a".repeat(64);
+        publish_cached_oci_digests(
+            &cfg,
+            observed,
+            vec![d2.clone(), "not-a-digest".into(), d1.clone(), d2.clone()],
+        );
+        let warm_ad = capacity_ad_from(&cfg, &"c".repeat(64), observed + 10);
+        assert!(
+            warm_ad.contains(&format!("FarmCachedOciDigests = \"{d1},{d2}\"\n")),
+            "{warm_ad}"
+        );
+
+        // Stale publication clears back to empty.
+        let stale_ad = capacity_ad_from(&cfg, &"c".repeat(64), observed + READINESS_STALE_SECS + 1);
+        assert!(
+            stale_ad.contains("FarmCachedOciDigests = \"\"\n"),
+            "{stale_ad}"
+        );
+
+        // Future-dated publication beyond skew allowance clears back to empty.
+        publish_cached_oci_digests(&cfg, observed + READINESS_FUTURE_SECS + 5, vec![d1]);
+        let future_ad = capacity_ad_from(&cfg, &"c".repeat(64), observed);
+        assert!(
+            future_ad.contains("FarmCachedOciDigests = \"\"\n"),
+            "{future_ad}"
+        );
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

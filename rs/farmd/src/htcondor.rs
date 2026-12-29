@@ -103,7 +103,7 @@ const MANIFEST_CLAIMS_WORK_CAP: usize = 64;
 /// What `condor_status` is asked for. One list, so a field the
 /// parser reads can't quietly fall out of the fetch and read as
 /// absent on every node.
-const STATUS_ATTRS: &str = "Name,FarmNode,FarmPlacement,FarmSoakMemoryCapBytes,FarmGovernorSchema,FarmPreset,FarmBand,FarmBandSource,FarmBandCpuMillicores,FarmBandMemoryBytes,FarmBandMaxCpuMillicores,FarmBandMaxMemoryBytes,FarmBandObservedAt,FarmCpuPercent,FarmMemoryPercent,FarmForegroundCpuMilli,FarmForegroundMemoryMilli,FarmBackgroundMemoryMilli,FarmBaseCpuMillicores,FarmBaseMemoryBytes,FarmBackgroundConcurrency,FarmDeclaredCpuMillicores,FarmDeclaredMemoryBytes,FarmDeclaredBackgroundBytes,FarmDeclaredDiskBytes,FarmEnvelopeDiskBytes,FarmSlots,FarmMemoryShedding,FarmExternalCpuPercent,FarmDiskQuota,FarmProfiles,FarmReadyProfiles,FarmUnreadyProfiles,FarmReadyObserved,FarmLabels,FarmDataTier,FarmGoverned,FarmBudgetPercent,FarmBudgetReason,FarmGpuMemoryBytes,FarmFreeGpuMemoryBytes,FarmEnvelopeCpus,FarmEnvelopeMemoryMiB,FarmManifests,FarmManifestsObserved,FarmManifestsConfigDigest,FarmManifestsProfiles,FarmManifestsLabels,FarmManifestsDataTier,FarmManifestsGoverned,MyAddress,PartitionableSlot,SlotTypeId,FarmCapacityObserved,FarmVetoed,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom";
+const STATUS_ATTRS: &str = "Name,FarmNode,FarmPlacement,FarmSoakMemoryCapBytes,FarmGovernorSchema,FarmPreset,FarmBand,FarmBandSource,FarmBandCpuMillicores,FarmBandMemoryBytes,FarmBandMaxCpuMillicores,FarmBandMaxMemoryBytes,FarmBandObservedAt,FarmCpuPercent,FarmMemoryPercent,FarmForegroundCpuMilli,FarmForegroundMemoryMilli,FarmBackgroundMemoryMilli,FarmBaseCpuMillicores,FarmBaseMemoryBytes,FarmBackgroundConcurrency,FarmDeclaredCpuMillicores,FarmDeclaredMemoryBytes,FarmDeclaredBackgroundBytes,FarmDeclaredDiskBytes,FarmEnvelopeDiskBytes,FarmSlots,FarmMemoryShedding,FarmExternalCpuPercent,FarmDiskQuota,FarmProfiles,FarmReadyProfiles,FarmUnreadyProfiles,FarmReadyObserved,FarmCachedOciDigests,FarmLabels,FarmDataTier,FarmGoverned,FarmBudgetPercent,FarmBudgetReason,FarmGpuMemoryBytes,FarmFreeGpuMemoryBytes,FarmEnvelopeCpus,FarmEnvelopeMemoryMiB,FarmManifests,FarmManifestsObserved,FarmManifestsConfigDigest,FarmManifestsProfiles,FarmManifestsLabels,FarmManifestsDataTier,FarmManifestsGoverned,MyAddress,PartitionableSlot,SlotTypeId,FarmCapacityObserved,FarmVetoed,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom";
 
 pub(crate) fn manifest_fresh(observed: u64, now: u64) -> bool {
     observed <= now.saturating_add(MANIFEST_FUTURE_SECS)
@@ -1768,7 +1768,19 @@ impl HtCondorScheduler {
                     cas_peer_url: None,
                     cuda_probe_status: None,
                     oci_runner: None,
-                    cached_oci_digests: vec![],
+                    cached_oci_digests: fg["FarmCachedOciDigests"]
+                        .as_str()
+                        .map(|raw| {
+                            raw.split(',')
+                                .map(str::trim)
+                                .filter(|d| sha256_id(d))
+                                .map(String::from)
+                                .collect::<std::collections::BTreeSet<_>>()
+                                .into_iter()
+                                .take(256)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     self_report: None,
                     utilization: None,
                     image: None,
@@ -7050,6 +7062,57 @@ mod tests {
         job.spec.profile = "p".into();
         let plain = backend.submit_text(&job, 0, 1, 1, None, &[]);
         assert!(!plain.contains("FarmCachedOciDigests"), "{plain}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workers_from_ads_parses_farm_cached_oci_digests() {
+        let dir = std::env::temp_dir().join(format!(
+            "farmd-condor-cached-digests-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = HtCondorScheduler::new(CondorConfig {
+            backend: "htcondor".into(),
+            state_dir: dir.clone(),
+            submitter: "alice".into(),
+            condor_config: dir.join("condor_config"),
+            condor_bin_dir: None,
+            schedd: None,
+            inventory: vec!["ep1".into()],
+            upload_quota_bytes: 1 << 20,
+            upload_quota_files: 64,
+            log_cap_bytes: 1 << 20,
+            command_timeout_secs: 15,
+            capacity_staleness_secs: Some(120),
+        });
+        let d1 = "1".repeat(64);
+        let d2 = "b".repeat(64);
+        let now = 1_700_000_000u64;
+        let ads = vec![json!({
+            "Name": "slot1@ep1.pool.invalid",
+            "FarmNode": "ep1",
+            "FarmDataTier": "internal",
+            "FarmProfiles": "p:ci:foreground:none",
+            "FarmLabels": "",
+            "FarmCachedOciDigests": format!("{d2},bogus,{d1},{d2}"),
+            "MyAddress": "<127.0.0.1:19620?CCBID=127.0.0.1:19618#1>",
+            "PartitionableSlot": true,
+            "SlotTypeId": 1,
+            "FarmCapacityObserved": now,
+            "FarmVetoed": false,
+            "Cpus": 4,
+            "TotalCpus": 4,
+            "Memory": 8192,
+            "TotalMemory": 8192,
+            "Disk": 10_000_000,
+            "TotalDisk": 10_000_000,
+            "LastHeardFrom": now,
+        })];
+        let view = backend.workers_from_ads(&ads, None, now).unwrap();
+        assert_eq!(view.workers.len(), 1);
+        assert_eq!(view.workers[0].ad.cached_oci_digests, vec![d1, d2]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
