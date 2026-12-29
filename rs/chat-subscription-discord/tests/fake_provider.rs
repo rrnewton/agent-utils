@@ -1105,7 +1105,9 @@ fn the_ack_line_follows_the_bridge_acknowledgement_and_names_host_and_agent() {
         "an ACK call within its 8 s budget, the reaction at its own timeout: {timeouts:?}"
     );
     assert!(
-        timeouts.windows(2).any(|pair| pair[0] <= 8 && pair[1] == 20),
+        timeouts
+            .windows(2)
+            .any(|pair| pair[0] <= 8 && pair[1] == 20),
         "the helper's own --timeout-seconds (default 20) is restored for the reaction: {timeouts:?}"
     );
     // The bridge re-runs the acknowledgement (a lost response, long after the nonce window):
@@ -2459,4 +2461,247 @@ fn only_a_system_envelope_in_a_thread_is_delivered() {
         CommittableEvent::Checkpoint,
         "another bot carrying the schema gains nothing"
     );
+}
+
+/// Records what `publish_one` hands the transport for the Discord
+/// loop's answer.
+#[derive(Default)]
+struct LoopReplyTransport {
+    submissions: Vec<(String, String, String)>,
+}
+
+impl agentctl::chat_runtime::ReplyTransport for LoopReplyTransport {
+    fn send(
+        &mut self,
+        submission: agentctl::chat_runtime::ReplySubmission<'_>,
+    ) -> Result<String, agentctl::chat_runtime::OutboundFailure> {
+        agentctl::chat_runtime::validate_reply_submission(&submission)?;
+        self.submissions.push((
+            submission.channel_id.to_owned(),
+            submission.thread_id.to_owned(),
+            submission.body.to_owned(),
+        ));
+        Ok(format!(
+            "{}/messages/{}",
+            submission.channel_id,
+            1_900_000_000_000_000_000_u64 + self.submissions.len() as u64
+        ))
+    }
+}
+
+#[test]
+fn dailys_recorded_discord_envelope_reaches_bridge_admission_and_back() {
+    // #3455: the stub above proves classification in isolation, and
+    // this one gives the plugin a post a real Daily pass made
+    // (`producer-transcript.json`, tight cap and backlog included),
+    // inside the native thread Daily opened. The delivered batch
+    // then goes through `consume_one` into a real bridge, the way
+    // the service runs it. Admission used to hand-build its own
+    // Discord messages here, which meant the plugin's translation —
+    // physical thread channel in the message id, parent channel
+    // owning the thread — was never judged by the place check that
+    // refusing it would fail. The answer takes the trip back out
+    // through `publish_one`, so Discord has one too.
+    use agentctl::chat_runtime::{consume_one, BridgeState, ConsumedItem};
+    let transcript: Value = serde_json::from_str(include_str!(
+        "../../agentctl/tests/fixtures/definition-request/producer-transcript.json"
+    ))
+    .expect("transcript");
+    let case = transcript["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == "discord-tight-cap")
+        .expect("discord case")
+        .clone();
+    let posts: Vec<Value> = case["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|run| run["posts"].as_array().unwrap().iter().cloned())
+        .collect();
+    let snowflake = |value: &Value| value.as_str().unwrap().parse::<u64>().unwrap();
+    let channel = snowflake(&case["channel_id"]);
+    let bot = snowflake(&case["sender_id"]);
+    let root_post = &posts[0];
+    let envelope_post = posts
+        .iter()
+        .find(|post| post["kind"] == "envelope")
+        .unwrap();
+
+    let shared = Shared::default();
+    shared.with(|fake| {
+        fake.add_channel(
+            Snowflake::from_u64(channel),
+            Some(Snowflake::from_u64(GUILD)),
+        );
+        // History before the subscription, so the channel baselines
+        // at a real position: a thread opened in a channel with no
+        // held position starts at its newest message instead.
+        fake.push(DiscordMessage::new(
+            Snowflake::from_u64(snowflake(&root_post["provider_message_id"]) - 1_000_000),
+            Snowflake::from_u64(channel),
+            Snowflake::from_u64(OWNER),
+            "earlier",
+            None,
+        ));
+    });
+    // A real bridge, configured from the case: the tight budget of 2
+    // is this case's point, unlike the Slack default case.
+    let directory =
+        std::env::temp_dir().join(format!("discord-definition-loop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let root = directory.join("bridge");
+    let configuration = serde_json::from_value(json!({
+        "subscription_plugin": "discord",
+        "channel_ids": [channel.to_string()],
+        "allowed_senders": [OWNER.to_string()],
+        "agent_name": "coordinator",
+        "agent_label": "codex coordinator",
+        "outbound_enabled": true,
+        "discord_guild_id": GUILD.to_string(),
+        "ack_reaction": null,
+        "receipt_reaction": null,
+        "system_senders": [{
+            "channel": channel.to_string(),
+            "sender": bot.to_string(),
+            "daily_request_cap": case["envelope_budget"],
+        }],
+        "backend_configuration": {"schema": CONFIG_SCHEMA, "data": {
+            "bot_user_id": OURS.to_string(), "host": "newton-fedora",
+            "token_file": "/nonexistent/.env", "poll_seconds": 2, "heartbeat_seconds": 5
+        }},
+    }))
+    .expect("bridge configuration");
+    let state = BridgeState::initialize(&root, configuration).expect("bridge");
+    let mut backend = make_backend(&shared);
+    let mut subscription =
+        ChatSubscription::open(&mut backend, &state.subscribe_request().unwrap()).expect("open");
+    let consume = |subscription: &mut ChatSubscription| match consume_one(subscription, &state)
+        .expect("the bridge admits the batch")
+    {
+        ConsumedItem::Batch(admission) => admission,
+        other => panic!("expected a batch, got {other:?}"),
+    };
+    assert!(consume(&mut subscription).new_request_keys.is_empty());
+    let root_id = snowflake(&root_post["provider_message_id"]);
+    shared.with(|fake| {
+        let mut weekly = DiscordMessage::new(
+            Snowflake::from_u64(root_id),
+            Snowflake::from_u64(channel),
+            Snowflake::from_u64(bot),
+            root_post["text"].as_str().unwrap(),
+            None,
+        );
+        weekly.author_is_bot = true;
+        fake.push(weekly);
+    });
+    assert!(
+        consume(&mut subscription).new_request_keys.is_empty(),
+        "the weekly root earns nothing"
+    );
+    // Daily opens the thread after the root, in a later poll than
+    // the one that baselined the channel's threads.
+    shared.with(|fake| {
+        fake.add_thread(Snowflake::from_u64(root_id), Snowflake::from_u64(channel));
+        fake.push(thread_message(
+            snowflake(&envelope_post["provider_message_id"]),
+            snowflake(&envelope_post["provider_thread_id"]),
+            bot,
+            true,
+            envelope_post["text"].as_str().unwrap(),
+        ));
+    });
+    let admission = consume(&mut subscription);
+    subscription.close().expect("close");
+    assert!(
+        admission.system_refusals.is_empty(),
+        "the bridge refused the plugin's own delivery: {admission:?}"
+    );
+    assert_eq!(admission.new_request_keys.len(), 1, "{admission:?}");
+    let key = &admission.new_request_keys[0];
+    let record: Value = serde_json::from_slice(
+        &std::fs::read(root.join("requests").join(format!("{key}.json"))).unwrap(),
+    )
+    .unwrap();
+    let envelope = agentctl::chat_runtime::definition_request::parse_post(
+        envelope_post["text"].as_str().unwrap(),
+    )
+    .expect("Daily's envelope");
+    assert_eq!(
+        record["message"]["text"], envelope_post["text"],
+        "verbatim into admission"
+    );
+    assert_eq!(record["message"]["sender_id"], bot.to_string());
+    assert_eq!(record["message"]["channel_id"], channel.to_string());
+    assert_eq!(record["message"]["message_id"], envelope_post["message_id"]);
+    assert_eq!(record["message"]["thread_id"], envelope_post["thread_id"]);
+    assert_eq!(record["message"]["thread_reply"], json!(true));
+    assert_eq!(
+        record["message"]["provider_payload"]["data"]["origin"]["kind"],
+        "system"
+    );
+    assert_eq!(
+        serde_json::to_value(&envelope).unwrap(),
+        record["definition_request"],
+        "the sealed envelope whole"
+    );
+
+    // The answer trip: plain JSON naming the real correlation id,
+    // out through the bridge's own send path into the same thread.
+    // Discord stores text byte-exact, so the escaping costs nothing
+    // here and extraction needs no provider branch.
+    let term = &envelope.terms[0];
+    let identifier = format!("{}_1", record["reply_nonce"].as_str().unwrap());
+    let reply = format!(
+        "{} is the thing the lane waits on.\n\n```vibe-talk-definition-response\n{}\n```",
+        term.term,
+        json!({
+            "schema": agentctl::chat_runtime::definition_request::RESPONSE_SCHEMA,
+            "correlation_id": term.correlation_id,
+            "term": term.term,
+            "verdict": "defined",
+            "definition": "The thing the lane waits on.",
+            "definition_site": {
+                "kind": "link",
+                "href": "https://example.test/moonbase.rs#L12",
+                "label": "moonbase.rs",
+            },
+            "dependencies": [],
+            "scope": {"channel_id": channel.to_string()},
+            "date": "2026-09-21",
+        })
+    );
+    state
+        .submit_reply_authored(
+            key,
+            &identifier,
+            &reply,
+            &agentctl::chat_runtime::PostContext::unknown(),
+        )
+        .expect("answer stored");
+    let mut transport = LoopReplyTransport::default();
+    assert!(state
+        .publish_one(key, &mut transport)
+        .expect("publish")
+        .is_some());
+    assert_eq!(transport.submissions.len(), 1);
+    let (sent_channel, sent_thread, body) = &transport.submissions[0];
+    assert_eq!(sent_channel, &channel.to_string());
+    assert_eq!(sent_thread, envelope_post["thread_id"].as_str().unwrap());
+    let fence = body.split("```").nth(1).expect("a fence");
+    for bare in ["https://", "moonbase.rs", "2026-09-21"] {
+        assert!(!fence.contains(bare), "{bare:?} stands bare in {fence}");
+    }
+    let answer: Value = serde_json::from_str(
+        fence
+            .trim()
+            .strip_prefix("vibe-talk-definition-response")
+            .expect("label")
+            .trim(),
+    )
+    .expect("the fence reads back");
+    assert_eq!(answer["correlation_id"], term.correlation_id);
+    let _ = std::fs::remove_dir_all(&directory);
 }

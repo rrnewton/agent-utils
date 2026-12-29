@@ -840,6 +840,61 @@ def _selected_tags_for_paths(paths: list[str]) -> set[str]:
     return {step.tag for step in selected.steps}
 
 
+def test_the_definition_loop_fixtures_select_the_other_side() -> None:
+    """#3455: the recorded loop has no cross-crate dependency, so
+    freshness plus placement does the work, in that order. A producer
+    change selects its own suite and turns the exact fixture check
+    red, and regenerating then touches a path on the consumer's side,
+    which adds the other suite to the same diff.
+
+    Placement alone promises less than that, and this test says so
+    rather than leaving the READMEs to overclaim. Either fixture on
+    its own selects only its consumer, so a hand-edited fixture
+    doesn't run the side that generated it. The files also have to
+    exist: selection answers just as happily for a path nobody wrote.
+    """
+    requests = "rs/agentctl/tests/fixtures/definition-request/producer-transcript.json"
+    answers = "vibe-talk/tests/fixtures/definition_answers.json"
+    for fixture in (requests, answers):
+        assert (REPO_ROOT / fixture).is_file(), fixture
+        # A fixture nobody can parse isn't a loop either.
+        json.loads((REPO_ROOT / fixture).read_text(encoding="utf-8"))
+    bridge = {
+        "rust.agentctl.test",
+        "rust.chat-subscription.slack",
+        "rust.chat-subscription.discord",
+    }
+    groups, _b, components, _cb = selection_for([requests])
+    assert "agentctl" in components
+    assert bridge <= _selected_tags_for_paths([requests])
+    assert "vibe-talk" not in groups
+    assert "vibe-talk.test.unit" not in _selected_tags_for_paths([requests])
+    groups, _b, components, _cb = selection_for([answers])
+    assert "vibe-talk" in groups
+    assert "vibe-talk.test.unit" in _selected_tags_for_paths([answers])
+    assert bridge.isdisjoint(_selected_tags_for_paths([answers]))
+
+    # The sequence that actually closes it. Each producer's source
+    # selects the suite holding its freshness check, and the
+    # regenerated fixture beside that source brings in the consumer.
+    producer = "vibe-talk/src/definition_requests.rs"
+    assert "vibe-talk.test.unit" in _selected_tags_for_paths([producer])
+    together = _selected_tags_for_paths([producer, requests])
+    assert "vibe-talk.test.unit" in together and bridge <= together
+    answer_producer = "rs/chat-subscription-slack/tests/rescan.rs"
+    assert "rust.chat-subscription.slack" in _selected_tags_for_paths([answer_producer])
+    together = _selected_tags_for_paths([answer_producer, answers])
+    assert "vibe-talk.test.unit" in together and bridge <= together
+
+    # The README beside the transcript has to keep saying this, since
+    # a reader who believes placement runs both sides won't know why
+    # a hand edit is unsafe.
+    readme = (
+        REPO_ROOT / "rs/agentctl/tests/fixtures/definition-request/README.md"
+    ).read_text(encoding="utf-8")
+    assert "placement" in readme and "alone doesn't do the whole job" in readme
+    assert "hand-edited fixture wouldn't run the side that generated" in readme
+
 def test_examples_are_selected_by_their_sources_and_workspace_manifests() -> None:
     example_tags = {"examples.run.python", "examples.run.rust"}
 

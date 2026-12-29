@@ -939,6 +939,7 @@ mod tests {
             daily_glossary_terms: _,
             daily_ask_coding_agent: _,
             daily_definition_request_channels: _,
+            daily_definition_request_envelopes: _,
             llm: _,
         } = config();
         vec![
@@ -1040,6 +1041,11 @@ mod tests {
                     c.daily_definition_request_channels
                         .push("*team*".to_owned())
                 }),
+            ),
+            (
+                "daily_definition_request_envelopes",
+                false,
+                moved(|c| c.daily_definition_request_envelopes += 1),
             ),
         ]
     }

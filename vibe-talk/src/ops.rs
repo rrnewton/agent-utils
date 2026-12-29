@@ -13828,21 +13828,25 @@ async fn catchup_walk_whole(
 /// read a thread unfiltered: extraction's recorded thread, and the
 /// preview page's own check that a fill landed. Cache reads only — when
 /// the file can't prove what stands below, the walk stops and says so;
-/// when it holds nothing of the scope, the window is empty. A bound
-/// isn't an unproven walk here, as it never was for these callers.
+/// when it holds nothing of the scope, the window is empty. The end
+/// travels whole (`#3455`): a bound isn't an unproven walk, but it is
+/// an incomplete one, and a caller that retires work on "no answer"
+/// has to tell the two apart from an exhausted scope.
 async fn catchup_walk_scope(
     state: &AppState,
     channel_id: &ChannelId,
     view: crate::threads::TimelineView,
     thread_id: Option<&str>,
     target: usize,
-) -> (Vec<Message>, bool) {
+) -> (Vec<Message>, CatchupWalkEnd) {
     let mut walk = CatchupWalk::start(state, channel_id, view, thread_id).await;
     while walk.end().is_none() && walk.held.len() < target && !walk.bound_reached() {
         walk.step(state, channel_id).await;
     }
-    let unproven = walk.end() == Some(CatchupWalkEnd::Unproven);
-    (walk.held, unproven)
+    // No end of the walk's own means the target or a bound stopped it
+    // with more possibly standing below, which is a bound either way.
+    let end = walk.end().unwrap_or(CatchupWalkEnd::Bound);
+    (walk.held, end)
 }
 
 /// Teach `classification` one catchup batch or fill, through the raw
@@ -14052,7 +14056,35 @@ pub(crate) async fn held_thread_messages(
     channel: &ChannelId,
     thread_id: &str,
 ) -> Vec<Message> {
-    let (mut held, _) = catchup_walk_scope(
+    held_thread_read(state, channel, thread_id).await.0
+}
+
+/// What a cache walk of one thread proved about what stands below its
+/// oldest held row (`#3455`).
+///
+/// Only `Exhausted` lets a caller treat a missing answer as no answer,
+/// and even then only below the walk: a thread the copy holds nothing
+/// of reads exhausted, and an answer newer than the newest cached row
+/// is invisible either way. Retirement therefore also asks whether
+/// the read holds the request's own envelope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThreadProof {
+    /// Nothing stands below, or the copy holds none of the thread.
+    Exhausted,
+    /// The file couldn't prove what stands below.
+    Unproven,
+    /// A row, page or target bound stopped the walk early.
+    Bound,
+}
+
+/// [`held_thread_messages`] with what the walk proved, for extraction
+/// that retires a term when no answer stands (`#3455`).
+pub(crate) async fn held_thread_read(
+    state: &AppState,
+    channel: &ChannelId,
+    thread_id: &str,
+) -> (Vec<Message>, ThreadProof) {
+    let (mut held, end) = catchup_walk_scope(
         state,
         channel,
         crate::threads::TimelineView::Thread,
@@ -14063,7 +14095,12 @@ pub(crate) async fn held_thread_messages(
     held.sort_by_key(|message| (message.created_ms().unwrap_or(i64::MAX), message.id.clone()));
     held.dedup_by(|next, kept| next.id == kept.id);
     stamp(state, &mut held);
-    held
+    let proof = match end {
+        CatchupWalkEnd::Exhausted => ThreadProof::Exhausted,
+        CatchupWalkEnd::Unproven => ThreadProof::Unproven,
+        CatchupWalkEnd::Bound => ThreadProof::Bound,
+    };
+    (held, proof)
 }
 
 // --- the recap: a window labelled with what the owner has read --------------------------------

@@ -896,6 +896,27 @@ pub struct SummariesConfig {
     /// classify. Naming a channel here while its bridge lacks the
     /// class posts into silence, which the pending bound then clears.
     pub daily_definition_request_channels: Vec<String>,
+    /// The most definition-request envelopes one UTC day may put in
+    /// front of the bridge for one channel, backlog and today's
+    /// batch together (`#3455`).
+    ///
+    /// This is the producer's model of the bridge's daily admission
+    /// cap, so it's counted the bridge's way and must not exceed its
+    /// `daily_request_cap`: a persisted ledger charges each UTC day
+    /// for fresh posts, failures that may have landed, and adopted
+    /// copies nobody had charged, because attempts stand 24 hours
+    /// apart by their frozen start while a slow pass can post after
+    /// midnight. An envelope the bridge refuses isn't re-offered, and
+    /// its terms would stand out their bound having spent an attempt.
+    /// Oldest work posts first and the rest stands unposted. It isn't
+    /// a guarantee either way — a bridge that was down yesterday
+    /// admits yesterday's posts against today's cap — but variable
+    /// pass latency is normal operation, and the ledger makes that
+    /// case right. Excerpts in an envelope stay
+    /// in the asking channel whatever this says: retrieval may cross
+    /// channels for a model, while a readable weekly thread may not
+    /// repost another channel's words.
+    pub daily_definition_request_envelopes: usize,
     /// A direct Messages API summariser, when `[summaries.llm]` is present. `#233 llm-summarizer`.
     ///
     /// When present it is THE summariser, and it is also the one that names threads; see
@@ -928,6 +949,7 @@ impl Default for SummariesConfig {
             daily_glossary_terms: DEFAULT_DAILY_GLOSSARY_TERMS,
             daily_ask_coding_agent: None,
             daily_definition_request_channels: Vec::new(),
+            daily_definition_request_envelopes: DEFAULT_DAILY_DEFINITION_REQUEST_ENVELOPES,
             llm: None,
         }
     }
@@ -1305,6 +1327,12 @@ pub const DEFAULT_DAILY_GLOSSARY_TERMS: usize = 3;
 /// The hardest bound on `daily_glossary_terms`, so one noisy day can't turn
 /// the glossary cycle into the expensive part of the job.
 pub const MAX_DAILY_GLOSSARY_TERMS: usize = 10;
+/// Definition-request envelopes one UTC day may carry per channel,
+/// by default: the bridge's own default daily admission cap.
+pub const DEFAULT_DAILY_DEFINITION_REQUEST_ENVELOPES: usize = 16;
+/// The hardest bound on `daily_definition_request_envelopes`, which
+/// is the largest daily cap the bridge's configuration may ask for.
+pub const MAX_DAILY_DEFINITION_REQUEST_ENVELOPES: usize = 32;
 
 /// The most warm-up reference one Discuss read carries when `[summaries]` names no
 /// `catchup_warmup_max_chars`: about 1,500 tokens of READMEs and glossary — small
@@ -2450,6 +2478,7 @@ struct FileSummaries {
     daily_glossary_terms: Option<usize>,
     daily_ask_coding_agent: Option<bool>,
     daily_definition_request_channels: Option<Vec<String>>,
+    daily_definition_request_envelopes: Option<usize>,
     llm: Option<FileLlm>,
 }
 
@@ -3906,6 +3935,9 @@ fn summaries_config(
             .into_iter()
             .map(|channel| channel.trim().to_owned())
             .collect(),
+        daily_definition_request_envelopes: file
+            .daily_definition_request_envelopes
+            .unwrap_or(defaults.daily_definition_request_envelopes),
         llm,
     };
     for (index, rule) in summaries.catchup_glossaries.iter().enumerate() {
@@ -3960,6 +3992,19 @@ fn summaries_config(
         return Err(ConfigError::Invalid {
             field: "summaries.daily_definition_request_channels".to_owned(),
             detail: "every entry must name a channel id or a * name pattern".to_owned(),
+        });
+    }
+    if summaries.daily_definition_request_envelopes == 0
+        || summaries.daily_definition_request_envelopes > MAX_DAILY_DEFINITION_REQUEST_ENVELOPES
+    {
+        return Err(ConfigError::Invalid {
+            field: "summaries.daily_definition_request_envelopes".to_owned(),
+            detail: format!(
+                "must be from 1 to {MAX_DAILY_DEFINITION_REQUEST_ENVELOPES} envelopes per \
+                 channel per UTC day, and no more than the bridge's daily_request_cap, \
+                 not {}",
+                summaries.daily_definition_request_envelopes
+            ),
         });
     }
     if summaries.daily_ask_coding_agent == Some(true)

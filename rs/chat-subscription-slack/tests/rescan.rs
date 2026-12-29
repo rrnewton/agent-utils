@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentctl::chat_runtime::{consume_one, BridgeState, ConsumedItem};
 use chat_subscription::{
-    BackendConfiguration, ChannelId, ChatSubscription, CommittableEvent, DeliveryBatch,
-    InboundMessage, ProviderCursor, SenderId, SubscribeRequest, SubscriptionItem,
+    BackendConfiguration, ChannelId, ChatSubscription, CommittableEvent, DeliveryBatch, DeliveryId,
+    EventSequence, InboundMessage, MessageId, ProviderCursor, SenderId, SubscribeRequest,
+    SubscriptionItem, ThreadId,
 };
 use chat_subscription_slack::fake::{FakeStep, FakeTransport};
 use chat_subscription_slack::plugin::SlackBackend;
@@ -2693,5 +2694,552 @@ fn the_rescan_delivers_only_a_system_envelope_and_verbatim() {
         "the root and the chatter earn no delivery"
     );
     subscription.close().unwrap();
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+// --- #3455 the recorded fake-provider loop, bridge side ---
+
+/// What real Daily passes posted, recorded by vibe-talk's
+/// `definition_loop` integration test. The transcript stands under
+/// `rs/agentctl/`, so regenerating it after a producer change
+/// selects this component and this test has to admit the new bytes
+/// in the same diff. Placement alone isn't the mechanism, though:
+/// the transcript path by itself doesn't select vibe-talk, so the
+/// loop closes only because a producer change turns its freshness
+/// check red before anyone regenerates this file.
+const PRODUCER_TRANSCRIPT: &str =
+    include_str!("../../agentctl/tests/fixtures/definition-request/producer-transcript.json");
+
+fn loop_case(name: &str) -> Value {
+    let transcript: Value = serde_json::from_str(PRODUCER_TRANSCRIPT).expect("transcript");
+    assert_eq!(transcript["version"], 1);
+    transcript["cases"]
+        .as_array()
+        .expect("cases")
+        .iter()
+        .find(|case| case["name"] == name)
+        .unwrap_or_else(|| panic!("no case {name}"))
+        .clone()
+}
+
+fn loop_posts(case: &Value) -> Vec<Value> {
+    case["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .flat_map(|run| run["posts"].as_array().expect("posts").iter().cloned())
+        .collect()
+}
+
+fn text_of<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key]
+        .as_str()
+        .unwrap_or_else(|| panic!("{key} in {value}"))
+}
+
+/// A recorded post as Slack stores it, rather than as Daily sent it
+/// (#3455). Slack strips a fence's language label, so history returns
+/// a definition request with a bare fence; inserting the transcript
+/// text unchanged proved admission for bytes the rescan never sees.
+/// The transcript itself stays what the provider received, because
+/// that's what vibe-talk's freshness check can hold exact.
+fn slack_stored(text: &str) -> String {
+    text.replace(
+        &format!("```{}", agentctl::chat_runtime::definition_request::FENCE),
+        "```",
+    )
+}
+
+static LOOP_NOW: AtomicU64 = AtomicU64::new(T0);
+fn loop_clock() -> u64 {
+    LOOP_NOW.load(Ordering::SeqCst)
+}
+
+/// A bridge configured from the transcript case itself, so the
+/// channel and the system sender can't be typed differently here
+/// than the producer recorded them. The daily cap stays absent on
+/// purpose (#3455): this is the default case, so copying Daily's
+/// budget into it would prove nothing about the bridge's own 16.
+fn loop_state(root: &Path, directory: &Path, case: &Value) -> BridgeState {
+    assert_eq!(
+        case["envelope_budget"],
+        json!(agentctl::chat_runtime::definition_request::DEFAULT_DAILY_REQUEST_CAP),
+        "Daily budgets the default case against the bridge's default"
+    );
+    assert_eq!(case["envelope_budget"], json!(16));
+    let configuration = serde_json::from_value(json!({
+        "subscription_plugin": "slack",
+        "channel_ids": [text_of(case, "channel_id")],
+        "allowed_senders": [OWNER],
+        "agent_name": "coordinator",
+        "agent_label": "codex coordinator",
+        "outbound_enabled": true,
+        "slack_format": "converted",
+        "ack_reaction": null,
+        "receipt_reaction": null,
+        "system_senders": [{
+            "channel": text_of(case, "channel_id"),
+            "sender": text_of(case, "sender_id"),
+        }],
+        "backend_configuration": {"schema": "agentctl.slack.v1", "data": data(directory, json!({}))},
+    }))
+    .expect("bridge configuration");
+    BridgeState::initialize(root, configuration).expect("initialize bridge")
+}
+
+/// Consume until `limit` heartbeats in a row, keeping every
+/// admission whole. `drain` keeps only the keys, and a system
+/// refusal this test couldn't see would be the loop failing
+/// silently, which is what it exists to prevent.
+fn drain_admissions(
+    subscription: &mut ChatSubscription,
+    state: &BridgeState,
+    limit: usize,
+) -> Vec<agentctl::chat_runtime::BatchAdmission> {
+    let mut admissions = Vec::new();
+    let mut quiet = 0;
+    while quiet < limit {
+        match consume_one(subscription, state).expect("bridge admits every batch") {
+            ConsumedItem::Heartbeat => quiet += 1,
+            ConsumedItem::Batch(admission) => {
+                quiet = 0;
+                admissions.push(admission);
+            }
+            ConsumedItem::End => break,
+        }
+    }
+    admissions
+}
+
+/// The Slack transcript through the real plugin and a real bridge:
+/// the root and the envelopes stand in history as Slack stores them,
+/// fence labels stripped, the stream carries none of them, and the
+/// rescan is the only path in. Returns the bridge, its root, and the
+/// admissions.
+fn admit_slack_transcript(
+    name: &str,
+) -> (
+    PathBuf,
+    PathBuf,
+    BridgeState,
+    Value,
+    Vec<agentctl::chat_runtime::BatchAdmission>,
+) {
+    let case = loop_case("slack-default");
+    let posts = loop_posts(&case);
+    let directory = scratch(name);
+    let root = directory.join("bridge");
+    let state = loop_state(&root, &directory, &case);
+    // Open the lineage before the weekly root: the plugin rescues
+    // nothing older than its tracking start, and a bridge that
+    // started after Daily posted genuinely wouldn't see the week.
+    let root_ms = text_of(&posts[0], "provider_message_id")
+        .parse::<f64>()
+        .expect("root ts") as u64
+        * 1_000;
+    LOOP_NOW.store(root_ms - 120_000, Ordering::SeqCst);
+    let fake = FakeTransport::new();
+    fake.push_script(heartbeats(80));
+    for post in &posts {
+        let stored = slack_stored(text_of(post, "text"));
+        if post["kind"] == "envelope" {
+            assert_ne!(
+                stored,
+                text_of(post, "text"),
+                "the setup has to strip a label Daily really sent"
+            );
+            assert!(
+                !stored.contains(&format!(
+                    "```{}",
+                    agentctl::chat_runtime::definition_request::FENCE
+                )),
+                "{stored}"
+            );
+        }
+        let mut message = listed(
+            text_of(post, "provider_message_id"),
+            post["provider_thread_id"].as_str(),
+            text_of(&case, "sender_id"),
+            &stored,
+            &[],
+        );
+        message.channel_id = text_of(&case, "channel_id").to_owned();
+        message.subtype = Some("bot_message".to_owned());
+        fake.push_history(message);
+    }
+    let mut backend = backend(&fake, loop_clock);
+    let mut subscription =
+        ChatSubscription::open(&mut backend, &state.subscribe_request().unwrap()).unwrap();
+    let mut admissions = drain_admissions(&mut subscription, &state, 2);
+    LOOP_NOW.store(root_ms + 200_000, Ordering::SeqCst);
+    admissions.extend(drain_admissions(&mut subscription, &state, 4));
+    LOOP_NOW.store(root_ms + 500_000, Ordering::SeqCst);
+    admissions.extend(drain_admissions(&mut subscription, &state, 4));
+    subscription.close().unwrap();
+    (directory, root, state, case, admissions)
+}
+
+fn loop_record(root: &Path, key: &str) -> Value {
+    serde_json::from_slice(
+        &fs::read(root.join("requests").join(format!("{key}.json"))).expect("request record"),
+    )
+    .expect("record JSON")
+}
+
+fn loop_batch(
+    sequence: u64,
+    label: &str,
+    case: &Value,
+    post: &Value,
+    message_id: &str,
+    thread_id: &str,
+) -> DeliveryBatch {
+    let message = InboundMessage::new(
+        ChannelId::new(text_of(case, "channel_id")).unwrap(),
+        MessageId::new(message_id).unwrap(),
+        ThreadId::new(thread_id).unwrap(),
+        SenderId::new(text_of(case, "sender_id")).unwrap(),
+        slack_stored(text_of(post, "text")),
+        text_of(post, "timestamp"),
+        true,
+    )
+    .expect("normalized message");
+    DeliveryBatch::new(
+        EventSequence::new(sequence).unwrap(),
+        ProviderCursor::new(format!("loop-cursor-{label}")).unwrap(),
+        DeliveryId::new(format!("loop-delivery-{label}")).unwrap(),
+        vec![CommittableEvent::message_created(message)],
+    )
+    .expect("delivery")
+}
+
+#[test]
+fn the_rescan_admits_what_daily_actually_posted() {
+    // #3455 finding 4: the weekly test never parsed a post through
+    // bridge admission, and the bridge admitted fixture bytes whose
+    // values weren't producer-realistic. These posts are the ones a
+    // real Daily pass made through the real Slack client — a tabbed
+    // term, a backticked term with a trailing space, excerpts with a
+    // bare domain, a mention, a permalink, a tab and a bare date,
+    // split at the 4,000-byte cap — and they go through plugin
+    // classification and `BridgeState` admission together.
+    let (directory, root, state, case, admissions) = admit_slack_transcript("loop");
+    let posts = loop_posts(&case);
+    let envelopes: Vec<&Value> = posts
+        .iter()
+        .filter(|post| post["kind"] == "envelope")
+        .collect();
+    assert_eq!(posts[0]["kind"], "root");
+    assert!(!envelopes.is_empty());
+    let refusals: Vec<_> = admissions
+        .iter()
+        .flat_map(|admission| admission.system_refusals.iter())
+        .collect();
+    assert!(
+        refusals.is_empty(),
+        "the bridge refused Daily's own posts: {refusals:?}"
+    );
+    let keys: Vec<String> = admissions
+        .iter()
+        .flat_map(|admission| admission.new_request_keys.iter().cloned())
+        .collect();
+    assert_eq!(
+        keys.len(),
+        envelopes.len(),
+        "every envelope exactly one request, and the root nothing"
+    );
+    assert_eq!(state.request_keys().unwrap().len(), envelopes.len());
+    // The records hold the envelopes Daily sealed, place included.
+    for post in &envelopes {
+        let envelope =
+            agentctl::chat_runtime::definition_request::parse_post(text_of(post, "text"))
+                .expect("Daily's post parses");
+        let record = keys
+            .iter()
+            .map(|key| loop_record(&root, key))
+            .find(|record| record["definition_request"]["id"] == envelope.id)
+            .unwrap_or_else(|| panic!("no request for {}", envelope.id));
+        assert_eq!(record["message"]["message_id"], text_of(post, "message_id"));
+        assert_eq!(record["message"]["thread_id"], text_of(post, "thread_id"));
+        assert_eq!(record["message"]["sender_id"], text_of(&case, "sender_id"));
+        assert_eq!(
+            serde_json::to_value(&envelope).unwrap(),
+            record["definition_request"],
+            "the record carries the sealed envelope whole"
+        );
+        assert_eq!(
+            agentctl::chat_runtime::definition_request::parse_post(&slack_stored(text_of(
+                post, "text"
+            )))
+            .expect("stored form parses"),
+            envelope,
+            "Slack's stored framing carries the same envelope"
+        );
+    }
+    let terms: Vec<String> = envelopes
+        .iter()
+        .flat_map(|post| {
+            agentctl::chat_runtime::definition_request::parse_post(text_of(post, "text"))
+                .unwrap()
+                .terms
+                .into_iter()
+                .map(|term| term.term)
+        })
+        .collect();
+    assert_eq!(
+        terms,
+        ["gate lease", "moonbase", "zephyr"],
+        "cleaned before the wire"
+    );
+
+    // A replay and a moved thread, offered straight to admission:
+    // plugin dedupe would never redeliver the same ts, so the bridge
+    // is the layer that has to refuse a second copy Daily's crash
+    // retry could post under a new one.
+    use agentctl::chat_runtime::definition_request::SystemRefusal;
+    let post = envelopes[0];
+    let channel = text_of(&case, "channel_id");
+    let replay = state
+        .admit_batch(&loop_batch(
+            900,
+            "replay",
+            &case,
+            post,
+            &format!("{channel}/messages/1789992600.000000"),
+            text_of(post, "thread_id"),
+        ))
+        .expect("replay admission");
+    assert!(replay.new_request_keys.is_empty());
+    assert_eq!(
+        replay
+            .system_refusals
+            .iter()
+            .map(|held| held.reason)
+            .collect::<Vec<_>>(),
+        [SystemRefusal::Replayed]
+    );
+    let moved = state
+        .admit_batch(&loop_batch(
+            901,
+            "moved",
+            &case,
+            envelopes[1],
+            &format!("{channel}/messages/1789992700.000000"),
+            &format!("{channel}/threads/1789990000.000000"),
+        ))
+        .expect("moved admission");
+    assert!(moved.new_request_keys.is_empty());
+    assert_eq!(
+        moved
+            .system_refusals
+            .iter()
+            .map(|held| held.reason)
+            .collect::<Vec<_>>(),
+        [SystemRefusal::PlaceDisagrees]
+    );
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// Records what `publish_one` hands the transport, which is the
+/// wire body after link rendering and fence escaping.
+#[derive(Default)]
+struct LoopTransport {
+    submissions: Vec<(String, String, String)>,
+}
+
+impl agentctl::chat_runtime::ReplyTransport for LoopTransport {
+    fn send(
+        &mut self,
+        submission: agentctl::chat_runtime::ReplySubmission<'_>,
+    ) -> Result<String, agentctl::chat_runtime::OutboundFailure> {
+        self.submissions.push((
+            submission.channel_id.to_owned(),
+            submission.thread_id.to_owned(),
+            submission.body.to_owned(),
+        ));
+        Ok(format!(
+            "{}/messages/1789993{:03}.000000",
+            submission.channel_id,
+            self.submissions.len()
+        ))
+    }
+}
+
+#[test]
+fn the_agents_answers_go_out_escaped_and_converted() {
+    // #3455, the return trip's first half. The agent writes plain
+    // JSON, one reply per term as the prompt asks, and each reply
+    // takes the real path out: `publish_one` (which escapes the
+    // response fence so Slack finds no href, `moonbase.rs` label or
+    // bare date to auto-link inside a code block) and then this
+    // crate's Markdown-to-mrkdwn converter, which strips the fence
+    // label the way Slack's stored text does. The result stands in
+    // `vibe-talk/tests/fixtures/definition_answers.json`, under
+    // vibe-talk on purpose: a bridge or plugin change that moves
+    // these bytes turns this test red, and regenerating touches a
+    // vibe-talk path, so extraction has to prove it can still read
+    // them in the same diff.
+    //
+    // The fake transport doesn't auto-link, and neither does
+    // vibe-talk's loopback Slack fake. That limit doesn't matter
+    // here, because the escaped fence holds nothing linkable in
+    // the first place; the assertions below are what keep it so.
+    //
+    // Rewrite with `AGENTCTL_UPDATE_FIXTURES=1 cargo test
+    // --manifest-path rs/Cargo.toml -p chat-subscription-slack
+    // --test rescan the_agents_answers`, and read the diff.
+    let (directory, root, state, case, admissions) = admit_slack_transcript("loop-answers");
+    assert!(
+        admissions
+            .iter()
+            .all(|held| held.system_refusals.is_empty()),
+        "{admissions:?}"
+    );
+    let posts = loop_posts(&case);
+    let channel = text_of(&case, "channel_id").to_owned();
+    let keys = state.request_keys().unwrap();
+    let mut transport = LoopTransport::default();
+    let mut answers = Vec::new();
+    for post in posts.iter().filter(|post| post["kind"] == "envelope") {
+        let envelope =
+            agentctl::chat_runtime::definition_request::parse_post(text_of(post, "text")).unwrap();
+        let key = keys
+            .iter()
+            .find(|key| loop_record(&root, key)["definition_request"]["id"] == envelope.id)
+            .expect("request for envelope")
+            .clone();
+        for term in &envelope.terms {
+            let (kind, reply) = match term.term.as_str() {
+                "gate lease" => (
+                    "prose_only",
+                    "Gate lease is the exclusive hold a validation run keeps on the shared \
+                     gate slots until it finishes or expires. The runbook spells it out: \
+                     https://example.test/gate-lease"
+                        .to_owned(),
+                ),
+                "moonbase" => (
+                    "defined",
+                    format!(
+                        "Moonbase is the nightly job that sweeps stale cache entries before \
+                         the first gate runs, which is why the lane waits on it.\n\n\
+                         ```vibe-talk-definition-response\n{}\n```",
+                        json!({
+                            "schema": "vibe-talk-definition-response/v1",
+                            "correlation_id": term.correlation_id,
+                            "term": term.term,
+                            "verdict": "defined",
+                            "definition": "The nightly job that sweeps stale cache entries before the first gate runs.",
+                            "definition_site": {
+                                "kind": "link",
+                                "href": "https://example.test/moonbase#L12",
+                                "label": "moonbase.rs \u{2022} L12",
+                            },
+                            "dependencies": ["gate"],
+                            "scope": {"channel_id": channel},
+                            "date": "2026-09-21",
+                        })
+                    ),
+                ),
+                "zephyr" => (
+                    "not_a_term",
+                    format!(
+                        "Zephyr isn't jargon here. It's the ordinary word for a light wind, \
+                         used about the weather on the way in.\n\n\
+                         ```vibe-talk-definition-response\n{}\n```",
+                        json!({
+                            "schema": "vibe-talk-definition-response/v1",
+                            "correlation_id": term.correlation_id,
+                            "term": term.term,
+                            "verdict": "not_a_term",
+                            "scope": {"channel_id": channel},
+                            "date": "2026-09-21",
+                        })
+                    ),
+                ),
+                other => panic!("the loop has no answer written for {other}"),
+            };
+            // The reply id the prompt would have given, read from
+            // the record each time so a second reply to one request
+            // takes its own ordinal.
+            let record = loop_record(&root, &key);
+            let identifier = format!(
+                "{}_{}",
+                text_of(&record, "reply_nonce"),
+                record["next_reply_ordinal"].as_u64().expect("ordinal")
+            );
+            state
+                .submit_reply_authored(
+                    &key,
+                    &identifier,
+                    &reply,
+                    &agentctl::chat_runtime::PostContext::unknown(),
+                )
+                .expect("reply stored");
+            assert!(state
+                .publish_one(&key, &mut transport)
+                .expect("publish")
+                .is_some());
+            let (sent_channel, sent_thread, body) =
+                transport.submissions.last().expect("submission").clone();
+            assert_eq!(sent_channel, channel);
+            assert_eq!(sent_thread, text_of(post, "thread_id"));
+            let slack_text = chat_subscription_slack::mrkdwn::convert_markdown(&body);
+            assert!(
+                !slack_text.contains("```vibe-talk-definition-response"),
+                "Slack's stored text keeps no fence label: {slack_text}"
+            );
+            if kind == "prose_only" {
+                assert!(
+                    slack_text.contains("https://example.test/gate-lease"),
+                    "prose keeps its link for extraction to cite: {slack_text}"
+                );
+            } else {
+                let fence = slack_text.split("```").nth(1).expect("a fence");
+                for bare in ["https://", "moonbase.rs", "2026-09-21", "\u{2022}"] {
+                    assert!(!fence.contains(bare), "{bare:?} stands bare in {fence}");
+                }
+            }
+            answers.push(json!({
+                "term": term.term,
+                "correlation_id": term.correlation_id,
+                "kind": kind,
+                "body": body,
+                "slack_text": slack_text,
+            }));
+        }
+    }
+    assert_eq!(answers.len(), 3, "one reply per term");
+    let weekly = posts
+        .iter()
+        .find(|post| post["kind"] == "envelope")
+        .expect("envelope");
+    let fixture = json!({
+        "version": 1,
+        "channel_id": channel,
+        "thread_id": text_of(weekly, "thread_id"),
+        "provider_thread_id": text_of(weekly, "provider_thread_id"),
+        "author_id": BOT,
+        "answers": answers,
+    });
+    let rendered = format!("{}\n", serde_json::to_string_pretty(&fixture).unwrap());
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../vibe-talk/tests/fixtures/definition_answers.json");
+    if std::env::var_os("AGENTCTL_UPDATE_FIXTURES").is_some() {
+        fs::write(&path, &rendered).expect("write answers");
+    } else {
+        let held = fs::read_to_string(&path).unwrap_or_else(|_| {
+            panic!(
+                "no answer fixture at {}; generate it with AGENTCTL_UPDATE_FIXTURES=1 cargo test \
+                 --manifest-path rs/Cargo.toml -p chat-subscription-slack --test rescan the_agents_answers",
+                path.display()
+            )
+        });
+        assert_eq!(
+            held, rendered,
+            "the answers moved; if that's intended, regenerate with AGENTCTL_UPDATE_FIXTURES=1 \
+             cargo test --manifest-path rs/Cargo.toml -p chat-subscription-slack --test rescan \
+             the_agents_answers, and vibe-talk's closing test will judge the new bytes"
+        );
+    }
     fs::remove_dir_all(&directory).unwrap();
 }

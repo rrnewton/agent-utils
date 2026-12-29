@@ -21,6 +21,23 @@
 //! `tests/fixtures/definition-request/` pin the wire for the producer
 //! that lands in #3455 definition-requests-weekly-thread.
 //!
+//! Retrieval may cross channels while evidence only reaches a model,
+//! but excerpts don't. A weekly thread is readable by its channel's
+//! members, so admission refuses a source from anywhere else rather
+//! than trusting the producer to filter. That rule stays out of
+//! [`DefinitionRequest::validate`] on purpose, because every saved
+//! record revalidates on every read, and a trial deployment's request
+//! should be able to finish instead of wedging delivery and publish.
+//! Answer citations stay a separate matter: an id and a link name a
+//! message without reposting someone's paragraph. The bridge also
+//! owns transport escaping on the way back, since Slack auto-links
+//! bare domains and dates even inside a code block and an agent can't
+//! be trusted to hand-escape JSON. Every parseable response fence in a
+//! definition reply goes out re-rendered through [`fence_json`],
+//! including another envelope's answer in the same reply, because
+//! extraction scans the whole thread. Everything else stands as
+//! written.
+//!
 //! Channel, thread and message ids use the provider-neutral forms the
 //! subscription reports, such as `<channel>/threads/<root>` and
 //! `<channel>/messages/<id>`. That choice is what lets the bridge
@@ -34,9 +51,10 @@ pub const SCHEMA: &str = chat_subscription::DEFINITION_REQUEST_SCHEMA;
 /// The fence label a producer writes; a provider may strip it.
 pub const FENCE: &str = "vibe-talk-definition-request";
 /// The response schema the prompt names, which vibe-talk reads back
-/// out of the weekly thread (`#3455`). The bridge never parses an
-/// answer; it only has to ask for the shape extraction expects, so
-/// the two crates pin the spelling in shared fixtures.
+/// out of the weekly thread (`#3455`). The bridge doesn't judge an
+/// answer, but it does recognise this schema at send time, so a fence
+/// carrying it can travel with its links and dates escaped. The two
+/// crates pin the spelling in shared fixtures.
 pub const RESPONSE_SCHEMA: &str = "vibe-talk-definition-response/v1";
 /// The fence label an answer carries; a provider may strip it too.
 pub const RESPONSE_FENCE: &str = "vibe-talk-definition-response";
@@ -245,8 +263,10 @@ impl DependencyOutcome {
 /// One source message that used a term.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DefinitionSource {
-    /// The channel the message stands in. Retrieval may cross
-    /// channels even though the term's scope doesn't.
+    /// The channel the message stands in. Admission requires the
+    /// envelope's channel, since retrieval may cross channels for a
+    /// model while an excerpt reposted into a readable thread may
+    /// not. A saved record from before that rule still reads.
     pub channel_id: String,
     /// The bridge message id.
     pub message_id: String,
@@ -376,7 +396,9 @@ impl DefinitionRequest {
     }
 
     /// Validate every field and the hash, without judging where the
-    /// envelope stands. Admission compares its place with the post's.
+    /// envelope stands. Admission compares its place with the post's,
+    /// and it's also where the cross-channel excerpt refusal lives,
+    /// so this check can revalidate saved records safely.
     ///
     /// # Errors
     ///
@@ -448,6 +470,11 @@ impl DefinitionRequest {
             }
             let mut sources = BTreeSet::new();
             for source in &term.sources {
+                // The cross-channel excerpt rule isn't here (#3455).
+                // Saved records revalidate on every read, so putting
+                // it in `validate` would wedge a trial request that
+                // an older build already admitted; admission refuses
+                // new ones in `admit_system_post` instead.
                 if !valid_resource(&source.channel_id)
                     || !valid_resource(&source.message_id)
                     || !valid_resource(&source.thread_id)
@@ -549,35 +576,147 @@ fn valid_date(value: &str) -> bool {
         && parse_rfc3339_millis(&format!("{year:04}-{month:02}-{day:02}T12:00:00Z")).is_some()
 }
 
+/// Bullet glyphs [`fence_json`] escapes so a provider cannot rewrite
+/// them. Slack turned every U+2022 in a relay fence into `-` (#2160);
+/// the others are the same kind of list glyph.
+const SLACK_REWRITTEN_GLYPHS: [char; 6] = [
+    '\u{2022}', '\u{2023}', '\u{2043}', '\u{25aa}', '\u{25cf}', '\u{25e6}',
+];
+
+/// Punctuation [`fence_json`] strips from a token's ends before it
+/// judges the core. The set is part of the wire, so vibe-talk's copy
+/// has to hold exactly these characters.
+const TOKEN_EDGE_PUNCTUATION: &[char] = &[
+    ',', '.', ';', '!', '?', '(', ')', '[', ']', '{', '}', '<', '>', '"', '\'', '`',
+];
+
 /// Escape compact JSON so a provider can't rewrite it inside a fence.
 ///
-/// Slack auto-links bare domains and expands mentions even in code
-/// blocks, so `.`, `:`, `@`, `<`, `>`, `&`, `|`, and the backtick
-/// travel as JSON `\uXXXX` inside strings. Structural characters
-/// stay put. The relay learned this rule live, and the fixtures pin
-/// it here so the producer doesn't have to learn it again.
+/// This is the relay's `fence_json`, with the backtick this wire also
+/// needs, because the relay learned each rule live and neither side
+/// here should have to learn one again. Slack auto-links bare domains
+/// and expands mentions even in code blocks, so `.`, `:`, `@`, `<`,
+/// `>`, `&`, `|`, and the backtick travel as JSON `\uXXXX` inside
+/// strings, while structural characters stay put. Digits and `-` are
+/// escaped only in a linkable core. The code takes a
+/// whitespace-delimited token, strips leading and trailing punctuation
+/// in [`TOKEN_EDGE_PUNCTUATION`], and then asks whether what's left
+/// holds only digits and hyphens, with an optional leading `+`, and at
+/// least seven digits. That's what a phone number or a bare date is
+/// made of, and it's also what `landed 2026-12-21, then` leaves once
+/// the comma comes off; a token test that needed digits alone left
+/// that date bare, so a provider rewrite would have failed the
+/// request's hash after the producer had recorded it as posted. Only
+/// the core's digits and hyphens go, because escaping every digit in a
+/// hash or a timestamp would grow a fence for no linkable gain (#919).
+/// Bullet glyphs go too, after Slack turned every U+2022 inside a
+/// relay fence into `-` (#2160). The escaped form parses to the
+/// identical JSON, so a request's hash still verifies and an answer
+/// needs no reader-side repair. Vibe-talk holds the same algorithm,
+/// and the shared fixtures pin the two copies byte for byte.
 #[must_use]
 pub fn fence_json(json: &str) -> String {
+    let chars: Vec<char> = json.chars().collect();
+    // Whether each digit/`-` sits in a linkable core, computed in
+    // one pass over each JSON string's raw characters. A backslash
+    // escape or the closing quote ends a token.
+    let mut linkable = vec![false; chars.len()];
+    let mut in_string = false;
+    let mut escaped = false;
+    fn finish_token(
+        token_start: &mut Option<usize>,
+        end: usize,
+        chars: &[char],
+        linkable: &mut [bool],
+    ) {
+        let Some(mut start) = token_start.take() else {
+            return;
+        };
+        let mut end = end;
+        while start < end && TOKEN_EDGE_PUNCTUATION.contains(&chars[start]) {
+            start += 1;
+        }
+        while end > start && TOKEN_EDGE_PUNCTUATION.contains(&chars[end - 1]) {
+            end -= 1;
+        }
+        let core = &chars[start..end];
+        let digits = core.iter().filter(|ch| ch.is_ascii_digit()).count();
+        let phone_or_date = digits >= 7
+            && core
+                .iter()
+                .enumerate()
+                .all(|(index, ch)| ch.is_ascii_digit() || *ch == '-' || (*ch == '+' && index == 0));
+        if phone_or_date {
+            for index in start..end {
+                if chars[index].is_ascii_digit() || chars[index] == '-' {
+                    linkable[index] = true;
+                }
+            }
+        }
+    }
+    let mut token_start: Option<usize> = None;
+    for (index, &ch) in chars.iter().enumerate() {
+        if in_string && !escaped && ch != '"' && ch != '\\' {
+            if ch.is_whitespace() {
+                finish_token(&mut token_start, index, &chars, &mut linkable);
+                continue;
+            }
+            if token_start.is_none() {
+                token_start = Some(index);
+            }
+            continue;
+        }
+        finish_token(&mut token_start, index, &chars, &mut linkable);
+        if escaped {
+            escaped = false;
+        } else if in_string && ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            in_string = !in_string;
+        }
+    }
+    finish_token(&mut token_start, chars.len(), &chars, &mut linkable);
+
     let mut out = String::with_capacity(json.len());
     let mut in_string = false;
     let mut escaped = false;
-    for character in json.chars() {
+    for (index, &ch) in chars.iter().enumerate() {
         if in_string && !escaped {
-            match character {
-                '"' => in_string = false,
-                '\\' => escaped = true,
-                '.' | ':' | '@' | '<' | '>' | '&' | '|' | '`' => {
-                    out.push_str(&format!("\\u{:04x}", character as u32));
-                    continue;
+            match ch {
+                '"' => {
+                    in_string = false;
+                    out.push(ch);
                 }
-                _ => {}
+                '\\' => {
+                    escaped = true;
+                    out.push(ch);
+                }
+                '.' => out.push_str("\\u002e"),
+                ':' => out.push_str("\\u003a"),
+                '@' => out.push_str("\\u0040"),
+                '<' => out.push_str("\\u003c"),
+                '>' => out.push_str("\\u003e"),
+                '&' => out.push_str("\\u0026"),
+                '|' => out.push_str("\\u007c"),
+                '`' => out.push_str("\\u0060"),
+                '-' if linkable[index] => out.push_str("\\u002d"),
+                '0'..='9' if linkable[index] => out.push_str(&format!("\\u003{ch}")),
+                glyph if SLACK_REWRITTEN_GLYPHS.contains(&glyph) => {
+                    out.push_str(&format!("\\u{:04x}", u32::from(glyph)));
+                }
+                _ => out.push(ch),
             }
-        } else if in_string {
+            continue;
+        }
+        if escaped {
             escaped = false;
-        } else if character == '"' {
+            out.push(ch);
+            continue;
+        }
+        if ch == '"' {
             in_string = true;
         }
-        out.push(character);
+        out.push(ch);
     }
     out
 }
@@ -600,6 +739,86 @@ pub fn render_post(request: &DefinitionRequest) -> String {
          ```{FENCE}\n{}\n```",
         fence_json(&canonical)
     )
+}
+
+/// Make a definition reply's response fences safe for the wire (#3455).
+///
+/// The prompt asks for plain JSON carrying an `https` href, a short
+/// label and a date, and Slack auto-links all three inside a code
+/// block — `moonbase.rs` certainly, a bare date as a telephone link —
+/// so extraction would meet markup where a link should be and the
+/// prose fallback would quietly absorb the loss at model cost. The
+/// bridge fixes it here, at send time, because an agent can't be
+/// trusted to hand-escape JSON and a reader can't reliably undo a
+/// provider's markup. Escaping doesn't depend on the provider:
+/// serde reads `\u` escapes transparently, so Discord's byte-exact
+/// storage costs nothing and extraction needs no change. The stored
+/// reply keeps the agent's own text, which means a retry renders the
+/// same wire body and `chat sent` shows what the agent wrote.
+///
+/// Fences are found the way vibe-talk's extractor finds them: the body
+/// split on the fence marker, odd segments only, the response label
+/// or `json` stripped where one stands. Mirroring the reader is the
+/// point, since a fence it couldn't read anyway earns no rewrite, and
+/// a fence kept on the JSON's own line still gets one. Every segment
+/// whose JSON parses under [`RESPONSE_SCHEMA`] goes out re-rendered
+/// compact through [`fence_json`]. The correlation id gets no say,
+/// because extraction scans the whole weekly thread: an agent that
+/// answers two envelopes in one reply would otherwise send the second
+/// fence plain, and Slack would get to auto-link exactly the answer
+/// the extractor later reads. Callers gate this on the request being
+/// a definition request, so an ordinary reply never reaches it. The
+/// label, the whitespace around the JSON, the prose and every other
+/// fence stand exactly as written, while an unparseable fence passes
+/// through for the prose fallback to judge.
+pub(crate) fn escape_response_fences(body: &str) -> String {
+    if !body.contains("```") {
+        return body.to_owned();
+    }
+    body.split("```")
+        .enumerate()
+        .map(|(index, segment)| {
+            if index % 2 == 1 {
+                escaped_response_fence(segment).unwrap_or_else(|| segment.to_owned())
+            } else {
+                segment.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("```")
+}
+
+/// One fence segment with its JSON escaped, where the segment carries
+/// the response schema and nothing else about it moves.
+fn escaped_response_fence(segment: &str) -> Option<String> {
+    let after_open = segment.trim_start();
+    let mut start = segment.len() - after_open.len();
+    // The extractor strips either label by prefix and trims again, so
+    // `json{...}` and a label on the JSON's own line both read. Any
+    // other label leaves text the JSON parse below refuses.
+    if let Some(rest) = after_open
+        .strip_prefix(RESPONSE_FENCE)
+        .or_else(|| after_open.strip_prefix("json"))
+    {
+        start = segment.len() - rest.trim_start().len();
+    }
+    let end = segment.trim_end().len();
+    let json = segment.get(start..end)?;
+    // A plain parse, not the admission boundary's strict one: this
+    // is transport for the agent's own answer, and extraction still
+    // judges every field it files.
+    let value: Value = serde_json::from_str(json).ok()?;
+    if value.get("schema").and_then(Value::as_str) != Some(RESPONSE_SCHEMA) {
+        return None;
+    }
+    let mut canonical = String::new();
+    canonical_json(&value, &mut canonical);
+    Some(format!(
+        "{}{}{}",
+        &segment[..start],
+        fence_json(&canonical),
+        &segment[end..]
+    ))
 }
 
 fn keys_are(value: &Value, allowed: &[&str]) -> bool {
@@ -850,7 +1069,10 @@ pub(crate) fn render_prompt(request: &DefinitionRequest) -> String {
          \"key\":\"...\",\"heading\":\"...\"}}. A file and line without a link \
          isn't a site. Name the terms the definition leans on even where you didn't \
          spell them out, and say `unknown` rather than guessing when the evidence \
-         doesn't settle it.\n\n\
+         doesn't settle it. Write the JSON plainly: the bridge handles the \
+         transport escaping that keeps a provider from auto-linking the href, \
+         the label or the date inside the block, so don't escape anything by \
+         hand.\n\n\
          Request {} · week {} · resolver {} · extractor {}\n",
         single_line(&request.id),
         single_line(&request.week),
@@ -1132,6 +1354,21 @@ impl BridgeState {
         };
         if envelope.channel_id != source.channel_id || envelope.thread_id != source.thread_id {
             return Ok(Err(SystemRefusal::PlaceDisagrees));
+        }
+        // Excerpts don't cross channels (#3455). The scope check in
+        // `validate` isn't enough on its own, because global retrieval
+        // is exactly how another channel's message would reach this
+        // readable thread. The refusal lives here rather than in
+        // `validate`, though: that check revalidates saved records on
+        // every read, and a record an older build admitted should
+        // finish or retire instead of erroring on delivery, publish
+        // and any scan that propagates the read.
+        if envelope.terms.iter().any(|term| {
+            term.sources
+                .iter()
+                .any(|source| source.channel_id != envelope.channel_id)
+        }) {
+            return Ok(Err(SystemRefusal::InvalidEnvelope));
         }
         let now = unix_millis();
         let ledger = match ledger {

@@ -737,6 +737,16 @@ enabled = true
 # nothing and records its terms unattempted as sender_class_not_configured,
 # which is what keeps an older bridge from ever meeting a request.
 # daily_definition_request_channels = []
+# One UTC day carries at most daily_definition_request_envelopes request
+# envelopes per channel, backlog and today's batch together, oldest
+# first. The count stands in Daily's state rather than in a run, since a
+# slow pass can post after midnight and the next attempt falls on that
+# same UTC day; failures that may have landed pay into it too. Keep it no
+# higher than the bridge's daily_request_cap (16 by default there too):
+# an envelope the bridge refuses isn't re-offered, so its terms would
+# stand out their bound having spent an attempt.
+# Excerpts in a request never cross channels, whatever retrieval saw.
+# daily_definition_request_envelopes = 16   # 1 to 32 envelopes per channel per UTC day
 #
 # WTF lookup log (#2232): every WTF? lookup appends one JSON line (the selection, each search and
 # its hit count, candidate ids, the answer or the kind of miss, timings; never a token) under

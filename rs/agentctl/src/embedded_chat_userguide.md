@@ -215,7 +215,14 @@ Admission judges this sender before everything ordinary. Only a
 thread reply carrying one valid `vibe-talk-definition-request/v1`
 envelope becomes a request: bounded terms and sources, a hash, an id
 and idempotency key the bridge admits at most once, and a channel and
-thread that agree with the post itself. The weekly root, plain prose,
+thread that agree with the post itself. Every source has to stand in
+that channel too. Retrieval may cross channels while evidence only
+reaches a model, but an excerpt reposted into a thread the channel's
+members can read may not, so the bridge refuses the envelope rather
+than trusting the producer to filter. That refusal sits at admission
+only, though, so a request an older build already saved still reads,
+delivers and publishes instead of wedging every scan. The weekly
+root, plain prose,
 commands and invalid envelopes earn a log line and nothing in the
 chat. No bang command, binding, approval, grant or reaction is
 reachable from the class, an old grant for the bot narrows at once,
@@ -277,8 +284,27 @@ per term — prose a person can read, with a
 `vibe-talk-definition-response/v1` fence beside it naming the
 verdict, the definition, a definition site that links, its
 dependencies, the scope and the date — and vibe-talk reads that
-fence back out of the thread on a later daily run. A reply without
-one still counts where its prose defines the term beside a link.
+fence back out of the thread on a later daily run. Both directions
+travel escaped for transport, since Slack auto-links
+bare domains and dates even inside a code block and turns bullet
+glyphs into hyphens. Every parseable response fence in a definition
+reply goes out with its JSON re-rendered through the same escaping
+the request travelled under, including another envelope's answer in
+the same reply, since extraction scans the whole thread. The prose
+and an unparseable fence stand exactly as the agent wrote them, and
+an ordinary request's reply doesn't pass through any of it. Storage
+sizes a definition reply's parts by their escaped length, so escaping
+can't push a full part past the transport limit, while a part saved
+by an older build that would pass it goes out plain rather than
+failing at both levels. A reply already in `sending` also carries
+its unescaped rendering among the candidates for its operation ID,
+so an upgrade can't turn a bound ID into a conflict and a top-level
+post. That's on
+the wire only, so the stored reply and `chat sent` keep the agent's
+own text. A reply without a fence still counts where its prose
+defines the term beside a link, and an answer may cite another
+channel's message, because an id and a link aren't someone's
+paragraph.
 Enabling Daily enables that cycle on a fresh deployment, while a
 deployment whose Daily state already exists keeps asking off until
 its operator writes `daily_ask_coding_agent`, so configuring this

@@ -8,6 +8,11 @@
 //! scripted, so this file proves the server's half — the prompt it sends,
 //! the shape it refuses to file without, the timeline, the attempt bound,
 //! and the glossary cycle — not a live model's judgement.
+//!
+//! A few items are `pub(crate)` for `definition_loop`, which runs
+//! these same passes and records what the provider received. The
+//! alternative was a second fake backend and a second cache
+//! assembly, free to drift from the ones the daily tests prove.
 
 use std::sync::{Arc, Mutex};
 
@@ -20,13 +25,16 @@ use vibe_talk::model::{ChannelId, Message, MessageId, UserId};
 use vibe_talk::testing::{self, WRITE_CHANNEL};
 use vibe_talk::threads::{TimelinePage, TimelineRequest, TimelineView};
 
-const DAY: i64 = DAILY_INTERVAL_MS;
+/// One daily interval, for `definition_loop` too.
+pub(crate) const DAY: i64 = DAILY_INTERVAL_MS;
 
-fn base_ms() -> i64 {
+/// The fixtures' first instant: 2026-09-20T00:00:00Z, a Sunday.
+pub(crate) fn base_ms() -> i64 {
     vibe_talk::clock::instant_ms("2026-09-20T00:00:00Z").expect("base instant")
 }
 
-fn message_at(ms: i64, author_id: &str, content: &str) -> Message {
+/// One fixture message in the write channel at `ms`.
+pub(crate) fn message_at(ms: i64, author_id: &str, content: &str) -> Message {
     let numeric = MessageId::at_time_ms(ms).numeric().expect("snowflake");
     Message {
         system: None,
@@ -64,22 +72,49 @@ fn message_at(ms: i64, author_id: &str, content: &str) -> Message {
     }
 }
 
+/// The Discord-shaped provider the daily fixtures post to. It records
+/// every post exactly as it landed, which is what lets
+/// `definition_loop` transcribe real envelopes instead of rendering
+/// them again.
 #[derive(Default)]
-struct Backend {
+pub(crate) struct Backend {
     messages: Mutex<Vec<Message>>,
     posts: Mutex<Vec<String>>,
+    /// The provider's clock: `run_day` sets it to the run's instant,
+    /// and each post lands a second after the one before.
     next_ms: Mutex<i64>,
+    /// The account posts land as, where a fixture needs a real
+    /// snowflake. Unset keeps `bot`, which these fixtures name
+    /// throughout; `definition_loop` sets one, because a bridge
+    /// plugin may refuse a sender that isn't an account id.
+    pub(crate) posting_account: Mutex<Option<String>>,
     /// Daily state file a fixture wants read inside each post, so it can
     /// prove what a crash around the post would find on disk.
     watch_state: Mutex<Option<std::path::PathBuf>>,
     states_at_post: Mutex<Vec<DailyState>>,
     /// Every post as it landed, thread membership included.
-    posted: Mutex<Vec<Message>>,
+    pub(crate) posted: Mutex<Vec<Message>>,
     /// The provider's post cap in characters, where a fixture narrows it.
-    post_chars: Mutex<Option<usize>>,
+    pub(crate) post_chars: Mutex<Option<usize>>,
+    /// Thread posts that may land before the provider starts refusing
+    /// them, where a fixture stages a partial batch or an outage.
+    /// Roots still post, since the root isn't a thread post.
+    pub(crate) fail_thread_posts_after: Mutex<Option<usize>>,
+    /// The provider refuses thread posts outright rather than losing
+    /// the answer, where a fixture tells a certain refusal apart
+    /// from a failure that may have landed.
+    refuse_thread_posts: Mutex<bool>,
 }
 
 impl Backend {
+    /// The account this provider posts as.
+    fn account(&self) -> String {
+        self.posting_account
+            .lock()
+            .expect("account")
+            .clone()
+            .unwrap_or_else(|| "bot".to_owned())
+    }
     fn add(&self, messages: Vec<Message>) {
         let mut held = self.messages.lock().expect("messages");
         held.extend(messages);
@@ -95,7 +130,7 @@ impl Backend {
         self.posts.lock().expect("posts").push(content.to_owned());
         let mut next = self.next_ms.lock().expect("next");
         *next += 1_000;
-        let mut posted = message_at(*next, "bot", content);
+        let mut posted = message_at(*next, &self.account(), content);
         if let Some(thread) = thread {
             posted = in_thread(posted, thread, false, &MessageId(thread.to_owned()));
             // A native thread's root gains its membership when the
@@ -120,9 +155,15 @@ impl ChatClient for Backend {
     fn supports_threading(&self) -> bool {
         true
     }
+    fn self_author_id(&self) -> Option<String> {
+        // The account posts land as. Reconciliation judges a copy by
+        // it, so a fake that named none would let a foreign copy of
+        // exact bytes pass for the request.
+        Some(self.account())
+    }
     async fn identity(&self) -> Result<ChatIdentity, ChatError> {
         Ok(ChatIdentity {
-            id: "bot".to_owned(),
+            id: self.account(),
             username: "Reader bot".to_owned(),
             workspace: None,
         })
@@ -138,10 +179,20 @@ impl ChatClient for Backend {
     }
     async fn fetch_timeline(
         &self,
-        _channel: &ChannelId,
+        channel: &ChannelId,
         request: &TimelineRequest,
     ) -> Result<TimelinePage, ChatError> {
-        let all = self.messages.lock().expect("messages").clone();
+        // Channel-aware too: another channel's messages only reach a
+        // read of that channel, which is what lets a fixture prove
+        // retrieval saw an excerpt the envelope didn't carry.
+        let all: Vec<Message> = self
+            .messages
+            .lock()
+            .expect("messages")
+            .iter()
+            .filter(|held| held.channel_id == *channel)
+            .cloned()
+            .collect();
         // The view decides what a read holds (`#3467`), as the catchup
         // fixture's provider already had it. Answering every scope with
         // everything put thread replies in Main, which no provider does
@@ -196,6 +247,22 @@ impl ChatClient for Backend {
         content: &str,
         _reply_to: Option<&MessageId>,
     ) -> Result<Message, ChatError> {
+        if let Some(after) = *self.fail_thread_posts_after.lock().expect("failures") {
+            let landed = self
+                .posted
+                .lock()
+                .expect("posted")
+                .iter()
+                .filter(|held| held.thread.is_some())
+                .count();
+            if landed >= after {
+                return Err(if *self.refuse_thread_posts.lock().expect("refusals") {
+                    ChatError::Refused("the provider took nothing".to_owned())
+                } else {
+                    ChatError::Transport("the provider is down".to_owned())
+                });
+            }
+        }
         Ok(self.post(content, Some(thread_id)))
     }
     fn post_limit(&self, _channel: &ChannelId) -> vibe_talk::chat::PostLimit {
@@ -252,7 +319,9 @@ async fn cached_state(
 ) {
     cached_state_at(backend, extra, base_ms() + 2 * DAY).await
 }
-async fn cached_state_at(
+/// A cached deployment over `backend`, with the cache's clock at
+/// `clock_ms`.
+pub(crate) async fn cached_state_at(
     backend: Arc<Backend>,
     extra: &str,
     clock_ms: i64,
@@ -306,6 +375,18 @@ async fn fill_view(
     view: TimelineView,
     thread_id: Option<&str>,
 ) {
+    fill_channel(state, WRITE_CHANNEL, view, thread_id).await;
+}
+
+/// Fill one channel's scope through the internal read, as a page's
+/// ordinary read would. `definition_loop` fills its Slack channel
+/// this way, so the real client does the converting.
+pub(crate) async fn fill_channel(
+    state: &vibe_talk::state::AppState,
+    channel: &str,
+    view: TimelineView,
+    thread_id: Option<&str>,
+) {
     state
         .refresh_schedule
         .age(vibe_talk::cache_first::REFRESH_EVERY);
@@ -318,7 +399,7 @@ async fn fill_view(
             after: None,
             limit: 99,
         };
-        let (_, page) = vibe_talk::ops::timeline(state, Scope::Read, WRITE_CHANNEL, &request)
+        let (_, page) = vibe_talk::ops::timeline(state, Scope::Read, channel, &request)
             .await
             .expect("fill read");
         if !page.has_more {
@@ -729,7 +810,10 @@ async fn a_day_separates_product_from_churn_and_learns_its_terms() {
     // Day two's receipt is day two's: one answer read for no model call,
     // both learned terms in the warm-up it names, and nothing left to learn.
     let calibration = &daily.channels[WRITE_CHANNEL].calibration;
-    assert_eq!(calibration.pending.term_budget_used, 1);
+    assert_eq!(
+        calibration.pending.term_budget_used, 0,
+        "a fence scan charges no term budget"
+    );
     assert_eq!(calibration.pending.extractions, 1);
     assert_eq!(calibration.pending.learned, vec!["Moonbase".to_owned()]);
     assert_eq!(calibration.pending.spend.model_calls, 0, "{calibration:?}");
@@ -1075,6 +1159,11 @@ async fn an_unposted_prose_intent_becomes_one_envelope_batch() {
         pending.posts[0].envelope.idempotency_key
     );
     assert_eq!(pending.asked_ms, asked_ms);
+    assert_eq!(
+        attempt_of(&filed.channels[WRITE_CHANNEL], "moonbase").last_asked_ms,
+        asked_ms,
+        "a converted intent doesn't keep the seeded zero"
+    );
     // Posting the intent isn't reading a reply, and the receipt says so.
     let filed = load_state(&path).expect("state");
     let calibration = &filed.channels[WRITE_CHANNEL].calibration;
@@ -1115,9 +1204,10 @@ async fn an_unposted_prose_intent_becomes_one_envelope_batch() {
     assert!(again.posted());
 }
 
-/// `#3461`: a cap that defers a standing term and then covers none of the
-/// summary's unknowns leaves both halves named in the receipt, where the
-/// old state only carried a budget remainder that learning never spent from.
+/// Pending's prose budget defers a standing term without touching
+/// learning's cap (`#3455` cold review). The receipt names both halves:
+/// the deferred term waiting at the front, and the summary's unknowns
+/// attempted in full beside it.
 #[tokio::test]
 async fn the_receipt_names_what_the_cap_left_unattempted() {
     let base = base_ms();
@@ -1163,13 +1253,14 @@ async fn the_receipt_names_what_the_cap_left_unattempted() {
          ## Ops and infrastructure\n\nNothing blocked the feature.\n\n\
          ## Terms I didn't understand\n- delta\n- epsilon"
             .to_owned(),
+        "{\"term\": null}".to_owned(),
+        "{\"term\": null}".to_owned(),
     ]);
     let report = run_pass(&state, until).await.expect("daily pass");
     assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
-    assert_eq!(
-        backend.posts.lock().expect("posts").len(),
-        0,
-        "no new question"
+    assert!(
+        !backend.posts.lock().expect("posts").is_empty(),
+        "today's batch posted behind the standing question"
     );
 
     let filed = load_state(&path).expect("state");
@@ -1203,23 +1294,16 @@ async fn the_receipt_names_what_the_cap_left_unattempted() {
         }]
     );
     let learning = calibration.learning.as_ref().expect("learning ran");
-    assert_eq!(learning.term_budget_used, 0);
-    assert_eq!(learning.spend.model_calls, 0);
     assert_eq!(
-        learning.unattempted,
-        vec![
-            UnattemptedTerm {
-                term: "delta".to_owned(),
-                reason: UnattemptedReason::TermCap
-            },
-            UnattemptedTerm {
-                term: "epsilon".to_owned(),
-                reason: UnattemptedReason::TermCap
-            },
-        ],
-        "capped terms aren't misses, and nobody asked about them either"
+        learning.term_budget_used, 2,
+        "learning keeps the whole cap, {learning:?}"
     );
-    assert!(learning.question_terms.is_empty());
+    assert!(learning.unattempted.is_empty(), "{learning:?}");
+    assert_eq!(
+        learning.question_terms,
+        vec!["delta".to_owned(), "epsilon".to_owned()]
+    );
+    assert!(learning.question_posted);
 }
 
 /// `#3461`: calibration adds no automated request. With asking off, a term
@@ -1400,10 +1484,10 @@ async fn a_crash_around_the_model_or_the_post_keeps_the_receipt_so_far() {
     assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
 
     // Inside the summary model call, pending and the warm-up already stand
-    // on disk. The cap charge names the term the learned row settled.
+    // on disk, and the term a learned row settled charged nothing.
     let at_model = model.states.lock().expect("states");
     let held = &at_model[0].channels[WRITE_CHANNEL];
-    assert_eq!(held.calibration.pending.term_budget_used, 1);
+    assert_eq!(held.calibration.pending.term_budget_used, 0);
     assert_eq!(held.calibration.pending.extractions, 0);
     assert_eq!(held.calibration.pending.settled, vec!["zephyr".to_owned()]);
     let warmup = held
@@ -1538,7 +1622,8 @@ async fn malformed_and_missing_unknown_headings_read_as_not_reported() {
 // coding agent who may answer, Ada does ordinary work, and `owner` owns it.
 
 const WEEKLY: &str = "weekly-definitions";
-const HOUR: i64 = 3_600_000;
+/// One hour in milliseconds.
+pub(crate) const HOUR: i64 = 3_600_000;
 
 /// The test configuration with the coding agent named in the legacy
 /// `[discord]` section, where the provider actually reads it.
@@ -2147,7 +2232,7 @@ async fn a_question_outside_any_recorded_thread_never_learns_from_a_system_hit()
 /// `#3455` fixtures: one daily run at a time, with the model scripted
 /// for the summary and then for whatever learning or prose extraction
 /// the fixture expects.
-fn loop_config(terms: usize) -> String {
+pub(crate) fn loop_config(terms: usize) -> String {
     format!(
         "[summaries]\ndaily_channels = [\"lead team\"]\ndaily_max_messages = 50\n\
          daily_glossary_terms = {terms}\ndaily_ask_coding_agent = true\n\
@@ -2155,7 +2240,9 @@ fn loop_config(terms: usize) -> String {
     )
 }
 
-fn summary_reporting(unknowns: &[&str]) -> String {
+/// A scripted summary whose unknown-terms list is `unknowns`, each
+/// as its own `- ` bullet exactly as written.
+pub(crate) fn summary_reporting(unknowns: &[&str]) -> String {
     let listed = if unknowns.is_empty() {
         "- None".to_owned()
     } else {
@@ -2172,7 +2259,8 @@ fn summary_reporting(unknowns: &[&str]) -> String {
     )
 }
 
-fn usage(ms: i64, term: &str) -> Message {
+/// A coding-agent message that uses `term` without defining it.
+pub(crate) fn usage(ms: i64, term: &str) -> Message {
     message_at(
         ms,
         "agent",
@@ -2184,7 +2272,9 @@ fn usage(ms: i64, term: &str) -> Message {
     )
 }
 
-async fn run_day(
+/// One daily run ending at `until`, over `messages` the cache fills
+/// first and `answers` the model gives in order.
+pub(crate) async fn run_day(
     state: &vibe_talk::state::AppState,
     backend: &Arc<Backend>,
     summarizer: &Arc<vibe_talk::summarize::fake::FakeSummarizer>,
@@ -2200,7 +2290,8 @@ async fn run_day(
     assert_eq!(report.failed, 0, "{report:?}");
 }
 
-fn nulls(count: usize) -> Vec<String> {
+/// `count` model answers that define nothing.
+pub(crate) fn nulls(count: usize) -> Vec<String> {
     vec!["{\"term\": null}".to_owned(); count]
 }
 
@@ -2232,7 +2323,8 @@ fn defined_fence(correlation: &str, term: &str, definition: &str, dependencies: 
     )
 }
 
-fn held_state(dir: &testing::TempDir) -> ChannelState {
+/// Daily's filed record for the write channel.
+pub(crate) fn held_state(dir: &testing::TempDir) -> ChannelState {
     load_state(&dir.path().join("daily-summaries/state.json"))
         .expect("state")
         .channels[WRITE_CHANNEL]
@@ -2912,4 +3004,1564 @@ async fn no_writable_channel_or_classable_thread_means_no_request_and_a_reason()
         assert_eq!(unasked.len(), 1, "{name}: {unasked:?}");
         assert_eq!(unasked[0].reason, reason, "{name}");
     }
+}
+
+// `#3455` cold-review fixtures. Each one stages the failure the happy
+// path couldn't see: a cap the default actually uses, a provider that
+// refuses mid-batch, a cap that shrank, and the rest of the loop's
+// bounds.
+
+fn attempt_of(held: &ChannelState, term: &str) -> vibe_talk::definition_requests::TermAttempt {
+    held.definition_attempts
+        .iter()
+        .find(|held| held.normalized == term)
+        .unwrap_or_else(|| panic!("no attempt record for {term}"))
+        .clone()
+}
+
+fn reply_in(thread: &str, message: Message) -> Message {
+    in_thread(message, thread, false, &MessageId(thread.to_owned()))
+}
+
+#[tokio::test]
+async fn an_unanswered_batch_at_the_default_cap_doesnt_stall_learning() {
+    let base = base_ms();
+    let monday = base + DAY;
+    let backend = Arc::new(Backend::default());
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(3), base + 40 * DAY).await;
+    let mut answers = vec![summary_reporting(&["moonbase", "zephyr", "splice"])];
+    answers.extend(nulls(3));
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday,
+        vec![
+            usage(base + HOUR, "moonbase"),
+            usage(base + 2 * HOUR, "zephyr"),
+            usage(base + 3 * HOUR, "splice"),
+        ],
+        answers,
+    )
+    .await;
+    assert_eq!(held_state(&dir).pending_requests.len(), 1);
+
+    // Nobody answered by Tuesday. The fence scans are free, so
+    // learning still holds its whole cap and today's terms are asked
+    // rather than reading Capped for the next 27 days.
+    let tuesday = monday + DAY;
+    let mut answers = vec![summary_reporting(&["harbor", "quiesce", "ledger"])];
+    answers.extend(nulls(3));
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        tuesday,
+        vec![
+            usage(monday + HOUR, "harbor"),
+            usage(monday + 2 * HOUR, "quiesce"),
+            usage(monday + 3 * HOUR, "ledger"),
+        ],
+        answers,
+    )
+    .await;
+    let held = held_state(&dir);
+    assert_eq!(held.calibration.pending.term_budget_used, 0, "{held:?}");
+    assert_eq!(held.calibration.pending.extractions, 3);
+    let learning = held.calibration.learning.as_ref().expect("learning");
+    assert_eq!(learning.term_budget_used, 3, "{learning:?}");
+    assert!(learning.unattempted.is_empty(), "{learning:?}");
+    assert_eq!(learning.question_terms.len(), 3, "{learning:?}");
+    assert_eq!(held.pending_requests.len(), 2);
+    let weekly = held.pending_requests[1].thread_id.clone().expect("thread");
+    let correlation = held.pending_requests[1].terms[0].correlation_id.clone();
+    let later_term = held.pending_requests[1].terms[0].term.clone();
+
+    // Only the later batch gets an answer, and it counts while the
+    // first batch still stands in front of it.
+    backend.add(vec![reply_in(
+        &weekly,
+        message_at(
+            tuesday + HOUR,
+            "agent",
+            &defined_fence(&correlation, &later_term, "the place lanes wait", &[]),
+        ),
+    )]);
+    fill_view(&state, TimelineView::Thread, Some(&weekly)).await;
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        tuesday + DAY,
+        vec![message_at(tuesday + 2 * HOUR, "agent", "Search improved.")],
+        vec![summary_reporting(&[])],
+    )
+    .await;
+    let held = held_state(&dir);
+    assert_eq!(held.learned_terms, vec![later_term], "{held:?}");
+    assert_eq!(held.pending_requests.len(), 2, "the first batch stands");
+    assert_eq!(held.pending_requests[0].terms.len(), 3);
+}
+
+#[tokio::test]
+async fn a_partial_batch_reads_what_landed_and_reports_what_didnt() {
+    let base = base_ms();
+    let monday = base + DAY;
+    let backend = Arc::new(Backend::default());
+    *backend.post_chars.lock().expect("cap") = Some(1_300);
+    *backend.fail_thread_posts_after.lock().expect("failures") = Some(1);
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 40 * DAY).await;
+    let mut answers = vec![summary_reporting(&["moonbase", "zephyr"])];
+    answers.extend(nulls(2));
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday,
+        vec![
+            usage(base + HOUR, "moonbase"),
+            usage(base + 2 * HOUR, "zephyr"),
+        ],
+        answers,
+    )
+    .await;
+    let held = held_state(&dir);
+    assert_eq!(held.pending_requests[0].posts.len(), 2, "{held:?}");
+    assert!(held.pending_requests[0].posts[0].posted);
+    assert!(!held.pending_requests[0].posts[1].posted);
+    let learning = held.calibration.learning.as_ref().expect("learning");
+    assert_eq!(learning.requests_posted, 1, "{learning:?}");
+    assert!(learning.question_posted);
+    assert_eq!(learning.question_terms, vec!["moonbase".to_owned()]);
+    assert_eq!(learning.unasked.len(), 1, "{learning:?}");
+    assert_eq!(learning.unasked[0].term, "zephyr");
+    assert_eq!(
+        learning.unasked[0].reason,
+        vibe_talk::glossary_calibration::UnattemptedReason::QuestionNotPosted
+    );
+    let weekly = held.pending_requests[0].thread_id.clone().expect("thread");
+    let correlation = held.pending_requests[0].terms[0].correlation_id.clone();
+
+    // The envelope that landed gets its answer read while the other
+    // still can't post.
+    backend.add(vec![reply_in(
+        &weekly,
+        message_at(
+            monday + HOUR,
+            "agent",
+            &defined_fence(&correlation, "moonbase", "the nightly cache sweep", &[]),
+        ),
+    )]);
+    fill_view(&state, TimelineView::Thread, Some(&weekly)).await;
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday + DAY,
+        vec![message_at(monday + 2 * HOUR, "agent", "Search improved.")],
+        vec![summary_reporting(&[])],
+    )
+    .await;
+    let held = held_state(&dir);
+    assert_eq!(held.learned_terms, vec!["moonbase".to_owned()], "{held:?}");
+    assert_eq!(held.pending_requests[0].terms.len(), 1);
+    assert_eq!(held.pending_requests[0].terms[0].term, "zephyr");
+    assert!(held.calibration.pending.unattempted.iter().any(|held| {
+        held.term == "zephyr"
+            && held.reason == vibe_talk::glossary_calibration::UnattemptedReason::QuestionNotPosted
+    }));
+}
+
+#[tokio::test]
+async fn an_unposted_batch_expires_refunded_and_a_shrunk_cap_posts_no_fragments() {
+    // A provider that's down for a week doesn't spend a term's ask.
+    let base = base_ms();
+    let monday = base + DAY;
+    let backend = Arc::new(Backend::default());
+    *backend.fail_thread_posts_after.lock().expect("failures") = Some(0);
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 40 * DAY).await;
+    let mut answers = vec![summary_reporting(&["moonbase"])];
+    answers.extend(nulls(1));
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday,
+        vec![usage(base + HOUR, "moonbase")],
+        answers,
+    )
+    .await;
+    assert_eq!(attempt_of(&held_state(&dir), "moonbase").attempts, 1);
+    let later = monday + 8 * DAY;
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        later,
+        vec![message_at(later - DAY + HOUR, "agent", "Search improved.")],
+        vec![summary_reporting(&[])],
+    )
+    .await;
+    let held = held_state(&dir);
+    assert!(held.pending_requests.is_empty(), "{held:?}");
+    assert_eq!(
+        attempt_of(&held, "moonbase").attempts,
+        0,
+        "the agent never saw it"
+    );
+    assert!(held.calibration.pending.unattempted.iter().any(|held| {
+        held.term == "moonbase"
+            && held.reason == vibe_talk::glossary_calibration::UnattemptedReason::QuestionExpired
+    }));
+
+    // And a cap that shrank under a standing envelope defers it whole.
+    let backend = Arc::new(Backend::default());
+    *backend.fail_thread_posts_after.lock().expect("failures") = Some(0);
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 40 * DAY).await;
+    let mut answers = vec![summary_reporting(&["moonbase"])];
+    answers.extend(nulls(1));
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday,
+        vec![usage(base + HOUR, "moonbase")],
+        answers,
+    )
+    .await;
+    let posts_before = backend.posted.lock().expect("posted").len();
+    *backend.fail_thread_posts_after.lock().expect("failures") = None;
+    *backend.post_chars.lock().expect("cap") = Some(600);
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday + DAY,
+        vec![message_at(monday + HOUR, "agent", "Search improved.")],
+        vec![summary_reporting(&[])],
+    )
+    .await;
+    assert_eq!(
+        backend.posted.lock().expect("posted").len(),
+        posts_before,
+        "no fragments stand in the thread"
+    );
+    let held = held_state(&dir);
+    assert_eq!(held.pending_requests[0].terms.len(), 1, "it still stands");
+    assert!(!held.pending_requests[0].posts[0].posted);
+    assert!(held.calibration.pending.unattempted.iter().any(|held| {
+        held.term == "moonbase"
+            && held.reason == vibe_talk::glossary_calibration::UnattemptedReason::EnvelopeTooLarge
+    }));
+}
+
+#[tokio::test]
+async fn the_envelope_budget_spans_backlog_and_today_oldest_first() {
+    let base = base_ms();
+    let monday = base + DAY;
+    let backend = Arc::new(Backend::default());
+    *backend.post_chars.lock().expect("cap") = Some(1_300);
+    *backend.fail_thread_posts_after.lock().expect("failures") = Some(0);
+    let config = format!(
+        "{}daily_definition_request_envelopes = 2\n",
+        loop_config(10)
+    );
+    let (state, summarizer, dir) = cached_state_at(backend.clone(), &config, base + 40 * DAY).await;
+    let mut answers = vec![summary_reporting(&["moonbase", "zephyr"])];
+    answers.extend(nulls(2));
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday,
+        vec![
+            usage(base + HOUR, "moonbase"),
+            usage(base + 2 * HOUR, "zephyr"),
+        ],
+        answers,
+    )
+    .await;
+    assert_eq!(held_state(&dir).pending_requests[0].posts.len(), 2);
+
+    // The provider recovers on a day with a new term too. The backlog
+    // spends both envelopes, and today's batch stands for tomorrow
+    // instead of meeting the bridge's daily cap as a refusal.
+    *backend.fail_thread_posts_after.lock().expect("failures") = None;
+    let mut answers = vec![summary_reporting(&["harbor"])];
+    answers.extend(nulls(1));
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday + DAY,
+        vec![usage(monday + HOUR, "harbor")],
+        answers,
+    )
+    .await;
+    let held = held_state(&dir);
+    assert_eq!(held.calibration.pending.requests_posted, 2, "{held:?}");
+    let learning = held.calibration.learning.as_ref().expect("learning");
+    assert_eq!(learning.requests_posted, 0, "{learning:?}");
+    assert!(!learning.question_posted);
+    assert!(learning.question_terms.is_empty(), "{learning:?}");
+    assert_eq!(learning.unasked.len(), 1, "{learning:?}");
+    assert_eq!(
+        learning.unasked[0].reason,
+        vibe_talk::glossary_calibration::UnattemptedReason::BridgeDailyCap
+    );
+    assert_eq!(held.pending_requests.len(), 2, "today's batch stands");
+    assert!(
+        held.pending_requests[0].posted(),
+        "oldest first: the backlog is in"
+    );
+}
+
+#[tokio::test]
+async fn a_week_whose_only_term_is_too_large_gets_no_root() {
+    let base = base_ms();
+    let backend = Arc::new(Backend::default());
+    *backend.post_chars.lock().expect("cap") = Some(500);
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 40 * DAY).await;
+    let mut answers = vec![summary_reporting(&["moonbase"])];
+    answers.extend(nulls(1));
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        base + DAY,
+        vec![usage(base + HOUR, "moonbase")],
+        answers,
+    )
+    .await;
+    assert!(
+        backend.posted.lock().expect("posted").is_empty(),
+        "the probe split settled it before the root"
+    );
+    let held = held_state(&dir);
+    assert!(held.pending_requests.is_empty(), "{held:?}");
+    assert_eq!(attempt_of(&held, "moonbase").attempts, 0);
+    let learning = held.calibration.learning.as_ref().expect("learning");
+    assert!(learning.unasked.iter().any(|held| {
+        held.reason == vibe_talk::glossary_calibration::UnattemptedReason::EnvelopeTooLarge
+    }));
+}
+
+#[tokio::test]
+async fn tabbed_and_backticked_terms_post_envelopes_the_bridge_admits() {
+    let base = base_ms();
+    let backend = Arc::new(Backend::default());
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 40 * DAY).await;
+    let summary = "## Product changes\n\nSearch finds a bookmarked passage.\n\n\
+                   ## Ops and infrastructure\n\nThe sweep ran cleanly.\n\n\
+                   ## Terms I didn't understand\n- gate\tlease\n- `moonbase `\n- zephyr\u{7}lane"
+        .to_owned();
+    let mut answers = vec![summary];
+    answers.extend(nulls(2));
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        base + DAY,
+        vec![
+            usage(base + HOUR, "gate lease"),
+            usage(base + 2 * HOUR, "moonbase"),
+        ],
+        answers,
+    )
+    .await;
+    let held = held_state(&dir);
+    let terms: Vec<&str> = held.pending_requests[0]
+        .terms
+        .iter()
+        .map(|term| term.term.as_str())
+        .collect();
+    assert_eq!(terms, ["gate lease", "moonbase"], "{held:?}");
+    for post in &held.pending_requests[0].posts {
+        assert!(post.posted);
+        assert!(
+            post.envelope.bridge_admits(),
+            "{}",
+            post.envelope.render_post()
+        );
+    }
+    let learning = held.calibration.learning.as_ref().expect("learning");
+    assert!(
+        learning
+            .outcomes
+            .iter()
+            .any(|held| held.outcome == vibe_talk::understanding::TermOutcome::Ineligible),
+        "the control character reads as ineligible: {learning:?}"
+    );
+}
+
+#[tokio::test]
+async fn evidence_from_another_channel_reaches_the_model_and_not_the_thread() {
+    let base = base_ms();
+    let backend = Arc::new(Backend::default());
+    let mut other = message_at(
+        base - 2 * HOUR,
+        "agent",
+        "Moonbase OTHER-CHANNEL-MARKER owns the nightly cache sweep for this team, \
+         and moonbase runs before the first gate of the day.",
+    );
+    other.channel_id = ChannelId(testing::READ_CHANNEL.to_owned());
+    backend.add(vec![other]);
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 40 * DAY).await;
+    fill_channel(&state, testing::READ_CHANNEL, TimelineView::Flat, None).await;
+    let mut answers = vec![summary_reporting(&["moonbase"])];
+    answers.extend(nulls(1));
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        base + DAY,
+        vec![usage(base + HOUR, "moonbase")],
+        answers,
+    )
+    .await;
+    let calls = summarizer.prompt_calls();
+    assert!(
+        calls
+            .iter()
+            .any(|(_, prompt)| prompt.contains("OTHER-CHANNEL-MARKER")),
+        "retrieval still crosses channels for the model: {calls:?}"
+    );
+    let held = held_state(&dir);
+    for post in &held.pending_requests[0].posts {
+        assert!(
+            !post.envelope.render_post().contains("OTHER-CHANNEL-MARKER"),
+            "another channel's excerpt reached the weekly thread"
+        );
+        for term in &post.envelope.terms {
+            assert!(term
+                .sources
+                .iter()
+                .all(|source| source.channel_id == WRITE_CHANNEL));
+        }
+    }
+    assert!(backend
+        .posts
+        .lock()
+        .expect("posts")
+        .iter()
+        .all(|post| !post.contains("OTHER-CHANNEL-MARKER")));
+}
+
+#[tokio::test]
+async fn a_crash_retry_adopts_the_envelope_and_learns_its_answer() {
+    let base = base_ms();
+    let monday = base + DAY;
+    let backend = Arc::new(Backend::default());
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 40 * DAY).await;
+    let mut answers = vec![summary_reporting(&["moonbase"])];
+    answers.extend(nulls(1));
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday,
+        vec![usage(base + HOUR, "moonbase")],
+        answers,
+    )
+    .await;
+    let held = held_state(&dir);
+    let weekly = held.pending_requests[0].thread_id.clone().expect("thread");
+    let correlation = held.pending_requests[0].terms[0].correlation_id.clone();
+    let original = held.pending_requests[0].posts[0].message_id.clone();
+    backend.add(vec![reply_in(
+        &weekly,
+        message_at(
+            monday + HOUR,
+            "agent",
+            &defined_fence(&correlation, "moonbase", "the nightly cache sweep", &[]),
+        ),
+    )]);
+    fill_view(&state, TimelineView::Thread, Some(&weekly)).await;
+    // Every save after the envelope landed failed, and the post keys
+    // have long forgotten it. The state file is the only thing that
+    // doesn't know the envelope is in the thread, and the ledger
+    // charge rode in the saves that failed, so it's gone too.
+    let path = dir.path().join("daily-summaries/state.json");
+    let mut daily = load_state(&path).expect("state");
+    let channel = daily.channels.get_mut(WRITE_CHANNEL).expect("channel");
+    assert_eq!(channel.envelope_ledger["2026-09-21"], 1);
+    channel.envelope_ledger.clear();
+    let post = &mut channel.pending_requests[0].posts[0];
+    post.posted = false;
+    post.message_id = None;
+    post.posted_ms = None;
+    post.budget_charged = false;
+    save_state(&path, &daily).expect("rewind the save");
+    let posts_before = backend.posted.lock().expect("posted").len();
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday + DAY,
+        vec![message_at(monday + 2 * HOUR, "agent", "Search improved.")],
+        vec![summary_reporting(&[])],
+    )
+    .await;
+    assert_eq!(
+        backend.posted.lock().expect("posted").len(),
+        posts_before,
+        "no second copy went into the thread"
+    );
+    let held = held_state(&dir);
+    assert_eq!(
+        held.learned_terms,
+        vec!["moonbase".to_owned()],
+        "the answer to the first copy counts: {held:?}"
+    );
+    assert!(held.pending_requests.is_empty());
+    assert!(original.is_some());
+    assert_eq!(
+        held.envelope_ledger.get("2026-09-22"),
+        Some(&1),
+        "the adopted copy charges the day the bridge may admit it: {held:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_prose_fallback_reaches_the_fourth_candidate_and_files_no_verdict() {
+    let base = base_ms();
+    let monday = base + DAY;
+    let backend = Arc::new(Backend::default());
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 40 * DAY).await;
+    let mut answers = vec![summary_reporting(&["moonbase"])];
+    answers.extend(nulls(1));
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday,
+        vec![usage(base + HOUR, "moonbase")],
+        answers,
+    )
+    .await;
+    let weekly = held_state(&dir).pending_requests[0]
+        .thread_id
+        .clone()
+        .expect("thread");
+    let mut replies: Vec<Message> = (0..3)
+        .map(|at| {
+            reply_in(
+                &weekly,
+                message_at(
+                    monday + (at + 1) * HOUR,
+                    "agent",
+                    &format!("Moonbase came up again in passing, note {at}."),
+                ),
+            )
+        })
+        .collect();
+    replies.push(reply_in(
+        &weekly,
+        message_at(
+            monday + 4 * HOUR,
+            "agent",
+            "Moonbase is the nightly job that sweeps regenerable caches from idle slots. \
+             The code is https://example.test/moonbase#L12 if you want it.",
+        ),
+    ));
+    backend.add(replies);
+    fill_view(&state, TimelineView::Thread, Some(&weekly)).await;
+
+    // The model calls the first passing mention not_a_term. Prose
+    // defines or it says nothing, so no terminal verdict stands, and
+    // the three examined mentions don't come back tomorrow.
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday + DAY,
+        vec![message_at(monday + 5 * HOUR, "agent", "Search improved.")],
+        vec![
+            "{\"verdict\":\"not_a_term\",\"definition\":null,\"source_url\":null,\"dependencies\":[]}".to_owned(),
+            "{\"verdict\":\"none\"}".to_owned(),
+            "{\"verdict\":\"none\"}".to_owned(),
+            summary_reporting(&[]),
+        ],
+    )
+    .await;
+    let held = held_state(&dir);
+    assert!(held.learned_terms.is_empty(), "{held:?}");
+    assert_eq!(held.pending_requests.len(), 1);
+    assert_eq!(
+        attempt_of(&held, "moonbase").verdict,
+        None,
+        "no terminal prose verdict"
+    );
+    assert_eq!(held.calibration.pending.term_budget_used, 1);
+
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday + 2 * DAY,
+        vec![message_at(
+            monday + DAY + HOUR,
+            "agent",
+            "Search improved again.",
+        )],
+        vec![
+            "{\"verdict\":\"defined\",\"definition\":\"the nightly job that sweeps regenerable \
+             caches from idle slots\",\"source_url\":\"https://example.test/moonbase#L12\",\
+             \"dependencies\":[]}"
+                .to_owned(),
+            summary_reporting(&[]),
+        ],
+    )
+    .await;
+    assert_eq!(
+        held_state(&dir).learned_terms,
+        vec!["moonbase".to_owned()],
+        "the fourth candidate got its turn"
+    );
+}
+
+#[tokio::test]
+async fn the_reask_gap_measures_from_the_answer() {
+    let base = base_ms();
+    let monday = base + DAY;
+    let backend = Arc::new(Backend::default());
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 80 * DAY).await;
+    let mut answers = vec![summary_reporting(&["splice"])];
+    answers.extend(nulls(1));
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday,
+        vec![usage(base + HOUR, "splice")],
+        answers,
+    )
+    .await;
+    let held = held_state(&dir);
+    let weekly = held.pending_requests[0].thread_id.clone().expect("thread");
+    let correlation = held.pending_requests[0].terms[0].correlation_id.clone();
+    // Answered unknown on day 26 and read on day 27. Measuring from
+    // the ask would re-ask it the next day, which is what the bound's
+    // own comment promises won't happen.
+    backend.add(vec![reply_in(
+        &weekly,
+        message_at(
+            monday + 26 * DAY + HOUR,
+            "agent",
+            &fence_answer(&correlation, "splice", "unknown", ""),
+        ),
+    )]);
+    fill_view(&state, TimelineView::Thread, Some(&weekly)).await;
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday + 27 * DAY,
+        vec![message_at(
+            monday + 26 * DAY + 2 * HOUR,
+            "agent",
+            "Search improved.",
+        )],
+        vec![summary_reporting(&[])],
+    )
+    .await;
+    let held = held_state(&dir);
+    assert!(held.pending_requests.is_empty(), "{held:?}");
+    assert_eq!(
+        attempt_of(&held, "splice").last_answered_ms,
+        Some(monday + 26 * DAY + HOUR)
+    );
+    let posts_before = backend.posted.lock().expect("posted").len();
+    let mut answers = vec![summary_reporting(&["splice"])];
+    answers.extend(nulls(1));
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday + 28 * DAY,
+        vec![usage(monday + 27 * DAY + HOUR, "splice")],
+        answers,
+    )
+    .await;
+    assert_eq!(backend.posted.lock().expect("posted").len(), posts_before);
+    let held = held_state(&dir);
+    assert!(held
+        .calibration
+        .learning
+        .as_ref()
+        .expect("learning")
+        .unasked
+        .iter()
+        .any(|held| {
+            held.reason == vibe_talk::glossary_calibration::UnattemptedReason::ReaskTooSoon
+        }));
+}
+
+#[tokio::test]
+async fn a_prose_answer_given_on_day_two_survives_ten_days_down() {
+    let base = base_ms();
+    let backend = Arc::new(Backend::default());
+    let question = message_at(
+        base + 2 * HOUR,
+        "bot",
+        "The daily Discuss summary couldn't define Moonbase. What does Moonbase mean here?",
+    );
+    backend.add(vec![
+        question.clone(),
+        message_at(
+            base + DAY + HOUR,
+            "agent",
+            "Moonbase is the nightly job that sweeps regenerable caches from idle slots.",
+        ),
+        message_at(base + 10 * DAY + HOUR, "agent", "Search finds passages."),
+    ]);
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &daily_config(true), base + 20 * DAY).await;
+    fill(&state).await;
+    seed_pending(&dir, &question.id, base + 2 * HOUR, &["Moonbase"]);
+    summarizer.answer_prompts_with(vec![
+        "{\"defined\":true,\"definition\":\"the nightly job that sweeps regenerable caches \
+         from idle slots\"}"
+            .to_owned(),
+        summary_reporting(&[]),
+    ]);
+    let report = run_pass(&state, base + 11 * DAY).await.expect("daily pass");
+    assert_eq!(report.failed, 0, "{report:?}");
+    let held = held_state(&dir);
+    assert_eq!(
+        held.learned_terms,
+        vec!["Moonbase".to_owned()],
+        "read first, then expire: {held:?}"
+    );
+    assert!(held.pending_question.is_none());
+}
+
+#[tokio::test]
+async fn a_quiet_day_still_names_every_asking_refusal() {
+    let base = base_ms();
+    let backend = Arc::new(Backend::default());
+    // A read-only channel whose bridge isn't asserted either. Fixing
+    // one shouldn't reveal the other tomorrow, and a day nobody spoke
+    // shouldn't erase either explanation.
+    let config = "[summaries]\ndaily_channels = [\"build noise\"]\ndaily_max_messages = 50\n\
+                  daily_glossary_terms = 2\ndaily_ask_coding_agent = true\n";
+    let (state, _summarizer, dir) = cached_state_at(backend.clone(), config, base + 20 * DAY).await;
+    let report = run_pass(&state, base + DAY).await.expect("daily pass");
+    assert_eq!(report.due, 1, "{report:?}");
+    let filed = load_state(&dir.path().join("daily-summaries/state.json")).expect("state");
+    let held = &filed.channels[testing::READ_CHANNEL];
+    use vibe_talk::glossary_calibration::UnattemptedReason;
+    assert_eq!(
+        held.calibration.pending.asking_refusals,
+        vec![
+            UnattemptedReason::SenderClassNotConfigured,
+            UnattemptedReason::ChannelNotWritable
+        ],
+        "{held:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cited_message_has_to_mention_the_term_in_a_real_channel() {
+    let base = base_ms();
+    let monday = base + DAY;
+    let backend = Arc::new(Backend::default());
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 40 * DAY).await;
+    let unrelated = message_at(base + 2 * HOUR, "agent", "Search finds passages now.");
+    let mut answers = vec![summary_reporting(&["moonbase"])];
+    answers.extend(nulls(1));
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday,
+        vec![usage(base + HOUR, "moonbase"), unrelated.clone()],
+        answers,
+    )
+    .await;
+    let held = held_state(&dir);
+    let weekly = held.pending_requests[0].thread_id.clone().expect("thread");
+    let correlation = held.pending_requests[0].terms[0].correlation_id.clone();
+    // A real cached message that never names the term isn't its site.
+    backend.add(vec![reply_in(
+        &weekly,
+        message_at(
+            monday + HOUR,
+            "agent",
+            &fence_answer(
+                &correlation,
+                "moonbase",
+                "defined",
+                &format!(
+                    ",\"definition\":\"the nightly cache sweep\",\
+                     \"definition_site\":{{\"kind\":\"message\",\"channel_id\":\"{WRITE_CHANNEL}\",\
+                     \"message_id\":\"{}\"}},\"dependencies\":[]",
+                    unrelated.id
+                ),
+            ),
+        ),
+    )]);
+    fill_view(&state, TimelineView::Thread, Some(&weekly)).await;
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday + DAY,
+        vec![message_at(monday + 2 * HOUR, "agent", "Search improved.")],
+        vec!["{\"verdict\":\"none\"}".to_owned(), summary_reporting(&[])],
+    )
+    .await;
+    let held = held_state(&dir);
+    assert!(held.learned_terms.is_empty(), "{held:?}");
+    assert_eq!(held.pending_requests.len(), 1);
+
+    // Neither is a mention in a channel this server doesn't hold,
+    // resolved against the asking one by fallback.
+    backend.add(vec![reply_in(
+        &weekly,
+        message_at(
+            monday + DAY + HOUR,
+            "agent",
+            &fence_answer(
+                &correlation,
+                "moonbase",
+                "defined",
+                &format!(
+                    ",\"definition\":\"the nightly cache sweep\",\
+                     \"definition_site\":{{\"kind\":\"message\",\"channel_id\":\"no-such-channel\",\
+                     \"message_id\":\"{}\"}},\"dependencies\":[]",
+                    unrelated.id
+                ),
+            ),
+        ),
+    )]);
+    fill_view(&state, TimelineView::Thread, Some(&weekly)).await;
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday + 2 * DAY,
+        vec![message_at(
+            monday + DAY + 2 * HOUR,
+            "agent",
+            "Search improved again.",
+        )],
+        vec!["{\"verdict\":\"none\"}".to_owned(), summary_reporting(&[])],
+    )
+    .await;
+    let held = held_state(&dir);
+    assert!(held.learned_terms.is_empty(), "{held:?}");
+    assert_eq!(held.pending_requests.len(), 1);
+}
+
+#[tokio::test]
+async fn a_thread_the_cache_cant_show_retires_nothing_and_a_down_model_still_bounds() {
+    let base = base_ms();
+    let monday = base + DAY;
+    // The cache holds none of the thread, envelope included, so the
+    // term stands well past its ordinary bound — but not forever.
+    let backend = Arc::new(Backend::default());
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 200 * DAY).await;
+    let mut answers = vec![summary_reporting(&["moonbase"])];
+    answers.extend(nulls(1));
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday,
+        vec![usage(base + HOUR, "moonbase")],
+        answers,
+    )
+    .await;
+    let path = dir.path().join("daily-summaries/state.json");
+    let mut daily = load_state(&path).expect("state");
+    daily
+        .channels
+        .get_mut(WRITE_CHANNEL)
+        .expect("channel")
+        .pending_requests[0]
+        .thread_id = Some("a-thread-the-copy-never-held".to_owned());
+    save_state(&path, &daily).expect("point at the cold thread");
+    let later = monday + 40 * DAY;
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        later,
+        vec![message_at(later - DAY + HOUR, "agent", "Search improved.")],
+        vec![summary_reporting(&[])],
+    )
+    .await;
+    assert_eq!(
+        held_state(&dir).pending_requests.len(),
+        1,
+        "no answer and no proof are different facts"
+    );
+    // A pruned thread doesn't get re-read forever, though, and the
+    // standing term blocks re-asking the whole time it stands.
+    let later = monday + 91 * DAY;
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        later,
+        vec![message_at(later - DAY + HOUR, "agent", "Search improved.")],
+        vec![summary_reporting(&[])],
+    )
+    .await;
+    let held = held_state(&dir);
+    assert!(held.pending_requests.is_empty(), "{held:?}");
+    assert_eq!(
+        attempt_of(&held, "moonbase").attempts,
+        1,
+        "the attempt stays spent: the agent really did see the ask"
+    );
+
+    // A model error at the ordinary bound doesn't retire either,
+    // because the candidate it cut short still stands unexamined.
+    // Ninety days is what keeps a down model from making the stall
+    // unbounded.
+    let backend = Arc::new(Backend::default());
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 200 * DAY).await;
+    let mut answers = vec![summary_reporting(&["moonbase"])];
+    answers.extend(nulls(1));
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday,
+        vec![usage(base + HOUR, "moonbase")],
+        answers,
+    )
+    .await;
+    let weekly = held_state(&dir).pending_requests[0]
+        .thread_id
+        .clone()
+        .expect("thread");
+    backend.add(vec![reply_in(
+        &weekly,
+        message_at(monday + HOUR, "agent", "Moonbase came up again in passing."),
+    )]);
+    fill_view(&state, TimelineView::Thread, Some(&weekly)).await;
+    let later = monday + 29 * DAY;
+    *backend.next_ms.lock().expect("next") = later;
+    backend.add(vec![message_at(
+        later - DAY + HOUR,
+        "agent",
+        "Search improved.",
+    )]);
+    fill(&state).await;
+    summarizer.fail_next("the model is down");
+    summarizer.answer_prompts_with(vec![summary_reporting(&[])]);
+    let report = run_pass(&state, later).await.expect("daily pass");
+    assert_eq!(report.failed, 0, "{report:?}");
+    let held = held_state(&dir);
+    assert_eq!(
+        held.pending_requests.len(),
+        1,
+        "a candidate nobody read isn't a read that found nothing: {held:?}"
+    );
+    assert!(
+        held.glossary_failures
+            .iter()
+            .any(|why| why.contains("moonbase")),
+        "the failure stands in the record: {held:?}"
+    );
+    let later = monday + 91 * DAY;
+    *backend.next_ms.lock().expect("next") = later;
+    backend.add(vec![message_at(
+        later - DAY + HOUR,
+        "agent",
+        "Search improved again.",
+    )]);
+    fill(&state).await;
+    summarizer.fail_next("the model is down");
+    summarizer.answer_prompts_with(vec![summary_reporting(&[])]);
+    let report = run_pass(&state, later).await.expect("daily pass");
+    assert_eq!(report.failed, 0, "{report:?}");
+    let held = held_state(&dir);
+    assert!(
+        held.pending_requests.is_empty(),
+        "the absolute bound is the bound: {held:?}"
+    );
+    assert!(
+        held.glossary_failures
+            .iter()
+            .any(|why| why.contains("moonbase")),
+        "{held:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_correlation_answer_clears_no_time_bound_and_an_invalid_intent_never_posts() {
+    let base = base_ms();
+    let monday = base + DAY;
+    let backend = Arc::new(Backend::default());
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 40 * DAY).await;
+    let mut answers = vec![summary_reporting(&["moonbase"])];
+    answers.extend(nulls(1));
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday,
+        vec![usage(base + HOUR, "moonbase")],
+        answers,
+    )
+    .await;
+    let held = held_state(&dir);
+    let weekly = held.pending_requests[0].thread_id.clone().expect("thread");
+    let correlation = held.pending_requests[0].terms[0].correlation_id.clone();
+    backend.add(vec![reply_in(
+        &weekly,
+        message_at(
+            monday + HOUR,
+            "agent",
+            &defined_fence(&correlation, "moonbase", "the nightly cache sweep", &[]),
+        ),
+    )]);
+    fill_view(&state, TimelineView::Thread, Some(&weekly)).await;
+    // A duplicate copy's later time is what the state file recorded.
+    // The correlation id didn't exist before the ask, so the answer to
+    // the first copy isn't filtered out by that time.
+    let path = dir.path().join("daily-summaries/state.json");
+    let mut daily = load_state(&path).expect("state");
+    daily
+        .channels
+        .get_mut(WRITE_CHANNEL)
+        .expect("channel")
+        .pending_requests[0]
+        .posts[0]
+        .posted_ms = Some(monday + 2 * DAY);
+    save_state(&path, &daily).expect("record the duplicate");
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday + DAY,
+        vec![message_at(monday + 2 * HOUR, "agent", "Search improved.")],
+        vec![summary_reporting(&[])],
+    )
+    .await;
+    assert_eq!(held_state(&dir).learned_terms, vec!["moonbase".to_owned()]);
+
+    // A standing intent an older build filed with a tabbed term is one
+    // the bridge would refuse, so the producer doesn't post it at all.
+    let backend = Arc::new(Backend::default());
+    *backend.fail_thread_posts_after.lock().expect("failures") = Some(0);
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 40 * DAY).await;
+    let mut answers = vec![summary_reporting(&["gate lease"])];
+    answers.extend(nulls(1));
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday,
+        vec![usage(base + HOUR, "gate lease")],
+        answers,
+    )
+    .await;
+    let path = dir.path().join("daily-summaries/state.json");
+    let mut daily = load_state(&path).expect("state");
+    let post = &mut daily
+        .channels
+        .get_mut(WRITE_CHANNEL)
+        .expect("channel")
+        .pending_requests[0]
+        .posts[0];
+    post.envelope.terms[0].term = "gate\tlease".to_owned();
+    post.envelope.seal();
+    save_state(&path, &daily).expect("poison the intent");
+    *backend.fail_thread_posts_after.lock().expect("failures") = None;
+    let posts_before = backend.posted.lock().expect("posted").len();
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday + DAY,
+        vec![message_at(monday + HOUR, "agent", "Search improved.")],
+        vec![summary_reporting(&[])],
+    )
+    .await;
+    assert_eq!(backend.posted.lock().expect("posted").len(), posts_before);
+    assert!(held_state(&dir)
+        .calibration
+        .pending
+        .unattempted
+        .iter()
+        .any(|held| {
+            held.reason == vibe_talk::glossary_calibration::UnattemptedReason::InvalidEnvelope
+        }));
+}
+
+/// One moonbase ask on `monday`, whatever the provider does with it.
+async fn ask_moonbase(
+    state: &vibe_talk::state::AppState,
+    backend: &Arc<Backend>,
+    summarizer: &Arc<vibe_talk::summarize::fake::FakeSummarizer>,
+    monday: i64,
+) {
+    let mut answers = vec![summary_reporting(&["moonbase"])];
+    answers.extend(nulls(1));
+    run_day(
+        state,
+        backend,
+        summarizer,
+        monday,
+        vec![usage(monday - DAY + HOUR, "moonbase")],
+        answers,
+    )
+    .await;
+}
+
+/// A quiet run at `until` whose model answers `answers` first, beside
+/// the summary.
+async fn quiet_day(
+    state: &vibe_talk::state::AppState,
+    backend: &Arc<Backend>,
+    summarizer: &Arc<vibe_talk::summarize::fake::FakeSummarizer>,
+    until: i64,
+    answers: Vec<String>,
+) {
+    let mut held = answers;
+    held.push(summary_reporting(&[]));
+    run_day(
+        state,
+        backend,
+        summarizer,
+        until,
+        vec![message_at(
+            until - DAY + 2 * HOUR,
+            "agent",
+            "Search improved, and the gate passed on the first try.",
+        )],
+        held,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_fragment_or_a_foreign_copy_isnt_the_request() {
+    let base = base_ms();
+    let monday = base + DAY;
+    // A fragment an older build left in the thread holds the id, the
+    // schema and the hash, since canonical order puts them near the
+    // front. Substring checks adopted it, so the terms read as
+    // posted, the bridge never admitted anything, and the seven-day
+    // unposted expiry never came. A foreign copy of exact bytes is a
+    // post the system class won't admit either.
+    for (what, author, fragment) in [
+        ("a fragment of our own", "bot", true),
+        ("a foreign copy of exact bytes", "agent", false),
+    ] {
+        let backend = Arc::new(Backend::default());
+        *backend.fail_thread_posts_after.lock().expect("failures") = Some(0);
+        let (state, summarizer, dir) =
+            cached_state_at(backend.clone(), &loop_config(10), base + 40 * DAY).await;
+        ask_moonbase(&state, &backend, &summarizer, monday).await;
+        let held = held_state(&dir);
+        let weekly = held.pending_requests[0].thread_id.clone().expect("thread");
+        let rendered = held.pending_requests[0].posts[0].envelope.render_post();
+        let content = if fragment {
+            rendered
+                .chars()
+                .take(rendered.chars().count() * 3 / 5)
+                .collect()
+        } else {
+            rendered.clone()
+        };
+        backend.add(vec![reply_in(
+            &weekly,
+            message_at(monday + HOUR, author, &content),
+        )]);
+        fill_view(&state, TimelineView::Thread, Some(&weekly)).await;
+        *backend.fail_thread_posts_after.lock().expect("failures") = None;
+        quiet_day(&state, &backend, &summarizer, monday + DAY, Vec::new()).await;
+        let held = held_state(&dir);
+        assert_eq!(
+            held.calibration.pending.requests_posted, 1,
+            "{what} was adopted instead of posted: {held:?}"
+        );
+        assert!(held.pending_requests[0].posted());
+        assert!(
+            backend
+                .posted
+                .lock()
+                .expect("posted")
+                .iter()
+                .any(|post| post.content == rendered && post.author_id.as_str() == "bot"),
+            "{what}: the envelope whole never went out"
+        );
+    }
+
+    // The same judgement supplies the proof that retires a term, so a
+    // fragment standing where the envelope should be proves nothing
+    // inside a season. The recorded message id is in the read, too,
+    // which is what an edited copy would also manage.
+    let backend = Arc::new(Backend::default());
+    *backend.fail_thread_posts_after.lock().expect("failures") = Some(0);
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 200 * DAY).await;
+    ask_moonbase(&state, &backend, &summarizer, monday).await;
+    let held = held_state(&dir);
+    let weekly = held.pending_requests[0].thread_id.clone().expect("thread");
+    let rendered = held.pending_requests[0].posts[0].envelope.render_post();
+    let fragment: String = rendered
+        .chars()
+        .take(rendered.chars().count() * 3 / 5)
+        .collect();
+    let cut = reply_in(&weekly, message_at(monday + HOUR, "bot", &fragment));
+    let cut_id = cut.id.as_str().to_owned();
+    backend.add(vec![cut]);
+    fill_view(&state, TimelineView::Thread, Some(&weekly)).await;
+    let path = dir.path().join("daily-summaries/state.json");
+    let mut daily = load_state(&path).expect("state");
+    let post = &mut daily
+        .channels
+        .get_mut(WRITE_CHANNEL)
+        .expect("channel")
+        .pending_requests[0]
+        .posts[0];
+    post.posted = true;
+    post.message_id = Some(cut_id);
+    post.posted_ms = Some(monday + HOUR);
+    save_state(&path, &daily).expect("record the fragment as posted");
+    quiet_day(&state, &backend, &summarizer, monday + 40 * DAY, Vec::new()).await;
+    assert_eq!(
+        held_state(&dir).pending_requests.len(),
+        1,
+        "a fragment proved the thread well enough to retire the term"
+    );
+    quiet_day(&state, &backend, &summarizer, monday + 91 * DAY, Vec::new()).await;
+    assert!(
+        held_state(&dir).pending_requests.is_empty(),
+        "the absolute bound still ends it"
+    );
+}
+
+#[tokio::test]
+async fn unread_candidates_keep_a_term_past_its_bound_and_a_reviewed_one_unsettled() {
+    let base = base_ms();
+    let monday = base + DAY;
+    let defined = "{\"verdict\":\"defined\",\"definition\":\"the nightly job that sweeps \
+                   regenerable caches from idle slots\",\
+                   \"source_url\":\"https://example.test/moonbase#L12\",\"dependencies\":[]}"
+        .to_owned();
+    let replies = |weekly: &str| {
+        let mut held: Vec<Message> = (0..3)
+            .map(|at| {
+                reply_in(
+                    weekly,
+                    message_at(
+                        monday + (at + 1) * HOUR,
+                        "agent",
+                        &format!("Moonbase came up again in passing, note {at}."),
+                    ),
+                )
+            })
+            .collect();
+        held.push(reply_in(
+            weekly,
+            message_at(
+                monday + 4 * HOUR,
+                "agent",
+                "Moonbase is the nightly job that sweeps regenerable caches from idle slots. \
+                 The code is https://example.test/moonbase#L12 if you want it.",
+            ),
+        ));
+        held
+    };
+
+    // A term at its 28-day bound whose fourth candidate holds the
+    // answer hasn't been read whole. The first candidate's answer is
+    // malformed JSON besides, which used to mark it examined for
+    // good, so the next run has to read it again before the fourth.
+    let backend = Arc::new(Backend::default());
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 80 * DAY).await;
+    ask_moonbase(&state, &backend, &summarizer, monday).await;
+    let weekly = held_state(&dir).pending_requests[0]
+        .thread_id
+        .clone()
+        .expect("thread");
+    backend.add(replies(&weekly));
+    fill_view(&state, TimelineView::Thread, Some(&weekly)).await;
+    quiet_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday + 29 * DAY,
+        vec![
+            "Moonbase sounds like a sweep, probably.".to_owned(),
+            "{\"verdict\":\"none\"}".to_owned(),
+            "{\"verdict\":\"none\"}".to_owned(),
+        ],
+    )
+    .await;
+    let held = held_state(&dir);
+    assert_eq!(
+        held.pending_requests.len(),
+        1,
+        "the bound retired a term with candidates nobody read: {held:?}"
+    );
+    assert_eq!(
+        held.pending_requests[0]
+            .examined_prose
+            .values()
+            .map(Vec::len)
+            .sum::<usize>(),
+        2,
+        "malformed JSON marked a candidate examined: {held:?}"
+    );
+    quiet_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday + 30 * DAY,
+        vec!["{\"verdict\":\"none\"}".to_owned(), defined.clone()],
+    )
+    .await;
+    assert_eq!(
+        held_state(&dir).learned_terms,
+        vec!["moonbase".to_owned()],
+        "the malformed candidate came back, and so did the fourth"
+    );
+
+    // A reviewed term settles no earlier. Its thread is read for the
+    // proposal `#3456` keeps, and settling on the first proven read
+    // discarded that proposal wherever it sat fourth.
+    let files = testing::TempDir::new("daily-reviewed-prose");
+    let glossary = files.path().join("team.md");
+    std::fs::write(&glossary, "# team\n\n- **gate**: the validation run.\n").expect("glossary");
+    let config = format!(
+        "{}catchup_warmup_files = [\"{}\"]\n",
+        loop_config(10),
+        glossary.display()
+    );
+    let backend = Arc::new(Backend::default());
+    let (state, summarizer, dir) = cached_state_at(backend.clone(), &config, base + 80 * DAY).await;
+    ask_moonbase(&state, &backend, &summarizer, monday).await;
+    let weekly = held_state(&dir).pending_requests[0]
+        .thread_id
+        .clone()
+        .expect("thread");
+    backend.add(replies(&weekly));
+    fill_view(&state, TimelineView::Thread, Some(&weekly)).await;
+    std::fs::write(
+        &glossary,
+        "# team\n\n- **gate**: the validation run.\n- **moonbase**: the reviewed meaning.\n",
+    )
+    .expect("glossary");
+    quiet_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday + DAY,
+        vec!["{\"verdict\":\"none\"}".to_owned(); 3],
+    )
+    .await;
+    let held = held_state(&dir);
+    assert_eq!(
+        held.pending_requests.len(),
+        1,
+        "a reviewed term settled before its fourth candidate: {held:?}"
+    );
+    assert!(held.calibration.pending.settled.is_empty(), "{held:?}");
+    quiet_day(
+        &state,
+        &backend,
+        &summarizer,
+        monday + 2 * DAY,
+        vec![defined],
+    )
+    .await;
+    let proposals = vibe_talk::glossary_history::load_history(dir.path()).pending_proposals();
+    assert_eq!(proposals.len(), 1, "{proposals:?}");
+    assert_eq!(proposals[0].term, "moonbase");
+    assert!(held_state(&dir).pending_requests.is_empty());
+}
+
+#[tokio::test]
+async fn a_filing_failure_retries_inside_a_season_and_ends_at_the_absolute_bound() {
+    let base = base_ms();
+    let monday = base + DAY;
+    let backend = Arc::new(Backend::default());
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 200 * DAY).await;
+    ask_moonbase(&state, &backend, &summarizer, monday).await;
+    let held = held_state(&dir);
+    let weekly = held.pending_requests[0].thread_id.clone().expect("thread");
+    let correlation = held.pending_requests[0].terms[0].correlation_id.clone();
+    backend.add(vec![reply_in(
+        &weekly,
+        message_at(
+            monday + HOUR,
+            "agent",
+            &defined_fence(&correlation, "moonbase", "the nightly cache sweep", &[]),
+        ),
+    )]);
+    fill_view(&state, TimelineView::Thread, Some(&weekly)).await;
+    // The learned glossary can't be appended to, deterministically.
+    let learned = vibe_talk::glossary_dynamic::glossary_path(dir.path());
+    if let Some(parent) = learned.parent() {
+        std::fs::create_dir_all(parent).expect("glossary directory");
+    }
+    let _ = std::fs::remove_file(&learned);
+    std::fs::create_dir_all(&learned).expect("a glossary nothing can append to");
+    quiet_day(&state, &backend, &summarizer, monday + 40 * DAY, Vec::new()).await;
+    let held = held_state(&dir);
+    assert_eq!(
+        held.pending_requests.len(),
+        1,
+        "retiring it here would discard a definition the agent gave: {held:?}"
+    );
+    assert!(
+        held.glossary_failures
+            .iter()
+            .any(|why| why.contains("moonbase")),
+        "{held:?}"
+    );
+    quiet_day(&state, &backend, &summarizer, monday + 91 * DAY, Vec::new()).await;
+    assert!(
+        held_state(&dir).pending_requests.is_empty(),
+        "a deterministic filing failure doesn't get re-read forever"
+    );
+}
+
+#[tokio::test]
+async fn the_envelope_ledger_is_the_utc_day_rather_than_the_run() {
+    let base = base_ms();
+    let monday = base + DAY;
+    // A failure that may have landed charges its day, in the save
+    // beside the still-unposted record. The bridge may admit that
+    // copy against today's cap, and a budget held only in a run's
+    // memory knew nothing about it.
+    let backend = Arc::new(Backend::default());
+    *backend.fail_thread_posts_after.lock().expect("failures") = Some(0);
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 40 * DAY).await;
+    ask_moonbase(&state, &backend, &summarizer, monday).await;
+    let held = held_state(&dir);
+    assert_eq!(
+        held.envelope_ledger.get("2026-09-21"),
+        Some(&1),
+        "an uncertain failure spent nothing: {held:?}"
+    );
+    assert!(!held.pending_requests[0].posts[0].posted);
+    assert!(held.pending_requests[0].posts[0].budget_charged);
+    // A fresh attempt the next day charges that day, flag or no flag.
+    *backend.fail_thread_posts_after.lock().expect("failures") = None;
+    quiet_day(&state, &backend, &summarizer, monday + DAY, Vec::new()).await;
+    let held = held_state(&dir);
+    assert!(held.pending_requests[0].posted());
+    assert_eq!(held.envelope_ledger.get("2026-09-22"), Some(&1), "{held:?}");
+
+    // A certain refusal charges nothing, because the provider said
+    // plainly that it took nothing.
+    let backend = Arc::new(Backend::default());
+    *backend.fail_thread_posts_after.lock().expect("failures") = Some(0);
+    *backend.refuse_thread_posts.lock().expect("refusals") = true;
+    let (state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 40 * DAY).await;
+    ask_moonbase(&state, &backend, &summarizer, monday).await;
+    let held = held_state(&dir);
+    assert!(
+        held.envelope_ledger.is_empty(),
+        "a refusal that took nothing spent the day: {held:?}"
+    );
+    assert!(!held.pending_requests[0].posts[0].budget_charged);
+
+    // The day a slow earlier pass already spent into doesn't hand
+    // the next attempt a fresh budget. Attempts stand 24 hours
+    // apart by their frozen start, so a pass that starts before UTC
+    // midnight and posts after it is followed, on that same UTC
+    // day, by another one; the ledger standing in the state is what
+    // that second pass meets. The pass clock itself is covered
+    // beside the ledger, since a test that slept through midnight
+    // would be the real-time-sensitive kind this repo doesn't gate.
+    let backend = Arc::new(Backend::default());
+    let config = format!(
+        "{}daily_definition_request_envelopes = 2\n",
+        loop_config(10)
+    );
+    let (state, summarizer, dir) = cached_state_at(backend.clone(), &config, base + 40 * DAY).await;
+    quiet_day(&state, &backend, &summarizer, monday, Vec::new()).await;
+    let path = dir.path().join("daily-summaries/state.json");
+    let mut daily = load_state(&path).expect("state");
+    daily
+        .channels
+        .get_mut(WRITE_CHANNEL)
+        .expect("channel")
+        .envelope_ledger
+        .insert("2026-09-22".to_owned(), 2);
+    save_state(&path, &daily).expect("the slow pass's charges");
+    ask_moonbase(&state, &backend, &summarizer, monday + DAY).await;
+    let held = held_state(&dir);
+    assert!(
+        backend.posted.lock().expect("posted").is_empty(),
+        "a spent day still posted, root included: {held:?}"
+    );
+    let learning = held.calibration.learning.as_ref().expect("learning");
+    assert_eq!(learning.requests_posted, 0, "{learning:?}");
+    assert!(
+        learning.unasked.iter().any(|held| {
+            held.reason == vibe_talk::glossary_calibration::UnattemptedReason::BridgeDailyCap
+        }),
+        "{learning:?}"
+    );
+    // The next UTC day has its own budget, and the standing batch
+    // posts then rather than having met the bridge's cap.
+    quiet_day(&state, &backend, &summarizer, monday + 2 * DAY, Vec::new()).await;
+    let held = held_state(&dir);
+    assert_eq!(held.calibration.pending.requests_posted, 1, "{held:?}");
+    assert!(held.pending_requests[0].posted());
+    assert_eq!(held.envelope_ledger.get("2026-09-23"), Some(&1));
+}
+
+#[tokio::test]
+async fn a_source_excerpt_names_the_term_it_is_evidence_for() {
+    let base = base_ms();
+    let backend = Arc::new(Backend::default());
+    let (state, _summarizer, _dir) =
+        cached_state_at(backend, &loop_config(10), base + 40 * DAY).await;
+    let long = format!(
+        "{} moonbase sweeps the idle slots before the first gate. {}",
+        "the lane waited on the cache again and nobody said much. ".repeat(30),
+        "search improved afterwards and the gate passed. ".repeat(30)
+    );
+    let held = message_at(base + HOUR, "agent", &long);
+    let source = vibe_talk::definition_requests::source_of(&state, &held, "moonbase", &long)
+        .expect("a source around the term");
+    assert!(source.excerpt.contains("moonbase"), "{}", source.excerpt);
+    assert!(
+        source.excerpt.len() <= vibe_talk::definition_requests::MAX_EXCERPT_BYTES,
+        "{}",
+        source.excerpt
+    );
+    // A whole long message, or a retrieval hit whose words never
+    // name the term, doesn't travel as an opening that isn't
+    // evidence for anything.
+    assert!(vibe_talk::definition_requests::source_of(&state, &held, "zephyr", &long).is_none());
+    assert!(vibe_talk::definition_requests::source_of(
+        &state,
+        &held,
+        "moonbase",
+        "the lane waited on the cache and nobody said much"
+    )
+    .is_none());
 }

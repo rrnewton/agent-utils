@@ -5,9 +5,9 @@
   "week": "2026-12-21",
   "resolver_version": "resolver/3",
   "extractor_version": "extractor/2",
-  "id": "def-batch-1",
-  "idempotency_key": "def-batch-1",
-  "sha256": "7fbc59d77ca7ee7d428e3d98e8224faf749cd10ea38dfb960550bcc32d799724",
+  "id": "daily-glossary-3667c74019537abd-1797940800000-1",
+  "idempotency_key": "daily-glossary-3667c74019537abd-1797940800000-1",
+  "sha256": "91b3593fcce6aa7913e87b9f743de0c0e5c90c781f6c7e7df767803f0e85b058",
   "terms": [
     {
       "term": "gate lease",
@@ -30,7 +30,7 @@
           "thread_id": "example/channel/threads/t-10",
           "at": "2026-12-22T14:03:00Z",
           "permalink": "https://chat.example.test/archives/example/p1766400000",
-          "excerpt": "the gate lease came up again while the lane waited on the cache, and nobody in the thread said what it owns. See www.example.com/0 and @owner: the gate lease still decides when the sweep may start, which is why the summary kept tripping over it."
+          "excerpt": "the gate lease came up while the lane waited on the cache, and nobody in the thread said what it owns. See www.example.com/0 and @owner: the gate lease still decides when the sweep may start."
         }
       ]
     },
@@ -55,7 +55,7 @@
           "thread_id": "example/channel/threads/t-10",
           "at": "2026-12-22T14:03:00Z",
           "permalink": "https://chat.example.test/archives/example/p1766400001",
-          "excerpt": "the moonbase came up again while the lane waited on the cache, and nobody in the thread said what it owns. See www.example.com/1 and @owner: the moonbase still decides when the sweep may start, which is why the summary kept tripping over it."
+          "excerpt": "the moonbase came up while the lane waited on the cache, and nobody in the thread said what it owns. See www.example.com/1 and @owner: the moonbase still decides when the sweep may start."
         }
       ]
     },
@@ -80,7 +80,7 @@
           "thread_id": "example/channel/threads/t-10",
           "at": "2026-12-22T14:03:00Z",
           "permalink": "https://chat.example.test/archives/example/p1766400002",
-          "excerpt": "the réplay note came up again while the lane waited on the cache, and nobody in the thread said what it owns. See www.example.com/2 and @owner: the réplay note still decides when the sweep may start, which is why the summary kept tripping over it."
+          "excerpt": "the réplay note came up while the lane waited on the cache, and nobody in the thread said what it owns. See www.example.com/2 and @owner: the réplay note still decides when the sweep may start."
         }
       ]
     },
@@ -105,7 +105,7 @@
           "thread_id": "example/channel/threads/t-10",
           "at": "2026-12-22T14:03:00Z",
           "permalink": "https://chat.example.test/archives/example/p1766400003",
-          "excerpt": "the quiesce window came up again while the lane waited on the cache, and nobody in the thread said what it owns. See www.example.com/3 and @owner: the quiesce window still decides when the sweep may start, which is why the summary kept tripping over it."
+          "excerpt": "the quiesce window came up while the lane waited on the cache, and nobody in the thread said what it owns. See www.example.com/3 and @owner: the quiesce window still decides when the sweep may start."
         }
       ],
       "dependencies_tried": [

@@ -93,6 +93,12 @@ pub struct FakeState {
     pub replies_omit_has_more: bool,
     /// The next posted message's microsecond offset past the newest fixture.
     pub post_counter: i64,
+    /// Where the provider's own clock stands, in microseconds since the epoch, where a fixture
+    /// sets it: the next post lands there and each one after a second later. Unset, a post lands
+    /// a second past the newest fixture, which suits a read test and not a scheduled job —
+    /// `definition_loop` runs Daily minutes after its period ends, so its posts have to stand
+    /// after the run that made them, not a second after the last source message.
+    pub next_post_micros: Option<i64>,
     /// The account's read cursor per conversation, as `conversations.info` reports `last_read`.
     /// A conversation with none here answers without `last_read`, as an older bridge does.
     pub last_read: HashMap<String, String>,
@@ -831,15 +837,23 @@ fn handle(shared: &Mutex<FakeState>, uri: &Uri, headers: &HeaderMap, body: &[u8]
                 return err("channel_not_found");
             }
             state.post_counter += 1;
-            let newest = state
-                .history
-                .values()
-                .flatten()
-                .chain(state.replies.values().flatten())
-                .map(|message| micros(message["ts"].as_str().expect("ts")))
-                .max()
-                .unwrap_or(BASE_SECS * 1_000_000);
-            let at = newest + 1_000_000 + state.post_counter;
+            let at = match state.next_post_micros {
+                Some(at) => {
+                    state.next_post_micros = Some(at + 1_000_000);
+                    at
+                }
+                None => {
+                    let newest = state
+                        .history
+                        .values()
+                        .flatten()
+                        .chain(state.replies.values().flatten())
+                        .map(|message| micros(message["ts"].as_str().expect("ts")))
+                        .max()
+                        .unwrap_or(BASE_SECS * 1_000_000);
+                    newest + 1_000_000 + state.post_counter
+                }
+            };
             let ts = format!("{}.{:06}", at / 1_000_000, at % 1_000_000);
             let mut message = json!({"type": "message", "ts": ts, "user": SELF_USER,
                 "bot_id": "BBOTSELF1", "text": params.get("text").cloned().unwrap_or_default(),

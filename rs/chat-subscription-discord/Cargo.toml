@@ -19,6 +19,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
 webpki-roots = "1"
 
+[dev-dependencies]
+agentctl = { path = "../agentctl" }
+
 [[bin]]
 name = "agentctl-discord-plugin"
 path = "src/bin/agentctl-discord-plugin.rs"

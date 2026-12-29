@@ -192,7 +192,8 @@ pub struct RunFacts {
     pub term_outcomes: Vec<(String, TermOutcome)>,
     /// Configured glossary cap.
     pub glossary_cap: usize,
-    /// Budget remaining after pending replies.
+    /// Learning budget for the run. Pending replies spend a budget of
+    /// their own, so this is the whole cap rather than a remainder.
     pub glossary_budget_remaining: usize,
     /// Terms pending replies taught before model.
     pub learned_from_pending: Vec<String>,

@@ -18406,8 +18406,16 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             }
             // A reply over the part bound is stored as consecutive parts, never refused (#2439
             // chat-never-truncate, C5). A block captured again splits the same way, so its first
-            // part already stored means the whole block is.
-            let parts = split_reply_body(body);
+            // part already stored means the whole block is. An agent's answer to a definition
+            // request is the one case sized by more than its own text (#3455), because
+            // `publish_one` escapes its response fences and a full part could grow past the
+            // transport limit; the bridge's own notices and every ordinary request split as
+            // they always did.
+            let parts = if origin == ReplyOrigin::Agent && request.definition_request.is_some() {
+                split_definition_reply_body(body)
+            } else {
+                split_reply_body(body)
+            };
             if parts.len() > 1
                 && known
                     .find(self, key, &ReplyIdentity::of(&parts[0]))?
@@ -18778,9 +18786,11 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         None
     }
 
-    /// The wire bodies a build before the bridge tag could have sent for
-    /// `reply`, likeliest first (#2817): the agent-labelled body, that
-    /// body with the late line an attempt at the recorded failure time,
+    /// The wire bodies an earlier build could have sent for `reply`
+    /// from `linked_body`, likeliest first (#2817, and #3455 for a
+    /// definition answer's unescaped rendering): the agent-labelled
+    /// body, that body with the late line an attempt at the recorded
+    /// failure time,
     /// or now, would have carried, and then one body of every length
     /// the late line could have had between its first appearance and
     /// now. The attempt's own time is not always recorded (a crash
@@ -18849,7 +18859,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         key: &str,
         transport: &mut dyn ReplyTransport,
     ) -> Result<Option<String>> {
-        let (request_snapshot, mut reply, post_context) = {
+        let (request_snapshot, mut reply, post_context, was_sending) = {
             let state_lock = self.state_lock_for_mutation()?;
             state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
             let state_lock = agent_queue::fsio::HeldLock::new(state_lock);
@@ -18868,6 +18878,12 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             let original_send_ordinal = request.next_send_ordinal;
             let mut held = false;
             let mut post_context = None;
+            // Whether the reply already stood in `sending` when this
+            // pass found it. The write below puts every attempted
+            // reply there, so the phase read back afterwards can't
+            // tell an attempt a previous build may have made from
+            // this pass's own (#3455).
+            let mut was_sending = false;
             while request.next_send_ordinal < request.next_reply_ordinal {
                 let mut reply = self.read_reply(key, request.next_send_ordinal)?;
                 if reply.phase != ReplyPhase::Sent && reply.phase != ReplyPhase::Failed {
@@ -18899,6 +18915,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                     if reply.phase == ReplyPhase::Pending && reply.origin.is_none() {
                         reply.origin = self.reply_bridge_origin(&request, &reply);
                     }
+                    was_sending = reply.phase == ReplyPhase::Sending;
                     reply.phase = ReplyPhase::Sending;
                     write_document(&self.reply_path(key, reply.ordinal), &reply)?;
                     break;
@@ -18931,7 +18948,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             FileExt::unlock(&*state_lock).map_err(ChatRuntimeError::Io)?;
             let post_context =
                 post_context.unwrap_or_else(|| stored_reply_context(&reply, &request));
-            (request, reply, post_context)
+            (request, reply, post_context, was_sending)
         };
 
         // Send the reply in its thread, or, once that has failed permanently, at the top
@@ -18981,38 +18998,102 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         // so they take no late tag and no agent label below. The durable
         // origin tells them from an agent reply, whose warning line may
         // carry the same bridge tag; only a record without the field is
-        // recognised by its old text, and only it can meet a ledger
-        // entry an older wording bound.
+        // recognised by its old text.
         let bridge_origin = self.reply_bridge_origin(&request_snapshot, &reply);
-        let mut legacy_bodies = if bridge_origin.is_some() && reply.origin.is_none() {
+        // A definition answer's fences travel escaped, on the wire
+        // only (#3455). The link renderer above leaves code fences
+        // alone on purpose, which is right for ordinary code and
+        // exactly how Slack got to auto-link an href, a `moonbase.rs`
+        // label and a bare date inside one. This is the one path every
+        // agent reply takes, whether it came from `chat reply`, a
+        // capture or a bound agent, and the bridge's own notices
+        // aren't answers, so they don't pass through it. Neither does
+        // an ordinary request: only a definition request opens this
+        // gate, and inside it every parseable response fence goes,
+        // because extraction scans the whole thread and an agent may
+        // answer two envelopes in one reply. The stored reply keeps
+        // the agent's text, so retries render the same.
+        let escaped_body = (bridge_origin.is_none()
+            && request_snapshot.definition_request.is_some())
+        .then(|| definition_request::escape_response_fences(&linked_body));
+        // #2817's candidates, plus the same upgrade hazard for a
+        // definition answer (#3455). A reply already in `sending` may
+        // have been attempted by a build that didn't escape, or that
+        // compacted the fence differently, and the Slack helper binds
+        // an operation ID to the body's byte length. Offering only
+        // the escaped body would earn a permanent
+        // `operation_conflict`, which reads as a threaded refusal and
+        // posts the answer at the top of the channel, where extraction
+        // never looks. The unescaped renderings therefore join the
+        // candidates under the same ID, late-line lengths included. A
+        // `pending` reply was never attempted, so it needs none, and
+        // neither does a body escaping didn't move.
+        let mut legacy_bodies = if (bridge_origin.is_some() && reply.origin.is_none())
+            || (was_sending
+                && escaped_body
+                    .as_deref()
+                    .is_some_and(|escaped| escaped != linked_body))
+        {
             self.legacy_reply_wire_bodies(&reply, &linked_body, now)
         } else {
             Vec::new()
         };
-        let linked_body = if bridge_origin.is_some() {
-            linked_body
-        } else if let Some(prefix) =
-            late_reply_prefix(reply.late_block, reply.captured_at_millis, now)
-        {
-            format!("{prefix}\n\n{linked_body}")
-        } else {
-            match self.late_reply_after {
-                Some(after)
-                    if u128::from(now.saturating_sub(reply.captured_at_millis))
-                        >= after.as_millis() =>
-                {
-                    format!(
-                        "[late reply: written {}, sent only now]\n\n{linked_body}",
-                        format_age(now, reply.captured_at_millis)
-                    )
+        // The wire text of one rendering: the late line where an agent
+        // reply earns one, then the bridge tag or the agent label.
+        let wire_text = |body: String| {
+            let body = if bridge_origin.is_some() {
+                body
+            } else if let Some(prefix) =
+                late_reply_prefix(reply.late_block, reply.captured_at_millis, now)
+            {
+                format!("{prefix}\n\n{body}")
+            } else {
+                match self.late_reply_after {
+                    Some(after)
+                        if u128::from(now.saturating_sub(reply.captured_at_millis))
+                            >= after.as_millis() =>
+                    {
+                        format!(
+                            "[late reply: written {}, sent only now]\n\n{body}",
+                            format_age(now, reply.captured_at_millis)
+                        )
+                    }
+                    _ => body,
                 }
-                _ => linked_body,
+            };
+            match bridge_origin.and_then(ReplyOrigin::bridge_level) {
+                // Idempotent on a current notice; renames a pre-#2817 one.
+                Some(level) => bridge_post_text(level, &body),
+                None => outbound_text(&self.config.agent_label, &body),
             }
         };
-        let mut body_text = match bridge_origin.and_then(ReplyOrigin::bridge_level) {
-            // Idempotent on a current notice; renames a pre-#2817 one.
-            Some(level) => bridge_post_text(level, &linked_body),
-            None => outbound_text(&self.config.agent_label, &linked_body),
+        let mut body_text = match escaped_body {
+            Some(escaped) => {
+                let escaped = wire_text(escaped);
+                if escaped.len() > MAX_REPLY_BYTES {
+                    // Storage sizes a definition part by its escaped
+                    // length now, so a part only arrives here from an
+                    // older build, or after link rendering grew the
+                    // prose. Sending it anyway earns a permanent
+                    // refusal at both levels and loses the answer,
+                    // while the plain rendering at least lands in the
+                    // thread for the prose fallback.
+                    let plain = wire_text(linked_body);
+                    if plain.len() <= MAX_REPLY_BYTES {
+                        eprintln!(
+                            "agentctl: chat reply definition fence left unescaped: \
+                             {} escaped bytes pass the {MAX_REPLY_BYTES}-byte transport limit",
+                            escaped.len()
+                        );
+                        plain
+                    } else {
+                        escaped
+                    }
+                } else {
+                    escaped
+                }
+            }
+            None => wire_text(linked_body),
         };
         // #2629: every reply post names the message it answers, where that
         // message's stored id gives a Slack `ts`; never a reason to fail.
@@ -19049,11 +19130,11 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 context: post_context.clone(),
             };
             let had_metadata = submission.metadata.is_some();
-            // A conflict on a legacy bridge reply is the helper ledger
-            // naming the old body's length, so an old wording of that
-            // length reconciles the same ID here, before any
-            // permanent-refusal fallback can post under a fresh one
-            // (#2817).
+            // A conflict on a reply with legacy candidates is the
+            // helper ledger naming the old body's length, so an old
+            // rendering of that length reconciles the same ID here,
+            // before any permanent-refusal fallback can post under a
+            // fresh one (#2817, #3455).
             let sent =
                 send_with_legacy_reconciliation(transport, submission, &legacy_bodies, fallback);
             if let Err(failure) = &sent {
@@ -23541,11 +23622,17 @@ pub(crate) fn valid_key(value: &str) -> bool {
 /// same opening line, at the start of the next, so every part renders on its own. The same text
 /// always splits the same way, so a block captured again matches the parts already stored.
 fn split_reply_body(body: &str) -> Vec<String> {
-    if body.len() <= MAX_REPLY_PART_BYTES {
+    split_reply_body_within(body, MAX_REPLY_PART_BYTES)
+}
+
+/// [`split_reply_body`] against a smaller stored-part budget, which
+/// is how a definition reply leaves room for its escaping.
+fn split_reply_body_within(body: &str, max_part_bytes: usize) -> Vec<String> {
+    if body.len() <= max_part_bytes {
         return vec![body.to_owned()];
     }
     // Room for the part line and a closing fence.
-    let limit = MAX_REPLY_PART_BYTES - 200;
+    let limit = max_part_bytes.saturating_sub(200).max(1);
     let mut pieces: Vec<(&str, bool)> = Vec::new();
     for line in body.split_inclusive('\n') {
         let mut rest = line;
@@ -23599,6 +23686,55 @@ fn split_reply_body(body: &str) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// `body` as a definition reply is stored (#3455): the ordinary split,
+/// shrunk until every part still fits [`MAX_REPLY_PART_BYTES`] once
+/// its response fences are escaped.
+///
+/// Escaping happens at send time, so sizing a part by the agent's own
+/// text alone let a full part grow past the transport's permanent
+/// [`MAX_REPLY_BYTES`] refusal. Measuring the escaped parts here keeps
+/// the same headroom an ordinary part has for the label and a late tag,
+/// while the stored text stays exactly what the agent wrote. The split
+/// is deterministic, which a recaptured block's dedupe depends on. A
+/// reply whose fences already fit splits exactly as an ordinary one
+/// does, and a fence too large to travel escaped in any part is cut by
+/// the ordinary line rules rather than refused whole: extraction can't
+/// read it either way, but the prose around it still lands.
+fn split_definition_reply_body(body: &str) -> Vec<String> {
+    let mut max_part_bytes = MAX_REPLY_PART_BYTES;
+    loop {
+        let parts = split_reply_body_within(body, max_part_bytes);
+        // The part that grew furthest past the budget, with its stored
+        // length: shrinking by the overflow alone can pack the same
+        // lines into the same part again, so the next budget also has
+        // to come in under that part.
+        let worst = parts
+            .iter()
+            .map(|part| {
+                (
+                    definition_request::escape_response_fences(part).len(),
+                    part.len(),
+                )
+            })
+            .max()
+            .unwrap_or((0, 0));
+        if worst.0 <= MAX_REPLY_PART_BYTES {
+            return parts;
+        }
+        let next = max_part_bytes
+            .saturating_sub(worst.0 - MAX_REPLY_PART_BYTES)
+            .min(worst.1.saturating_sub(1))
+            .max(1_000);
+        if next >= max_part_bytes {
+            // Nothing smaller to try. `publish_one` sends such a part
+            // plain where that fits, so this only means the fence
+            // travels unescaped.
+            return parts;
+        }
+        max_part_bytes = next;
+    }
 }
 
 /// The checks [`BridgeState::submit_reply_authored`] makes of a reply's text before it takes any lock: the

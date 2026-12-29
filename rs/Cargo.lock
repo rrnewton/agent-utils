@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "agentctl"
-version = "0.61.1"
+version = "0.61.2"
 dependencies = [
  "agent-harness",
  "agent-queue",
@@ -253,6 +253,7 @@ dependencies = [
 name = "chat-subscription-discord"
 version = "0.1.1"
 dependencies = [
+ "agentctl",
  "chat-subscription",
  "chat-subscription-plugin",
  "libc",

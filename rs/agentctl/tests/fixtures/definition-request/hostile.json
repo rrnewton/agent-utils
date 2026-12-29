@@ -1,7 +1,7 @@
 {
   "schema": "vibe-talk-definition-request/v1",
-  "id": "def-2026-12-22-hostile",
-  "idempotency_key": "vibe-talk:example:2026-12-22:hostile",
+  "id": "daily-glossary-3667c74019537abd-1797944400000-1",
+  "idempotency_key": "daily-glossary-3667c74019537abd-1797944400000-1",
   "channel_id": "example/channel",
   "thread_id": "example/channel/threads/weekly-2026-12-21",
   "week": "2026-12-21",
@@ -41,5 +41,5 @@
       ]
     }
   ],
-  "sha256": "0f097bdc9691b4e6b98e8cee067379114fbdebd502398345a27871cc4439062b"
+  "sha256": "01203264a8c033953b6d46f19efe76cfd1b4c5f04660e048684c9b0ffffd5d63"
 }

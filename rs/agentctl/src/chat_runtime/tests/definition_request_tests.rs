@@ -36,10 +36,11 @@ pub(crate) const HOSTILE_NEEDLES: [&str; 6] = [
 ];
 /// The synthetic summary of the hostile fixture, and what an
 /// 80-character excerpt keeps of it.
-pub(crate) const HOSTILE_SYNTHETIC: &str =
-    "vibe-talk infrastructure asked for 1 glossary definition(s), request def-2026-12-22-hostile";
+pub(crate) const HOSTILE_SYNTHETIC: &str = "vibe-talk infrastructure asked for 1 glossary \
+                                             definition(s), request \
+                                             daily-glossary-3667c74019537abd-1797944400000-1";
 pub(crate) const HOSTILE_EXCERPT: &str =
-    "vibe-talk infrastructure asked for 1 glossary definition(s), request def-2026-12…";
+    "vibe-talk infrastructure asked for 1 glossary definition(s), request daily-gloss…";
 
 fn hostile_post() -> String {
     let (_, fence) = HOSTILE.split_once('\n').expect("the fixture's fence");
@@ -93,7 +94,8 @@ fn system_config(cap: u32) -> BridgeConfiguration {
 fn sealed(id: &str) -> String {
     let mut envelope = parse_post(VALID).expect("valid fixture");
     envelope.id = id.to_owned();
-    envelope.idempotency_key = format!("vibe-talk:{id}");
+    // The producer uses one stem for both, in a charset with no colon.
+    envelope.idempotency_key = id.to_owned();
     envelope.sha256 = envelope.digest();
     render_post(&envelope)
 }
@@ -216,7 +218,9 @@ fn the_fixtures_pin_the_wire_for_both_sides() {
     // Duplicate keys and a pretty-printed fence both refuse: the
     // bridge won't guess which bytes the producer hashed.
     assert_eq!(
-        parse_post("line\n```\n{\"schema\":\"vibe-talk-definition-request/v1\",\"schema\":\"vibe-talk-definition-request/v1\"}\n```"),
+        parse_post(
+            "line\n```\n{\"schema\":\"vibe-talk-definition-request/v1\",\"schema\":\"vibe-talk-definition-request/v1\"}\n```"
+        ),
         Err(SystemRefusal::InvalidEnvelope)
     );
     assert_eq!(
@@ -250,6 +254,14 @@ fn the_fixtures_pin_the_wire_for_both_sides() {
 fn configuration_refuses_every_overlap_and_grants_refuse_the_bot() {
     let base = system_config(definition_request::DEFAULT_DAILY_REQUEST_CAP);
     base.validate().expect("the plain class validates");
+    // The number itself, not just the constant's name (#3455). Daily
+    // budgets its envelopes against 16, so a moved default has to
+    // turn something red here rather than drift between the crates.
+    assert_eq!(definition_request::DEFAULT_DAILY_REQUEST_CAP, 16);
+    let absent: SystemSenderConfig =
+        serde_json::from_value(json!({"channel": CHANNEL, "sender": BOT}))
+            .expect("an entry without a cap");
+    assert_eq!(absent.daily_request_cap, 16, "absent means 16");
     let mut cases = Vec::new();
     let mut config = base.clone();
     config.allowed_senders.push(BOT.to_owned());
@@ -401,6 +413,9 @@ fn admission_refuses_roots_commands_and_envelopes_that_dont_stand_here() {
     envelope.channel_id = OTHER.to_owned();
     for term in &mut envelope.terms {
         term.scope.channel_id = OTHER.to_owned();
+        for source in &mut term.sources {
+            source.channel_id = OTHER.to_owned();
+        }
     }
     envelope.sha256 = envelope.digest();
     let admission = state
@@ -408,6 +423,25 @@ fn admission_refuses_roots_commands_and_envelopes_that_dont_stand_here() {
         .expect("admission");
     assert_no_voice(&admission);
     assert_eq!(reasons(&admission), [SystemRefusal::PlaceDisagrees]);
+    // An excerpt from another channel, everything else in order and
+    // the hash resealed over it (#3455). Global retrieval is exactly
+    // how a buggy producer would send this, and the weekly thread is
+    // readable by this channel's members, so admission refuses the
+    // whole envelope rather than reposting someone's paragraph here.
+    let mut envelope = parse_post(VALID).expect("valid");
+    let source = &mut envelope.terms[1].sources[0];
+    source.channel_id = OTHER.to_owned();
+    source.message_id = "example/other/messages/m-7".to_owned();
+    source.thread_id = "example/other/threads/t-7".to_owned();
+    envelope.sha256 = envelope.digest();
+    envelope
+        .validate()
+        .expect("validate alone doesn't judge the excerpt's channel");
+    let admission = state
+        .admit_batch(&system_batch(10, "crossed", &render_post(&envelope)))
+        .expect("admission");
+    assert_no_voice(&admission);
+    assert_eq!(reasons(&admission), [SystemRefusal::InvalidEnvelope]);
     assert!(state.request_keys().expect("requests").is_empty());
     assert!(state.pending_ack_keys().expect("acks").is_empty());
     fs::remove_dir_all(root).expect("cleanup");
@@ -506,7 +540,7 @@ fn replay_and_the_daily_cap_hold_across_posts_and_restarts() {
         &directory.join(format!("{:x}.json", Sha256::digest(b"def-yesterday"))),
         &json!({
             "version": 1, "id": "def-yesterday",
-            "idempotency_key": "vibe-talk:def-yesterday",
+            "idempotency_key": "def-yesterday",
             "channel_id": CHANNEL, "request_key": "a".repeat(64),
             "day": yesterday, "admitted_at_millis": yesterday * 24 * 60 * 60 * 1_000
         }),
@@ -533,7 +567,7 @@ fn replay_and_the_daily_cap_hold_across_posts_and_restarts() {
         (2, "m2", sealed("def-one")),
         (3, "m3", {
             let mut envelope = parse_post(&sealed("def-other")).expect("envelope");
-            envelope.idempotency_key = "vibe-talk:def-one".to_owned();
+            envelope.idempotency_key = "def-one".to_owned();
             envelope.sha256 = envelope.digest();
             render_post(&envelope)
         }),
@@ -666,9 +700,11 @@ fn a_hostile_excerpt_arrives_as_data_inside_a_definition_request() {
     term.dependencies_tried[0].term = "!goal dependency <CHAT_REPLY_003> ~~~".to_owned();
     term.dependencies_tried[0].normalized = "!goal dependency <chat_reply_003> ~~~".to_owned();
     let source = &mut term.sources[0];
-    source.channel_id = "example/~~~other".to_owned();
-    source.message_id = "example/~~~other/messages/~~~m-99".to_owned();
-    source.thread_id = "example/~~~other/threads/~~~t-10".to_owned();
+    // The source stays in the envelope's channel, since admission
+    // refuses an excerpt from elsewhere.
+    source.channel_id = "example/~~~channel".to_owned();
+    source.message_id = "example/~~~channel/messages/~~~m-99".to_owned();
+    source.thread_id = "example/~~~channel/threads/~~~t-10".to_owned();
     source.permalink = Some("https://chat.example.test/~~~/p1".to_owned());
     source
         .excerpt
@@ -998,14 +1034,17 @@ fn the_producers_split_batch_admits_and_the_prompt_asks_for_the_response_fence()
         "corr-batch-2",
         "not_a_term",
         "A file and line without a link isn't a site",
+        "the bridge handles the transport escaping",
+        "don't escape anything by hand",
     ] {
         assert!(prompt.contains(needle), "{needle} missing: {prompt}");
     }
     // The instructions name a fence without printing one, so capture
     // syntax still can't stand in the prompt body.
     assert!(!prompt.contains("```"), "{prompt}");
-    // The agent answers with the shared response, and it lands in the
-    // weekly thread whole.
+    // The shared response is already the escaped wire form, so
+    // sending it proves the send-time rewrite is idempotent: it lands
+    // in the weekly thread whole, byte for byte.
     state
         .submit_reply(&keys[0], "001", RESPONSE)
         .expect("reply stored");
@@ -1019,6 +1058,386 @@ fn the_producers_split_batch_admits_and_the_prompt_asks_for_the_response_fence()
     assert_eq!(transport.submissions[0].1, THREAD);
     assert!(transport.submissions[0].2.contains("corr-batch-2"));
     assert!(transport.submissions[0].2.contains(RESPONSE_SCHEMA_MARKER));
+    assert_eq!(
+        transport.submissions[0].2,
+        format!("[codex coordinator] {RESPONSE}")
+    );
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn fence_escaping_covers_dates_phones_and_bullets_without_growing_hashes() {
+    // The relay's rules (#919, #2160), which the first version here
+    // only half carried: a request's own `week` and `met_on` stood in
+    // plain sight for Slack to turn into telephone links, and the hash
+    // would have caught the rewrite only as a refusal.
+    let value = json!({
+        "date": "2026-12-20",
+        "phone": "+1-415-555-0100",
+        "seven": "1234567",
+        "six": "123456",
+        "at": "2026-12-22T14:03:00Z",
+        "sha256": "f018e1cbb643b679ebdaeba4c1059e102dd5e14186f1f62d7feac679ccb49b61",
+        "excerpt": "noted 2026-12-22 \u{2022} moonbase.rs and `gate` @owner",
+        // Punctuation a person actually writes around a date. Each
+        // token's core is linkable once its edges come off, including
+        // one wrapped in the whole edge set and one in JSON quotes.
+        "punctuated": "landed 2026-12-21, then (2026-12-23). call +1-415-555-0101; \
+                       or '2026-12-24' `2026-12-25` [1234567] {2026-12-26}! \
+                       <2026-12-27>? \"2026-12-28\" \
+                       ,.;!?()[]{}<>'`2026-12-29,.;!?()[]{}<>'`",
+        // Punctuation inside the core, or a letter touching it, still
+        // disqualifies the token.
+        "internal": "2026-12,21 12345,67 x2026-12-21 2026-12-21x ++1-415-555-0102",
+        "glyphs": "\u{2022}\u{2023}\u{2043}\u{25aa}\u{25cf}\u{25e6}",
+        "count": 20261220,
+    });
+    let escaped = definition_request::fence_json(&value.to_string());
+    for bare in [
+        "\"2026-12-20\"",
+        "415-555-0100",
+        "\"1234567\"",
+        "noted 2026-12-22",
+        "moonbase.rs",
+        "@owner",
+        "`gate`",
+        "\u{2022}",
+        "\u{2023}",
+        "\u{2043}",
+        "\u{25aa}",
+        "\u{25cf}",
+        "\u{25e6}",
+    ] {
+        assert!(!escaped.contains(bare), "{bare:?} stands bare: {escaped}");
+    }
+    for kept in [
+        // Six digits isn't a phone number, a timestamp's punctuation
+        // keeps it from being one, and a hash's letters do the same.
+        "\"123456\"",
+        "2026-12-22T14\\u003a03\\u003a00Z",
+        "f018e1cbb643b679ebdaeba4c1059e102dd5e14186f1f62d7feac679ccb49b61",
+        "20261220",
+        "\\u0032\\u0030\\u0032\\u0036\\u002d\\u0031\\u0032\\u002d\\u0032\\u0030",
+        "\\u2022",
+        "\\u25e6",
+        "\\u0060gate\\u0060",
+    ] {
+        assert!(escaped.contains(kept), "{kept:?} missing: {escaped}");
+    }
+    let core = |token: &str| {
+        token
+            .chars()
+            .map(|ch| match ch {
+                '-' => "\\u002d".to_owned(),
+                digit if digit.is_ascii_digit() => format!("\\u003{digit}"),
+                other => other.to_string(),
+            })
+            .collect::<String>()
+    };
+    // Only the stripped core's digits and hyphens go: the comma, the
+    // brackets and the semicolon stand where the person put them,
+    // while `.` and the backtick take their usual escapes.
+    for kept in [
+        format!("landed {}, then", core("2026-12-21")),
+        format!("({})\\u002e", core("2026-12-23")),
+        format!("call +{};", core("1-415-555-0101")),
+        format!("[{}]", core("1234567")),
+        "2026-12,21".to_owned(),
+        "12345,67".to_owned(),
+        "x2026-12-21".to_owned(),
+        "2026-12-21x".to_owned(),
+        "++1-415-555-0102".to_owned(),
+    ] {
+        assert!(escaped.contains(&kept), "{kept:?} missing: {escaped}");
+    }
+    // No punctuated date stands bare anywhere. The internal controls
+    // hold lookalikes, so this judges the punctuated field's own
+    // spelling in the escaped text rather than the whole document.
+    let punctuated =
+        definition_request::fence_json(&json!({"punctuated": value["punctuated"]}).to_string());
+    for bare in [
+        "2026-12-21",
+        "2026-12-23",
+        "415-555-0101",
+        "2026-12-24",
+        "2026-12-25",
+        "1234567",
+        "2026-12-26",
+        "2026-12-27",
+        "2026-12-28",
+        "2026-12-29",
+    ] {
+        assert!(!punctuated.contains(bare), "{bare:?} bare: {punctuated}");
+    }
+    // The whole point: the escaped form is the identical JSON, so no
+    // reader needs a repair pass.
+    assert_eq!(
+        serde_json::from_str::<Value>(&escaped).expect("escaped JSON parses"),
+        value
+    );
+    assert_eq!(definition_request::fence_json(&escaped), escaped);
+    // The shared fixture carries the same bytes vibe-talk renders.
+    assert!(VALID.contains("\\u2022"), "{VALID}");
+    assert!(!VALID.contains("\"2026-12-21\""), "{VALID}");
+    assert!(!VALID.contains("\u{2022}"), "{VALID}");
+    assert!(
+        VALID.contains("landed \\u0032") && !VALID.contains("landed 2026-12-22,"),
+        "the shared fixture pins a punctuated date: {VALID}"
+    );
+}
+
+#[test]
+fn every_parseable_response_fence_is_rewritten() {
+    let escape = definition_request::escape_response_fences;
+    let answer = |correlation: &str| {
+        format!(
+            "{{\"schema\":\"{}\",\"correlation_id\":\"{correlation}\",\
+             \"date\":\"2026-12-20\",\"href\":\"https://example.test/moonbase.rs\"}}",
+            definition_request::RESPONSE_SCHEMA
+        )
+    };
+    // Every framing vibe-talk's extractor reads gets the rewrite: the
+    // response label, `json`, no label at all, a fence kept on the
+    // JSON's own line, and JSON an agent pretty-printed.
+    let pretty = serde_json::to_string_pretty(
+        &serde_json::from_str::<Value>(&answer("corr-0001")).expect("answer"),
+    )
+    .expect("pretty");
+    for body in [
+        format!(
+            "prose\n\n```vibe-talk-definition-response\n{}\n```",
+            answer("corr-0001")
+        ),
+        format!("prose\n\n```json\n{}\n```", answer("corr-0001")),
+        format!("prose\n\n```\n{}\n```", answer("corr-0001")),
+        format!("prose ```{}``` after", answer("corr-0001")),
+        format!("```json{}```", answer("corr-0001")),
+        format!("prose\n\n```vibe-talk-definition-response\n{pretty}\n```"),
+    ] {
+        let wire = escape(&body);
+        assert!(!wire.contains("moonbase.rs"), "{wire}");
+        assert!(!wire.contains("\"2026-12-20\""), "{wire}");
+        assert!(wire.contains("corr-0001"), "{wire}");
+        // One compact line, whatever the agent wrote, and the framing
+        // around it is the agent's own.
+        let segment = wire.split("```").nth(1).expect("fence");
+        let json = segment
+            .trim()
+            .strip_prefix("vibe-talk-definition-response")
+            .or_else(|| segment.trim().strip_prefix("json"))
+            .unwrap_or_else(|| segment.trim())
+            .trim();
+        assert!(!json.contains('\n'), "compact: {json}");
+        assert_eq!(
+            serde_json::from_str::<Value>(json).expect("wire JSON"),
+            serde_json::from_str::<Value>(&answer("corr-0001")).expect("answer JSON")
+        );
+        assert_eq!(escape(&wire), wire, "a retry renders the same");
+    }
+    // A label and prose the agent chose stay put, unknown keys and
+    // all: the bridge owns transport, not the answer's shape.
+    let mut held: Value = serde_json::from_str(&answer("corr-0002")).expect("answer");
+    held["extra"] = json!({"kept": true});
+    let wire = escape(&format!(
+        "before\n```json\n{held}\n```\nafter https://example.test/x"
+    ));
+    assert!(wire.starts_with("before\n```json\n{"), "{wire}");
+    assert!(
+        wire.ends_with("```\nafter https://example.test/x"),
+        "{wire}"
+    );
+    assert!(wire.contains("\"extra\":{\"kept\":true}"), "{wire}");
+    // Everything else stands exactly as written. An unparseable fence
+    // belongs to the prose fallback, and ordinary code keeps its
+    // dates.
+    for body in [
+        format!(
+            "```vibe-talk-definition-response\n{},\n```",
+            answer("corr-0001")
+        ),
+        format!(
+            "```json\n{}\n```",
+            answer("corr-0001").replace("definition-response/v1", "other/v1")
+        ),
+        format!(
+            "```vibe-talk-definition-response extra\n{}\n```",
+            answer("corr-0001")
+        ),
+        format!(
+            "~~~vibe-talk-definition-response\n{}\n~~~",
+            answer("corr-0001")
+        ),
+        "```rust\nlet d = \"2026-12-20\"; // moonbase.rs\n```".to_owned(),
+        "plain prose about 2026-12-20 and moonbase.rs".to_owned(),
+    ] {
+        assert_eq!(escape(&body), body, "untouched: {body}");
+    }
+    // The schema alone opens the gate, because the bridge owns
+    // transport while extraction judges the fields it files.
+    let wire = escape(&format!(
+        "```json\n{{\"schema\":\"{}\",\"href\":\"https://example.test/moonbase.rs\"}}\n```",
+        definition_request::RESPONSE_SCHEMA
+    ));
+    assert!(!wire.contains("moonbase.rs"), "{wire}");
+    // Several fences in one reply, which is an agent answering two
+    // envelopes at once. Extraction scans the whole weekly thread, so
+    // the other envelope's correlation id earns its fence no
+    // exemption; each segment is judged on its own, in order.
+    let body = format!(
+        "one\n```json\n{}\n```\ntwo\n```json\n{}\n```\nthree\n```json\n{}\n```",
+        answer("corr-0001"),
+        answer("corr-batch-3"),
+        answer("corr-0002")
+    );
+    let wire = escape(&body);
+    let segments: Vec<&str> = wire.split("```").collect();
+    assert!(!segments[1].contains("moonbase.rs"), "{wire}");
+    assert!(
+        !segments[3].contains("moonbase.rs"),
+        "the other envelope's too: {wire}"
+    );
+    assert!(segments[3].contains("corr-batch-3"), "{wire}");
+    assert!(!segments[5].contains("moonbase.rs"), "{wire}");
+}
+
+#[test]
+fn a_plain_definition_answer_goes_out_slack_safe_through_publish() {
+    // `#3455`: the agent writes the plain JSON the prompt asks for,
+    // and the bridge's own send path is what keeps Slack from
+    // auto-linking the href, the `moonbase.rs` label and the bare date
+    // inside the block. This runs admission, storage and `publish_one`
+    // rather than the helper alone, because the helper could be right
+    // while no reply ever reached it.
+    const BATCH_1: &str = include_str!("../../../tests/fixtures/definition-request/batch-1.txt");
+    const RESPONSE: &str = include_str!("../../../tests/fixtures/definition-request/response.txt");
+    let root = temporary("definition-wire");
+    let state = BridgeState::initialize(&root, system_config(16)).expect("state");
+    let admission = state
+        .admit_batch(&system_batch(1, "batch-1", BATCH_1))
+        .expect("admission");
+    let key = admission.new_request_keys.first().expect("request").clone();
+    let delivery = FakeDelivery::default();
+    deliver_request_with(&state, &delivery, &key, DrainOptions::default()).expect("delivery");
+    let reply_id = |key: &str| {
+        let aliases = state.read_reply_aliases().expect("aliases");
+        current_reply_id(
+            &state.read_request(key).expect("request"),
+            aliases.by_key().get(key).copied(),
+        )
+    };
+    // Plain, in the prompt's own field order, beside a fence the
+    // bridge can't parse, which belongs to the prose fallback, and
+    // one answering the other post's term in the same reply.
+    // Extraction scans the whole thread, so that second answer has
+    // to travel escaped too.
+    let plain = "Moonbase is the nightly job that sweeps stale cache entries before the \
+                 first gate runs, which is why the lane waits on it.\n\n\
+                 ```vibe-talk-definition-response\n\
+                 {\"schema\":\"vibe-talk-definition-response/v1\",\
+                 \"correlation_id\":\"corr-batch-2\",\"term\":\"moonbase\",\
+                 \"verdict\":\"defined\",\"definition\":\"The nightly job that sweeps \
+                 stale cache entries before the first gate runs.\",\
+                 \"definition_site\":{\"kind\":\"link\",\
+                 \"href\":\"https://example.test/moonbase#L12\",\
+                 \"label\":\"moonbase.rs \u{2022} L12\"},\
+                 \"dependencies\":[\"gate\"],\"scope\":{\"channel_id\":\"example/channel\"},\
+                 \"date\":\"2026-12-20\"}\n```";
+    let beside = "\n\nA broken fence and another post's answer:\n\n\
+                     ```vibe-talk-definition-response\n\
+                     {\"schema\":\"vibe-talk-definition-response/v1\",\
+                     \"correlation_id\":\"corr-batch-1\",\
+                     \"href\":\"https://example.test/broken.rs\",}\n```\n\n\
+                     ```json\n\
+                     {\"schema\":\"vibe-talk-definition-response/v1\",\
+                     \"correlation_id\":\"corr-batch-3\",\"date\":\"2026-12-20\",\
+                     \"href\":\"https://example.test/other.rs\"}\n```";
+    state
+        .submit_reply(&key, &reply_id(&key), &format!("{plain}{beside}"))
+        .expect("reply stored");
+    // The first send fails uncertainly, so the retry has to render
+    // the identical wire body from the stored text.
+    let mut transport = FakeReplyTransport {
+        fail_once: true,
+        ..FakeReplyTransport::default()
+    };
+    let _ = state.publish_one(&key, &mut transport);
+    assert!(state
+        .publish_one(&key, &mut transport)
+        .expect("retry")
+        .is_some());
+    assert_eq!(
+        transport.submissions.len(),
+        2,
+        "{:?}",
+        transport.submissions
+    );
+    assert_eq!(transport.submissions[0].2, transport.submissions[1].2);
+    let wire = &transport.submissions[1].2;
+    assert!(
+        wire.starts_with(&format!("[codex coordinator] {RESPONSE}")),
+        "the shared escaped fixture opens it: {wire}"
+    );
+    assert!(
+        wire.contains("https://example.test/broken.rs"),
+        "the broken fence stands verbatim: {wire}"
+    );
+    assert!(
+        !wire.contains("https://example.test/other.rs")
+            && wire.contains("other\\u002ers")
+            && wire.contains("corr-batch-3"),
+        "the other post's answer travels escaped: {wire}"
+    );
+    let (answer, _) = wire.split_once("A broken fence").expect("the answer");
+    for bare in [
+        "https://",
+        "example.test",
+        "moonbase.rs",
+        "2026-12-20",
+        "\u{2022}",
+    ] {
+        assert!(!answer.contains(bare), "{bare:?} stands bare: {answer}");
+    }
+    for escaped in [
+        "https\\u003a//example\\u002etest",
+        "moonbase\\u002ers \\u2022",
+        "\\u002d",
+    ] {
+        assert!(answer.contains(escaped), "{escaped:?} missing: {answer}");
+    }
+    // The stored reply is still the agent's own text.
+    assert_eq!(
+        state.read_reply(&key, 1).expect("stored reply").body,
+        format!("{plain}{beside}")
+    );
+    // An ordinary request's reply doesn't pass through any of this,
+    // even where it quotes a response fence.
+    let admission = state
+        .admit_batch(&batch(
+            2,
+            "owner",
+            CHANNEL,
+            "example/channel/threads/owner",
+            "users/owner",
+            "what is moonbase?",
+            false,
+        ))
+        .expect("owner admission");
+    let owner = admission.new_request_keys.first().expect("owner").clone();
+    deliver_request_with(&state, &delivery, &owner, DrainOptions::default())
+        .expect("owner delivery");
+    state
+        .submit_reply(&owner, &reply_id(&owner), &format!("{plain}{beside}"))
+        .expect("owner reply stored");
+    let mut transport = FakeReplyTransport::default();
+    assert!(state
+        .publish_one(&owner, &mut transport)
+        .expect("owner publish")
+        .is_some());
+    assert_eq!(
+        transport.submissions[0].2,
+        format!("[codex coordinator] {plain}{beside}"),
+        "an ordinary reply stands byte for byte"
+    );
     fs::remove_dir_all(root).expect("cleanup");
 }
 
@@ -1185,5 +1604,567 @@ fn a_definition_request_earns_one_ordinary_reminder() {
         reminder.prompt
     );
     assert_no_hostile_needles(&[&reminder.prompt]);
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn the_transcript_daily_posted_admits_at_the_default_and_tight_caps() {
+    // `#3455` finding 4, from this side. `producer-transcript.json`
+    // holds what real Daily passes posted — Slack at the defaults
+    // through the real client, Discord under a tight post cap with
+    // a backlog — and vibe-talk's `definition_loop` test holds the
+    // file exact against a fresh run. Here the bridge admits those
+    // bytes and delivers a prompt, so a term the validator would
+    // refuse or a day that overruns the daily cap is a red test in
+    // whichever suite changed first. The Slack plugin's rescan
+    // tests carry the same Slack posts, as Slack stores them,
+    // through classification into admission, and the Discord
+    // plugin's fake-provider test does the same for its envelope.
+    // This test keeps every recorded day and the prompt, because
+    // `FakeDelivery` lives here.
+    let transcript: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/definition-request/producer-transcript.json"
+    ))
+    .expect("transcript");
+    assert_eq!(transcript["version"], 1);
+    let text = |value: &Value, key: &str| -> String {
+        value[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("{key}"))
+            .to_owned()
+    };
+    let mut delivered = 0;
+    for case in transcript["cases"].as_array().expect("cases") {
+        let channel = text(case, "channel_id");
+        let sender = text(case, "sender_id");
+        let budget = u32::try_from(case["envelope_budget"].as_u64().expect("budget")).unwrap();
+        // The default case doesn't get to copy its budget into the
+        // cap (#3455): that proved nothing about the bridge's own
+        // default, so budget 2 was the only binding cap in the loop.
+        // Daily's recorded budget has to be the bridge's 16, and the
+        // bridge below runs at its default.
+        let cap = if text(case, "name") == "slack-default" {
+            assert_eq!(
+                budget,
+                definition_request::DEFAULT_DAILY_REQUEST_CAP,
+                "Daily budgets the default case against the bridge's default"
+            );
+            assert_eq!(budget, 16);
+            definition_request::DEFAULT_DAILY_REQUEST_CAP
+        } else {
+            budget
+        };
+        for run in case["runs"].as_array().expect("runs") {
+            // A fresh bridge per run day. Admission charges the cap
+            // by `unix_millis`, not by the message time, so one
+            // state would charge a week of Daily runs to today and
+            // refuse for a reason production wouldn't produce.
+            let root = temporary(&format!(
+                "definition-loop-{}-{}",
+                text(case, "name"),
+                text(run, "day")
+            ));
+            let mut config = config();
+            config.channel_ids = vec![channel.clone()];
+            config.system_senders = vec![SystemSenderConfig {
+                channel: channel.clone(),
+                sender: sender.clone(),
+                // A tight case runs at its recorded budget, since
+                // Discord's 2 is the point there: backlog days admit
+                // clean at exactly the cap.
+                daily_request_cap: cap,
+                unknown: Default::default(),
+            }];
+            let state = BridgeState::initialize(&root, config).expect("state");
+            let mut sequence = 0;
+            let mut envelopes = 0;
+            for post in run["posts"].as_array().expect("posts") {
+                sequence += 1;
+                // A root stands in its own thread, which is how both
+                // plugins report one; the transcript leaves its
+                // thread null because Daily posted it at top level.
+                let thread = post["thread_id"].as_str().map_or_else(
+                    || format!("{channel}/threads/{}", text(post, "provider_message_id")),
+                    str::to_owned,
+                );
+                let message = InboundMessage::new(
+                    ChannelId::new(channel.clone()).unwrap(),
+                    MessageId::new(text(post, "message_id")).unwrap(),
+                    ThreadId::new(thread).unwrap(),
+                    SenderId::new(sender.clone()).unwrap(),
+                    text(post, "text"),
+                    text(post, "timestamp"),
+                    post["is_thread_reply"].as_bool().expect("reply flag"),
+                )
+                .expect("normalized message");
+                let admission = state
+                    .admit_batch(
+                        &DeliveryBatch::new(
+                            EventSequence::new(sequence).unwrap(),
+                            ProviderCursor::new(format!("loop-{sequence}")).unwrap(),
+                            DeliveryId::new(format!("loop-{sequence}")).unwrap(),
+                            vec![CommittableEvent::message_created(message)],
+                        )
+                        .unwrap(),
+                    )
+                    .expect("admission");
+                if post["kind"] == "root" {
+                    assert_no_voice(&admission);
+                    assert_eq!(reasons(&admission), [SystemRefusal::NotAThreadReply]);
+                    continue;
+                }
+                envelopes += 1;
+                assert!(
+                    admission.system_refusals.is_empty(),
+                    "{} {}: the bridge refused Daily's own post: {admission:?}",
+                    text(case, "name"),
+                    text(run, "day")
+                );
+                assert_eq!(
+                    admission.new_request_keys.len(),
+                    1,
+                    "one request per envelope"
+                );
+                let key = &admission.new_request_keys[0];
+                let record = state.read_request(key).expect("record");
+                let envelope = parse_post(&text(post, "text")).expect("envelope");
+                assert_eq!(record.definition_request.as_ref(), Some(&envelope));
+                assert_eq!(record.message.message_id, text(post, "message_id"));
+                if case["provider"] == "discord" {
+                    // A native Discord reply physically stands in its
+                    // thread's channel, and both sides have to say so
+                    // the same way or the place check refuses it.
+                    assert!(
+                        record.message.message_id.starts_with(&format!(
+                            "{}/messages/",
+                            text(post, "provider_thread_id")
+                        )),
+                        "{}",
+                        record.message.message_id
+                    );
+                    assert_eq!(envelope.thread_id, text(post, "thread_id"));
+                }
+                if case["provider"] == "slack" && envelope.terms.len() > 1 {
+                    let delivery = FakeDelivery::default();
+                    deliver_request_with(&state, &delivery, key, DrainOptions::default())
+                        .expect("delivery");
+                    let prompt = delivery.submitted_prompts.lock().expect("prompts")[0].clone();
+                    for term in &envelope.terms {
+                        assert!(prompt.contains(&term.correlation_id), "{prompt}");
+                        assert!(prompt.contains(&term.term), "{prompt}");
+                    }
+                    for needle in [
+                        "one reply per term",
+                        definition_request::RESPONSE_FENCE,
+                        definition_request::RESPONSE_SCHEMA,
+                        "moonbase",
+                        "zephyr",
+                    ] {
+                        assert!(prompt.contains(needle), "{needle} missing: {prompt}");
+                    }
+                    delivered += 1;
+                }
+            }
+            assert!(
+                envelopes <= budget,
+                "{} {} posted {envelopes} envelopes over a budget of {budget}",
+                text(case, "name"),
+                text(run, "day")
+            );
+            fs::remove_dir_all(root).expect("cleanup");
+        }
+    }
+    assert_eq!(
+        delivered, 1,
+        "the multi-term Slack envelope reached a prompt"
+    );
+}
+
+/// A bridge holding one admitted valid definition request, delivered,
+/// with its key. The newer tests each start from that same place.
+fn delivered_definition(name: &str) -> (PathBuf, BridgeState, String) {
+    let root = temporary(name);
+    let state = BridgeState::initialize(&root, system_config(16)).expect("state");
+    let admission = state
+        .admit_batch(&system_batch(1, "valid", VALID))
+        .expect("admission");
+    let key = admission.new_request_keys.first().expect("request").clone();
+    let delivery = FakeDelivery::default();
+    deliver_request_with(&state, &delivery, &key, DrainOptions::default()).expect("delivery");
+    (root, state, key)
+}
+
+fn definition_reply_id(state: &BridgeState, key: &str) -> String {
+    let aliases = state.read_reply_aliases().expect("aliases");
+    current_reply_id(
+        &state.read_request(key).expect("request"),
+        aliases.by_key().get(key).copied(),
+    )
+}
+
+fn plain_definition_answer() -> String {
+    format!(
+        "Gate lease is the exclusive hold a validation run keeps.\n\n\
+         ```vibe-talk-definition-response\n{}\n```",
+        json!({
+            "schema": definition_request::RESPONSE_SCHEMA,
+            "correlation_id": "corr-0001",
+            "term": "gate lease",
+            "verdict": "defined",
+            "definition": "The exclusive hold a validation run keeps.",
+            "definition_site": {
+                "kind": "link",
+                "href": "https://example.test/moonbase.rs#L12",
+                "label": "moonbase.rs",
+            },
+            "dependencies": ["gate"],
+            "scope": {"channel_id": CHANNEL},
+            "date": "2026-12-20",
+        })
+    )
+}
+
+/// A transport that applies the real submission bound, so an oversize
+/// body fails here the way it would at the helper.
+#[derive(Default)]
+struct BoundedReplyTransport {
+    submissions: Vec<(String, String, String)>,
+}
+
+impl ReplyTransport for BoundedReplyTransport {
+    fn send(
+        &mut self,
+        submission: ReplySubmission<'_>,
+    ) -> std::result::Result<String, OutboundFailure> {
+        validate_reply_submission(&submission)?;
+        self.submissions.push((
+            submission.channel_id.to_owned(),
+            submission.thread_id.to_owned(),
+            submission.body.to_owned(),
+        ));
+        Ok(format!("messages/bounded-{}", self.submissions.len()))
+    }
+}
+
+#[test]
+fn a_saved_cross_channel_request_still_finishes_while_new_ones_refuse() {
+    // #3455: the excerpt rule belongs at admission. Putting it in
+    // `validate` also invalidated every saved record on every read,
+    // so a trial deployment's request would have errored on
+    // delivery, publish and any scan instead of finishing.
+    let root = temporary("definition-saved-crossed");
+    let state = BridgeState::initialize(&root, system_config(16)).expect("state");
+    let admission = state
+        .admit_batch(&system_batch(1, "valid", VALID))
+        .expect("admission");
+    let key = admission.new_request_keys.first().expect("request").clone();
+    // The record exactly as a build before the rule could have saved
+    // it: one source in another channel, with the hash resealed over
+    // that envelope because the producer had sealed it that way.
+    let mut record = state.read_request(&key).expect("record");
+    let envelope = record.definition_request.as_mut().expect("envelope");
+    let source = &mut envelope.terms[1].sources[0];
+    source.channel_id = OTHER.to_owned();
+    source.message_id = "example/other/messages/m-7".to_owned();
+    source.thread_id = "example/other/threads/t-7".to_owned();
+    envelope.sha256 = envelope.digest();
+    let crossed = envelope.clone();
+    write_document(&state.request_path(&key), &record).expect("saved trial record");
+
+    // Reads and scans keep working, and the request can finish.
+    assert_eq!(state.request_records().expect("scan").len(), 1);
+    assert!(state.read_request(&key).is_ok());
+    let delivery = FakeDelivery::default();
+    deliver_request_with(&state, &delivery, &key, DrainOptions::default())
+        .expect("delivery of the saved record");
+    let prompt = delivery.submitted_prompts.lock().expect("prompts")[0].clone();
+    assert!(prompt.contains("corr-0002"), "{prompt}");
+    state
+        .submit_reply(
+            &key,
+            &definition_reply_id(&state, &key),
+            &plain_definition_answer(),
+        )
+        .expect("reply stored");
+    let mut transport = BoundedReplyTransport::default();
+    assert!(state
+        .publish_one(&key, &mut transport)
+        .expect("publish of the saved record")
+        .is_some());
+    assert_eq!(transport.submissions[0].1, THREAD);
+
+    // The same envelope offered as new work still refuses, before the
+    // replay ledger even gets a say about its id.
+    let admission = state
+        .admit_batch(&system_batch(2, "crossed-new", &render_post(&crossed)))
+        .expect("admission");
+    assert_no_voice(&admission);
+    assert_eq!(reasons(&admission), [SystemRefusal::InvalidEnvelope]);
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn a_sending_definition_reply_reconciles_its_unescaped_rendering() {
+    // #3455 on upgrade: a previous build attempted this reply plain,
+    // and the Slack helper bound its operation ID to that body's byte
+    // length. The escaped body alone would conflict permanently, and
+    // the fallback would then post the answer at the channel's top
+    // level, where extraction never looks. Each ledger state has to
+    // settle in the thread instead.
+    for case in ["not-applied", "intent-landed", "completed"] {
+        let (root, state, key) = delivered_definition(&format!("definition-sending-{case}"));
+        let plain = plain_definition_answer();
+        state
+            .submit_reply(&key, &definition_reply_id(&state, &key), &plain)
+            .expect("reply stored");
+        let mut reply = state.read_reply(&key, 1).expect("reply");
+        reply.phase = ReplyPhase::Sending;
+        write_document(&state.reply_path(&key, 1), &reply).expect("sending reply");
+        let unescaped = format!("[codex coordinator] {plain}");
+        assert_ne!(
+            definition_request::escape_response_fences(&plain).len(),
+            plain.len(),
+            "the setup needs escaping to move the length"
+        );
+        let mut transport = SlackLedgerTransport::default();
+        match case {
+            "not-applied" => transport.seed_not_applied(
+                &reply.send_request_id,
+                CHANNEL,
+                Some(THREAD),
+                &unescaped,
+            ),
+            "intent-landed" => transport.seed_landed(
+                &reply.send_request_id,
+                CHANNEL,
+                Some(THREAD),
+                &unescaped,
+                false,
+            ),
+            _ => transport.seed_landed(
+                &reply.send_request_id,
+                CHANNEL,
+                Some(THREAD),
+                &unescaped,
+                true,
+            ),
+        }
+        assert!(
+            state
+                .publish_one(&key, &mut transport)
+                .unwrap_or_else(|error| panic!("{case}: {error}"))
+                .is_some(),
+            "{case}"
+        );
+        assert_eq!(transport.posts.len(), 1, "{case}: {:?}", transport.posts);
+        assert!(!transport.posts[0].0, "{case}: nothing at the top level");
+        assert_eq!(transport.posts[0].1, unescaped, "{case}");
+        assert_eq!(transport.posts[0].2, reply.send_request_id, "{case}");
+        assert!(
+            transport
+                .attempts
+                .iter()
+                .all(|(top, _, id)| !top && *id == reply.send_request_id),
+            "{case}: every attempt stays threaded under the bound ID: {:?}",
+            transport.attempts
+        );
+        assert_eq!(
+            state.read_reply(&key, 1).expect("settled").phase,
+            ReplyPhase::Sent,
+            "{case}"
+        );
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+}
+
+#[test]
+fn escaping_cant_push_a_split_definition_part_past_the_transport_limit() {
+    // #3455: escaping ran after splitting a reply into full parts,
+    // with nothing rechecking the size. This body is built so the
+    // ordinary split really does send a part past the limit, which
+    // the first assertion proves rather than assumes.
+    let definition = "www.example.com ".repeat(300);
+    let fence = format!(
+        "```json\n{}\n```\n",
+        json!({
+            "schema": definition_request::RESPONSE_SCHEMA,
+            "correlation_id": "corr-0001",
+            "term": "gate lease",
+            "verdict": "defined",
+            "definition": definition,
+            "definition_site": {
+                "kind": "link",
+                "href": "https://example.test/moonbase.rs#L12",
+                "label": "moonbase.rs",
+            },
+            "dependencies": ["gate"],
+            "scope": {"channel_id": CHANNEL},
+            "date": "2026-12-20",
+        })
+    );
+    let prose = |bytes: usize, offset: usize| {
+        let mut out = String::new();
+        let mut index = offset;
+        while out.len() < bytes {
+            let line_bytes = (bytes - out.len()).min(100);
+            if line_bytes <= 6 {
+                out.push_str(&"x".repeat(line_bytes - 1));
+            } else {
+                let head = format!("{index:04} ");
+                out.push_str(&head);
+                out.push_str(&"x".repeat(line_bytes - head.len() - 1));
+            }
+            out.push('\n');
+            index += 1;
+        }
+        assert_eq!(out.len(), bytes);
+        out
+    };
+    // The fence ends just inside an ordinary part, and more prose
+    // follows it, so the ordinary split has a full first part.
+    let body = format!(
+        "{}{fence}{}",
+        prose(27_750 - fence.len(), 0),
+        prose(3_000, 1_000)
+    );
+    let ordinary = split_reply_body(&body);
+    assert!(
+        ordinary
+            .iter()
+            .map(|part| definition_request::escape_response_fences(part).len())
+            .max()
+            .expect("parts")
+            > MAX_REPLY_BYTES,
+        "the setup has to overflow the ordinary split"
+    );
+
+    let (root, state, key) = delivered_definition("definition-split-size");
+    state
+        .submit_reply(&key, &definition_reply_id(&state, &key), &body)
+        .expect("reply stored");
+    let count = state.read_request(&key).expect("request").reply_count;
+    assert!(count >= 2, "the reply split: {count}");
+    // A recapture splits the same way, so the whole reply is already
+    // held rather than stored a second time.
+    let again = state
+        .submit_reply(&key, &definition_reply_id(&state, &key), &body)
+        .expect("resubmit");
+    assert!(
+        matches!(again, ReplyStoreOutcome::Stored(stored) if stored.already_stored),
+        "the same text isn't stored twice"
+    );
+    assert_eq!(
+        state.read_request(&key).expect("request").reply_count,
+        count
+    );
+    for ordinal in 1..=count {
+        let stored = state.read_reply(&key, ordinal).expect("part").body;
+        assert!(
+            definition_request::escape_response_fences(&stored).len() <= MAX_REPLY_PART_BYTES,
+            "part {ordinal} keeps the ordinary headroom once escaped"
+        );
+    }
+    // Every part goes through a transport that applies the real
+    // bound, and the fence still reads back whole.
+    let mut transport = BoundedReplyTransport::default();
+    while state
+        .publish_one(&key, &mut transport)
+        .expect("publish")
+        .is_some()
+    {}
+    assert_eq!(transport.submissions.len(), count as usize);
+    assert!(
+        transport
+            .submissions
+            .iter()
+            .all(|(_, thread, body)| thread == THREAD && body.len() <= MAX_REPLY_BYTES),
+        "{:?}",
+        transport
+            .submissions
+            .iter()
+            .map(|(_, _, body)| body.len())
+            .collect::<Vec<_>>()
+    );
+    let sent = transport
+        .submissions
+        .iter()
+        .map(|(_, _, body)| body)
+        .find(|body| body.contains(definition_request::RESPONSE_SCHEMA))
+        .expect("the fence's part");
+    assert!(!sent.contains("www.example.com"), "escaped: {sent}");
+    let segment = sent.split("```").nth(1).expect("fence");
+    let answer: Value =
+        serde_json::from_str(segment.trim().strip_prefix("json").expect("label").trim())
+            .expect("the fence still parses");
+    assert_eq!(answer["definition"], "www.example.com ".repeat(300));
+
+    // The same text answering an ordinary request splits and travels
+    // exactly as it always did, fence plain.
+    let admission = state
+        .admit_batch(&batch(
+            2,
+            "owner",
+            CHANNEL,
+            "example/channel/threads/owner",
+            "users/owner",
+            "what is moonbase?",
+            false,
+        ))
+        .expect("owner admission");
+    let owner = admission.new_request_keys.first().expect("owner").clone();
+    deliver_request_with(
+        &state,
+        &FakeDelivery::default(),
+        &owner,
+        DrainOptions::default(),
+    )
+    .expect("owner delivery");
+    state
+        .submit_reply(&owner, &definition_reply_id(&state, &owner), &body)
+        .expect("owner reply stored");
+    let stored: Vec<String> = (1..=state.read_request(&owner).expect("owner").reply_count)
+        .map(|ordinal| state.read_reply(&owner, ordinal).expect("part").body)
+        .collect();
+    assert_eq!(stored, ordinary, "ordinary splitting didn't move");
+    let mut transport = BoundedReplyTransport::default();
+    while state
+        .publish_one(&owner, &mut transport)
+        .expect("publish")
+        .is_some()
+    {}
+    assert!(
+        transport.submissions[0].2.contains("www.example.com"),
+        "an ordinary fence travels plain"
+    );
+    fs::remove_dir_all(root).expect("cleanup");
+
+    // A full part an older build already saved can't be resplit, so
+    // publish sends it plain instead of losing it to a permanent
+    // refusal at both levels.
+    let (root, state, key) = delivered_definition("definition-old-oversize");
+    state
+        .submit_reply(&key, &definition_reply_id(&state, &key), "short")
+        .expect("reply stored");
+    let old = ReplyRecord::new_with_origin(
+        &key,
+        1,
+        ordinary[0].clone(),
+        ReplyOrigin::Agent,
+        Some(&PostContext::unknown()),
+    )
+    .expect("old part");
+    write_document(&state.reply_path(&key, 1), &old).expect("old saved part");
+    let mut transport = BoundedReplyTransport::default();
+    assert!(state
+        .publish_one(&key, &mut transport)
+        .expect("publish")
+        .is_some());
+    assert_eq!(transport.submissions.len(), 1);
+    assert_eq!(transport.submissions[0].1, THREAD);
+    assert!(transport.submissions[0].2.len() <= MAX_REPLY_BYTES);
+    assert!(
+        transport.submissions[0].2.contains("www.example.com"),
+        "plain, because escaped wouldn't fit"
+    );
     fs::remove_dir_all(root).expect("cleanup");
 }

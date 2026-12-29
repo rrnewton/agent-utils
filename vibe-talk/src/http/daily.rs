@@ -96,6 +96,15 @@ pub struct ChannelState {
     /// How often each term has been asked, and what came of the last ask.
     #[serde(default)]
     pub definition_attempts: Vec<crate::definition_requests::TermAttempt>,
+    /// Envelopes this channel has put in front of the bridge, by UTC
+    /// day (`#3455`). The bridge's admission cap is per UTC day while
+    /// a daily run isn't a day — a slow pass can post after midnight
+    /// and be followed, on that same UTC day, by another attempt —
+    /// so the budget stands here rather than in a run's memory. Fresh
+    /// posts, failures that may have landed and adopted copies nobody
+    /// had charged all pay into it; days before yesterday don't stand.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub envelope_ledger: crate::definition_requests::EnvelopeLedger,
     /// Time between the previous period's end and this one's start.
     #[serde(default)]
     pub gap_ms: i64,
@@ -169,9 +178,14 @@ pub fn load_state(path: &Path) -> Result<DailyState, String> {
                     path.display()
                 )
             })?;
-            if daily.v != 1 {
+            // Version 2 carries the request loop's state. A rollback
+            // to a build that doesn't know it should refuse with a
+            // sentence, not drop `pending_requests` and the attempt
+            // records whole on its first save — and accepting 1 here
+            // is what lets this build upgrade a file in place.
+            if !matches!(daily.v, 1 | 2) {
                 return Err(format!(
-                    "daily summary state {} has version {}, not 1",
+                    "daily summary state {} has version {}, not 1 or 2",
                     path.display(),
                     daily.v
                 ));
@@ -179,7 +193,7 @@ pub fn load_state(path: &Path) -> Result<DailyState, String> {
             Ok(daily)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DailyState {
-            v: 1,
+            v: 2,
             channels: BTreeMap::new(),
             // A fresh deployment: naming daily channels is the opt-in
             // for the whole cycle. Only a run files this, so reading
@@ -205,7 +219,10 @@ pub fn save_state(path: &Path, daily: &DailyState) -> Result<(), String> {
         .ok_or_else(|| format!("daily summary state {} has no directory", path.display()))?;
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("daily summary state directory can't be made: {error}"))?;
-    let text = serde_json::to_string_pretty(daily)
+    // Every save is version 2, whatever the file was when it loaded.
+    let mut daily = daily.clone();
+    daily.v = 2;
+    let text = serde_json::to_string_pretty(&daily)
         .map_err(|error| format!("daily summary state can't be written: {error}"))?;
     let temporary = parent.join(format!(".{STATE_FILE}.{}", std::process::id()));
     {
@@ -343,12 +360,34 @@ pub async fn run_forever(state: AppState) {
 /// the whole retry policy — success, an empty day, a model refusal, and a
 /// crash midway all wait the same 24 hours for the next attempt.
 ///
+/// `now_ms` is the pass's only clock for content. This function used
+/// to add the wall time elapsed since it started — once per channel,
+/// then again before learning — which made a caller-supplied instant
+/// mean something different on every run. The envelope's period, id,
+/// posting key, correlation ids, and hash all carry that instant, so
+/// a recorded producer transcript couldn't compare exact, and how
+/// long a model took decided which week a batch belonged to. The
+/// summary already carried the period's end rather than the moment
+/// the model answered; pending and learning now agree with it.
+///
+/// The envelope budget is the one exception, and it gets a clock of
+/// its own: `now_ms` plus the time the pass has really spent. A slow
+/// pass that starts before UTC midnight and posts after it puts that
+/// envelope in front of the bridge on the new day, whatever its
+/// frozen start says, so the ledger has to charge the day the post
+/// landed on. Reading the wall clock outright would charge a test or
+/// a replay for whatever real day the machine is having, which is
+/// why the budget clock starts at the caller's instant.
+///
 /// # Errors
 ///
 /// Only where the job can't run safely at all: no state directory, no side
 /// agent, or state it can't read or file. One channel's failure is recorded
 /// on that channel and doesn't stop the others.
 pub async fn run_pass(state: &AppState, now_ms: i64) -> Result<PassReport, String> {
+    // Before any channel's work, so a later channel's budget day
+    // carries the model latency the channels before it really spent.
+    let clock = crate::definition_requests::PassClock::starting_at(now_ms);
     let channels = daily_channels(state);
     if channels.is_empty() {
         return Ok(PassReport::default());
@@ -360,12 +399,9 @@ pub async fn run_pass(state: &AppState, now_ms: i64) -> Result<PassReport, Strin
         "daily summaries need [storage] path, so attempts and Discuss records persist".to_owned()
     })?;
     let mut daily = load_state(&path)?;
-    daily.v = 1;
-    let began = std::time::Instant::now();
+    daily.v = 2;
     let mut report = PassReport::default();
     for channel in channels {
-        let now_ms =
-            now_ms.saturating_add(i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX));
         if !due(daily.channels.get(channel.id.as_str()), now_ms) {
             continue;
         }
@@ -398,7 +434,7 @@ pub async fn run_pass(state: &AppState, now_ms: i64) -> Result<PassReport, Strin
         // it stops the pass, because running without the bound is worse
         // than missing a day.
         save_state(&path, &daily)?;
-        let outcome = run_channel(state, &channel, now_ms, &path, &mut daily).await;
+        let outcome = run_channel(state, &channel, now_ms, clock, &path, &mut daily).await;
         let held = daily
             .channels
             .get_mut(channel.id.as_str())
@@ -456,6 +492,7 @@ fn take_glossary(
         asked_terms: std::mem::take(&mut held.asked_terms),
         pending_requests: std::mem::take(&mut held.pending_requests),
         definition_attempts: std::mem::take(&mut held.definition_attempts),
+        envelope_ledger: std::mem::take(&mut held.envelope_ledger),
         learned_terms: std::mem::take(&mut held.learned_terms),
         glossary_failures: std::mem::take(&mut held.glossary_failures),
     }
@@ -471,6 +508,7 @@ fn put_glossary(
         held.asked_terms = glossary.asked_terms.clone();
         held.pending_requests = glossary.pending_requests.clone();
         held.definition_attempts = glossary.definition_attempts.clone();
+        held.envelope_ledger = glossary.envelope_ledger.clone();
         held.learned_terms = glossary.learned_terms.clone();
         held.glossary_failures = glossary.glossary_failures.clone();
     }
@@ -507,17 +545,20 @@ async fn run_channel(
     state: &AppState,
     channel: &ChannelInfo,
     until_ms: i64,
+    clock: crate::definition_requests::PassClock,
     path: &Path,
     daily: &mut DailyState,
 ) -> Result<(), String> {
     let from_ms = until_ms.saturating_sub(DAILY_INTERVAL_MS);
-    let began = std::time::Instant::now();
     // Settled once, before either step: the switch and the state file
     // together, so pending and learning can't disagree mid-run.
     let asking = asking_enabled(state, daily);
     // Replies to an earlier glossary question first, so a definition the
     // coding agent already gave can warm up today's summary.
     let mut glossary = take_glossary(daily, channel.id.as_str());
+    // The envelope budget stands in the channel's persisted ledger,
+    // which pending spends before learning: the bridge's daily
+    // admission cap doesn't care which step or which pass posted.
     let pending_receipt = {
         let mut persist =
             |held: &crate::glossary_calibration::ChannelGlossary,
@@ -529,6 +570,7 @@ async fn run_channel(
             persist: &mut persist,
             describe_resolve_error: &describe,
             asking,
+            clock,
         };
         crate::glossary_calibration::pending_replies(
             state,
@@ -540,7 +582,6 @@ async fn run_channel(
         .await
     };
     put_glossary(daily, channel.id.as_str(), &glossary);
-    let glossary_used = pending_receipt.term_budget_used;
     if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
         held.calibration.pending = pending_receipt;
     }
@@ -606,11 +647,9 @@ async fn run_channel(
                 noise_hidden: period_noise_hidden,
                 system_hidden: fetched.system_hidden,
                 glossary_cap: state.config.summaries.daily_glossary_terms,
-                glossary_budget_remaining: state
-                    .config
-                    .summaries
-                    .daily_glossary_terms
-                    .saturating_sub(glossary_used),
+                // Learning keeps the whole cap; pending's prose has
+                // a budget of its own, so nothing subtracts here.
+                glossary_budget_remaining: state.config.summaries.daily_glossary_terms,
                 ..crate::understanding::RunFacts::default()
             },
         );
@@ -654,11 +693,9 @@ async fn run_channel(
                     .map(|m| crate::glossary::word_count(&crate::catchup::plain_body(m)))
                     .sum(),
                 glossary_cap: state.config.summaries.daily_glossary_terms,
-                glossary_budget_remaining: state
-                    .config
-                    .summaries
-                    .daily_glossary_terms
-                    .saturating_sub(glossary_used),
+                // Learning keeps the whole cap; pending's prose has
+                // a budget of its own, so nothing subtracts here.
+                glossary_budget_remaining: state.config.summaries.daily_glossary_terms,
                 ..crate::understanding::RunFacts::default()
             },
         );
@@ -940,20 +977,19 @@ async fn run_channel(
             persist: &mut persist,
             describe_resolve_error: &describe,
             asking,
+            clock,
         };
         crate::glossary_calibration::learn_after_summary(
             state,
             channel,
             crate::glossary_calibration::LearningRequest {
-                now_ms: until_ms
-                    .saturating_add(i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX)),
+                now_ms: until_ms,
                 messages: &messages,
                 unknowns_reported: parsed_unknowns.reported,
                 unknown_terms: &unknown_terms,
                 unknown_terms_cut_by_parser: parsed_unknowns
                     .listed
                     .saturating_sub(unknown_terms.len()),
-                term_budget_used: glossary_used,
                 period: (from_ms, until_ms),
             },
             &mut glossary,
@@ -1026,11 +1062,7 @@ async fn run_channel(
             definitions,
             term_outcomes: cycle,
             glossary_cap: state.config.summaries.daily_glossary_terms,
-            glossary_budget_remaining: state
-                .config
-                .summaries
-                .daily_glossary_terms
-                .saturating_sub(glossary_used),
+            glossary_budget_remaining: state.config.summaries.daily_glossary_terms,
             learned_from_pending,
             newly_learned,
         },
@@ -1082,7 +1114,7 @@ mod tests {
         let dir = crate::testing::TempDir::new("daily-state");
         let path = dir.path().join("daily-summaries/state.json");
         let mut daily = DailyState {
-            v: 1,
+            v: 2,
             channels: BTreeMap::new(),
             asking_default: None,
         };
@@ -1114,8 +1146,22 @@ mod tests {
             .as_object_mut()
             .expect("channel")
             .remove("definition_attempts");
+        older["v"] = serde_json::json!(1);
         std::fs::write(&path, older.to_string()).expect("older state");
-        assert_eq!(load_state(&path).expect("older state reads"), daily);
+        let loaded = load_state(&path).expect("a version 1 file still reads");
+        assert_eq!(loaded.v, 1);
+        assert_eq!(loaded.channels, daily.channels);
+        // The next save upgrades it, so a rollback refuses with a
+        // sentence rather than dropping the request loop whole.
+        save_state(&path, &loaded).expect("save it again");
+        assert_eq!(load_state(&path).expect("upgraded").v, 2);
+        let mut newer = older;
+        newer["v"] = serde_json::json!(3);
+        std::fs::write(&path, newer.to_string()).expect("newer state");
+        assert!(
+            load_state(&path).is_err(),
+            "a version this build doesn't know isn't guessed at"
+        );
         std::fs::write(&path, "not json").expect("break it");
         assert!(
             load_state(&path).is_err(),

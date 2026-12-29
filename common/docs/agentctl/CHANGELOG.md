@@ -17,6 +17,12 @@ again.
 
 ## [Unreleased]
 
+## [0.61.2] - 2026-12-29
+
+### Fixed
+
+- A definition answer's fences travel escaped, because Slack auto-links inside code blocks and the plain JSON the prompt asks for carried an href, a `moonbase.rs` label, and a bare date in plain sight (#3455 definition-requests-weekly-thread). The bridge does the escaping itself in `publish_one`, the one path every agent reply takes, since an agent can't be trusted to hand-escape JSON and a reader can't reliably undo Slack's markup: a fence that parses, carries the response schema, and names a correlation id in this envelope goes out as compact JSON through the relay's fence algorithm — domains and mentions, phone-shaped tokens and bare dates, and the bullet glyphs Slack rewrites — while prose, broken fences, another request's answer, and the bridge's own notices stand verbatim. The stored reply keeps the agent's text, so retries render the same body, and the prompt now says the bridge handles transport escaping. Request fences took the same upgrade in both crates at once, since their weeks and met-on dates had the same exposure with only a hash to catch it as a refusal. Validation also refuses a source whose channel isn't the envelope's, which makes "excerpts don't cross channels" structural rather than a producer habit; citations in an answer may still cross, since an id and a link aren't somebody else's paragraph. Saved requests revalidate in full, so a retained cross-channel request would wedge its reads after this change — live asking is off and no such record should exist, which makes it a note rather than a migration. The recorded loop now proves the halves together: real Daily passes record a transcript under this crate's fixtures that the Slack rescan, the Discord plugin, and bridge admission all consume byte for byte, and answers recorded from `publish_one` and the real mrkdwn converter teach vibe-talk's next pass, with fixture placement doing the test-selection work in both directions.
+
 ## [0.61.1] - 2026-12-29
 
 ### Fixed

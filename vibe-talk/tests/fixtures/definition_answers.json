@@ -1,0 +1,30 @@
+{
+  "answers": [
+    {
+      "body": "[codex coordinator] Gate lease is the exclusive hold a validation run keeps on the shared gate slots until it finishes or expires. The runbook spells it out: https://example.test/gate-lease",
+      "correlation_id": "daily-glossary-a968054747f2c79e-1789992000000-t1",
+      "kind": "prose_only",
+      "slack_text": "[codex coordinator] Gate lease is the exclusive hold a validation run keeps on the shared gate slots until it finishes or expires. The runbook spells it out: <https://example.test/gate-lease|https://example.test/gate-lease>",
+      "term": "gate lease"
+    },
+    {
+      "body": "[codex coordinator] Moonbase is the nightly job that sweeps stale cache entries before the first gate runs, which is why the lane waits on it.\n\n```vibe-talk-definition-response\n{\"correlation_id\":\"daily-glossary-a968054747f2c79e-1789992000000-t2\",\"date\":\"\\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0032\\u0031\",\"definition\":\"The nightly job that sweeps stale cache entries before the first gate runs\\u002e\",\"definition_site\":{\"href\":\"https\\u003a//example\\u002etest/moonbase#L12\",\"kind\":\"link\",\"label\":\"moonbase\\u002ers \\u2022 L12\"},\"dependencies\":[\"gate\"],\"schema\":\"vibe-talk-definition-response/v1\",\"scope\":{\"channel_id\":\"C0000MAIN1\"},\"term\":\"moonbase\",\"verdict\":\"defined\"}\n```",
+      "correlation_id": "daily-glossary-a968054747f2c79e-1789992000000-t2",
+      "kind": "defined",
+      "slack_text": "[codex coordinator] Moonbase is the nightly job that sweeps stale cache entries before the first gate runs, which is why the lane waits on it.\n\n```\n{\"correlation_id\":\"daily-glossary-a968054747f2c79e-1789992000000-t2\",\"date\":\"\\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0032\\u0031\",\"definition\":\"The nightly job that sweeps stale cache entries before the first gate runs\\u002e\",\"definition_site\":{\"href\":\"https\\u003a//example\\u002etest/moonbase#L12\",\"kind\":\"link\",\"label\":\"moonbase\\u002ers \\u2022 L12\"},\"dependencies\":[\"gate\"],\"schema\":\"vibe-talk-definition-response/v1\",\"scope\":{\"channel_id\":\"C0000MAIN1\"},\"term\":\"moonbase\",\"verdict\":\"defined\"}\n```",
+      "term": "moonbase"
+    },
+    {
+      "body": "[codex coordinator] Zephyr isn't jargon here. It's the ordinary word for a light wind, used about the weather on the way in.\n\n```vibe-talk-definition-response\n{\"correlation_id\":\"daily-glossary-a968054747f2c79e-1789992000000-t3\",\"date\":\"\\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0032\\u0031\",\"schema\":\"vibe-talk-definition-response/v1\",\"scope\":{\"channel_id\":\"C0000MAIN1\"},\"term\":\"zephyr\",\"verdict\":\"not_a_term\"}\n```",
+      "correlation_id": "daily-glossary-a968054747f2c79e-1789992000000-t3",
+      "kind": "not_a_term",
+      "slack_text": "[codex coordinator] Zephyr isn't jargon here. It's the ordinary word for a light wind, used about the weather on the way in.\n\n```\n{\"correlation_id\":\"daily-glossary-a968054747f2c79e-1789992000000-t3\",\"date\":\"\\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0032\\u0031\",\"schema\":\"vibe-talk-definition-response/v1\",\"scope\":{\"channel_id\":\"C0000MAIN1\"},\"term\":\"zephyr\",\"verdict\":\"not_a_term\"}\n```",
+      "term": "zephyr"
+    }
+  ],
+  "author_id": "U0BRIDGEBOT",
+  "channel_id": "C0000MAIN1",
+  "provider_thread_id": "1789992420.000000",
+  "thread_id": "C0000MAIN1/threads/1789992420.000000",
+  "version": 1
+}
