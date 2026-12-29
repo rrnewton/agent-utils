@@ -464,3 +464,25 @@ def test_absent_row_refuses_without_fixture_attestation(tmp_path: Path) -> None:
     result = _rust_row(rust_root, sha, fixture=False)
     assert result.returncode == 1
     assert "fixture-only" in result.stderr
+
+
+def test_absent_row_empty_slot_routes_to_python(tmp_path: Path) -> None:
+    """#3499: Rust must not call an empty slot physical storage."""
+    import shutil
+
+    rust_root, record = _fixture(tmp_path / "rust")
+    sha = _record_sha(rust_root, record)
+    shutil.rmtree(rust_root / "worktrees" / "slot-a" / "repo")
+    with (rust_root / ".wrkslots.yml").open("a", encoding="utf-8") as handle:
+        handle.write("worktrees_image:\n  path: wt.img\n  size_bytes: 1073741824\n")
+    (rust_root / "wt.img").write_bytes(b"")
+    before = _state_texts(rust_root)
+
+    result = _rust_row(rust_root, sha)
+
+    assert result.returncode == 1
+    assert "empty worktrees-image subvolume" in result.stderr
+    assert "Python edition" in result.stderr
+    assert "still has physical storage" not in result.stderr
+    assert (rust_root / "worktrees" / "slot-a").is_dir()
+    assert _state_texts(rust_root) == before

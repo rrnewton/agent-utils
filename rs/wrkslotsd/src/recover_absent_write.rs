@@ -10,7 +10,11 @@
 //! The destructive proof path itself (host/process/systemd
 //! censuses, submodule salvage, rescue-ref pushes, registration
 //! removal) stays with the Python edition and refuses explicitly
-//! once storage is proven absent. Fixture registries only until
+//! once storage is proven absent. A slot standing empty beside
+//! gone checkouts on a worktrees-image project routes there by
+//! name too (#3499): only Python proves the subvolume and removes
+//! it, and this edition must not call that shape physical storage.
+//! Fixture registries only until
 //! the edition cutover (see `ensure_states::require_fixture`).
 
 use std::path::{Path, PathBuf};
@@ -396,6 +400,26 @@ pub(crate) fn recover_absent_agent_row(
     }
     paths.sort();
     paths.dedup();
+    // #3499: the checkouts are gone and the slot stands empty on a
+    // project with a worktrees image. It may be the row's own empty
+    // subvolume, which Python recovers in this same command after
+    // proving the image, the subvolume, the census and the content
+    // beneath a bind; a plain empty directory refuses there by
+    // name. Either way the judgement isn't this edition's.
+    if cfg.worktrees_image.is_some()
+        && slot_path.is_dir()
+        && !slot_path.is_symlink()
+        && std::fs::read_dir(&slot_path).is_ok_and(|mut entries| entries.next().is_none())
+        && paths
+            .iter()
+            .filter(|path| *path != &slot_path)
+            .all(|path| !path.exists() && !path.is_symlink())
+    {
+        return Err(format!(
+            "agent row {slot} checkouts are gone and its slot stands empty at {}; it may be the row's own empty worktrees-image subvolume, and proving and removing that stays with the Python edition, which recovers it in this same command; don't hand-unmount it",
+            slot_path.display()
+        ));
+    }
     for path in &paths {
         if path.exists() || path.is_symlink() {
             return Err(format!(

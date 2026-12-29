@@ -1679,7 +1679,10 @@ fn witness_from_obj(value: &Value, label: &str) -> Result<Witness> {
     ))
 }
 
-fn record_checkouts(record: &crate::active_state::RecordRec) -> Vec<(String, String, String)> {
+/// One recorded checkout: name, branch, head, vcs, repository (#3499).
+type AbsentCheckout = (String, String, String, String, String);
+
+fn record_checkouts(record: &crate::active_state::RecordRec) -> Vec<AbsentCheckout> {
     record
         .normalized
         .get("checkouts")
@@ -1701,6 +1704,14 @@ fn record_checkouts(record: &crate::active_state::RecordRec) -> Vec<(String, Str
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_owned(),
+                        item.get("vcs")
+                            .and_then(Value::as_str)
+                            .unwrap_or("git")
+                            .to_owned(),
+                        item.get("repository")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
                     )
                 })
                 .collect()
@@ -1710,7 +1721,7 @@ fn record_checkouts(record: &crate::active_state::RecordRec) -> Vec<(String, Str
 
 fn rescue_ref(
     record: &crate::active_state::RecordRec,
-    checkout: &(String, String, String),
+    checkout: &AbsentCheckout,
     root: &str,
 ) -> String {
     format!(
@@ -1726,20 +1737,36 @@ fn rescue_ref(
 
 fn planned_receipts(
     record: &crate::active_state::RecordRec,
-    checkouts: &[(String, String, String)],
+    checkouts: &[AbsentCheckout],
     witnesses: &[Witness],
     include_witness: bool,
     rescue_root: Option<&str>,
     containment: &[(String, String, String)],
 ) -> Result<Vec<Value>> {
-    if witnesses.len() != checkouts.len() {
+    let git: Vec<&AbsentCheckout> = checkouts.iter().filter(|item| item.3 != "eden").collect();
+    if witnesses.len() != git.len() {
         return Err("absent-agent branch witness count differs from checkout count".to_owned());
     }
     if !containment.is_empty() && !include_witness {
         return Err("absent-agent remote containment requires branch witnesses".to_owned());
     }
     let mut receipts = Vec::new();
-    for (checkout, witness) in checkouts.iter().zip(witnesses) {
+    let mut witness_iter = witnesses.iter();
+    for checkout in checkouts {
+        if checkout.3 == "eden" {
+            receipts.push(serde_json::json!({
+                "checkout": checkout.0,
+                "source_head": checkout.2,
+                "salvage_commit": checkout.2,
+                "status_sha256": Value::Null,
+                "disposition": "eden-backing-untouched",
+                "backing_repository": checkout.4,
+                "containing_remote_refs": [],
+                "working_tree_contents": "unknown-storage-absent-before-recovery",
+            }));
+            continue;
+        }
+        let witness = witness_iter.next().expect("count checked above");
         let existing = containment.iter().find(|(name, _, _)| name == &checkout.0);
         let mut receipt = match existing {
             None => serde_json::json!({
@@ -1884,9 +1911,21 @@ fn absent_archive_entry(
     receipts: &[Value],
     submodules: &[Value],
     liveness_unverifiable: Option<&str>,
+    empty_slot_subvolume: Option<&str>,
 ) -> Result<Value> {
+    let eden_names: Vec<String> = record_checkouts(record)
+        .iter()
+        .filter(|item| item.3 == "eden")
+        .map(|item| item.0.clone())
+        .collect();
     let branch_flags: Vec<bool> = receipts
         .iter()
+        .filter(|receipt| {
+            !receipt
+                .get("checkout")
+                .and_then(Value::as_str)
+                .is_some_and(|name| eden_names.iter().any(|eden| eden == name))
+        })
         .map(|receipt| {
             receipt
                 .as_object()
@@ -1897,6 +1936,9 @@ fn absent_archive_entry(
         return Err("absent-agent receipts mix legacy and branch-witness shapes".to_owned());
     }
     let has_witnesses = branch_flags.first().copied().unwrap_or(false);
+    let has_eden = receipts.iter().any(|receipt| {
+        receipt.get("disposition").and_then(Value::as_str) == Some("eden-backing-untouched")
+    });
     let distinct = receipts.iter().any(|receipt| {
         receipt.get("local_branch_rescue").and_then(Value::as_str)
             == Some("no-separate-ref-left-untouched")
@@ -1908,9 +1950,12 @@ fn absent_archive_entry(
         return Err("absent-agent remote containment requires branch witnesses".to_owned());
     }
     let mut validation: Vec<Value> = vec![
-        Value::String(
-            "registry reconciliation confirmed physical storage externally absent".to_owned(),
-        ),
+        Value::String(match empty_slot_subvolume {
+            Some(kind) => format!(
+                "registry reconciliation confirmed every checkout gone and the slot standing only as its own empty worktrees-image subvolume ({kind} layout); recovery re-ran the process, cgroup, mount and user-service census, re-proved the subvolume empty, and removed it through the ordinary slot removal, which checks beneath a bind before deleting anything"
+            ),
+            None => "registry reconciliation confirmed physical storage externally absent".to_owned(),
+        }),
         Value::String(format!(
             "source ACTIVE record SHA-256: {}",
             item.record_sha256
@@ -1918,7 +1963,12 @@ fn absent_archive_entry(
     ];
     if let Some(detail) = liveness_unverifiable {
         validation.push(Value::String(format!(
-            "registered liveness authority was unverifiable ({detail}); slot storage was absent and the slot-scoped process, cgroup, mount and user-service census found no process referencing this slot, so the unverifiable attribution did not block archival"
+            "registered liveness authority was unverifiable ({detail}); {}the slot-scoped process, cgroup, mount and user-service census found no process referencing this slot, so the unverifiable attribution did not block archival",
+            if empty_slot_subvolume.is_some() {
+                "the checkouts were gone and the slot stood only as its proven empty subvolume, and "
+            } else {
+                "slot storage was absent and "
+            }
         )));
     }
     for receipt in receipts {
@@ -1942,7 +1992,15 @@ fn absent_archive_entry(
             .and_then(Value::as_str)
             .unwrap_or_default();
         validation.push(Value::String(
-            if map.get("disposition").and_then(Value::as_str) == Some("already-on-remote") {
+            if map.get("disposition").and_then(Value::as_str)
+                == Some("eden-backing-untouched")
+            {
+                let backing = map
+                    .get("backing_repository")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                format!("checkout {checkout}: the Eden backing repository {backing} still knows the recorded head {source_head}; recovery pushed nothing, removed no Eden registration, and touched no backing store")
+            } else if map.get("disposition").and_then(Value::as_str) == Some("already-on-remote") {
                 let tip = map.get("remote_ref_tip").and_then(Value::as_str).unwrap_or_default();
                 format!("checkout {checkout}: recorded slot HEAD {source_head} was already contained in existing remote ref {} at tip {tip}; recovery pushed nothing and re-verified the containment with git merge-base --is-ancestor against a freshly fetched copy of that ref", display_persisted_ref(remote_ref))
             } else if has_witnesses {
@@ -1957,7 +2015,9 @@ fn absent_archive_entry(
             let map = receipt
                 .as_object()
                 .ok_or_else(|| "absent-agent receipt must be a JSON object".to_owned())?;
-            validation.push(Value::String(branch_validation(map)?));
+            if map.contains_key("local_branch") {
+                validation.push(Value::String(branch_validation(map)?));
+            }
         }
     }
     for receipt in submodules {
@@ -1985,6 +2045,11 @@ fn absent_archive_entry(
             "a recorded HEAD found in an existing remote ref stays preserved only while that ref, which recovery neither created nor protects, still contains it".to_owned(),
         ));
     }
+    if has_eden {
+        limitations.push(Value::String(
+            "an Eden checkout's drafts and working copy weren't judged, because the mount and its slot state were gone before recovery; the recorded head was proven in the backing store, and anything else that store holds stays there unrecorded".to_owned(),
+        ));
+    }
     if !submodules.is_empty() {
         limitations.push(Value::String(format!(
             "submodule repositories Git kept for the checkouts under <common>/worktrees/<id>/modules were moved intact, reflogs included, to <common>/wrkslots-retained-modules/{}+{}+{}+<id>/modules before each registration was removed, and recovery never deletes them; at the final census every commit their HEADs, refs and reflogs named and every commit they stored themselves, whether named or not, was compared with their remote-tracking refs and those of the shared repository, and each reachable from none of those was salvaged; none they read through objects/info/alternates was left both unreachable from those and unsalvaged; a commit written there later, by a process already holding a handle inside them, is kept there but recorded nowhere; a commit found in a remote-tracking ref stays preserved only while that remote still holds it",
@@ -1993,7 +2058,11 @@ fn absent_archive_entry(
             &item.record_sha256[..16]
         )));
     }
-    let continuation = if already {
+    let continuation = if empty_slot_subvolume.is_some() {
+        "the checkouts were already gone and recovery removed only the proven empty slot subvolume; inspect each Git checkout's verified remote ref and each Eden checkout's backing store, which recovery didn't touch"
+    } else if has_eden {
+        "the Eden mount was already gone and its backing store wasn't touched; inspect that store for the recorded head, and each Git checkout's verified remote ref"
+    } else if already {
         "physical storage was already absent; inspect each checkout's verified remote ref, either a rescue ref this recovery pushed or an existing ref that already contained the recorded HEAD, and re-read every local branch ref because its historical witness has expired"
     } else if has_witnesses {
         "physical storage was already absent; inspect the verified recorded-HEAD rescue refs and re-read every local branch ref because its historical witness has expired"
@@ -2217,6 +2286,7 @@ fn absent_agent_shape(raw: &Map<String, Value>, journal_machine: &str) -> Result
             "remote_containment",
             "submodule_salvage",
             "liveness_unverifiable",
+            "empty_slot_subvolume",
         ],
         "absent-agent-row journal",
     )?;
@@ -2260,9 +2330,11 @@ fn absent_agent_shape(raw: &Map<String, Value>, journal_machine: &str) -> Result
     }
     let checkouts = record_checkouts(&record);
     let checkout_names: Vec<String> = checkouts.iter().map(|item| item.0.clone()).collect();
+    let git_checkouts: Vec<&AbsentCheckout> =
+        checkouts.iter().filter(|item| item.3 != "eden").collect();
     let legacy = !raw.contains_key("branch_witnesses");
     let witnesses: Vec<Witness> = if legacy {
-        checkouts
+        git_checkouts
             .iter()
             .map(|checkout| {
                 (
@@ -2289,10 +2361,10 @@ fn absent_agent_shape(raw: &Map<String, Value>, journal_machine: &str) -> Result
         }
         parsed
     };
-    if witnesses.len() != checkouts.len() {
+    if witnesses.len() != git_checkouts.len() {
         return Err("absent-agent-row branch witness count differs from checkout count".to_owned());
     }
-    for (checkout, witness) in checkouts.iter().zip(&witnesses) {
+    for (checkout, witness) in git_checkouts.iter().zip(&witnesses) {
         if witness.0 != checkout.0 || witness.1 != format!("refs/heads/{}", checkout.1) {
             return Err(format!(
                 "absent-agent-row branch witness differs from checkout {}",
@@ -2404,6 +2476,67 @@ fn absent_agent_shape(raw: &Map<String, Value>, journal_machine: &str) -> Result
         "absent-agent archive.finished_at",
     )?;
     parse_timestamp(finished_at, "absent-agent archive.finished_at")?;
+    // The planned identity, kind and subvolume name (#3499 review):
+    // after a crash past the unmount, the journal is the only thing
+    // that still names which subvolume in the image was this row's.
+    let empty_slot_subvolume: Option<String> = match raw.get("empty_slot_subvolume") {
+        None => None,
+        Some(value) => {
+            let identity = as_mapping(value, "absent-agent-row journal.empty_slot_subvolume")?;
+            exact_keys(
+                identity,
+                &["kind", "subvolume"],
+                &[],
+                "absent-agent-row journal.empty_slot_subvolume",
+            )?;
+            let kind = as_str(
+                &identity["kind"],
+                "absent-agent-row journal.empty_slot_subvolume.kind",
+            )?;
+            if !matches!(kind, "bind" | "direct") {
+                return Err(
+                    "absent-agent-row journal.empty_slot_subvolume.kind must be 'bind' or 'direct'"
+                        .to_owned(),
+                );
+            }
+            let subvolume = as_str(
+                &identity["subvolume"],
+                "absent-agent-row journal.empty_slot_subvolume.subvolume",
+            )?;
+            if subvolume.is_empty()
+                || matches!(subvolume, "." | "..")
+                || subvolume.contains('/')
+                || Path::new(subvolume).is_absolute()
+            {
+                return Err(
+                    "absent-agent-row journal.empty_slot_subvolume.subvolume must name one subvolume in the image"
+                        .to_owned(),
+                );
+            }
+            Some(kind.to_owned())
+        }
+    };
+    if empty_slot_subvolume.is_some() || checkouts.iter().any(|item| item.3 == "eden") {
+        // The writer floors these journals (#3499); one without the
+        // floor wasn't written by it.
+        let required = raw
+            .get("x")
+            .and_then(Value::as_object)
+            .and_then(|extension| extension.get("min_wrkslots_version"))
+            .and_then(Value::as_str);
+        let floored = required.is_some_and(|value| {
+            version_tuple(value, "absent-agent-row journal.x.min_wrkslots_version").is_ok_and(
+                |tuple| {
+                    tuple >= version_tuple("0.30.0", "wrkslots version").expect("a literal version")
+                },
+            )
+        });
+        if !floored {
+            return Err(
+                "absent-agent-row journal plans an empty slot subvolume or an Eden checkout without the version floor its writer sets".to_owned(),
+            );
+        }
+    }
     let liveness_unverifiable: Option<String> = match raw.get("liveness_unverifiable") {
         None => None,
         Some(value) => {
@@ -2430,6 +2563,7 @@ fn absent_agent_shape(raw: &Map<String, Value>, journal_machine: &str) -> Result
             &planned,
             &submodules,
             liveness_unverifiable.as_deref(),
+            empty_slot_subvolume.as_deref(),
         )?;
         if canonical(&Value::Object(archive_entry.clone()))? == canonical(&expected)? {
             expected_receipts = planned;

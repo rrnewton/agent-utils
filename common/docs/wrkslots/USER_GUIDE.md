@@ -3649,9 +3649,39 @@ against it, before `--apply`.
 
 ## Recover absent agent rows and ownerless agent worktrees
 
-Agent storage is never treated as disposable. For an exact ACTIVE agent row whose directory is
-already absent, take `machine`, `slot`, `generation`, and `record_sha256` from a fresh JSON audit and
-inspect the read-only plan before applying it:
+Agent storage is never treated as disposable. For an exact ACTIVE agent row whose checkouts are
+gone, take `machine`, `slot`, `generation`, and `record_sha256` from a fresh JSON audit and
+inspect the read-only plan before applying it. A slot still standing only as its own empty
+worktrees-image subvolume belongs to this same command (#3499). The plan names that storage step
+first (`detail=empty-slot-subvolume planned_storage_step=remove-empty-bind-subvolume`, or
+`direct` in the direct layout), and a plan writes nothing. With `--apply`, recovery proves the
+storage exactly as an aborted create's is proven -- this project's image by its loop backing,
+this slot's subvolume, no foreign or stacked mount, and emptiness read through the descriptor
+whose mount id was checked -- then re-runs the whole census, re-proves the subvolume empty, and
+removes it through the ordinary slot removal, which checks beneath a bind and re-establishes the
+bind rather than deleting anything it finds there. Content that arrives late, or a mount it can't
+prove its own, refuses with the row, journal and slot standing; a census refusal (a process in the
+slot, say) withdraws a journal that hadn't pushed or removed anything yet while the subvolume still
+stands mounted, exactly as the first census does, so a fresh plan is the retry. The journal names
+the subvolume itself, not just its kind, because a crash after the unmount leaves an empty plain
+directory and nothing else on disk says which subvolume in the image was this row's: a resume
+finishes whichever window it finds (the record dropped, the subvolume deleted, or only the
+directory owed) under the same census, and content in the slot or the subvolume still refuses
+intact, and a peer view a crash left standing comes down before anything is deleted. Once the
+leftover stands unmounted, a census refusal never withdraws that journal, and neither does storage
+the recheck can't decide, since no fresh plan could reach the row again. Only that journal selects
+the unmounted
+shape, so a fresh plan still refuses a plain empty directory. Audit reports the mounted shape as
+`RECOVERABLE` with this command as its reason, and a nonempty slot stays blocked. Never
+hand-unmount such a slot, and don't reach for `recover --abort-create`: that verb needs a create
+journal an ACTIVE row hasn't got.
+
+A gone Eden checkout is judged the same way, in this command. Its backing store must still know
+the exact recorded head, which recovery checks with `present()` and `--hidden` so nothing
+autopulls and a hidden head still counts. Recovery pushes nothing for an Eden checkout, removes
+no Eden registration, and touches no backing store; a missing backing or an unknown head
+refuses by name. The archive says so, and it also says the drafts and working copy weren't
+judged, because the mount was gone before recovery started.
 
 ```sh
 wrkslots recover-absent-agent-row SLOT --expected-generation N \
@@ -3674,9 +3704,9 @@ live panes the authority cannot attribute to any registered agent, and a pane th
 nothing of this slot is not evidence about this slot's agent. The authority's detail is recorded in
 the archive entry's `validation` (and in the recovery journal as `liveness_unverifiable`), so the
 unverifiable attribution stays on record. A live or indeterminate owner generation still refuses,
-and while any storage exists the ordinary refusal stands. The command then performs the same full-host process,
+and while any checkout or unproven storage exists the ordinary refusal stands. The command then performs the same full-host process,
 cgroup, mount, and user-systemd census used for absent validation rows. It does not claim the
-vanished working tree was clean. Each recorded checkout commit must be preserved on that checkout's
+vanished working tree was clean. Each recorded Git checkout commit must be preserved on that checkout's
 own remote before its exact stale Git worktree registration is removed, in one of two ways:
 
 - When the remote's URL is listed in `salvage_push_remotes`, the commit is pushed individually to a

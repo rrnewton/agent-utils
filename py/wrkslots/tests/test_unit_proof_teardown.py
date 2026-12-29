@@ -485,9 +485,14 @@ def test_call_sites_of_the_unit_proof_primitives_are_pinned() -> None:
     # The O(1) subvolume delete: a new caller must be added here on purpose.
     # _remove_slot_directory is the pre-existing agent/whole-slot path; the
     # unit-proof mode reaches the delete only through the subvolume-first step.
+    # #3499 added the resume: a crash after that ordinary removal unmounts
+    # the bind leaves an unmounted empty subvolume only the journal's
+    # identity selects, and _finish_unmounted_empty_subvolume deletes it
+    # once the census and a re-proof under the reclaim marker agree.
     assert _callers(source, "delete_slot_subvolume") == {
         "_validate_subvolume_delete_first",
         "_remove_slot_directory",
+        "_finish_unmounted_empty_subvolume",
     }
 
 

@@ -393,12 +393,17 @@ fn latest_handoff_read(events: &[Value], record: &Value) -> Option<Value> {
 }
 
 /// The oracle's `_assert_handoff_read` as an audit reason producer.
+/// A slot proven to stand only as its own empty subvolume
+/// (`slot_proven_empty`, #3499) excuses a recorded read whose
+/// artifact is gone with the slot's contents, exactly as an
+/// absent slot does there; an unread sidecar still blocks.
 fn handoff_read_reason(
     cfg: &Cfg,
     record: &Value,
     events: &[Value],
     slot_path: &Path,
     precomputed_read: Option<Option<Value>>,
+    slot_proven_empty: bool,
 ) -> Option<String> {
     let slot = record
         .get("slot")
@@ -436,7 +441,7 @@ fn handoff_read_reason(
                 }
                 return None;
             }
-            if latest.is_some() {
+            if latest.is_some() && !slot_proven_empty {
                 return Some(format!(
                     "slot {slot} handoff artifact disappeared after it was read. state: REFUSED -- no checkout was salvaged or removed. remedy: restore the exact generation-bound sidecar or legacy HANDOFF.md"
                 ));
@@ -6887,6 +6892,761 @@ fn judge_in_pool<T: Send>(count: usize, jobs: usize, judge: impl Fn(usize) -> T 
     results.into_iter().map(|(_index, result)| result).collect()
 }
 
+/// One mountinfo row with the mount and parent ids the shared
+/// parser drops (#3499). The ids are the whole point here: a stack
+/// orders by its parent chain, and a listed mount only counts
+/// when the descriptor a path lookup opens carries its id.
+struct AuditMount {
+    entry: crate::image_mounts::MountEntry,
+    mount_id: Option<i64>,
+    parent_id: Option<i64>,
+}
+
+fn parse_audit_mountinfo(text: &str) -> Vec<AuditMount> {
+    text.lines()
+        .filter_map(|line| {
+            let entry = crate::image_mounts::parse_mountinfo(line)
+                .into_iter()
+                .next()?;
+            let mut fields = line.split_whitespace();
+            Some(AuditMount {
+                entry,
+                mount_id: fields.next().and_then(|field| field.parse().ok()),
+                parent_id: fields.next().and_then(|field| field.parse().ok()),
+            })
+        })
+        .collect()
+}
+
+/// Stacked layers bottom-first by their mount-id chain, or None,
+/// mirroring Python `worktreesimage._ordered_stack`: missing or
+/// duplicated ids, and any chain that isn't one line, refuse
+/// rather than guess from table order.
+fn ordered_audit_stack<'a>(layers: &[&'a AuditMount]) -> Option<Vec<&'a AuditMount>> {
+    let mut by_id: BTreeMap<i64, &AuditMount> = BTreeMap::new();
+    for layer in layers {
+        if by_id.insert(layer.mount_id?, layer).is_some() {
+            return None;
+        }
+    }
+    let bottoms: Vec<&&AuditMount> = layers
+        .iter()
+        .filter(|layer| {
+            layer
+                .parent_id
+                .is_none_or(|parent| !by_id.contains_key(&parent))
+        })
+        .collect();
+    let [bottom] = bottoms.as_slice() else {
+        return None;
+    };
+    let mut ordered = vec![**bottom];
+    let mut seen: BTreeSet<i64> = bottom.mount_id.into_iter().collect();
+    while ordered.len() < layers.len() {
+        let top_id = ordered.last()?.mount_id;
+        let next: Vec<&&AuditMount> = layers
+            .iter()
+            .filter(|layer| {
+                layer.parent_id == top_id && layer.mount_id.is_some_and(|id| !seen.contains(&id))
+            })
+            .collect();
+        let [next] = next.as_slice() else {
+            return None;
+        };
+        seen.insert(next.mount_id?);
+        ordered.push(**next);
+    }
+    Some(ordered)
+}
+
+/// The topmost mount at `point` by the mount-id chain, mirroring
+/// Python `_topmost_mount_at`.
+fn topmost_audit_mount<'a>(table: &'a [AuditMount], point: &Path) -> Option<&'a AuditMount> {
+    let target = crate::image_mounts::normalize_absolute(point);
+    let layers: Vec<&AuditMount> = table
+        .iter()
+        .filter(|mount| crate::image_mounts::normalize_absolute(&mount.entry.mount_point) == target)
+        .collect();
+    match layers.as_slice() {
+        [] => None,
+        [only] => Some(only),
+        _ => ordered_audit_stack(&layers)?.pop(),
+    }
+}
+
+/// The directory at `path`, opened without following a symlink,
+/// when the lookup reaches exactly `layer` (Python
+/// `_mount_visible_at`). The table still lists mounts a later
+/// mount over a parent hides, so the descriptor's mount id, not
+/// the listing, decides what a lookup reaches.
+fn directory_on_mount(path: &Path, layer: &AuditMount) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mount_id = layer.mount_id?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    (fd_mount_id(file.as_raw_fd()) == Some(mount_id)).then_some(file)
+}
+
+/// Whether `path` is empty through exactly `layer`, mirroring
+/// Python `_empty_directory_on_mount_refusal`: emptiness is read
+/// through the descriptor whose mount id was checked, so a mount
+/// covering the path between a table read and a separate listing
+/// can't supply the empty directory.
+fn empty_directory_on_mount(path: &Path, layer: &AuditMount) -> bool {
+    let Some(file) = directory_on_mount(path, layer) else {
+        return false;
+    };
+    let Ok(listing) = rustix::fs::Dir::read_from(&file) else {
+        return false;
+    };
+    listing
+        .into_iter()
+        .all(|entry| entry.is_ok_and(|entry| matches!(entry.file_name().to_bytes(), b"." | b"..")))
+}
+
+/// Whether `source` is a whole loop device backed by
+/// `image_file`, mirroring Python `loop_backing_mismatch`: the
+/// path sysfs renders and the configured file must stat to the
+/// same device and inode, so another project's image at the same
+/// place proves nothing. That proves what the rendered path now
+/// names, not the inode the kernel holds; Python carries the
+/// same limit, and the audit shares it rather than diverging.
+fn loop_backing_matches(source: &str, image_file: &Path, sys_block: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(name) = source.strip_prefix("/dev/") else {
+        return false;
+    };
+    let Some(digits) = name.strip_prefix("loop") else {
+        return false;
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(rendered) = std::fs::read(sys_block.join(name).join("loop/backing_file")) else {
+        return false;
+    };
+    let backing = Path::new(std::ffi::OsStr::from_bytes(
+        rendered.strip_suffix(b"\n").unwrap_or(&rendered),
+    ));
+    let identity = |path: &Path| {
+        std::fs::metadata(path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()))
+    };
+    identity(backing).is_some_and(|held| Some(held) == identity(image_file))
+}
+
+/// The mount of this project's image at its configured mount
+/// point, mirroring Python `_configured_image_mount`: the topmost
+/// mount there must be btrfs from a loop device backed by the
+/// configured image file, and a lookup must reach it.
+fn configured_image_mount<'a>(
+    cfg: &Cfg,
+    settings: &crate::worktrees_image::WorktreesImageSettings,
+    table: &'a [AuditMount],
+    sys_block: &Path,
+) -> Option<&'a AuditMount> {
+    let point = settings.mount_point(&cfg.control, &cfg.worktrees);
+    let top = topmost_audit_mount(table, &point)?;
+    (top.entry.fstype == "btrfs"
+        && loop_backing_matches(
+            &top.entry.source,
+            &settings.image_file(&cfg.root),
+            sys_block,
+        )
+        && directory_on_mount(&point, top).is_some())
+    .then_some(top)
+}
+
+/// Python `posixpath.normpath` for a mount root.
+fn normpath_posix(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    // Exactly two leading slashes survive, as in POSIX.
+    let prefix = if path.starts_with("//") && !path.starts_with("///") {
+        "//"
+    } else if absolute {
+        "/"
+    } else {
+        ""
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| *last != "..") {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push(part);
+                }
+            }
+            _ => parts.push(part),
+        }
+    }
+    if parts.is_empty() {
+        return if prefix.is_empty() {
+            ".".to_string()
+        } else {
+            prefix.to_string()
+        };
+    }
+    format!("{prefix}{}", parts.join("/"))
+}
+
+/// Python `posixpath.join(root, subvolume)` for a plain subvolume
+/// name, which is never absolute by the time this runs.
+fn join_mount_root(root: &str, subvolume: &str) -> String {
+    if root.is_empty() || root.ends_with('/') {
+        format!("{root}{subvolume}")
+    } else {
+        format!("{root}/{subvolume}")
+    }
+}
+
+/// The slot whose recorded bind stands at `path`, mirroring
+/// Python `_worktrees_bind_slot`: the canonical name, or its
+/// fenced sibling `.<slot>.fenced.<generation>.<hash>`.
+fn worktrees_bind_slot<'a>(
+    records: &'a BTreeMap<String, crate::worktrees_image::BindRecord>,
+    path: &Path,
+) -> Option<&'a str> {
+    let name = path.file_name()?.to_str()?;
+    if let Some((slot, _record)) = records.get_key_value(name) {
+        return Some(slot);
+    }
+    let rest = name.strip_prefix('.')?;
+    let (slot, tail) = rest.rsplit_once(".fenced.")?;
+    let (generation, hash) = tail.split_once('.')?;
+    let generation_ok =
+        !generation.is_empty() && generation.bytes().all(|byte| byte.is_ascii_digit());
+    let hash_ok = hash.len() == 32
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    (generation_ok && hash_ok)
+        .then(|| {
+            records
+                .get_key_value(slot)
+                .map(|(slot, _record)| slot.as_str())
+        })
+        .flatten()
+}
+
+/// Whether no per-slot image is recorded at `slot_path`, mirroring
+/// Python `_slot_image_at`. An unreadable or malformed record
+/// anywhere refuses, as `all_images` does there.
+fn per_slot_image_absent(cfg: &Cfg, slot_path: &Path) -> bool {
+    let images = crate::image_record::all_images(&cfg.control, |slot_type, slot| {
+        crate::active_state::image_slot_candidates(cfg, slot_type, slot).unwrap_or_default()
+    });
+    let target = crate::image_mounts::normalize_absolute(slot_path);
+    images.is_ok_and(|images| {
+        images
+            .iter()
+            .all(|image| crate::image_mounts::normalize_absolute(&image.location) != target)
+    })
+}
+
+/// The kind of this slot's own empty worktrees-image subvolume,
+/// or None, mirroring Python `_empty_worktrees_image_storage_refusal`
+/// as the audit reaches it (#3499). The bind layout must show
+/// exactly one mount at the slot: this project's image, proven by
+/// its loop backing, at this slot's subvolume, recorded or in the
+/// mount-then-record crash window, with no other record targeting
+/// the slot. The direct layout must show a subvolume root directly
+/// under the slots directory, reached through that image. Either
+/// way the slot is empty through the descriptor whose mount id
+/// was checked, and a foreign or stacked mount, another project's
+/// image, a per-slot image, and any content all refuse.
+///
+/// One table and one bind-record read serve the whole proof,
+/// where Python re-reads both inside its helpers, so this judges
+/// a single snapshot of each. `slot_inode` arrives as evidence
+/// so a fixture can stand in for btrfs's fixed subvolume inode.
+fn proven_empty_worktrees_image_kind(
+    cfg: &Cfg,
+    settings: &crate::worktrees_image::WorktreesImageSettings,
+    slot: &str,
+    slot_path: &Path,
+    table: &[AuditMount],
+    sys_block: &Path,
+    slot_inode: Option<u64>,
+) -> Option<&'static str> {
+    if !per_slot_image_absent(cfg, slot_path) {
+        return None;
+    }
+    if settings.direct() {
+        let image = configured_image_mount(cfg, settings, table, sys_block)?;
+        // An agent slot in the direct layout is a subvolume root
+        // (inode 256) directly under the slots directory, which is
+        // the image mount itself; the validate parents Python's
+        // helper also allows never hold an agent row, whose paths
+        // the caller has already asserted. The descriptor check
+        // inside the emptiness read then keeps a foreign mount over
+        // the slot from supplying the empty directory.
+        let parent = slot_path
+            .parent()
+            .map(crate::image_mounts::normalize_absolute);
+        if parent.as_deref()
+            != Some(crate::image_mounts::normalize_absolute(&cfg.worktrees).as_path())
+            || slot_inode != Some(256)
+        {
+            return None;
+        }
+        return empty_directory_on_mount(slot_path, image).then_some("direct");
+    }
+    let target = crate::image_mounts::normalize_absolute(slot_path);
+    let layers: Vec<&AuditMount> = table
+        .iter()
+        .filter(|mount| crate::image_mounts::normalize_absolute(&mount.entry.mount_point) == target)
+        .collect();
+    let [top] = layers.as_slice() else {
+        return None;
+    };
+    if top.entry.fstype != "btrfs" {
+        return None;
+    }
+    // Absence is only a missing record file: the shared loader
+    // reads a symlink, a directory, or another non-regular file as
+    // no records, where Python refuses it, and the crash window
+    // must not open on that.
+    match std::fs::symlink_metadata(crate::worktrees_image::record_path(&cfg.control)) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return None,
+    }
+    let records = crate::worktrees_image::load_bind_records(&cfg.control).ok()?;
+    if let Some(record) = records.get(slot) {
+        if record
+            .target
+            .as_deref()
+            .is_some_and(|recorded| Path::new(recorded) != slot_path)
+        {
+            return None;
+        }
+    }
+    if records.iter().any(|(other, record)| {
+        other != slot
+            && record
+                .target
+                .as_deref()
+                .is_some_and(|recorded| Path::new(recorded) == slot_path)
+    }) {
+        return None;
+    }
+    // `_slot_storage_mismatch_for_slot` for the bind layout, the
+    // per-slot image having refused above: the mount must be this
+    // slot's own bind of the configured image, same device, at the
+    // recorded subvolume or the slot's own name in the crash
+    // window before the record landed.
+    let image = configured_image_mount(cfg, settings, table, sys_block)?;
+    let mut subvolume = slot.to_string();
+    if let Some(bind) = worktrees_bind_slot(&records, slot_path) {
+        subvolume = records.get(bind)?.subvolume.clone();
+        if subvolume.is_empty()
+            || matches!(subvolume.as_str(), "." | "..")
+            || subvolume.contains('/')
+        {
+            return None;
+        }
+    }
+    let wanted = join_mount_root(&image.entry.root, &subvolume);
+    if top.entry.device != image.entry.device || normpath_posix(&top.entry.root) != wanted {
+        return None;
+    }
+    empty_directory_on_mount(slot_path, top).then_some("bind")
+}
+
+/// One agent row's proven empty slot subvolume over injected host
+/// evidence, mirroring what Python's `_absent_agent_storage`
+/// asks of a row with no recovery journal (#3499): the record's
+/// paths assert, every checkout path is absent (a flat checkout
+/// is the slot itself), the slot proof above holds, and no fenced
+/// sibling stands beside it. The unmounted leftover a crash
+/// leaves never counts here, since only a journal that names the
+/// planned subvolume can select it.
+fn audit_empty_slot_subvolume_in(
+    cfg: &Cfg,
+    record: &Value,
+    slot_path: &Path,
+    settings: &crate::worktrees_image::WorktreesImageSettings,
+    table: &[AuditMount],
+    sys_block: &Path,
+    slot_inode: Option<u64>,
+) -> Option<&'static str> {
+    use std::os::unix::ffi::OsStrExt as _;
+    if record.get("slot_type").and_then(Value::as_str) != Some("agent") {
+        return None;
+    }
+    let slot = record.get("slot").and_then(Value::as_str)?;
+    assert_record_paths(cfg, record).ok()?;
+    for checkout in record.get("checkouts").and_then(Value::as_array)? {
+        let raw = checkout.get("path").and_then(Value::as_str)?;
+        let path = stored_path(cfg, raw, "validation checkout path").ok()?;
+        if path != slot_path && (path.exists() || path.is_symlink()) {
+            return None;
+        }
+    }
+    let kind = proven_empty_worktrees_image_kind(
+        cfg, settings, slot, slot_path, table, sys_block, slot_inode,
+    )?;
+    let generation = record
+        .get("generation")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let prefixes = [
+        format!(".{slot}.fenced.{generation}."),
+        format!(".{slot}.ownerless-agent."),
+    ];
+    if cfg.worktrees.is_dir() {
+        for sibling in std::fs::read_dir(&cfg.worktrees).ok()? {
+            let name = sibling.ok()?.file_name();
+            if prefixes
+                .iter()
+                .any(|prefix| name.as_bytes().starts_with(prefix.as_bytes()))
+            {
+                return None;
+            }
+        }
+    }
+    Some(kind)
+}
+
+/// One agent row's proven empty slot subvolume, for audit
+/// (#3499), mirroring Python `_audit_empty_slot_subvolume`. Only
+/// an empty real directory on a worktrees-image project pays for
+/// the proof, and anything it can't prove returns None so the
+/// ordinary audit reasons decide.
+fn audit_empty_slot_subvolume(cfg: &Cfg, record: &Value, slot_path: &Path) -> Option<&'static str> {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+    if record.get("slot_type").and_then(Value::as_str) != Some("agent") {
+        return None;
+    }
+    let mut section = cfg.worktrees_image.clone()?;
+    // The validated config spells the Eden backing as name/suffix
+    // pairs the settings parser doesn't re-read, and the proof
+    // doesn't consult it.
+    section.as_object_mut()?.remove("eden_backing_repo");
+    let settings = crate::worktrees_image::settings_from_obj(&section).ok()?;
+    let meta = std::fs::symlink_metadata(slot_path).ok()?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return None;
+    }
+    if std::fs::read_dir(slot_path).ok()?.next().is_some() {
+        return None;
+    }
+    // This process's own table, as Python reads it: the descriptor
+    // mount ids below only mean anything in the same namespace.
+    // The bound matches `MOUNTINFO_BYTES_LIMIT`, one byte past it
+    // included, so an oversized table refuses instead of arriving
+    // short.
+    const MOUNTINFO_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open("/proc/self/mountinfo")
+        .ok()?
+        .take(MOUNTINFO_BYTES_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MOUNTINFO_BYTES_LIMIT {
+        return None;
+    }
+    audit_empty_slot_subvolume_in(
+        cfg,
+        record,
+        slot_path,
+        &settings,
+        &parse_audit_mountinfo(&String::from_utf8_lossy(&bytes)),
+        Path::new("/sys/block"),
+        Some(meta.ino()),
+    )
+}
+
+/// Name the plan that retires a row standing as an empty
+/// subvolume, with Python `_empty_slot_recovery_reason`'s exact
+/// text.
+fn empty_slot_recovery_reason(
+    slot: &str,
+    generation: i64,
+    machine: &str,
+    slot_path: &Path,
+    row_digest: &str,
+    kind: &str,
+) -> String {
+    let plan = format!("wrkslots recover-absent-agent-rows --row {slot}={generation}={row_digest}");
+    format!(
+        "slot directory stands only as its own empty worktrees-image subvolume ({kind} layout): {}; every checkout is gone, so this row is retired by recovery, not removal: on machine {machine}, run '{plan}' for the read-only plan, then repeat it with '--apply --coordinator-authorized --coordinator-pid <coordinator-pid>'; don't hand-unmount it",
+        slot_path.display()
+    )
+}
+
+#[cfg(test)]
+mod empty_subvolume_tests {
+    use super::*;
+
+    /// A fixture whose directories carry a real mount id, so the
+    /// descriptor checks run for real against a table and a loop
+    /// backing file the test writes. Nothing mounts.
+    struct Fixture {
+        base: PathBuf,
+        cfg: Cfg,
+        slot_path: PathBuf,
+        sys_block: PathBuf,
+        mount_id: i64,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let base = std::env::temp_dir().join(format!(
+                "wrkslots-audit-empty-{name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            let slot_path = base.join("worktrees/s1");
+            std::fs::create_dir_all(&slot_path).unwrap();
+            std::fs::create_dir_all(base.join("worktrees/.slots-image")).unwrap();
+            std::fs::create_dir_all(base.join("repo")).unwrap();
+            std::fs::write(base.join("worktrees.img"), b"image").unwrap();
+            std::fs::write(base.join("other.img"), b"other").unwrap();
+            let sys_block = base.join("sys/block");
+            std::fs::create_dir_all(sys_block.join("loop7/loop")).unwrap();
+            std::fs::write(
+                sys_block.join("loop7/loop/backing_file"),
+                format!("{}\n", base.join("worktrees.img").display()),
+            )
+            .unwrap();
+            let dir = std::fs::File::open(&slot_path).unwrap();
+            let mount_id = fd_mount_id(dir.as_raw_fd()).expect("fixture mount id");
+            Self {
+                cfg: crate::active_state::test_cfg(base.clone()),
+                base,
+                slot_path,
+                sys_block,
+                mount_id,
+            }
+        }
+
+        fn record(&self) -> Value {
+            json!({
+                "slot": "s1", "slot_type": "agent", "generation": 3,
+                "machine": "node-a",
+                "checkouts": [{
+                    "name": "repo", "path": "worktrees/s1/repo",
+                    "repository": "repo", "remote": "origin",
+                    "landed_ref": "refs/remotes/origin/main", "vcs": "git",
+                }],
+            })
+        }
+
+        fn settings(&self, direct: bool) -> crate::worktrees_image::WorktreesImageSettings {
+            crate::worktrees_image::settings_from_obj(&json!({
+                "path": "worktrees.img", "size_bytes": 1073741824,
+                "mount_at": if direct { "worktrees_dir" } else { "binds" },
+            }))
+            .unwrap()
+        }
+
+        fn line(&self, id: i64, device: &str, root: &str, point: &Path) -> String {
+            format!(
+                "{id} 1 {device} {root} {} rw shared:1 - btrfs /dev/loop7 rw\n",
+                point.display()
+            )
+        }
+
+        fn bind_table(&self, slot_root: &str) -> String {
+            self.line(
+                self.mount_id,
+                "7:7",
+                "/",
+                &self.base.join("worktrees/.slots-image"),
+            ) + &self.line(self.mount_id, "7:7", slot_root, &self.slot_path)
+        }
+
+        fn prove(&self, direct: bool, table: &str, inode: Option<u64>) -> Option<&'static str> {
+            self.prove_record(&self.record(), direct, table, inode)
+        }
+
+        fn prove_record(
+            &self,
+            record: &Value,
+            direct: bool,
+            table: &str,
+            inode: Option<u64>,
+        ) -> Option<&'static str> {
+            audit_empty_slot_subvolume_in(
+                &self.cfg,
+                record,
+                &self.slot_path,
+                &self.settings(direct),
+                &parse_audit_mountinfo(table),
+                &self.sys_block,
+                inode,
+            )
+        }
+
+        fn binds(&self, binds: Value) {
+            std::fs::write(
+                self.cfg.control.join(".worktrees-image.json"),
+                json!({"binds": binds}).to_string(),
+            )
+            .unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[test]
+    fn only_the_slots_own_empty_bind_proves() {
+        let f = Fixture::new("bind");
+        // The mount-then-record crash window, then the recorded form
+        // under a subvolume name of the record's own.
+        assert_eq!(f.prove(false, &f.bind_table("/s1"), None), Some("bind"));
+        // A flat checkout is the slot itself, so it isn't standing
+        // storage of its own.
+        let mut flat = f.record();
+        flat["layout"] = json!("flat");
+        flat["checkouts"][0]["path"] = json!("worktrees/s1");
+        assert_eq!(
+            f.prove_record(&flat, false, &f.bind_table("/s1"), None),
+            Some("bind")
+        );
+        f.binds(json!({"s1": {"subvolume": "renamed", "target": f.slot_path}}));
+        assert_eq!(
+            f.prove(false, &f.bind_table("/renamed"), None),
+            Some("bind")
+        );
+        assert_eq!(f.prove(false, &f.bind_table("/s1"), None), None);
+        let _ = std::fs::remove_file(f.cfg.control.join(".worktrees-image.json"));
+
+        let good = f.bind_table("/s1");
+        // A stacked mount at the slot, a foreign device, the slot's
+        // mount hidden under another, and a foreign file system all
+        // stay unproven, so the ordinary reasons keep them blocked.
+        let stacked = good.clone() + &f.line(f.mount_id + 1, "7:7", "/s1", &f.slot_path);
+        assert_eq!(f.prove(false, &stacked, None), None);
+        assert_eq!(
+            f.prove(false, &good.replacen("7:7 /s1", "7:9 /s1", 1), None),
+            None
+        );
+        assert_eq!(
+            f.prove(
+                false,
+                &good.replace(&format!("{} 1 7:7 /s1", f.mount_id), "999999 1 7:7 /s1"),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            f.prove(
+                false,
+                &good.replace("btrfs /dev/loop7 rw\n", "tmpfs tmpfs rw\n"),
+                None
+            ),
+            None
+        );
+        // Another project's image at the configured point.
+        std::fs::write(
+            f.sys_block.join("loop7/loop/backing_file"),
+            format!("{}\n", f.base.join("other.img").display()),
+        )
+        .unwrap();
+        assert_eq!(f.prove(false, &good, None), None);
+        std::fs::write(
+            f.sys_block.join("loop7/loop/backing_file"),
+            format!("{}\n", f.base.join("worktrees.img").display()),
+        )
+        .unwrap();
+        // Another slot's record targeting this slot.
+        f.binds(json!({"s2": {"subvolume": "s2", "target": f.slot_path}}));
+        assert_eq!(f.prove(false, &good, None), None);
+        let _ = std::fs::remove_file(f.cfg.control.join(".worktrees-image.json"));
+        // A non-regular record file isn't the crash window.
+        std::fs::create_dir(f.cfg.control.join(".worktrees-image.json")).unwrap();
+        assert_eq!(f.prove(false, &good, None), None);
+        std::fs::remove_dir(f.cfg.control.join(".worktrees-image.json")).unwrap();
+        // Content, a standing checkout, a fenced sibling, and a
+        // per-slot image record each refuse on their own.
+        std::fs::write(f.slot_path.join("leftover"), b"x").unwrap();
+        assert_eq!(f.prove(false, &good, None), None);
+        std::fs::remove_file(f.slot_path.join("leftover")).unwrap();
+        std::fs::create_dir(f.slot_path.join("repo")).unwrap();
+        assert_eq!(f.prove(false, &good, None), None);
+        std::fs::remove_dir(f.slot_path.join("repo")).unwrap();
+        std::fs::create_dir(f.cfg.worktrees.join(".s1.fenced.3.abc")).unwrap();
+        assert_eq!(f.prove(false, &good, None), None);
+        std::fs::remove_dir(f.cfg.worktrees.join(".s1.fenced.3.abc")).unwrap();
+        let image_dir = f.cfg.control.join("slot-images/agent/s1");
+        std::fs::create_dir_all(&image_dir).unwrap();
+        std::fs::write(
+            image_dir.join("IMAGE.json"),
+            json!({
+                "schema": "wrkslots-slot-image/v1", "slot": "s1",
+                "slot_type": "agent", "location": f.slot_path,
+                "ceiling_bytes": 1, "state_ceiling_bytes": 1,
+                "backend": "kernel", "created_at": "2026-11-07T00:00:00+00:00",
+                "phase": "ready",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(f.prove(false, &good, None), None);
+    }
+
+    #[test]
+    fn a_direct_subvolume_root_proves_through_the_image() {
+        let f = Fixture::new("direct");
+        let table = f.line(f.mount_id, "7:7", "/", &f.cfg.worktrees);
+        assert_eq!(f.prove(true, &table, Some(256)), Some("direct"));
+        // A plain directory, a foreign mount over the slot (the
+        // descriptor reaches another mount id), and a stacked image
+        // point in no provable order all stay unproven.
+        assert_eq!(f.prove(true, &table, Some(257)), None);
+        assert_eq!(
+            f.prove(
+                true,
+                &table.replace(&format!("{} 1", f.mount_id), "999999 1"),
+                Some(256)
+            ),
+            None
+        );
+        let ambiguous = table.clone() + &f.line(f.mount_id, "7:7", "/", &f.cfg.worktrees);
+        assert_eq!(f.prove(true, &ambiguous, Some(256)), None);
+        // An ordered stack whose top is the image still proves, as
+        // Python's topmost-mount rule allows.
+        let ordered = f.line(999998, "0:50", "/", &f.cfg.worktrees)
+            + &table.replace(
+                &format!("{} 1", f.mount_id),
+                &format!("{} 999998", f.mount_id),
+            );
+        assert_eq!(f.prove(true, &ordered, Some(256)), Some("direct"));
+    }
+
+    #[test]
+    fn the_reason_and_the_handoff_exemption_match_python() {
+        let f = Fixture::new("reason");
+        assert_eq!(
+            empty_slot_recovery_reason("s1", 3, "node-a", Path::new("/slots/s1"), "abc", "bind"),
+            "slot directory stands only as its own empty worktrees-image subvolume (bind layout): /slots/s1; every checkout is gone, so this row is retired by recovery, not removal: on machine node-a, run 'wrkslots recover-absent-agent-rows --row s1=3=abc' for the read-only plan, then repeat it with '--apply --coordinator-authorized --coordinator-pid <coordinator-pid>'; don't hand-unmount it"
+        );
+        // A recorded read whose artifact went with the slot's
+        // contents doesn't block a proven empty subvolume.
+        let read = Some(Some(json!({"sha256": "x"})));
+        assert!(
+            handoff_read_reason(&f.cfg, &f.record(), &[], &f.slot_path, read.clone(), false)
+                .is_some()
+        );
+        assert!(handoff_read_reason(&f.cfg, &f.record(), &[], &f.slot_path, read, true).is_none());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn audit_record(
     _root: Option<&Path>,
@@ -6949,7 +7709,19 @@ fn audit_record(
     let slot_path =
         crate::active_state::record_value_slot_directory(cfg, &slot, &slot_type, record)?;
     let slot_absent = !slot_path.exists() && !slot_path.is_symlink();
-    let (cache_bytes_value, cache_status, cache_error) = if slot_absent {
+    // #3499: a row whose checkouts are gone can still stand as its
+    // own empty worktrees-image subvolume, which recovery retires
+    // and removal can't reach. A held row never pays for the proof,
+    // as in Python, and keeps its measured cache.
+    let slot_empty = if slot_absent || !hold.is_null() {
+        None
+    } else {
+        audit_empty_slot_subvolume(cfg, record, &slot_path)
+    };
+    let recoverable_storage = slot_absent || slot_empty.is_some();
+    // Every checkout is gone in either shape, so there are no cache
+    // bytes in the slot and the census refusal isn't a blocker.
+    let (cache_bytes_value, cache_status, cache_error) = if recoverable_storage {
         (json!(0), "complete", None)
     } else {
         match measurement.status {
@@ -7031,13 +7803,33 @@ fn audit_record(
             reasons.push(format!("recorded owner is {owner_state}: {owner_detail}"));
         }
     }
-    if !slot_absent {
+    if slot_empty.is_some() {
+        // The proof already asserted the record's paths and every
+        // checkout's absence, so contents and checkout checks have
+        // nothing to judge. Recovery refuses an unread handoff
+        // exactly as removal does, though, so that check stays.
+        if let Some(reason) = handoff_read_reason(
+            cfg,
+            record,
+            events,
+            &slot_path,
+            precomputed_read.clone(),
+            true,
+        ) {
+            reasons.push(reason);
+        }
+    } else if !slot_absent {
         if let Err(error) = crate::finish_write::assert_slot_contents(cfg, record) {
             reasons.push(error);
         } else {
-            if let Some(reason) =
-                handoff_read_reason(cfg, record, events, &slot_path, precomputed_read.clone())
-            {
+            if let Some(reason) = handoff_read_reason(
+                cfg,
+                record,
+                events,
+                &slot_path,
+                precomputed_read.clone(),
+                false,
+            ) {
                 reasons.push(reason);
             }
             let checkouts = record
@@ -7136,10 +7928,14 @@ fn audit_record(
             }
         }
     }
-    if slot_absent {
+    if recoverable_storage {
         reasons.retain(|reason| !removal_only_reasons.contains(reason));
     }
-    if slot_absent && release_honoured && owner_state != "dead" {
+    // An honoured release lets remove proceed past a live owner, but
+    // the recover-absent commands bind the exact recorded owner
+    // generation and refuse while it lives, so a live releasing
+    // owner keeps either recovery shape blocked until it exits.
+    if recoverable_storage && release_honoured && owner_state != "dead" {
         reasons.push(format!(
             "recorded owner is {owner_state}: {owner_detail}; the recover-absent commands require the recorded owner generation to be dead"
         ));
@@ -7148,7 +7944,11 @@ fn audit_record(
     if (release_honoured
         || (heartbeat_expired && liveness.state == "dead" && owner_state == "dead"))
         && reasons.is_empty()
-        && !slot_absent
+        // The Rust audit has never censused an absent row, and a
+        // proven empty subvolume follows that same policy here
+        // (#3499); Python runs its slot-unused census for both, and
+        // the recovery command re-proves and censuses before it acts.
+        && !recoverable_storage
     {
         // One shared census for the whole audit, captured only when
         // a row can use it (single attempt, fail-closed like Python);
@@ -7173,7 +7973,17 @@ fn audit_record(
             }
         }
     }
-    if slot_absent {
+    if let Some(kind) = slot_empty {
+        let row_digest = record_digest(record)?;
+        reasons.push(empty_slot_recovery_reason(
+            &slot,
+            generation,
+            &machine,
+            &slot_path,
+            &row_digest,
+            kind,
+        ));
+    } else if slot_absent {
         let row_digest = record_digest(record)?;
         let plan = if slot_type == "validate" {
             format!(
@@ -7191,13 +8001,19 @@ fn audit_record(
     // leaves the size unknown and decides nothing (#1106); what it found
     // still blocks.
     if let Some(error) = &cache_error {
-        if !slot_absent && cache_size_unknown_reason(Some(cache_status), Some(error)).is_none() {
+        if !recoverable_storage
+            && cache_size_unknown_reason(Some(cache_status), Some(error)).is_none()
+        {
             reasons.push(format!("cache inspection failed: {error}"));
         }
     }
+    // RECOVERABLE is DELETABLE's counterpart for either recovery
+    // shape: every proof audit makes passed except the directory's
+    // ordinary existence, and the only reason is the recovery
+    // command, which re-proves its own preconditions.
     let verdict = if process_census_unknown {
         "UNKNOWN"
-    } else if slot_absent {
+    } else if recoverable_storage {
         if reasons.len() == 1 {
             "RECOVERABLE"
         } else {
@@ -7209,6 +8025,10 @@ fn audit_record(
         "BLOCKED"
     };
     let mut row = base(verdict, reasons);
+    // Absence alone, not recoverable storage, gates the stray
+    // override, as in Python: a RECOVERABLE row isn't deletable or
+    // blocked, while an empty subvolume blocked on other grounds
+    // still names its stray registrations.
     apply_overrides(
         &mut row,
         journals,

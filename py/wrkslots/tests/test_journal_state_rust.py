@@ -912,3 +912,119 @@ def test_grouped_member_journal_python_reads_it_rust_refuses_it(tmp_path: Path) 
             _expected(root, variant)
         assert fragment in str(caught.value), (fragment, caught.value)
         variant.unlink()
+
+
+def _absent_empty_journal(shape: str) -> dict[str, object]:
+    """One #3499 journal as Python writes it: Eden, mixed, or Git."""
+    record = _record("slot-a", "agent-a")
+    checkouts = cast(list[dict[str, object]], record["checkouts"])
+    eden_checkout: dict[str, object] = {
+        "name": "monorepo",
+        "path": "/data/eden-mounts/agent/slot-a",
+        "repository": "/data/slots-image/.eden-backing/monorepo",
+        "branch": "eden",
+        "start_point": SHA,
+        "remote": "eden",
+        "remote_url_sha256": DIGEST,
+        "landed_ref": "refs/remotes/eden/main",
+        "head": SHA,
+        "containing_remote_refs": [],
+        "vcs": "eden",
+    }
+    if shape in ("eden", "unverifiable"):
+        record["checkouts"] = [eden_checkout]
+    elif shape == "mixed":
+        record["checkouts"] = [eden_checkout, *checkouts]
+    record_obj = wrkslots_cli._record_from_obj(record, "fixture record")
+    item = wrkslots_cli.AbsentAgentRow(
+        machine="node-a", slot="slot-a", generation=1,
+        record_sha256=wrkslots_cli._record_sha256(record_obj),
+    )
+    witnesses = () if shape in ("eden", "unverifiable") else (
+        wrkslots_cli._AbsentAgentBranchWitness(
+            "repo", "refs/heads/suite/work", "present", SHA
+        ),
+    )
+    planned = wrkslots_cli._absent_agent_planned_receipts(
+        record_obj, witnesses, include_branch_witness=True
+    )
+    return {
+        "schema": 2,
+        "kind": "recover-absent-agent-row",
+        "machine": "node-a",
+        "host_id": "host-1",
+        "slot": "slot-a",
+        "phase": "prepared",
+        "actor": _identity(789),
+        "input": {
+            "machine": "node-a", "slot": "slot-a", "generation": 1,
+            "record_sha256": item.record_sha256,
+        },
+        "record": record,
+        "branch_witnesses": [
+            wrkslots_cli._absent_agent_branch_witness_to_obj(w) for w in witnesses
+        ],
+        "empty_slot_subvolume": {"kind": "bind", "subvolume": "slot-a-old"},
+        **(
+            {"liveness_unverifiable": "pane 7 is unattributed"}
+            if shape == "unverifiable"
+            else {}
+        ),
+        "x": {"min_wrkslots_version": "0.30.0"},
+        "preserved": [],
+        "removed": [],
+        "archive_entry": wrkslots_cli._absent_agent_archive_entry(
+            record_obj, item, "2026-10-26T02:00:00Z", planned,
+            empty_slot_subvolume="bind",
+            liveness_unverifiable=(
+                "pane 7 is unattributed" if shape == "unverifiable" else None
+            ),
+        ),
+    }
+
+
+@pytest.mark.parametrize("shape", ["eden", "mixed", "git", "unverifiable"])
+def test_parse_journal_absent_empty_subvolume_matches_python(
+    tmp_path: Path, shape: str
+) -> None:
+    root = _root(tmp_path)
+    name = "ACTIVE.node-a.journal"
+    path = _write(root, name, _absent_empty_journal(shape))
+    result = _rust(root, name)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == _expected(root, path)
+
+
+@pytest.mark.parametrize(
+    "mutate", ["floor", "kind", "subvolume", "identity", "archive"]
+)
+def test_parse_journal_absent_empty_subvolume_refusals(
+    tmp_path: Path, mutate: str
+) -> None:
+    root = _root(tmp_path)
+    name = "ACTIVE.node-a.journal"
+    journal = _absent_empty_journal("eden")
+    if mutate == "floor":
+        journal.pop("x")
+        fragment = "without the version floor"
+    elif mutate == "kind":
+        journal["empty_slot_subvolume"] = {"kind": "image", "subvolume": "slot-a"}
+        fragment = "must be 'bind' or 'direct'"
+    elif mutate == "subvolume":
+        journal["empty_slot_subvolume"] = {"kind": "bind", "subvolume": "../slot-a"}
+        fragment = "must name one subvolume in the image"
+    elif mutate == "identity":
+        # The kind alone, as the first draft wrote it, names nothing.
+        journal["empty_slot_subvolume"] = "bind"
+        fragment = "empty_slot_subvolume"
+    else:
+        entry = cast(dict[str, object], journal["archive_entry"])
+        entry["continuation"] = "tampered"
+        fragment = "archive entry differs from its exact inputs"
+    path = _write(root, name, journal)
+    with pytest.raises(Exception) as caught:
+        _expected(root, path)
+    assert fragment in str(caught.value)
+    result = _rust(root, name)
+    assert result.returncode == 1
+    assert fragment in result.stderr

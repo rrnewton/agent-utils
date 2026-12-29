@@ -581,8 +581,24 @@ _ABSENT_AGENT_JOURNAL_REQUIRED = frozenset(
     }
 )
 _ABSENT_AGENT_JOURNAL_OPTIONAL = frozenset(
-    {"x", "branch_witnesses", "remote_containment", "submodule_salvage", "liveness_unverifiable"}
+    {
+        "x",
+        "branch_witnesses",
+        "remote_containment",
+        "submodule_salvage",
+        "liveness_unverifiable",
+        "empty_slot_subvolume",
+    }
 )
+# The release whose readers understand an absent-agent journal that
+# plans removing the row's proven empty slot subvolume, or that
+# carries an Eden checkout receipt (#3499). Written as
+# x.min_wrkslots_version only on those journals, so an older reader
+# refuses naming both versions instead of archiving a row whose
+# storage it never judged. Ordinary absent rows keep the shape every
+# older reader already reads.
+_ABSENT_AGENT_EMPTY_SUBVOLUME_MIN_VERSION = "0.30.0"
+_ABSENT_AGENT_EDEN_BACKING = "eden-backing-untouched"
 # Any ref a remote advertises may prove that an absent checkout's recorded HEAD
 # is already preserved there. Branches, rescue refs such as
 # ABSENT_AGENT_RESCUE_REF_ROOT, and tags are searched first; every other
@@ -53823,6 +53839,7 @@ def _assert_handoff_read(
     events: Sequence[Mapping[str, object]] | None = None,
     publication: tuple[int, Mapping[str, object], bool] | None = None,
     publication_computed: bool = False,
+    slot_proven_empty: bool = False,
 ) -> _HandoffRead | None:
     if record.slot_type != "agent":
         return None
@@ -53845,8 +53862,9 @@ def _assert_handoff_read(
             # there is no slot-specific file left to restore or to read
             # again (see _legacy_handoff_is_committed_project_file).
             return latest
-        if latest is not None and _path_is_absent(slot_path):
-            # The slot directory itself is gone, so a legacy HANDOFF.md that
+        if latest is not None and (_path_is_absent(slot_path) or slot_proven_empty):
+            # The slot directory itself is gone, or recovery has proven
+            # it the row's own empty subvolume (#3499), so a legacy HANDOFF.md that
             # lived in it is gone with it, and "restore the exact file" is
             # an impossible remedy. The read is durably recorded in the event
             # log (sequence, digest, time), which is what removal needs: proof
@@ -83402,6 +83420,58 @@ def _absent_slot_recovery_reason(
     )
 
 
+def _audit_empty_slot_subvolume(
+    config: Config, record: ActiveRecord, slot_path: Path
+) -> dict[str, str] | None:
+    """One agent row's proven empty slot subvolume, for audit (#3499).
+
+    Only an empty directory on a worktrees-image project pays for
+    the proof, and the proof is recovery's own
+    (``_absent_agent_storage`` with no journal, so the unmounted
+    leftover a crash leaves never audits as recoverable without
+    the journal that names it). Anything it can't prove returns
+    None and the ordinary audit reasons decide, so a nonempty
+    slot, a foreign or stacked mount, and a standing checkout all
+    stay blocked exactly as before.
+    """
+
+    if record.slot_type != "agent" or config.worktrees_image is None:
+        return None
+    if slot_path.is_symlink() or not slot_path.is_dir():
+        return None
+    try:
+        if os.listdir(slot_path):
+            return None
+    except OSError:
+        return None
+    try:
+        _paths, empty = _absent_agent_storage(
+            config, record, allow_empty_subvolume=True
+        )
+    except (Refusal, StateError):
+        return None
+    return empty
+
+
+def _empty_slot_recovery_reason(
+    record: ActiveRecord, slot_path: Path, record_sha256: str, kind: str
+) -> str:
+    """Name the plan that retires a row standing as an empty subvolume."""
+
+    plan = (
+        "wrkslots recover-absent-agent-rows --row "
+        f"{record.slot}={record.generation}={record_sha256}"
+    )
+    return (
+        "slot directory stands only as its own empty worktrees-image "
+        f"subvolume ({kind} layout): {slot_path}; every checkout is gone, "
+        f"so this row is retired by recovery, not removal: on machine "
+        f"{record.machine}, run '{plan}' for the read-only plan, then "
+        "repeat it with '--apply --coordinator-authorized "
+        "--coordinator-pid <coordinator-pid>'; don't hand-unmount it"
+    )
+
+
 def _audit_private_history_absent(
     vcs: _GitVcs, path: Path, kept: str, durable: Sequence[Path]
 ) -> bool:
@@ -83703,12 +83773,15 @@ def _audit_record(
     # it -- selects the recovery classification.  Every other directory
     # refusal still lands in `reasons` below and keeps the row BLOCKED.
     slot_absent = False
+    slot_empty: dict[str, str] | None = None
     try:
         _assert_record_paths(config, record)
-        try:
-            _assert_slot_contents(config, record)
-        except _SlotDirectoryAbsent:
-            slot_absent = True
+        slot_empty = _audit_empty_slot_subvolume(config, record, slot_path)
+        if slot_empty is None:
+            try:
+                _assert_slot_contents(config, record)
+            except _SlotDirectoryAbsent:
+                slot_absent = True
         # Recovery refuses an unread handoff exactly as removal does.
         _assert_handoff_read(
             config,
@@ -83717,8 +83790,9 @@ def _audit_record(
             events=events,
             publication=publication,
             publication_computed=publication_computed,
+            slot_proven_empty=slot_empty is not None,
         )
-        for checkout in () if slot_absent else record.checkouts:
+        for checkout in () if slot_absent or slot_empty is not None else record.checkouts:
             path = _stored_path(config, checkout.path, "checkout path")
             repository = _stored_repository_path(config, checkout.repository)[1]
             selected_vcs.verify_existing_worktree(repository, path)
@@ -83763,9 +83837,10 @@ def _audit_record(
                 raise Refusal(f"checkout {checkout.name} remote URL changed")
     except Refusal as exc:
         reasons.append(str(exc))
-    if slot_absent:
+    recoverable_storage = slot_absent or slot_empty is not None
+    if recoverable_storage:
         reasons = [reason for reason in reasons if reason not in removal_only_reasons]
-    if slot_absent and release_honoured and owner_state != "dead":
+    if recoverable_storage and release_honoured and owner_state != "dead":
         # An honoured release lets REMOVE proceed past a live owner, but the
         # recover-absent commands bind the exact recorded owner generation and
         # refuse while it lives.  RECOVERABLE must never name a command that
@@ -83816,14 +83891,20 @@ def _audit_record(
             except Refusal as exc:
                 reasons.append(str(exc))
                 agent_running = True
-    if slot_absent:
+    if recoverable_storage:
         # The cache census found no checkout to inspect for the same reason:
-        # every checkout path is the absent slot directory or lies inside it,
-        # so there are no cache bytes, and that refusal is not a second blocker.
+        # every checkout is gone, so there are no cache bytes in the slot,
+        # and that refusal is not a second blocker.
         cache_bytes = 0
         cache_error = None
         cache_status = "complete"
-        reasons.append(_absent_slot_recovery_reason(record, slot_path, record_sha256))
+        reasons.append(
+            _absent_slot_recovery_reason(record, slot_path, record_sha256)
+            if slot_empty is None
+            else _empty_slot_recovery_reason(
+                record, slot_path, record_sha256, slot_empty["kind"]
+            )
+        )
     # A census that only ran out of its allowance (a partial one included)
     # leaves the size unknown and decides nothing (#1106): audit's DELETABLE
     # is advisory, and remove, retirement and clean-caches each refuse a
@@ -83851,7 +83932,7 @@ def _audit_record(
                 if process_census_unknown
                 else (
                     ("RECOVERABLE" if len(reasons) == 1 else "BLOCKED")
-                    if slot_absent
+                    if recoverable_storage
                     else ("DELETABLE" if not reasons else "BLOCKED")
                 )
             ),
@@ -117941,14 +118022,238 @@ def _validate_absent_agent_row(record: ActiveRecord, item: AbsentAgentRow) -> No
         )
 
 
-def _assert_absent_agent_storage(
-    config: Config, record: ActiveRecord
-) -> tuple[Path, ...]:
+def _empty_subvolume_identity(
+    config: Config, record: ActiveRecord, kind: str
+) -> dict[str, str]:
+    """The durable identity of one proven empty slot subvolume (#3499).
+
+    The kind alone doesn't name what a journal planned to delete: a
+    bind record can name a subvolume other than the slot, and after
+    the ordinary removal unmounts the bind and drops that record,
+    nothing else on disk says which subvolume in the image was this
+    row's. So the journal carries the subvolume name beside the
+    kind. A device or mount id would be worse here, since both
+    change across a remount, while the image is re-proven by its
+    loop backing on every pass and the name is what the bind record
+    itself used.
+    """
+
+    subvolume = record.slot
+    if kind == "bind":
+        try:
+            stored = worktreesimage.load_bind_records(config.control).get(record.slot)
+        except worktreesimage.WorktreesImageError:
+            stored = None
+        if stored is not None:
+            subvolume = stored.subvolume
+    return {"kind": kind, "subvolume": subvolume}
+
+
+def _unmounted_empty_subvolume_refusal(
+    config: Config,
+    record: ActiveRecord,
+    slot_path: Path,
+    planned: Mapping[str, str],
+) -> str | None:
+    """None when ``slot_path`` is the unmounted leftover a journal planned.
+
+    The ordinary removal unmounts a bind, drops its record, deletes
+    the subvolume, and only then removes the slot directory (#3499
+    review). A crash in either window after the unmount leaves an
+    empty plain directory with no mount and no record, which the
+    mounted proof can't judge, so a resume that only knew that
+    proof would refuse the row forever. Only a journal that planned
+    this exact subvolume selects this shape: a fresh plan still
+    refuses a plain empty directory, because nothing proves a
+    removal was ever in flight there.
+
+    What stands must be exactly one of those windows. The slot is an
+    empty real directory with nothing mounted at it, this project's
+    image is mounted and proven by its loop backing, no bind record
+    disagrees, and the planned subvolume is either gone (deleted,
+    with the directory removal still owed) or still there, a
+    subvolume root, and empty through the image mount's descriptor.
+    Content in the slot or in the subvolume refuses by name, so a
+    nonempty leftover is never finished off. A peer view of the
+    planned subvolume may still stand elsewhere, since a crash
+    inside the unmount itself can take the canonical path down
+    first; the finish unmounts those views before it deletes
+    anything, so they don't refuse the proof.
+    """
+
+    settings = config.worktrees_image
+    if settings is None or settings.direct or planned.get("kind") != "bind":
+        return "no worktrees-image bind is configured for this slot"
+    if slot_path.is_symlink() or not slot_path.is_dir():
+        return f"{slot_path} is not a real directory"
+    try:
+        table = slotimage.mount_table()
+        records = worktreesimage.load_bind_records(config.control)
+    except (slotimage.ImageError, worktreesimage.WorktreesImageError) as exc:
+        return f"its storage cannot be read ({exc})"
+    target = Path(os.path.abspath(slot_path))
+    mounted = [entry for entry in table if entry.mount_point == target]
+    if mounted:
+        return f"{len(mounted)} mounts still stand at {slot_path}"
+    try:
+        entries = sorted(os.listdir(slot_path))
+    except OSError as exc:
+        return f"{slot_path} cannot be listed ({exc})"
+    if entries:
+        return f"{slot_path} holds {', '.join(entries[:5])}"
+    stored = records.get(record.slot)
+    if stored is not None and (
+        stored.subvolume != planned["subvolume"]
+        or (stored.target is not None and Path(stored.target) != slot_path)
+    ):
+        return (
+            f"the bind record for {record.slot} names subvolume "
+            f"{stored.subvolume} at {stored.target}, not the planned "
+            f"{planned['subvolume']}"
+        )
+    others = sorted(
+        key
+        for key, value in records.items()
+        if key != record.slot
+        and (
+            value.subvolume == planned["subvolume"]
+            or (value.target is not None and Path(value.target) == slot_path)
+        )
+    )
+    if others:
+        return f"bind record(s) {', '.join(others)} also name this slot or subvolume"
+    image_entry, not_mounted = _configured_image_mount(config, settings)
+    if image_entry is None:
+        return not_mounted
+    subvolume = worktreesimage.image_mount_dir(config.control) / planned["subvolume"]
+    if not (subvolume.exists() or subvolume.is_symlink()):
+        return None
+    if subvolume.is_symlink() or not worktreesimage.is_subvolume(subvolume):
+        return f"{subvolume} is not a subvolume root in this project's image"
+    return _empty_directory_on_mount_refusal(subvolume, image_entry)
+
+
+def _planned_subvolume_peer_views(
+    config: Config, planned: Mapping[str, str], slot_path: Path
+) -> list[Path]:
+    """Mount points still showing the planned subvolume (#3499 review).
+
+    Same device as this project's proven image mount and the
+    planned subvolume as the mount root, anywhere but the slot
+    itself. An image this pass can't prove names no peers, and the
+    caller's leftover proof has already refused that state.
+    """
+
+    settings = config.worktrees_image
+    if settings is None or settings.direct:
+        return []
+    image_entry, _why = _configured_image_mount(config, settings)
+    if image_entry is None:
+        return []
+    try:
+        table = slotimage.mount_table()
+    except slotimage.ImageError:
+        return []
+    wanted = posixpath.join(image_entry.root, planned["subvolume"])
+    target = Path(os.path.abspath(slot_path))
+    return sorted(
+        {
+            entry.mount_point
+            for entry in table
+            if entry.device == image_entry.device
+            and posixpath.normpath(entry.root) == wanted
+            and entry.mount_point != target
+        }
+    )
+
+
+def _absent_agent_storage(
+    config: Config,
+    record: ActiveRecord,
+    *,
+    allow_empty_subvolume: bool,
+    planned_empty: Mapping[str, str] | None = None,
+) -> tuple[tuple[Path, ...], dict[str, str] | None]:
+    """One absent row's paths, and its proven empty slot subvolume.
+
+    A row whose checkouts are gone can still stand as its own empty
+    worktrees-image subvolume (#3499): rmdir answers busy on the
+    bind, and no other verb reaches it, since abort-create needs a
+    create journal this row hasn't got. With
+    ``allow_empty_subvolume`` that one shape is proven exactly as
+    #3082 proves a stopped create's storage -- this project's image
+    by loop backing, this slot's subvolume, no foreign or stacked
+    mount, emptiness read through the descriptor whose mount id was
+    checked -- and every checkout path must still be absent. The
+    result names the kind (``"bind"`` or ``"direct"``), the
+    subvolume, and whether it stands mounted or as the unmounted
+    leftover of a removal a crash stopped, which only
+    ``planned_empty`` -- the identity a recovery journal recorded
+    -- can select. None means the storage is wholly absent, as
+    recovery has always required, and a mounted subvolume other
+    than the planned one refuses by identity. Anything else
+    refuses with the ordinary physical-storage refusal, naming why
+    the slot wasn't proven empty when that was the question.
+
+    A proven bind is owned in memory for the census that follows,
+    recorded or in the mount-then-record window alike, so the slot's
+    own mount never reads as a live use of itself. A plan writes no
+    bind record for that; the apply records it before the removal.
+    """
+
     _assert_record_paths(config, record)
     paths = _absent_validate_row_paths(config, record)
+    slot_path = paths[0]
+    empty: dict[str, str] | None = None
     for path in paths:
-        if path.exists() or path.is_symlink():
-            raise Refusal(f"agent row {record.slot} still has physical storage at {path}")
+        if not (path.exists() or path.is_symlink()):
+            continue
+        if allow_empty_subvolume and path == slot_path and not path.is_symlink():
+            why = _empty_worktrees_image_storage_refusal(
+                config, record.slot, record.slot_type, slot_path
+            )
+            if why is None:
+                settings = config.worktrees_image
+                assert settings is not None
+                kind = "direct" if settings.direct else "bind"
+                identity = _empty_subvolume_identity(config, record, kind)
+                if planned_empty is not None and identity != dict(planned_empty):
+                    raise Refusal(
+                        f"agent row {record.slot} slot storage is the empty "
+                        f"{identity['kind']} subvolume {identity['subvolume']}, "
+                        f"not the {planned_empty['kind']} subvolume "
+                        f"{planned_empty['subvolume']} the journal planned. "
+                        "state: REFUSED -- the ACTIVE row, the recovery "
+                        "journal and the slot were retained. remedy: inspect "
+                        "the slot, then rerun recover"
+                    )
+                empty = {**identity, "state": "mounted"}
+                if kind == "bind":
+                    _own_proven_empty_bind(slot_path)
+                continue
+            if planned_empty is not None:
+                leftover = _unmounted_empty_subvolume_refusal(
+                    config, record, slot_path, planned_empty
+                )
+                if leftover is None:
+                    empty = {**planned_empty, "state": "unmounted"}
+                    continue
+                why = (
+                    f"{why}; it isn't the unmounted leftover of the "
+                    f"journal's removal either: {leftover}"
+                )
+            raise Refusal(
+                f"agent row {record.slot} still has physical storage at {path}: "
+                f"it is not proven to be the row's own empty "
+                f"worktrees-image subvolume: {why}",
+                remedy=(
+                    "inspect the slot and its mount; recovery removes only a "
+                    "proven empty subvolume of this project's image, with no "
+                    "hand unmount, so restore that state or preserve the "
+                    "slot for manual repair"
+                ),
+            )
+        raise Refusal(f"agent row {record.slot} still has physical storage at {path}")
     root = _slot_roots(config)["agent"]
     try:
         siblings = tuple(root.iterdir()) if root.is_dir() else ()
@@ -117961,6 +118266,42 @@ def _assert_absent_agent_storage(
     for sibling in siblings:
         if any(sibling.name.startswith(prefix) for prefix in prefixes):
             raise Refusal(f"agent row {record.slot} has a possible fenced path: {sibling}")
+    return paths, empty
+
+
+def _own_proven_empty_bind(slot_path: Path) -> None:
+    """Own one proven empty bind in memory, for the census (#3499).
+
+    The one mount-table entry at the proven target -- target,
+    device and subvolume root -- joins the owned binds, so a bind
+    whose record a crash kept from being written doesn't read as a
+    live process using the slot. Nothing is written here.
+    """
+
+    global _OWNED_WORKTREES_BIND_MOUNTS
+    try:
+        table = slotimage.mount_table()
+    except slotimage.ImageError:
+        return
+    target = Path(os.path.abspath(slot_path))
+    layers = [entry for entry in table if entry.mount_point == target]
+    if len(layers) != 1:
+        # A stack that appeared after the proof isn't owned: the
+        # census sees it, and the next proof refuses it by name.
+        return
+    _OWNED_WORKTREES_BIND_MOUNTS = _OWNED_WORKTREES_BIND_MOUNTS | {
+        (layers[0].mount_point, layers[0].device, layers[0].root)
+    }
+
+
+def _assert_absent_agent_storage(
+    config: Config, record: ActiveRecord
+) -> tuple[Path, ...]:
+    """Prove the storage wholly absent, with no empty-subvolume allowance."""
+
+    paths, _empty = _absent_agent_storage(
+        config, record, allow_empty_subvolume=False
+    )
     return paths
 
 
@@ -118064,7 +118405,8 @@ def _assert_absent_agent_registered_liveness(
     overridden the same way (#993): a pane that references nothing of
     this slot is not evidence about this slot's agent. Any other
     unverifiable verdict (a broken or generic answer) still refuses. The caller has already
-    proven the slot's physical storage absent, and the process, cgroup, mount
+    proven the slot's checkouts gone (its storage absent, or its own
+    proven empty subvolume, #3499), and the process, cgroup, mount
     and user-service census that follows is scoped to this slot's own paths:
     it refuses, naming the matching reference, when any live process still
     uses them. So an unverifiable verdict no longer vetoes archival by
@@ -118086,7 +118428,7 @@ def _assert_absent_agent_registered_liveness(
                 f"NOTE: registered liveness authority reports agent {record.agent} alive "
                 f"({detail}), but the exact recorded owner generation of agent row "
                 f"{record.slot} (PID {owner.pid}, start ticks {owner.start_ticks}, boot "
-                f"{owner.boot_id}) is dead ({owner_detail}) and its storage is absent, so "
+                f"{owner.boot_id}) is dead ({owner_detail}) and its checkouts are gone, so "
                 "a live process carrying the same agent name cannot be using this row; "
                 "continuing with the process, cgroup, mount and user-service census",
                 file=sys.stderr,
@@ -118095,7 +118437,7 @@ def _assert_absent_agent_registered_liveness(
     if state == "unverifiable" and "pane" in detail.lower():
         print(
             f"NOTE: registered liveness authority cannot verify agent {record.agent} "
-            f"({detail}), but agent row {record.slot}'s storage is absent, so an "
+            f"({detail}), but agent row {record.slot}'s checkouts are gone, so an "
             "unattributed pane verdict is not evidence about this row; continuing "
             "with the process, cgroup, mount and user-service census, which refuses "
             "if any live process still references this slot",
@@ -118194,11 +118536,74 @@ def _absent_agent_branch_witness_from_obj(
     return _AbsentAgentBranchWitness(checkout, branch_ref, state, head)
 
 
+def _absent_agent_git_checkouts(record: ActiveRecord) -> tuple[Checkout, ...]:
+    return tuple(checkout for checkout in record.checkouts if checkout.vcs != "eden")
+
+
+def _assert_absent_agent_eden_backing(checkout: Checkout) -> None:
+    """Prove one gone Eden checkout's recorded head in its backing (#3499).
+
+    Recovery deletes no Eden registration and touches no backing
+    store, so custody here isn't a rescue ref: it's that the
+    recorded head still stands where the row left it. The backing
+    must be the canonical path the row's digest names, a real
+    directory, and a Sapling store that knows the exact head.
+    ``present()`` keeps the query from autopulling an unknown node,
+    ``--hidden`` sees a head that was later hidden, and the removal
+    runner keeps commit cloud and prefetch off under its probe cap.
+    A missing backing, an unknown head, or a query that doesn't
+    answer refuses by name with the row preserved.
+    """
+
+    backing = _eden_backing_repository(checkout.repository)
+    retained = (
+        "state: REFUSED -- the ACTIVE row and any recovery journal were "
+        "retained, and nothing was removed"
+    )
+    if hashlib.sha256(checkout.repository.encode("utf-8")).hexdigest() != (
+        checkout.remote_url_sha256
+    ):
+        raise Refusal(
+            f"Eden backing repository for absent checkout {checkout.name} "
+            f"does not match the digest the row recorded. {retained}. "
+            "remedy: restore the recorded backing, then rerun"
+        )
+    if backing.is_symlink() or not backing.is_dir():
+        raise Refusal(
+            f"Eden backing repository {backing} for absent checkout "
+            f"{checkout.name} is not a real directory, so its recorded "
+            f"head {checkout.head} can't be proven. {retained}. remedy: "
+            "restore the backing repository, then rerun"
+        )
+    rc, stdout, stderr = _eden_remove_runner(
+        [
+            "sl", "-R", str(backing), "log", "--hidden",
+            "-r", f"present({checkout.head})", "-T", "{node}\n",
+        ]
+    )
+    nodes = [line.strip() for line in stdout.splitlines() if line.strip()]
+    if rc != 0:
+        raise Refusal(
+            f"Sapling didn't answer for the recorded head of absent Eden "
+            f"checkout {checkout.name} in {backing}: "
+            f"{stderr.strip() or stdout.strip() or f'exit {rc}'}. "
+            f"{retained}. remedy: make the backing readable, then rerun"
+        )
+    if nodes != [checkout.head]:
+        raise Refusal(
+            f"Eden backing repository {backing} doesn't know the recorded "
+            f"head {checkout.head} of absent checkout {checkout.name}, so "
+            f"recovery can't show the recorded work still stands. "
+            f"{retained}. remedy: restore the backing store that holds "
+            "that head, then rerun"
+        )
+
+
 def _absent_agent_branch_witnesses(
     config: Config, record: ActiveRecord, vcs: _GitVcs
 ) -> tuple[_AbsentAgentBranchWitness, ...]:
     witnesses: list[_AbsentAgentBranchWitness] = []
-    for checkout in record.checkouts:
+    for checkout in _absent_agent_git_checkouts(record):
         _stored, repository = _stored_repository_path(config, checkout.repository)
         branch_ref = f"refs/heads/{checkout.branch}"
         head = vcs.local_branch_head(repository, branch_ref)
@@ -118258,7 +118663,8 @@ def _assert_absent_agent_rescue_refs_disjoint(
 ) -> None:
     local_branches = {witness.branch_ref for witness in branch_witnesses}
     rescue_refs = {
-        _absent_agent_rescue_ref(record, checkout) for checkout in record.checkouts
+        _absent_agent_rescue_ref(record, checkout)
+        for checkout in _absent_agent_git_checkouts(record)
     }
     collisions = sorted(rescue_refs & local_branches)
     if collisions:
@@ -119032,7 +119438,7 @@ def _absent_agent_doomed_administrations(
     """Map each checkout still registered, outside ``removed``, to its administrative directory."""
 
     doomed: dict[str, Path] = {}
-    for checkout in record.checkouts:
+    for checkout in _absent_agent_git_checkouts(record):
         if checkout.name in removed:
             continue
         _stored, repository = _stored_repository_path(config, checkout.repository)
@@ -119089,11 +119495,11 @@ def _salvage_absent_agent_modules(
 
     repositories = tuple(
         _stored_repository_path(config, checkout.repository)[1]
-        for checkout in record.checkouts
+        for checkout in _absent_agent_git_checkouts(record)
     )
     doomed = _absent_agent_doomed_administrations(config, record, frozenset(), vcs)
     receipts: list[dict[str, object]] = []
-    for checkout in record.checkouts:
+    for checkout in _absent_agent_git_checkouts(record):
         _stored, repository = _stored_repository_path(config, checkout.repository)
         path = _stored_path(config, checkout.path, "agent checkout path").absolute()
         if vcs.worktree_registration(repository, path) is None:
@@ -119665,15 +120071,22 @@ def _absent_agent_checkout_receipts(
     _assert_absent_agent_modules_preserved).
     """
 
-    if len(branch_witnesses) != len(record.checkouts):
+    git_checkouts = _absent_agent_git_checkouts(record)
+    if len(branch_witnesses) != len(git_checkouts):
         raise StateError("absent-agent branch witness count differs from checkout count")
     _assert_absent_agent_rescue_refs_disjoint(record, branch_witnesses)
+    # An Eden checkout has no Git registration and no remote ref to
+    # push to (#3499): its backing store is proven to still know the
+    # recorded head, on every pass, and recovery touches neither.
+    for checkout in record.checkouts:
+        if checkout.vcs == "eden":
+            _assert_absent_agent_eden_backing(checkout)
     repositories = tuple(
         _stored_repository_path(config, checkout.repository)[1]
-        for checkout in record.checkouts
+        for checkout in git_checkouts
     )
     found: dict[str, tuple[str, str]] = {}
-    for checkout, witness in zip(record.checkouts, branch_witnesses, strict=True):
+    for checkout, witness in zip(git_checkouts, branch_witnesses, strict=True):
         _stored, repository = _stored_repository_path(config, checkout.repository)
         authority = vcs.remote_authority(repository, checkout.remote)
         if not _recorded_remote_names_same_repository(
@@ -119791,12 +120204,32 @@ def _absent_agent_planned_receipts(
     rescue_root: str | None = None,
     containment: Mapping[str, tuple[str, str]] | None = None,
 ) -> tuple[dict[str, object], ...]:
-    if len(branch_witnesses) != len(record.checkouts):
+    git_checkouts = _absent_agent_git_checkouts(record)
+    if len(branch_witnesses) != len(git_checkouts):
         raise StateError("absent-agent branch witness count differs from checkout count")
     if containment and not include_branch_witness:
         raise StateError("absent-agent remote containment requires branch witnesses")
+    witnesses = {
+        checkout.name: witness
+        for checkout, witness in zip(git_checkouts, branch_witnesses, strict=True)
+    }
     receipts: list[dict[str, object]] = []
-    for checkout, witness in zip(record.checkouts, branch_witnesses, strict=True):
+    for checkout in record.checkouts:
+        if checkout.vcs == "eden":
+            receipts.append(
+                {
+                    "checkout": checkout.name,
+                    "source_head": checkout.head,
+                    "salvage_commit": checkout.head,
+                    "status_sha256": None,
+                    "disposition": _ABSENT_AGENT_EDEN_BACKING,
+                    "backing_repository": checkout.repository,
+                    "containing_remote_refs": [],
+                    "working_tree_contents": "unknown-storage-absent-before-recovery",
+                }
+            )
+            continue
+        witness = witnesses[checkout.name]
         existing = None if containment is None else containment.get(checkout.name)
         receipt: dict[str, object]
         if existing is None:
@@ -119905,11 +120338,23 @@ def _absent_agent_archive_entry(
     receipts: Sequence[Mapping[str, object]],
     submodules: Sequence[Mapping[str, object]] = (),
     liveness_unverifiable: str | None = None,
+    empty_slot_subvolume: str | None = None,
 ) -> dict[str, object]:
-    branch_receipts = ["local_branch" in receipt for receipt in receipts]
+    eden_names = {
+        checkout.name for checkout in record.checkouts if checkout.vcs == "eden"
+    }
+    branch_receipts = [
+        "local_branch" in receipt
+        for receipt in receipts
+        if receipt.get("checkout") not in eden_names
+    ]
     if any(branch_receipts) and not all(branch_receipts):
         raise StateError("absent-agent receipts mix legacy and branch-witness shapes")
     has_branch_witnesses = bool(branch_receipts and branch_receipts[0])
+    has_eden = any(
+        receipt.get("disposition") == _ABSENT_AGENT_EDEN_BACKING
+        for receipt in receipts
+    )
     distinct_branch_tip = any(
         receipt.get("local_branch_rescue") == "no-separate-ref-left-untouched"
         for receipt in receipts
@@ -119935,13 +120380,29 @@ def _absent_agent_archive_entry(
         "actor": "coordinator",
         "physical_storage": "removed",
         "validation": [
-            "registry reconciliation confirmed physical storage externally absent",
+            (
+                "registry reconciliation confirmed every checkout gone and "
+                "the slot standing only as its own empty worktrees-image "
+                f"subvolume ({empty_slot_subvolume} layout); recovery "
+                "re-ran the process, cgroup, mount and user-service census, "
+                "re-proved the subvolume empty, and removed it through the "
+                "ordinary slot removal, which checks beneath a bind before "
+                "deleting anything"
+                if empty_slot_subvolume is not None
+                else "registry reconciliation confirmed physical storage externally absent"
+            ),
             f"source ACTIVE record SHA-256: {item.record_sha256}",
             *(
                 [
                     "registered liveness authority was unverifiable "
-                    f"({liveness_unverifiable}); slot storage was absent and "
-                    "the slot-scoped process, cgroup, mount and user-service "
+                    f"({liveness_unverifiable}); "
+                    + (
+                        "the checkouts were gone and the slot stood only "
+                        "as its proven empty subvolume, and "
+                        if empty_slot_subvolume is not None
+                        else "slot storage was absent and "
+                    )
+                    + "the slot-scoped process, cgroup, mount and user-service "
                     "census found no process referencing this slot, so the "
                     "unverifiable attribution did not block archival"
                 ]
@@ -119957,6 +120418,12 @@ def _absent_agent_archive_entry(
                     "recovery pushed nothing and re-verified the containment with git "
                     "merge-base --is-ancestor against a freshly fetched copy of that ref"
                     if receipt.get("disposition") == _ABSENT_AGENT_ALREADY_ON_REMOTE
+                    else f"checkout {receipt['checkout']}: the Eden backing "
+                    f"repository {receipt['backing_repository']} still knows the "
+                    f"recorded head {receipt['source_head']}; recovery pushed "
+                    "nothing, removed no Eden registration, and touched no "
+                    "backing store"
+                    if receipt.get("disposition") == _ABSENT_AGENT_EDEN_BACKING
                     else f"checkout {receipt['checkout']}: recorded slot HEAD "
                     f"{receipt['source_head']} preserved at remote rescue ref "
                     f"{receipt['remote_ref']} and read back at {receipt['salvage_commit']}"
@@ -119969,7 +120436,7 @@ def _absent_agent_archive_entry(
             *(
                 _absent_agent_branch_validation(receipt)
                 for receipt in receipts
-                if has_branch_witnesses
+                if has_branch_witnesses and "local_branch" in receipt
             ),
             *(_absent_agent_module_validation(receipt) for receipt in submodules),
         ],
@@ -120005,6 +120472,17 @@ def _absent_agent_archive_entry(
             ),
             *(
                 [
+                    "an Eden checkout's drafts and working copy weren't "
+                    "judged, because the mount and its slot state were gone "
+                    "before recovery; the recorded head was proven in the "
+                    "backing store, and anything else that store holds "
+                    "stays there unrecorded"
+                ]
+                if has_eden
+                else []
+            ),
+            *(
+                [
                     "submodule repositories Git kept for the checkouts under "
                     "<common>/worktrees/<id>/modules were moved intact, reflogs "
                     "included, to <common>/"
@@ -120028,7 +120506,16 @@ def _absent_agent_archive_entry(
             ),
         ],
         "continuation": (
-            "physical storage was already absent; inspect each checkout's verified "
+            "the checkouts were already gone and recovery removed only the "
+            "proven empty slot subvolume; inspect each Git checkout's "
+            "verified remote ref and each Eden checkout's backing store, "
+            "which recovery didn't touch"
+            if empty_slot_subvolume is not None
+            else "the Eden mount was already gone and its backing store "
+            "wasn't touched; inspect that store for the recorded head, and "
+            "each Git checkout's verified remote ref"
+            if has_eden
+            else "physical storage was already absent; inspect each checkout's verified "
             "remote ref, either a rescue ref this recovery pushed or an existing ref "
             "that already contained the recorded HEAD, and re-read every local branch "
             "ref because its historical witness has expired"
@@ -120201,6 +120688,46 @@ def _absent_agent_journal_persisted(raw: Mapping[str, object]) -> dict[str, obje
     return normalized
 
 
+def _absent_agent_empty_subvolume_from_journal(
+    raw: Mapping[str, object],
+) -> dict[str, str] | None:
+    """The journal's planned empty subvolume identity, or None (#3499)."""
+
+    value = raw.get("empty_slot_subvolume")
+    if value is None:
+        return None
+    identity = _as_mapping(value, "absent-agent-row journal.empty_slot_subvolume")
+    _exact_keys(
+        identity,
+        {"kind", "subvolume"},
+        set(),
+        "absent-agent-row journal.empty_slot_subvolume",
+    )
+    kind = _as_str(
+        identity["kind"], "absent-agent-row journal.empty_slot_subvolume.kind"
+    )
+    if kind not in ("bind", "direct"):
+        raise StateError(
+            "absent-agent-row journal.empty_slot_subvolume.kind must be "
+            "'bind' or 'direct'"
+        )
+    subvolume = _as_str(
+        identity["subvolume"],
+        "absent-agent-row journal.empty_slot_subvolume.subvolume",
+    )
+    if (
+        not subvolume
+        or subvolume in (".", "..")
+        or "/" in subvolume
+        or os.path.isabs(subvolume)
+    ):
+        raise StateError(
+            "absent-agent-row journal.empty_slot_subvolume.subvolume must "
+            "name one subvolume in the image"
+        )
+    return {"kind": kind, "subvolume": subvolume}
+
+
 def _absent_agent_journal_inputs(
     config: Config, raw: Mapping[str, object]
 ) -> tuple[
@@ -120245,7 +120772,7 @@ def _absent_agent_journal_inputs(
                 state="present",
                 head=checkout.head,
             )
-            for checkout in record.checkouts
+            for checkout in _absent_agent_git_checkouts(record)
         )
         if legacy_branches
         else tuple(
@@ -120260,11 +120787,13 @@ def _absent_agent_journal_inputs(
             )
         )
     )
-    if len(branch_witnesses) != len(record.checkouts):
+    if len(branch_witnesses) != len(_absent_agent_git_checkouts(record)):
         raise StateError(
             "absent-agent-row branch witness count differs from checkout count"
         )
-    for checkout, witness in zip(record.checkouts, branch_witnesses, strict=True):
+    for checkout, witness in zip(
+        _absent_agent_git_checkouts(record), branch_witnesses, strict=True
+    ):
         if (
             witness.checkout != checkout.name
             or witness.branch_ref != f"refs/heads/{checkout.branch}"
@@ -120297,6 +120826,29 @@ def _absent_agent_journal_inputs(
         if "liveness_unverifiable" in raw
         else None
     )
+    empty_identity = _absent_agent_empty_subvolume_from_journal(raw)
+    empty_slot_subvolume = None if empty_identity is None else empty_identity["kind"]
+    if empty_slot_subvolume is not None or any(
+        checkout.vcs == "eden" for checkout in record.checkouts
+    ):
+        # The writer floors these journals (#3499); one without the
+        # floor wasn't written by it, and an older reader could
+        # archive the row without judging its storage.
+        extension = raw.get("x")
+        required = (
+            extension.get("min_wrkslots_version")
+            if isinstance(extension, Mapping)
+            else None
+        )
+        if not isinstance(required, str) or _version_tuple(
+            required, "absent-agent-row journal.x.min_wrkslots_version"
+        ) < _version_tuple(
+            _ABSENT_AGENT_EMPTY_SUBVOLUME_MIN_VERSION, "wrkslots version"
+        ):
+            raise StateError(
+                "absent-agent-row journal plans an empty slot subvolume or "
+                "an Eden checkout without the version floor its writer sets"
+            )
     # A journal written before rescue refs left refs/heads/ planned the legacy
     # destination and may already have pushed to it. Resume such a journal at
     # exactly the destination it recorded; never re-plan it to the new root.
@@ -120318,6 +120870,7 @@ def _absent_agent_journal_inputs(
             expected_receipts,
             submodules,
             liveness_unverifiable=liveness_unverifiable,
+            empty_slot_subvolume=empty_slot_subvolume,
         )
         if _json_equal(archive_entry, expected_archive):
             break
@@ -120363,18 +120916,27 @@ def _assert_absent_agent_safe(
     preserved: AbstractSet[str] = frozenset(),
     containment: Mapping[str, tuple[str, str]] | None = None,
     module_salvage: Mapping[str, Mapping[str, AbstractSet[str]]] | None,
+    allow_empty_subvolume: bool = False,
+    planned_empty: Mapping[str, str] | None = None,
 ) -> tuple[
     tuple[Path, ...],
     tuple[_AbsentAgentBranchWitness, ...],
     tuple[dict[str, object], ...],
     str | None,
+    dict[str, str] | None,
 ]:
     _assert_absent_validate_rows_not_held(config, (record,))
-    paths = _assert_absent_agent_storage(config, record)
+    paths, empty = _absent_agent_storage(
+        config,
+        record,
+        allow_empty_subvolume=allow_empty_subvolume,
+        planned_empty=planned_empty,
+    )
     _assert_handoff_read(
         config,
         record,
         _record_slot_directory(config, record),
+        slot_proven_empty=empty is not None,
     )
     try:
         unverifiable_detail = _assert_absent_agent_liveness(config, record, paths)
@@ -120398,7 +120960,179 @@ def _assert_absent_agent_safe(
         containment=containment,
         module_salvage=module_salvage,
     )
-    return paths, selected_witnesses, receipts, unverifiable_detail
+    return paths, selected_witnesses, receipts, unverifiable_detail, empty
+
+
+def _absent_agent_journal_may_withdraw(
+    config: Config,
+    record: ActiveRecord,
+    planned: Mapping[str, str] | None,
+) -> bool:
+    """Whether a census refusal may withdraw a prepared journal (#3499).
+
+    Only when a fresh plan could reach the row again. The journal
+    is the one thing that selects an unmounted leftover, so
+    withdrawing it there would strand the row as a plain empty
+    directory no verb accepts, however transient the census that
+    refused was. Storage this pass can't decide -- a mount table
+    it can't read, content it can't prove empty, any refusal from
+    the recheck itself -- keeps the journal for the same reason:
+    the doubt might be the only evidence a removal was in flight.
+    A mounted subvolume and wholly absent storage both plan fresh,
+    so those withdraw exactly as every other prepared journal does.
+    """
+
+    if planned is None:
+        return True
+    try:
+        _paths, observed = _absent_agent_storage(
+            config, record, allow_empty_subvolume=True, planned_empty=planned
+        )
+    except (Refusal, StateError):
+        return False
+    return observed is None or observed["state"] == "mounted"
+
+
+def _finish_unmounted_empty_subvolume(
+    config: Config,
+    record: ActiveRecord,
+    slot_path: Path,
+    planned: Mapping[str, str],
+) -> None:
+    """Finish a removal a crash stopped after the unmount (#3499).
+
+    The caller has just re-proven the leftover and run the census,
+    and this proves it once more under the slot's reclaim marker,
+    so no config load re-binds the slot in between. Whichever
+    window the crash left, the same steps close it: any peer view
+    of the planned subvolume comes down first (a crash inside the
+    unmount can leave the mirror standing), then a bind record
+    that still stands goes, an empty planned subvolume that still
+    stands is deleted, and the empty slot directory goes last. A
+    busy peer refuses with nothing deleted. A
+    crash inside this function lands in one of those windows
+    again, and the next resume finishes it the same way.
+    """
+
+    with worktreesimage.hold_reclaim_marker(
+        config.control, record.slot, writer="wrkslots recover"
+    ) as reclaim:
+        why = _unmounted_empty_subvolume_refusal(config, record, slot_path, planned)
+        if why is not None:
+            raise Refusal(
+                f"the unmounted leftover at {slot_path} changed before it "
+                f"could be finished: {why}"
+            )
+        for peer in _planned_subvolume_peer_views(config, planned, slot_path):
+            worktreesimage.umount_point(peer)
+        if _planned_subvolume_peer_views(config, planned, slot_path):
+            raise Refusal(
+                f"a peer view of subvolume {planned['subvolume']} still "
+                "stands after its unmount, so nothing was deleted"
+            )
+        why = _unmounted_empty_subvolume_refusal(config, record, slot_path, planned)
+        if why is not None:
+            raise Refusal(
+                f"the unmounted leftover at {slot_path} changed before it "
+                f"could be finished: {why}"
+            )
+        if record.slot in worktreesimage.load_bind_records(config.control):
+            worktreesimage.forget_bind(config.control, record.slot, reclaim=reclaim)
+        subvolume = (
+            worktreesimage.image_mount_dir(config.control) / planned["subvolume"]
+        )
+        if subvolume.exists() or subvolume.is_symlink():
+            worktreesimage.delete_slot_subvolume(subvolume)
+        slot_path.rmdir()
+    _refresh_owned_mounts(config)
+
+
+def _retire_absent_agent_empty_subvolume(
+    config: Config,
+    record: ActiveRecord,
+    paths: Sequence[Path],
+    planned: Mapping[str, str],
+) -> None:
+    """Remove one proven empty slot subvolume, or refuse intact (#3499).
+
+    The safety pass that planned this also fetched remotes, which
+    can take minutes, so nothing here trusts it: the subvolume is
+    re-proven empty, the whole liveness and process census runs
+    again, and the subvolume is re-proven once more before anything
+    is unmounted. A process that entered the empty slot, or content
+    that arrived, therefore refuses with the slot standing. The
+    removal itself is the ordinary one, so a bind is privatised and
+    unmounted with its peer views, content beneath it re-establishes
+    the bind and deletes nothing, and only then are the record
+    dropped and the subvolume deleted. A bind a crash kept from
+    being recorded is recorded first, exactly as a stopped create's
+    is, so that machinery owns it. A crash after that unmount
+    leaves the unmounted leftover the journal's identity names,
+    and a resume finishes whichever window it finds, under the
+    same census; content in the slot or the subvolume still
+    refuses intact.
+    """
+
+    slot_path = paths[0]
+    kind = planned["kind"]
+    _paths, observed = _absent_agent_storage(
+        config, record, allow_empty_subvolume=True, planned_empty=planned
+    )
+    if observed is None or {
+        key: observed[key] for key in ("kind", "subvolume")
+    } != dict(planned):
+        raise Refusal(
+            f"agent row {record.slot} slot storage changed from the "
+            f"proven empty {kind} subvolume {planned['subvolume']} the "
+            "journal planned. state: "
+            "REFUSED -- the ACTIVE row, the recovery journal and the slot "
+            "were retained. remedy: rerun recover once the slot stands "
+            "as planned, or preserve it for inspection"
+        )
+    try:
+        _assert_absent_agent_liveness(config, record, paths)
+    except StateError:
+        raise
+    except Refusal as exc:
+        # Transient, like the first census: a prepared journal is
+        # withdrawn and a fresh plan is the retry.
+        raise _AbsentAgentCensusRefusal(str(exc)) from exc
+    _paths, observed = _absent_agent_storage(
+        config, record, allow_empty_subvolume=True, planned_empty=planned
+    )
+    if observed is None or {
+        key: observed[key] for key in ("kind", "subvolume")
+    } != dict(planned):
+        raise Refusal(
+            f"agent row {record.slot} slot storage changed during the "
+            "census. state: REFUSED -- the ACTIVE row, the recovery "
+            "journal and the slot were retained. remedy: rerun recover"
+        )
+    try:
+        if observed["state"] == "unmounted":
+            _finish_unmounted_empty_subvolume(config, record, slot_path, planned)
+        else:
+            _record_proven_empty_bind(config, record.slot, slot_path)
+            _remove_slot_directory(config, slot_path)
+    except (OSError, Refusal, worktreesimage.WorktreesImageError) as exc:
+        raise Refusal(
+            f"cannot remove the proven empty slot subvolume at {slot_path}: "
+            f"{exc}. state: REFUSED -- the ACTIVE row and the recovery "
+            "journal were retained; a window the removal already "
+            "passed (the unmount, the dropped record, or the deleted "
+            "subvolume) resumes from the journal on the next run. "
+            "remedy: stop what holds "
+            "the mount, or reclaim content beneath the bind, then rerun "
+            "recover; don't hand-unmount it"
+        ) from exc
+    if slot_path.exists() or slot_path.is_symlink():
+        raise Refusal(
+            f"empty slot subvolume at {slot_path} still stands after its "
+            "removal. state: REFUSED -- the ACTIVE row and the recovery "
+            "journal were retained. remedy: inspect the mount, then "
+            "rerun recover"
+        )
+    _interrupt_for_test("after-absent-agent-empty-subvolume-remove")
 
 
 def _recover_absent_agent_row(
@@ -120468,8 +121202,9 @@ def _recover_absent_agent_row(
         _restore_worktree_modules_set_aside(
             administration, _worktree_modules_retained(administration, recorded)
         )
+    planned_empty = _absent_agent_empty_subvolume_from_journal(raw)
     try:
-        _assert_absent_agent_safe(
+        paths, _w, _r, _u, observed_empty = _assert_absent_agent_safe(
             config,
             current,
             branch_witnesses,
@@ -120477,6 +121212,8 @@ def _recover_absent_agent_row(
             preserved=preserved_names,
             containment=containment,
             module_salvage=module_salvage,
+            allow_empty_subvolume=planned_empty is not None,
+            planned_empty=planned_empty,
         )
     except _AbsentAgentCensusRefusal as exc:
         # ⚠️ ONE ROW'S TRANSIENT REFUSAL MUST NOT HOLD THE JOURNAL. A journal
@@ -120487,11 +121224,15 @@ def _recover_absent_agent_row(
         # `recover` ran. Measured 2026-10-19: 2 of 3 batches stopped that way
         # on a churning user-systemd census. Withdrawing it is exact, and a
         # rerun of the row re-proves everything from the start. Only a census
-        # refusal withdraws it (_AbsentAgentCensusRefusal).
+        # refusal withdraws it (_AbsentAgentCensusRefusal), and never
+        # when the planned subvolume stands as an unmounted leftover
+        # or can't be decided: the journal is the only thing that
+        # selects that shape (#3499 review).
         if (
             raw.get("phase") == "prepared"
             and not removed_names
             and preserved_count == 0
+            and _absent_agent_journal_may_withdraw(config, current, planned_empty)
         ):
             _clear_journal(config, raw)
             raise Refusal(
@@ -120500,13 +121241,39 @@ def _recover_absent_agent_row(
                 "withdrawn; rerun the row to retry"
             ) from exc
         raise
+    if planned_empty is not None and observed_empty is not None:
+        # Before any rescue ref or registration step (#3499): a flat
+        # Git checkout is the slot itself, so its registration can
+        # only go once the empty subvolume has, and a crash here
+        # resumes from the journal's subvolume identity.
+        try:
+            _retire_absent_agent_empty_subvolume(
+                config, recorded, paths, planned_empty
+            )
+        except _AbsentAgentCensusRefusal as exc:
+            if (
+                raw.get("phase") == "prepared"
+                and not removed_names
+                and preserved_count == 0
+                and _absent_agent_journal_may_withdraw(
+                    config, recorded, planned_empty
+                )
+            ):
+                _clear_journal(config, raw)
+                raise Refusal(
+                    f"{exc}. state: REFUSED -- nothing had been pushed, "
+                    f"removed or archived for agent row {item.slot}, so "
+                    "its recovery journal was withdrawn; rerun the row "
+                    "to retry"
+                ) from exc
+            raise
     journal = dict(raw)
     preserved = [
         dict(_as_mapping(value, f"preserved[{index}]"))
         for index, value in enumerate(_as_list(journal["preserved"], "preserved"))
     ]
-    authorities: list[_RemoteAuthority] = []
-    for checkout in recorded.checkouts:
+    authorities: dict[str, _RemoteAuthority] = {}
+    for checkout in _absent_agent_git_checkouts(recorded):
         _stored, repository = _stored_repository_path(config, checkout.repository)
         authority = vcs.remote_authority(repository, checkout.remote)
         if not _recorded_remote_names_same_repository(
@@ -120515,12 +121282,21 @@ def _recover_absent_agent_row(
             raise Refusal(
                 f"source repository remote changed for absent checkout {checkout.name}"
             )
-        authorities.append(authority)
-    for checkout, receipt, authority in zip(
+        authorities[checkout.name] = authority
+    for checkout, receipt in zip(
         recorded.checkouts[len(preserved) :],
         planned[len(preserved) :],
-        authorities[len(preserved) :],
+        strict=True,
     ):
+        if checkout.vcs == "eden":
+            # Proven in the safety pass, and again below; there's
+            # nothing to push and no store to touch (#3499).
+            preserved.append(dict(receipt))
+            journal["preserved"] = preserved
+            _write_journal(config, journal)
+            _interrupt_for_test("after-absent-agent-rescue-ref")
+            continue
+        authority = authorities[checkout.name]
         _stored, repository = _stored_repository_path(config, checkout.repository)
         # An already-on-remote receipt pushes nothing: _assert_absent_agent_safe
         # above re-verified that its existing remote ref still contains the
@@ -120540,7 +121316,11 @@ def _recover_absent_agent_row(
         journal["preserved"] = preserved
         _write_journal(config, journal)
         _interrupt_for_test("after-absent-agent-rescue-ref")
-    for checkout, receipt, authority in zip(recorded.checkouts, planned, authorities):
+    for checkout, receipt in zip(recorded.checkouts, planned, strict=True):
+        if checkout.vcs == "eden":
+            _assert_absent_agent_eden_backing(checkout)
+            continue
+        authority = authorities[checkout.name]
         remote_ref = _ref_from_persisted(
             _as_str(receipt["remote_ref"], "agent-row rescue ref")
         )
@@ -120572,13 +121352,28 @@ def _recover_absent_agent_row(
     journal["phase"] = "preserved"
     _write_journal(config, journal)
     removed = list(removed_names)
-    for checkout, witness, receipt, authority in zip(
+    witnesses = {
+        checkout.name: witness
+        for checkout, witness in zip(
+            _absent_agent_git_checkouts(recorded), branch_witnesses, strict=True
+        )
+    }
+    for checkout, receipt in zip(
         recorded.checkouts[len(removed) :],
-        branch_witnesses[len(removed) :],
         planned[len(removed) :],
-        authorities[len(removed) :],
         strict=True,
     ):
+        if checkout.vcs == "eden":
+            # No Git registration can name an Eden mount, and the
+            # backing was just re-proven; the marker only keeps the
+            # journal's durable prefix honest (#3499).
+            removed.append(checkout.name)
+            journal["removed"] = removed
+            _write_journal(config, journal)
+            _interrupt_for_test("after-absent-agent-registration-remove")
+            continue
+        witness = witnesses[checkout.name]
+        authority = authorities[checkout.name]
         _stored, repository = _stored_repository_path(config, checkout.repository)
         checkout_path = _stored_path(config, checkout.path, "agent checkout path").absolute()
         _assert_absent_agent_branch_witness(repository, checkout, witness, vcs)
@@ -120797,7 +121592,17 @@ def _recover_absent_agent_row_item(
             if journal_item != item:
                 raise Refusal("requested agent row differs from the interrupted recovery")
             if not apply:
-                print(f"ROW machine={item.machine} slot={item.slot} outcome=planned detail=resume")
+                planned_empty = _absent_agent_empty_subvolume_from_journal(raw)
+                step = (
+                    " planned_storage_step=remove-empty-"
+                    f"{planned_empty['kind']}-subvolume"
+                    if planned_empty is not None
+                    else ""
+                )
+                print(
+                    f"ROW machine={item.machine} slot={item.slot} "
+                    f"outcome=planned detail=resume{step}"
+                )
                 return "would-resume"
             assert coordinator is not None
             _recover_absent_agent_row(config, path, raw, coordinator)
@@ -120827,8 +121632,10 @@ def _recover_absent_agent_row_item(
                 f"agent row {item.machine}/{item.slot} is neither active nor an exact prior recovery"
             )
         _validate_absent_agent_row(record, item)
-        _paths, branch_witnesses, receipts, liveness_unverifiable = (
-            _assert_absent_agent_safe(config, record, module_salvage=None)
+        _paths, branch_witnesses, receipts, liveness_unverifiable, empty = (
+            _assert_absent_agent_safe(
+                config, record, module_salvage=None, allow_empty_subvolume=True
+            )
         )
         # Removing a registration takes the submodule repositories Git keeps
         # for that checkout out of Git's reach, so their unpublished commits
@@ -120874,11 +121681,35 @@ def _recover_absent_agent_row_item(
                 if planned_submodules
                 else ""
             )
+            # The storage step is named first (#3499): an operator
+            # reading the plan sees the one destructive thing it
+            # does to a slot that still stands, before the witnesses.
+            detail = (
+                f"empty-slot-subvolume planned_storage_step="
+                f"remove-empty-{empty['kind']}-subvolume"
+                if empty is not None
+                else "physical-storage-absent"
+            )
+            eden_receipts = [
+                {
+                    "checkout": receipt["checkout"],
+                    "backing_repository": receipt["backing_repository"],
+                    "source_head": receipt["source_head"],
+                }
+                for receipt in receipts
+                if receipt.get("disposition") == _ABSENT_AGENT_EDEN_BACKING
+            ]
+            rendered_eden = (
+                " eden_backing="
+                + json.dumps(eden_receipts, sort_keys=True, separators=(",", ":"))
+                if eden_receipts
+                else ""
+            )
             print(
                 f"ROW machine={item.machine} slot={item.slot} generation={item.generation} "
-                "outcome=planned detail=physical-storage-absent "
+                f"outcome=planned detail={detail} "
                 f"branch_witnesses={rendered_witnesses}{rendered_containment}"
-                f"{rendered_submodules}"
+                f"{rendered_submodules}{rendered_eden}"
             )
             return "would-recover"
         assert coordinator is not None
@@ -120906,8 +121737,19 @@ def _recover_absent_agent_row_item(
                 receipts,
                 submodules,
                 liveness_unverifiable=liveness_unverifiable,
+                empty_slot_subvolume=None if empty is None else empty["kind"],
             ),
         }
+        if empty is not None:
+            journal["empty_slot_subvolume"] = {
+                key: empty[key] for key in ("kind", "subvolume")
+            }
+        if empty is not None or any(
+            checkout.vcs == "eden" for checkout in record.checkouts
+        ):
+            journal["x"] = {
+                "min_wrkslots_version": _ABSENT_AGENT_EMPTY_SUBVOLUME_MIN_VERSION
+            }
         if liveness_unverifiable is not None:
             journal["liveness_unverifiable"] = liveness_unverifiable
         receipt_containment = _absent_agent_receipt_containment(receipts)
@@ -136832,7 +137674,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
 
     recover_absent_agent = subparsers.add_parser(
         "recover-absent-agent-row",
-        help="preserve and archive one exact agent row whose storage is absent",
+        help="preserve and archive one exact agent row whose checkouts are gone",
         description=(
             "Bind one machine, slot, generation, and ACTIVE-record SHA-256. The default "
             "is a read-only plan. --apply proves registered and operating-system liveness, "
@@ -136855,8 +137697,17 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "with a NOTE on standard error, only when the exact recorded owner "
             "generation (PID, start ticks, boot) is proven dead from the initial PID "
             "namespace: the verdict names the agent, and another live process carrying "
-            "that name cannot use a row whose storage is gone. An unverifiable verdict "
-            "always refuses."
+            "that name cannot use a row whose checkouts are gone. An unverifiable verdict "
+            "always refuses. A slot still standing only as its own proven empty "
+            "worktrees-image subvolume, behind a bind or in the direct layout, is part "
+            "of the same recovery (#3499): the plan names that storage step first, and "
+            "--apply re-runs the whole census, re-proves the subvolume empty, and "
+            "removes it through the ordinary slot removal, which checks beneath a bind "
+            "before deleting anything. The journal names the planned subvolume, so "
+            "a crash after the unmount resumes from it, and audit reports the "
+            "shape as RECOVERABLE. Never hand-unmount such a slot. A gone Eden "
+            "checkout is judged in its backing store, which must still know the "
+            "recorded head; recovery pushes nothing for it and touches no backing."
         ),
         formatter_class=_HelpFormatter,
     )

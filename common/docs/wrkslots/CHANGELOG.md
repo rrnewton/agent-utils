@@ -5,6 +5,37 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.30.0] - 2026-12-28
+
+### Added
+
+- `recover-absent-agent-row` finishes a row whose checkouts are gone
+  and whose slot stands only as its own empty worktrees-image
+  subvolume (#3499 empty-dead-subvolume-recovery). Nothing reached
+  that shape before: this command counted the subvolume as physical
+  storage, `recover --abort-create` needs a create journal an
+  ACTIVE row hasn't got, and rmdir answers busy on the bind. The
+  plan names the storage step first and writes nothing. With
+  `--apply`, recovery proves this project's image by its loop
+  backing, this slot's subvolume, no foreign or stacked mount, and
+  emptiness through the checked descriptor, then re-runs the whole
+  census, re-proves the subvolume empty, and removes it through the
+  ordinary slot removal before any rescue ref or registration
+  step, so a flat Git checkout's registration can go too. The
+  journal names the planned subvolume, so a crash in either window
+  after the unmount (the record dropped, or the subvolume deleted
+  with the directory still standing) resumes under the same census
+  instead of stranding an empty plain directory no mount proof can
+  judge, and content in that leftover still refuses intact. Audit
+  reports the shape as `RECOVERABLE` with this command as its
+  reason. Content beneath a bind
+  re-establishes the bind and deletes nothing. A gone Eden
+  checkout is judged in its backing store, which must still know
+  the recorded head; recovery pushes nothing for it and touches no
+  backing. The journal carries the planned step under a version
+  floor, the archive says recovery removed the subvolume, and Rust
+  reads the journal while routing the removal to Python by name.
+
 ## [0.29.0] - 2026-12-28
 
 ### Added

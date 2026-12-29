@@ -304,10 +304,18 @@ the recovery note and validation evidence, and prepares the same post-exit remov
 Use `recover --coordinator-pid PID` whenever a create or removal journal exists. Preserve every path
 after a refusal and report the exact message.
 
-For a registered agent row whose directory is already absent, use
+For a registered agent row whose checkouts are gone, use
 `recover-absent-agent-row` with the fresh audit's exact machine-selected slot, generation, and
-`record_sha256`. It publishes and reads back every recorded checkout commit before removing an exact
-stale Git registration, then archives before changing ACTIVE. For a real unregistered agent
+`record_sha256`. It publishes and reads back every recorded Git checkout commit before removing an exact
+stale Git registration, then archives before changing ACTIVE. A slot standing only as its own
+proven empty worktrees-image subvolume is the same command (#3499): the plan names the storage
+step first, and `--apply` re-runs the census, re-proves the subvolume empty, and removes it
+through the ordinary slot removal, which checks beneath a bind first; audit calls the shape
+RECOVERABLE, and a crash after the unmount resumes from the journal's subvolume identity rather
+than stranding an empty directory. Never hand-unmount such a
+slot, and don't use `recover --abort-create`, which needs a create journal the row hasn't got. A
+gone Eden checkout must still have its recorded head in its backing store, and recovery touches
+no backing. For a real unregistered agent
 worktree, use `recover-ownerless-agent-worktree` with its exact path, repository, HEAD, branch,
 remote, and remote URL digest. This path deliberately records no owner, task, or handoff. If
 HANDOFF.md exists, read it and supply its exact `--handoff-sha256`; the command rechecks and
