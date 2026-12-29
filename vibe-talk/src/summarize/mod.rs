@@ -84,6 +84,7 @@ pub mod failover;
 pub mod fake;
 pub mod gemini_api;
 pub mod health;
+pub mod host_socket;
 pub mod messages_api;
 pub mod meta_gateway;
 pub mod muse_exec;
@@ -121,6 +122,11 @@ fn single_summarizer_for(llm: crate::config::LlmConfig) -> Arc<dyn Summarizer> {
         }
         crate::config::LlmBackend::MetaGateway => {
             Arc::new(meta_gateway::MetaGatewaySummarizer::new(llm))
+        }
+        crate::config::LlmBackend::ClaudeSession | crate::config::LlmBackend::CodexSession
+            if llm.socket_path.is_some() =>
+        {
+            Arc::new(host_socket::HostSocketSummarizer::new(llm))
         }
         crate::config::LlmBackend::ClaudeSession => Arc::new(claude_session::new(llm)),
         crate::config::LlmBackend::CodexSession => Arc::new(codex_session::new(llm)),
@@ -884,6 +890,7 @@ mod tests {
             claude_program: "claude".to_owned(),
             codex_program: "codex".to_owned(),
             muse_program: "muse".to_owned(),
+            socket_path: None,
             backends: Vec::new(),
             pool_size: crate::config::DEFAULT_CLAUDE_POOL_SIZE,
             recycle_turns: crate::config::DEFAULT_CLAUDE_RECYCLE_TURNS,

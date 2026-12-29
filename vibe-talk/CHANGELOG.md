@@ -18,6 +18,12 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.38.0 — 2026-12-29
+
+- **Host-side local-socket summarizer helper (`vibe-talk-summarizerd`):** runs pinned, tool-free `codex` (`0.180.0`) and `claude` (`2.1.358`) completions in an empty working directory over a `0600` Unix domain socket (`socket_path` on `codex_session`/`claude_session`), preferring the host's existing login (`shared with this machine`) and falling back to Vibe Talk's own login (`own`) without copying credentials. Enforces prompt/system size limits, token-bucket rate limits, and zero message text in logs.
+- **Repeatable tool-isolation harness (`vibe-talk/scripts/test-summarizer-isolation.py`):** tests both negative (tools OFF, must not leak) and positive control (tools ON, must leak) on a planted marker file before any binary version pin bump.
+- **Daily `agy` tool-free probe (`vibe-talk/scripts/check-agy-tool-free.py`):** checks new `agy` versions for a tool-free mode while keeping `agy` disabled until the isolation harness passes.
+
 ## 0.37.0 — 2026-12-29
 
 - **Render cache short-ref invalidation:** fold `short_refs` file/template state, channel names, and observed Discord thread titles into `render::Cache`'s stamp so messages rendered before a short-ref number existed automatically become links when `short-refs.json` updates.

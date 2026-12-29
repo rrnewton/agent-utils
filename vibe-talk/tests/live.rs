@@ -1233,6 +1233,7 @@ async fn a_stream_attaching_after_a_change_carries_the_standing_first() {
         claude_program: "claude".to_owned(),
         codex_program: "codex".to_owned(),
         muse_program: "muse".to_owned(),
+        socket_path: None,
         backends: Vec::new(),
         pool_size: 1,
         recycle_turns: 1,

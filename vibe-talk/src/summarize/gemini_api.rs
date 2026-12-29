@@ -590,6 +590,7 @@ mod tests {
             claude_program: "claude".to_owned(),
             codex_program: "codex".to_owned(),
             muse_program: "muse".to_owned(),
+            socket_path: None,
             pool_size: 1,
             recycle_turns: 50,
             recycle_tokens: 100_000,
