@@ -23590,7 +23590,12 @@ its drain would also type, so it was not queued",
         if waiting > 0 && report["interrupted"] == true {
             let detail = report["detail"].as_str().unwrap_or_default().to_owned();
             let record = self.load(agent_name)?;
-            if crate::turn_state::read_screen(&self.turn_screen(&record)?).running {
+            if crate::turn_state::read_screen_for(
+                Some(&record.harness),
+                &self.turn_screen(&record)?,
+            )
+            .running
+            {
                 // The harness took its own queued input and works on it: agentctl's queue is
                 // typed by the next delivery, not by a drain waiting here for idle.
                 report["detail"] = json!(format!(
@@ -23727,7 +23732,7 @@ its drain would also type, so it was not queued",
                 )));
             }
         }
-        let before = crate::turn_state::read_screen(&first);
+        let before = crate::turn_state::read_screen_for(Some(&record.harness), &first);
         if before.queued == 0 && require_held {
             return Ok(json!({
                 "interrupted": false,
@@ -23791,7 +23796,7 @@ its drain would also type, so it was not queued",
                 agent::blocked_screen_detail(Some(&record.harness), &first)
             )));
         }
-        if let Some(draft) = crate::turn_state::composer_draft(&first) {
+        if let Some(draft) = crate::turn_state::composer_draft_for(Some(&record.harness), &first) {
             return Err(fail(format!(
                 "{agent_name:?}'s input box holds a draft ({} characters) that Enter would submit with the queue; nothing was pressed",
                 draft.chars().count()
@@ -23804,7 +23809,7 @@ its drain would also type, so it was not queued",
                 &self.target(&record)?,
                 crate::agent_watch::SCREEN_LINES,
             )?;
-            let moved = !crate::turn_state::read_screen(&same).running
+            let moved = !crate::turn_state::read_screen_for(Some(&record.harness), &same).running
                 || crate::agent_watch::stable_hash(&crate::turn_state::quiet_rows(&same))
                     != expected
                 || crate::agent_watch::interactive_prompt(&same, None);
@@ -23872,7 +23877,7 @@ its drain would also type, so it was not queued",
             Err(error) => return pressed_report(error.to_string()),
         };
         loop {
-            let now = crate::turn_state::read_screen(&screen);
+            let now = crate::turn_state::read_screen_for(Some(&record.harness), &screen);
             if !now.running || (before.queued > 0 && now.queued == 0) {
                 break;
             }
@@ -23906,7 +23911,7 @@ its drain would also type, so it was not queued",
                 Err(error) => return pressed_report(error.to_string()),
             };
         }
-        let draft = crate::turn_state::composer_draft(&screen);
+        let draft = crate::turn_state::composer_draft_for(Some(&record.harness), &screen);
         let mut submitted = false;
         let mut enter_withheld_blocked = false;
         if draft.is_some() && submit_returned {
@@ -23928,8 +23933,10 @@ its drain would also type, so it was not queued",
                         Ok(screen) => screen,
                         Err(error) => return pressed_report(error.to_string()),
                     };
-                    if crate::turn_state::composer_draft(&screen).is_none()
-                        || crate::turn_state::read_screen(&screen).running
+                    if crate::turn_state::composer_draft_for(Some(&record.harness), &screen)
+                        .is_none()
+                        || crate::turn_state::read_screen_for(Some(&record.harness), &screen)
+                            .running
                     {
                         submitted = true;
                         break;
@@ -23940,11 +23947,11 @@ its drain would also type, so it was not queued",
                     runtime.sleep(Duration::from_millis(250));
                 }
             }
-        } else if crate::turn_state::read_screen(&screen).running {
+        } else if crate::turn_state::read_screen_for(Some(&record.harness), &screen).running {
             // The harness submitted its queued input itself and is already working on it.
             submitted = true;
         }
-        let after = crate::turn_state::read_screen(&screen);
+        let after = crate::turn_state::read_screen_for(Some(&record.harness), &screen);
         let turn = before.timer_seconds.map_or_else(String::new, |seconds| {
             format!(" after {}", crate::turn_state::format_age(seconds as f64))
         });
@@ -24128,11 +24135,13 @@ its drain would also type, so it was not queued",
             value["urgent"] = urgent;
         };
         loop {
-            let screen = match self
-                .load(agent_name)
-                .and_then(|record| self.turn_screen(&record))
-            {
-                Ok(screen) => crate::turn_state::read_screen(&screen),
+            let screen = match self.load(agent_name).and_then(|record| {
+                self.turn_screen(&record)
+                    .map(|screen| (record.harness, screen))
+            }) {
+                Ok((harness, screen)) => {
+                    crate::turn_state::read_screen_for(Some(&harness), &screen)
+                }
                 Err(error) => {
                     delivered_with(
                         &mut value,
@@ -24546,7 +24555,7 @@ its drain would also type, so it was not queued",
                 ),
             );
         }
-        if !crate::turn_state::read_screen(&screen).running {
+        if !crate::turn_state::read_screen_for(Some(&record.harness), &screen).running {
             return still_pending(
                 false,
                 false,

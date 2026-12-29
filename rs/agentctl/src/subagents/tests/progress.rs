@@ -793,6 +793,192 @@ fn an_urgent_send_with_no_running_turn_presses_no_escape() {
 }
 
 #[test]
+fn an_urgent_send_to_running_agy_recognizes_turn_and_presses_escape() {
+    // Issue #719: a running agy screen (`esc to cancel` footer, empty `>` composer)
+    // accepts a mid-turn follow-up into its queue (`▸ ... (alt+m to send immediately)`),
+    // then `--urgent` recognizes the running + queued turn, does not mistake the empty `>`
+    // frame for a draft, and presses Escape. If the screen stays busy after Escape,
+    // settlement keeps recognizing it as running and never presses Enter on the empty `>`.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-agy-719");
+    let manager = start(&fixture, "agy");
+    let agy_running = "\
+○ Running (sleep 6) (ctrl+o to expand)
+⣾ Running command... 3s
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                      accept-edits · Gemini Hydrogen · low";
+    let agy_queued_running = "\
+○ Running (sleep 6) (ctrl+o to expand)
+⣾ Running command... 3s
+▸ urgent: change plan now (alt+m to send immediately)
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel · Press up to edit queued messages   accept-edits · Gemini Hydrogen · low";
+    show(&fixture, "working", agy_running);
+    *fixture.client.screen_after_run.lock().unwrap() = Some(agy_queued_running.to_owned());
+    fixture.client.keys_sent.lock().unwrap().clear();
+    let report = manager
+        .send_urgent(
+            "worker",
+            "urgent: change plan now",
+            DrainOptions {
+                ready_timeout: Duration::from_secs(300),
+                working_timeout: Duration::from_millis(50),
+                deadline: Some(Duration::from_secs(10)),
+                ..DrainOptions::default()
+            },
+            Some("urgent-agy"),
+            Duration::ZERO,
+        )
+        .unwrap();
+    let keys = fixture.client.keys_sent.lock().unwrap().clone();
+    assert!(
+        keys.iter().any(|(_, key)| key == "Escape"),
+        "Escape was NOT pressed for a running agy turn; keys={keys:?}"
+    );
+    // Unchanged busy agy screen after Escape must stay running through settlement (never
+    // treated as stopped, and never presses Enter on the empty `>` composer).
+    assert!(
+        !keys.iter().any(|(_, key)| key == "Enter"),
+        "Enter was pressed on an empty agy composer during unchanged-screen settlement; keys={keys:?}"
+    );
+    assert_eq!(
+        report["urgent"]["pressed"],
+        serde_json::json!(true),
+        "{report}"
+    );
+    assert_eq!(
+        report["urgent"]["interrupted"],
+        serde_json::json!(false),
+        "{report}"
+    );
+    assert!(
+        report["urgent"]["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("pressed Escape, but Escape did not stop"),
+        "expected unchanged busy settlement detail, got: {report}"
+    );
+}
+
+#[test]
+fn an_urgent_send_to_idle_agy_with_trailing_quoted_queue_row_presses_no_escape() {
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-agy-quoted-queue-719");
+    let manager = start(&fixture, "agy");
+    let idle_trailing_quoted_queue = "\
+Here is the exact queued row format:
+▸ quoted follow-up (alt+m to send immediately)
+────────────────────────────────────────────────────────────────────────────────
+> \x1b[2mAccept-edits mode: file edits auto-approved (shift+tab to cycle)\x1b[22m
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                    accept-edits · Gemini Hydrogen · low";
+    show(&fixture, "idle", idle_trailing_quoted_queue);
+    fixture.client.keys_sent.lock().unwrap().clear();
+    let report = manager
+        .send_urgent(
+            "worker",
+            "urgent: do not press escape on idle quoted queue row",
+            DrainOptions {
+                ready_timeout: Duration::from_secs(300),
+                working_timeout: Duration::from_millis(50),
+                deadline: Some(Duration::from_secs(10)),
+                ..DrainOptions::default()
+            },
+            Some("urgent-agy-quoted-queue"),
+            Duration::ZERO,
+        )
+        .unwrap();
+    let keys = fixture.client.keys_sent.lock().unwrap().clone();
+    assert!(
+        !keys.iter().any(|(_, key)| key == "Escape"),
+        "Escape was pressed for a quoted queue row in an idle agy transcript; keys={keys:?}"
+    );
+    assert_eq!(
+        report["urgent"]["pressed"],
+        serde_json::json!(false),
+        "{report}"
+    );
+}
+
+#[test]
+fn an_urgent_send_to_running_agy_with_solid_hint_prefixed_draft_presses_no_escape() {
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-agy-draft-719");
+    let manager = start(&fixture, "agy");
+    let agy_with_draft = "\
+⣾ Running command... 3s
+────────────────────────────────────────────────────────────────────────────────
+> Press up to edit queued messages — my solid draft
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                      accept-edits · Gemini Hydrogen · low";
+    show(&fixture, "working", agy_with_draft);
+    fixture.client.keys_sent.lock().unwrap().clear();
+    let _ = manager.send_urgent(
+        "worker",
+        "urgent: do not clobber draft",
+        DrainOptions {
+            ready_timeout: Duration::from_secs(300),
+            working_timeout: Duration::from_millis(50),
+            deadline: Some(Duration::from_secs(10)),
+            ..DrainOptions::default()
+        },
+        Some("urgent-agy-draft"),
+        Duration::ZERO,
+    );
+    assert!(
+        !fixture
+            .client
+            .keys_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, key)| key == "Escape"),
+        "Escape was pressed over a solid agy draft; keys={:?}",
+        fixture.client.keys_sent.lock().unwrap()
+    );
+}
+
+#[test]
+fn an_urgent_send_to_running_pi_with_lone_gt_draft_presses_no_escape() {
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-pi-gt-719");
+    let manager = start(&fixture, "pi");
+    let pi_with_gt = "\
+─── Working ────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────";
+    show(&fixture, "working", pi_with_gt);
+    fixture.client.keys_sent.lock().unwrap().clear();
+    let _ = manager.send_urgent(
+        "worker",
+        "urgent: do not clobber pi draft",
+        DrainOptions {
+            ready_timeout: Duration::from_secs(300),
+            working_timeout: Duration::from_millis(50),
+            deadline: Some(Duration::from_secs(10)),
+            ..DrainOptions::default()
+        },
+        Some("urgent-pi-gt"),
+        Duration::ZERO,
+    );
+    assert!(
+        !fixture
+            .client
+            .keys_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, key)| key == "Escape"),
+        "Escape was pressed over a lone '>' draft in Pi; keys={:?}",
+        fixture.client.keys_sent.lock().unwrap()
+    );
+}
+
+#[test]
 fn an_urgent_send_with_no_time_left_presses_no_escape() {
     // #2683 delta MUST C: with no deadline left to interrupt AND type,
     // Escape would kill the turn and type nothing, so nothing is pressed.

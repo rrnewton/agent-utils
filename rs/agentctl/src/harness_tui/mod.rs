@@ -1,6 +1,7 @@
 //! Modular screen classification and answer-key policy, independent of terminal transport.
 use serde::Serialize;
 
+mod agy;
 mod claude;
 mod codex;
 pub(crate) mod muse;
@@ -242,6 +243,7 @@ pub fn harness_tui(harness: Option<&str>) -> Option<&'static dyn HarnessTui> {
 /// [`harness_tui`], plus Muse, whose forms agentctl does not answer.
 pub fn followup_tui(harness: Option<&str>) -> Option<&'static dyn HarnessTui> {
     match harness {
+        Some("agy") => Some(&agy::AgyTui),
         Some("muse") => Some(&muse::MuseTui),
         _ => harness_tui(harness),
     }

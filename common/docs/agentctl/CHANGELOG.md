@@ -17,6 +17,12 @@ again.
 
 ## [Unreleased]
 
+## [0.57.1] - 2026-12-29
+
+### Fixed
+
+- Recognize running Antigravity CLI (`agy`) turns (`esc to cancel`, `N task(s) · /tasks`, and live queued rows paired with a running/queued footer) for `send --urgent` and post-Escape settlement, and enable verified mid-turn follow-up delivery into `agy`'s framed composer while preserving solid user drafts and blocking live modals (#719).
+
 ## [0.57.0] - 2026-12-29
 
 ### Changed

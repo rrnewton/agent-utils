@@ -359,8 +359,46 @@ fn current_blocks<'a>(lines: &[&str], blocks: &'a [QueueBlock]) -> Vec<&'a Queue
 /// running row is searched in the bottom [`TURN_WINDOW_ROWS`] rows those blocks do not
 /// take, so a tall queue neither vanishes nor hides the turn above it (#3046). Callers
 /// read 200 lines; a block cut off by the read itself is only what was read.
+/// Read the running turn and queued inputs for a known `harness` when available.
+/// For `agy`, inspects only agy's composer footer and the contiguous queued block directly
+/// above the composer — never scanning arbitrary transcript rows and never applying agy rules
+/// to Claude, Codex, or Muse screens.
 #[must_use]
-pub fn read_screen(screen: &str) -> ScreenTurn {
+pub fn read_screen_for(harness: Option<&str>, screen: &str) -> ScreenTurn {
+    if harness == Some("agy") {
+        return read_agy_screen(screen);
+    }
+    if harness.is_some() {
+        return read_screen_non_agy(screen);
+    }
+    read_screen(screen)
+}
+
+fn read_agy_screen(screen: &str) -> ScreenTurn {
+    let mut turn = ScreenTurn::default();
+    let Some(view) = crate::submission::composer_view("agy", screen) else {
+        return turn;
+    };
+    let queued_rows = crate::harness::agy::trailing_queued_rows(&view);
+    let footer_queue_hint = view
+        .footer
+        .lines()
+        .any(|line| line.contains("Press up to edit queued messages"));
+    turn.running = crate::harness::agy::footer_running(&view) || !queued_rows.is_empty();
+    if !queued_rows.is_empty() {
+        turn.queued = queued_rows.len();
+        turn.queued_exact = true;
+        turn.queued_preview = queued_rows.iter().map(|s| preview(s)).collect();
+        turn.queue = Some(HarnessQueue::ClaudeQueued);
+    } else if footer_queue_hint {
+        turn.queued = 1;
+        turn.queued_exact = false;
+        turn.queue = Some(HarnessQueue::ClaudeQueued);
+    }
+    turn
+}
+
+fn read_screen_non_agy(screen: &str) -> ScreenTurn {
     let lines: Vec<&str> = screen.lines().collect();
     let start = lines.len().saturating_sub(TURN_WINDOW_ROWS);
     let window = &lines[start..];
@@ -421,6 +459,13 @@ pub fn read_screen(screen: &str) -> ScreenTurn {
         .find(|queue| queue.waits_for_turn_end())
         .or_else(|| queues.first().copied());
     turn
+}
+
+/// Read the running turn and queued inputs from the bottom of `screen` without a known harness.
+/// Does not infer agy rules; callers with a known harness should use [`read_screen_for`].
+#[must_use]
+pub fn read_screen(screen: &str) -> ScreenTurn {
+    read_screen_non_agy(screen)
 }
 
 /// The queued UI inputs an exit would silently drop (#2045
@@ -486,6 +531,34 @@ use crate::harness::composer_placeholders;
 /// inputs into this box, where Enter submits them all. Pi draws no prompt glyph, so a screen
 /// with no marker falls back to its ruled composer (#3126 agentctl-pi-driver): the urgent
 /// interrupt must see that draft before it presses Escape over it.
+/// Solid (non-dim) text inside agy's framed `>` composer. Dim/faint placeholder text is
+/// already stripped into `composer_solid` by `render_screen`; any solid text that remains is
+/// real user input and is never discarded by string matching.
+fn agy_composer_draft(screen: &str) -> Option<String> {
+    let view = crate::submission::composer_view("agy", screen)?;
+    let text = view.composer_solid.trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+fn pi_composer_draft(screen: &str) -> Option<String> {
+    let view = crate::submission::composer_view("pi", screen)?;
+    let text = view.composer_solid.trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Typed draft in the composer for a known `harness` when available.
+/// Uses harness-specific draft parsing so an empty `agy` `>` composer is never misread as Pi
+/// and a real lone `>` draft in Pi is never stripped by `agy`.
+#[must_use]
+pub fn composer_draft_for(harness: Option<&str>, screen: &str) -> Option<String> {
+    match harness {
+        Some("agy") => agy_composer_draft(screen),
+        Some("pi") => pi_composer_draft(screen),
+        _ => composer_draft(screen),
+    }
+}
+
+/// Typed draft currently sitting in the composer, or `None` when empty or holding a placeholder.
 #[must_use]
 pub fn composer_draft(screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().collect();
@@ -495,9 +568,7 @@ pub fn composer_draft(screen: &str) -> Option<String> {
         .rposition(|line| line.starts_with(['»', '›', '❯']))
         .map(|index| start + index)
     else {
-        let view = crate::submission::composer_view("pi", screen)?;
-        let text = view.composer_solid.trim().to_owned();
-        return (!text.is_empty()).then_some(text);
+        return pi_composer_draft(screen);
     };
     let first = lines[index]
         .trim_start_matches(['»', '›', '❯'])
