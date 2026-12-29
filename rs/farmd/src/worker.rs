@@ -159,14 +159,50 @@ pub(crate) fn parse_podman_image_digests(stdout: &str) -> Vec<String> {
     set.into_iter().take(256).collect()
 }
 
+/// Query locally cached OCI image digests from one Podman binary/storage pair
+/// with a strict 10-second wall timeout. Fails open to empty vec on error so a
+/// transient Podman hiccup never blocks job claiming or capacity publishing.
+fn probe_podman_store_digests(binary: Option<&str>, storage_root: Option<&Path>) -> Vec<String> {
+    let args = ["images", "--no-trunc", "--format", "{{.Digest}}"];
+    podman_answer_raw(binary, storage_root, &args, Duration::from_secs(10))
+        .map(|out| parse_podman_image_digests(&out))
+        .unwrap_or_default()
+}
+
 /// Query locally cached OCI image digests from the worker's Podman store with a
 /// strict 10-second wall timeout. Fails open to empty vec on error so a transient
 /// Podman hiccup never blocks job claiming.
-fn probe_cached_oci_digests(oci: &shared::OciRunnerConfig) -> Vec<String> {
-    let args = ["images", "--no-trunc", "--format", "{{.Digest}}"];
-    podman_answer(oci, &args, Duration::from_secs(10))
-        .map(|out| parse_podman_image_digests(&out))
-        .unwrap_or_default()
+pub(crate) fn probe_cached_oci_digests(oci: &shared::OciRunnerConfig) -> Vec<String> {
+    probe_podman_store_digests(oci.binary.as_deref(), oci.storage_root.as_deref())
+}
+
+/// Query locally cached OCI image digests across all Podman stores configured on
+/// a worker (`oci_runner`, Podman profiles, or default `podman` when
+/// `farm_containers` is enabled), deduplicated and capped at 256.
+pub(crate) fn probe_cached_oci_digests_for_worker(cfg: &WorkerConfig) -> Vec<String> {
+    let mut stores: std::collections::BTreeSet<(Option<String>, Option<PathBuf>)> =
+        std::collections::BTreeSet::new();
+    if let Some(oci) = cfg.oci_runner.as_ref() {
+        stores.insert((oci.binary.clone(), oci.storage_root.clone()));
+    }
+    for profile in cfg.profiles.values() {
+        if profile.executor.kind == "podman" {
+            stores.insert((
+                profile.executor.binary.clone(),
+                profile.executor.storage_root.clone(),
+            ));
+        }
+    }
+    if stores.is_empty() && cfg.farm_containers == Some(true) {
+        stores.insert((None, None));
+    }
+    let mut all = std::collections::BTreeSet::new();
+    for (binary, storage_root) in stores {
+        for d in probe_podman_store_digests(binary.as_deref(), storage_root.as_deref()) {
+            all.insert(d);
+        }
+    }
+    all.into_iter().take(256).collect()
 }
 
 /// Run one Podman command on the runner's store, within `bound`, and return
@@ -176,9 +212,23 @@ fn podman_answer(
     args: &[&str],
     bound: Duration,
 ) -> Result<String, String> {
+    podman_answer_raw(
+        oci.binary.as_deref(),
+        oci.storage_root.as_deref(),
+        args,
+        bound,
+    )
+}
+
+fn podman_answer_raw(
+    binary: Option<&str>,
+    storage_root: Option<&Path>,
+    args: &[&str],
+    bound: Duration,
+) -> Result<String, String> {
     use std::process::Stdio;
-    let mut cmd = std::process::Command::new(oci.binary.as_deref().unwrap_or("podman"));
-    if let Some(root) = &oci.storage_root {
+    let mut cmd = std::process::Command::new(binary.unwrap_or("podman"));
+    if let Some(root) = storage_root {
         cmd.arg("--root")
             .arg(root.join("root"))
             .arg("--runroot")

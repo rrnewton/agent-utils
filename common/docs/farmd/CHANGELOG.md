@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.68.1] - 2026-12-29
+
+### Fixed
+
+- HTCondor image-cache locality preference (#702): set `NEGOTIATOR_PRE_JOB_RANK = 0` so job `Rank` governs warm-image placement on differently sized machines, publish `FarmCachedOciDigests` from the host launcher and capacity cron, and parse `cached_oci_digests` from collector ads.
+
 ## [0.68.0] - 2026-12-29
 
 ### Added
