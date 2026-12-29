@@ -349,10 +349,18 @@ impl NodeStore for FsStore {
             .open(&path)
         {
             Ok(mut file) => {
-                std::io::Write::write_all(&mut file, holder.as_bytes())
-                    .map_err(|error| error.to_string())?;
-                self.durable.file("lock", &file, &path)?;
-                self.durable.parent(&path)?;
+                // A lock that could not be made durable is not held: the file is taken away
+                // again, so a disk that failed once does not leave every later try seeing a
+                // holder that never existed.
+                let held = std::io::Write::write_all(&mut file, holder.as_bytes())
+                    .map_err(|error| error.to_string())
+                    .and_then(|()| self.durable.file("lock", &file, &path))
+                    .and_then(|()| self.durable.parent(&path));
+                if let Err(error) = held {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(error);
+                }
                 Ok(true)
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -454,10 +462,14 @@ mod tests {
         files: Mutex<Vec<PathBuf>>,
         dirs: Mutex<Vec<PathBuf>>,
         fail_dirs: std::sync::atomic::AtomicBool,
+        fail_files: std::sync::atomic::AtomicBool,
     }
 
     impl Fsync for Counting {
         fn file(&self, _file: &fs::File, path: &Path) -> std::io::Result<()> {
+            if self.fail_files.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("the disk would not sync a file"));
+            }
             self.files.lock().unwrap().push(path.to_path_buf());
             Ok(())
         }
@@ -600,6 +612,44 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(store.remove("a/e.json").is_err());
         assert!(store.try_lock("h").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_forced_is_never_named_and_a_lock_that_cannot_be_made_durable_is_not_held(
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = scratch("filesync");
+        let counting = Arc::new(Counting::default());
+        let mut store = FsStore::new(&dir).with_fsync(counting.clone());
+        counting.fail_files.store(true, SeqCst);
+        // The file is written and not forced: the name is never given to it.
+        assert!(store.write("a/b.json", "one").is_err());
+        assert!(
+            store.read("a/b.json").is_none(),
+            "no half-durable file appears"
+        );
+        assert!(store.create_new("a/c.json", "one").is_err());
+        assert!(store.read("a/c.json").is_none());
+        assert!(store.list("a").is_empty());
+        // A lock whose file could not be forced is not held, and the next try is not told it is.
+        assert!(store.try_lock("h").is_err());
+        counting.fail_files.store(false, SeqCst);
+        assert_eq!(
+            store.try_lock("h"),
+            Ok(true),
+            "the failed try left nothing behind"
+        );
+        store.unlock("h").unwrap();
+        // The same for a directory entry that could not be forced.
+        counting.fail_dirs.store(true, SeqCst);
+        assert!(store.try_lock("h").is_err());
+        counting.fail_dirs.store(false, SeqCst);
+        assert_eq!(
+            store.try_lock("h"),
+            Ok(true),
+            "not wedged by the failed try"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -3449,18 +3449,19 @@ fn test_index() -> (BTreeMap<&'static str, Vec<&'static str>>, Vec<&'static str>
     let mut names: BTreeMap<&'static str, Vec<&'static str>> = BTreeMap::new();
     let mut ignored = Vec::new();
     for (file, source) in SOURCES {
-        let (mut pending, mut skipped) = (false, false);
+        // An attribute block is the run of `#[..]` and comment lines above a function, in any
+        // order: an `#[ignore]` above `#[test]` skips it as surely as one below.
+        let (mut test, mut skipped) = (false, false);
         for line in source.lines().map(str::trim) {
             if line == "#[test]" {
-                (pending, skipped) = (true, false);
-            } else if pending && line.starts_with("#[ignore") {
+                test = true;
+            } else if line.starts_with("#[ignore") {
                 skipped = true;
-            } else if pending && line.starts_with("#[") {
-                // another attribute on the same function
-            } else if pending {
-                pending = false;
+            } else if line.starts_with("#[") || line.starts_with("//") {
+                // another attribute, or a comment, in the same block
+            } else {
                 let declared = line.strip_prefix("pub(crate) ").unwrap_or(line);
-                if let Some(rest) = declared.strip_prefix("fn ") {
+                if let Some(rest) = declared.strip_prefix("fn ").filter(|_| test) {
                     let name = rest.split('(').next().unwrap_or("").trim();
                     if !name.is_empty() {
                         if skipped {
@@ -3470,6 +3471,7 @@ fn test_index() -> (BTreeMap<&'static str, Vec<&'static str>>, Vec<&'static str>
                         }
                     }
                 }
+                (test, skipped) = (false, false);
             }
         }
     }
@@ -4651,5 +4653,28 @@ fn the_doubt_budget_is_the_one_pinned_at_establish_whatever_the_caller_names() {
     assert!(
         row.ask(at + pinned.doubt_budget, &huge).is_some(),
         "nor does a huge figure from the caller stretch it, or overflow what follows"
+    );
+}
+
+#[test]
+fn the_census_sum_is_refused_while_a_row_file_cannot_be_read_and_never_taken_over_the_rest() {
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    let now = lab.p.now();
+    let policy = lab.policy();
+    let whole = lab
+        .p
+        .rows
+        .census()
+        .disk_occupancy(now, &policy)
+        .expect("every row parses");
+    assert!(whole > 0);
+    std::fs::write(lab._dir.0.join("coord/rows/inc-x.json"), "{ not a row").unwrap();
+    let census = lab.p.rows.census();
+    assert_eq!(census.rows.len(), 1, "the row that parses is still there");
+    assert_eq!(
+        census.disk_occupancy(now, &policy),
+        Err(vec!["inc-x".to_owned()]),
+        "a sum over the rows that happen to read would look complete and not be"
     );
 }

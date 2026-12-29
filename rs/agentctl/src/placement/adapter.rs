@@ -148,6 +148,31 @@ pub(crate) struct CensusRows {
     pub(crate) unreadable: Vec<(String, String)>,
 }
 
+impl CensusRows {
+    /// The disk bytes the census counts at `now`, over every row: an answer only when every row
+    /// file parsed. A row that does not parse holds bytes nobody can name, so a sum over the rows
+    /// that happen to read would be a number that looks complete and is not; the answer is the
+    /// names of the rows that could not be read instead.
+    pub(crate) fn disk_occupancy(
+        &self,
+        now: Secs,
+        policy: &PlacementPolicy,
+    ) -> Result<u64, Vec<String>> {
+        if !self.unreadable.is_empty() {
+            return Err(self
+                .unreadable
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect());
+        }
+        Ok(self
+            .rows
+            .iter()
+            .map(|row| row.disk_occupancy(now, policy))
+            .sum())
+    }
+}
+
 impl RowStore {
     /// Rows under `dir/rows`, forced to disk on every write.
     pub(crate) fn new(dir: impl Into<PathBuf>) -> Self {

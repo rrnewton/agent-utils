@@ -5,6 +5,7 @@
 
 use super::channel::{DeclaredOutput, FileFacts, OutputFiles, OutputKind};
 use super::host::{GitFacts, NodeHost};
+use super::types::Secs;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -528,6 +529,36 @@ impl NodeHost for FakeHost {
             ));
         }
         hex(&hasher.finalize())
+    }
+
+    // The fake's own work takes no time: the bounded forms answer what the unbounded ones do and
+    // say so here, in the open. `TimedHost` is what gives a step a duration and abandons it at
+    // its limit.
+    fn freeze_lane_within(&mut self, _limit: Secs) -> Result<(), String> {
+        self.freeze_lane()
+    }
+    fn remove_tree_within(&mut self, path: &str, _limit: Secs) -> Result<(), String> {
+        self.remove_tree(path)
+    }
+    fn measure_within(&self, path: &str, _limit: Secs) -> Result<u64, String> {
+        self.measure(path)
+    }
+    fn build_bundle_within(
+        &mut self,
+        checkout: &str,
+        bundle_abs: &str,
+        evidence: &str,
+        _limit: Secs,
+    ) -> Result<(), String> {
+        self.build_bundle(checkout, bundle_abs, evidence)
+    }
+    fn read_outputs_within(
+        &self,
+        incarnation_root: &str,
+        outputs: &[DeclaredOutput],
+        _limit: Secs,
+    ) -> Result<Vec<(String, Option<FileFacts>)>, String> {
+        Ok(self.read_outputs(incarnation_root, outputs))
     }
 
     fn build_bundle(
