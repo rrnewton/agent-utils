@@ -233,10 +233,18 @@ export function glossaryMeaningNote(entry: GlossaryTerm, atMs: number | null): s
   if (!held || held.meaning.origin === "reviewed") return "";
   const { meaning, beforeFirst } = held;
   const from = glossaryDateLabel(meaning.from_ms, meaning.from_date);
+  // A clamped replacement is bounded by when somebody filed it, and
+  // calling that a redefinition date would spend the honesty the
+  // store kept. An older server sends no flag, so the next meaning's
+  // own start answers where the list holds it.
+  const meanings = entry.meanings ?? [];
+  const untilKnown = meaning.until_known ?? meanings[meanings.indexOf(meaning) + 1]?.start_known ?? false;
   if (!from) {
     const until = meaning.until_ms !== null && meaning.until_ms !== undefined
       ? glossaryDateLabel(meaning.until_ms, meaning.until_date) : "";
-    const newer = until ? ` A newer meaning stands from ${until}.` : "";
+    const newer = !until ? "" : untilKnown
+      ? ` A newer meaning stands from ${until}.`
+      : ` A newer meaning was recorded ${until}; when it took over wasn't kept.`;
     return (atMs !== null
       ? "This learned meaning carries no date, so the server can't say it stood when this message was written."
       : "This learned meaning carries no date; when it was recorded wasn't kept.") + newer;
@@ -247,19 +255,11 @@ export function glossaryMeaningNote(entry: GlossaryTerm, atMs: number | null): s
       : `Recorded ${from}; earlier history wasn't kept, so this may not be what it meant here.`;
   }
   if (meaning.until_ms !== null && meaning.until_ms !== undefined) {
-    // A clamped replacement is bounded by when somebody filed it, and
-    // calling that a redefinition date would spend the honesty the
-    // store kept. An older server sends no flag, so the next meaning's
-    // own start answers where the list holds it.
-    const meanings = entry.meanings ?? [];
-    const next = meanings[meanings.indexOf(meaning) + 1];
-    const known = meaning.until_known ?? next?.start_known ?? false;
     const until = glossaryDateLabel(meaning.until_ms, meaning.until_date);
-    return known
+    return untilKnown
       ? `What it meant when this message was written. Redefined ${until}.`
       : `What it meant when this message was written. A newer meaning was recorded ${until}; when it took over wasn't kept.`;
   }
-  const meanings = entry.meanings ?? [];
   if (meanings.length > 1 && from) {
     return meaning.start_known ? `Redefined ${from}.` : `This meaning was recorded ${from}; earlier history wasn't kept whole.`;
   }

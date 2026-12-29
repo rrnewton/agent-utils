@@ -2513,3 +2513,64 @@ async fn only_a_document_this_channel_mentioned_may_define() {
         calls[1].1
     );
 }
+
+/// `#3456`: Delete says so where the store refuses it. An append
+/// refuses outright where the migration pass ahead of it can't
+/// normalize the store, so answering `{"deleted": true}` whatever
+/// happened turned every Delete on such a store into a silent no-op
+/// that claimed it worked, and the page closed the popover on that
+/// claim.
+#[tokio::test]
+async fn a_delete_the_store_refuses_answers_an_error_not_deleted() {
+    let backend = backend_with(vec![message(1, "moonbase ran")]);
+    let (state, _summarizer, dir) = cached_state(backend, false).await;
+    let path = vibe_talk::glossary_dynamic::glossary_path(dir.path());
+    vibe_talk::glossary_history::append_definition(
+        &path,
+        &learned_row("moonbase", "the nightly sweep", Some(WRITE_CHANNEL)),
+        None,
+        None,
+    )
+    .expect("a standing meaning");
+    let app = vibe_talk::http::router(state);
+    let delete = format!("/api/v1/channels/{WRITE_CHANNEL}/glossary/delete");
+    let body = json!({"selected": "moonbase", "term": "moonbase"});
+
+    // A store the migration pass can't read: the events file is a
+    // directory, which fails the pass the same way an unreadable state
+    // directory does, without depending on the test user's permissions.
+    let events = vibe_talk::glossary_history::events_path(dir.path());
+    let held = std::fs::read(&events).expect("the events");
+    std::fs::remove_file(&events).expect("move the events aside");
+    std::fs::create_dir(&events).expect("an unreadable events file");
+    let (status, answer) = post(&app, &delete, Some(WRITE_TOKEN), &body).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
+    assert_ne!(answer["deleted"], json!(true), "{answer}");
+    assert!(
+        answer.to_string().contains("glossary_delete_failed"),
+        "{answer}"
+    );
+
+    // The same Delete on the restored store works, and the term is gone
+    // from the route the page refreshes.
+    std::fs::remove_dir(&events).expect("clear the blockage");
+    std::fs::write(&events, held).expect("restore the events");
+    let (status, answer) = post(&app, &delete, Some(WRITE_TOKEN), &body).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["deleted"], json!(true), "{answer}");
+    let (status, terms) = get(
+        &app,
+        &format!("/api/v1/glossary/terms?channel={WRITE_CHANNEL}"),
+        READ_TOKEN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{terms}");
+    assert!(
+        !terms["terms"]
+            .as_array()
+            .expect("terms")
+            .iter()
+            .any(|term| term["term"] == json!("moonbase")),
+        "{terms}"
+    );
+}

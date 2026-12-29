@@ -2586,8 +2586,11 @@ async fn file_definition(
         if let Some(dir) = &dir {
             if !crate::glossary_history::same_definition(&entry.definition, &definition) {
                 // Off the async worker (`#3456`): the append waits for
-                // the store lock and syncs the store, and the load ahead
-                // of it is the same file work.
+                // the store lock and syncs the store, and the standing
+                // read rides under that same lock, so a definition
+                // another process files can't move the meaning this
+                // proposal is judged against between the read and the
+                // write.
                 let (dir, row, channel_id, norm) = (
                     dir.clone(),
                     row.clone(),
@@ -2595,16 +2598,17 @@ async fn file_definition(
                     term.normalized.clone(),
                 );
                 tokio::task::spawn_blocking(move || {
-                    let history = crate::glossary_history::load_events(&dir);
-                    let proposal = crate::glossary_history::ProposalEvent::coding_agent(
-                        &row,
-                        site_ms,
-                        history.standing_id(Some(&channel_id), &norm),
-                        true,
-                    );
-                    crate::glossary_history::append_event(
+                    crate::glossary_history::append_judged(
                         &crate::glossary_dynamic::glossary_path(&dir),
-                        &crate::glossary_history::HistoryEvent::Proposal(proposal),
+                        Some(&channel_id),
+                        &norm,
+                        |standing| {
+                            crate::glossary_history::HistoryEvent::Proposal(
+                                crate::glossary_history::ProposalEvent::coding_agent(
+                                    &row, site_ms, standing, true,
+                                ),
+                            )
+                        },
                     )
                 })
                 .await
@@ -2635,13 +2639,15 @@ async fn file_definition(
             term.normalized.clone(),
         );
         tokio::task::spawn_blocking(move || {
-            let history = crate::glossary_history::load_events(&dir);
-            let standing = history.standing_id(Some(&channel_id), &norm);
-            crate::glossary_history::append_definition(
+            crate::glossary_history::append_judged(
                 &crate::glossary_dynamic::glossary_path(&dir),
-                &row,
-                site_ms,
-                standing,
+                Some(&channel_id),
+                &norm,
+                |standing| {
+                    crate::glossary_history::HistoryEvent::Definition(
+                        crate::glossary_history::DefinitionEvent::from_row(&row, site_ms, standing),
+                    )
+                },
             )
         })
         .await
@@ -3322,5 +3328,127 @@ mod tests {
             .expect("a cap that carries one source");
         assert!(one[0].message_id.ends_with("/e0"), "{one:?}");
         assert!(mentions_term(&one[0].excerpt, "moonbase"), "{one:?}");
+    }
+
+    /// The new fence fields whole, rather than `dates()` in isolation: a
+    /// dated answer goes through the fence parser, the site check and
+    /// `file_definition` into the event store, and the store's own
+    /// judgment is what the history then serves. The recorded Daily
+    /// answers carry only the old ambiguous date, so nothing drove
+    /// `established_on` this far before.
+    #[tokio::test]
+    async fn a_dated_fence_answer_files_its_dates_into_the_store() {
+        let dir = crate::testing::TempDir::new("definition-fence-dates");
+        let text = format!(
+            "{}\n[storage]\npath = \"{}\"\n",
+            crate::testing::config_toml(),
+            dir.path().join("store.db").display()
+        );
+        let (state, _discord, _store, _summarizer) = crate::testing::state_with_summarizer(&text);
+        let channel = state
+            .channel(crate::testing::WRITE_CHANNEL)
+            .expect("the write channel");
+        let term = |name: &str| DefinitionTerm {
+            term: name.to_owned(),
+            normalized: normalize(name),
+            correlation_id: format!("c-{name}"),
+            attempt: 1,
+            met_on: "2026-03-20".to_owned(),
+            period: DefinitionPeriod {
+                from: "2026-03-19T00:00:00Z".to_owned(),
+                until: "2026-03-20T00:00:00Z".to_owned(),
+            },
+            scope: DefinitionScope {
+                channel_id: channel.id.as_str().to_owned(),
+                thread_id: None,
+            },
+            dangling_reason: DanglingReason::NoDefinition,
+            dependencies_tried: Vec::new(),
+            sources: Vec::new(),
+        };
+        let message = Message {
+            system: None,
+            edited_timestamp: None,
+            thread: None,
+            id: crate::model::MessageId("answer".to_owned()),
+            channel_id: channel.id.clone(),
+            author: "coding agent".to_owned(),
+            author_id: crate::model::UserId("7".to_owned()),
+            author_is_bot: true,
+            timestamp: "2026-03-21T00:00:00Z".to_owned(),
+            spoken_time: String::new(),
+            reply_to: None,
+            content: String::new(),
+            spoken_content: String::new(),
+            content_html: String::new(),
+            noise: false,
+            bridge_warning: false,
+            labels: Vec::new(),
+            plain_labels: Vec::new(),
+            manual_labels: Vec::new(),
+            reactions: None,
+            heading: None,
+            mentions: Vec::new(),
+            upstream_url: None,
+            upstream_app_url: None,
+            op_key: None,
+            observed_ms: None,
+            sent_refs: Vec::new(),
+            sent_vestigial: false,
+        };
+        let answer = |name: &str, definition: &str, dates: &str| {
+            let content = format!(
+                "{name} is {definition}.\n\n```vibe-talk-definition-response\n\
+                 {{\"schema\":\"{RESPONSE_SCHEMA}\",\"correlation_id\":\"c-{name}\",\
+                 \"verdict\":\"defined\",\"term\":\"{name}\",\
+                 \"definition\":\"{definition}\",\
+                 \"definition_site\":{{\"kind\":\"link\",\"href\":\"https://example.test/{name}\",\
+                 \"label\":\"definition site\"}},\"dependencies\":[\"gate\"],{dates}}}\n```"
+            );
+            let fences = response_fences(&content);
+            assert_eq!(fences.len(), 1, "{content}");
+            fences.into_iter().next().unwrap()
+        };
+
+        let fence = answer(
+            "moonbase",
+            "the nightly sweep",
+            r#""established_on":"2026-03-15","verified_on":"2026-03-20""#,
+        );
+        let accepted = accept_fence(&state, &channel, &term("moonbase"), &fence, &message)
+            .await
+            .expect("the answer files")
+            .expect("the answer is accepted");
+        assert_eq!(accepted.definition.as_deref(), Some("the nightly sweep"));
+        // Checked before it began: the fence's dates both exist, so the
+        // fence stands, and the store is where the contradiction loses
+        // both of them rather than serving one as a known start.
+        let fence = answer(
+            "zephyr",
+            "the runner cache",
+            r#""established_on":"2026-03-15","verified_on":"2026-01-01""#,
+        );
+        accept_fence(&state, &channel, &term("zephyr"), &fence, &message)
+            .await
+            .expect("the answer files")
+            .expect("the answer is accepted");
+
+        let terms =
+            crate::glossary_history::load_history(dir.path()).for_channel(channel.id.as_str());
+        let moonbase = terms.iter().find(|one| one.norm == "moonbase").unwrap();
+        let meaning = moonbase.current().unwrap();
+        assert!(meaning.start_known, "{meaning:?}");
+        assert_eq!(meaning.from_date.as_deref(), Some("2026-03-15"));
+        assert_eq!(meaning.event.verified_on.as_deref(), Some("2026-03-20"));
+        assert_eq!(meaning.event.dependencies, ["gate"]);
+        assert!(matches!(
+            meaning.event.site,
+            Some(GlossarySource::Link { .. })
+        ));
+        let zephyr = terms.iter().find(|one| one.norm == "zephyr").unwrap();
+        let meaning = zephyr.current().unwrap();
+        assert!(!meaning.start_known, "{meaning:?}");
+        assert_eq!(meaning.from_date, None);
+        assert_eq!(meaning.event.verified_on, None);
     }
 }

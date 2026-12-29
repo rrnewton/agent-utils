@@ -2446,6 +2446,12 @@ pub struct GlossaryMeaningView {
     /// Whether `until_ms` is the next meaning's definition date rather
     /// than the instant a clamped replacement was recorded, so the
     /// page doesn't call a recording a redefinition.
+    // Required on purpose, although the page defends its absence: this
+    // schema describes what a sender emits, this server always emits
+    // it, and making it optional would be a protocol change to describe
+    // an older server the page reads with plain `api` rather than
+    // through these validators. The cost is that a validator built from
+    // this schema refuses that older server's meanings.
     pub until_known: bool,
     /// Terms this meaning's own text depends on.
     pub dependencies: Vec<String>,

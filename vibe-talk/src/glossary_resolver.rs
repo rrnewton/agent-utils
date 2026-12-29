@@ -4299,8 +4299,12 @@ pub async fn extract_reply(
         // proposal a person decides (`#3456`).
         if let Some(dir) = &dir {
             if !crate::glossary_history::same_definition(&entry.definition, &definition) {
-                // The load and the locked append in one blocking task,
-                // for the lookup append's reason.
+                // The standing read and the append under one lock in one
+                // blocking task, for the lookup append's reason and so
+                // the proposal isn't judged against a meaning that moved
+                // between the two. The reader still gets the reviewed
+                // gloss where the store refuses, but the lost proposal
+                // gets a line in the log rather than silence.
                 let (dir, row, site_ms, channel, norm) = (
                     dir.clone(),
                     row.clone(),
@@ -4308,20 +4312,30 @@ pub async fn extract_reply(
                     channel_id.to_owned(),
                     normalize(term),
                 );
-                let _ = tokio::task::spawn_blocking(move || {
-                    let history = crate::glossary_history::load_events(&dir);
-                    let proposal = crate::glossary_history::ProposalEvent::coding_agent(
-                        &row,
-                        site_ms,
-                        history.standing_id(Some(&channel), &norm),
-                        true,
-                    );
-                    crate::glossary_history::append_event(
+                match tokio::task::spawn_blocking(move || {
+                    crate::glossary_history::append_judged(
                         &crate::glossary_dynamic::glossary_path(&dir),
-                        &crate::glossary_history::HistoryEvent::Proposal(proposal),
+                        Some(&channel),
+                        &norm,
+                        |standing| {
+                            crate::glossary_history::HistoryEvent::Proposal(
+                                crate::glossary_history::ProposalEvent::coding_agent(
+                                    &row, site_ms, standing, true,
+                                ),
+                            )
+                        },
                     )
                 })
-                .await;
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(error = %error, "glossary proposal append failed");
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "glossary proposal task didn't finish");
+                    }
+                }
             }
         }
         let definition = reviewed_definition(entry);

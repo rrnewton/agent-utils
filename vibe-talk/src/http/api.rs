@@ -4355,59 +4355,43 @@ pub async fn glossary_delete(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let _ = ops::allowed_channel(&state, &channel_id).await?;
     let term = request.term.unwrap_or(request.selected);
-    // The load and every retraction in one blocking task (`#3456`):
-    // each append waits for the store lock and syncs the store, so a
-    // hung CLI holding that lock shouldn't also hold an async worker.
+    // The migration, the scopes and every retraction under one lock in
+    // one blocking task (`#3456`): the append waits for the store lock
+    // and syncs the store, so a hung CLI holding that lock shouldn't
+    // also hold an async worker, and collecting the scopes outside the
+    // lock left a meaning another process had just filed standing. A
+    // failure answers as one, too. An append refuses outright where the
+    // pass ahead of it can't normalize the store, so discarding the
+    // result turned every Delete on such a store into a silent no-op
+    // that claimed it worked; the reader keeps the term and hears why.
+    // The scope rule stays what it was — this channel's own scope beside
+    // the legacy one — since whether a reader here may retract a meaning
+    // every channel reads is a product call this fix doesn't make.
     if let Some(dir) = crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref()) {
         let (held_term, held_channel) = (term.clone(), channel_id.clone());
-        if let Err(error) = tokio::task::spawn_blocking(move || {
-            let (term, channel_id) = (held_term, held_channel);
-            let norm = crate::glossary_dynamic::normalize(&term);
-            // Every scope holding meanings or proposals, so Delete
-            // doesn't leave a pending proposal to revive the term later.
-            let scopes: Vec<_> = crate::glossary_history::load_events(&dir)
-                .term_histories()
-                .into_iter()
-                .filter(|held| {
-                    held.norm == norm
-                        && held
-                            .channel
-                            .as_deref()
-                            .is_none_or(|scope| scope == channel_id)
-                })
-                .map(|held| held.channel)
-                .collect();
-            for scope in if scopes.is_empty() {
-                vec![Some(channel_id.clone())]
-            } else {
-                scopes
-            } {
-                let row = crate::glossary_dynamic::DynamicEntry {
-                    v: 1,
-                    norm: crate::glossary_dynamic::normalize(&term),
-                    term: term.clone(),
-                    definition: String::new(),
-                    source: None,
-                    model: String::new(),
-                    created: jiff::Timestamp::now().to_string(),
-                    deleted: true,
-                    case_sensitive: false,
-                    channel: scope,
-                    dependencies: Vec::new(),
-                    defined_on: None,
-                    verified_on: None,
-                };
-                let _ = crate::glossary_dynamic::append_row(
-                    &crate::glossary_dynamic::glossary_path(&dir),
-                    &row,
-                    crate::glossary_dynamic::DEFAULT_MAX_BYTES,
-                );
-            }
+        tokio::task::spawn_blocking(move || {
+            crate::glossary_history::retract_term(
+                &crate::glossary_dynamic::glossary_path(&dir),
+                &held_term,
+                &held_channel,
+                &jiff::Timestamp::now().to_string(),
+            )
         })
         .await
-        {
-            tracing::warn!(error = %error, "glossary delete task didn't finish");
-        }
+        .map_err(|error| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "glossary_delete_failed",
+                format!("the glossary delete did not finish: {error}"),
+            )
+        })?
+        .map_err(|error| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "glossary_delete_failed",
+                format!("the glossary store didn't finish the deletion: {error}"),
+            )
+        })?;
     }
     Ok(Json(serde_json::json!({"deleted": true, "term": term})))
 }

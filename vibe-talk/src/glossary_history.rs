@@ -62,8 +62,22 @@
 //! by their deterministic id, as duplicate event lines do. A legacy
 //! tombstone becomes a retraction of everything before it, and so does
 //! an empty row, which the parent filtered out of its live view —
-//! although an undated empty row sorts before everything dated and
-//! retracts nothing that's standing.
+//! although an undated empty row or tombstone sorts before everything
+//! dated, so it clears an undated meaning and retracts nothing dated
+//! that's standing. Changing that order would let an undated deletion
+//! erase dated history nobody can place it against, so the bound stays
+//! named here rather than guessed away.
+//!
+//! Intermediate events keep one date residual beside that one. The
+//! loader clamps a start after the recording back to the recording and
+//! marks it unknown, because those bytes contradict themselves, but an
+//! intermediate build that dated an event from the old ambiguous prompt
+//! left a plausible known start that nothing distinguishes from a
+//! legitimate established date a later build wrote. Renormalizing it
+//! would mean distrusting every known start already in the file, so
+//! that ambiguous-date half stays as the intermediate build claimed
+//! it. A start on an event with no parseable recording can't be clamped
+//! either, for the plainer reason that there's nothing to clamp it to.
 //!
 //! Use is its own record, in its own file, since a definition's dates
 //! and a term's dates aren't the same thing. Daily records the earliest
@@ -487,35 +501,119 @@ pub fn date_ms(value: &str) -> Option<i64> {
 /// earlier stands: a message that already defines the term proves the
 /// meaning stood then whatever the answer claimed, while code history
 /// may honestly put the start before the message that spelled it out.
-/// A verified date never appears here at all, since checking a meaning
-/// today says nothing about when it began.
-fn effective(row: &DynamicEntry, site_ms: Option<i64>) -> (Option<i64>, Option<String>, bool) {
+/// A verified date never starts anything here, since checking a
+/// meaning today says nothing about when it began. It is judged beside
+/// the established date all the same, because an answer that checked a
+/// meaning before it says the meaning began has contradicted itself:
+/// one of the two dates is wrong and nothing says which, so the store
+/// keeps neither rather than serving the later one as a known start.
+/// A site dated after the recording gets the established date's
+/// treatment too. A cached message ahead of this server's clock can't
+/// prove a meaning starts in the future, whatever its timestamp says.
+fn effective(
+    row: &DynamicEntry,
+    site_ms: Option<i64>,
+) -> (Option<i64>, Option<String>, bool, Option<String>) {
     let recorded = instant_ms(&row.created);
-    let established = row
-        .defined_on
-        .as_ref()
-        .and_then(|date| date_ms(date).map(|ms| (ms, date.clone())))
-        .filter(|(ms, _)| recorded.is_none_or(|recorded| *ms <= recorded));
+    let dated = |date: &Option<String>| {
+        date.as_ref()
+            .and_then(|date| date_ms(date).map(|ms| (ms, date.clone())))
+            .filter(|(ms, _)| recorded.is_none_or(|recorded| *ms <= recorded))
+    };
+    let mut established = dated(&row.defined_on);
+    let mut verified = dated(&row.verified_on);
+    if matches!((&established, &verified), (Some((began, _)), Some((checked, _))) if began > checked)
+    {
+        established = None;
+        verified = None;
+    }
+    let site_ms = site_ms.filter(|site| recorded.is_none_or(|recorded| *site <= recorded));
+    let verified = verified.map(|(_, date)| date);
     match (established, site_ms) {
-        (Some((ms, _)), Some(site)) if site < ms => (Some(site), None, true),
-        (Some((ms, date)), _) => (Some(ms), Some(date), true),
-        (None, Some(site)) => (Some(site), None, true),
+        (Some((ms, _)), Some(site)) if site < ms => (Some(site), None, true, verified),
+        (Some((ms, date)), _) => (Some(ms), Some(date), true, verified),
+        (None, Some(site)) => (Some(site), None, true, verified),
         // No date anybody knows: a document with no date in the index,
         // an answer that only verified the meaning, or a row from
         // before answers carried one. The recording instant bounds
         // the interval and says plainly that it isn't a definition
         // date.
-        (None, None) => (recorded, None, false),
+        (None, None) => (recorded, None, false, verified),
     }
 }
 
-/// A verified date the store may keep: one that exists and isn't after
-/// the recording. A future check is the same typo a future start is.
-fn verified(row: &DynamicEntry) -> Option<String> {
-    let recorded = instant_ms(&row.created);
-    row.verified_on
-        .clone()
-        .filter(|date| date_ms(date).is_some_and(|ms| recorded.is_none_or(|at| ms <= at)))
+/// Clamp one stored event's start to its recording. Intermediate
+/// events travel raw through the migration pass, as they should, but a
+/// start after the recording is a contradiction the loader doesn't
+/// have to serve: the recording bounds the interval and the start
+/// stops claiming to be known. A named date after the recording and a
+/// verification after it go with it. Dates that merely look plausible
+/// stay, which is the ambiguous-date residual the module names.
+fn clamp_start(
+    recorded: &str,
+    effective_ms: &mut Option<i64>,
+    effective_date: &mut Option<String>,
+    start_known: &mut bool,
+    verified_on: &mut Option<String>,
+) {
+    let Some(recorded) = instant_ms(recorded) else {
+        return;
+    };
+    if effective_ms.is_some_and(|ms| ms > recorded) {
+        *effective_ms = Some(recorded);
+        *effective_date = None;
+        *start_known = false;
+    }
+    if effective_date
+        .as_deref()
+        .is_some_and(|date| date_ms(date).is_none_or(|ms| ms > recorded))
+    {
+        *effective_date = None;
+    }
+    if verified_on
+        .as_deref()
+        .is_some_and(|date| date_ms(date).is_none_or(|ms| ms > recorded))
+    {
+        *verified_on = None;
+    }
+    // A known start needs an instant behind it, and it can't stand
+    // after the day somebody checked the meaning. The recording bounds
+    // both shapes, unknown, as a fresh filing's contradiction does.
+    let checked_before = *start_known
+        && matches!(
+            (*effective_ms, verified_on.as_deref().and_then(date_ms)),
+            (Some(began), Some(checked)) if checked + 86_400_000 <= began
+        );
+    if effective_ms.is_none() || checked_before {
+        *effective_ms = Some(recorded);
+        *effective_date = None;
+        *start_known = false;
+        if checked_before {
+            *verified_on = None;
+        }
+    }
+}
+
+/// [`clamp_start`] for whichever kind of event carries dates.
+fn clamp_event(mut event: HistoryEvent) -> HistoryEvent {
+    match &mut event {
+        HistoryEvent::Definition(held) => clamp_start(
+            &held.recorded.clone(),
+            &mut held.effective_ms,
+            &mut held.effective_date,
+            &mut held.start_known,
+            &mut held.verified_on,
+        ),
+        HistoryEvent::Proposal(held) => clamp_start(
+            &held.recorded.clone(),
+            &mut held.effective_ms,
+            &mut held.effective_date,
+            &mut held.start_known,
+            &mut held.verified_on,
+        ),
+        HistoryEvent::Decision(_) | HistoryEvent::Retraction(_) => {}
+    }
+    event
 }
 
 impl DefinitionEvent {
@@ -525,7 +623,7 @@ impl DefinitionEvent {
     /// when the site itself was written, where the caller knows it.
     #[must_use]
     pub fn from_row(row: &DynamicEntry, site_ms: Option<i64>, supersedes: Option<String>) -> Self {
-        let (effective_ms, effective_date, start_known) = effective(row, site_ms);
+        let (effective_ms, effective_date, start_known, verified_on) = effective(row, site_ms);
         let mut held = Self {
             id: String::new(),
             term: row.term.clone(),
@@ -539,7 +637,7 @@ impl DefinitionEvent {
             effective_ms,
             effective_date,
             start_known,
-            verified_on: verified(row),
+            verified_on,
             migrated: false,
             supersedes,
             dependencies: row.dependencies.clone(),
@@ -598,7 +696,7 @@ impl ProposalEvent {
         standing: Option<String>,
         requires_person: bool,
     ) -> Self {
-        let (effective_ms, effective_date, start_known) = effective(row, site_ms);
+        let (effective_ms, effective_date, start_known, verified_on) = effective(row, site_ms);
         let mut held = Self {
             id: String::new(),
             term: row.term.clone(),
@@ -611,7 +709,7 @@ impl ProposalEvent {
             effective_ms,
             effective_date,
             start_known,
-            verified_on: verified(row),
+            verified_on,
             supersedes: standing,
             dependencies: row.dependencies.clone(),
             case_sensitive: row.case_sensitive,
@@ -657,15 +755,60 @@ pub fn same_definition(a: &str, b: &str) -> bool {
     fold(a) == fold(b)
 }
 
-/// The event one legacy row migrates into. The id hashes the row as
-/// written, so the same row in the backup and the live file — what a
-/// compaction that couldn't remove the backup left — is one event,
-/// while a row recorded again at another instant is another.
-fn migrated(row: &DynamicEntry) -> HistoryEvent {
-    let id = format!(
+/// A legacy row's identity: the projection of the row the rollback
+/// build at the stack base (`5e53726a7e`) could write. That build's
+/// row hadn't got `dependencies`, `defined_on` or `verified_on`, so its
+/// compaction strips all three from an intermediate row, and an id
+/// hashed over the current struct split exactly there — the stripped
+/// row came back as a second meaning with the same words. These ids
+/// have never shipped, so the projection costs no migration of its
+/// own. A `Link` source stays in it: the rollback build can't parse
+/// such a row at all, so no stripped counterpart ever comes back for
+/// the id to disagree with. Two intermediate rows that differed only
+/// in the stripped fields are one row here, which is all a rollback
+/// could have told apart either.
+fn legacy_id(row: &DynamicEntry) -> String {
+    #[derive(Serialize)]
+    struct RollbackRow<'a> {
+        v: u32,
+        term: &'a str,
+        norm: &'a str,
+        definition: &'a str,
+        source: &'a Option<GlossarySource>,
+        model: &'a str,
+        created: &'a str,
+        deleted: bool,
+        case_sensitive: bool,
+        channel: &'a Option<String>,
+    }
+    format!(
         "legacy-{}",
-        hash(&serde_json::to_string(row).unwrap_or_default())
-    );
+        hash(
+            &serde_json::to_string(&RollbackRow {
+                v: row.v,
+                term: &row.term,
+                norm: &row.norm,
+                definition: &row.definition,
+                source: &row.source,
+                model: &row.model,
+                created: &row.created,
+                deleted: row.deleted,
+                case_sensitive: row.case_sensitive,
+                channel: &row.channel,
+            })
+            .unwrap_or_default()
+        )
+    )
+}
+
+/// The event one legacy row migrates into. The id hashes the
+/// rollback-stable projection ([`legacy_id`]), so the same row in the
+/// backup and the live file — what a compaction that couldn't remove
+/// the backup left — is one event, a row recorded again at another
+/// instant is another, and a rollback compaction that stripped the
+/// fields its build never knew doesn't mint a third.
+fn migrated(row: &DynamicEntry) -> HistoryEvent {
+    let id = legacy_id(row);
     // An empty row retracts too. The parent filtered empty definitions
     // out of its live view, so an empty latest row shielded an earlier
     // meaning there, and reading it as a definition would revive a
@@ -775,17 +918,25 @@ fn classify_line(line: &str) -> StoredLine {
         return StoredLine::Other;
     };
     if value.get("event").is_some() {
-        return serde_json::from_value::<Stored>(value)
-            .map_or(StoredLine::Tagged, |held| StoredLine::Event(held.event));
+        // Bytes travel raw; what they mean gets clamped where they're
+        // read, so an intermediate event dated after its recording
+        // doesn't serve a future known start wherever it stands.
+        return serde_json::from_value::<Stored>(value).map_or(StoredLine::Tagged, |held| {
+            StoredLine::Event(clamp_event(held.event))
+        });
     }
     serde_json::from_value::<DynamicEntry>(value).map_or(StoredLine::Other, StoredLine::Row)
 }
 
-fn parse_events(bytes: &[u8]) -> Vec<HistoryEvent> {
+/// The events one file holds, each beside whether a row derived it.
+/// Provenance is what lets the dedupe keep a migrated copy's fields
+/// where a rollback compaction stripped them from the row that came
+/// back under the same id.
+fn parse_events(bytes: &[u8]) -> Vec<(HistoryEvent, bool)> {
     line_segments(bytes)
         .filter_map(|segment| match classify_bytes(line_text(segment)) {
-            StoredLine::Event(event) => Some(event),
-            StoredLine::Row(row) => Some(migrated(&row)),
+            StoredLine::Event(event) => Some((event, false)),
+            StoredLine::Row(row) => Some((migrated(&row), true)),
             // A line that isn't UTF-8 lands in `Other` with the rest of
             // the garbage, which is the whole point of reading bytes:
             // the torn line costs itself and nothing around it.
@@ -794,8 +945,14 @@ fn parse_events(bytes: &[u8]) -> Vec<HistoryEvent> {
         .collect()
 }
 
-/// Deduped by id, first standing wins, then sorted into recording
-/// order. The sort is stable and reads the full instant rather than
+/// Deduped by id, then sorted into recording order. First standing
+/// wins, with one exception: a stored event replaces a row-derived
+/// event under the same id in place, keeping the row's position. The
+/// rollback-stable id is what makes that case ordinary — a rollback
+/// compaction hands back a stripped row under the migrated copy's id,
+/// and keeping the first reading whole would lose the dependencies
+/// and dates the copy exists to preserve. Two stored events under one
+/// id still keep the first, since nothing says which was real. The sort is stable and reads the full instant rather than
 /// milliseconds: copies keep their original recording instants, so the
 /// sort restores acceptance order after a migration moved a line, and
 /// truncating first would leave ties that aren't really ties to file
@@ -818,17 +975,28 @@ fn parse_events(bytes: &[u8]) -> Vec<HistoryEvent> {
 /// file position migration moved would be worse than saying so. Two
 /// definitions of one term at one instant keep file order, so moving
 /// one of them can still flip which meaning stands.
-fn in_recording_order(events: Vec<HistoryEvent>) -> Vec<HistoryEvent> {
+fn in_recording_order(events: Vec<(HistoryEvent, bool)>) -> Vec<HistoryEvent> {
     let rank = |event: &HistoryEvent| match event {
         HistoryEvent::Definition(_) | HistoryEvent::Proposal(_) => 0,
         HistoryEvent::Decision(_) => 1,
         HistoryEvent::Retraction(_) => 2,
     };
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut out: Vec<HistoryEvent> = events
-        .into_iter()
-        .filter(|event| seen.insert(event.id().to_owned()))
-        .collect();
+    let mut seen: std::collections::BTreeMap<String, (usize, bool)> =
+        std::collections::BTreeMap::new();
+    let mut out: Vec<HistoryEvent> = Vec::new();
+    for (event, row_derived) in events {
+        match seen.get(event.id()) {
+            None => {
+                seen.insert(event.id().to_owned(), (out.len(), row_derived));
+                out.push(event);
+            }
+            Some(&(at, true)) if !row_derived => {
+                seen.insert(event.id().to_owned(), (at, false));
+                out[at] = event;
+            }
+            Some(_) => {}
+        }
+    }
     out.sort_by_key(|event| {
         (
             event.recorded().parse::<jiff::Timestamp>().ok(),
@@ -1080,9 +1248,11 @@ fn append_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// server still running beside this one appends rows to the live legacy
 /// file without ever seeing the lock, so a rewrite built from the
 /// pass's earlier read would rename that append away; where the bytes
-/// moved, this skips the rewrite instead. Skipping loses nothing,
+/// moved, this skips the rewrite instead. Skipping loses no history,
 /// because the copies already stand synced in the events file and the
-/// next pass rereads the store whole and tries again. What stays is the
+/// next pass rereads the store whole and tries again, but it leaves
+/// tagged lines exactly where a rollback misreads them, so the pass
+/// above reports it as an unfinished migration rather than success. What stays is the
 /// gap between the check and the rename itself, which no sequence of
 /// filesystem calls closes against a writer that takes no lock, and the
 /// assumption behind it: a deploy here stops the old server before
@@ -1098,7 +1268,11 @@ fn append_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// opens still holding the tagged lines. A hard link has no such cheap
 /// answer — the rename leaves the other name holding the old bytes —
 /// and a store directory where somebody hard-linked the glossary to
-/// somewhere else keeps that copy until they remove it.
+/// somewhere else keeps that copy until they remove it. Ownership and
+/// ACLs don't travel either: a state directory one user owns is the
+/// case this serves, and a store shared more cleverly than that keeps
+/// its mode and loses the rest on the one rewrite that moves events
+/// out.
 fn rewrite_file(path: &Path, bytes: &[u8], expected: &[u8]) -> std::io::Result<bool> {
     static ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let target = if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
@@ -1156,11 +1330,14 @@ fn rewrite_file(path: &Path, bytes: &[u8], expected: &[u8]) -> std::io::Result<b
 ///
 /// The id check reads the events file alone, and that qualifier is the
 /// whole pass: "stands anywhere" would find each row in the file it was
-/// read from and copy nothing. A compaction-rewritten latest row parses
-/// to the same row and therefore the same `legacy-` id as the original,
-/// so a rollback's compaction doesn't split an id either, and legacy
-/// rows never carry `verified_on`, since no build that writes the field
-/// writes rows there.
+/// read from and copy nothing. A compaction-rewritten latest row comes
+/// back stripped of the fields the rollback build never knew —
+/// intermediate builds did write `dependencies` and `defined_on` into
+/// rows, which an earlier version of this comment denied — but the id
+/// hashes only the rollback-stable projection ([`legacy_id`]), so the
+/// stripped row keeps the copy's id and the pass copies nothing twice.
+/// The loader then prefers the stored copy over the row-derived
+/// reading, or the strip would still win the view.
 ///
 /// Ordering does the crash safety. Every missing line goes to the events
 /// file in one open and one write, synced with its directory, and only
@@ -1184,16 +1361,44 @@ fn rewrite_file(path: &Path, bytes: &[u8], expected: &[u8]) -> std::io::Result<b
 /// the file that read first, and only a person who knows which event was
 /// real can settle it; the bytes for that repair are what the pass owes.
 fn migrate_locked(path: &Path) -> std::io::Result<Normalized> {
+    migrate_locked_with(path, &mut || {})
+}
+
+/// [`migrate_locked`], with a seam between the synced copies and the
+/// legacy rewrites. Production passes nothing; the seam exists so a
+/// test can move the legacy bytes at exactly the moment a row-only
+/// writer the lock can't reach would, instead of racing a thread and
+/// hoping the schedule cooperates.
+fn migrate_locked_with(
+    path: &Path,
+    before_rewrite: &mut dyn FnMut(),
+) -> std::io::Result<Normalized> {
     let events_file = events_beside(path);
     let stored = read_store_lines(&events_file)?;
+    if stored.is_some() {
+        // An idle normalized store doesn't keep loose permissions
+        // until its next append. The pass is the one visit that
+        // startup guarantees, so it tightens the events file it found
+        // even where there's nothing to copy into it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&events_file, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
     let mut in_events: BTreeSet<String> = BTreeSet::new();
     // The events themselves by id, not the ids alone: deduping a tagged
     // line by id before deleting it would drop a conflicting event a
     // hand-restored store filed under an id the events file already held.
     let mut held_events: std::collections::BTreeMap<String, Vec<HistoryEvent>> =
         std::collections::BTreeMap::new();
+    // Raw bytes of every tagged line, parseable or not. Serde has
+    // already dropped the fields this build doesn't know from a parsed
+    // event, so comparing parsed events alone would call an enriched
+    // line a duplicate of the plain one and let the rewrite delete the
+    // only copy of whatever a later build added.
     let mut raw_tagged: BTreeSet<Vec<u8>> = BTreeSet::new();
-    let mut standing: Vec<HistoryEvent> = Vec::new();
+    let mut standing: Vec<(HistoryEvent, bool)> = Vec::new();
     let mut unterminated = false;
     if let Some(lines) = &stored {
         unterminated = lines
@@ -1203,11 +1408,12 @@ fn migrate_locked(path: &Path) -> std::io::Result<Normalized> {
             match &one.line {
                 StoredLine::Event(event) => {
                     in_events.insert(event.id().to_owned());
+                    raw_tagged.insert(one.text().to_vec());
                     held_events
                         .entry(event.id().to_owned())
                         .or_default()
                         .push(event.clone());
-                    standing.push(event.clone());
+                    standing.push((event.clone(), false));
                 }
                 // A row somebody left in the events file still counts as
                 // standing there, or the pass would copy it again as an
@@ -1215,7 +1421,7 @@ fn migrate_locked(path: &Path) -> std::io::Result<Normalized> {
                 StoredLine::Row(row) => {
                     let event = migrated(row);
                     in_events.insert(event.id().to_owned());
-                    standing.push(event);
+                    standing.push((event, true));
                 }
                 StoredLine::Tagged => {
                     raw_tagged.insert(one.text().to_vec());
@@ -1233,8 +1439,8 @@ fn migrate_locked(path: &Path) -> std::io::Result<Normalized> {
     for candidate in &legacy {
         read.push(read_store_lines(candidate)?);
     }
-    let mut rows: Vec<HistoryEvent> = Vec::new();
-    let mut moved: Vec<HistoryEvent> = Vec::new();
+    let mut rows: Vec<(HistoryEvent, bool)> = Vec::new();
+    let mut moved: Vec<(HistoryEvent, bool)> = Vec::new();
     let mut copies: Vec<Vec<u8>> = Vec::new();
     for lines in read.iter().flatten() {
         for one in lines {
@@ -1251,22 +1457,31 @@ fn migrate_locked(path: &Path) -> std::io::Result<Normalized> {
                             .into_bytes(),
                         );
                     }
-                    rows.push(event);
+                    rows.push((event, true));
                 }
                 // Tagged lines travel raw, parseable or not. Reserializing
                 // one would drop fields this build doesn't know, and the
                 // bytes are the only copy of whatever a later build wrote.
                 StoredLine::Event(event) => {
+                    // The bytes decide whether a copy travels, as they
+                    // do for a line this build can't parse; the parsed
+                    // event only decides what joins the store this pass
+                    // hands back. A line that differs from the standing
+                    // one solely in fields serde dropped therefore
+                    // travels too, and the loader still serves one
+                    // event under the id.
+                    if raw_tagged.insert(one.text().to_vec()) {
+                        copies.push(one.text().to_vec());
+                    }
                     let known = held_events.entry(event.id().to_owned()).or_default();
                     if !known.contains(event) {
-                        copies.push(one.text().to_vec());
                         known.push(event.clone());
                         // Only the first event under an id joins the store
                         // this pass hands back, as the loader dedupes; a
                         // conflicting copy stands in the file for a person
                         // to settle, as above.
                         if in_events.insert(event.id().to_owned()) {
-                            moved.push(event.clone());
+                            moved.push((event.clone(), false));
                         }
                     }
                 }
@@ -1309,11 +1524,13 @@ fn migrate_locked(path: &Path) -> std::io::Result<Normalized> {
         std::fs::File::open(&events_file)?.sync_all()?;
         sync_dir(&events_file)?;
     }
+    before_rewrite();
     // Only now, and only a file that held tagged lines. A legacy file of
     // rows alone isn't rewritten at all, so a rollback finds its own
     // rows in the bytes it left them in. A file whose bytes moved since
     // the pass read it keeps its tagged lines for the next pass, since
     // the writer that moved them is one the lock couldn't reach.
+    let mut pending: Vec<String> = Vec::new();
     for (candidate, lines) in legacy.iter().zip(&read) {
         let Some(lines) = lines else { continue };
         if !lines
@@ -1333,7 +1550,31 @@ fn migrate_locked(path: &Path) -> std::io::Result<Normalized> {
             .collect();
         if rewrite_file(candidate, &kept, &expected)? {
             migration.rewritten += 1;
+        } else {
+            pending.push(candidate.display().to_string());
         }
+    }
+    if !pending.is_empty() {
+        // A skipped rewrite isn't a successful migration with a smaller
+        // count. The copies stand synced, but tagged lines still stand
+        // in a file an older build opens, which is the state this pass
+        // exists to prevent — startup used to log that interleaved
+        // events had moved out while a rejected proposal was still
+        // there for a rollback to serve and compact into a clean row.
+        // An error is the words every caller already has: startup warns
+        // and serves, an append refuses the way it refuses a failed
+        // pass, and the operator's `migrate` says the store isn't
+        // normalized yet. The next pass rereads the store whole, the
+        // appended row included, and tries again.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!(
+                "the glossary migration is still pending: {} changed while the pass was \
+                 running, so tagged lines still stand where an older build can misread \
+                 them; the copies are synced in the events file, and the next pass retries",
+                pending.join(", ")
+            ),
+        ));
     }
 
     // The order a fresh load now reads: the rows where they stand, the
@@ -1367,9 +1608,11 @@ fn migrate_locked(path: &Path) -> std::io::Result<Normalized> {
 ///
 /// # Errors
 ///
-/// [`std::io::Error`] when the store can't be read, locked or written.
-/// The caller decides what that costs: startup warns and serves, since
-/// the glossary shouldn't take chat down and every later append retries.
+/// [`std::io::Error`] when the store can't be read, locked or written,
+/// or when a legacy file changed during the pass and its rewrite is
+/// still pending. The caller decides what that costs: startup warns
+/// and serves, since the glossary shouldn't take chat down and every
+/// later append retries.
 pub fn ensure_migrated(state_dir: &Path) -> std::io::Result<Migration> {
     let path = crate::glossary_dynamic::glossary_path(state_dir);
     if !crate::glossary_dynamic::glossary_dir(state_dir).exists() {
@@ -1384,7 +1627,7 @@ pub fn ensure_migrated(state_dir: &Path) -> std::io::Result<Migration> {
 fn append_locked(
     path: &Path,
     event: &HistoryEvent,
-    normalized: &Normalized,
+    normalized: &mut Normalized,
 ) -> std::io::Result<bool> {
     if normalized.events.iter().any(|held| held.id() == event.id()) {
         return Ok(false);
@@ -1405,6 +1648,11 @@ fn append_locked(
     // One synced write for the line and its newline, so a crash can't
     // leave the two apart and a decision that reported success stands.
     append_synced(&events_beside(path), &bytes)?;
+    // A second append under the same lock — Delete's other scope, say —
+    // shouldn't owe a torn tail another newline or miss the id this one
+    // just wrote.
+    normalized.unterminated = false;
+    normalized.events.push(event.clone());
     Ok(true)
 }
 
@@ -1434,9 +1682,101 @@ fn append_locked(
 /// whose legacy history still stands only where a rollback can eat it,
 /// and the next append retries the pass whole.
 pub fn append_event(path: &Path, event: &HistoryEvent) -> std::io::Result<bool> {
+    append_event_with(path, event, &mut || {})
+}
+
+/// [`append_event`] with the migration seam, for the fixture that moves
+/// the legacy bytes during the pass ahead of the append.
+fn append_event_with(
+    path: &Path,
+    event: &HistoryEvent,
+    before_rewrite: &mut dyn FnMut(),
+) -> std::io::Result<bool> {
     let _lock = lock_store(path)?;
-    let normalized = migrate_locked(path)?;
-    append_locked(path, event, &normalized)
+    let mut normalized = migrate_locked_with(path, before_rewrite)?;
+    append_locked(path, event, &mut normalized)
+}
+
+/// File one event judged against the standing meaning, with the lock
+/// held over the migration, the standing read and the append together,
+/// as [`decide`] already did. Reading the standing id first and locking
+/// afterwards left a proposal judged against a meaning that had already
+/// moved, which the decision then refused for a race the lock exists
+/// to close; `make` receives the standing id this lock actually saw.
+pub(crate) fn append_judged(
+    path: &Path,
+    channel: Option<&str>,
+    norm: &str,
+    make: impl FnOnce(Option<String>) -> HistoryEvent,
+) -> std::io::Result<bool> {
+    let _lock = lock_store(path)?;
+    let mut normalized = migrate_locked(path)?;
+    let history = History {
+        events: normalized.events.clone(),
+        uses: Vec::new(),
+    };
+    let event = make(history.standing_id(channel, norm));
+    append_locked(path, &event, &mut normalized)
+}
+
+/// Delete one term in every scope this channel reads, under one lock:
+/// the migration, the scope collection and each retraction together.
+/// Collecting the scopes outside the lock left a scoped meaning
+/// standing because Delete never saw the scope another process filed
+/// between its read and its appends. The scope rule itself doesn't
+/// change here — the channel's own scope beside the legacy one, or the
+/// channel alone where nothing stands — since whether a reader may
+/// retract a legacy meaning every channel reads is a product call,
+/// not a locking one. Returns how many scopes were retracted.
+///
+/// # Errors
+///
+/// [`std::io::Error`] when the migration pass couldn't finish or a
+/// retraction couldn't be written. A caller that answers success
+/// anyway would be claiming a deletion the store refused.
+pub(crate) fn retract_term(
+    path: &Path,
+    term: &str,
+    channel: &str,
+    recorded: &str,
+) -> std::io::Result<usize> {
+    let _lock = lock_store(path)?;
+    let mut normalized = migrate_locked(path)?;
+    let norm = normalize(term);
+    let history = History {
+        events: normalized.events.clone(),
+        uses: Vec::new(),
+    };
+    // Every scope holding meanings or proposals, so Delete doesn't
+    // leave a pending proposal to revive the term later.
+    let scopes: Vec<_> = history
+        .term_histories()
+        .into_iter()
+        .filter(|held| {
+            held.norm == norm && held.channel.as_deref().is_none_or(|scope| scope == channel)
+        })
+        .map(|held| held.channel)
+        .collect();
+    let scopes = if scopes.is_empty() {
+        vec![Some(channel.to_owned())]
+    } else {
+        scopes
+    };
+    let count = scopes.len();
+    for scope in scopes {
+        let mut event = RetractionEvent {
+            id: String::new(),
+            term: term.to_owned(),
+            norm: norm.clone(),
+            channel: scope,
+            author: String::new(),
+            recorded: recorded.to_owned(),
+            migrated: false,
+        };
+        event.id = retraction_id(&event);
+        append_locked(path, &HistoryEvent::Retraction(event), &mut normalized)?;
+    }
+    Ok(count)
 }
 
 /// Append a filed definition and answer with the event.
@@ -2081,7 +2421,7 @@ impl History {
 fn accepted(proposal: &ProposalEvent, decision: &DecisionEvent) -> Option<DefinitionEvent> {
     let definition = proposal.definition.clone()?;
     let site = proposal.site.clone()?;
-    Some(DefinitionEvent {
+    let mut held = DefinitionEvent {
         id: format!("def-{}", hash(&format!("{}\n{}", proposal.id, decision.id))),
         term: proposal.term.clone(),
         norm: proposal.norm.clone(),
@@ -2099,7 +2439,18 @@ fn accepted(proposal: &ProposalEvent, decision: &DecisionEvent) -> Option<Defini
         supersedes: proposal.supersedes.clone(),
         dependencies: proposal.dependencies.clone(),
         case_sensitive: proposal.case_sensitive,
-    })
+    };
+    // The loader clamped the proposal to its own recording, and a
+    // decision recorded before that — a restored store, say — would
+    // otherwise revive a start after this definition's recording.
+    clamp_start(
+        &held.recorded.clone(),
+        &mut held.effective_ms,
+        &mut held.effective_date,
+        &mut held.start_known,
+        &mut held.verified_on,
+    );
+    Some(held)
 }
 
 /// Decide one pending proposal and record the decision with its
@@ -2164,7 +2515,7 @@ fn decide_with(
     // all: no check here reads one.
     let path = crate::glossary_dynamic::glossary_path(state_dir);
     let _lock = lock_store(&path).map_err(|error| format!("locking the store failed: {error}"))?;
-    let normalized =
+    let mut normalized =
         migrate_locked(&path).map_err(|error| format!("migrating the store failed: {error}"))?;
     let history = History {
         events: normalized.events.clone(),
@@ -2220,7 +2571,7 @@ fn decide_with(
     append_locked(
         &path,
         &HistoryEvent::Decision(decision.clone()),
-        &normalized,
+        &mut normalized,
     )
     .map_err(|error| format!("writing the decision failed: {error}"))?;
     Ok(decision)
@@ -2515,6 +2866,17 @@ pub fn run_history_cli(args: Vec<String>) -> anyhow::Result<String> {
             let [state] = positional.as_slice() else {
                 anyhow::bail!("glossary-history migrate takes one state directory");
             };
+            // Startup may leave a state directory with no glossary
+            // alone, but an operator who named one by hand is owed the
+            // difference between a typo and a normalized store.
+            let glossary = crate::glossary_dynamic::glossary_dir(Path::new(state));
+            if !glossary.is_dir() {
+                anyhow::bail!(
+                    "glossary-history migrate: {} isn't a glossary directory, so there's \
+                     no store there to normalize",
+                    glossary.display()
+                );
+            }
             let done = ensure_migrated(Path::new(state))?;
             Ok(format!(
                 "copied {} lines into the events file and rewrote {} legacy files\n",
@@ -2573,18 +2935,67 @@ mod tests {
         )
     }
 
-    /// The parent build's reader, verbatim: every line as a row, backup
-    /// first, lines that don't parse skipped. Serde ignores the fields a
-    /// row hasn't got, so a tagged event standing in one of these files
-    /// comes back here as a row, which is the whole hazard.
-    fn parent_rows(path: &Path) -> Vec<DynamicEntry> {
+    /// The rollback build's source, its shape verbatim from
+    /// `5e53726a7e:vibe-talk/src/glossary_dynamic.rs`: a message or a
+    /// document, and no `Link`, so a link-sourced row doesn't parse for
+    /// that build at all.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum ParentSource {
+        Message {
+            channel: String,
+            message: String,
+            href: String,
+            label: String,
+        },
+        Document {
+            key: String,
+            heading: Option<String>,
+            href: String,
+            label: String,
+        },
+    }
+
+    /// The rollback build's row, its shape and defaults verbatim from
+    /// `5e53726a7e`. It hasn't got `dependencies`, `defined_on` or
+    /// `verified_on`, and modelling the shape rather than only the
+    /// algorithm is the point: running the old compaction over the
+    /// current struct couldn't see it stripping fields it never knew,
+    /// which is exactly where a migrated id split.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct ParentEntry {
+        v: u32,
+        term: String,
+        norm: String,
+        #[serde(default)]
+        definition: String,
+        #[serde(default)]
+        source: Option<ParentSource>,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        created: String,
+        #[serde(default)]
+        deleted: bool,
+        #[serde(default)]
+        case_sensitive: bool,
+        #[serde(default)]
+        channel: Option<String>,
+    }
+
+    /// The parent build's reader, verbatim over its own row shape: every
+    /// line as a row, backup first, lines that don't parse skipped.
+    /// Serde ignores the fields a row hasn't got, so a tagged event
+    /// standing in one of these files comes back here as a row, which is
+    /// the whole hazard.
+    fn parent_rows(path: &Path) -> Vec<ParentEntry> {
         [path.with_file_name(GLOSSARY_BACKUP), path.to_path_buf()]
             .iter()
             .flat_map(|candidate| {
                 std::fs::read_to_string(candidate)
                     .unwrap_or_default()
                     .lines()
-                    .filter_map(|line| serde_json::from_str::<DynamicEntry>(line).ok())
+                    .filter_map(|line| serde_json::from_str::<ParentEntry>(line).ok())
                     .collect::<Vec<_>>()
             })
             .collect()
@@ -2594,12 +3005,15 @@ mod tests {
     /// the latest row per channel and term from both files plus the new
     /// one, tombstones included, written over the live file with the
     /// backup removed. `learned` is what the rollback learned while it
-    /// was back.
+    /// was back, read back through the parent shape first because that
+    /// build couldn't have written a field or a source it hadn't got.
     fn parent_compaction(path: &Path, learned: DynamicEntry) {
+        let learned: ParentEntry = serde_json::from_value(serde_json::to_value(&learned).unwrap())
+            .expect("a row the rollback build could write");
         let mut rows = parent_rows(path);
         rows.push(learned);
         let mut order: Vec<(Option<String>, String)> = Vec::new();
-        let mut latest: std::collections::HashMap<(Option<String>, String), DynamicEntry> =
+        let mut latest: std::collections::HashMap<(Option<String>, String), ParentEntry> =
             std::collections::HashMap::new();
         for one in rows {
             let key = (one.channel.clone(), one.norm.clone());
@@ -2610,7 +3024,7 @@ mod tests {
         }
         let mut text = String::new();
         for key in &order {
-            text.push_str(&row_line(&latest[key]));
+            text.push_str(&serde_json::to_string(&latest[key]).unwrap());
             text.push('\n');
         }
         std::fs::write(path, text).unwrap();
@@ -3478,6 +3892,39 @@ mod tests {
             DefinitionEvent::from_row(&held, None, None).verified_on,
             None
         );
+
+        // A site dated ahead of the recording can't start a known
+        // interval either: a cached message in front of this server's
+        // clock used to pass through unchecked while the established
+        // date beside it was filtered.
+        held.defined_on = None;
+        held.verified_on = None;
+        let event = DefinitionEvent::from_row(&held, Some(ms("2030-01-01T00:00:00Z")), None);
+        assert!(!event.start_known, "{event:?}");
+        assert_eq!(event.effective_ms, Some(ms("2026-03-20T12:00:00Z")));
+        let proposal =
+            ProposalEvent::coding_agent(&held, Some(ms("2030-01-01T00:00:00Z")), None, false);
+        assert!(!proposal.start_known, "{proposal:?}");
+
+        // Checked before it began: one date is wrong and nothing says
+        // which, so the store keeps neither. A site that can be believed
+        // still bounds the meaning on its own.
+        held.defined_on = Some("2026-03-15".to_owned());
+        held.verified_on = Some("2026-01-01".to_owned());
+        let event = DefinitionEvent::from_row(&held, None, None);
+        assert!(!event.start_known, "{event:?}");
+        assert_eq!(event.effective_date, None);
+        assert_eq!(event.verified_on, None);
+        assert_eq!(event.effective_ms, Some(ms("2026-03-20T12:00:00Z")));
+        let event = DefinitionEvent::from_row(&held, Some(ms("2026-03-18T09:00:00Z")), None);
+        assert!(event.start_known);
+        assert_eq!(event.effective_ms, Some(ms("2026-03-18T09:00:00Z")));
+        assert_eq!(event.verified_on, None);
+        // The same day both ways isn't a contradiction.
+        held.verified_on = Some("2026-03-15".to_owned());
+        let event = DefinitionEvent::from_row(&held, None, None);
+        assert_eq!(event.effective_date.as_deref(), Some("2026-03-15"));
+        assert_eq!(event.verified_on.as_deref(), Some("2026-03-15"));
     }
 
     /// The shape the rollback fixture above couldn't see, because its
@@ -4509,6 +4956,609 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(events_path(dir.path())).unwrap(),
             stored
+        );
+    }
+
+    /// One stored line for an event, as an intermediate build wrote it.
+    fn event_line(event: &HistoryEvent) -> String {
+        serde_json::to_string(&Stored {
+            v: 2,
+            event: event.clone(),
+        })
+        .unwrap()
+    }
+
+    /// A row-only writer the lock can't reach appends during the pass.
+    /// The rewrite rightly skips the file whose bytes moved, and the
+    /// pass has to say the migration is still pending: reporting the
+    /// copies as success let startup log that interleaved events had
+    /// moved out while the rejected proposal still stood where a
+    /// rollback would serve it, and it let the append behind the pass
+    /// write into exactly the store the pass exists to prevent.
+    #[test]
+    fn a_skipped_rewrite_is_pending_and_the_append_refuses() {
+        let dir = crate::testing::TempDir::new("history-skipped-rewrite");
+        let path = glossary_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let gate = row("gate", "the validation runner", "2026-01-02T00:00:00Z", "6");
+        let proposal = ProposalEvent::coding_agent(
+            &row(
+                "moonbase",
+                "REJECTED intermediate",
+                "2026-02-01T00:00:00Z",
+                "20",
+            ),
+            Some(ms("2026-01-25T09:00:00Z")),
+            None,
+            false,
+        );
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                row_line(&gate),
+                event_line(&HistoryEvent::Proposal(proposal))
+            ),
+        )
+        .unwrap();
+        let fresh = HistoryEvent::Definition(DefinitionEvent::from_row(
+            &row("harbor", "the queue", "2026-03-01T00:00:00Z", "30"),
+            None,
+            None,
+        ));
+        let legacy = path.clone();
+        let mut during = move || {
+            // The old server, still running beside this one: it takes no
+            // lock it knows about and appends its row between the pass's
+            // read and its rename.
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&legacy)
+                .unwrap();
+            writeln!(
+                file,
+                "{}",
+                row_line(&row(
+                    "zephyr",
+                    "learned mid-pass",
+                    "2026-02-15T00:00:00Z",
+                    "25"
+                ))
+            )
+            .unwrap();
+        };
+        let error = append_event_with(&path, &fresh, &mut during)
+            .expect_err("a skipped rewrite reported success");
+        assert!(error.to_string().contains("still pending"), "{error}");
+        // Nothing was lost and nothing extra landed: the copies stand
+        // synced, the tagged line is still where the error says it is,
+        // and the append didn't write behind a failed pass.
+        let events = std::fs::read_to_string(events_path(dir.path())).unwrap();
+        assert!(events.contains("REJECTED intermediate"), "{events}");
+        assert!(!events.contains("the queue"), "{events}");
+        assert!(
+            parent_rows(&path)
+                .iter()
+                .any(|one| one.definition == "REJECTED intermediate"),
+            "the premise: a rollback still misreads the proposal here"
+        );
+
+        // The next pass rereads the store whole, the mid-pass row
+        // included, and finishes the job.
+        let done = ensure_migrated(dir.path()).unwrap();
+        assert_eq!(done.rewritten, 1, "{done:?}");
+        assert_eq!(
+            parent_rows(&path)
+                .iter()
+                .map(|one| one.definition.as_str())
+                .collect::<Vec<_>>(),
+            ["the validation runner", "learned mid-pass"]
+        );
+        assert!(append_event(&path, &fresh).unwrap());
+        assert!(
+            load_history(dir.path())
+                .for_channel("c1")
+                .iter()
+                .any(|term| term.norm == "harbor"),
+            "the retrying append lands once the store is normalized"
+        );
+    }
+
+    /// The fidelity the old fixture hadn't got. Intermediate builds
+    /// wrote coding-agent answers as rows carrying `dependencies` and
+    /// `defined_on`, and the rollback build knows neither field, so its
+    /// compaction strips them. Hashing the current struct split the
+    /// migrated id exactly there and the stripped row came back as a
+    /// phantom earlier meaning with the same words; running the old
+    /// compaction over the current struct is why nobody saw it.
+    #[test]
+    fn a_rollback_compaction_stripping_an_intermediate_row_keeps_one_meaning() {
+        let dir = crate::testing::TempDir::new("history-stripped-row");
+        let path = glossary_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut moonbase = row(
+            "moonbase",
+            "the nightly sweep",
+            "2026-01-12T00:00:00Z",
+            "10",
+        );
+        moonbase.dependencies = vec!["gate".to_owned()];
+        moonbase.defined_on = Some("2026-01-10".to_owned());
+        // A link-sourced intermediate row beside it: the rollback build
+        // can't parse that one at all, so its compaction drops the row
+        // and only the migrated copy is left holding the term.
+        let mut zephyr = row("zephyr", "the runner cache", "2026-01-13T00:00:00Z", "11");
+        zephyr.source = Some(GlossarySource::Link {
+            href: "https://example.test/zephyr".to_owned(),
+            label: "definition site".to_owned(),
+        });
+        zephyr.dependencies = vec!["moonbase".to_owned()];
+        std::fs::write(
+            &path,
+            format!("{}\n{}\n", row_line(&moonbase), row_line(&zephyr)),
+        )
+        .unwrap();
+        // The premise, in the rollback build's own shape: it reads the
+        // first row without the fields it hasn't got and can't read the
+        // second at all.
+        let held = parent_rows(&path);
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(held[0].definition, "the nightly sweep");
+
+        ensure_migrated(dir.path()).unwrap();
+        let copied = load_history(dir.path()).for_channel("c1");
+        let id = copied
+            .iter()
+            .find(|term| term.norm == "moonbase")
+            .unwrap()
+            .current()
+            .unwrap()
+            .event
+            .id
+            .clone();
+        // A rollback learns an unrelated term past its cap, so its
+        // compaction rewrites moonbase stripped and drops zephyr.
+        parent_compaction(
+            &path,
+            row(
+                "gate",
+                "the validation runner",
+                "2026-04-01T00:00:00Z",
+                "50",
+            ),
+        );
+        let legacy = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !legacy.contains("dependencies") && !legacy.contains("defined_on"),
+            "the premise: the compaction stripped the row: {legacy}"
+        );
+        assert!(!legacy.contains("zephyr"), "{legacy}");
+
+        let done = ensure_migrated(dir.path()).unwrap();
+        assert_eq!(
+            done.copied, 1,
+            "only the rollback's own row is new: {done:?}"
+        );
+        let terms = load_history(dir.path()).for_channel("c1");
+        let moonbase = terms.iter().find(|term| term.norm == "moonbase").unwrap();
+        assert_eq!(
+            definitions(moonbase),
+            ["the nightly sweep"],
+            "the stripped row came back as a second meaning"
+        );
+        let event = &moonbase.current().unwrap().event;
+        assert_eq!(event.id, id);
+        // The copy wins the view, not just the id: keeping the first
+        // reading whole would have served the stripped row, because the
+        // legacy files read before the events file.
+        assert_eq!(event.dependencies, ["gate"]);
+        assert_eq!(event.verified_on.as_deref(), Some("2026-01-10"));
+        assert!(
+            !event.start_known,
+            "the ambiguous date stays a verification"
+        );
+        let zephyr = terms.iter().find(|term| term.norm == "zephyr").unwrap();
+        assert_eq!(definitions(zephyr), ["the runner cache"]);
+
+        // Another compaction and pass don't mint another copy either.
+        parent_compaction(
+            &path,
+            row("harbor", "the queue", "2026-05-01T00:00:00Z", "60"),
+        );
+        assert_eq!(ensure_migrated(dir.path()).unwrap().copied, 1);
+        let terms = load_history(dir.path()).for_channel("c1");
+        assert_eq!(
+            definitions(terms.iter().find(|term| term.norm == "moonbase").unwrap()),
+            ["the nightly sweep"]
+        );
+    }
+
+    /// Intermediate events travel raw, but the loader doesn't have to
+    /// serve a start after the recording. A plausible known start stays
+    /// exactly as claimed, which is the residual the module names: the
+    /// bytes can't tell the old ambiguous prompt from a legitimate
+    /// established date.
+    #[test]
+    fn an_intermediate_event_dated_in_the_future_loses_its_known_start() {
+        let dir = crate::testing::TempDir::new("history-bogus-dates");
+        let path = glossary_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut future = DefinitionEvent::from_row(
+            &row(
+                "moonbase",
+                "the nightly sweep",
+                "2026-01-12T00:00:00Z",
+                "10",
+            ),
+            None,
+            None,
+        );
+        future.effective_ms = Some(ms("2030-01-01T00:00:00Z"));
+        future.effective_date = Some("2030-01-01".to_owned());
+        future.start_known = true;
+        future.verified_on = Some("2030-01-02".to_owned());
+        let mut proposal = ProposalEvent::coding_agent(
+            &row("gate", "the runner queue", "2026-02-01T00:00:00Z", "20"),
+            None,
+            None,
+            false,
+        );
+        proposal.effective_ms = Some(ms("2030-01-01T00:00:00Z"));
+        proposal.effective_date = Some("2030-01-01".to_owned());
+        proposal.start_known = true;
+        let mut plausible = DefinitionEvent::from_row(
+            &row("harbor", "the queue", "2026-03-01T00:00:00Z", "30"),
+            None,
+            None,
+        );
+        plausible.effective_ms = date_ms("2026-02-15");
+        plausible.effective_date = Some("2026-02-15".to_owned());
+        plausible.start_known = true;
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}\n",
+                event_line(&HistoryEvent::Definition(future)),
+                event_line(&HistoryEvent::Proposal(proposal)),
+                event_line(&HistoryEvent::Definition(plausible))
+            ),
+        )
+        .unwrap();
+        ensure_migrated(dir.path()).unwrap();
+        // The bytes travelled raw, contradiction and all; what they mean
+        // gets clamped where they're read.
+        assert!(std::fs::read_to_string(events_path(dir.path()))
+            .unwrap()
+            .contains("2030-01-01"));
+        let terms = load_history(dir.path()).for_channel("c1");
+        let moonbase = terms.iter().find(|term| term.norm == "moonbase").unwrap();
+        let meaning = moonbase.current().unwrap();
+        assert_eq!(meaning.from_ms, Some(ms("2026-01-12T00:00:00Z")));
+        assert!(!meaning.start_known);
+        assert_eq!(meaning.from_date, None);
+        assert_eq!(meaning.event.verified_on, None);
+        let gate = terms.iter().find(|term| term.norm == "gate").unwrap();
+        assert!(!gate.proposals[0].start_known);
+        assert_eq!(
+            gate.proposals[0].effective_ms,
+            Some(ms("2026-02-01T00:00:00Z"))
+        );
+        let harbor = terms.iter().find(|term| term.norm == "harbor").unwrap();
+        assert!(harbor.current().unwrap().start_known);
+        assert_eq!(
+            harbor.current().unwrap().from_date.as_deref(),
+            Some("2026-02-15"),
+            "a plausible date stays claimed; nothing distinguishes it"
+        );
+        // The other contradictions a stored line can carry: a known
+        // start with no instant, and one after the day somebody checked
+        // the meaning.
+        let mut held = DefinitionEvent::from_row(
+            &row("zephyr", "the cache", "2026-03-20T12:00:00Z", "40"),
+            None,
+            None,
+        );
+        held.effective_ms = None;
+        held.effective_date = Some("2030-01-01".to_owned());
+        held.start_known = true;
+        let HistoryEvent::Definition(clamped) = clamp_event(HistoryEvent::Definition(held.clone()))
+        else {
+            unreachable!()
+        };
+        assert!(!clamped.start_known);
+        assert_eq!(clamped.effective_ms, Some(ms("2026-03-20T12:00:00Z")));
+        held.effective_ms = date_ms("2026-03-15");
+        held.effective_date = Some("2026-03-15".to_owned());
+        held.verified_on = Some("2026-01-01".to_owned());
+        let HistoryEvent::Definition(clamped) = clamp_event(HistoryEvent::Definition(held)) else {
+            unreachable!()
+        };
+        assert!(!clamped.start_known);
+        assert_eq!(clamped.verified_on, None);
+    }
+
+    /// Tagged lines travel raw precisely so fields this build doesn't
+    /// know survive, and the dedupe has to read the same bytes. Comparing
+    /// parsed events alone called an enriched line a duplicate of the
+    /// plain one — serde had dropped the future field from both sides —
+    /// and the rewrite then deleted its only copy.
+    #[test]
+    fn an_enriched_line_isnt_a_duplicate_of_the_plain_one() {
+        let dir = crate::testing::TempDir::new("history-unknown-fields");
+        let path = glossary_path(dir.path());
+        append_definition(
+            &path,
+            &row(
+                "moonbase",
+                "the nightly sweep",
+                "2026-01-12T00:00:00Z",
+                "10",
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        let plain = std::fs::read_to_string(events_path(dir.path())).unwrap();
+        let enriched = format!(
+            "{},\"future_field\":{{\"kept\":true}}}}\n",
+            plain.trim_end().strip_suffix('}').unwrap()
+        );
+        std::fs::write(&path, &enriched).unwrap();
+        let done = ensure_migrated(dir.path()).unwrap();
+        assert_eq!((done.copied, done.rewritten), (1, 1), "{done:?}");
+        let stored = std::fs::read_to_string(events_path(dir.path())).unwrap();
+        assert!(stored.contains("future_field"), "{stored}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        // One meaning is served, and a repeat pass copies nothing again.
+        assert_eq!(
+            definitions(&load_history(dir.path()).for_channel("c1")[0]),
+            ["the nightly sweep"]
+        );
+        assert_eq!(ensure_migrated(dir.path()).unwrap(), Migration::default());
+        assert_eq!(
+            std::fs::read_to_string(events_path(dir.path())).unwrap(),
+            stored
+        );
+    }
+
+    /// The standing read and Delete's scopes sit under the lock, as
+    /// `decide` already showed. The fixture holds the lock itself and
+    /// files what another writer would have filed while it had it, so
+    /// the waiting thread can only see that work if its read really is
+    /// behind the lock rather than in front of it.
+    #[test]
+    fn judged_writers_and_delete_read_behind_the_lock() {
+        let dir = crate::testing::TempDir::new("history-locked-writers");
+        let path = glossary_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // A proposal judged against a meaning filed while it waited.
+        let (started, waiting) = std::sync::mpsc::channel();
+        let lock = lock_store(&path).unwrap();
+        let held_path = path.clone();
+        let proposal = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            append_judged(&held_path, Some("c1"), "moonbase", |standing| {
+                HistoryEvent::Proposal(ProposalEvent::coding_agent(
+                    &row("moonbase", "the crew", "2026-02-01T00:00:00Z", "20"),
+                    None,
+                    standing,
+                    true,
+                ))
+            })
+        });
+        waiting.recv().unwrap();
+        let standing = DefinitionEvent::from_row(
+            &row(
+                "moonbase",
+                "the nightly sweep",
+                "2026-01-12T00:00:00Z",
+                "10",
+            ),
+            None,
+            None,
+        );
+        append_synced(
+            &events_beside(&path),
+            format!(
+                "{}\n",
+                event_line(&HistoryEvent::Definition(standing.clone()))
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        drop(lock);
+        assert!(proposal.join().unwrap().unwrap());
+        let terms = load_history(dir.path()).for_channel("c1");
+        assert_eq!(
+            terms[0].proposals[0].supersedes.as_deref(),
+            Some(standing.id.as_str()),
+            "the proposal was judged against a store that had already moved"
+        );
+
+        // Scopes filed while Delete waited: a legacy meaning beside the
+        // scoped one, which a scope collection in front of the lock
+        // would never have seen.
+        let (started, waiting) = std::sync::mpsc::channel();
+        let lock = lock_store(&path).unwrap();
+        let held_path = path.clone();
+        let delete = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            retract_term(&held_path, "zephyr", "c1", "2026-03-01T00:00:00Z")
+        });
+        waiting.recv().unwrap();
+        let mut legacy = row("zephyr", "the old cache", "2026-01-01T00:00:00Z", "5");
+        legacy.channel = None;
+        for held in [
+            legacy,
+            row("zephyr", "the runner cache", "2026-01-15T00:00:00Z", "15"),
+        ] {
+            append_synced(
+                &events_beside(&path),
+                format!(
+                    "{}\n",
+                    event_line(&HistoryEvent::Definition(DefinitionEvent::from_row(
+                        &held, None, None
+                    )))
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        }
+        drop(lock);
+        assert_eq!(delete.join().unwrap().unwrap(), 2, "both scopes retracted");
+        assert!(
+            !load_history(dir.path())
+                .for_channel("c1")
+                .iter()
+                .any(|term| term.norm == "zephyr"),
+            "a scope filed while Delete waited stayed standing"
+        );
+    }
+
+    /// Two ordering costs, pinned so a later sort change flips them only
+    /// on purpose. The kind rank inside one instant keeps a moved
+    /// proposal ahead of its decision, and it clears a relearn recorded
+    /// at the deletion's own instant with it; this build's subsecond
+    /// stamps won't make that tie, so it takes a second-precision
+    /// restored store. An undated tombstone sorts before everything
+    /// dated, so it clears an undated meaning and leaves a dated one
+    /// standing, because nothing can place it against the dated one.
+    #[test]
+    fn the_ordering_costs_stand_where_the_module_names_them() {
+        let dir = crate::testing::TempDir::new("history-ordering-costs");
+        let path = glossary_path(dir.path());
+        append_definition(
+            &path,
+            &row(
+                "moonbase",
+                "the nightly sweep",
+                "2026-01-12T00:00:00Z",
+                "10",
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        retract_term(&path, "moonbase", "c1", "2026-02-01T00:00:00Z").unwrap();
+        append_definition(
+            &path,
+            &row(
+                "moonbase",
+                "relearned that second",
+                "2026-02-01T00:00:00Z",
+                "20",
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            load_history(dir.path()).for_channel("c1").is_empty(),
+            "the kind rank's cost: definitions rank before the retraction at their instant"
+        );
+        // One subsecond later is an ordinary relearn, which is what this
+        // build's own stamps make.
+        append_definition(
+            &path,
+            &row(
+                "moonbase",
+                "relearned after",
+                "2026-02-01T00:00:00.500Z",
+                "21",
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            definitions(&load_history(dir.path()).for_channel("c1")[0]),
+            ["relearned after"]
+        );
+
+        let dir = crate::testing::TempDir::new("history-undated-tombstone");
+        let path = glossary_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let tombstone = |term: &str| DynamicEntry {
+            deleted: true,
+            definition: String::new(),
+            source: None,
+            ..row(term, "", "", "1")
+        };
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}\n{}\n",
+                row_line(&row("dated", "dated backup", "2026-01-01T00:00:00Z", "5")),
+                row_line(&tombstone("dated")),
+                row_line(&row("undated", "no date kept", "", "6")),
+                row_line(&tombstone("undated"))
+            ),
+        )
+        .unwrap();
+        let terms = load_history(dir.path()).for_channel("c1");
+        assert_eq!(
+            terms
+                .iter()
+                .map(|term| term.norm.as_str())
+                .collect::<Vec<_>>(),
+            ["dated"],
+            "an undated tombstone clears the undated meaning and no dated one"
+        );
+    }
+
+    /// An idle normalized store doesn't keep loose permissions until its
+    /// next append, and a mistyped state directory doesn't read like one.
+    #[test]
+    fn an_idle_pass_tightens_the_store_and_a_missing_one_is_an_error() {
+        let dir = crate::testing::TempDir::new("history-idle-permissions");
+        let path = glossary_path(dir.path());
+        append_definition(
+            &path,
+            &row(
+                "moonbase",
+                "the nightly sweep",
+                "2026-01-12T00:00:00Z",
+                "10",
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(
+                events_path(dir.path()),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+            assert_eq!(ensure_migrated(dir.path()).unwrap(), Migration::default());
+            assert_eq!(
+                std::fs::metadata(events_path(dir.path()))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "a pass with nothing to copy left the store world-readable"
+            );
+        }
+        // Startup leaves a directory with no glossary alone; the
+        // operator's verb says the store isn't there.
+        let missing = crate::testing::TempDir::new("history-missing-store");
+        assert_eq!(
+            ensure_migrated(missing.path()).unwrap(),
+            Migration::default()
+        );
+        let error = run_history_cli(vec![
+            "migrate".to_owned(),
+            missing.path().display().to_string(),
+        ])
+        .expect_err("a mistyped directory read like success");
+        assert!(
+            error.to_string().contains("isn't a glossary directory"),
+            "{error}"
         );
     }
 }

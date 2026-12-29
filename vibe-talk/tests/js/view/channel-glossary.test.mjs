@@ -104,6 +104,21 @@ test("`#3456`: an undated learned meaning says so, rather than reading as review
   assert.match(glossaryMeaningNote(followed, at("2026-02-01T12:00:00Z")),
     /carries no date.*A newer meaning stands from Mar 15, 2026\./);
   assert.doesNotMatch(glossaryMeaningNote(followed, at("2026-02-01T12:00:00Z")), /What it meant/);
+  // A clamped replacement behind it is a recording, not a start. The dated
+  // branch always said so; the undated note used to say "stands from"
+  // whatever the flag said.
+  const clamped = { ...undated, meanings: [
+    { ...undated.meanings[0], until_ms: at("2026-04-01T12:00:00Z"), until_date: null, until_known: false },
+    { definition: "the shared runner cache", source: null, origin: "dynamic",
+      from_ms: at("2026-04-01T12:00:00Z"), from_date: null, start_known: false,
+      until_ms: null, until_date: null, until_known: false },
+  ] };
+  assert.match(glossaryMeaningNote(clamped, at("2026-02-01T12:00:00Z")),
+    /carries no date.*A newer meaning was recorded Apr 1, 2026; when it took over wasn't kept\./);
+  assert.doesNotMatch(glossaryMeaningNote(clamped, at("2026-02-01T12:00:00Z")), /stands from/);
+  // An older server sends no flag, so the next meaning's own start answers.
+  const older = { ...clamped, meanings: clamped.meanings.map(({ until_known, ...one }) => one) };
+  assert.match(glossaryMeaningNote(older, at("2026-02-01T12:00:00Z")), /was recorded Apr 1, 2026/);
 });
 
 test("`#3462`: only a verdict this page knows is a verdict, and unfinished never reads as holding", () => {

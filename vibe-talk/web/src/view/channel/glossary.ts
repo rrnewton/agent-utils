@@ -825,7 +825,15 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
       // forgotten credential's delete doesn't earn the next token one.
       if ((mine !== generation || !stands())) return;
       closePopover(); await refreshTerms();
-    }, (error: unknown) => { if (mine === generation && stands()) throw error; });
+    }, () => {
+      // The store can refuse a deletion (`#3456`: a store it can't normalize refuses
+      // every append), and the reader is owed that in the popover, with the term still
+      // standing, rather than a throw nobody sees.
+      if (mine === generation && stands()) {
+        deps.byId("glossary-popover-state").textContent =
+          `Couldn't delete “${term}”: the glossary store didn't finish the deletion, so the term is still there.`;
+      }
+    });
   });
   listen<MouseEvent>(deps.byId("glossary-popover-close"), "click", () => closePopover());
   // `#2233`. The Glossary button: the popover gives way to the full-screen glossary, at the term the
