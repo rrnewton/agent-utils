@@ -8,7 +8,7 @@ order. **verbatim** means a test of exactly that name exists and asserts its own
 a clause lives in another test, that companion is cited after it. **mapped** means
 the design's name is wider or differently cut than the tests, which are named in the fourth column
 and together assert every clause of it; no test was renamed. A name that reaches a real backend
-carries a named limit (L1 to L5 below) beside the tests that prove its fake-side clauses.
+carries a named limit (L1 to L6 below) beside the tests that prove its fake-side clauses.
 
 236 names: 202 verbatim, 34 mapped; 5 of them carry a named limit.
 
@@ -32,6 +32,7 @@ fake exercises; each is a thing only a real node or a real service can show.
 - **L3, Census inputs the fake does not build.** The census can hold an unattributed row and counts its bytes on the disk axis (keyed by machine and path), but the fake never discovers one: walking a pool for trees no declaration claims, and naming what owns them, is the real backend's. The sum over the census, `CensusRows::disk_occupancy`, answers only when every row file parsed and otherwise names the rows it could not read; a consumer that admits on it is the admission design's, which this slice does not build.
 - **L4, Durability is recorded, not forced.** The fake's stores (the node's files and the coordinator's row store, which `Placement::new` builds `without_sync()`) record the order of their durability calls in a `SyncLog` and do not call `fsync`; the store's own unit tests run the real calls under a counting layer and a failing one, for files, directories, links, removals and the lock. The coordinator store in this slice therefore does not sync, and the packet says so. A verb that fails to release the incarnation lock is not reported on the verb that caused it (its answer stands) and shows as a busy lock on the next one; a real flock is released by the kernel and cannot fail to be.
 - **L5, One writer per inbox.** Request numbers are issued once within a process (the counter is written before the request and the file is created exclusively). The kind is part of the file name, so two processes that read the same counter can each create a different-kind file under one number; both apply, in name order after the number. The coordinator is the only writer and a lane cannot write the inbox across the contract boundary, so the fake does not serialize writers across processes. A counter that is not a number refuses the request.
+- **L6, What the chain authenticates.** The chain shows that the contract files read, at every census pass and every fire, as the reaper last wrote them (or as it wrote them one write before, when a tick died between the row and the lease), and that the head is the digest of those files over the link before it. It does not authenticate earlier transitions, and a lane that puts back the lease the reaper wrote one write ago is indistinguishable from the reaper. Under an accident-only boundary the boundary, not the chain, is what keeps a lane from writing; the chain is tamper evidence for the cases it can see.
 
 ## Design delta to propose
 

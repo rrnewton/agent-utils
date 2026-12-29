@@ -1123,3 +1123,79 @@ fn the_row_store_forces_every_row_and_names_a_row_that_no_longer_parses() {
     drop(lab);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_newer_unreadable_copy_survives_a_settlement_that_ties_on_the_readable_copy() {
+    use super::super::adapter::settle;
+    let good = copy(5, listing(vec![good_operation()]));
+    let torn = ("journal/inc-1/9.json".to_owned(), "{not json".to_owned());
+    let with_torn = read(&row(true), &[good.clone(), torn]);
+    let without = read(&row(true), &[good]);
+    assert_eq!(with_torn.newer_unreadable, Some(9));
+    assert_eq!(without.newer_unreadable, None);
+    assert_eq!(
+        with_torn.journal_as_of, without.journal_as_of,
+        "the ranks tie"
+    );
+    // The first read named it; the grace read no longer lists it: it stays named.
+    let settled = settle(Some(with_torn.clone()), without.clone());
+    assert_eq!(settled.newer_unreadable, Some(9));
+    assert_eq!(settled.journal_as_of, Some(5));
+    // The first read did not see it and the later one does: it is named too.
+    assert_eq!(
+        settle(Some(without), with_torn.clone()).newer_unreadable,
+        Some(9)
+    );
+    // Once the settled reading rests on a copy newer than it, it is no longer "newer".
+    let later = read(&row(true), &[copy(12, listing(vec![good_operation()]))]);
+    assert_eq!(settle(Some(with_torn), later).newer_unreadable, None);
+}
+
+#[test]
+fn objects_are_told_apart_by_each_component_of_the_triple_alone() {
+    let ids = |entries: Vec<ExportedEntry>| -> usize {
+        let operation = op(
+            "export:inc-1:1",
+            ReceiptStatus::Partial,
+            entries,
+            Vec::new(),
+            None,
+        );
+        let (_, body) = copy(5, listing(vec![operation]));
+        read(&row(true), &[(format!("{PREFIX}5.json"), body)])
+            .objects
+            .len()
+    };
+    // Only the destination differs: the same bytes held in two places are two objects.
+    assert_eq!(
+        ids(vec![
+            entry("handoff", "aa", manifold("m/one")),
+            entry("handoff", "aa", manifold("m/two")),
+        ]),
+        2
+    );
+    // Only the hash differs.
+    assert_eq!(
+        ids(vec![
+            entry("handoff", "aa", manifold("m/one")),
+            entry("handoff", "bb", manifold("m/one")),
+        ]),
+        2
+    );
+    // Only the output differs (identical bytes under two names both appear).
+    assert_eq!(
+        ids(vec![
+            entry("handoff", "aa", manifold("m/one")),
+            entry("evidence", "aa", manifold("m/one")),
+        ]),
+        2
+    );
+    // The same triple twice is one.
+    assert_eq!(
+        ids(vec![
+            entry("handoff", "aa", manifold("m/one")),
+            entry("handoff", "aa", manifold("m/one")),
+        ]),
+        1
+    );
+}

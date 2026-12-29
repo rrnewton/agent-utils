@@ -184,6 +184,10 @@ pub(crate) struct NodeRow {
     /// The digest of the declaration, manifest and lease as the reaper last wrote them.
     #[serde(default)]
     pub(crate) files_digest: String,
+    /// The digest before the last one the reaper wrote. A tick that dies between writing the row
+    /// and writing the lease leaves the disk at either of the two, and both are the reaper's own.
+    #[serde(default)]
+    pub(crate) prev_files_digest: String,
     /// Every head of the chain since the contract was written, oldest first. A head is added
     /// only when the reaper itself changed the files; each is the hash of the one before it
     /// and the files' digest.
@@ -236,6 +240,7 @@ impl NodeRow {
             },
             chain_head: String::new(),
             files_digest: String::new(),
+            prev_files_digest: String::new(),
             chain_links: Vec::new(),
             chain_broken: false,
             contract_digest: String::new(),

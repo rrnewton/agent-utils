@@ -197,8 +197,34 @@ fn extend_chain(row: &mut NodeRow, store: &dyn NodeStore, lease: &Lease) {
         let head = digest(&[Some(row.chain_head.clone()), Some(files.clone())]);
         row.chain_links.push(head.clone());
         row.chain_head = head;
-        row.files_digest = files;
+        row.prev_files_digest = std::mem::replace(&mut row.files_digest, files);
     }
+}
+
+/// Whether the live files, digested as `live`, are the reaper's own: what it last wrote, or what
+/// it wrote before that (a tick that died between the row and the lease leaves either), and the
+/// chain's head (or the link before it, in the second case) is the digest of exactly that over
+/// the link in front of it. A lane that rewrote the lease and the row's digest to match but left
+/// the links alone is not consistent. This reads the last two transitions; it does not
+/// authenticate the earlier ones, and a lane that put back the previous reaper-written lease is
+/// indistinguishable from the reaper (named in the trace as a limit).
+pub(crate) fn chain_consistent(row: &NodeRow, live: &str) -> bool {
+    let link_matches = |at: usize, files: &str| {
+        let before = at
+            .checked_sub(1)
+            .map_or_else(String::new, |i| row.chain_links[i].clone());
+        row.chain_links
+            .get(at)
+            .is_some_and(|link| *link == digest(&[Some(before), Some(files.to_owned())]))
+    };
+    let Some(last) = row.chain_links.len().checked_sub(1) else {
+        return false;
+    };
+    (live == row.files_digest && link_matches(last, live))
+        || (!row.prev_files_digest.is_empty()
+            && live == row.prev_files_digest
+            && last >= 1
+            && link_matches(last - 1, live))
 }
 
 fn reject(
@@ -389,7 +415,7 @@ fn run_tick(
     // boundary decides what a lane can reach), and the coordinator is told.
     if !row.files_digest.is_empty()
         && !row.chain_broken
-        && files_digest(ctx.store, &lease) != row.files_digest
+        && !chain_consistent(&row, &files_digest(ctx.store, &lease))
     {
         row.chain_broken = true;
     }
@@ -419,7 +445,10 @@ fn run_tick(
     };
     if !consumed.is_empty() {
         // What the requests did is durable before the requests go: a write that fails here
-        // leaves every one of them in the inbox for the next fire.
+        // leaves every one of them in the inbox for the next fire. The chain takes the new
+        // lease's link in the same row write, before the lease is written, so a tick that dies
+        // after either of the two leaves the disk at a digest the row knows.
+        extend_chain(&mut row, ctx.store, &lease);
         if export::commit(ctx, &mut row).is_err() || save(ctx.store, LEASE, &lease).is_err() {
             return write_failed(ctx, report);
         }

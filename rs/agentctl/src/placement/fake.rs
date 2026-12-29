@@ -22,8 +22,10 @@ use super::nodefiles::{
     HARVEST_CREDENTIAL, LEASE, MANIFEST, NODE_CREDENTIAL, REJECTED, ROW,
 };
 use super::policy::PlacementPolicy;
-use super::reaper::{files_digest, start_chain, tick, Rejection, TickEnv, TickReport};
-use super::store::{FlakyStore, Found, FsStore, NodeStore, SyncLog};
+use super::reaper::{
+    chain_consistent, files_digest, start_chain, tick, Rejection, TickEnv, TickReport,
+};
+use super::store::{FlakyStore, FsStore, NodeStore, SyncLog};
 use super::types::{Reason, Refusal, Secs, Step};
 use std::path::PathBuf;
 
@@ -910,15 +912,12 @@ impl Backend for FakeBackend {
         let Some(row) = load::<NodeRow>(&store, ROW) else {
             return Err(Unreadable("no node row".to_owned()));
         };
-        // A lease file that is there and does not parse is a thing to report, not a node that
-        // does not answer: the row's last copy stands in for it, and the flag says so.
+        // A lease file that is missing, or there and does not parse, is a thing to report and not
+        // a node that does not answer: the row's last copy stands in for it, and the flag says so.
         let lease = load::<super::lease::Lease>(&store, LEASE);
-        let lease_unreadable = lease.is_none() && store.inspect(LEASE) != Found::Missing;
-        if lease.is_none() && !lease_unreadable {
-            return Err(Unreadable("no lease".to_owned()));
-        }
+        let lease_unreadable = lease.is_none();
         let files_changed = lease.as_ref().is_none_or(|lease| {
-            !row.files_digest.is_empty() && files_digest(&store, lease) != row.files_digest
+            !row.files_digest.is_empty() && !chain_consistent(&row, &files_digest(&store, lease))
         });
         let mut sections = row.sections.clone();
         if lease.is_some() {

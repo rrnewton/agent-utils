@@ -4845,3 +4845,183 @@ fn a_window_of_several_calls_updates_the_ask_counters_once_through_real_ticks() 
     assert_eq!(export.asks.spent.windows, 2);
     assert_eq!(export.attempts.len(), 4);
 }
+
+// ---------- delta review 3: the chain across a failed tick, admission, and settlement ----------
+
+/// A renewal sent to the node and one fire with `writes` durable writes allowed (and, with
+/// `remove_fails`, a disk that will not forget the request), then two clean fires.
+fn renew_through_a_tick_that_dies(writes: Option<usize>, remove_fails: bool) -> Lab {
+    let mut lab = Lab::new();
+    let est = lab.est();
+    lab.lane_works();
+    lab.advance(lab.policy().poll_interval);
+    let ours = lab.lease().ours;
+    lab.p
+        .backend
+        .request(
+            &est.node,
+            &InboxRequest::Renew {
+                new_ours: ours - 60,
+            },
+        )
+        .unwrap();
+    lab.p.backend.faults.store_writes_before_failure = writes;
+    lab.p.backend.faults.store_remove_fails = remove_fails;
+    lab.p.backend.tick_now();
+    lab.p.backend.faults.store_remove_fails = false;
+    lab.p.backend.faults.store_writes_before_failure = None;
+    for _ in 0..2 {
+        lab.p.backend.tick_now();
+        lab.advance(lab.policy().poll_interval);
+    }
+    lab
+}
+
+#[test]
+fn a_renewal_whose_tick_died_part_way_is_never_read_as_tamper_by_the_next_fire() {
+    // The renewal's tick ends at every write it could end at, and once at the removal of the
+    // request, after the lease was saved. Whatever the disk holds then is the reaper's own work.
+    for (writes, remove_fails) in (0..12)
+        .map(|writes| (Some(writes), false))
+        .chain([(None, true)])
+    {
+        let mut lab = renew_through_a_tick_that_dies(writes, remove_fails);
+        let node = lab.node();
+        assert!(
+            !node.chain_broken,
+            "{writes:?}/{remove_fails}: the reaper's own acknowledged renewal broke the chain"
+        );
+        assert!(
+            !lab.p.census_pass(INC).unwrap().tamper,
+            "{writes:?}/{remove_fails}: and the coordinator reads no tamper"
+        );
+        let inbox: Vec<String> = lab.p.backend.store().list("inbox");
+        assert!(
+            inbox.is_empty(),
+            "{writes:?}/{remove_fails}: the request was applied and removed"
+        );
+    }
+}
+
+#[test]
+fn a_lease_that_is_missing_is_tamper_and_the_node_still_answers() {
+    let mut lab = Lab::new();
+    lab.p.backend.caps.contract_boundary = Boundary::AccidentOnly;
+    let _ = lab.est();
+    lab.advance(lab.policy().poll_interval);
+    std::fs::remove_file(lab.p.backend.host().contract_dir().join(LEASE)).unwrap();
+    let row = lab.p.census_pass(INC).unwrap();
+    assert_eq!(
+        row.node,
+        Reachable::Yes,
+        "a node whose lease was taken away is not a silent node"
+    );
+    assert!(row.tamper);
+}
+
+#[test]
+fn a_lane_that_rewrote_the_lease_and_the_digest_beside_it_but_left_the_links_is_tamper() {
+    use super::super::nodefiles::{NodeRow, ROW};
+    use super::super::reaper::files_digest;
+    let mut lab = Lab::new();
+    lab.p.backend.caps.contract_boundary = Boundary::AccidentOnly;
+    let _ = lab.est();
+    lab.advance(lab.policy().poll_interval);
+    assert!(!lab.p.census_pass(INC).unwrap().tamper);
+    // The easy forgery rewrites the history too (the test before this one). This one rewrites the
+    // lease and the digest the reaper keeps of the files, so the files look as the reaper wrote
+    // them, and leaves the links alone.
+    let mut forged = lab.lease();
+    forged.effective += 3600;
+    let backend = &lab.p.backend;
+    backend
+        .lane_writes_contract_file(LEASE, &serde_json::to_string_pretty(&forged).unwrap())
+        .unwrap();
+    let mut node: NodeRow = load(&backend.store(), ROW).unwrap();
+    node.files_digest = files_digest(&backend.store(), &forged);
+    backend
+        .lane_writes_contract_file(ROW, &serde_json::to_string_pretty(&node).unwrap())
+        .unwrap();
+    assert!(
+        lab.p.census_pass(INC).unwrap().tamper,
+        "the head is checked against the files it claims to be the digest of"
+    );
+}
+
+#[test]
+fn a_stated_extra_path_is_charged_at_node_admission() {
+    let base = request();
+    let planned = base.state_bytes + base.cache_bytes + base.outputs_bytes;
+    let extra = GIB;
+    for (what, set) in [
+        (
+            "free",
+            Box::new(|lab: &mut Lab| lab.p.backend.faults.free_bytes = planned + extra / 2)
+                as Box<dyn Fn(&mut Lab)>,
+        ),
+        (
+            "pool-backed",
+            Box::new(|lab: &mut Lab| {
+                lab.p.backend.faults.pool_backed_bytes = Some(planned + extra / 2)
+            }),
+        ),
+    ] {
+        // The planned layout fits.
+        let mut lab = Lab::new();
+        set(&mut lab);
+        assert!(lab.establish().is_ok(), "{what}: the planned layout fits");
+        // The same request with a second cache that does not fit is refused at CreateSlot,
+        // before the node is asked for bytes.
+        let mut lab = Lab::new();
+        set(&mut lab);
+        let refusal = lab
+            .establish_with(|request| {
+                request
+                    .extra_paths
+                    .push((Category::Cache, "/lane/inc-1/cache2".to_owned(), extra))
+            })
+            .expect_err("the extra cache does not fit");
+        assert_eq!(
+            (refusal.step, refusal.reason),
+            (Step::CreateSlot, Reason::ReservationBudgetExceeded),
+            "{what}"
+        );
+        assert!(!lab.log_has("create_slot"), "{what}: nothing was created");
+    }
+}
+
+#[test]
+fn a_stall_that_eats_part_of_the_limit_leaves_the_door_the_rest_and_the_killed_call_lands_that_share(
+) {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.establish_with(with_evidence).expect("establishes");
+    lab.host().write_file("/work/outputs/result.txt", 128);
+    leave_only_the_minimum_window(&mut lab);
+    // The CLI stalls half the 60 s the client allows, and the door's work takes all 60: the
+    // client kills the call when the door has done half of it, one of the three outputs. Without
+    // the debit the door would have had the whole limit and landed all three.
+    lab.p.backend.channel.stall_before_call = policy.min_export_window / 2;
+    lab.p.backend.channel.export_takes = policy.min_export_window;
+    to_teardown(&mut lab);
+    lab.advance(policy.poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.attempts[0].answer, AttemptAnswer::InDoubt);
+    let op = operation_id(INC, 1);
+    let auth = super::super::export::auth_from(
+        &super::super::nodefiles::load::<super::super::nodefiles::Credential>(
+            &lab.p.backend.store(),
+            super::super::nodefiles::NODE_CREDENTIAL,
+        )
+        .unwrap(),
+    );
+    let held = lab.p.backend.channel.export_status(&auth, &op).unwrap();
+    assert_eq!(held.status, ReceiptStatus::Partial);
+    assert_eq!(
+        held.exported.len(),
+        1,
+        "half the door's time, one output of three"
+    );
+    assert!(!held.teardown_allowed);
+    assert_ne!(export.state, ExportState::Exported);
+}

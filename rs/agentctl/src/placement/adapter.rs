@@ -862,7 +862,10 @@ impl<B: Backend> Placement<B> {
         if !self.checks.on(Check::NodeAdmission) {
             return None;
         }
-        let needed = request.state_bytes + request.cache_bytes + request.outputs_bytes;
+        // What the request states beside the planned layout is charged here too: an extra cache
+        // larger than the node has free must not establish because only the planned ones fit.
+        let extras: u64 = request.extra_paths.iter().map(|(_, _, bytes)| *bytes).sum();
+        let needed = request.state_bytes + request.cache_bytes + request.outputs_bytes + extras;
         if node.free_bytes < needed {
             return Some(Refusal::new(
                 Step::CreateSlot,
@@ -1406,9 +1409,17 @@ impl<B: Backend> Placement<B> {
 /// later read that finds nothing newer (or nothing at all) keeps the earlier reading's content,
 /// and the settled reading carries only its own ask, never one inherited from the reading it
 /// replaced.
-fn settle(prior: Option<Reconciliation>, next: Reconciliation) -> Reconciliation {
+pub(crate) fn settle(prior: Option<Reconciliation>, next: Reconciliation) -> Reconciliation {
     let Some(prior) = prior else {
         return next;
+    };
+    // The newest copy that did not parse, across both readings, as long as it is newer than the
+    // copy the settled reading rests on: a later listing that no longer shows it, or a readable
+    // copy that ties on revision, does not make it vanish.
+    let newest_unreadable = |as_of: Option<u64>| {
+        next.newer_unreadable
+            .max(prior.newer_unreadable)
+            .filter(|unreadable| as_of.is_none_or(|read| *unreadable > read))
     };
     let rank = |reading: &Reconciliation| {
         reading
@@ -1419,6 +1430,7 @@ fn settle(prior: Option<Reconciliation>, next: Reconciliation) -> Reconciliation
         Reconciliation {
             read_at: next.read_at,
             finished: next.finished,
+            newer_unreadable: newest_unreadable(prior.journal_as_of),
             ..prior
         }
     } else {
@@ -1428,11 +1440,7 @@ fn settle(prior: Option<Reconciliation>, next: Reconciliation) -> Reconciliation
         let both_unread = prior.journal_as_of.is_none() && next.journal_as_of.is_none();
         Reconciliation {
             ask: next.ask || (both_unread && prior.ask),
-            newer_unreadable: next.newer_unreadable.max(if both_unread {
-                prior.newer_unreadable
-            } else {
-                None
-            }),
+            newer_unreadable: newest_unreadable(next.journal_as_of),
             ..next
         }
     }
