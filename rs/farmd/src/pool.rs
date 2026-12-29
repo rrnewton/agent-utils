@@ -3069,6 +3069,9 @@ impl Launcher {
         profile: &worker::Profile,
         arrival: &LaunchArrival<'_>,
     ) -> Option<(i32, String, String, String)> {
+        if transfer.job.spec.profile == shared::GENERIC_OCI_PROFILE {
+            return None;
+        }
         let why = self
             .judge_readiness(cfg, &transfer.job.spec.profile, profile, arrival.stream)
             .err()?;
@@ -3195,7 +3198,7 @@ impl Launcher {
             return refuse_unless_declared(&scratch, &self.node, &why, &job, state);
         }
         let judged = crate::htcondor::wrapper_admission(&cfg, &transfer.job)
-            .and_then(|profile| declared(&transfer, profile).map(|want| (profile, want)));
+            .and_then(|profile| declared(&transfer, &profile).map(|want| (profile, want)));
         let (profile, want) = match judged {
             Ok(judged) => judged,
             Err(why) => {
@@ -3245,7 +3248,7 @@ impl Launcher {
         if let Some(out) = self.readiness_answer(
             &cfg,
             &transfer,
-            profile,
+            &profile,
             &LaunchArrival {
                 scratch: &scratch,
                 risk: &risk,
@@ -3336,7 +3339,7 @@ impl Launcher {
             if let Some(out) = self.readiness_answer(
                 &cfg,
                 &transfer,
-                profile,
+                &profile,
                 &LaunchArrival {
                     scratch: &scratch,
                     risk: &risk,
@@ -3529,7 +3532,7 @@ impl Launcher {
                 &cfg,
                 &self.readiness,
                 &transfer,
-                profile,
+                &profile,
                 &scratch,
                 generation,
             );
@@ -3981,7 +3984,7 @@ mod tests {
             "CCB_ADDRESS = [2001:db8::2]:19618",
             "PRIVATE_NETWORK_NAME = ep1-private",
             "STARTD_CRON_AUTOPUBLISH = If_Changed",
-            "STARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmGoverned FarmPlacement FarmCachedOciDigests FarmManifests FarmManifestsObserved FarmManifestsConfigDigest FarmManifestsProfiles FarmManifestsLabels FarmManifestsDataTier FarmManifestsGoverned\n",
+            "STARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmGoverned FarmPlacement FarmOciAllowGpu FarmOciPrefixes FarmOciDigests FarmCachedOciDigests FarmManifests FarmManifestsObserved FarmManifestsConfigDigest FarmManifestsProfiles FarmManifestsLabels FarmManifestsDataTier FarmManifestsGoverned\n",
             "WANT_VACATE = True",
             "NumDynamicSlots < FarmSlots",
             ">= -30",

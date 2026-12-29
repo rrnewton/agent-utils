@@ -103,7 +103,7 @@ const MANIFEST_CLAIMS_WORK_CAP: usize = 64;
 /// What `condor_status` is asked for. One list, so a field the
 /// parser reads can't quietly fall out of the fetch and read as
 /// absent on every node.
-const STATUS_ATTRS: &str = "Name,FarmNode,FarmPlacement,FarmSoakMemoryCapBytes,FarmGovernorSchema,FarmPreset,FarmBand,FarmBandSource,FarmBandCpuMillicores,FarmBandMemoryBytes,FarmBandMaxCpuMillicores,FarmBandMaxMemoryBytes,FarmBandObservedAt,FarmCpuPercent,FarmMemoryPercent,FarmForegroundCpuMilli,FarmForegroundMemoryMilli,FarmBackgroundMemoryMilli,FarmBaseCpuMillicores,FarmBaseMemoryBytes,FarmBackgroundConcurrency,FarmDeclaredCpuMillicores,FarmDeclaredMemoryBytes,FarmDeclaredBackgroundBytes,FarmDeclaredDiskBytes,FarmEnvelopeDiskBytes,FarmSlots,FarmMemoryShedding,FarmExternalCpuPercent,FarmDiskQuota,FarmProfiles,FarmReadyProfiles,FarmUnreadyProfiles,FarmReadyObserved,FarmLabels,FarmDataTier,FarmGoverned,FarmBudgetPercent,FarmBudgetReason,FarmGpuMemoryBytes,FarmFreeGpuMemoryBytes,FarmEnvelopeCpus,FarmEnvelopeMemoryMiB,FarmManifests,FarmManifestsObserved,FarmManifestsConfigDigest,FarmManifestsProfiles,FarmManifestsLabels,FarmManifestsDataTier,FarmManifestsGoverned,MyAddress,PartitionableSlot,SlotTypeId,FarmCapacityObserved,FarmVetoed,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom";
+const STATUS_ATTRS: &str = "Name,FarmNode,FarmPlacement,FarmSoakMemoryCapBytes,FarmGovernorSchema,FarmPreset,FarmBand,FarmBandSource,FarmBandCpuMillicores,FarmBandMemoryBytes,FarmBandMaxCpuMillicores,FarmBandMaxMemoryBytes,FarmBandObservedAt,FarmCpuPercent,FarmMemoryPercent,FarmForegroundCpuMilli,FarmForegroundMemoryMilli,FarmBackgroundMemoryMilli,FarmBaseCpuMillicores,FarmBaseMemoryBytes,FarmBackgroundConcurrency,FarmDeclaredCpuMillicores,FarmDeclaredMemoryBytes,FarmDeclaredBackgroundBytes,FarmDeclaredDiskBytes,FarmEnvelopeDiskBytes,FarmSlots,FarmMemoryShedding,FarmExternalCpuPercent,FarmDiskQuota,FarmProfiles,FarmReadyProfiles,FarmUnreadyProfiles,FarmReadyObserved,FarmOciAllowGpu,FarmOciPrefixes,FarmOciDigests,FarmLabels,FarmDataTier,FarmGoverned,FarmBudgetPercent,FarmBudgetReason,FarmGpuMemoryBytes,FarmFreeGpuMemoryBytes,FarmEnvelopeCpus,FarmEnvelopeMemoryMiB,FarmManifests,FarmManifestsObserved,FarmManifestsConfigDigest,FarmManifestsProfiles,FarmManifestsLabels,FarmManifestsDataTier,FarmManifestsGoverned,MyAddress,PartitionableSlot,SlotTypeId,FarmCapacityObserved,FarmVetoed,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom";
 
 pub(crate) fn manifest_fresh(observed: u64, now: u64) -> bool {
     observed <= now.saturating_add(MANIFEST_FUTURE_SECS)
@@ -1501,7 +1501,11 @@ impl HtCondorScheduler {
             // work a configured node fits statically instead of
             // calling it unfittable while a digest is still on its
             // way to the store.
-            let configured: Vec<String> = profiles.iter().map(|p| p.name.clone()).collect();
+            let configured: Vec<String> = profiles
+                .iter()
+                .filter(|p| p.name != shared::GENERIC_OCI_PROFILE)
+                .map(|p| p.name.clone())
+                .collect();
             let generated = self.cfg.capacity_staleness_secs.is_some();
             let foreground_ready = ad_readiness(fg, &configured, generated, false, now);
             fg_reasons.extend(foreground_ready.hard);
@@ -1514,7 +1518,8 @@ impl HtCondorScheduler {
             }
             if let Some(ready) = foreground_ready.ready {
                 for profile in &mut profiles {
-                    profile.image_ready = ready.contains(&profile.name);
+                    profile.image_ready = profile.name == shared::GENERIC_OCI_PROFILE
+                        || ready.contains(&profile.name);
                 }
             }
             // Manifest claims come from this ad alone -- the one
@@ -1734,6 +1739,7 @@ impl HtCondorScheduler {
             if !reasons.is_empty() {
                 not_ready.push((node.clone(), reasons));
             }
+            let oci_runner = parse_oci_runner_ad(fg, &profiles);
             let rec = WorkerRecord {
                 id: node.clone(),
                 last_seen_ms: ad_u64(fg, &["LastHeardFrom"]).saturating_mul(1000).max(1),
@@ -1767,7 +1773,7 @@ impl HtCondorScheduler {
                     net_zone: None,
                     cas_peer_url: None,
                     cuda_probe_status: None,
-                    oci_runner: None,
+                    oci_runner,
                     cached_oci_digests: vec![],
                     self_report: None,
                     utilization: None,
@@ -1965,12 +1971,14 @@ impl HtCondorScheduler {
         // work and setup a doomed job would have displaced. Image
         // presence is liveness, not a boundary, and it can't move
         // work onto the wrong box.
-        reqs.push(format!(
-            "(FarmReadyProfiles is undefined || (member(\"{}\", split(FarmReadyProfiles ?: \"\", \",\")) && (time() - FarmReadyObserved) >= -{} && (time() - FarmReadyObserved) <= {}))",
-            s.profile,
-            crate::pool::READINESS_FUTURE_SECS,
-            crate::pool::READINESS_STALE_SECS
-        ));
+        if s.profile != shared::GENERIC_OCI_PROFILE {
+            reqs.push(format!(
+                "(FarmReadyProfiles is undefined || (member(\"{}\", split(FarmReadyProfiles ?: \"\", \",\")) && (time() - FarmReadyObserved) >= -{} && (time() - FarmReadyObserved) <= {}))",
+                s.profile,
+                crate::pool::READINESS_FUTURE_SECS,
+                crate::pool::READINESS_STALE_SECS
+            ));
+        }
         for l in &s.requirements {
             reqs.push(format!("member(\"{l}\", split(FarmLabels ?: \"\", \",\"))"));
         }
@@ -2504,7 +2512,8 @@ pub(crate) fn startd_attrs_from(cfg: &worker::WorkerConfig, node: &str) -> Resul
 /// because the capacity cron repeats these beside its manifest
 /// claims and the parser compares spellings, not meanings.
 fn profile_tokens(cfg: &worker::WorkerConfig) -> String {
-    cfg.profiles
+    let mut tokens: Vec<String> = cfg
+        .profiles
         .iter()
         .flat_map(|(name, p)| {
             p.classes.iter().flat_map(move |c| {
@@ -2519,8 +2528,74 @@ fn profile_tokens(cfg: &worker::WorkerConfig) -> String {
                 v
             })
         })
-        .collect::<Vec<_>>()
-        .join(",")
+        .collect();
+    if let Some(oci) = worker::effective_oci_runner(cfg) {
+        let name = shared::GENERIC_OCI_PROFILE;
+        for c in &oci.classes {
+            for net in &oci.networks {
+                for pl in &oci.placements {
+                    tokens.push(profile_token(name, c, pl, net));
+                }
+                if oci.placements.iter().any(|x| x == "foreground") {
+                    tokens.push(format!("{name}:{c}:{net}"));
+                }
+            }
+        }
+    }
+    tokens.join(",")
+}
+
+/// Reconstruct [`OciRunnerAd`] from startd ClassAd attributes when the node
+/// advertises `podman-oci` profile tokens.
+fn parse_oci_runner_ad(fg: &Value, profiles: &[ProfileAd]) -> Option<OciRunnerAd> {
+    let oci_profiles: Vec<&ProfileAd> = profiles
+        .iter()
+        .filter(|p| p.name == shared::GENERIC_OCI_PROFILE)
+        .collect();
+    if oci_profiles.is_empty() {
+        return None;
+    }
+    let mut classes = std::collections::BTreeSet::new();
+    let mut placements = std::collections::BTreeSet::new();
+    let mut networks = std::collections::BTreeSet::new();
+    for p in oci_profiles {
+        for c in &p.classes {
+            classes.insert(c.clone());
+        }
+        for pl in &p.placements {
+            placements.insert(pl.clone());
+        }
+        networks.insert(p.network.clone());
+    }
+    let prefixes: Vec<String> = fg["FarmOciPrefixes"]
+        .as_str()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let digests: Vec<String> = fg["FarmOciDigests"]
+        .as_str()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|d| sha256_id(d))
+        .map(String::from)
+        .collect();
+    if prefixes.is_empty() && digests.is_empty() {
+        return None;
+    }
+    Some(OciRunnerAd {
+        runtime: shared::GENERIC_OCI_PROFILE.into(),
+        classes: classes.into_iter().collect(),
+        placements: placements.into_iter().collect(),
+        networks: networks.into_iter().collect(),
+        limits: "cgroup".into(),
+        allowed_image_prefixes: prefixes,
+        allowed_digests: digests,
+        allow_gpu: fg["FarmOciAllowGpu"].as_bool() == Some(true),
+    })
 }
 
 /// The installed-ad identity a manifest claim has to join: what
@@ -2538,13 +2613,23 @@ pub(crate) struct ManifestStatic {
     pub(crate) governed: bool,
 }
 
+fn effective_labels_csv(cfg: &worker::WorkerConfig) -> String {
+    let mut labels = cfg.labels.clone();
+    if worker::effective_oci_runner(cfg).is_some()
+        && !labels.iter().any(|l| l == shared::GENERIC_OCI_PROFILE)
+    {
+        labels.push(shared::GENERIC_OCI_PROFILE.into());
+    }
+    labels.join(",")
+}
+
 pub(crate) fn manifest_static(cfg: &worker::WorkerConfig) -> Option<ManifestStatic> {
     if scheduler_tier_refusal(cfg).is_some() || scheduler_label_refusal(cfg).is_some() {
         return None;
     }
     let out = ManifestStatic {
         profiles: profile_tokens(cfg),
-        labels: cfg.labels.join(","),
+        labels: effective_labels_csv(cfg),
         tier: cfg.data_tier.clone().unwrap(),
         governed: cfg.governor.is_some(),
     };
@@ -2559,11 +2644,21 @@ pub(crate) fn manifest_static(cfg: &worker::WorkerConfig) -> Option<ManifestStat
 /// rendering stays separate so governed template text can be tested
 /// while governed execution remains refused.
 pub(crate) fn node_attrs(cfg: &worker::WorkerConfig, node: &str, tier: &str) -> String {
+    let oci_extra = if let Some(oci) = worker::effective_oci_runner(cfg) {
+        format!(
+            "FarmOciAllowGpu = {}\nFarmOciPrefixes = \"{}\"\nFarmOciDigests = \"{}\"\n",
+            if oci.allow_gpu { "True" } else { "False" },
+            oci.allowed_image_prefixes.join(","),
+            oci.allowed_digests.join(","),
+        )
+    } else {
+        String::new()
+    };
     // Governed identity is static, never a cron attribute that can
     // vanish: a governed node whose fact doesn't resolve must read
     // not-ready, not as an ordinary ungoverned box.
-    format!("FarmNode = \"{node}\"\nFarmDataTier = \"{tier}\"\nFarmProfiles = \"{}\"\nFarmLabels = \"{}\"\nFarmGoverned = {}\nSTARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmGoverned FarmPlacement FarmCachedOciDigests FarmManifests FarmManifestsObserved FarmManifestsConfigDigest FarmManifestsProfiles FarmManifestsLabels FarmManifestsDataTier FarmManifestsGoverned\n",
-        profile_tokens(cfg), cfg.labels.join(","), if cfg.governor.is_some() { "True" } else { "False" })
+    format!("FarmNode = \"{node}\"\nFarmDataTier = \"{tier}\"\nFarmProfiles = \"{}\"\nFarmLabels = \"{}\"\nFarmGoverned = {}\n{oci_extra}STARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmGoverned FarmPlacement FarmOciAllowGpu FarmOciPrefixes FarmOciDigests FarmCachedOciDigests FarmManifests FarmManifestsObserved FarmManifestsConfigDigest FarmManifestsProfiles FarmManifestsLabels FarmManifestsDataTier FarmManifestsGoverned\n",
+        profile_tokens(cfg), effective_labels_csv(cfg), if cfg.governor.is_some() { "True" } else { "False" })
 }
 
 pub(crate) fn read_cap(path: &Path, cap: u64) -> Option<Vec<u8>> {
@@ -5264,7 +5359,7 @@ pub(crate) fn manifest_unavailable(transfer: &Transfer, why: &str) -> Option<(Gi
 pub(crate) fn wrapper_admission<'a>(
     cfg: &'a worker::WorkerConfig,
     job: &Job,
-) -> Result<&'a worker::Profile, String> {
+) -> Result<std::borrow::Cow<'a, worker::Profile>, String> {
     if !tier_admits(&job.spec.classification, cfg.data_tier.as_deref())
         || job.spec.classification == "undecided"
     {
@@ -5287,13 +5382,20 @@ pub(crate) fn wrapper_admission<'a>(
     }
     // Ads are claims and config changes after matching: every term is
     // rechecked here, against this box's own config.
-    let profile = cfg.profiles.get(&job.spec.profile).ok_or_else(|| {
-        format!(
-            "profile-absent: {} is not configured here",
-            job.spec.profile
-        )
-    })?;
-    if !profile.executor.devices.is_empty() {
+    let is_generic_oci = job.spec.profile == shared::GENERIC_OCI_PROFILE;
+    let profile: std::borrow::Cow<'a, worker::Profile> = if is_generic_oci {
+        let p = worker::synthesize_oci_profile(cfg, job)?
+            .ok_or_else(|| "podman-oci runner not configured on this worker".to_string())?;
+        std::borrow::Cow::Owned(p)
+    } else {
+        std::borrow::Cow::Borrowed(cfg.profiles.get(&job.spec.profile).ok_or_else(|| {
+            format!(
+                "profile-absent: {} is not configured here",
+                job.spec.profile
+            )
+        })?)
+    };
+    if !is_generic_oci && !profile.executor.devices.is_empty() {
         return Err(format!(
             "device-scheduler-unproven: profile {} grants a device; cooperation is assumed, but no device grant is proven there",
             job.spec.profile
@@ -5350,7 +5452,10 @@ pub(crate) fn wrapper_admission<'a>(
             }
         })
         || profile.network != job.spec.network
-        || !job.spec.requirements.iter().all(|l| cfg.labels.contains(l))
+        || !job.spec.requirements.iter().all(|l| {
+            cfg.labels.contains(l)
+                || (l == shared::GENERIC_OCI_PROFILE && worker::effective_oci_runner(cfg).is_some())
+        })
         || r.millicores() > cfg.millicores()
         || r.memory_bytes > cfg.memory_bytes
         || r.disk_bytes > cfg.disk_bytes
@@ -7050,6 +7155,145 @@ mod tests {
         job.spec.profile = "p".into();
         let plain = backend.submit_text(&job, 0, 1, 1, None, &[]);
         assert!(!plain.contains("FarmCachedOciDigests"), "{plain}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generic_oci_runner_advertises_admits_and_honors_image_shelf() {
+        let dir = std::env::temp_dir().join(format!("farmd-condor-oci-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        secure_state_root(&dir).unwrap();
+
+        // 1. Generic worker config (zero static profiles, farm_containers: true) advertises podman-oci.
+        let wpath = dir.join("worker.json");
+        std::fs::write(
+            &wpath,
+            json!({
+                "state_dir": dir.join("wstate"),
+                "data_tier": "internal",
+                "slots": 2,
+                "cpus": 4,
+                "memory_bytes": 8u64 << 30,
+                "disk_bytes": 10u64 << 30,
+                "gpu_memory_bytes": 16u64 << 30,
+                "farm_containers": true,
+                "profiles": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let wcfg = worker::load_config(&wpath).unwrap();
+        let attrs = node_attrs(&wcfg, "ep1", "internal");
+        assert!(attrs.contains("podman-oci:ci:foreground:none"), "{attrs}");
+        assert!(attrs.contains("FarmOciAllowGpu = True\n"), "{attrs}");
+        assert!(
+            attrs.contains("FarmOciPrefixes = \"localhost/farm-image@\"")
+                && attrs.contains("FarmLabels = \"podman-oci\"\n"),
+            "{attrs}"
+        );
+
+        // 2. Shelf image: private image restricted to trusted node ep1; public image admitted on ep1 & ep2.
+        let seed_digest = "a".repeat(64);
+        let archive =
+            crate::image_store::tests::archive(&dir, "localhost/farm-image:oci", &seed_digest);
+        let shelf_img = crate::image_store::add(&dir, &archive, 10).unwrap();
+        let img_ref = shelf_img.offer.image.clone();
+        let img_digest = oci_image_digest(&img_ref).unwrap().to_string();
+        server::mint(&dir, "ep1", "worker").unwrap();
+        server::mint(&dir, "ep2", "worker").unwrap();
+        let mut trusted = std::collections::BTreeSet::new();
+        trusted.insert("ep1".to_string());
+        crate::image_store::set_trusted(&dir, "owner-a", &trusted).unwrap();
+
+        let oci_job: Job = serde_json::from_value(json!({
+            "schema":"farmd/job/v1","id":"job-000020","sequence":20,"submitter":"alice","body_sha256":"0".repeat(64),
+            "state":"queued","submitted_ms":0,"updated_ms":0,"attempts":[],"cancel_requested":false,
+            "log_bytes":0,"log_truncated":false,"artifacts":[],"missing_outputs":[],"stale_rejections":[],
+            "result_reason":null,"exit_code":null,"progress":null,
+            "spec":{
+                "idempotency_key":"oci-1","label":"oci-1","class":"ci","profile":"podman-oci",
+                "oci_image": img_ref,
+                "input":{"kind":"none"},
+                "requirements":["podman-oci"],"resources":{"cpus":1,"memory_bytes":1073741824,"disk_bytes":1073741824,"exclusive":false},
+                "network":"none","classification":"internal-only","timeout_secs":60,"max_attempts":1
+            }
+        }))
+        .unwrap();
+        let admitted = wrapper_admission(&wcfg, &oci_job).expect("podman-oci must be admitted");
+        assert_eq!(admitted.executor.kind, "podman");
+        assert_eq!(
+            admitted.executor.image.as_deref(),
+            Some(format!("localhost/farm-image@sha256:{img_digest}").as_str())
+        );
+
+        let backend = HtCondorScheduler::new(CondorConfig {
+            backend: "htcondor".into(),
+            state_dir: dir.clone(),
+            submitter: "alice".into(),
+            condor_config: dir.join("condor_config"),
+            condor_bin_dir: None,
+            schedd: None,
+            inventory: vec!["ep1".into(), "ep2".into()],
+            upload_quota_bytes: 1 << 20,
+            upload_quota_files: 64,
+            log_cap_bytes: 1 << 20,
+            command_timeout_secs: 15,
+            capacity_staleness_secs: Some(120),
+        });
+        let sub_private = backend.submit_text(&oci_job, 0, 0, 1, None, &[]);
+        let req_private = sub_private
+            .lines()
+            .find(|l| l.starts_with("requirements = "))
+            .unwrap();
+        assert!(
+            req_private.contains("member(FarmNode, {\"ep1\"})"),
+            "private image must restrict to trusted node ep1:\n{req_private}"
+        );
+        assert!(
+            !req_private.contains("FarmReadyProfiles"),
+            "podman-oci jobs must not require static FarmReadyProfiles:\n{req_private}"
+        );
+
+        crate::image_store::set_public(&dir, &img_digest, true).unwrap();
+        let sub_public = backend.submit_text(&oci_job, 0, 0, 1, None, &[]);
+        let req_public = sub_public
+            .lines()
+            .find(|l| l.starts_with("requirements = "))
+            .unwrap();
+        assert!(
+            req_public.contains("member(FarmNode, {\"ep1\", \"ep2\"})"),
+            "public image must admit both ep1 and ep2:\n{req_public}"
+        );
+
+        // 3. workers_from_ads reconstructs oci_runner so static_fit accepts podman-oci jobs.
+        let now = 1_700_000_000u64;
+        let ads = vec![json!({
+            "Name": "slot1@ep1.pool.invalid",
+            "FarmNode": "ep1",
+            "FarmDataTier": "internal",
+            "FarmProfiles": "podman-oci:ci:foreground:none",
+            "FarmLabels": "podman-oci",
+            "FarmOciAllowGpu": true,
+            "FarmOciPrefixes": "localhost/farm-image@",
+            "FarmOciDigests": "",
+            "MyAddress": "<127.0.0.1:19620?CCBID=127.0.0.1:19618#1>",
+            "PartitionableSlot": true,
+            "SlotTypeId": 1,
+            "FarmCapacityObserved": now,
+            "FarmVetoed": false,
+            "Cpus": 4,
+            "TotalCpus": 4,
+            "Memory": 8192,
+            "TotalMemory": 8192,
+            "Disk": 10_000_000,
+            "TotalDisk": 10_000_000,
+            "LastHeardFrom": now,
+        })];
+        let view = backend.workers_from_ads(&ads, None, now).unwrap();
+        assert!(
+            server::static_fit(&view.workers[0].ad, &oci_job.spec, "alice"),
+            "static_fit must accept podman-oci against reconstructed oci_runner"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

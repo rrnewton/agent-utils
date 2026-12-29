@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.68.1] - 2026-12-29
+
+### Added
+
+- Generic OCI container runner (`podman-oci`) and image shelf on HTCondor: advertise `podman-oci` profile/label and `FarmOci*` capabilities, reconstruct `Advertisement.oci_runner` from collector ads, synthesize hardened rootless Podman profiles in wrapper admission, skip static image-readiness probes for `podman-oci`, and enforce `image_store::may_run` (`trusted-owners.json` / `public-images.json`) during job submission.
+
 ## [0.68.0] - 2026-12-29
 
 ### Added
