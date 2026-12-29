@@ -7,6 +7,7 @@
 //! [`Row::merge_node`], which refuses a stale revision.
 
 use super::lease::Lease;
+use super::export::ExportSection;
 use super::policy::PlacementPolicy;
 use super::types::Secs;
 use serde::{Deserialize, Serialize};
@@ -337,24 +338,6 @@ pub(crate) struct Sized {
     pub(crate) reason: Option<String>,
 }
 
-/// The node-owned export section.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ExportSection {
-    /// The outcome.
-    pub(crate) state: ExportState,
-    /// One per incarnation.
-    pub(crate) operation_id: Option<String>,
-    /// References and digests, never bodies.
-    pub(crate) receipts: Vec<String>,
-    /// The rescue's status.
-    pub(crate) rescue: RescueState,
-    /// Undeclared bytes under the slot, which die with it.
-    pub(crate) left_behind: Vec<Sized>,
-    /// Declared objects the channel does not hold.
-    pub(crate) remaining: Vec<Sized>,
-}
-
 /// The disk state of teardown, node-owned.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -373,12 +356,75 @@ pub(crate) enum DiskState {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ChannelHolds {
-    /// Every declared object.
+    /// Some operation read exported with every entry off the node.
     All,
-    /// Some of them.
+    /// Something off the node, or an accepted empty rescue, but no `all`.
     Some,
-    /// None.
+    /// Neither.
     Nothing,
+    /// No copy of the journal could be read.
+    Unread,
+    /// The reaper was never armed, so there is nothing to reconcile.
+    NotApplicable,
+}
+
+/// Which reading the reconciliation rests on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ReconSource {
+    /// A copy parsed.
+    Harvested,
+    /// No copy ever arrived.
+    NoHarvest,
+    /// Copies are there and none parses.
+    UnreadableCopy,
+    /// The newest copy carries the node's own `mb` error and no older one parses.
+    NodeError,
+}
+
+/// One object the reconciliation names, with where it is.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ReconObject {
+    /// The output.
+    pub(crate) output_id: String,
+    /// Its hash.
+    pub(crate) sha256: String,
+    /// Where it is.
+    pub(crate) destination: super::channel::Destination,
+    /// Kept until.
+    pub(crate) expires_at: Secs,
+    /// The operation that placed it.
+    pub(crate) operation_id: String,
+    /// False when the entry is only what the node last reported.
+    pub(crate) confirmed: bool,
+}
+
+/// The coordinator's reading of the channel after `gone`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Reconciliation {
+    /// What the channel holds.
+    pub(crate) channel_holds: ChannelHolds,
+    /// The reading's basis; null only for `not_applicable`.
+    pub(crate) source: Option<ReconSource>,
+    /// The `node_revision` the copy covers; null unless harvested.
+    pub(crate) journal_as_of: Option<u64>,
+    /// The coordinator's clock.
+    pub(crate) read_at: Secs,
+    /// True after `harvest_grace`.
+    #[serde(rename = "final")]
+    pub(crate) finished: bool,
+    /// The operation the reading rests on.
+    pub(crate) best_operation: Option<String>,
+    /// Held off the node.
+    pub(crate) objects: Vec<ReconObject>,
+    /// Not held, by code.
+    pub(crate) missing: Vec<super::export::Remaining>,
+    /// The `node_revision` of a newer copy that did not parse.
+    pub(crate) newer_unreadable: Option<u64>,
+    /// The best operation's rescue.
+    pub(crate) rescue: Option<RescueState>,
+    /// Whether an ask was raised.
+    pub(crate) ask: bool,
 }
 
 /// Observations about the machine, node-written.
@@ -466,7 +512,10 @@ pub(crate) struct Row {
     /// Node-owned: export outcome.
     pub(crate) export: ExportSection,
     /// Coordinator-owned: what the channel holds after the node vanished.
-    pub(crate) export_reconciliation: Option<ChannelHolds>,
+    pub(crate) export_reconciliation: Option<Reconciliation>,
+    /// Coordinator-owned: written BEFORE the `StartReaper` verb and never cleared. A row where it
+    /// is false provably never armed a reaper.
+    pub(crate) arming_started: bool,
     /// Node-owned: disk state of teardown.
     pub(crate) teardown_disk: DiskState,
     /// Node-owned: the current lease revision.
@@ -515,6 +564,8 @@ impl Row {
         requested: &[(Category, u64)],
         policy: &PlacementPolicy,
         now: Secs,
+        actor: super::channel::Actor,
+        journal: super::export::Journal,
     ) -> Self {
         Self {
             schema: SCHEMA.to_owned(),
@@ -534,15 +585,9 @@ impl Row {
             delivered_at: None,
             late_ready: false,
             teardown_phase: TeardownPhase::None,
-            export: ExportSection {
-                state: ExportState::None,
-                operation_id: None,
-                receipts: Vec::new(),
-                rescue: RescueState::Missing,
-                left_behind: Vec::new(),
-                remaining: Vec::new(),
-            },
+            export: ExportSection::fresh(actor, journal),
             export_reconciliation: None,
+            arming_started: false,
             teardown_disk: DiskState::NotStarted,
             lease: None,
             policy_digest: policy.digest(),
@@ -581,6 +626,16 @@ impl Row {
             &[],
             policy,
             now,
+            super::channel::Actor {
+                registry: String::new(),
+                lane: String::new(),
+                generation_digest: String::new(),
+            },
+            super::export::Journal {
+                destination: String::new(),
+                prefix: String::new(),
+                config_digest: String::new(),
+            },
         );
         let mut allocation = Allocation::at_intent(Category::Slot, observed);
         allocation.path = Some(path.to_owned());
@@ -704,7 +759,7 @@ impl Row {
             ReservationState::Held => self.doubt_since = None,
             ReservationState::Gone => {
                 self.doubt_since = None;
-                self.tombstoned_at = Some(now);
+                self.tombstoned_at.get_or_insert(now);
             }
         }
         self.recorded_at = now;
@@ -730,8 +785,12 @@ impl Row {
     pub(crate) fn prunable(&self) -> bool {
         !self.active()
             && self.export.remaining.is_empty()
-            && self.export_reconciliation != Some(ChannelHolds::Some)
-            && self.export_reconciliation != Some(ChannelHolds::Nothing)
+            && self.export_reconciliation.as_ref().is_none_or(|reading| {
+                !matches!(
+                    reading.channel_holds,
+                    ChannelHolds::Some | ChannelHolds::Nothing | ChannelHolds::Unread
+                ) && reading.missing.is_empty()
+            })
     }
 }
 
@@ -751,6 +810,38 @@ mod tests {
         }
     }
 
+    fn actor() -> super::super::channel::Actor {
+        super::super::channel::Actor {
+            registry: "registry".to_owned(),
+            lane: "reaper".to_owned(),
+            generation_digest: "digest-1".to_owned(),
+        }
+    }
+
+    fn journal() -> super::super::export::Journal {
+        super::super::export::Journal {
+            destination: "bucket-0".to_owned(),
+            prefix: "journal/inc-1/".to_owned(),
+            config_digest: "cfg".to_owned(),
+        }
+    }
+
+    fn reading(holds: ChannelHolds, missing: Vec<super::super::export::Remaining>) -> Reconciliation {
+        Reconciliation {
+            channel_holds: holds,
+            source: Some(ReconSource::Harvested),
+            journal_as_of: Some(3),
+            read_at: 500,
+            finished: true,
+            best_operation: None,
+            objects: Vec::new(),
+            missing,
+            newer_unreadable: None,
+            rescue: None,
+            ask: false,
+        }
+    }
+
     fn row() -> Row {
         Row::intent(
             "inc-1",
@@ -763,6 +854,8 @@ mod tests {
             ],
             &PlacementPolicy::proposal(),
             100,
+            actor(),
+            journal(),
         )
     }
 
@@ -1039,23 +1132,34 @@ mod tests {
     #[test]
     fn gone_is_a_tombstone_and_a_loss_report_is_never_pruned() {
         let mut row = row();
-        row.export.remaining.push(Sized {
-            path: "evidence/trace.bin".to_owned(),
-            bytes: 7,
-            reason: Some("quota".to_owned()),
-        });
+        row.export
+            .remaining
+            .push(super::super::export::Remaining {
+                output_id: Some("evidence".to_owned()),
+                name: "quota-exceeded".to_owned(),
+                detail: "evidence/trace.bin".to_owned(),
+            });
         row.record_platform(ReservationState::Gone, 500);
         assert!(!row.active());
         assert_eq!(row.tombstoned_at, Some(500));
         assert!(!row.prunable(), "remaining objects are the loss report");
         row.export.remaining.clear();
         assert!(row.prunable());
-        row.export_reconciliation = Some(ChannelHolds::Some);
+        row.export_reconciliation = Some(reading(ChannelHolds::Some, Vec::new()));
         assert!(
             !row.prunable(),
             "a channel holding less than declared is a loss report too"
         );
-        row.export_reconciliation = Some(ChannelHolds::All);
+        row.export_reconciliation = Some(reading(ChannelHolds::Unread, Vec::new()));
+        assert!(!row.prunable(), "an unread channel is a loss report too");
+        row.export_reconciliation = Some(reading(ChannelHolds::All, Vec::new()));
         assert!(row.prunable());
+        let gap = super::super::export::Remaining {
+            output_id: None,
+            name: "lost-with-node".to_owned(),
+            detail: "tree:x".to_owned(),
+        };
+        row.export_reconciliation = Some(reading(ChannelHolds::All, vec![gap]));
+        assert!(!row.prunable(), "a missing entry is a loss report even beside `all`");
     }
 }

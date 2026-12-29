@@ -70,6 +70,16 @@ pub(crate) enum Reason {
     NoFence,
     /// No narrow per-incarnation outputs credential can be minted.
     NoNodeCredential,
+    /// The pinned outputs channel has no operation listing.
+    OutputsListingMissing,
+    /// Exported objects would stay on the node.
+    OutputsDestinationOnNode,
+    /// No separate create-only harvest credential can be minted for the journal prefix.
+    JournalHarvestMissing,
+    /// A declaration whose static shape or geometry is wrong.
+    DeclarationInvalid,
+    /// The policy's own numbers are inconsistent.
+    PolicyInvalid,
     /// No bounded pool for the contract allocation.
     NoContractHeadroom,
     /// The node scheduler does not survive a reboot.

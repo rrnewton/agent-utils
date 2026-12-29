@@ -2,9 +2,10 @@
 //! `export` or `delete` verb here: the node's reaper does those, and the coordinator reaches it
 //! only through `request` and `observe_node`.
 
-use super::census::{Allocation, ChannelHolds, NodeSections, Owner, ReservationState};
+use super::census::{Allocation, NodeSections, Owner, ReservationState};
 use super::lease::{Expiry, ExpiryKind, Lease};
-use super::nodefiles::{Credential, Declaration, InboxRequest, Manifest};
+use super::channel::{Actor, ChannelConfig, ColdHome, DeclaredOutput, StoreSeed};
+use super::nodefiles::{Credential, Declaration, HarvestCredential, InboxRequest, Manifest};
 use super::types::{Refusal, Secs};
 
 /// How a lane is fenced. Only a cgroup is accepted: a process group is not a fence.
@@ -47,7 +48,8 @@ pub(crate) struct Capabilities {
     pub(crate) contract_boundary: Boundary,
     /// The node scheduler survives a reboot.
     pub(crate) reaper_survives_reboot: bool,
-    /// A narrow per-incarnation outputs credential can be minted.
+    /// The channel's own narrow per-incarnation credential can be minted: it writes, reads back
+    /// and re-reads destinations under the object prefix.
     pub(crate) node_credential: bool,
     /// The contract pool.
     pub(crate) contract_pool: ContractPool,
@@ -57,6 +59,15 @@ pub(crate) struct Capabilities {
     pub(crate) can_extend: bool,
     /// The expiry kind it reports.
     pub(crate) expiry: ExpiryKind,
+    /// The pinned outputs channel has the operation listing.
+    pub(crate) outputs_listing: bool,
+    /// This backend's actual channel configuration lands every kind a remote declaration permits,
+    /// and the harvest, at a `manifold` store: a configured bucket AND a Manifold client that does
+    /// not refuse cold objects.
+    pub(crate) outputs_destination_off_node: bool,
+    /// A SEPARATE create-only harvest credential, scoped to the incarnation's journal prefix at
+    /// the destination, can be minted.
+    pub(crate) journal_harvest: bool,
 }
 
 impl Capabilities {
@@ -71,6 +82,9 @@ impl Capabilities {
             can_release: false,
             can_extend: false,
             expiry: ExpiryKind::Guaranteed,
+            outputs_listing: true,
+            outputs_destination_off_node: true,
+            journal_harvest: true,
         }
     }
 }
@@ -159,6 +173,22 @@ pub(crate) struct Node {
     pub(crate) checkout: Option<CheckoutFacts>,
 }
 
+/// What `WriteContract` seeds the node-local assignment store with: `mb init`, `mb assignment
+/// init`, `mb assignment create`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StoreSetup {
+    /// The partition, outputs tree and quotas.
+    pub(crate) seed: StoreSeed,
+    /// The store's coordinator lanes: the actor's registry and lane.
+    pub(crate) coordinator_lanes: Vec<(String, String)>,
+    /// The cold home, from the channel's configuration.
+    pub(crate) cold_home: ColdHome,
+    /// The assignment to create.
+    pub(crate) assignment_id: String,
+    /// Its declared outputs.
+    pub(crate) outputs: Vec<DeclaredOutput>,
+}
+
 /// What the coordinator writes to a node: every file the reaper reads, in the node's clock.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Contract {
@@ -168,8 +198,12 @@ pub(crate) struct Contract {
     pub(crate) lease: Lease,
     /// The manifest of lane roots, with the adopted checkout included.
     pub(crate) manifest: Manifest,
-    /// The narrow outputs credential.
+    /// The channel's own credential.
     pub(crate) credential: Credential,
+    /// The create-only harvest credential.
+    pub(crate) harvest_credential: HarvestCredential,
+    /// What the node-local assignment store is seeded with.
+    pub(crate) store: StoreSetup,
     /// The allocations the node row starts with.
     pub(crate) allocations: Vec<Allocation>,
 }
@@ -315,9 +349,11 @@ pub(crate) trait Backend {
     /// The session's goal state, read back (a leading `/goal` is not journaled, so history
     /// cannot confirm it).
     fn session_goal(&mut self, reservation: &Reservation) -> Option<String>;
-    /// What the outputs channel holds for an operation, for reconciliation once the node is
-    /// gone. The coordinator asks the channel directly.
-    fn channel_status(&self, operation_id: &str) -> ChannelHolds;
+    /// The outputs channel's configuration, read by the adapter and handed to preflight.
+    fn channel_config(&self) -> ChannelConfig;
+    /// The journal objects under `prefix` at the off-node destination, by key: the coordinator's
+    /// read once the node is gone.
+    fn journal_copies(&self, prefix: &str) -> Result<Vec<(String, String)>, Unreadable>;
 }
 
 /// A placement request: everything the adapter needs to establish one lane.
@@ -343,8 +379,16 @@ pub(crate) struct PlacementRequest {
     pub(crate) cache_bytes: u64,
     /// Outputs bytes.
     pub(crate) outputs_bytes: u64,
-    /// Declared output paths, relative to the slot root.
-    pub(crate) declared_outputs: Vec<String>,
+    /// What the export collects, relative to the incarnation root.
+    pub(crate) outputs: Vec<DeclaredOutput>,
+    /// The `output_id` of the handoff output.
+    pub(crate) handoff: String,
+    /// The channel's key for this lane's declarations.
+    pub(crate) assignment_id: String,
+    /// The opaque owner name the lane's quota rides on.
+    pub(crate) owner_record: String,
+    /// The reaper's identity at the channel.
+    pub(crate) actor: Actor,
     /// The brief.
     pub(crate) brief: String,
     /// A goal, sent as a leading `/goal`.

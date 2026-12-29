@@ -7,12 +7,13 @@ use super::backend::{
     PlacementRequest,
 };
 use super::census::{
-    AllocState, BackingClass, Category, ChannelHolds, DiskState, Establish, ExportState, Owner,
+    AllocState, BackingClass, Category, DiskState, Establish, ExportState, Owner,
     Reachable, RescueState, ReservationState, Row, TeardownPhase,
 };
+use super::channel::{Actor, DeclaredOutput, OutputKind};
 use super::clock::Clock;
 use super::fake::{FakeBackend, Point};
-use super::fakehost::{FakeHost, GitState};
+use super::fakehost::FakeHost;
 use super::host::NodeHost;
 use super::lease::{Expiry, ExpiryKind};
 use super::nodefiles::{load, InboxRequest, Manifest, NodeRow, MANIFEST, ROW};
@@ -75,7 +76,26 @@ fn request() -> PlacementRequest {
         state_bytes: GIB,
         cache_bytes: 4 * GIB,
         outputs_bytes: GIB,
-        declared_outputs: vec!["out/result.txt".to_owned()],
+        outputs: vec![
+            DeclaredOutput {
+                output_id: "handoff".to_owned(),
+                path: "outputs/handoff.md".to_owned(),
+                kind: OutputKind::LargeEvidence,
+            },
+            DeclaredOutput {
+                output_id: "rescue".to_owned(),
+                path: "outputs/rescue.bundle".to_owned(),
+                kind: OutputKind::RescueBundle,
+            },
+        ],
+        handoff: "handoff".to_owned(),
+        assignment_id: "assignment-1".to_owned(),
+        owner_record: "lane-owner".to_owned(),
+        actor: Actor {
+            registry: "registry".to_owned(),
+            lane: "reaper".to_owned(),
+            generation_digest: "digest-1".to_owned(),
+        },
         brief: "do the work".to_owned(),
         goal: None,
         orientation: None,
@@ -158,7 +178,7 @@ impl Lab {
 
     /// The lane writes its declared output, as it would while working.
     fn lane_works(&self) {
-        self.host().write_file("/work/checkout/out/result.txt", 128);
+        self.host().write_file("/work/outputs/result.txt", 128);
         self.host().spawn(100, true, &["/work/checkout"]);
     }
 
@@ -982,36 +1002,6 @@ fn crash_mid_slot_creation_deletes_by_manifest() {
 }
 
 #[test]
-fn crash_mid_export_retries_idempotently() {
-    let mut lab = Lab::new();
-    let _ = lab.est();
-    lab.lane_works();
-    // The salvage quota takes the empty rescue record but not the 128-byte output.
-    lab.p.backend.channel.quota_bytes = Some(100);
-    let policy = lab.policy();
-    // Past E but inside the horizon, so the export is still partial and not yet stranded.
-    lab.advance(policy.lane_lease - policy.margin() + 3 * policy.poll_interval);
-    assert_eq!(lab.node().sections.export.state, ExportState::Partial);
-    assert_eq!(lab.p.backend.channel.puts, 1);
-    assert!(
-        lab.lane_bytes() > 0,
-        "nothing is deleted until the export is whole"
-    );
-    lab.p.backend.channel.quota_bytes = None;
-    lab.run_to_teardown_end(4 * policy.poll_interval);
-    assert_eq!(lab.node().sections.export.state, ExportState::Exported);
-    assert_eq!(
-        lab.p.backend.channel.puts, 2,
-        "the declared output and the rescue each landed once"
-    );
-    assert!(lab.p.backend.channel.calls >= 2);
-    assert_eq!(
-        lab.node().sections.teardown_disk,
-        DiskState::DeletedVerified
-    );
-}
-
-#[test]
 fn crash_in_unwind_window_is_swept() {
     let mut lab = Lab::new();
     lab.crash_before_bind();
@@ -1110,7 +1100,7 @@ fn early_stop_runs_the_same_timeline() {
         outcome,
         StopOutcome::TornDown {
             export: ExportState::Exported,
-            rescue: RescueState::Empty,
+            rescue: Some(RescueState::Empty),
         }
     );
     let node = lab.node();
@@ -1248,29 +1238,6 @@ fn reboot_keeps_identity_and_the_scheduler_fires_again() {
     assert!(lab.p.backend.ticks > before, "the scheduler fired again");
     assert_eq!(lab.count(&Action::Rebooted), 1);
     assert!(lab.row().active());
-}
-
-#[test]
-fn early_disappearance_reconciles_the_channel() {
-    let mut lab = Lab::new();
-    let _ = lab.est();
-    lab.lane_works();
-    lab.p.backend.channel.quota_bytes = Some(100);
-    let policy = lab.policy();
-    lab.advance(policy.lane_lease);
-    lab.p.backend.platform_expires();
-    let row = lab.p.census_pass(INC).expect("row");
-    assert!(row.tombstoned_at.is_some());
-    assert_eq!(row.node, Reachable::No);
-    assert_eq!(
-        row.export_reconciliation,
-        Some(ChannelHolds::Some),
-        "the channel holds some of it"
-    );
-    assert!(
-        !row.prunable(),
-        "a tombstone with an unreconciled loss is not pruned"
-    );
 }
 
 // ---------- single driver ----------
@@ -1426,7 +1393,7 @@ fn sweep_is_terminal_against_late_establish_verbs() {
         (Reason::NodeWriteFailed, "swept")
     );
     let slot = super::backend::NodeSlot {
-        root: declaration.slot_root.clone(),
+        root: declaration.checkout(),
     };
     let bound = lab
         .p
@@ -1701,9 +1668,10 @@ fn warning_is_written_in_the_phase_step() {
         + policy.poll_interval;
     lab.advance(warn_in);
     assert_eq!(lab.count(&Action::Warned), 1);
-    let marker = lab.host().disk("/work/checkout/EXPIRING");
-    assert!(
-        marker.exists(),
+    let marker = lab.host().disk("/work/outputs/handoff.md");
+    assert_eq!(
+        std::fs::read_to_string(marker).ok().as_deref(),
+        Some("EXPIRING"),
         "EXPIRING is written to the declared handoff path"
     );
     lab.advance(policy.poll_interval);
@@ -1755,6 +1723,7 @@ fn worst_case_lateness_step_and_full_budgets_end_by_the_horizon() {
     lab.p.backend.channel.export_takes = policy.export;
     lab.p.backend.faults.quiesce_takes = policy.quiesce;
     lab.p.backend.faults.delete_takes = policy.delete / 4; // four lane roots
+    lab.p.backend.journal.set_takes(policy.harvest);
     let node_now = lab.p.backend.node_clock.now();
     lab.p.backend.node_clock.set(node_now - policy.skew_step);
     lab.advance(policy.lane_lease + HOUR);
@@ -1803,7 +1772,7 @@ fn next_fire_is_always_in_the_future() {
     let policy = lab.policy();
     let _ = lab.est();
     lab.lane_works();
-    lab.p.backend.channel.quota_bytes = Some(100);
+    lab.p.backend.channel.refuse_all = Some("down".to_owned());
     lab.p.backend.channel.export_takes = policy.export;
     lab.advance(policy.lane_lease + 2 * HOUR);
     let state = lab.node().sections.export.state;
@@ -1852,82 +1821,26 @@ fn node_verbs_hold_the_incarnation_lock_for_their_whole_run() {
         owner: owner(),
         purpose: String::new(),
         git_identity: String::new(),
-        slot_root: "/work/checkout".to_owned(),
-        declared_outputs: Vec::new(),
-        handoff_path: String::new(),
-        retention_expires: 0,
+        assignment_id: String::new(),
+        owner_record: String::new(),
+        incarnation_root: "/work".to_owned(),
+        actor: Actor {
+            registry: String::new(),
+            lane: String::new(),
+            generation_digest: String::new(),
+        },
+        handoff: String::new(),
+        outputs: Vec::new(),
+        journal: super::export::Journal {
+            destination: String::new(),
+            prefix: String::new(),
+            config_digest: String::new(),
+        },
         allocations: Vec::new(),
     };
     let busy = lab.p.backend.create_slot(&node, &declaration).unwrap_err();
     assert!(busy.detail.contains("lock is busy"), "{busy}");
     other.release_dead();
-}
-
-#[test]
-fn credential_outlives_the_horizon_and_the_fake_enforces_its_expiry() {
-    let mut lab = Lab::new();
-    let policy = lab.policy();
-    let _ = lab.est();
-    lab.lane_works();
-    let credential: super::nodefiles::Credential =
-        load(&lab.p.backend.store(), super::nodefiles::CREDENTIAL).expect("credential");
-    let horizon = lab.lease().horizon();
-    assert_eq!(
-        credential.expires,
-        horizon + policy.doubt_budget,
-        "G plus the doubt budget when no ceiling is reported"
-    );
-    // An export blocked past the horizon keeps retrying; once the credential lapses, the channel
-    // refuses it for that reason.
-    lab.p.backend.channel.refuse_all = Some("down".to_owned());
-    lab.advance(policy.lane_lease + policy.doubt_budget + 2 * policy.poll_interval);
-    lab.p.backend.channel.refuse_all = None;
-    lab.advance(2 * policy.poll_interval);
-    let node = lab.node();
-    assert_eq!(node.sections.export.state, ExportState::Stranded);
-    assert!(
-        node.sections
-            .export
-            .remaining
-            .iter()
-            .any(|r| r.reason.as_deref() == Some("credential expired")),
-        "{:?}",
-        node.sections.export.remaining
-    );
-    assert!(lab.lane_bytes() > 0, "stranded outputs are never deleted");
-}
-
-#[test]
-fn export_attempt_deadline_is_per_attempt_with_a_stable_id() {
-    let mut lab = Lab::new();
-    let policy = lab.policy();
-    let _ = lab.est();
-    lab.lane_works();
-    lab.p.backend.channel.refuse_all = Some("down".to_owned());
-    lab.advance(policy.lane_lease - policy.margin() + 4 * policy.poll_interval);
-    let requests = &lab.p.backend.channel.requests;
-    assert!(requests.len() >= 3, "several attempts: {}", requests.len());
-    assert!(
-        requests
-            .iter()
-            .all(|r| r.operation_id == requests[0].operation_id),
-        "one id per incarnation"
-    );
-    for pair in requests.windows(2) {
-        assert!(
-            pair[1].deadline > pair[0].deadline,
-            "each attempt has its own deadline"
-        );
-        assert_eq!(
-            pair[1].deadline - pair[1].node_now,
-            policy.export,
-            "attempt start plus the export budget"
-        );
-    }
-    assert!(
-        requests.iter().all(|r| r.frame() == requests[0].frame()),
-        "the frame never changes across attempts"
-    );
 }
 
 // ---------- quiesce ----------
@@ -2017,249 +1930,6 @@ fn unreachable_node_stop_does_not_halt() {
 
 // ---------- outputs ----------
 
-fn export_request(
-    commit: &str,
-    rescue: Option<super::outputs::RescueRecord>,
-) -> super::outputs::ExportRequest {
-    super::outputs::ExportRequest {
-        operation_id: "export:inc-1".to_owned(),
-        owner: owner(),
-        commit: commit.to_owned(),
-        slot_root: "/work/checkout".to_owned(),
-        retention_expires: 1_000_000,
-        deadline: 500,
-        node_now: 100,
-        credential_expires: 10_000,
-        objects: vec![super::outputs::ExportObject {
-            name: "out/result.txt".to_owned(),
-            bytes: 128,
-            sha256: "aa".to_owned(),
-        }],
-        rescue,
-    }
-}
-
-fn empty_rescue() -> Option<super::outputs::RescueRecord> {
-    Some(super::outputs::RescueRecord::Empty {
-        head: "head-1".to_owned(),
-        upstream: "origin/main".to_owned(),
-    })
-}
-
-#[test]
-fn export_three_answers() {
-    use super::outputs::{ExportAnswer, FakeChannel, OutputsChannel};
-    let mut whole = FakeChannel::default();
-    assert!(matches!(
-        whole.export_and_verify(&export_request("c1", empty_rescue())),
-        ExportAnswer::Exported { .. }
-    ));
-    let mut refused = FakeChannel::default();
-    refused.refuse_all = Some("no".to_owned());
-    assert!(matches!(
-        refused.export_and_verify(&export_request("c1", empty_rescue())),
-        ExportAnswer::Refused { .. }
-    ));
-    let mut partial = FakeChannel::default();
-    partial.quota_bytes = Some(100);
-    assert!(matches!(
-        partial.export_and_verify(&export_request("c1", empty_rescue())),
-        ExportAnswer::Partial { .. }
-    ));
-}
-
-#[test]
-fn retry_may_supply_the_rescue_the_first_attempt_lacked() {
-    use super::outputs::{ExportAnswer, FakeChannel, OutputsChannel};
-    let mut channel = FakeChannel::default();
-    match channel.export_and_verify(&export_request("c1", None)) {
-        ExportAnswer::Refused { reason, .. } => {
-            assert_eq!(reason.as_deref(), Some("rescue-missing"))
-        }
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(channel.puts, 0, "the first attempt landed nothing");
-    let again = channel.export_and_verify(&export_request("c1", empty_rescue()));
-    assert!(matches!(again, ExportAnswer::Exported { .. }), "{again:?}");
-}
-
-#[test]
-fn different_request_under_a_used_operation_id_is_refused() {
-    use super::outputs::{ExportAnswer, FakeChannel, OutputsChannel};
-    let mut channel = FakeChannel::default();
-    assert!(matches!(
-        channel.export_and_verify(&export_request("c1", empty_rescue())),
-        ExportAnswer::Exported { .. }
-    ));
-    let before = channel.status("export:inc-1");
-    match channel.export_and_verify(&export_request("c2", empty_rescue())) {
-        ExportAnswer::Refused { reason, .. } => {
-            assert_eq!(reason.as_deref(), Some("operation-frame-mismatch"))
-        }
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(
-        channel.status("export:inc-1"),
-        before,
-        "the stored request is untouched"
-    );
-    assert_eq!(before, ChannelHolds::All);
-    // A refusal that landed nothing still fixes the frame.
-    let mut fresh = FakeChannel::default();
-    let _ = fresh.export_and_verify(&export_request("c1", None));
-    match fresh.export_and_verify(&export_request("c2", empty_rescue())) {
-        ExportAnswer::Refused { reason, .. } => {
-            assert_eq!(reason.as_deref(), Some("operation-frame-mismatch"))
-        }
-        other => panic!("{other:?}"),
-    }
-    // A later deadline is not a different request.
-    let mut later = export_request("c1", empty_rescue());
-    later.deadline += 10_000;
-    assert!(matches!(
-        channel.export_and_verify(&later),
-        ExportAnswer::Exported { .. }
-    ));
-}
-
-#[test]
-fn rescue_object_is_required_or_proven_empty() {
-    let mut lab = Lab::new();
-    let _ = lab.est();
-    lab.lane_works();
-    // Unpushed commits: a bundle is made and exported.
-    lab.host().set_git(
-        "/work/checkout",
-        &GitState {
-            head: "head-9".to_owned(),
-            upstream: "origin/main".to_owned(),
-            unpushed: 2,
-            dirty: true,
-            untracked_bytes: 64,
-        },
-    );
-    let _ = lab.p.stop(INC);
-    let export = lab.node().sections.export;
-    assert_eq!(export.rescue, RescueState::Present);
-    assert!(
-        export
-            .receipts
-            .iter()
-            .any(|r| r.starts_with("rescue-head-9@")),
-        "{:?}",
-        export.receipts
-    );
-}
-
-#[test]
-fn a_lane_with_no_rescue_cannot_be_deleted() {
-    let mut lab = Lab::new();
-    let _ = lab.est();
-    lab.lane_works();
-    // No git state at all: neither a bundle nor a proof of emptiness can be made.
-    std::fs::remove_file(lab.host().disk("/work/checkout/.fake-git.json")).unwrap();
-    let outcome = lab.p.stop(INC);
-    assert_eq!(
-        outcome,
-        StopOutcome::Blocked {
-            outcome: "export_incomplete".to_owned()
-        }
-    );
-    assert_eq!(lab.node().sections.export.rescue, RescueState::Missing);
-    assert!(lab.lane_bytes() > 0);
-}
-
-#[test]
-fn rescue_touches_no_branch() {
-    let mut lab = Lab::new();
-    let _ = lab.est();
-    let git = lab.host().disk("/work/checkout/.fake-git.json");
-    let before = std::fs::read_to_string(&git).unwrap();
-    let _ = lab.p.stop(INC);
-    assert_eq!(lab.host().rescues_made(), 1);
-    // The rescue read the state and wrote nothing (the delete removed the whole checkout later).
-    assert!(before.contains("head-1"));
-}
-
-#[test]
-fn clean_lane_exports_an_empty_rescue_record() {
-    let mut lab = Lab::new();
-    let _ = lab.est();
-    let _ = lab.p.stop(INC);
-    let export = lab.node().sections.export;
-    assert_eq!(export.rescue, RescueState::Empty);
-    assert!(
-        export
-            .receipts
-            .iter()
-            .any(|r| r.starts_with("rescue-empty:head-1:origin/main@")),
-        "{:?}",
-        export.receipts
-    );
-}
-
-#[test]
-fn undeclared_bytes_stay_behind() {
-    let mut lab = Lab::new();
-    let _ = lab.est();
-    lab.lane_works();
-    lab.host().write_file("/work/checkout/junk.bin", 777);
-    let _ = lab.p.stop(INC);
-    let export = lab.node().sections.export;
-    let left = export
-        .left_behind
-        .iter()
-        .find(|item| item.path == "junk.bin")
-        .expect("named");
-    assert_eq!(left.bytes, 777);
-    assert!(
-        export.receipts.iter().all(|r| !r.contains("junk")),
-        "never exported"
-    );
-    assert_eq!(lab.lane_bytes(), 0, "and it died with the slot");
-}
-
-#[test]
-fn partial_export_retries_until_the_horizon_then_strands() {
-    let mut lab = Lab::new();
-    let policy = lab.policy();
-    let _ = lab.est();
-    lab.lane_works();
-    lab.p.backend.channel.quota_bytes = Some(100);
-    lab.advance(policy.lane_lease - policy.margin() + 4 * policy.poll_interval);
-    assert_eq!(lab.node().sections.export.state, ExportState::Partial);
-    let calls = lab.p.backend.channel.calls;
-    lab.advance(policy.margin() + HOUR);
-    assert_eq!(
-        lab.node().sections.export.state,
-        ExportState::Stranded,
-        "the label changes at H"
-    );
-    assert!(
-        lab.p.backend.channel.calls > calls,
-        "and the retries do not stop"
-    );
-}
-
-#[test]
-fn stranded_outputs_are_not_deleted() {
-    let mut lab = Lab::new();
-    let policy = lab.policy();
-    let _ = lab.est();
-    lab.lane_works();
-    lab.p.backend.channel.quota_bytes = Some(100);
-    lab.advance(policy.lane_lease + HOUR);
-    assert_eq!(lab.node().sections.export.state, ExportState::Stranded);
-    assert!(
-        lab.host().disk("/work/checkout/out/result.txt").exists(),
-        "the output is still on the node"
-    );
-    assert_ne!(
-        lab.node().sections.teardown_disk,
-        DiskState::DeletedVerified
-    );
-}
-
 // ---------- teardown and stop ----------
 
 #[test]
@@ -2279,7 +1949,7 @@ fn stop_outcomes_are_typed_and_never_claim_release() {
         lab.p.stop(INC),
         StopOutcome::TornDown {
             export: ExportState::Exported,
-            rescue: RescueState::Empty
+            rescue: Some(RescueState::Empty)
         }
     );
 }
@@ -2484,6 +2154,37 @@ fn scenario(check: Check) -> Scenario {
             Box::new(|l| l.p.backend.faults.reaper_dead = true),
             Step::DeliverBrief,
             Reason::BeginUnacknowledged,
+        ),
+        Check::OutputsListing => boxed(
+            Box::new(|l| l.p.backend.caps.outputs_listing = false),
+            Step::Preflight,
+            Reason::OutputsListingMissing,
+        ),
+        Check::OutputsDestination => boxed(
+            Box::new(|l| l.p.backend.caps.outputs_destination_off_node = false),
+            Step::Preflight,
+            Reason::OutputsDestinationOnNode,
+        ),
+        Check::JournalHarvest => boxed(
+            Box::new(|l| l.p.backend.caps.journal_harvest = false),
+            Step::Preflight,
+            Reason::JournalHarvestMissing,
+        ),
+        Check::DeclarationShape => boxed(
+            Box::new(|l| {
+                l.p.policy
+                    .envspecs
+                    .get_mut("monorepo-checkout")
+                    .expect("the proposal's envspec")
+                    .checkout_root = "/checkout".to_owned();
+            }),
+            Step::Preflight,
+            Reason::DeclarationInvalid,
+        ),
+        Check::PolicyValid => boxed(
+            Box::new(|l| l.p.policy.min_export_window = l.p.policy.export),
+            Step::Preflight,
+            Reason::PolicyInvalid,
         ),
     }
 }
@@ -2753,6 +2454,12 @@ fn incarnation_isolation() {
         &[(Category::Slot, GIB)],
         &policy,
         START,
+        request().actor,
+        super::export::Journal {
+            destination: String::new(),
+            prefix: String::new(),
+            config_digest: String::new(),
+        },
     );
     lab.p.rows.write(&other).unwrap();
     let before = lab.p.rows.load("inc-2").unwrap();

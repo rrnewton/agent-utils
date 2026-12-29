@@ -9,21 +9,21 @@ use super::backend::{
     Reservation, ReserveRequest, Unreadable,
 };
 use super::census::{
-    AllocState, Backing, BackingClass, Category, ChannelHolds, ExportState, Identity,
-    ReservationState,
+    AllocState, Backing, BackingClass, Category, ExportState, Identity, ReservationState,
 };
+use super::channel::{ChannelConfig, ColdHome, FakeChannel};
 use super::clock::{Clock, ManualClock};
+use super::export::{ExportSection, FakeJournal};
 use super::fakehost::{FakeHost, GitState};
-use super::host::NodeHost;
+use super::host::{GitFacts, NodeHost};
 use super::lease::{Expiry, ExpiryKind};
 use super::nodefiles::{
-    load, push_request, save, Declaration, InboxRequest, Manifest, NodeRow, CREDENTIAL,
-    DECLARATION, LEASE, MANIFEST, REJECTED, ROW,
+    load, push_request, save, Declaration, InboxRequest, Manifest, NodeRow, DECLARATION,
+    HARVEST_CREDENTIAL, LEASE, MANIFEST, NODE_CREDENTIAL, REJECTED, ROW,
 };
-use super::outputs::{FakeChannel, OutputsChannel};
 use super::policy::PlacementPolicy;
 use super::reaper::{chain_head, tick, Rejection, TickCtx, TickReport};
-use super::store::{FsStore, NodeStore};
+use super::store::{FlakyStore, FsStore, NodeStore};
 use super::types::{Reason, Refusal, Secs, Step};
 use std::path::PathBuf;
 
@@ -96,6 +96,15 @@ pub(crate) struct Faults {
     pub(crate) quiesce_takes: Secs,
     /// How long each lane-root delete takes on the node's clocks.
     pub(crate) delete_takes: Secs,
+    /// Reading the declared outputs moves the node's wall clock by this much (negative: back),
+    /// and nothing else's.
+    pub(crate) capture_wall_step: Secs,
+    /// The node-local store is seeded without the last declared output.
+    pub(crate) store_drops_output: bool,
+    /// The store's own `init` refuses what it is given.
+    pub(crate) store_init_refused: bool,
+    /// The next tick's store accepts this many writes, then fails; one tick only.
+    pub(crate) store_writes_before_failure: Option<usize>,
 }
 
 impl Faults {
@@ -139,6 +148,10 @@ impl Faults {
             also_push_after_begin: None,
             quiesce_takes: 0,
             delete_takes: 0,
+            capture_wall_step: 0,
+            store_drops_output: false,
+            store_init_refused: false,
+            store_writes_before_failure: None,
         }
     }
 }
@@ -169,8 +182,14 @@ pub(crate) struct FakeBackend {
     pub(crate) caps: Capabilities,
     /// Programmed faults.
     pub(crate) faults: Faults,
-    /// The outputs channel the reaper reaches with its narrow credential.
+    /// The outputs channel the reaper reaches with the node credential.
     pub(crate) channel: FakeChannel,
+    /// The off-node journal destination the reaper reaches with the harvest credential.
+    pub(crate) journal: FakeJournal,
+    /// A monotonic clock: it only ever moves forward, whatever the wall clocks do.
+    pub(crate) mono: ManualClock,
+    /// The channel's configuration, as the adapter reads it.
+    pub(crate) config: ChannelConfig,
     policy: PlacementPolicy,
     /// Every backend verb, in the order the adapter called it.
     pub(crate) log: Vec<String>,
@@ -222,17 +241,31 @@ impl FakeBackend {
                     unpushed: 0,
                     dirty: false,
                     untracked_bytes: 0,
+                    ..GitState::default()
                 },
             );
         }
         let coord = ManualClock::at(coord_start);
         let node_clock = ManualClock::at(coord_start + offset);
-        let mut channel = FakeChannel::default();
-        channel.clocks = vec![coord.clone(), node_clock.clone()];
+        let mono = ManualClock::at(0);
+        let config = ChannelConfig {
+            cold_home: ColdHome::Manifold {
+                bucket: "bucket-0".to_owned(),
+                prefix: "cold".to_owned(),
+            },
+            manifold_client: true,
+        };
+        let mut channel = FakeChannel::new(config.clone(), Box::new(host.clone()), node_clock.clone());
+        channel.clocks = vec![coord.clone(), node_clock.clone(), mono.clone()];
+        let journal = FakeJournal::new(node_clock.clone());
+        journal.spend_on_put(vec![coord.clone(), node_clock.clone(), mono.clone()], 0);
         Self {
             root,
             coord,
             node_clock,
+            mono,
+            config,
+            journal,
             caps: Capabilities::good(),
             faults,
             channel,
@@ -253,6 +286,18 @@ impl FakeBackend {
             reports: Vec::new(),
             ends: Vec::new(),
         }
+    }
+
+    /// Change the outputs channel's configuration, before the lane is established.
+    pub(crate) fn set_channel_config(&mut self, config: ChannelConfig) {
+        let clocks = self.channel.clocks.clone();
+        self.channel = FakeChannel::new(
+            config.clone(),
+            Box::new(self.host()),
+            self.node_clock.clone(),
+        );
+        self.channel.clocks = clocks;
+        self.config = config;
     }
 
     /// The node's machine, rebuilt from its files.
@@ -371,10 +416,19 @@ impl FakeBackend {
 
     /// Fire the reaper once, now, from files rebuilt for the purpose.
     pub(crate) fn tick_now(&mut self) -> TickReport {
-        let mut store = self.store();
+        let mut store = FlakyStore {
+            inner: self.store(),
+            writes_left: self.faults.store_writes_before_failure.take(),
+        };
         let mut host = TimedHost {
+            wall: self.node_clock.clone(),
+            capture_wall_step: self.faults.capture_wall_step,
             inner: self.host(),
-            clocks: vec![self.coord.clone(), self.node_clock.clone()],
+            clocks: vec![
+                self.coord.clone(),
+                self.node_clock.clone(),
+                self.mono.clone(),
+            ],
             freeze_takes: self.faults.quiesce_takes,
             delete_takes: self.faults.delete_takes,
         };
@@ -384,8 +438,10 @@ impl FakeBackend {
                 store: &mut store,
                 host: &mut host,
                 channel: &mut self.channel,
+                journal: &mut self.journal,
                 now,
                 clock: &self.node_clock,
+                mono: &self.mono,
                 incarnation: &self.incarnation,
                 policy: &self.policy,
             };
@@ -778,8 +834,15 @@ impl Backend for FakeBackend {
         self.goal.clone()
     }
 
-    fn channel_status(&self, operation_id: &str) -> ChannelHolds {
-        self.channel.status(operation_id)
+    fn channel_config(&self) -> ChannelConfig {
+        self.config.clone()
+    }
+
+    fn journal_copies(&self, prefix: &str) -> Result<Vec<(String, String)>, Unreadable> {
+        if *self.journal.unreachable.borrow() {
+            return Err(Unreadable("the journal destination does not answer".to_owned()));
+        }
+        Ok(self.journal.read_prefix(prefix))
     }
 }
 
@@ -810,10 +873,47 @@ impl FakeBackend {
         write(store, DECLARATION, &contract.declaration)?;
         self.mid_point(step, "write_contract")?;
         write(store, MANIFEST, &contract.manifest)?;
-        write(store, CREDENTIAL, &contract.credential)?;
+        write(store, NODE_CREDENTIAL, &contract.credential)?;
+        write(store, HARVEST_CREDENTIAL, &contract.harvest_credential)?;
         write(store, LEASE, &contract.lease)?;
+        // Seed the node-local assignment store, then read it back: the declarations the spent
+        // fingerprint covers and the manifest we check against must be one list.
+        let setup = &contract.store;
+        if self.faults.store_init_refused {
+            return Err(Refusal::new(
+                step,
+                Reason::NodeWriteFailed,
+                "store-init-refused: the outputs tree is not acceptable",
+            ));
+        }
+        self.channel
+            .init_store(
+                setup.seed.clone(),
+                setup.coordinator_lanes.clone(),
+                &setup.cold_home,
+            )
+            .map_err(|error| Refusal::new(step, Reason::NodeWriteFailed, format!("store-init-refused: {error}")))?;
+        let mut outputs = setup.outputs.clone();
+        if self.faults.store_drops_output {
+            outputs.pop();
+        }
+        self.channel
+            .create_assignment(&setup.assignment_id, outputs)
+            .map_err(|error| Refusal::new(step, Reason::NodeWriteFailed, error))?;
+        if self.channel.read_assignment(&setup.assignment_id).as_ref() != Some(&setup.outputs) {
+            return Err(Refusal::new(
+                step,
+                Reason::NodeWriteFailed,
+                "store-declaration-mismatch",
+            ));
+        }
         let now = self.node_clock.now();
-        let sections = NodeRow::empty_sections(contract.allocations.clone(), Some(contract.lease));
+        let export = ExportSection::fresh(
+            contract.declaration.actor.clone(),
+            contract.declaration.journal.clone(),
+        );
+        let sections =
+            NodeRow::empty_sections(contract.allocations.clone(), Some(contract.lease), export);
         let mut row = NodeRow::fresh(now, sections);
         row.chain_head = chain_head(store, &contract.lease);
         write(store, ROW, &row)?;
@@ -925,7 +1025,7 @@ impl FakeBackend {
             return Err(Self::crashed(step, "create_slot", Point::After));
         }
         Ok(NodeSlot {
-            root: declaration.slot_root.clone(),
+            root: declaration.checkout(),
         })
     }
 
@@ -951,6 +1051,8 @@ impl FakeBackend {
 /// The fake host with durations: freezing the lane and deleting a root take time on the node's
 /// clocks, so a test can spend the budgets the margin pays for.
 struct TimedHost {
+    wall: ManualClock,
+    capture_wall_step: Secs,
     inner: FakeHost,
     clocks: Vec<ManualClock>,
     freeze_takes: Secs,
@@ -989,24 +1091,46 @@ impl NodeHost for TimedHost {
         self.spend(self.delete_takes);
         self.inner.remove_tree(path)
     }
-    fn read_declared(
+    fn kill_call_scope(&mut self) {
+        self.inner.kill_call_scope();
+    }
+    fn file_exists(&self, node_path: &str) -> bool {
+        self.inner.file_exists(node_path)
+    }
+    fn write_text(&mut self, node_path: &str, text: &str) -> Result<(), String> {
+        self.inner.write_text(node_path, text)
+    }
+    fn lane_commit(&self, checkout: &str) -> String {
+        self.inner.lane_commit(checkout)
+    }
+    fn git_facts(&self, checkout: &str) -> Option<GitFacts> {
+        self.inner.git_facts(checkout)
+    }
+    fn evidence(
         &self,
-        slot_root: &str,
-        declared: &[String],
-    ) -> Vec<super::outputs::ExportObject> {
-        self.inner.read_declared(slot_root, declared)
+        checkout: &str,
+        incarnation_root: &str,
+        outputs: &[super::channel::DeclaredOutput],
+        bundle_rel: &str,
+    ) -> String {
+        self.inner
+            .evidence(checkout, incarnation_root, outputs, bundle_rel)
     }
-    fn left_behind(&self, slot_root: &str, declared: &[String]) -> Vec<super::census::Sized> {
-        self.inner.left_behind(slot_root, declared)
+    fn build_bundle(
+        &mut self,
+        checkout: &str,
+        bundle_abs: &str,
+        evidence: &str,
+    ) -> Result<(), String> {
+        self.inner.build_bundle(checkout, bundle_abs, evidence)
     }
-    fn lane_commit(&self, slot_root: &str) -> String {
-        self.inner.lane_commit(slot_root)
-    }
-    fn make_rescue(&mut self, slot_root: &str) -> Result<super::outputs::RescueRecord, String> {
-        self.inner.make_rescue(slot_root)
-    }
-    fn write_marker(&mut self, path: &str, content: &str) {
-        self.inner.write_marker(path, content);
+    fn read_outputs(
+        &self,
+        incarnation_root: &str,
+        outputs: &[super::channel::DeclaredOutput],
+    ) -> Vec<(String, Option<super::channel::FileFacts>)> {
+        self.wall.advance(self.capture_wall_step);
+        self.inner.read_outputs(incarnation_root, outputs)
     }
 }
 

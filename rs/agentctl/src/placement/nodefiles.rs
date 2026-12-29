@@ -1,7 +1,9 @@
 //! The files of a node's contract directory: declaration, lease, manifest, the node's row and
 //! the inbox. Their shapes are what the reaper trusts, so each loads fail-closed.
 
-use super::census::{Allocation, DiskState, ExportSection, Identity, Machine, NodeSections, Owner};
+use super::census::{Allocation, Category, DiskState, Identity, Machine, NodeSections, Owner};
+use super::channel::{Actor, DeclaredOutput};
+use super::export::{ExportSection, Journal};
 use super::lease::Lease;
 use super::store::NodeStore;
 use super::types::Secs;
@@ -11,7 +13,8 @@ pub(crate) const DECLARATION: &str = "declaration.json";
 pub(crate) const LEASE: &str = "lease.json";
 pub(crate) const MANIFEST: &str = "manifest.json";
 pub(crate) const ROW: &str = "row.json";
-pub(crate) const CREDENTIAL: &str = "credential.json";
+pub(crate) const NODE_CREDENTIAL: &str = "node.credential";
+pub(crate) const HARVEST_CREDENTIAL: &str = "harvest.credential";
 pub(crate) const INBOX: &str = "inbox";
 pub(crate) const REJECTED: &str = "inbox/rejected";
 
@@ -27,16 +30,51 @@ pub(crate) struct Declaration {
     pub(crate) purpose: String,
     /// Applied to the adopted checkout at `CreateSlot`.
     pub(crate) git_identity: String,
-    /// Where the lane's slot root is.
-    pub(crate) slot_root: String,
-    /// Declared output paths under the slot root; only these are exported.
-    pub(crate) declared_outputs: Vec<String>,
-    /// Where `EXPIRING` is written.
-    pub(crate) handoff_path: String,
-    /// How long exported objects are kept; fixed here so every export attempt sends one value.
-    pub(crate) retention_expires: Secs,
+    /// The channel's key for this lane's declarations.
+    pub(crate) assignment_id: String,
+    /// The opaque name the lane's quota rides on; the same for every export.
+    pub(crate) owner_record: String,
+    /// Absolute: the directory that holds the checkout and the outputs allocation as siblings.
+    pub(crate) incarnation_root: String,
+    /// The reaper's identity at the channel.
+    pub(crate) actor: Actor,
+    /// The `output_id` of the declared handoff output.
+    pub(crate) handoff: String,
+    /// What the export collects, relative to the incarnation root.
+    pub(crate) outputs: Vec<DeclaredOutput>,
+    /// The harvest address, pinned at establish.
+    pub(crate) journal: Journal,
     /// One per allocation, with a path each.
     pub(crate) allocations: Vec<Allocation>,
+}
+
+impl Declaration {
+    /// The checkout: the `slot` allocation's path.
+    pub(crate) fn checkout(&self) -> String {
+        self.allocations
+            .iter()
+            .find(|allocation| allocation.category == Category::Slot)
+            .and_then(|allocation| allocation.path.clone())
+            .expect("a declaration has a slot allocation")
+    }
+
+    /// A declared output's absolute path on the node.
+    pub(crate) fn output_abs(&self, output_id: &str) -> String {
+        let output = self
+            .outputs
+            .iter()
+            .find(|output| output.output_id == output_id)
+            .expect("the output is declared");
+        format!("{}/{}", self.incarnation_root, output.path)
+    }
+
+    /// The declared rescue bundle.
+    pub(crate) fn bundle(&self) -> &DeclaredOutput {
+        self.outputs
+            .iter()
+            .find(|output| output.kind == super::channel::OutputKind::RescueBundle)
+            .expect("a declaration has one rescue bundle")
+    }
 }
 
 /// One lane root the reaper may delete.
@@ -60,7 +98,8 @@ pub(crate) struct Manifest {
     pub(crate) entries: Vec<ManifestEntry>,
 }
 
-/// The narrow per-incarnation outputs credential: write-only export, expiring.
+/// The channel's own narrow per-incarnation credential: it writes, reads back and re-reads
+/// destinations under the object prefix. Expiring.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Credential {
@@ -68,6 +107,19 @@ pub(crate) struct Credential {
     pub(crate) incarnation: String,
     /// When it stops working, in the node clock.
     pub(crate) expires: Secs,
+}
+
+/// The harvest credential: create-only under one incarnation's journal prefix, with no read,
+/// list or delete. Expiring.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HarvestCredential {
+    /// The incarnation it is scoped to.
+    pub(crate) incarnation: String,
+    /// When it stops working, in the node clock.
+    pub(crate) expires: Secs,
+    /// The only prefix it may create under.
+    pub(crate) prefix: String,
 }
 
 /// A request from the coordinator, applied and acknowledged by the node.
@@ -118,6 +170,10 @@ pub(crate) struct NodeRow {
     pub(crate) contract_digest: String,
     /// The last typed outcome a waiting `stop` can read.
     pub(crate) last_outcome: Option<String>,
+    /// The evidence digest the staged rescue bundle was built from, so a later window presents
+    /// it again only when this window's digest equals it.
+    #[serde(default)]
+    pub(crate) staged_rescue: Option<String>,
 }
 
 /// The reaper's own state.
@@ -154,6 +210,7 @@ impl NodeRow {
             chain_head: String::new(),
             contract_digest: String::new(),
             last_outcome: None,
+            staged_rescue: None,
         }
     }
 
@@ -161,18 +218,12 @@ impl NodeRow {
     pub(crate) fn empty_sections(
         allocations: Vec<Allocation>,
         lease: Option<Lease>,
+        export: ExportSection,
     ) -> NodeSections {
         NodeSections {
             lease,
             teardown_phase: super::census::TeardownPhase::None,
-            export: ExportSection {
-                state: super::census::ExportState::None,
-                operation_id: None,
-                receipts: Vec::new(),
-                rescue: super::census::RescueState::Missing,
-                left_behind: Vec::new(),
-                remaining: Vec::new(),
-            },
+            export,
             teardown_disk: DiskState::NotStarted,
             allocations,
             machine: Machine::default(),

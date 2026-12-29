@@ -5,22 +5,20 @@
 //! delete, verify). It is the only teardown executor. It never deletes the contract or the node
 //! row, never disarms, and returns the `next_fire` it wants.
 
-use super::census::{
-    AllocState, Category, DiskState, ExportState, Measured, RescueState, Sized, TeardownPhase,
-};
+use super::census::{AllocState, Category, DiskState, ExportState, Measured, TeardownPhase};
+use super::channel::OutputsChannel;
 use super::clock::Clock;
+use super::export::{self, ClosedAs, JournalSink, WriteFailed};
 use super::host::NodeHost;
 use super::lease::Lease;
 use super::nodefiles::{
-    digest, load, save, Credential, Declaration, InboxRequest, Manifest, NodeRow, CREDENTIAL,
-    DECLARATION, INBOX, LEASE, MANIFEST, REJECTED, ROW,
+    digest, load, save, Credential, Declaration, InboxRequest, Manifest, NodeRow, DECLARATION,
+    INBOX, LEASE, MANIFEST, NODE_CREDENTIAL, REJECTED, ROW,
 };
-use super::outputs::{ExportAnswer, ExportRequest, OutputsChannel, RescueRecord};
 use super::policy::PlacementPolicy;
 use super::store::NodeStore;
 use super::types::{Reason, Secs};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 
 /// Everything one tick needs.
 pub(crate) struct TickCtx<'a> {
@@ -28,12 +26,16 @@ pub(crate) struct TickCtx<'a> {
     pub(crate) store: &'a mut dyn NodeStore,
     /// The node's processes and lane roots.
     pub(crate) host: &'a mut dyn NodeHost,
-    /// The outputs channel, reached with the narrow credential.
+    /// The outputs channel, reached with the node credential.
     pub(crate) channel: &'a mut dyn OutputsChannel,
+    /// The off-node journal destination, reached with the create-only harvest credential.
+    pub(crate) journal: &'a mut dyn JournalSink,
     /// The node clock, read at the start of the tick.
     pub(crate) now: Secs,
     /// The node clock itself, read again whenever work has taken time.
     pub(crate) clock: &'a dyn Clock,
+    /// A monotonic clock: a backward step of the wall clock cannot stretch a window's lock hold.
+    pub(crate) mono: &'a dyn Clock,
     /// The incarnation this reaper serves (`--incarnation ID`); a contract for another one is
     /// never acted on.
     pub(crate) incarnation: &'a str,
@@ -56,8 +58,20 @@ pub(crate) enum Action {
     Refused,
     /// The lane was frozen and its holders verified.
     Quiesced,
-    /// An export attempt ran.
+    /// An export attempt was recorded, with the export state after it.
     ExportAttempt(ExportState),
+    /// A window opened with its first attempt, numbered.
+    AttemptOpened(u64),
+    /// A window closed as this.
+    WindowClosed(ClosedAs),
+    /// An ask was raised: `spent`, or `refusal:<reason>`.
+    Ask(String),
+    /// The journal copy covering this node revision was acknowledged.
+    HarvestAcked(u64),
+    /// A harvest failed or timed out; it is retried on every fire.
+    HarvestFailed(String),
+    /// The incarnation is stranded: still not exported at the horizon.
+    Stranded,
     /// The lane roots were deleted.
     Deleted,
     /// Zero bytes were proven.
@@ -77,6 +91,8 @@ pub(crate) enum Blocked {
     ExportIncomplete(ExportState),
     /// A delete left bytes or holders.
     Unverified(Vec<String>),
+    /// A durable write failed: the tick ended there.
+    RowWriteFailed,
 }
 
 /// The result of one tick.
@@ -176,7 +192,7 @@ fn tick_locked(ctx: &mut TickCtx<'_>) -> TickReport {
         return report;
     };
     let foreign = declaration.incarnation != ctx.incarnation
-        || load::<Credential>(ctx.store, CREDENTIAL)
+        || load::<Credential>(ctx.store, NODE_CREDENTIAL)
             .is_some_and(|c| c.incarnation != ctx.incarnation);
     if foreign {
         row.last_outcome = Some("foreign_incarnation".to_owned());
@@ -202,9 +218,23 @@ fn tick_locked(ctx: &mut TickCtx<'_>) -> TickReport {
         _ => {}
     }
 
+    // W0, step (1): a leftover attempt or an open window means the holder of the lock is gone.
+    if export::w0(ctx, &mut row, &mut report).is_err() {
+        return write_failed(ctx, report);
+    }
     apply_inbox(ctx, &mut row, &mut lease, &mut report);
     read_allocations(ctx, &mut row);
-    drive(ctx, &mut row, &declaration, &manifest, &lease, &mut report);
+    if drive(ctx, &mut row, &declaration, &manifest, &lease, &mut report).is_err() {
+        return write_failed(ctx, report);
+    }
+    // The harvest runs after everything the tick did, and before step (6).
+    if row.sections.export.harvest.covers.is_some()
+        && export::harvest(ctx, &mut row, &declaration, &mut report).is_err()
+    {
+        return write_failed(ctx, report);
+    }
+    // Step (6): the label that waits for the horizon, then the row and lease.
+    export::mark_stranded(&mut row, ctx.clock.now().max(now), &lease, &mut report);
 
     row.sections.lease = Some(lease);
     row.chain_head = chain_head(ctx.store, &lease);
@@ -223,6 +253,13 @@ fn tick_locked(ctx: &mut TickCtx<'_>) -> TickReport {
     }
     let _ = save(ctx.store, LEASE, &lease);
     let _ = save(ctx.store, ROW, &row);
+    report
+}
+
+/// A durable write failed: no later step runs, step (6) included, and nothing the tick held in
+/// memory is persisted. The lock is released by the caller.
+fn write_failed(_ctx: &mut TickCtx<'_>, mut report: TickReport) -> TickReport {
+    report.blocked = Some(Blocked::RowWriteFailed);
     report
 }
 
@@ -332,11 +369,11 @@ fn drive(
     manifest: &Manifest,
     lease: &Lease,
     report: &mut TickReport,
-) {
+) -> Result<(), WriteFailed> {
     let now = ctx.now;
     if row.swept || row.refused {
         clean_up(ctx, row, manifest, report);
-        return;
+        return Ok(());
     }
     if row.begun_at.is_none() {
         if now >= row.contract_written_at + ctx.policy.sweep_after {
@@ -345,7 +382,7 @@ fn drive(
             report.actions.push(Action::Swept);
             clean_up(ctx, row, manifest, report);
         }
-        return;
+        return Ok(());
     }
     if row.teardown_start.is_none() && now >= lease.effective {
         row.teardown_start = Some(lease.effective);
@@ -353,13 +390,14 @@ fn drive(
     if row.teardown_start.is_none() {
         let warn_at = lease.effective - ctx.policy.warn_lead;
         if !row.warned && now >= warn_at {
-            ctx.host.write_marker(&declaration.handoff_path, "EXPIRING");
+            let handoff = declaration.output_abs(&declaration.handoff);
+            let _ = ctx.host.write_text(&handoff, "EXPIRING");
             row.warned = true;
             report.actions.push(Action::Warned);
         }
-        return;
+        return Ok(());
     }
-    teardown(ctx, row, declaration, manifest, lease, report);
+    teardown(ctx, row, declaration, manifest, lease, report)
 }
 
 fn lane_roots(manifest: &Manifest) -> Vec<String> {
@@ -377,134 +415,24 @@ fn teardown(
     manifest: &Manifest,
     lease: &Lease,
     report: &mut TickReport,
-) {
+) -> Result<(), WriteFailed> {
     let roots = lane_roots(manifest);
-    if row.sections.teardown_phase == TeardownPhase::None {
-        row.sections.teardown_phase = TeardownPhase::Quiescing;
+    // An exported incarnation never opens another window: a restart after delete began resumes
+    // delete from the manifest and never exports again.
+    if row.sections.export.state != ExportState::Exported
+        && export::window_due(row, ctx.clock.now(), lease, ctx.policy)
+    {
+        export::run_window(ctx, row, declaration, lease, &roots, report)?;
     }
-    if row.sections.teardown_phase == TeardownPhase::Quiescing {
-        if let Err(error) = ctx.host.freeze_lane() {
-            report.blocked = Some(Blocked::Unverified(vec![error]));
-            return;
-        }
-        let lane = ctx.host.lane_pids();
-        let escaped: BTreeSet<u32> = roots
-            .iter()
-            .flat_map(|root| ctx.host.holders(root))
-            .filter(|pid| !lane.contains(pid))
-            .collect();
-        if !escaped.is_empty() {
-            row.last_outcome = Some("escaped_writer".to_owned());
-            report.blocked = Some(Blocked::Escaped(escaped.into_iter().collect()));
-            return;
-        }
-        row.sections.teardown_phase = TeardownPhase::Exporting;
-        report.actions.push(Action::Quiesced);
-    }
-    if row.sections.teardown_phase == TeardownPhase::Exporting {
-        if row.sections.export.state != ExportState::Exported {
-            run_export(ctx, row, declaration, lease, report);
-        }
-        if row.sections.export.state == ExportState::Exported {
-            row.sections.teardown_phase = TeardownPhase::Deleting;
-        } else {
+    if row.sections.export.state != ExportState::Exported {
+        if report.blocked.is_none() {
             row.last_outcome = Some("export_incomplete".to_owned());
             report.blocked = Some(Blocked::ExportIncomplete(row.sections.export.state));
-            return;
         }
+        return Ok(());
     }
-    delete_and_verify(ctx, row, &roots, report, true);
-}
-
-fn run_export(
-    ctx: &mut TickCtx<'_>,
-    row: &mut NodeRow,
-    declaration: &Declaration,
-    lease: &Lease,
-    report: &mut TickReport,
-) {
-    let now = ctx.clock.now();
-    let credential = load::<Credential>(ctx.store, CREDENTIAL);
-    let rescue = ctx.host.make_rescue(&declaration.slot_root).ok();
-    let objects = ctx
-        .host
-        .read_declared(&declaration.slot_root, &declaration.declared_outputs);
-    row.sections.export.left_behind = ctx
-        .host
-        .left_behind(&declaration.slot_root, &declaration.declared_outputs);
-    let operation_id = format!("export:{}", declaration.incarnation);
-    row.sections.export.operation_id = Some(operation_id.clone());
-    row.sections.export.rescue = match &rescue {
-        Some(RescueRecord::Bundle { .. }) => RescueState::Present,
-        Some(RescueRecord::Empty { .. }) => RescueState::Empty,
-        None => RescueState::Missing,
-    };
-    let request = ExportRequest {
-        operation_id,
-        owner: declaration.owner.clone(),
-        commit: ctx.host.lane_commit(&declaration.slot_root),
-        slot_root: declaration.slot_root.clone(),
-        retention_expires: declaration.retention_expires,
-        deadline: now + ctx.policy.export,
-        node_now: now,
-        credential_expires: credential.map_or(i64::MIN, |credential| credential.expires),
-        objects,
-        rescue,
-    };
-    let previous = row.sections.export.state;
-    let (mut state, remaining, receipts) = match ctx.channel.export_and_verify(&request) {
-        ExportAnswer::Exported { objects } => (
-            ExportState::Exported,
-            Vec::new(),
-            objects
-                .into_iter()
-                .map(|r| format!("{}@{}", r.name, r.sha256))
-                .collect(),
-        ),
-        ExportAnswer::Refused { reason, objects } => (
-            ExportState::Refused,
-            reason
-                .map(|reason| ("(request)".to_owned(), reason))
-                .into_iter()
-                .chain(objects)
-                .map(|(path, reason)| Sized {
-                    path,
-                    bytes: 0,
-                    reason: Some(reason),
-                })
-                .collect(),
-            Vec::new(),
-        ),
-        ExportAnswer::Partial {
-            exported,
-            remaining,
-        } => (
-            ExportState::Partial,
-            remaining
-                .into_iter()
-                .map(|(path, reason)| Sized {
-                    path,
-                    bytes: 0,
-                    reason: Some(reason),
-                })
-                .collect(),
-            exported
-                .into_iter()
-                .map(|r| format!("{}@{}", r.name, r.sha256))
-                .collect(),
-        ),
-    };
-    // The label changes once, at the horizon; the retries do not stop.
-    let end = ctx.clock.now();
-    if state != ExportState::Exported
-        && (previous == ExportState::Stranded || end >= lease.horizon())
-    {
-        state = ExportState::Stranded;
-    }
-    row.sections.export.state = state;
-    row.sections.export.remaining = remaining;
-    row.sections.export.receipts = receipts;
-    report.actions.push(Action::ExportAttempt(state));
+    row.sections.teardown_phase = TeardownPhase::Deleting;
+    delete_and_verify(ctx, row, &roots, report, true)
 }
 
 fn delete_and_verify(
@@ -513,7 +441,7 @@ fn delete_and_verify(
     roots: &[String],
     report: &mut TickReport,
     track_phase: bool,
-) {
+) -> Result<(), WriteFailed> {
     if row.sections.teardown_disk == DiskState::NotStarted
         || row.sections.teardown_disk == DiskState::PendingDelete
     {
@@ -532,6 +460,8 @@ fn delete_and_verify(
         row.sections.teardown_disk = DiskState::DeletedUnverified;
         if track_phase {
             row.sections.teardown_phase = TeardownPhase::Verifying;
+            // W3: delete finished.
+            export::commit(ctx, row)?;
         }
         report.actions.push(Action::Deleted);
     }
@@ -565,6 +495,11 @@ fn delete_and_verify(
         row.last_outcome = Some("delete_unverified".to_owned());
         report.blocked = Some(Blocked::Unverified(left));
     }
+    if track_phase {
+        // W3: verify finished (or could not prove zero).
+        export::commit(ctx, row)?;
+    }
+    Ok(())
 }
 
 fn clean_up(
@@ -579,7 +514,7 @@ fn clean_up(
     if row.refused && row.sections.teardown_disk != DiskState::DeletedVerified {
         report.actions.push(Action::Refused);
     }
-    delete_and_verify(ctx, row, &roots, report, false);
+    let _ = delete_and_verify(ctx, row, &roots, report, false);
     if row.sections.teardown_disk == DiskState::DeletedVerified {
         row.last_outcome = Some(if row.swept { "swept" } else { "refused" }.to_owned());
     }

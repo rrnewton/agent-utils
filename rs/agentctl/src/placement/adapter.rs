@@ -8,13 +8,19 @@ use super::backend::{
     Backend, Capabilities, CheckoutFacts, Contract, ContractPool, DeliveryPlan, EgressPlan, Fence,
     Input, InputKind, InputOutcome, Node, PlacementRequest, Reservation, ReserveRequest,
 };
+use super::backend::StoreSetup;
 use super::census::{
     AllocState, Allocation, Backing, BackingClass, Category, DiskState, Establish, ExportState,
     Identity, Measured, Reachable, RescueState, ReservationState, Row, TeardownPhase,
 };
+use super::channel::{ChannelConfig, ColdHome};
+use super::export::Journal;
+use super::geometry;
 use super::lease::{ExpiryKind, Lease};
+use super::reconcile::reconcile;
 use super::nodefiles::{
-    contract_digest_of, Credential, Declaration, InboxRequest, Manifest, ManifestEntry,
+    contract_digest_of, Credential, Declaration, HarvestCredential, InboxRequest, Manifest,
+    ManifestEntry,
 };
 use super::policy::PlacementPolicy;
 use super::types::{Reason, Refusal, Secs, Step};
@@ -55,11 +61,21 @@ pub(crate) enum Check {
     BoundDirectory,
     /// The reaper acknowledged `begin` before any input.
     BeginAck,
+    /// The pinned outputs channel has the operation listing.
+    OutputsListing,
+    /// Exported objects land off the node under this backend's actual configuration.
+    OutputsDestination,
+    /// A separate create-only harvest credential can be minted.
+    JournalHarvest,
+    /// The declaration's static shape and geometry are valid.
+    DeclarationShape,
+    /// The policy's own numbers are consistent.
+    PolicyValid,
 }
 
 impl Check {
     /// Every check, for the meta-test.
-    pub(crate) const ALL: [Check; 15] = [
+    pub(crate) const ALL: [Check; 20] = [
         Check::ExpiryReported,
         Check::ExpiryGuaranteed,
         Check::Fence,
@@ -75,6 +91,11 @@ impl Check {
         Check::NodeAdmission,
         Check::BoundDirectory,
         Check::BeginAck,
+        Check::OutputsListing,
+        Check::OutputsDestination,
+        Check::JournalHarvest,
+        Check::DeclarationShape,
+        Check::PolicyValid,
     ];
 }
 
@@ -108,6 +129,8 @@ pub(crate) struct RowStore {
     dir: PathBuf,
     /// Make every write fail, as a full or read-only disk would.
     pub(crate) fail_writes: bool,
+    /// Let this many more writes succeed, then fail every one after.
+    pub(crate) writes_left: std::cell::Cell<Option<u32>>,
 }
 
 impl RowStore {
@@ -116,6 +139,7 @@ impl RowStore {
         Self {
             dir: dir.into().join("rows"),
             fail_writes: false,
+            writes_left: std::cell::Cell::new(None),
         }
     }
 
@@ -127,6 +151,12 @@ impl RowStore {
     pub(crate) fn write(&self, row: &Row) -> Result<(), String> {
         if self.fail_writes {
             return Err("the row store does not write".to_owned());
+        }
+        if let Some(left) = self.writes_left.get() {
+            if left == 0 {
+                return Err("the row store stopped writing".to_owned());
+            }
+            self.writes_left.set(Some(left - 1));
         }
         fs::create_dir_all(&self.dir).map_err(|error| error.to_string())?;
         let path = self.path(&row.incarnation);
@@ -174,8 +204,8 @@ pub(crate) enum StopOutcome {
     TornDown {
         /// The export outcome.
         export: ExportState,
-        /// The rescue outcome.
-        rescue: RescueState,
+        /// The rescue outcome; null when never judged.
+        rescue: Option<RescueState>,
     },
     /// The node is working on it; its phase is showing.
     TeardownRequested {
@@ -217,6 +247,35 @@ fn path_for(incarnation: &str, name: &str) -> String {
     format!("/lane/{incarnation}/{name}")
 }
 
+/// The incarnation root of an envspec's checkout: the directory that holds it. The outputs
+/// allocation is its sibling.
+pub(crate) fn incarnation_root_of(checkout_root: &str) -> String {
+    checkout_root
+        .rsplit_once('/')
+        .map_or_else(|| "/".to_owned(), |(parent, _)| parent.to_owned())
+}
+
+/// Every allocation's path, decided from the request alone so preflight can judge the geometry
+/// before anything exists.
+fn plan_paths(
+    request: &PlacementRequest,
+    policy: &PlacementPolicy,
+) -> Vec<(Category, String)> {
+    let checkout = policy
+        .envspecs
+        .get(&request.envspec)
+        .map_or_else(String::new, |spec| spec.checkout_root.clone());
+    let root = incarnation_root_of(&checkout);
+    let inc = &request.incarnation;
+    vec![
+        (Category::Slot, checkout),
+        (Category::Outputs, format!("{root}/outputs")),
+        (Category::State, path_for(inc, "state")),
+        (Category::Cache, path_for(inc, "cache")),
+        (Category::Contract, format!("/contract/{inc}")),
+    ]
+}
+
 impl<B: Backend> Placement<B> {
     /// An adapter writing rows under `dir`.
     pub(crate) fn new(backend: B, policy: PlacementPolicy, dir: impl Into<PathBuf>) -> Self {
@@ -231,7 +290,12 @@ impl<B: Backend> Placement<B> {
 
     // ---- preflight ----
 
-    fn preflight(&self, caps: &Capabilities, request: &PlacementRequest) -> Result<(), Refusal> {
+    fn preflight(
+        &self,
+        caps: &Capabilities,
+        request: &PlacementRequest,
+        config: &ChannelConfig,
+    ) -> Result<(), Refusal> {
         let step = Step::Preflight;
         let refuse = |reason, detail: &str| Err(Refusal::new(step, reason, detail));
         if self.checks.on(Check::PublicRepoEgress)
@@ -281,6 +345,47 @@ impl<B: Backend> Placement<B> {
                 "the node scheduler does not survive a reboot",
             );
         }
+        if self.checks.on(Check::OutputsListing) && !caps.outputs_listing {
+            return refuse(
+                Reason::OutputsListingMissing,
+                "the pinned outputs channel has no operation listing",
+            );
+        }
+        // Both the capability and a Manifold cold home with a client are required: either one
+        // failing keeps the exported objects on the node.
+        let manifold_home = matches!(config.cold_home, ColdHome::Manifold { .. });
+        if self.checks.on(Check::OutputsDestination)
+            && !(caps.outputs_destination_off_node && manifold_home && config.manifold_client)
+        {
+            return refuse(
+                Reason::OutputsDestinationOnNode,
+                "exported objects would stay on the node under this configuration",
+            );
+        }
+        if self.checks.on(Check::JournalHarvest) && !caps.journal_harvest {
+            return refuse(
+                Reason::JournalHarvestMissing,
+                "no create-only harvest credential scoped to the journal prefix can be minted",
+            );
+        }
+        if self.checks.on(Check::PolicyValid) {
+            if let Err(detail) = self.policy.validate(config) {
+                return refuse(Reason::PolicyInvalid, &detail);
+            }
+        }
+        if self.checks.on(Check::DeclarationShape) {
+            let paths = plan_paths(request, &self.policy);
+            let checkout = paths[0].1.clone();
+            if let Err(detail) = geometry::check(
+                &incarnation_root_of(&checkout),
+                &paths,
+                &request.outputs,
+                &request.handoff,
+                &request.actor,
+            ) {
+                return refuse(Reason::DeclarationInvalid, &detail);
+            }
+        }
         Ok(())
     }
 
@@ -313,8 +418,19 @@ impl<B: Backend> Placement<B> {
     /// Establish one lane, stopping at the first refusal.
     pub(crate) fn establish(&mut self, request: &PlacementRequest) -> Result<Established, Refusal> {
         let caps = self.backend.capabilities();
-        self.preflight(&caps, request)?;
+        let config = self.backend.channel_config();
+        self.preflight(&caps, request, &config)?;
         let now = self.backend.now();
+        // The harvest address is pinned here, before any reservation exists: the bucket of the
+        // channel's cold home and a prefix that is unique to the incarnation.
+        let journal = Journal {
+            destination: match &config.cold_home {
+                ColdHome::Manifold { bucket, .. } => bucket.clone(),
+                ColdHome::Local { cold_root } => cold_root.clone(),
+            },
+            prefix: format!("{}{}/", self.policy.journal_prefix, request.incarnation),
+            config_digest: config.digest(),
+        };
 
         // Intent: durable before the backend is called.
         let requested = [
@@ -331,6 +447,8 @@ impl<B: Backend> Placement<B> {
             &requested,
             &self.policy,
             now,
+            request.actor.clone(),
+            journal,
         );
         self.rows
             .write(&row)
@@ -435,7 +553,16 @@ impl<B: Backend> Placement<B> {
             return Err(self.refuse_held(&mut row, refusal));
         }
 
-        // StartReaper.
+        // StartReaper. The coordinator first records that arming began: a crash between the verb
+        // taking effect and the row learning of it must still read as "may have armed". A failed
+        // write refuses without calling the verb, since calling it anyway is the crash window
+        // the field exists to close.
+        row.arming_started = true;
+        if let Err(error) = self.rows.write(&row) {
+            row.arming_started = false;
+            let refusal = Refusal::new(Step::StartReaper, Reason::RowWriteFailed, error);
+            return Err(self.refuse_held(&mut row, refusal));
+        }
         let armed = match self.backend.start_reaper(&node) {
             Ok(armed) => armed,
             Err(refusal) => return Err(self.refuse_held(&mut row, refusal)),
@@ -627,25 +754,20 @@ impl<B: Backend> Placement<B> {
         let inc = &request.incarnation;
         let node_lease = lease.shift(node.clock_offset);
         let mut allocations: Vec<Allocation> = row.allocations.clone();
+        let planned = plan_paths(request, &self.policy);
         for allocation in &mut allocations {
-            let name = match allocation.category {
-                Category::Slot => {
-                    allocation.path = Some(facts.root.clone());
-                    allocation.adopted = true;
-                    allocation.state = AllocState::Live;
-                    continue;
-                }
-                Category::State => "state",
-                Category::Cache => "cache",
-                Category::Outputs => "outputs",
-                Category::Eden => "eden",
-                Category::Contract => "contract",
-            };
-            allocation.path = Some(if allocation.category == Category::Contract {
-                format!("/contract/{inc}")
-            } else {
-                path_for(inc, name)
-            });
+            if allocation.category == Category::Slot {
+                allocation.path = Some(facts.root.clone());
+                allocation.adopted = true;
+                allocation.state = AllocState::Live;
+                continue;
+            }
+            let path = planned
+                .iter()
+                .find(|(category, _)| *category == allocation.category)
+                .map(|(_, path)| path.clone())
+                .unwrap_or_else(|| path_for(inc, "other"));
+            allocation.path = Some(path);
             if allocation.category == Category::Contract {
                 allocation.state = AllocState::Live;
             }
@@ -671,20 +793,43 @@ impl<B: Backend> Placement<B> {
             owner: request.owner.clone(),
             purpose: row.purpose.clone(),
             git_identity: "lane-bot <lane-bot@example.invalid>".to_owned(),
-            slot_root: facts.root.clone(),
-            declared_outputs: request.declared_outputs.clone(),
-            handoff_path: format!("{}/EXPIRING", facts.root),
-            retention_expires: node_lease.horizon() + 7 * 86_400,
+            assignment_id: request.assignment_id.clone(),
+            owner_record: request.owner_record.clone(),
+            incarnation_root: incarnation_root_of(&facts.root),
+            actor: request.actor.clone(),
+            handoff: request.handoff.clone(),
+            outputs: request.outputs.clone(),
+            journal: row.export.journal.clone(),
             allocations: allocations.clone(),
         };
+        // Both credentials outlive the horizon: the reaper keeps retrying an export after it and
+        // a harvest after `torn-down`.
+        let expires = node_lease
+            .not_later_than
+            .unwrap_or(node_lease.guaranteed_until + self.policy.doubt_budget);
         let credential = Credential {
             incarnation: inc.clone(),
-            expires: node_lease
-                .not_later_than
-                .unwrap_or(node_lease.guaranteed_until + self.policy.doubt_budget),
+            expires,
+        };
+        let harvest_credential = HarvestCredential {
+            incarnation: inc.clone(),
+            expires,
+            prefix: row.export.journal.prefix.clone(),
+        };
+        let config = self.backend.channel_config();
+        let store = StoreSetup {
+            seed: self.policy.store_seed.clone(),
+            coordinator_lanes: vec![(request.actor.registry.clone(), request.actor.lane.clone())],
+            cold_home: config.cold_home,
+            assignment_id: request.assignment_id.clone(),
+            outputs: request.outputs.clone(),
         };
         row.lease = Some(node_lease);
         row.allocations = allocations.clone();
+        row.extensions.insert(
+            "declared_outputs".to_owned(),
+            serde_json::json!(request.outputs),
+        );
         row.extensions.insert(
             "chain_anchor".to_owned(),
             serde_json::json!(contract_digest_of(&declaration, &manifest)),
@@ -695,6 +840,8 @@ impl<B: Backend> Placement<B> {
                 lease: node_lease,
                 manifest,
                 credential,
+                harvest_credential,
+                store,
                 allocations,
             },
             declaration,
@@ -976,24 +1123,51 @@ impl<B: Backend> Placement<B> {
                     row.extensions
                         .insert("tamper".to_owned(), serde_json::json!(true));
                 }
+                if let Some(outcome) = observation.last_outcome.clone() {
+                    row.extensions
+                        .insert("node_outcome".to_owned(), serde_json::json!(outcome));
+                }
                 // A stale revision is refused, never merged.
                 let _ = row.merge_node(observation.sections, now);
             }
             Err(_) => row.node = Reachable::No,
         }
         row.record_platform(state, now);
-        if state == ReservationState::Gone && row.export.state != ExportState::Exported {
-            if let Some(operation_id) = row
-                .export
-                .operation_id
-                .clone()
-                .or_else(|| Some(format!("export:{incarnation}")))
-            {
-                row.export_reconciliation = Some(self.backend.channel_status(&operation_id));
-            }
+        if state == ReservationState::Gone {
+            self.reconcile_gone(&mut row, now);
         }
         self.save(&row);
         Some(row)
+    }
+
+    /// Reconcile from the harvested journal: read once at `gone`, once more after
+    /// `harvest_grace` (the coordinator's clock, from the first `gone` observation), and settle
+    /// on the later reading. After that a read is final. A destination that cannot be read now
+    /// is retried on the next pass; it never closes the reading.
+    fn reconcile_gone(&self, row: &mut Row, now: Secs) {
+        let prior = row.export_reconciliation.clone();
+        if prior.as_ref().is_some_and(|reading| reading.finished) {
+            return;
+        }
+        let gone_at = row.tombstoned_at.unwrap_or(now);
+        let after_grace = now >= gone_at + self.policy.harvest_grace;
+        if prior.is_some() && !after_grace {
+            return;
+        }
+        let Ok(copies) = self.backend.journal_copies(&row.export.journal.prefix) else {
+            return;
+        };
+        let declared: Vec<super::channel::DeclaredOutput> = row
+            .extensions
+            .get("declared_outputs")
+            .cloned()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default();
+        let mut reading = reconcile(row, &copies, &declared, now, &self.policy, after_grace);
+        if let Some(prior) = prior {
+            reading.ask |= prior.ask;
+        }
+        row.export_reconciliation = Some(reading);
     }
 
     /// Seconds of the coordinator's clock.

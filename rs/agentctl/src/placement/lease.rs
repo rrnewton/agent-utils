@@ -54,6 +54,8 @@ pub(crate) struct Margin {
     pub(crate) delete: Secs,
     /// Verify zero bytes.
     pub(crate) verify: Secs,
+    /// The journal harvest.
+    pub(crate) harvest: Secs,
     /// Residual uncertainty plus the clock-step allowance.
     pub(crate) skew: Secs,
 }
@@ -66,13 +68,14 @@ impl Margin {
             export: policy.export,
             delete: policy.delete,
             verify: policy.verify,
+            harvest: policy.harvest,
             skew: policy.skew(),
         }
     }
 
     /// `M`.
     pub(crate) fn total(&self) -> Secs {
-        self.quiesce + self.export + self.delete + self.verify + self.skew
+        self.quiesce + self.export + self.delete + self.verify + self.harvest + self.skew
     }
 }
 
@@ -91,6 +94,8 @@ pub(crate) struct Timeline {
     pub(crate) delete_end: Secs,
     /// Verify ends here.
     pub(crate) verify_end: Secs,
+    /// The journal harvest ends here.
+    pub(crate) harvest_end: Secs,
     /// The spare skew window ends here, which is the horizon.
     pub(crate) end: Secs,
 }
@@ -110,6 +115,8 @@ pub(crate) enum Phase {
     Delete,
     /// Verifying.
     Verify,
+    /// Harvesting the journal.
+    Harvest,
     /// The spare window.
     Spare,
     /// Past the horizon.
@@ -131,6 +138,8 @@ impl Timeline {
             Phase::Delete
         } else if now < self.verify_end {
             Phase::Verify
+        } else if now < self.harvest_end {
+            Phase::Harvest
         } else if now < self.end {
             Phase::Spare
         } else {
@@ -193,6 +202,7 @@ impl Lease {
         let export_deadline = quiesce_end + self.margin.export;
         let delete_end = export_deadline + self.margin.delete;
         let verify_end = delete_end + self.margin.verify;
+        let harvest_end = verify_end + self.margin.harvest;
         Timeline {
             start: t0,
             warn: t0 - warn_lead,
@@ -200,7 +210,8 @@ impl Lease {
             export_deadline,
             delete_end,
             verify_end,
-            end: verify_end + self.margin.skew,
+            harvest_end,
+            end: harvest_end + self.margin.skew,
         }
     }
 
@@ -284,28 +295,29 @@ mod tests {
     }
 
     /// The design's worked example, the only test that hard-codes policy numbers: ours 24 h,
-    /// platform guarantee 24 h granted at 09:00, margin 45 min.
+    /// platform guarantee 24 h granted at 09:00, margin 46 min.
     #[test]
     fn timeline_matches_the_worked_example() {
         let policy = PlacementPolicy::proposal();
-        assert_eq!(policy.margin(), 45 * MIN);
+        assert_eq!(policy.margin(), 46 * MIN);
         let granted_at = 9 * HOUR; // 09:00 on day one, as seconds since midnight
         let lease = Lease::grant(granted_at, &policy, &guaranteed(granted_at + 24 * HOUR)).unwrap();
         let day = 24 * HOUR;
         assert_eq!(lease.horizon(), 9 * HOUR + day);
         assert_eq!(
             lease.effective,
-            day + 8 * HOUR + 15 * MIN,
-            "E is 08:15 next day"
+            day + 8 * HOUR + 14 * MIN,
+            "E is 08:14 next day"
         );
         let timeline = lease.expiry_timeline(&policy);
         let hhmm = |secs: Secs| (secs - day) / HOUR * 100 + (secs - day) % HOUR / MIN;
-        assert_eq!(hhmm(timeline.warn), 745);
-        assert_eq!(hhmm(timeline.start), 815);
-        assert_eq!(hhmm(timeline.quiesce_end), 820);
-        assert_eq!(hhmm(timeline.export_deadline), 840);
-        assert_eq!(hhmm(timeline.delete_end), 850);
-        assert_eq!(hhmm(timeline.verify_end), 855);
+        assert_eq!(hhmm(timeline.warn), 744);
+        assert_eq!(hhmm(timeline.start), 814);
+        assert_eq!(hhmm(timeline.quiesce_end), 819);
+        assert_eq!(hhmm(timeline.export_deadline), 839);
+        assert_eq!(hhmm(timeline.delete_end), 849);
+        assert_eq!(hhmm(timeline.verify_end), 854);
+        assert_eq!(hhmm(timeline.harvest_end), 855);
         assert_eq!(
             hhmm(timeline.end),
             900,
@@ -338,7 +350,7 @@ mod tests {
                         assert!(timeline.quiesce_end < timeline.export_deadline);
                         assert!(timeline.export_deadline < timeline.delete_end);
                         assert!(timeline.delete_end < timeline.verify_end);
-                        assert!(timeline.verify_end < timeline.end);
+                        assert!(timeline.verify_end < timeline.harvest_end && timeline.harvest_end < timeline.end);
                     }
                     Err(reason) => {
                         assert_eq!(reason, Reason::LeaseTooShort);
@@ -505,7 +517,8 @@ mod tests {
         assert_eq!(timeline.phase_at(timeline.quiesce_end), Phase::Export);
         assert_eq!(timeline.phase_at(timeline.export_deadline), Phase::Delete);
         assert_eq!(timeline.phase_at(timeline.delete_end), Phase::Verify);
-        assert_eq!(timeline.phase_at(timeline.verify_end), Phase::Spare);
+        assert_eq!(timeline.phase_at(timeline.verify_end), Phase::Harvest);
+        assert_eq!(timeline.phase_at(timeline.harvest_end), Phase::Spare);
         assert_eq!(timeline.phase_at(timeline.end), Phase::Past);
         // An early stop runs the same table from its own start.
         let early = lease.timeline(5 * HOUR, policy.warn_lead);

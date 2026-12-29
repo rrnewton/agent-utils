@@ -1,6 +1,7 @@
 //! The numbers a placement uses. Every one lives here; the design's budgets, lease and windows
 //! are proposals, unmeasured, and a test may hard-code one only in the worked-example test.
 
+use super::channel::{ChannelConfig, ColdHome, StoreSeed};
 use super::types::{Reason, Secs};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -54,8 +55,36 @@ pub(crate) struct PlacementPolicy {
     pub(crate) age_limit: Secs,
     /// Bytes preallocated for the contract on a bounded pool.
     pub(crate) contract_headroom_bytes: u64,
+    /// Budget for the journal harvest, spent after the window and outside `min_export_window`.
+    pub(crate) harvest: Secs,
     /// When set, a not-later-than expiry is accepted with this much taken off.
     pub(crate) haircut: Option<Secs>,
+    /// The least a window may have left to make a call at all.
+    pub(crate) min_export_window: Secs,
+    /// How many calls one window may make: the first attempt and its continuations after a spent
+    /// answer.
+    pub(crate) export_calls_per_window: u32,
+    /// How many attempts' detail the row keeps.
+    pub(crate) export_attempt_detail: u32,
+    /// After the horizon, a window opens only this often.
+    pub(crate) stranded_retry: Secs,
+    /// Windows in a row that close spent before one ask is raised.
+    pub(crate) spent_ask_after: u32,
+    /// Windows in a row with the same refusal before one ask is raised.
+    pub(crate) refusal_ask_after: u32,
+    /// How long exported objects are kept, from the teardown start: the pinned `expires_at`.
+    pub(crate) salvage_retention: Secs,
+    /// Bytes of the contract headroom reserved for the node-local assignment store.
+    pub(crate) export_store_bytes: u64,
+    /// How long the coordinator waits, in its own clock, for a harvest put in flight when the
+    /// node died.
+    pub(crate) harvest_grace: Secs,
+    /// The reserved key prefix the journal copies live under; relative, ends in `/`.
+    pub(crate) journal_prefix: String,
+    /// A requirement on the destination's lifecycle, not enforced by the node.
+    pub(crate) journal_retention: Secs,
+    /// What the store's `init` requires and this design does not judge.
+    pub(crate) store_seed: StoreSeed,
     /// The envspecs a placement may adopt, by name.
     pub(crate) envspecs: BTreeMap<String, EnvSpec>,
 }
@@ -89,7 +118,20 @@ impl PlacementPolicy {
             doubt_budget: 6 * 3600,
             age_limit: 2 * 3600,
             contract_headroom_bytes: 64 * MIB,
+            harvest: 60,
             haircut: None,
+            min_export_window: 60,
+            export_calls_per_window: 3,
+            export_attempt_detail: 8,
+            stranded_retry: 3600,
+            spent_ask_after: 3,
+            refusal_ask_after: 6,
+            salvage_retention: 30 * 24 * 3600,
+            export_store_bytes: 64 * MIB,
+            harvest_grace: 5 * 60,
+            journal_prefix: "journal/".to_owned(),
+            journal_retention: 90 * 24 * 3600,
+            store_seed: StoreSeed::proposal(),
             envspecs,
         }
     }
@@ -116,7 +158,48 @@ impl PlacementPolicy {
 
     /// The whole harvest margin `M`.
     pub(crate) fn margin(&self) -> Secs {
-        self.quiesce + self.export + self.delete + self.verify + self.skew()
+        self.quiesce + self.export + self.delete + self.verify + self.harvest + self.skew()
+    }
+
+    /// The numbers' own consistency, judged before a lease is written (design section 7).
+    pub(crate) fn validate(&self, config: &ChannelConfig) -> Result<(), String> {
+        if self.min_export_window >= self.export {
+            return Err("min_export_window must be below the export budget".to_owned());
+        }
+        if self.export_calls_per_window < 1
+            || self.export_attempt_detail < 1
+            || self.refusal_ask_after < 1
+            || self.spent_ask_after < 1
+        {
+            return Err("export_calls_per_window, export_attempt_detail, refusal_ask_after and spent_ask_after must be at least 1".to_owned());
+        }
+        if self.stranded_retry < self.poll_interval {
+            return Err("stranded_retry must not be below poll_interval".to_owned());
+        }
+        if self.harvest <= 0 || self.harvest_grace <= 0 || self.journal_retention <= 0 {
+            return Err("harvest, harvest_grace and journal_retention must be positive".to_owned());
+        }
+        let prefix = &self.journal_prefix;
+        if prefix.is_empty()
+            || prefix.starts_with('/')
+            || prefix.split('/').any(|segment| segment == "..")
+            || !prefix.ends_with('/')
+        {
+            return Err("journal_prefix must be relative, free of `..` and end in `/`".to_owned());
+        }
+        // A Local home has no key space to overlap; it is refused on its own at preflight.
+        if let ColdHome::Manifold {
+            prefix: objects, ..
+        } = &config.cold_home
+        {
+            let journal: Vec<&str> = prefix.trim_end_matches('/').split('/').collect();
+            let objects: Vec<&str> = objects.split('/').filter(|s| !s.is_empty()).collect();
+            let overlaps = |a: &[&str], b: &[&str]| b.len() >= a.len() && b[..a.len()] == *a;
+            if overlaps(&journal, &objects) || overlaps(&objects, &journal) {
+                return Err("journal_prefix overlaps the object key space".to_owned());
+            }
+        }
+        Ok(())
     }
 
     /// The digest the row records, so a changed policy never silently re-reads an old lease.

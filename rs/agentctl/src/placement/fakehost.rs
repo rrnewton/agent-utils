@@ -3,9 +3,8 @@
 //! such as `/lane/slot` lives at `<root>/world/lane/slot`. Nothing here spawns a process or
 //! touches the network.
 
-use super::census::Sized;
-use super::host::NodeHost;
-use super::outputs::{ExportObject, RescueRecord};
+use super::channel::{DeclaredOutput, FileFacts, OutputFiles, OutputKind};
+use super::host::{GitFacts, NodeHost};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -28,7 +27,7 @@ pub(crate) struct FakeProc {
 }
 
 /// Synthetic git state of the slot's checkout.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GitState {
     /// HEAD.
     pub(crate) head: String,
@@ -40,6 +39,12 @@ pub(crate) struct GitState {
     pub(crate) dirty: bool,
     /// Untracked bytes.
     pub(crate) untracked_bytes: u64,
+    /// Stash entries.
+    #[serde(default)]
+    pub(crate) stash: u32,
+    /// Local refs the upstream lacks; derived from `unpushed` when empty.
+    #[serde(default)]
+    pub(crate) refs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -53,6 +58,18 @@ struct HostFile {
     pool_cap: Option<u64>,
     /// How many rescues were made.
     rescue_made: u32,
+    /// How many times the call scope was killed.
+    #[serde(default)]
+    scope_kills: u32,
+    /// How many times the lane was frozen.
+    #[serde(default)]
+    freezes: u32,
+    /// Node paths a write refuses.
+    #[serde(default)]
+    unwritable: Vec<String>,
+    /// Building the rescue bundle fails.
+    #[serde(default)]
+    bundle_fails: bool,
 }
 
 /// The fake node.
@@ -176,6 +193,42 @@ impl FakeHost {
     pub(crate) fn rescues_made(&self) -> u32 {
         self.load().rescue_made
     }
+
+    /// How many times the lane was frozen.
+    pub(crate) fn freezes(&self) -> u32 {
+        self.load().freezes
+    }
+
+    /// How many times a reaper killed the call scope.
+    pub(crate) fn scope_kills(&self) -> u32 {
+        self.load().scope_kills
+    }
+
+    /// Make a write to `node_path` fail, as a full or read-only disk would.
+    pub(crate) fn make_unwritable(&self, node_path: &str) {
+        self.edit(|file| file.unwritable.push(node_path.to_owned()));
+    }
+
+    /// Make building the rescue bundle fail.
+    pub(crate) fn make_bundle_fail(&self, fails: bool) {
+        self.edit(|file| file.bundle_fails = fails);
+    }
+
+    /// Mark a declared file as a bundle that does not verify.
+    pub(crate) fn malform(&self, node_path: &str) {
+        let marker = format!("{}.malformed", self.disk(node_path).display());
+        fs::write(marker, "x").expect("writable");
+    }
+
+    fn facts_of(&self, path: &Path) -> Option<FileFacts> {
+        let bytes = fs::read(path).ok()?;
+        let marker = format!("{}.malformed", path.display());
+        Some(FileFacts {
+            bytes: bytes.len() as u64,
+            sha256: hex(&Sha256::digest(&bytes)),
+            malformed: Path::new(&marker).exists(),
+        })
+    }
 }
 
 fn dir_bytes(path: &Path) -> u64 {
@@ -239,7 +292,10 @@ impl NodeHost for FakeHost {
     }
 
     fn freeze_lane(&mut self) -> Result<(), String> {
-        self.edit(|file| file.frozen = true);
+        self.edit(|file| {
+            file.frozen = true;
+            file.freezes += 1;
+        });
         Ok(())
     }
 
@@ -272,76 +328,134 @@ impl NodeHost for FakeHost {
         Ok(())
     }
 
-    fn read_declared(&self, slot_root: &str, declared: &[String]) -> Vec<ExportObject> {
-        declared
-            .iter()
-            .filter_map(|name| {
-                let path = self.disk(slot_root).join(name);
-                path.exists().then(|| ExportObject {
-                    name: name.clone(),
-                    bytes: dir_bytes(&path),
-                    sha256: digest_tree(&path),
-                })
-            })
-            .collect()
+    fn kill_call_scope(&mut self) {
+        self.edit(|file| file.scope_kills += 1);
     }
 
-    fn left_behind(&self, slot_root: &str, declared: &[String]) -> Vec<Sized> {
-        let mut left = Vec::new();
-        let Ok(entries) = fs::read_dir(self.disk(slot_root)) else {
-            return left;
-        };
-        let mut entries: Vec<_> = entries.flatten().collect();
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let covered = declared
-                .iter()
-                .any(|declared| declared == &name || declared.starts_with(&format!("{name}/")));
-            if name == GIT_STATE || covered {
-                continue;
-            }
-            left.push(Sized {
-                path: name,
-                bytes: dir_bytes(&entry.path()),
-                reason: None,
-            });
+    fn file_exists(&self, node_path: &str) -> bool {
+        self.disk(node_path).exists()
+    }
+
+    fn write_text(&mut self, node_path: &str, text: &str) -> Result<(), String> {
+        if self.load().unwritable.iter().any(|path| path == node_path) {
+            return Err("read-only file system".to_owned());
         }
-        left
+        let disk = self.disk(node_path);
+        if let Some(parent) = disk.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        fs::write(disk, text).map_err(|error| error.to_string())
     }
 
-    fn lane_commit(&self, slot_root: &str) -> String {
-        self.git(slot_root)
+    fn lane_commit(&self, checkout: &str) -> String {
+        self.git(checkout)
             .map_or_else(|| "no-checkout".to_owned(), |state| state.head)
     }
 
-    fn make_rescue(&mut self, slot_root: &str) -> Result<RescueRecord, String> {
-        let Some(state) = self.git(slot_root) else {
-            return Err("no checkout under the slot root".to_owned());
-        };
-        self.edit(|file| file.rescue_made += 1);
-        if state.unpushed == 0 && !state.dirty && state.untracked_bytes == 0 {
-            return Ok(RescueRecord::Empty {
-                head: state.head,
-                upstream: state.upstream,
-            });
+    fn git_facts(&self, checkout: &str) -> Option<GitFacts> {
+        let state = self.git(checkout)?;
+        let mut porcelain = String::new();
+        if state.dirty {
+            porcelain.push_str("1 .M N... tracked-change\n");
         }
-        let bytes = u64::from(state.unpushed) * 1024
-            + if state.dirty { 512 } else { 0 }
-            + state.untracked_bytes;
-        let name = format!("rescue-{}", state.head);
-        Ok(RescueRecord::Bundle {
-            sha256: hex(&Sha256::digest(format!("{name}:{bytes}").as_bytes())),
-            name,
-            bytes,
+        if state.untracked_bytes > 0 {
+            porcelain.push_str("? untracked-file\n");
+        }
+        let unpushed_refs = if state.refs.is_empty() && state.unpushed > 0 {
+            vec!["refs/heads/lane".to_owned()]
+        } else {
+            state.refs.clone()
+        };
+        Some(GitFacts {
+            head: state.head,
+            upstream: state.upstream,
+            ahead: state.unpushed,
+            behind: 0,
+            porcelain,
+            unpushed_refs,
+            stash_entries: state.stash,
         })
     }
 
-    fn write_marker(&mut self, path: &str, content: &str) {
-        let disk = self.disk(path);
-        if let Some(parent) = disk.parent() {
-            let _ = fs::create_dir_all(parent);
+    fn evidence(
+        &self,
+        checkout: &str,
+        incarnation_root: &str,
+        outputs: &[DeclaredOutput],
+        bundle_rel: &str,
+    ) -> String {
+        let mut hasher = Sha256::new();
+        if let Some(facts) = self.git_facts(checkout) {
+            let state = self.git(checkout).expect("facts came from a state");
+            hasher.update(format!(
+                "{}|{}|{}|{}|{:?}|{}|{}|{}",
+                facts.head,
+                facts.upstream,
+                facts.ahead,
+                facts.porcelain,
+                facts.unpushed_refs,
+                facts.stash_entries,
+                state.untracked_bytes,
+                state.dirty
+            ));
         }
-        let _ = fs::write(disk, content);
+        for output in outputs {
+            if output.kind == OutputKind::RescueBundle || output.path == bundle_rel {
+                continue; // the bundle is built from this set; it can never be part of it
+            }
+            let facts = self.facts_of(&self.disk(incarnation_root).join(&output.path));
+            hasher.update(format!(
+                "|{}|{}|{:?}|{}",
+                output.output_id,
+                output.path,
+                output.kind,
+                facts.map_or_else(|| "absent".to_owned(), |facts| facts.sha256)
+            ));
+        }
+        hex(&hasher.finalize())
+    }
+
+    fn build_bundle(
+        &mut self,
+        checkout: &str,
+        bundle_abs: &str,
+        evidence: &str,
+    ) -> Result<(), String> {
+        let Some(state) = self.git(checkout) else {
+            return Err("no checkout to bundle".to_owned());
+        };
+        if self.load().bundle_fails {
+            return Err("git bundle failed".to_owned());
+        }
+        self.edit(|file| file.rescue_made += 1);
+        let disk = self.disk(bundle_abs);
+        if let Some(parent) = disk.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        fs::write(disk, format!("bundle:{}:{evidence}", state.head)).map_err(|e| e.to_string())
+    }
+
+    fn read_outputs(
+        &self,
+        incarnation_root: &str,
+        outputs: &[DeclaredOutput],
+    ) -> Vec<(String, Option<FileFacts>)> {
+        outputs
+            .iter()
+            .map(|output| {
+                let path = self.disk(incarnation_root).join(&output.path);
+                (output.output_id.clone(), self.facts_of(&path))
+            })
+            .collect()
+    }
+}
+
+impl OutputFiles for FakeHost {
+    fn root_exists(&self, slot_root: &str) -> bool {
+        self.disk(slot_root).is_dir()
+    }
+
+    fn facts(&self, slot_root: &str, rel: &str) -> Option<FileFacts> {
+        self.facts_of(&self.disk(slot_root).join(rel))
     }
 }

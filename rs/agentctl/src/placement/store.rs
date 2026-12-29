@@ -125,3 +125,45 @@ impl NodeStore for FsStore {
         names
     }
 }
+
+/// A store whose writes stop working after a number of them, as a node disk that fills or a
+/// holder that dies mid-tick: the way a test proves a failed durable write ends the tick.
+pub(crate) struct FlakyStore<S: NodeStore> {
+    /// The store underneath.
+    pub(crate) inner: S,
+    /// How many more writes succeed; `None` is never.
+    pub(crate) writes_left: Option<usize>,
+}
+
+impl<S: NodeStore> NodeStore for FlakyStore<S> {
+    fn read(&self, rel: &str) -> Option<String> {
+        self.inner.read(rel)
+    }
+    fn write(&mut self, rel: &str, content: &str) -> Result<(), String> {
+        if let Some(left) = self.writes_left {
+            if left == 0 {
+                return Err("the node disk stopped writing".to_owned());
+            }
+            self.writes_left = Some(left - 1);
+        }
+        self.inner.write(rel, content)
+    }
+    fn create_new(&mut self, rel: &str, content: &str) -> Result<bool, String> {
+        self.inner.create_new(rel, content)
+    }
+    fn remove(&mut self, rel: &str) {
+        self.inner.remove(rel);
+    }
+    fn list(&self, dir: &str) -> Vec<String> {
+        self.inner.list(dir)
+    }
+    fn try_lock(&mut self, holder: &str) -> bool {
+        self.inner.try_lock(holder)
+    }
+    fn unlock(&mut self, holder: &str) {
+        self.inner.unlock(holder);
+    }
+    fn release_dead(&mut self) {
+        self.inner.release_dead();
+    }
+}

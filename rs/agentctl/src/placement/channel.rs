@@ -474,8 +474,22 @@ pub(crate) struct FakeChannel {
     pub(crate) clocks: Vec<ManualClock>,
     /// How long one call takes on those clocks.
     pub(crate) export_takes: Secs,
-    /// Calls that got past the clock bound and the credential.
+    /// Calls that got past the clock bound.
     pub(crate) calls: u32,
+    /// Objects that landed for the first time.
+    pub(crate) puts: u32,
+    /// Replace every kind's quota with this many bytes.
+    pub(crate) quota_override: Option<u64>,
+    /// Refuse every object with this name.
+    pub(crate) refuse_all: Option<String>,
+    /// The channel's counter is ahead of the row: answer this many calls as a spent receipt.
+    pub(crate) force_spent: u32,
+    /// Answer this many calls with the general spent-operation error.
+    pub(crate) force_spent_error: u32,
+    /// The channel's own clock runs this far from the node's.
+    pub(crate) skew: Secs,
+    /// Report a hash that is not the one the manifest has.
+    pub(crate) lie_hash: bool,
     /// Every request that reached the door, in order, with the credential it ran under.
     pub(crate) requests: Vec<(ExportRequest, Auth)>,
 }
@@ -499,6 +513,13 @@ impl FakeChannel {
             clocks: Vec::new(),
             export_takes: 0,
             calls: 0,
+            puts: 0,
+            quota_override: None,
+            refuse_all: None,
+            force_spent: 0,
+            force_spent_error: 0,
+            skew: 0,
+            lie_hash: false,
             requests: Vec::new(),
         }
     }
@@ -592,6 +613,9 @@ impl FakeChannel {
     }
 
     fn quota_for(&self, kind: OutputKind) -> u64 {
+        if let Some(limit) = self.quota_override {
+            return limit;
+        }
         let Some((seed, _)) = &self.seeded else {
             return 0;
         };
@@ -700,7 +724,7 @@ impl OutputsChannel for FakeChannel {
         request: &ExportRequest,
     ) -> Result<ExportReceipt, ChannelError> {
         // The CLI's own bound comes first, before the store is touched.
-        if (request.at - self.clock.now()).abs() > AT_BOUND {
+        if (request.at - (self.clock.now() + self.skew)).abs() > AT_BOUND {
             return Err(ChannelError::AtOutsideClockBound);
         }
         self.calls += 1;
@@ -728,6 +752,25 @@ impl OutputsChannel for FakeChannel {
             return Err(ChannelError::Other("actor-not-authorized".to_owned()));
         }
         let declared = assignment.declared.clone();
+        if self.force_spent_error > 0 {
+            self.force_spent_error -= 1;
+            return Err(ChannelError::SpentOperation(format!(
+                "operation {} was already used with a different frame",
+                request.op
+            )));
+        }
+        if self.force_spent > 0 {
+            self.force_spent -= 1;
+            return Ok(self.refused_receipt(
+                assignment_id,
+                request,
+                vec![RefusedEntry {
+                    output_id: None,
+                    name: SPENT_NAME.to_owned(),
+                    detail: "the id was already used".to_owned(),
+                }],
+            ));
+        }
         let fingerprint = request.fingerprint(assignment_id, &declared);
         if let Some((_, record)) = self.ops.iter().find(|(id, _)| *id == request.op) {
             if record.fingerprint != fingerprint {
@@ -866,6 +909,10 @@ impl FakeChannel {
                     detail,
                 });
             };
+            if let Some(name) = self.refuse_all.clone() {
+                entry_refusal(&name, "refused for every object".to_owned());
+                continue;
+            }
             let destination = match self.destination_for(output.kind, &facts.sha256) {
                 Ok(destination) => destination,
                 Err(refusal) => {
@@ -907,13 +954,18 @@ impl FakeChannel {
                     },
                 );
                 landed += 1;
+                self.puts += 1;
                 request.expires_at
             };
             exported.push(ExportedEntry {
                 output_id: output.output_id.clone(),
                 kind: output.kind,
                 commit: request.commit.clone(),
-                sha256: facts.sha256,
+                sha256: if self.lie_hash {
+                    format!("lie-{}", facts.sha256)
+                } else {
+                    facts.sha256
+                },
                 bytes: facts.bytes,
                 destination,
                 expires_at,
