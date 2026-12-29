@@ -300,7 +300,7 @@ impl<B: Backend> Placement<B> {
 
     // ---- preflight ----
 
-    fn preflight(
+    pub(crate) fn preflight(
         &self,
         caps: &Capabilities,
         request: &PlacementRequest,

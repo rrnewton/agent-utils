@@ -814,26 +814,52 @@ fn stranded_retries_follow_the_cadence_measured_from_the_persisted_window_start(
     let horizon = lab.lease().horizon();
     let now = lab.p.backend.node_clock.now();
     lab.advance(horizon - now + 2 * policy.poll_interval);
-    let after_horizon = lab.node().sections.export.n;
     assert_eq!(lab.node().sections.export.state, ExportState::Stranded);
-    // Half a cadence later no window has opened; a fire between windows still writes the row.
-    let revision = lab.node().sections.observation.node_revision;
-    lab.advance(policy.stranded_retry / 2);
-    assert_eq!(
-        lab.node().sections.export.n,
-        after_horizon,
-        "no window between retries"
-    );
-    assert!(lab.node().reaper.last_fire > 0);
-    assert!(lab.node().sections.observation.node_revision >= revision);
-    // A full cadence later one more has opened, and only one per cadence.
-    lab.advance(policy.stranded_retry);
-    let n = lab.node().sections.export.n;
-    assert!(
-        n > after_horizon && n <= after_horizon + 2,
-        "{after_horizon} -> {n}"
-    );
-    assert_eq!(lab.node().sections.export.state, ExportState::Stranded);
+    // Walk one fire at a time through two and a half cadences. A window opens at the first fire
+    // on or after `window.start + stranded_retry`, measured from the start the row persisted,
+    // and at no other; every fire in between still writes the row.
+    let window_start = |lab: &Lab| lab.node().sections.export.window.as_ref().unwrap().start;
+    let mut start = window_start(&lab);
+    let mut revision = lab.node().sections.observation.node_revision;
+    let mut last_fire = lab.node().reaper.last_fire;
+    let mut opened = 0;
+    for _ in 0..(5 * policy.stranded_retry / policy.poll_interval / 2) {
+        let n = lab.node().sections.export.n;
+        lab.advance(policy.poll_interval);
+        let now = lab.p.backend.node_clock.now();
+        let node = lab.node();
+        assert!(
+            node.reaper.last_fire > last_fire,
+            "every fire is recorded, window or not"
+        );
+        assert!(
+            node.sections.observation.node_revision > revision,
+            "every fire writes the row"
+        );
+        last_fire = node.reaper.last_fire;
+        revision = node.sections.observation.node_revision;
+        let next = node.sections.export.window.as_ref().unwrap().start;
+        if next != start {
+            opened += 1;
+            assert!(
+                next - start >= policy.stranded_retry,
+                "a window opened {} s after the last began",
+                next - start
+            );
+            assert!(
+                next - start < policy.stranded_retry + policy.poll_interval,
+                "and at the first fire that could: {} s",
+                next - start
+            );
+            assert_eq!(next, now, "its t0 is that fire's reading");
+            assert_eq!(node.sections.export.n, n + 1, "one attempt, refused");
+            start = next;
+        } else {
+            assert_eq!(node.sections.export.n, n, "no window between retries");
+        }
+        assert_eq!(node.sections.export.state, ExportState::Stranded);
+    }
+    assert_eq!(opened, 2, "two windows in two and a half cadences");
 }
 
 #[test]

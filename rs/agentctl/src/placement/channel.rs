@@ -496,6 +496,9 @@ pub(crate) struct FakeChannel {
     pub(crate) skew: Secs,
     /// Report a hash that is not the one the manifest has.
     pub(crate) lie_hash: bool,
+    /// Leave these outputs out of both lists of the receipt: a defective channel that forgets
+    /// to account for one.
+    pub(crate) omit: BTreeSet<String>,
     /// Every request that reached the door, in order, with the credential it ran under.
     pub(crate) requests: Vec<(ExportRequest, Auth)>,
 }
@@ -533,6 +536,7 @@ impl FakeChannel {
             force_spent_error: 0,
             skew: 0,
             lie_hash: false,
+            omit: BTreeSet::new(),
             requests: Vec::new(),
         }
     }
@@ -597,7 +601,11 @@ impl FakeChannel {
         self.ops.iter().any(|(id, _)| id == op)
     }
 
-    fn destination_for(&self, kind: OutputKind, sha256: &str) -> Result<Destination, RefusedEntry> {
+    pub(crate) fn destination_for(
+        &self,
+        kind: OutputKind,
+        sha256: &str,
+    ) -> Result<Destination, RefusedEntry> {
         let refuse = |name: &str, detail: &str| RefusedEntry {
             output_id: None,
             name: name.to_owned(),
@@ -946,6 +954,9 @@ impl FakeChannel {
                 });
                 continue;
             };
+            if self.omit.contains(&output.output_id) {
+                continue;
+            }
             if output.kind == OutputKind::RescueBundle {
                 bundle_seen = true;
                 if facts.malformed {

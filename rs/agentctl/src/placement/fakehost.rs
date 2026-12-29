@@ -76,6 +76,9 @@ struct HostFile {
     /// How many steps were abandoned at their limit (a real node kills the child each time).
     #[serde(default)]
     abandoned: u32,
+    /// How many times the declared outputs were captured.
+    #[serde(default)]
+    captures: u32,
 }
 
 /// The fake node.
@@ -208,6 +211,16 @@ impl FakeHost {
     /// How many steps were abandoned at their limit.
     pub(crate) fn abandoned(&self) -> u32 {
         self.load().abandoned
+    }
+
+    /// Record that the declared outputs were captured (read for an export).
+    pub(crate) fn note_capture(&self) {
+        self.edit(|file| file.captures += 1);
+    }
+
+    /// How many times the declared outputs were captured.
+    pub(crate) fn captures(&self) -> u32 {
+        self.load().captures
     }
 
     /// Make freezing the lane cgroup fail.

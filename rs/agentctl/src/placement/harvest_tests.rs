@@ -369,3 +369,156 @@ fn the_listing_is_read_with_the_node_credential_and_a_missing_one_fails_the_list
     assert_eq!(error, "other");
     assert!(detail.contains("credential-expired"), "{detail}");
 }
+
+// ---------- the first copy of a covers, a transient read failure, and a later covers ----------
+
+use super::super::census::ChannelHolds;
+use super::super::channel::OutputKind;
+use super::super::host::NodeHost;
+use super::super::nodefiles::{Declaration, DECLARATION};
+
+fn with_evidence(request: &mut PlacementRequest) {
+    request.outputs.push(DeclaredOutput {
+        output_id: "evidence".to_owned(),
+        path: "outputs/result.txt".to_owned(),
+        kind: OutputKind::LargeEvidence,
+    });
+}
+
+/// Where the channel will hold the evidence object, so a test can make exactly that read fail.
+fn evidence_locator(lab: &Lab) -> String {
+    let declaration: Declaration = load(&lab.p.backend.store(), DECLARATION).expect("declaration");
+    let facts = lab
+        .p
+        .backend
+        .host()
+        .read_outputs(&declaration.incarnation_root, &declaration.outputs);
+    let sha = facts
+        .iter()
+        .find(|(id, _)| id == "evidence")
+        .and_then(|(_, facts)| facts.as_ref())
+        .expect("the evidence file exists")
+        .sha256
+        .clone();
+    lab.p
+        .backend
+        .channel
+        .destination_for(OutputKind::LargeEvidence, &sha)
+        .expect("a destination")
+        .locator
+}
+
+/// The names of the outputs the newest copy lists as held.
+fn held_in(copy: &JournalObject) -> Vec<String> {
+    let JournalResult::Listing(listing) = &copy.result else {
+        panic!("a listing was expected, got {:?}", copy.result);
+    };
+    listing
+        .operations
+        .iter()
+        .flat_map(|op| op.exported.iter().map(|entry| entry.output_id.clone()))
+        .collect()
+}
+
+#[test]
+fn the_first_copy_for_a_covers_is_the_copy_of_record_and_a_transient_read_failure_only_under_reports(
+) {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.establish_with(with_evidence).expect("establishes");
+    lab.host().write_file("/work/outputs/result.txt", 128);
+    // The channel's read of the evidence object fails at listing time (a transient Manifold
+    // failure), and the put's answer is lost, so the harvest is retried.
+    let locator = evidence_locator(&lab);
+    lab.p.backend.channel.unreadable.insert(locator);
+    lab.p.backend.journal.fail_after_create.set(true);
+    to_teardown(&mut lab);
+    lab.advance(policy.poll_interval);
+    let first = copies(&lab);
+    assert_eq!(first.len(), 1);
+    assert!(
+        !held_in(&first[0].1).contains(&"evidence".to_owned()),
+        "the failed read only under-reports: {:?}",
+        held_in(&first[0].1)
+    );
+    // The failure clears and the retry runs with a listing that would now be complete. The copy
+    // for that `covers` is the one that landed first, and it is left alone.
+    lab.p.backend.channel.unreadable.clear();
+    lab.p.backend.journal.fail_after_create.set(false);
+    lab.advance(2 * policy.poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.harvest.acked, export.harvest.covers, "acknowledged");
+    let after = copies(&lab);
+    assert_eq!(after.len(), 1, "no second copy for the same covers");
+    assert_eq!(after[0], first[0], "the copy of record is unchanged");
+    assert_eq!(lab.p.backend.journal.puts(), 1);
+    // Reconciled from it, the reading is an under-report: the evidence object is listed as not
+    // held, though the channel does hold it.
+    lab.p.backend.platform_expires();
+    let row = lab.p.census_pass(INC).expect("the row");
+    let reading = row.export_reconciliation.expect("a reading");
+    assert_ne!(reading.channel_holds, ChannelHolds::All);
+    assert!(
+        reading
+            .missing
+            .iter()
+            .any(|m| m.output_id.as_deref() == Some("evidence")),
+        "{:?}",
+        reading.missing
+    );
+}
+
+#[test]
+fn a_later_covers_supersedes_an_under_reporting_copy() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    // A second declared output the lane has not written keeps the first window Partial, so
+    // another window, under a later `covers`, follows.
+    let _ = lab
+        .establish_with(|request| {
+            with_evidence(request);
+            request.outputs.push(DeclaredOutput {
+                output_id: "late".to_owned(),
+                path: "outputs/late.txt".to_owned(),
+                kind: OutputKind::LargeEvidence,
+            });
+        })
+        .expect("establishes");
+    lab.host().write_file("/work/outputs/result.txt", 128);
+    let locator = evidence_locator(&lab);
+    lab.p.backend.channel.unreadable.insert(locator);
+    to_teardown(&mut lab);
+    lab.advance(policy.poll_interval);
+    assert_eq!(lab.node().sections.export.state, ExportState::Partial);
+    let first = copies(&lab);
+    assert_eq!(first.len(), 1);
+    let first_revision = first[0].1.node_revision;
+    assert!(!held_in(&first[0].1).contains(&"evidence".to_owned()));
+    // The read failure clears and the lane writes its last file: the next window exports whole
+    // under a later `covers`.
+    lab.p.backend.channel.unreadable.clear();
+    lab.host().write_file("/work/outputs/late.txt", 64);
+    lab.advance(3 * policy.poll_interval);
+    assert_eq!(lab.node().sections.export.state, ExportState::Exported);
+    let later = copies(&lab);
+    assert!(later.len() >= 2, "{} copies", later.len());
+    assert!(
+        later.contains(&first[0]),
+        "the earlier copy was never replaced"
+    );
+    let newest = later
+        .iter()
+        .max_by_key(|(_, copy)| copy.node_revision)
+        .unwrap();
+    assert!(newest.1.node_revision > first_revision);
+    assert!(held_in(&newest.1).contains(&"evidence".to_owned()));
+    // Reconciled at gone, the newest copy wins whatever the older one said.
+    lab.p.backend.platform_expires();
+    let row = lab.p.census_pass(INC).expect("the row");
+    let reading = row.export_reconciliation.expect("a reading");
+    assert_eq!(reading.journal_as_of, Some(newest.1.node_revision));
+    assert!(reading
+        .objects
+        .iter()
+        .any(|object| object.output_id == "evidence"));
+}

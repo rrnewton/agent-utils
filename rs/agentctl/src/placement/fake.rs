@@ -96,6 +96,9 @@ pub(crate) struct Faults {
     pub(crate) quiesce_takes: Secs,
     /// How long each lane-root delete takes on the node's clocks.
     pub(crate) delete_takes: Secs,
+    /// Freezing the lane moves the node's wall clock by this much (negative: back), and nothing
+    /// else's.
+    pub(crate) freeze_wall_step: Secs,
     /// Reading the declared outputs moves the node's wall clock by this much (negative: back),
     /// and nothing else's.
     pub(crate) capture_wall_step: Secs,
@@ -156,6 +159,7 @@ impl Faults {
             also_push_after_begin: None,
             quiesce_takes: 0,
             delete_takes: 0,
+            freeze_wall_step: 0,
             capture_wall_step: 0,
             capture_takes: 0,
             bundle_takes: 0,
@@ -442,6 +446,7 @@ impl FakeBackend {
         let mut host = TimedHost {
             wall: self.node_clock.clone(),
             capture_wall_step: self.faults.capture_wall_step,
+            freeze_wall_step: self.faults.freeze_wall_step,
             inner: self.host(),
             clocks: vec![
                 self.coord.clone(),
@@ -562,7 +567,15 @@ impl FakeBackend {
 
 impl Backend for FakeBackend {
     fn capabilities(&self) -> Capabilities {
-        self.caps
+        // The off-node capability is read off the configuration: a Manifold home with a client
+        // that lands cold objects. A bucket being named is not it, and the flag on `caps` is
+        // only this backend's own fault switch, which can take the capability away.
+        let configured = matches!(self.config.cold_home, ColdHome::Manifold { .. })
+            && self.config.manifold_client;
+        Capabilities {
+            outputs_destination_off_node: self.caps.outputs_destination_off_node && configured,
+            ..self.caps
+        }
     }
 
     fn now(&self) -> Secs {
@@ -1125,6 +1138,7 @@ impl FakeBackend {
 struct TimedHost {
     wall: ManualClock,
     capture_wall_step: Secs,
+    freeze_wall_step: Secs,
     inner: FakeHost,
     clocks: Vec<ManualClock>,
     freeze_takes: Secs,
@@ -1170,6 +1184,7 @@ impl NodeHost for TimedHost {
         self.inner.freeze_lane()
     }
     fn freeze_lane_within(&mut self, limit: Secs) -> Result<(), String> {
+        self.wall.advance(self.freeze_wall_step);
         self.run(self.freeze_takes, limit)?;
         self.inner.freeze_lane()
     }
@@ -1256,6 +1271,7 @@ impl NodeHost for TimedHost {
     ) -> Result<Vec<(String, Option<super::channel::FileFacts>)>, String> {
         self.wall.advance(self.capture_wall_step);
         self.run(self.capture_takes, limit)?;
+        self.inner.note_capture();
         Ok(self.inner.read_outputs(incarnation_root, outputs))
     }
 }

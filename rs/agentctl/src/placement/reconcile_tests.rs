@@ -173,6 +173,9 @@ fn a_row_with_arming_started_false_is_not_applicable_with_every_field_set() {
     assert_eq!(reading.rescue, None);
     assert!(!reading.ask);
     assert_eq!(reading.read_at, START + 5 * HOUR);
+    // The two fields the name is about: a copy exists in this run, and still neither is set.
+    assert_eq!(reading.journal_as_of, None, "no copy is read for it");
+    assert_eq!(reading.newer_unreadable, None);
 }
 
 #[test]
@@ -180,6 +183,35 @@ fn a_row_that_may_have_armed_is_read_even_without_a_copy() {
     let reading = read(&row(true), &[]);
     assert_eq!(reading.channel_holds, ChannelHolds::Unread);
     assert_eq!(reading.source, Some(ReconSource::NoHarvest));
+    assert_eq!(reading.journal_as_of, None);
+    assert_eq!(reading.newer_unreadable, None);
+    assert_eq!(reading.best_operation, None);
+    assert_eq!(reading.read_at, START + 5 * HOUR);
+    assert!(
+        !reading.ask,
+        "no phase seen and the effective time not reached"
+    );
+    assert!(
+        reading.objects.is_empty(),
+        "nothing is held that was not read"
+    );
+    assert_eq!(
+        reading.missing.len(),
+        request().outputs.len(),
+        "every declared output is listed once, as not read"
+    );
+}
+
+#[test]
+fn newer_unreadable_is_null_when_no_copy_exists() {
+    let reading = read(&row(true), &[]);
+    assert_eq!(reading.newer_unreadable, None);
+    assert_eq!(reading.journal_as_of, None);
+    // And with only copies that do not parse there is nothing newer than the one read, because
+    // none was read: the field names a copy newer than a *read* copy.
+    let (key, _) = copy(7, listing(vec![good_operation()]));
+    let reading = read(&row(true), &[(key, "not json".to_owned())]);
+    assert_eq!(reading.journal_as_of, None);
 }
 
 #[test]

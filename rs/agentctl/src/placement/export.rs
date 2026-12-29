@@ -510,7 +510,7 @@ fn counted_reason(closed: ClosedAs, last: &Attempt) -> Option<String> {
 
 /// Close the window and update both ask counters, once per window. Raising an ask is a report
 /// action and a flag in the row; the retries never stop.
-fn close_window(
+pub(crate) fn close_window(
     row: &mut NodeRow,
     closed: ClosedAs,
     policy: &PlacementPolicy,
@@ -765,7 +765,7 @@ fn deadline_left(ctx: &TickCtx<'_>, deadline: Secs) -> Secs {
 
 /// The chain every call is made on: `window_start <= quiesced_at <= captured_at <= at <=
 /// deadline`, and enough of the window left to make a call at all.
-fn chain_ok(
+pub(crate) fn chain_ok(
     window_start: Secs,
     quiesced_at: Secs,
     captured_at: Secs,

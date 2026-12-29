@@ -223,6 +223,68 @@ fn declaration_invalid_refuses_through_the_adapter_before_any_verb() {
             "an incomplete actor",
             Box::new(|r| r.actor.generation_digest.clear()),
         ),
+        (
+            "a duplicate path under another id",
+            Box::new(|r| {
+                r.outputs.push(DeclaredOutput {
+                    output_id: "copy".to_owned(),
+                    path: "outputs/handoff.md".to_owned(),
+                    kind: OutputKind::LargeEvidence,
+                })
+            }),
+        ),
+        (
+            "a second bundle",
+            Box::new(|r| {
+                r.outputs.push(DeclaredOutput {
+                    output_id: "rescue-two".to_owned(),
+                    path: "outputs/rescue-two.bundle".to_owned(),
+                    kind: OutputKind::RescueBundle,
+                })
+            }),
+        ),
+        (
+            "a small-text output",
+            Box::new(|r| {
+                r.outputs.push(DeclaredOutput {
+                    output_id: "note".to_owned(),
+                    path: "outputs/note.txt".to_owned(),
+                    kind: OutputKind::SmallText,
+                })
+            }),
+        ),
+        (
+            "a handoff that names no declared output",
+            Box::new(|r| r.handoff = "nothing".to_owned()),
+        ),
+        (
+            "a path that is the outputs allocation itself",
+            Box::new(|r| r.outputs[0].path = "outputs".to_owned()),
+        ),
+        (
+            "an absolute output path",
+            Box::new(|r| r.outputs[0].path = "/work/outputs/handoff.md".to_owned()),
+        ),
+        (
+            "an empty segment",
+            Box::new(|r| r.outputs[0].path = "outputs//handoff.md".to_owned()),
+        ),
+        (
+            "a `.` segment",
+            Box::new(|r| r.outputs[0].path = "outputs/./handoff.md".to_owned()),
+        ),
+        (
+            "a backslash",
+            Box::new(|r| r.outputs[0].path = "outputs\\handoff.md".to_owned()),
+        ),
+        (
+            "a control character",
+            Box::new(|r| r.outputs[0].path = "outputs/hand\toff.md".to_owned()),
+        ),
+        (
+            "an empty path",
+            Box::new(|r| r.outputs[0].path = String::new()),
+        ),
     ];
     for (name, change) in cases {
         let mut lab = Lab::new();
@@ -421,10 +483,21 @@ fn the_seed_declares_the_actors_registry_and_lane_and_the_digest_travels_with_ev
         Some(&[(actor.registry.clone(), actor.lane.clone())][..]),
         "the seed names only the registry and the lane, never the digest"
     );
-    lab.p.backend.channel.force_spent = 1;
+    // The actor is fixed at establish: in the declaration and in the node's export section.
+    let declaration: Declaration = load(&lab.p.backend.store(), DECLARATION).unwrap();
+    assert_eq!(declaration.actor, actor);
+    assert_eq!(lab.node().sections.export.actor, actor);
+    // A reboot changes the machine and nothing about who the reaper is at the channel.
+    lab.p.backend.reboot();
+    lab.p.backend.channel.force_spent = 2;
     lab.advance(policy.lane_lease + HOUR);
+    assert_eq!(
+        lab.node().sections.export.actor,
+        actor,
+        "a reboot keeps the digest"
+    );
     let requests = &lab.p.backend.channel.requests;
-    assert!(!requests.is_empty());
+    assert!(requests.len() >= 3, "a first call and its continuations");
     for (request, _) in requests {
         assert_eq!(request.actor, actor, "the declared actor, digest included");
     }
@@ -436,9 +509,11 @@ fn the_export_call_never_carries_an_expected_claim_generation() {
     let policy = lab.policy();
     let _ = lab.est();
     lab.lane_works();
+    // Two spent answers: a first call and two continuations are all requests of one window.
+    lab.p.backend.channel.force_spent = 2;
     lab.advance(policy.lane_lease + HOUR);
     let requests = &lab.p.backend.channel.requests;
-    assert!(!requests.is_empty());
+    assert!(requests.len() >= 3, "{} requests", requests.len());
     assert!(requests
         .iter()
         .all(|(request, _)| request.expected_claim_generation.is_none()));
@@ -575,4 +650,68 @@ fn a_request_states_its_own_geometry_and_eden_is_a_lane_root() {
         .allocations
         .iter()
         .any(|allocation| allocation.category == Category::Eden));
+}
+
+#[test]
+fn preflight_takes_the_channel_configuration_as_an_input() {
+    let lab = Lab::new();
+    let caps = lab.p.backend.capabilities();
+    let asked = request();
+    // The backend's own configuration is a good Manifold one; the one passed in decides.
+    assert_eq!(lab.p.backend.channel_config(), manifold("cold", true));
+    assert_eq!(
+        lab.p.preflight(&caps, &asked, &local()).unwrap_err().reason,
+        Reason::OutputsDestinationOnNode,
+        "a configuration handed in that keeps objects on the node refuses, whatever the backend holds"
+    );
+    // And the other way: a backend now holding a refused configuration passes when handed a good
+    // one with the capabilities it reported while its own was good.
+    let mut lab = Lab::new();
+    let caps = lab.p.backend.capabilities();
+    lab.p.backend.set_channel_config(local());
+    assert!(lab
+        .p
+        .preflight(&caps, &asked, &manifold("cold", true))
+        .is_ok());
+    // It judges the policy against the configuration it was given too.
+    let mut lab = Lab::new();
+    lab.p.policy.journal_prefix = "cold/journal/".to_owned();
+    let caps = lab.p.backend.capabilities();
+    assert_eq!(
+        lab.p
+            .preflight(&caps, &asked, &manifold("cold", true))
+            .unwrap_err()
+            .reason,
+        Reason::PolicyInvalid
+    );
+    assert!(
+        lab.p
+            .preflight(&caps, &asked, &manifold("elsewhere", true))
+            .is_ok(),
+        "the same policy against another configuration is fine"
+    );
+}
+
+#[test]
+fn the_capability_is_derived_from_the_configuration_not_from_a_bucket_being_named() {
+    let mut lab = Lab::new();
+    let off_node = |lab: &Lab| lab.p.backend.capabilities().outputs_destination_off_node;
+    assert!(off_node(&lab), "a Manifold home with a client");
+    lab.p.backend.set_channel_config(manifold("cold", false));
+    assert!(!off_node(&lab), "a Manifold home no client can write to");
+    lab.p.backend.set_channel_config(local());
+    assert!(!off_node(&lab), "a local home");
+    // A local tree that is named like a bucket is still a local tree.
+    lab.p.backend.set_channel_config(ChannelConfig {
+        cold_home: ColdHome::Local {
+            cold_root: "manifold://cold".to_owned(),
+        },
+        manifold_client: true,
+    });
+    assert!(!off_node(&lab), "a name that looks like a bucket");
+    // The backend's own fault switch can still take it away from a good configuration.
+    lab.p.backend.set_channel_config(manifold("cold", true));
+    assert!(off_node(&lab));
+    lab.p.backend.caps.outputs_destination_off_node = false;
+    assert!(!off_node(&lab));
 }

@@ -2,8 +2,10 @@
 //! no earlier test named or proved. Each test carries the design's own name, so the table in
 //! `ai_docs/plans/2026-12-28-remote-lane-placement-section13-trace.md` finds it verbatim.
 
+use super::super::census::{ChannelHolds, ReconSource};
 use super::super::channel::{
-    Destination, ExportReceipt, ExportRequest, OutputsChannel, ReceiptStatus, UNDECLARED,
+    ChannelConfig, ColdHome, Destination, ExportReceipt, ExportRequest, OutputsChannel,
+    ReceiptStatus, UNDECLARED,
 };
 use super::super::export::{check_receipt, operation_id, AttemptAnswer, ClosedAs};
 use super::super::fakehost::GitState;
@@ -11,6 +13,7 @@ use super::super::nodefiles::{Declaration, DECLARATION, LEASE};
 use super::super::reaper::Blocked;
 use super::super::types::Refusal;
 use super::*;
+use std::collections::BTreeSet;
 
 const CHECKOUT: &str = "/work/checkout";
 
@@ -275,6 +278,11 @@ fn a_continuation_that_fails_its_checks_closes_the_window_in_w2w_with_no_attempt
         "the continuation was never sent"
     );
     assert_eq!(export.n, 1);
+    assert_eq!(
+        export.asks.spent.windows, 1,
+        "the window W2w closed spent counts once"
+    );
+    assert_eq!(export.asks.refusal.count, 0);
 }
 
 #[test]
@@ -1985,4 +1993,640 @@ fn every_durable_write_of_a_lifecycle_is_forced_file_then_name_then_directory() 
         "the directory is forced between the lease write and the request's removal"
     );
     assert!(lease_named > removed || first_lease_dir < removed);
+}
+
+// ---------- the chain, the partial rows and the clocks, name by name ----------
+
+#[test]
+fn a_bundle_past_the_deadline_is_not_refused_by_the_door_and_the_reaper_checks_the_whole_chain_itself(
+) {
+    use super::super::export::chain_ok;
+    let policy = PlacementPolicy::proposal();
+    let (t0, deadline) = (10_000, 10_000 + policy.quiesce + policy.export);
+    let last_ok = deadline - policy.min_export_window;
+    // The chain is window_start <= quiesced <= captured <= at <= deadline, with room to call.
+    assert_eq!(chain_ok(t0, t0, t0, t0, deadline, &policy), Ok(()));
+    assert_eq!(
+        chain_ok(t0, t0 + 5, t0 + 9, last_ok, deadline, &policy),
+        Ok(())
+    );
+    assert_eq!(
+        chain_ok(t0, t0 - 1, t0, t0, deadline, &policy),
+        Err("clock-step"),
+        "quiesced before the window began"
+    );
+    assert_eq!(
+        chain_ok(t0, t0 + 5, t0 + 4, t0 + 9, deadline, &policy),
+        Err("clock-step"),
+        "captured before it was quiesced"
+    );
+    assert_eq!(
+        chain_ok(t0, t0, t0 + 5, t0 + 4, deadline, &policy),
+        Err("clock-step"),
+        "captured after the reading the call is made on"
+    );
+    assert_eq!(
+        chain_ok(t0, t0, t0, last_ok + 1, deadline, &policy),
+        Err("window-spent"),
+        "too little of the window left to call"
+    );
+    assert_eq!(
+        chain_ok(t0, t0, t0, deadline + 1, deadline, &policy),
+        Err("window-spent"),
+        "past the deadline"
+    );
+    // Through the reaper: quiescing in a wall clock that stepped back is a clock-step, and the
+    // door is never asked.
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    lab.lane_works();
+    lab.p.backend.faults.freeze_wall_step = -50;
+    to_teardown(&mut lab);
+    lab.advance(lab.policy().poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.attempts[0].answer, AttemptAnswer::NotCalled);
+    assert_eq!(
+        export.attempts[0].reason.as_ref().unwrap().kind,
+        "clock-step"
+    );
+    assert_eq!(lab.p.backend.channel.calls, 0);
+    // A bundle the reaper cannot build is not presented: the door is asked with the requirement
+    // unmet and refuses, which keeps the lane.
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    lab.lane_works();
+    dirty(&lab, 2);
+    lab.host().make_bundle_fail(true);
+    to_teardown(&mut lab);
+    lab.advance(lab.policy().poll_interval);
+    let export = lab.node().sections.export;
+    assert_ne!(export.state, ExportState::Exported);
+    assert_ne!(export.rescue, Some(RescueState::Present));
+    assert!(
+        export.remaining.iter().any(|r| r.name == "rescue-missing"),
+        "the unbuilt bundle is refused, and the lane stays"
+    );
+    assert!(lab.lane_bytes() > 0);
+}
+
+#[test]
+fn a_clean_lane_with_a_local_only_output_is_a_partial_and_never_deletes() {
+    let mut lab = Lab::new();
+    // A configuration preflight would refuse, reached with that check off: the receipt check is
+    // the second line of defence.
+    lab.p.checks = Checks::without(Check::OutputsDestination);
+    lab.p.backend.set_channel_config(ChannelConfig {
+        cold_home: ColdHome::Local {
+            cold_root: "/cold".to_owned(),
+        },
+        manifold_client: false,
+    });
+    let _ = lab.establish_with(with_evidence).expect("establishes");
+    lab.host().write_file("/work/outputs/result.txt", 128);
+    to_teardown(&mut lab);
+    lab.advance(2 * lab.policy().poll_interval);
+    // Before H: the state is Partial (not Stranded, not Exported), the clean lane's rescue is
+    // proven empty, and nothing was deleted.
+    assert!(lab.p.backend.node_clock.now() < lab.lease().horizon());
+    let export = lab.node().sections.export;
+    assert_eq!(export.state, ExportState::Partial);
+    assert_eq!(export.rescue, Some(RescueState::Empty));
+    assert!(export
+        .remaining
+        .iter()
+        .any(|r| r.name == "destination-on-node"));
+    assert!(export.receipts.is_empty());
+    assert_eq!(lab.node().sections.teardown_disk, DiskState::NotStarted);
+    assert!(lab.lane_bytes() > 0);
+}
+
+#[test]
+fn a_missing_name_or_a_differing_hash_is_a_partial_with_its_detail() {
+    // A missing name: the file is not there, and the entry says which path.
+    let mut lab = Lab::new();
+    let _ = lab.establish_with(with_evidence).expect("establishes");
+    to_teardown(&mut lab);
+    lab.advance(lab.policy().poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.state, ExportState::Partial);
+    let missing = export
+        .remaining
+        .iter()
+        .find(|r| r.name == "output-missing")
+        .expect("the missing file is named");
+    assert_eq!(missing.output_id.as_deref(), Some("evidence"));
+    assert_eq!(missing.detail, "outputs/result.txt");
+    // A channel that leaves an output out of both lists: the reaper's own check names it.
+    let mut lab = Lab::new();
+    let _ = lab.establish_with(with_evidence).expect("establishes");
+    lab.host().write_file("/work/outputs/result.txt", 128);
+    lab.p.backend.channel.omit.insert("evidence".to_owned());
+    to_teardown(&mut lab);
+    lab.advance(lab.policy().poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(
+        export.state,
+        ExportState::Partial,
+        "an answer the channel called exported is demoted by the check"
+    );
+    let omitted = export
+        .remaining
+        .iter()
+        .find(|r| r.name == "receipt-missing")
+        .expect("receipt-missing");
+    assert_eq!(omitted.output_id.as_deref(), Some("evidence"));
+    assert_eq!(omitted.detail, "in neither list");
+    assert!(export.receipts.iter().all(|r| r.output_id != "evidence"));
+    // A differing hash: the entry carries both hashes it compared.
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    lab.lane_works();
+    lab.p.backend.channel.lie_hash = true;
+    to_teardown(&mut lab);
+    lab.advance(lab.policy().poll_interval);
+    let export = lab.node().sections.export;
+    let mismatch = export
+        .remaining
+        .iter()
+        .find(|r| r.name == "receipt-mismatch")
+        .expect("receipt-mismatch");
+    assert!(mismatch.output_id.is_some(), "it names the output");
+    assert!(
+        mismatch.detail.starts_with("receipt lie-") && mismatch.detail.contains("manifest Some("),
+        "{}",
+        mismatch.detail
+    );
+}
+
+#[test]
+fn a_partial_answers_on_node_entry_is_never_added_to_receipts() {
+    let mut lab = Lab::new();
+    lab.p.checks = Checks::without(Check::OutputsDestination);
+    lab.p.backend.set_channel_config(ChannelConfig {
+        cold_home: ColdHome::Local {
+            cold_root: "/cold".to_owned(),
+        },
+        manifold_client: false,
+    });
+    let _ = lab.establish_with(with_evidence).expect("establishes");
+    lab.host().write_file("/work/outputs/result.txt", 128);
+    // The channel takes the first output (onto the node's own disk) and then stops: a Partial
+    // that mixes a refused entry with an on-node one.
+    lab.p.backend.channel.stop_after = Some(1);
+    to_teardown(&mut lab);
+    lab.advance(lab.policy().poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(
+        export.attempts.last().unwrap().answer,
+        AttemptAnswer::Partial
+    );
+    let names: BTreeSet<&str> = export.remaining.iter().map(|r| r.name.as_str()).collect();
+    assert!(names.contains("channel-stopped"), "{names:?}");
+    assert!(names.contains("destination-on-node"), "{names:?}");
+    assert!(
+        export.receipts.is_empty(),
+        "the on-node entry was not added"
+    );
+}
+
+#[test]
+fn a_continuation_never_captures_again_and_every_attempts_deadline_is_its_own_windows() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    // Time passes inside each step, so a re-capture or a stale deadline could not hide behind
+    // equal readings. Four calls come back spent: the first window makes three (the call limit),
+    // the second makes one more and the continuation that exports.
+    lab.p.backend.faults.quiesce_takes = 3;
+    lab.p.backend.faults.capture_takes = 7;
+    lab.p.backend.channel.export_takes = 5;
+    lab.p.backend.channel.force_spent = 4;
+    to_teardown(&mut lab);
+    lab.advance(3 * policy.poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.state, ExportState::Exported);
+    let attempts = &export.attempts;
+    assert_eq!(attempts.len(), 5);
+    assert_eq!(
+        (lab.host().freezes(), lab.host().captures()),
+        (2, 2),
+        "one freeze and one capture per window, none per continuation"
+    );
+    let windows = [&attempts[0..3], &attempts[3..5]];
+    for window in windows {
+        let first = &window[0];
+        assert_eq!(
+            first.deadline,
+            first.window_start + policy.quiesce + policy.export
+        );
+        assert_eq!(
+            first.captured_at.unwrap() - first.quiesced_at.unwrap(),
+            7,
+            "the capture took its time"
+        );
+        for (i, attempt) in window.iter().enumerate() {
+            assert_eq!(attempt.window_start, first.window_start);
+            assert_eq!(
+                attempt.deadline, first.deadline,
+                "a continuation keeps its window's deadline"
+            );
+            assert_eq!(attempt.quiesced_at, first.quiesced_at);
+            assert_eq!(
+                attempt.captured_at, first.captured_at,
+                "a continuation reuses the capture"
+            );
+            assert_eq!(
+                attempt.at.unwrap(),
+                first.at.unwrap() + 5 * i as i64,
+                "each call is made on a fresh reading, after the one before it"
+            );
+        }
+    }
+    assert!(
+        attempts[3].window_start > attempts[0].window_start,
+        "the second window has its own t0"
+    );
+    assert_eq!(
+        attempts[3].deadline,
+        attempts[3].window_start + policy.quiesce + policy.export
+    );
+}
+
+/// Move both clocks together without running the reaper.
+fn move_clocks(lab: &mut Lab, secs: Secs) {
+    lab.p.backend.coord.advance(secs);
+    lab.p.backend.node_clock.advance(secs);
+}
+
+/// The single fire at the horizon, with `writes` durable writes allowed in it.
+fn fire_at_the_horizon_with(writes: usize) -> (Lab, super::super::reaper::TickReport) {
+    let mut lab = Lab::new();
+    // A window is due on every fire, the one at the horizon included, so the fire has writes
+    // of its own before step (6).
+    lab.p.policy.stranded_retry = lab.p.policy.poll_interval;
+    let _ = lab.est();
+    lab.lane_works();
+    let horizon = refuse_until_before_horizon(&mut lab, 1);
+    let now = lab.p.backend.node_clock.now();
+    move_clocks(&mut lab, horizon - now);
+    lab.p.backend.faults.store_writes_before_failure = Some(writes);
+    let report = lab.p.backend.tick_now();
+    (lab, report)
+}
+
+#[test]
+fn a_failed_write_ends_the_tick_before_step_6() {
+    // Step (6) marks the incarnation stranded, then the row and the lease are saved. Allow 0, 1,
+    // 2, ... durable writes in the fire that reaches the horizon, with a window due in it. A
+    // failed write before step 6 stops the tick short of it; a failed final save leaves the label
+    // in memory and off the disk; the label is on the disk only when every write succeeded.
+    let (mut before_six, mut final_save, mut whole) = (Vec::new(), Vec::new(), Vec::new());
+    for writes in 0..24 {
+        let (lab, report) = fire_at_the_horizon_with(writes);
+        let on_disk = lab.node().sections.export.state == ExportState::Stranded;
+        let ran_step_six = report.actions.contains(&Action::Stranded);
+        match (
+            report.blocked == Some(Blocked::RowWriteFailed),
+            ran_step_six,
+        ) {
+            (true, false) => {
+                assert!(!on_disk, "{writes} writes");
+                before_six.push(writes);
+            }
+            (true, true) => {
+                assert!(!on_disk, "{writes} writes: the label reached the disk");
+                final_save.push(writes);
+            }
+            (false, true) => {
+                assert!(on_disk, "{writes} writes were enough");
+                whole.push(writes);
+            }
+            (false, false) => panic!("{writes} writes: neither blocked nor stranded"),
+        }
+    }
+    assert!(
+        before_six.len() >= 3,
+        "writes before step 6: {before_six:?}"
+    );
+    assert!(!final_save.is_empty() && !whole.is_empty());
+    // The three ranges are consecutive: failing earlier never lets a later step run.
+    let all: Vec<usize> = before_six
+        .iter()
+        .chain(&final_save)
+        .chain(&whole)
+        .copied()
+        .collect();
+    assert!(all.windows(2).all(|w| w[0] < w[1]), "{all:?}");
+}
+
+#[test]
+fn a_failed_write_anywhere_in_a_teardown_never_deletes_before_exported_is_durable() {
+    // W0, W1, W1b, W2, W2w, W3 and W4 all fall in the first teardown fires: fail the Nth durable
+    // write for every N and look at what is on the disk afterwards.
+    let mut saw_blocked = 0;
+    let mut saw_complete = 0;
+    for writes in 0..40 {
+        let mut lab = Lab::new();
+        let policy = lab.policy();
+        let _ = lab.est();
+        lab.lane_works();
+        to_teardown(&mut lab);
+        move_clocks(&mut lab, 1);
+        lab.p.backend.faults.store_writes_before_failure = Some(writes);
+        let report = lab.p.backend.tick_now();
+        let node = lab.node();
+        let deleted =
+            lab.lane_bytes() == 0 || node.sections.teardown_disk == DiskState::DeletedVerified;
+        assert!(
+            !deleted || node.sections.export.state == ExportState::Exported,
+            "{writes} writes: the lane was deleted with the export at {:?}",
+            node.sections.export.state
+        );
+        if report.blocked == Some(Blocked::RowWriteFailed) {
+            saw_blocked += 1;
+        } else {
+            saw_complete += 1;
+        }
+        // A fire with a healthy disk picks up wherever the failed one stopped and finishes.
+        lab.advance(8 * policy.poll_interval);
+        assert_eq!(
+            lab.node().sections.teardown_disk,
+            DiskState::DeletedVerified,
+            "{writes} writes: the next fires finish the teardown"
+        );
+        assert_eq!(lab.node().sections.export.state, ExportState::Exported);
+    }
+    assert!(
+        saw_blocked > 5 && saw_complete > 0,
+        "{saw_blocked} {saw_complete}"
+    );
+}
+
+#[test]
+fn reconciliation_applies_to_every_row_that_may_have_armed_a_reaper_and_a_copy_proves_teardown_began(
+) {
+    use super::super::census::Reconciliation;
+    fn gone_reading(lab: &mut Lab) -> Reconciliation {
+        lab.p.backend.platform_expires();
+        let row = lab.p.census_pass(INC).expect("the row");
+        assert!(row.tombstoned_at.is_some());
+        row.export_reconciliation.expect("a reading was taken")
+    }
+    // A row whose arming never started is not applicable.
+    let mut lab = Lab::new();
+    lab.p.backend.crash_at("write_contract", Point::Before);
+    assert_eq!(
+        refusal_of(lab.establish()),
+        (Step::WriteContract, Reason::Crashed)
+    );
+    assert_eq!(
+        gone_reading(&mut lab).channel_holds,
+        ChannelHolds::NotApplicable,
+        "arming never started"
+    );
+    // The coordinator died right after the reaper started: it does not know whether it armed.
+    let mut lab = Lab::new();
+    lab.p.backend.crash_at("start_reaper", Point::After);
+    assert_eq!(
+        refusal_of(lab.establish()),
+        (Step::StartReaper, Reason::Crashed)
+    );
+    let reading = gone_reading(&mut lab);
+    assert_ne!(reading.channel_holds, ChannelHolds::NotApplicable);
+    assert_eq!(reading.source, Some(ReconSource::NoHarvest));
+    // The same row after the reaper swept it: it still gets a reading, and nothing is lost, so
+    // no ask.
+    let mut lab = Lab::new();
+    lab.p.backend.crash_at("start_reaper", Point::After);
+    assert_eq!(
+        refusal_of(lab.establish()),
+        (Step::StartReaper, Reason::Crashed)
+    );
+    lab.advance(lab.policy().sweep_after + 3 * lab.policy().poll_interval);
+    assert!(lab.p.census_pass(INC).unwrap().swept);
+    let reading = gone_reading(&mut lab);
+    assert_ne!(reading.channel_holds, ChannelHolds::NotApplicable);
+    assert!(!reading.ask, "a swept incarnation never exported");
+    // A refused one, the same.
+    let mut lab = Lab::new();
+    lab.p.backend.crash_at("start_reaper", Point::After);
+    assert_eq!(
+        refusal_of(lab.establish()),
+        (Step::StartReaper, Reason::Crashed)
+    );
+    let node = lab.node_handle();
+    lab.p
+        .backend
+        .request(&node, &InboxRequest::Refuse)
+        .expect("the request is queued");
+    lab.advance(2 * lab.policy().poll_interval);
+    assert!(lab.p.census_pass(INC).unwrap().refused);
+    let reading = gone_reading(&mut lab);
+    assert_ne!(reading.channel_holds, ChannelHolds::NotApplicable);
+    assert!(!reading.ask);
+}
+
+// ---------- the ask counters: every close, every reset ----------
+
+fn close_a_window(
+    row: &mut super::super::nodefiles::NodeRow,
+    closed: ClosedAs,
+    kind: Option<&str>,
+    policy: &PlacementPolicy,
+) -> Vec<Action> {
+    use super::super::export::{close_window, Attempt, AttemptReason, Window};
+    use super::super::reaper::TickReport;
+    let export = &mut row.sections.export;
+    let n = export.n + 1;
+    export.n = n;
+    export.attempts.push(Attempt {
+        n,
+        operation_id: operation_id(INC, n),
+        window_start: 0,
+        quiesced_at: None,
+        captured_at: None,
+        at: None,
+        deadline: 0,
+        evidence: None,
+        answer: AttemptAnswer::Partial,
+        reason: kind.map(|kind| AttemptReason {
+            kind: kind.to_owned(),
+            detail: None,
+        }),
+    });
+    export.window = Some(Window {
+        first_n: n,
+        last_n: n,
+        calls: 1,
+        start: 0,
+        closed_as: None,
+    });
+    let mut report = TickReport::default();
+    close_window(row, closed, policy, &mut report);
+    report.actions
+}
+
+#[test]
+fn window_close_updates_the_ask_counters_once_per_window_and_resets_as_stated() {
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    let policy = lab.policy();
+    let mut row = lab.node();
+    // After each close: (spent windows, refusal reason, refusal count).
+    type Step = (
+        ClosedAs,
+        Option<&'static str>,
+        u32,
+        Option<&'static str>,
+        u32,
+    );
+    let table: Vec<Step> = vec![
+        (ClosedAs::Spent, None, 1, None, 0),
+        (ClosedAs::Spent, None, 2, None, 0),
+        // A window that closes anything but spent resets the spent counter.
+        (
+            ClosedAs::Partial,
+            Some("rescue-missing"),
+            0,
+            Some("rescue-missing"),
+            1,
+        ),
+        (
+            ClosedAs::Partial,
+            Some("rescue-missing"),
+            0,
+            Some("rescue-missing"),
+            2,
+        ),
+        // The same refusal counts on; another reason starts over at one.
+        (
+            ClosedAs::Refused,
+            Some("quota-exceeded"),
+            0,
+            Some("quota-exceeded"),
+            1,
+        ),
+        // A channel error counts as its own reason; any other in-doubt answer resets.
+        (
+            ClosedAs::InDoubt,
+            Some("channel-error"),
+            0,
+            Some("channel-error"),
+            1,
+        ),
+        (
+            ClosedAs::InDoubt,
+            Some("channel-error"),
+            0,
+            Some("channel-error"),
+            2,
+        ),
+        (ClosedAs::InDoubt, Some("reaper-died"), 0, None, 0),
+        // Both clock reasons feed one bucket; a stub write is another.
+        (
+            ClosedAs::NotCalled,
+            Some("clock-bound"),
+            0,
+            Some("clock"),
+            1,
+        ),
+        (ClosedAs::NotCalled, Some("clock-step"), 0, Some("clock"), 2),
+        (ClosedAs::NotCalled, Some("stub-write"), 0, Some("stub"), 1),
+        // A not-called window for any other reason resets, and so does an exported one.
+        (ClosedAs::NotCalled, Some("step-timeout"), 0, None, 0),
+        (
+            ClosedAs::Partial,
+            Some("output-missing"),
+            0,
+            Some("output-missing"),
+            1,
+        ),
+        (ClosedAs::Exported, None, 0, None, 0),
+        // A spent window leaves the refusal counter reset, too.
+        (
+            ClosedAs::Partial,
+            Some("output-missing"),
+            0,
+            Some("output-missing"),
+            1,
+        ),
+        (ClosedAs::Spent, None, 1, None, 0),
+    ];
+    for (i, (closed, kind, spent, reason, count)) in table.iter().enumerate() {
+        close_a_window(&mut row, *closed, *kind, &policy);
+        let asks = &row.sections.export.asks;
+        assert_eq!(
+            (
+                asks.spent.windows,
+                asks.refusal.reason.as_deref(),
+                asks.refusal.count
+            ),
+            (*spent, *reason, *count),
+            "step {i}: {closed:?} {kind:?}"
+        );
+    }
+    // The spent ask is raised once, at the threshold, and an exported window clears it.
+    let mut row = lab.node();
+    let mut raised = Vec::new();
+    for i in 1..=policy.spent_ask_after + 2 {
+        let actions = close_a_window(&mut row, ClosedAs::Spent, None, &policy);
+        if actions.contains(&Action::Ask("spent".to_owned())) {
+            raised.push(i);
+        }
+    }
+    assert_eq!(raised, vec![policy.spent_ask_after], "once");
+    assert!(row.sections.export.asks.spent.raised);
+    close_a_window(&mut row, ClosedAs::Exported, None, &policy);
+    assert!(!row.sections.export.asks.spent.raised);
+    assert_eq!(row.sections.export.asks.spent.windows, 0);
+    // A refusal ask is raised once per reason: a run of one reason, then a run of another.
+    let mut row = lab.node();
+    let mut asks = Vec::new();
+    for reason in ["a", "b"] {
+        for _ in 0..policy.refusal_ask_after + 2 {
+            for action in close_a_window(&mut row, ClosedAs::Partial, Some(reason), &policy) {
+                if let Action::Ask(what) = action {
+                    asks.push(what);
+                }
+            }
+        }
+    }
+    assert_eq!(asks, vec!["refusal:a".to_owned(), "refusal:b".to_owned()]);
+}
+
+#[test]
+fn the_refusal_counter_changes_reason_and_clock_bound_feeds_it() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    // A request-level refusal, window after window: the bundle cannot be built.
+    dirty(&lab, 1);
+    lab.host().make_bundle_fail(true);
+    to_teardown(&mut lab);
+    lab.advance(3 * policy.poll_interval);
+    let asks = lab.node().sections.export.asks;
+    assert_eq!(asks.refusal.reason.as_deref(), Some("rescue-missing"));
+    let before = asks.refusal.count;
+    assert!(before >= 3);
+    // The channel's clock drifts out of the bound too: a different reason, so the count starts
+    // again from one and its own ask is still to come. (The bundle is fine again, so the only
+    // thing refusing is the clock.)
+    lab.host().make_bundle_fail(false);
+    lab.p.backend.channel.skew = 301;
+    lab.advance(policy.poll_interval);
+    let asks = lab.node().sections.export.asks;
+    assert_eq!(asks.refusal.reason.as_deref(), Some("clock"));
+    assert_eq!(asks.refusal.count, 1);
+    assert!(!asks.refusal.raised);
+    lab.advance(2 * policy.poll_interval);
+    assert_eq!(lab.node().sections.export.asks.refusal.count, 3);
+    // The clock recovers and the window exports: the counter is back to nothing.
+    lab.p.backend.channel.skew = 0;
+    lab.advance(policy.poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.state, ExportState::Exported);
+    assert_eq!(export.asks.refusal.count, 0);
+    assert_eq!(export.asks.refusal.reason, None);
 }
