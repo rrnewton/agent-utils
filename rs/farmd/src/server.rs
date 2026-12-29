@@ -3862,7 +3862,16 @@ fn handle_rest(
                 j.spec
                     .outputs
                     .iter()
-                    .filter(|path| !j.artifacts.iter().any(|a| &a.path == *path))
+                    .filter(|path| {
+                        let plain_legacy_log = path.as_str() == "validate.log"
+                            && matches!(
+                                j.spec.profile.as_str(),
+                                "validate-normal-v1" | "validate-engine-v1"
+                            )
+                            && j.spec.outputs.iter().any(|p| p == "validate.log.zst")
+                            && j.artifacts.iter().any(|a| a.path == "validate.log.zst");
+                        !plain_legacy_log && !j.artifacts.iter().any(|a| &a.path == *path)
+                    })
                     .cloned()
                     .collect()
             } else {

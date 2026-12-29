@@ -2003,27 +2003,18 @@ fn until_answered<T>(
 /// replay or an upload to a newer generation.
 const UNCONFIRMED_OUTPUTS: &str = "unconfirmed-outputs.json";
 
-struct OutputCustody<'a> {
+struct OutputCustody {
     marker: PathBuf,
-    work: &'a Path,
-    outputs: &'a [String],
 }
 
-impl<'a> OutputCustody<'a> {
-    fn begin(
-        attempt: &Path,
-        work: &'a Path,
-        job: &'a Job,
-        generation: u64,
-    ) -> Result<Self, String> {
+impl OutputCustody {
+    fn begin(attempt: &Path, job: &Job, generation: u64) -> Result<Self, String> {
         let custody = Self {
             marker: attempt.join(UNCONFIRMED_OUTPUTS),
-            work,
-            outputs: &job.spec.outputs,
         };
-        if !custody.outputs.is_empty() {
+        if !job.spec.outputs.is_empty() {
             let record =
-                json!({"job_id": job.id, "generation": generation, "outputs": custody.outputs});
+                json!({"job_id": job.id, "generation": generation, "outputs": job.spec.outputs});
             atomic_write(&custody.marker, record.to_string().as_bytes())?;
         }
         Ok(custody)
@@ -2037,20 +2028,6 @@ impl<'a> OutputCustody<'a> {
                     self.marker.display()
                 );
             }
-        }
-    }
-}
-
-impl Drop for OutputCustody<'_> {
-    fn drop(&mut self) {
-        // This guard drops before the work mount. If the lease or worker
-        // ended between spawning and collection, completed files still
-        // pin this attempt through the start-up and routine pruners.
-        if self.outputs.iter().all(|path| {
-            std::fs::symlink_metadata(self.work.join(path))
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        }) {
-            self.confirm_all();
         }
     }
 }
@@ -5403,15 +5380,6 @@ fn execute(
         }
         _ => None,
     };
-    let custody = match OutputCustody::begin(&attempt, &work, job, generation) {
-        Ok(custody) => custody,
-        Err(error) => {
-            return fail_setup(
-                &mut log,
-                format!("cannot establish artifact custody: {error}"),
-            );
-        }
-    };
     // Admission (profile, submitter, labels, resources, exclusivity)
     // was decided atomically with the accounting before this thread.
     let deadline = Instant::now() + Duration::from_secs(ctx.cfg.setup_timeout_secs);
@@ -5847,9 +5815,29 @@ fn execute(
         );
         return;
     }
+    // Publish the attempt marker on the worker's own filesystem before
+    // spawning. A stale lease or lost process cannot erase it. Never
+    // inspect the job's work mount to decide what the pruner may keep.
+    let custody = match OutputCustody::begin(&attempt, job, generation) {
+        Ok(custody) => custody,
+        Err(error) => {
+            if let Some(c) = &container {
+                c.discard_records();
+            }
+            unproven.store(false, Ordering::SeqCst);
+            drop(cmd);
+            log_stop.store(true, Ordering::SeqCst);
+            let _ = drain.join();
+            return fail_setup(
+                &mut log,
+                format!("cannot establish artifact custody: {error}"),
+            );
+        }
+    };
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            custody.confirm_all();
             // Nothing started: no container, and no payload the
             // trampoline could have recorded.
             if let Some(c) = &container {
@@ -6420,8 +6408,9 @@ fn execute(
             } else {
                 None
             };
-            // Uploads share the live, confirmed lease. A lost renewal,
-            // cancellation or reclaim bounds retries for the entire batch.
+            // One lease-sized batch ceiling prevents upload-only failures
+            // from holding a compute slot forever while renewals succeed.
+            let batch_end = Instant::now() + patience;
             let upload_deadline = || {
                 if lease.stale.load(Ordering::SeqCst)
                     || lease.cancelled.load(Ordering::SeqCst)
@@ -6429,7 +6418,7 @@ fn execute(
                 {
                     Instant::now()
                 } else {
-                    *lease.confirmed_until.lock().unwrap()
+                    batch_end.min(*lease.confirmed_until.lock().unwrap())
                 }
             };
             let got = got
@@ -6552,22 +6541,19 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let work = path.as_path();
         let marker = work.join(UNCONFIRMED_OUTPUTS);
-        let outputs = ["summary.json".to_string()];
         std::fs::write(&marker, b"pending").unwrap();
-        std::fs::write(work.join(&outputs[0]), b"complete game").unwrap();
-        drop(OutputCustody {
-            marker: marker.clone(),
-            work,
-            outputs: &outputs,
-        });
+        std::fs::write(work.join("summary.json"), b"complete game").unwrap();
+        {
+            let _interrupted = OutputCustody {
+                marker: marker.clone(),
+            };
+        }
         assert!(
             marker.is_file(),
             "interrupted upload lost its custody record"
         );
         let acknowledged = OutputCustody {
             marker: marker.clone(),
-            work,
-            outputs: &outputs,
         };
         acknowledged.confirm_all();
         drop(acknowledged);

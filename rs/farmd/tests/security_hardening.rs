@@ -707,21 +707,37 @@ fn success_requires_actual_output_receipts_even_when_the_worker_reports_exit_zer
     };
     let submitter = mint("sender", "submitter");
     let worker = mint("builder", "worker");
-    let ad = json!({"ad": {"labels": [], "profiles": [{"name": "check", "classes": ["ci"]}],
+    let ad = json!({"ad": {"labels": [], "profiles": [{"name": "check", "classes": ["ci"]},
+            {"name": "validate-normal-v1", "classes": ["ci"]}],
         "allowed_submitters": [], "slots": 1, "cpus": 1, "memory_bytes": 1024, "disk_bytes": 1024,
         "free_cpus": 1, "free_memory_bytes": 1024, "free_disk_bytes": 1024,
         "running": 0, "vetoed": false, "can_claim": true}});
-    for (upload, expected) in [(false, "failed"), (true, "succeeded")] {
+    for (submission_key, profile, path, upload, expected) in [
+        ("absent", "check", "summary.json", false, "failed"),
+        ("present", "check", "summary.json", true, "succeeded"),
+        (
+            "compressed",
+            "validate-normal-v1",
+            "validate.log.zst",
+            true,
+            "succeeded",
+        ),
+    ] {
+        let outputs = if profile == "check" {
+            vec![path]
+        } else {
+            vec![path, "validate.log"]
+        };
         let submitted = farmd::request(
             &wire,
             &key,
             Some(&submitter),
             "submit",
-            json!({"idempotency_key": expected, "label": expected, "class": "ci",
-                   "profile": "check", "input": {"kind": "none"},
+            json!({"idempotency_key": submission_key, "label": submission_key, "class": "ci",
+                   "profile": profile, "input": {"kind": "none"},
                    "resources": {"cpus": 1, "memory_bytes": 0, "disk_bytes": 0, "exclusive": false},
                    "requirements": [], "timeout_secs": 120, "max_attempts": 1,
-                   "outputs": ["summary.json"]}),
+                   "outputs": outputs}),
             &[],
         )
         .unwrap()
@@ -738,13 +754,19 @@ fn success_requires_actual_output_receipts_even_when_the_worker_reports_exit_zer
                 &key,
                 Some(&worker),
                 "upload",
-                json!({"job_id": id, "generation": generation, "path": "summary.json"}),
+                json!({"job_id": id, "generation": generation, "path": path}),
                 b"{}",
             )
             .unwrap();
         }
         // Exercise wrong worker beliefs in both directions (e.g. a lost reply).
-        let said_missing = if upload { vec!["summary.json"] } else { vec![] };
+        let said_missing = if profile != "check" {
+            vec!["validate.log"]
+        } else if upload {
+            vec![path]
+        } else {
+            vec![]
+        };
         let reported = farmd::request(
             &wire,
             &key,
@@ -765,11 +787,7 @@ fn success_requires_actual_output_receipts_even_when_the_worker_reports_exit_zer
                     .starts_with("artifact-missing:")
             );
         }
-        let actual_missing = if upload {
-            json!([])
-        } else {
-            json!(["summary.json"])
-        };
+        let actual_missing = if upload { json!([]) } else { json!([path]) };
         assert_eq!(reported["job"]["missing_outputs"], actual_missing);
     }
 }
