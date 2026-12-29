@@ -533,6 +533,13 @@ impl FakeBackend {
         if !allowed {
             return Err(format!("{node_path}: outside the lane roots"));
         }
+        // No link on the way is followed: a symlink planted inside a lane root that points at
+        // the contract directory (or anywhere else) is as far out as a `..` would be.
+        if self.host().link_on_the_way(node_path) {
+            return Err(format!(
+                "{node_path}: a link on the way leaves the lane roots"
+            ));
+        }
         self.host().try_write_file(node_path, bytes)
     }
 

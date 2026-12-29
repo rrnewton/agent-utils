@@ -181,6 +181,21 @@ impl FakeHost {
         fs::write(path, vec![b'x'; bytes]).map_err(|e| e.to_string())
     }
 
+    /// Whether any component of `node_path`, from the root down, is a symbolic link: the lane
+    /// handle follows none, so a link the lane planted inside a lane root cannot lead out of it.
+    pub(crate) fn link_on_the_way(&self, node_path: &str) -> bool {
+        let mut prefix = String::new();
+        for part in node_path.split('/').filter(|part| !part.is_empty()) {
+            prefix.push('/');
+            prefix.push_str(part);
+            let physical = self.disk(&prefix);
+            if fs::symlink_metadata(&physical).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Write a file that must succeed.
     pub(crate) fn write_file(&self, node_path: &str, bytes: usize) {
         self.try_write_file(node_path, bytes).expect("writable");

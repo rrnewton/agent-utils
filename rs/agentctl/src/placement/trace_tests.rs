@@ -3073,3 +3073,153 @@ fn the_limit_the_call_is_made_under_is_what_is_left_on_the_monotonic_clock() {
         "the monotonic seconds the window had left when the call began"
     );
 }
+
+// ---------- geometry: the declaration is the plan, path by path ----------
+
+fn at_second_root(lab: &mut Lab) {
+    // The envspec's checkout is under /work2: the planned slot, the incarnation root and the
+    // outputs allocation all move with it.
+    for spec in lab.p.policy.envspecs.values_mut() {
+        spec.checkout_root = "/work2/checkout".to_owned();
+    }
+    lab.p.backend.faults.checkout.as_mut().unwrap().root = "/work2/checkout".to_owned();
+    lab.host().set_git(
+        "/work2/checkout",
+        &GitState {
+            head: "head-1".to_owned(),
+            upstream: "origin/main".to_owned(),
+            ..GitState::default()
+        },
+    );
+}
+
+#[test]
+fn a_lane_under_another_incarnation_root_exports_and_deletes_there() {
+    use super::super::nodefiles::{Manifest, MANIFEST};
+    let mut lab = Lab::new();
+    at_second_root(&mut lab);
+    let _ = lab.establish_with(with_evidence).expect("establishes");
+    let declaration: Declaration = load(&lab.p.backend.store(), DECLARATION).unwrap();
+    assert_eq!(declaration.incarnation_root, "/work2");
+    assert_eq!(declaration.checkout(), "/work2/checkout");
+    let manifest: Manifest = load(&lab.p.backend.store(), MANIFEST).unwrap();
+    let listed: BTreeSet<&str> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
+    assert!(
+        listed.contains("/work2/checkout") && listed.contains("/work2/outputs"),
+        "{listed:?}"
+    );
+    lab.host().write_file("/work2/outputs/result.txt", 128);
+    to_teardown(&mut lab);
+    lab.advance(4 * lab.policy().poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.state, ExportState::Exported);
+    assert!(
+        export.receipts.iter().any(|r| r.output_id == "evidence"),
+        "the export read the outputs where the declaration says they are"
+    );
+    assert_eq!(
+        lab.node().sections.teardown_disk,
+        DiskState::DeletedVerified
+    );
+    for gone in ["/work2/outputs", "/work2/checkout"] {
+        assert!(
+            !lab.host().disk(gone).exists(),
+            "{gone} was deleted and verified"
+        );
+    }
+}
+
+#[test]
+fn a_slot_the_request_states_that_is_not_where_the_checkout_is_is_refused_at_the_probe() {
+    let mut lab = Lab::new();
+    let outcome = lab.establish_with(|request| {
+        request
+            .path_overrides
+            .push((Category::Slot, "/work2/checkout".to_owned()));
+        request
+            .path_overrides
+            .push((Category::Outputs, "/work2/outputs".to_owned()));
+    });
+    assert_eq!(refusal_of(outcome), (Step::Probe, Reason::EgressPlanWrong));
+    assert!(
+        !lab.p
+            .backend
+            .log
+            .iter()
+            .any(|verb| verb == "write_contract"),
+        "no contract was written with a root the checkout is not under"
+    );
+}
+
+#[test]
+fn a_second_cache_the_request_states_is_a_lane_root_the_manifest_lists_and_the_delete_reaches() {
+    use super::super::nodefiles::{Manifest, MANIFEST};
+    let mut lab = Lab::new();
+    let _ = lab
+        .establish_with(|request| {
+            request
+                .extra_paths
+                .push((Category::Cache, "/lane/inc-1/cache2".to_owned()))
+        })
+        .expect("establishes");
+    lab.lane_works();
+    let declaration: Declaration = load(&lab.p.backend.store(), DECLARATION).unwrap();
+    let paths: Vec<&str> = declaration
+        .allocations
+        .iter()
+        .filter_map(|a| a.path.as_deref())
+        .collect();
+    assert!(paths.contains(&"/lane/inc-1/cache2"), "{paths:?}");
+    let manifest: Manifest = load(&lab.p.backend.store(), MANIFEST).unwrap();
+    assert!(manifest
+        .entries
+        .iter()
+        .any(|e| e.path == "/lane/inc-1/cache2"));
+    assert!(
+        lab.row()
+            .allocations
+            .iter()
+            .any(|a| a.path.as_deref() == Some("/lane/inc-1/cache2")),
+        "the census row counts it too"
+    );
+    assert!(lab
+        .p
+        .backend
+        .lane_writes("/lane/inc-1/cache2/blob.bin", 4096)
+        .is_ok());
+    to_teardown(&mut lab);
+    lab.advance(4 * lab.policy().poll_interval);
+    assert_eq!(
+        lab.node().sections.teardown_disk,
+        DiskState::DeletedVerified
+    );
+    assert!(!lab.host().disk("/lane/inc-1/cache2").exists());
+    assert_eq!(lab.lane_bytes(), 0);
+}
+
+#[test]
+fn the_lane_handle_follows_no_link_planted_inside_a_lane_root() {
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    lab.lane_works();
+    let contract = lab.host().contract_dir();
+    let link = lab.host().disk("/work/outputs/door");
+    std::os::unix::fs::symlink(&contract, &link).expect("a link the lane planted");
+    let before = std::fs::read_to_string(contract.join(DECLARATION)).unwrap();
+    let refused = lab
+        .p
+        .backend
+        .lane_writes("/work/outputs/door/declaration.json", 16)
+        .unwrap_err();
+    assert!(refused.contains("link"), "{refused}");
+    assert_eq!(
+        std::fs::read_to_string(contract.join(DECLARATION)).unwrap(),
+        before,
+        "the contract is as it was"
+    );
+    assert!(lab
+        .p
+        .backend
+        .lane_writes("/work/outputs/fine.txt", 16)
+        .is_ok());
+}

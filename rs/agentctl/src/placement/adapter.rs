@@ -706,10 +706,17 @@ impl<B: Backend> Placement<B> {
     fn judge_checkout(&self, request: &PlacementRequest, facts: &CheckoutFacts) -> Option<Refusal> {
         if self.checks.on(Check::CheckoutIdentity) {
             let spec = self.policy.envspecs.get(&request.envspec);
+            // The adopted checkout is the one the declaration will name as the slot: the spec's,
+            // and the planned slot path, which a request may state for itself.
+            let planned_slot = plan_paths(request, &self.policy)
+                .into_iter()
+                .find(|(category, _)| *category == Category::Slot)
+                .map(|(_, path)| path);
             let right = spec.is_some_and(|spec| {
                 spec.repo == facts.repo
                     && spec.base == facts.base
                     && spec.checkout_root == facts.root
+                    && planned_slot.as_deref() == Some(facts.root.as_str())
             });
             if !right || !facts.clean {
                 return Some(Refusal::new(
@@ -760,6 +767,29 @@ impl<B: Backend> Placement<B> {
         }
     }
 
+    /// An allocation at its path on the node: the slot adopted and live, the contract live, the
+    /// rest ledger-only with no identity yet.
+    fn place(mut allocation: Allocation, path: String) -> Allocation {
+        allocation.path = Some(path);
+        match allocation.category {
+            Category::Slot => {
+                allocation.adopted = true;
+                allocation.state = AllocState::Live;
+            }
+            category => {
+                if category == Category::Contract {
+                    allocation.state = AllocState::Live;
+                }
+                allocation.backing = Backing {
+                    class: BackingClass::LedgerOnly,
+                    image: None,
+                };
+                allocation.identity = Identity::default();
+            }
+        }
+        allocation
+    }
+
     fn build_contract(
         &self,
         request: &PlacementRequest,
@@ -770,30 +800,37 @@ impl<B: Backend> Placement<B> {
     ) -> (Contract, Declaration) {
         let inc = &request.incarnation;
         let node_lease = lease.shift(node.clock_offset);
-        let mut allocations: Vec<Allocation> = row.allocations.clone();
+        // The declaration is built from the plan preflight judged, path by path: one allocation
+        // for every planned path, so a second cache or an eden the request stated is a lane
+        // root the manifest lists and the delete reaches, and the incarnation root is the one
+        // the planned slot and outputs share. The adopted checkout is at the planned slot,
+        // which `judge_checkout` has already required.
         let planned = plan_paths(request, &self.policy);
-        for allocation in &mut allocations {
-            if allocation.category == Category::Slot {
-                allocation.path = Some(facts.root.clone());
-                allocation.adopted = true;
-                allocation.state = AllocState::Live;
-                continue;
-            }
-            let path = planned
+        let mut unused: Vec<(Category, String)> = planned.clone();
+        let mut allocations: Vec<Allocation> = Vec::new();
+        // The row's own allocations keep their order and take the planned path of their
+        // category; a planned path no allocation took (a second cache, say) becomes one.
+        let mut holders = row.allocations.clone();
+        for allocation in holders.drain(..) {
+            let at = unused
                 .iter()
-                .find(|(category, _)| *category == allocation.category)
-                .map(|(_, path)| path.clone())
-                .unwrap_or_else(|| path_for(inc, "other"));
-            allocation.path = Some(path);
-            if allocation.category == Category::Contract {
-                allocation.state = AllocState::Live;
-            }
-            allocation.backing = Backing {
-                class: BackingClass::LedgerOnly,
-                image: None,
+                .position(|(category, _)| *category == allocation.category);
+            let path = match at {
+                Some(at) => unused.remove(at).1,
+                // An allocation no path was planned for keeps a path of its own, so it is still
+                // a lane root and never silently dropped.
+                None => path_for(inc, "other"),
             };
-            allocation.identity = Identity::default();
+            allocations.push(Self::place(allocation, path));
         }
+        for (category, path) in unused {
+            allocations.push(Self::place(Allocation::at_intent(category, 0), path));
+        }
+        let planned_slot = planned
+            .iter()
+            .find(|(category, _)| *category == Category::Slot)
+            .map(|(_, path)| path.clone())
+            .unwrap_or_else(|| facts.root.clone());
         let manifest = Manifest {
             entries: allocations
                 .iter()
@@ -812,7 +849,7 @@ impl<B: Backend> Placement<B> {
             git_identity: "lane-bot <lane-bot@example.invalid>".to_owned(),
             assignment_id: request.assignment_id.clone(),
             owner_record: request.owner_record.clone(),
-            incarnation_root: incarnation_root_of(&facts.root),
+            incarnation_root: incarnation_root_of(&planned_slot),
             actor: request.actor.clone(),
             handoff: request.handoff.clone(),
             outputs: request.outputs.clone(),
