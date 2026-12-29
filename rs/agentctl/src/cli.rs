@@ -2692,7 +2692,7 @@ struct Doctor {
     /// Restore the tab label and Herdr agent name of owned agents whose every other anchor still matches
     #[arg(long)]
     repair_labels: bool,
-    /// Retire each exited restart journal doctor proves orphaned -- its exact generation archived stopped, no live record, and no revive, rename, departure or custody beside it -- whole into `.restarts/custody/retired/`, under the operation, binding and lifecycle locks; every other journal the reader pins stays standing with its reason in the report (planned and stale journals pin nothing and aren't listed). The Rust edition only; bare doctor reports the finding first. Exit 1 when a proved journal couldn't move, beside whatever did
+    /// Retire each exited restart journal doctor proves orphaned -- its exact generation archived stopped, no live record, and no revive, rename, departure or custody beside it -- whole into `.restarts/custody/retired/`, under the operation, binding and lifecycle locks; every other journal the reader pins stays standing with its reason in the report (journals that never began exiting and stale journals pin nothing and aren't listed). The Rust edition only; bare doctor reports the finding first. Exit 1 when a proved journal couldn't move, beside whatever did
     #[arg(long, conflicts_with_all = ["repair_labels", "repair_native_sessions", "archived_native_sessions", "archived_native_sessions_apply", "show_full_session_ids"])]
     repair_orphan_restart_journals: bool,
     /// Record the native session of live Muse and Codex lanes that lack one, observed from the process each record pins (never guessed among several)

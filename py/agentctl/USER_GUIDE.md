@@ -8718,7 +8718,7 @@ why, and exits 1 when a proved journal couldn't move, beside whatever did; it
 carries `agentctl-doctor-orphan-restart-journals/v1` under `--json` and won't
 combine with another doctor report or repair. A torn record, an unreadable or
 empty archive, another pinning phase, a switch or replace, and a pending
-revive or rename all stay standing with their reasons. A planned restart and
+revive or rename all stay standing with their reasons. A restart that hasn't begun exiting and
 a journal the stale sweep would clear pin nothing, so the report doesn't list
 them. This edition doesn't have the flag and retires
 nothing, as with `--repair-native-sessions`.

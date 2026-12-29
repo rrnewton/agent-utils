@@ -3589,7 +3589,7 @@ fn printed_shell_word(value: &str) -> Option<String> {
 /// or the whole name, when no known ending does -- becomes that
 /// byte string's marker. Bytes rather than text, because a
 /// non-UTF-8 stray isn't a name a shape scan or a lossy display
-/// can be trusted with (#3492). Python's reader runs this rule.
+/// can be trusted with (#3492). The other edition's reader runs this rule.
 fn masked_journal_filename(file: &[u8]) -> (String, &'static str) {
     let (token, suffix) = [b".unrestored.json".as_slice(), b".json".as_slice()]
         .into_iter()
