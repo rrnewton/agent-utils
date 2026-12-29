@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.35.1 — 2026-12-29
+
+- **Wit.ai read-aloud catalogue race fix:** when `loadWitVoices()` settles with a saved voice while reading mode is already armed, `useWitVoice()` cancels the in-flight `prepareSpeech()` that was awaiting the catalogue; re-trigger `prepareSpeech()` once the active catalogue settles so prepared speech is never stranded empty (#724).
+
 ## 0.35.0 — 2026-12-29
 
 - **Failover attribution & partial-quota visibility:** summary and Discuss answers now persist and report the exact provider and model that completed each request (even after failover), the Discuss stamp line shows `Provider (model)`, and both `client-config` and live `summaries_health` events surface partial quota exhaustion (`Using <active> (<exhausted> out of tokens; next reset in <wait>)`) while a fallback serves.
