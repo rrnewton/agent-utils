@@ -438,6 +438,19 @@ function captureCredential() {
   return () => capture !== null && credential().stands(capture);
 }
 
+/**
+ * The credential state one non-request act belongs to (`#3469`), as
+ * the session's `captureAct` tells it. Showing a screen isn't a
+ * request, so no token and a refused token stand here while the
+ * reads inside the act stand down on their own captures; only a
+ * state that moves underneath the act stops it.
+ *
+ * @returns {() => boolean} whether the state captured now still stands
+ */
+function captureCredentialAct() {
+  return credential().captureAct();
+}
+
 // `#2577 settings-reload-loses-change`. The synced settings as this load found them, and this device's record of
 // what it last agreed with the server, taken here, before the sign-in reads any stored value as this page reads it:
 // the first read tells a change the reader made just before a reload from the server's older value with these.
@@ -1239,7 +1252,7 @@ const shellNavigation = createPageNavigation({
   sidePane: () => sidePane,
   focusLost: () => focusLost(),
   closeSideThread: () => closeSideThread(),
-  closeHelp: () => closeHelp(),
+  closeHelp: (stands) => closeHelp(stands),
   closeSettings: () => closeSettings(),
   closeReply: () => closeReply(),
   documentOpen: () => documentsView.reading(),
@@ -1270,7 +1283,7 @@ const shellNavigation = createPageNavigation({
   threadListBack: () => threadListBack(),
   holdingPendingReply: (act) => holdingPendingReply(act),
   leaveThread: () => leaveThread(),
-  showScreen: (name) => showScreen(name),
+  showScreen: (name, stands) => showScreen(name, stands),
   showHelp: (entry) => showHelp(entry),
   helpEntries: () => helpFolds.entries(),
   threadListOffered: () => threadListOffered(),
@@ -1290,6 +1303,7 @@ const shellNavigation = createPageNavigation({
   loadDiscord: (options) => timelineView.loadDiscord(options),
   readSideColumn: (reason, since) => readSideColumn(reason, since),
   captureCredential: () => captureCredential(),
+  captureCredentialAct: () => captureCredentialAct(),
   scheduleDiscordPoll: () => scheduleDiscordPoll(),
   putDockedReplyAway: () => putDockedReplyAway(),
   gatherState: () => gatherState(),
@@ -1951,6 +1965,7 @@ const screenShowing = createScreenShowing({
   focusLost: () => focusLost(),
   settleFocus: () => settleFocus(),
   scheduleBackSync: () => scheduleBackSync(),
+  captureCredentialAct: () => captureCredentialAct(),
 });
 const { showScreen, closeSettings } = screenShowing;
 
@@ -4547,7 +4562,7 @@ const keyboard = createKeyboardComposition({
   documentsReading: () => documentsView.reading(),
   chooseDocumentsChannel: (value) => documentsView.chooseChannelScope(value),
   allChannels: ALL_CHANNELS,
-  showScreen: (name) => showScreen(name),
+  showScreen: (name, stands) => showScreen(name, stands),
   showHelp: (entry) => showHelp(entry),
   openMenus: () => openMenus(),
   closeOpenMenu: (name) => closeOpenMenu(name),
@@ -6714,7 +6729,9 @@ const identityList = mountIdentityList({
  * and the list drawn again for it, so nothing the opening did can land the reader elsewhere.
  */
 function openClassification(channel, authorId) {
-  showScreen("settings");
+  // A swap the opening noticed already cleared the census (`#3469`);
+  // pointing the box and drawing it again would do it for old ids.
+  if (!showScreen("settings")) return;
   if (channel) channelSettings.pointSettingsAt(channel);
   settingsFolds.set("settings-channels", true);
   channelSettings.renderChannelBox();
@@ -11680,7 +11697,10 @@ application.track(mountPageButtons({
     voiceTranscript().showPostProposal(voiceTranscript().postWatch.shown);
     if (screens.screen() === "main") followIfPinned(pinned, 0, screens.view());
   },
-  openSettings: () => { showScreen("settings"); void labelsView.refresh(); },
+  // The labels refresh behind the opening is the gear's own (`#3469`):
+  // where the opening lost its credential, refreshing here would read
+  // under the replacement the screen just refused to refresh for.
+  openSettings: () => { if (showScreen("settings")) void labelsView.refresh(); },
   clearError,
   readOnDevice: readAloudOwner().readOnDevice,
   toggleAudioSource: () =>

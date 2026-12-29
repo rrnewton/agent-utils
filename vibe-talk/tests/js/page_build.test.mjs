@@ -16,8 +16,8 @@ import { test as nodeTest } from "node:test";
 let registered = 0;
 const test = (...args) => { registered += 1; return nodeTest(...args); };
 process.on("exit", () => {
-  if (registered < 33) {
-    console.error(`page_build: only ${registered} tests registered, below the floor of 33`);
+  if (registered < 34) {
+    console.error(`page_build: only ${registered} tests registered, below the floor of 34`);
     process.exitCode = 1;
   }
 });
@@ -634,12 +634,15 @@ test("`#3235`: the page makes no automatic call to a chat service's domains", ()
 
 // ---- The credential wiring (`#3469 system-messages-page`) -------------------------------------
 //
-// The checker proves every optional capture's constructions are reached by a real capture in
-// production, import aliases included; a local alias (`const makePanel = createPanel`) walks past
-// it, since it reads syntax rather than running a type checker. It doesn't
-// prove a module asks that capture in the right places, which is the rest of `#3469`'s work and
-// stays with the behaviour tests, and it deliberately leaves required captures to the type
-// checker, which already refuses a construction that leaves one out.
+// The checker judges the constructions it can resolve by name — through imports, renamed
+// re-exports behind `export *` barrels, namespace members and default exports — and refuses one
+// whose optional capture isn't a real capture in production. A factory handed around as a value
+// walks past it: a local alias (`const makePanel = createPanel`), one destructured out of a
+// namespace, `(0, make)({})` and `make.call(null, {})`, since it reads syntax rather than running
+// a type checker, while a parameter shadowing an imported alias is judged as the factory and so
+// fails closed. It doesn't prove a module asks a capture it received in the right places, which
+// is the rest of `#3469`'s work and stays with the behaviour tests, and it deliberately leaves
+// required captures to the type checker, which already refuses a construction that leaves one out.
 
 /** A small tree carrying only the wiring a case is about, so a failure names that case alone. */
 const wiringTree = (files) => {
@@ -652,24 +655,27 @@ const wiringTree = (files) => {
 };
 /** The entry's own captures, spelled as app/main.js spells them, which is what makes them roots. */
 const WIRING_ENTRY = "const serverAccess = createServerAccess({});\nconst { credential } = serverAccess;\n" +
-  "function captureCredential() { return () => true; }\n";
+  "function captureCredential() { return () => true; }\n" +
+  "function captureCredentialAct() { return () => true; }\n";
 const WIRING_PANEL = "export interface PanelDependencies { captureCredential?(): () => boolean; }\n" +
   "export function createPanel(deps: PanelDependencies) { return deps; }\n";
 
-test("`#3469 system-messages-page`: production reaches every optional capture in the real tree, Discuss included", () => {
+test("`#3469 system-messages-page`: the real tree's resolved constructions carry their captures, Discuss included", () => {
   const found = captureWiringInventory();
   assert.deepStrictEqual(found.problems, [], "an optional capture in web/src is not wired in production");
   // The floors are what keep a clean answer honest. A checker that stopped finding interfaces
   // would report no problems too, so the tree has to show it judged the page that's really there:
-  // sixty dependency types at `#3469`, fifty-six captures and four sessions, each with its factory,
-  // and sixty-one constructions because the thread list's wrapper is one beside its caller — the
-  // tree's one aliased import, which this checker didn't judge until the delta review. Raise these
-  // with the page rather than lowering them to fit.
-  assert.ok(found.interfaces.length >= 60, `only ${found.interfaces.length} optional captures found in web/src`);
+  // sixty-one dependency types at `#3469`, four of them sessions and the screen showing the newest,
+  // each with its factory, and sixty-two constructions because the thread list's wrapper is one
+  // beside its caller — the tree's one aliased import, which this checker didn't judge until the
+  // delta review. Raise these with the page rather than lowering them to fit.
+  assert.ok(found.interfaces.length >= 61, `only ${found.interfaces.length} optional captures found in web/src`);
   assert.ok(found.interfaces.filter((one) => one.properties.includes("credential")).length >= 4,
     "the credential sessions stopped being found");
-  assert.ok(found.factories.length >= 60, `only ${found.factories.length} factories found in web/src`);
-  assert.ok(found.constructions.length >= 61, `only ${found.constructions.length} constructions found in web/src`);
+  assert.ok(found.interfaces.some((one) => one.name === "ScreenShowingDependencies" &&
+    one.properties.includes("captureCredentialAct")), "the Settings opening's act capture isn't judged");
+  assert.ok(found.factories.length >= 61, `only ${found.factories.length} factories found in web/src`);
+  assert.ok(found.constructions.length >= 62, `only ${found.constructions.length} constructions found in web/src`);
   for (const name of ["DiscussViewDependencies", "DiscussPanelDependencies"]) {
     assert.ok(found.interfaces.some((one) => one.name === name && one.file.startsWith("view/catchup/")),
       `${name} is not among the captures judged, which is the owner that shipped unwired`);
@@ -750,7 +756,7 @@ test("`#3469 system-messages-page`: the wiring checker reads the shapes producti
   assert.deepStrictEqual(checkCaptureWiring(dir), [], "a shape production uses was refused");
 });
 
-test("`#3469 system-messages-page`: the wiring checker fails closed on every construction it can't prove", () => {
+test("`#3469 system-messages-page`: the wiring checker fails closed on a resolved construction it can't prove", () => {
   const panel = (construction) => ({ "view/panel.ts": WIRING_PANEL, "app/main.js": WIRING_ENTRY + construction });
   const cases = [
     // The Discuss hole itself, and the spellings of the same absence.
@@ -923,4 +929,85 @@ test("`#3469 system-messages-page`: a forward proves nothing its parent wasn't p
       assert.ok(problems.some((problem) => one.test(problem)), `${label} was not refused: ${JSON.stringify(problems)}`);
     }
   }
+});
+
+test("`#3469 system-messages-page`: a barrel, a namespace and a default each name their factory", () => {
+  // The spellings an import alias wasn't (`#3469` delta review). Each one
+  // gets its unwired construction and its wired twin, because a resolver
+  // that judged nothing would pass the wired half and one that refused
+  // the spelling outright would pass the other.
+  const inner = 'export { createPanel as make } from "./panel.ts";\n';
+  const spellings = [
+    ["a renamed re-export behind an export-star barrel", {
+      "view/inner.ts": inner,
+      // A star that doesn't hold the name stands first, since only one
+      // target may and giving up there is the same hole narrower.
+      "view/other.ts": "export const other = 1;\n",
+      "view/index.ts": 'export * from "./other.ts";\nexport * from "./inner.ts";\n',
+    }, 'import { make } from "../view/index.ts";\n', "make"],
+    ["a namespace member through a renamed re-export", {
+      "view/index.ts": inner,
+    }, 'import * as p from "../view/index.ts";\n', "p.make"],
+    ["a namespace element through a renamed re-export", {
+      "view/index.ts": inner,
+    }, 'import * as p from "../view/index.ts";\n', 'p["make"]'],
+    ["a member of a namespace a re-export made", {
+      "view/inner.ts": inner,
+      "view/index.ts": 'export * as panel from "./inner.ts";\n',
+    }, 'import { panel } from "../view/index.ts";\n', "panel.make"],
+    ["a default export of the name itself", {
+      "view/panel.ts": WIRING_PANEL + "export default createPanel;\n",
+    }, 'import make from "../view/panel.ts";\n', "make"],
+    ["a factory re-exported as the default", {
+      "view/index.ts": 'export { createPanel as default } from "./panel.ts";\n',
+    }, 'import make from "../view/index.ts";\n', "make"],
+    ["a default beside named bindings", {
+      "view/panel.ts": WIRING_PANEL + "export default createPanel;\n",
+    }, 'import make, { createPanel } from "../view/panel.ts";\nvoid createPanel;\n', "make"],
+    ["a default beside a namespace", {
+      "view/panel.ts": WIRING_PANEL + "export default createPanel;\n",
+    }, 'import make, * as p from "../view/panel.ts";\nvoid p;\n', "make"],
+    ["a named default function", {
+      "view/panel.ts": "export interface PanelDependencies { captureCredential?(): () => boolean; }\n" +
+        "export default function createPanel(deps: PanelDependencies) { return deps; }\n",
+    }, 'import make from "../view/panel.ts";\n', "make"],
+  ];
+  for (const [label, files, imported, call] of spellings) {
+    const tree = (construction) => wiringTree({
+      "view/panel.ts": WIRING_PANEL, ...files,
+      "app/main.js": imported + WIRING_ENTRY + construction,
+    });
+    const unwired = checkCaptureWiring(tree(`${call}({});\n`));
+    assert.ok(unwired.some((one) => /createPanel is constructed without captureCredential/.test(one)),
+      `${label} walked past the checker unwired: ${JSON.stringify(unwired)}`);
+    assert.deepStrictEqual(
+      checkCaptureWiring(tree(`${call}({ captureCredential: () => captureCredential() });\n`)), [],
+      `${label} was refused wired`);
+  }
+  // The act capture is a capture like any other here, and its own root
+  // is the entry's `captureCredentialAct` rather than the request one.
+  const actPanel = "export interface PanelDependencies { captureCredentialAct?(): () => boolean; }\n" +
+    "export function createPanel(deps: PanelDependencies) { return deps; }\n";
+  const act = (construction) => wiringTree({
+    "view/panel.ts": actPanel, "app/main.js": WIRING_ENTRY + construction,
+  });
+  assert.ok(checkCaptureWiring(act("createPanel({});\n"))
+    .some((one) => /createPanel is constructed without captureCredentialAct/.test(one)),
+    "an unwired act capture walked past the checker");
+  assert.ok(checkCaptureWiring(act("createPanel({ captureCredentialAct: () => captureCredential() });\n"))
+    .some((one) => /which is no capture this checker recognises/.test(one)),
+    "the request capture satisfied an act capture, which refuses signed-out navigation");
+  assert.deepStrictEqual(
+    checkCaptureWiring(act("createPanel({ captureCredentialAct: () => captureCredentialAct() });\n")), [],
+    "a wired act capture was refused");
+  // The stated limit in the other direction: a parameter shadowing the
+  // imported alias is judged as the factory, as a bare name always was.
+  const shadowed = checkCaptureWiring(wiringTree({
+    "view/panel.ts": WIRING_PANEL,
+    "app/main.js": 'import { createPanel as make } from "../view/panel.ts";\n' + WIRING_ENTRY +
+      "make({ captureCredential: () => captureCredential() });\n" +
+      "function f(make) { return make({}); }\nvoid f;\n",
+  }));
+  assert.ok(shadowed.some((one) => /createPanel is constructed without captureCredential/.test(one)),
+    "a shadowing parameter stopped failing closed");
 });

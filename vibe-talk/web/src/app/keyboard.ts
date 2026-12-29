@@ -263,7 +263,7 @@ export interface KeyboardCompositionDependencies<
   chooseDocumentsChannel?(value: string): void;
   allChannels?: string;
   // Search, Settings, help and Escape.
-  showScreen(name: string): void;
+  showScreen(name: string, stands?: () => boolean): boolean;
   showHelp(entry: string): void;
   openMenus(): Iterable<string>;
   closeOpenMenu(name: string): boolean;
@@ -831,7 +831,7 @@ export function createKeyboardComposition<
 
   const screenKeys = createScreenKeys<KeyPane>({
     screens: deps.screens,
-    showScreen: (name) => deps.showScreen(name),
+    showScreen: (name, stands) => deps.showScreen(name, stands),
     closeSettings: () => deps.closeSettings(),
     showHelp: (entry) => deps.showHelp(entry),
     byId: (id) => deps.el(id),

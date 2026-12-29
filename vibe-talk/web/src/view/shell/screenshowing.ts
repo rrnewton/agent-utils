@@ -75,12 +75,27 @@ export interface ScreenShowingDependencies {
   settleFocus(): void;
   /** Put the back gesture's entries in step with what is open (`scheduleBackSync`, `#304 back-gesture-in-app`). */
   scheduleBackSync(): void;
+  /**
+   * The credential state a Settings opening belongs to (`#3469`), where
+   * the caller hasn't handed its own capture to `showScreen`. It stands
+   * for no token and for a refused one, since showing a screen isn't a
+   * request and each refresh stands down on its own capture there.
+   */
+  captureCredentialAct?(): () => boolean;
 }
 
 /** Showing a screen's commands. */
 export interface ScreenShowing {
-  /** Show screen `name`, everything that goes with the change done around it, in order. */
-  showScreen(name: string): void;
+  /**
+   * Show screen `name`, everything that goes with the change done around
+   * it, in order. False where a Settings opening lost the credential
+   * state it captured — `stands` where the caller holds one capture for
+   * a larger act, as Back does, and this screen's own where it doesn't,
+   * as the gear and Help's Back don't — so work a caller would do behind
+   * the opening, the gear's labels refresh included, doesn't run under
+   * a replacement.
+   */
+  showScreen(name: string, stands?: () => boolean): boolean;
   /** Leave Settings for the screen it was opened from. */
   closeSettings(): void;
 }
@@ -90,7 +105,18 @@ export function createScreenShowing(deps: ScreenShowingDependencies): ScreenShow
   const screens = deps.screens;
   const el = deps.el;
 
-  function showScreen(name: string): void {
+  function showScreen(name: string, handed?: () => boolean): boolean {
+    // One capture for a Settings opening, taken before its DOM work and
+    // asked between the helpers that point and refresh it (`#3469`), in
+    // the shape the client-config apply already uses. Asking only in
+    // front of the screen left the sequence inside unjudged: a swap
+    // during the control bar had the first refresh notice it, run the
+    // whole forget and stand down, and every refresh behind that one
+    // captured fresh and read under the replacement. The other screens
+    // refresh nothing here, so they take no capture and a swap can't
+    // abort sign-in or the main screen on this screen's behalf.
+    const stands = name === "settings" ? handed ?? deps.captureCredentialAct?.() ?? (() => true) : () => true;
+    if (!stands()) return false;
     const previous = screens.screen();
     // `#338 column-overscroll`. The room past the right column's foot goes with the main screen: a reader who
     // was in it comes back to the foot.
@@ -188,21 +214,37 @@ export function createScreenShowing(deps: ScreenShowingDependencies): ScreenShow
     // at a desk and 8px on a phone: a reader 40px above the foot read as 94px up, past `SCROLLBACK_PX`, and
     // was offered the jump, whose own room under the box then held it there.
     if (main) deps.renderJumpsShown();
-    // `#355 provider-grouped-channels`. Settings opens on the service of the channel being read; not on
-    // the way back from Help, which is the same visit, where the reader's choice stands.
-    if (name === "settings" && previous !== "settings" && previous !== "help") deps.pointSettingsAtReading();
-    // `#232 upstream-mark-read`. The server may have pushed since the box was last drawn.
-    if (name === "settings" && previous !== "settings") deps.refreshUpstreamClear();
-    // `#602 history-settings-and-limits`. The walk has gone on since the box was last drawn.
-    if (name === "settings" && previous !== "settings") deps.refreshChannelHistory();
-    // `#303 voice-post-prefix`. Another device may have saved or reset the tag since sign-in.
-    if (name === "settings" && previous !== "settings") deps.refreshAgentPrefix();
-    // `#1825`. Labels and groups may have changed since the list was drawn.
-    if (name === "settings" && previous !== "settings") deps.refreshLabels();
-    // `#193 compose-draft-loss`. Its ages and channel names as they are now, and none past its days.
-    if (name === "settings" && previous !== "settings") deps.renderDismissedSends();
-    // `#402 who-is-who-channel-box`. Who is who in the box's channel, as the census stands now.
-    if (name === "settings" && previous !== "settings") deps.renderIdentities();
+    if (name === "settings") {
+      // Each helper can be the one that notices (`#3469`), and the DOM
+      // work above can be where another tab's swap lands, so the asks
+      // sit between the helpers rather than once in front of them. A
+      // helper that noticed ran the forget nested here; nothing behind
+      // it points, refreshes or redraws for the replacement, and the
+      // focus and Back sync are the forget's recovery to settle.
+      if (!stands()) return false;
+      // `#355 provider-grouped-channels`. Settings opens on the service of the channel being read; not on
+      // the way back from Help, which is the same visit, where the reader's choice stands.
+      if (previous !== "settings" && previous !== "help") deps.pointSettingsAtReading();
+      if (!stands()) return false;
+      // `#232 upstream-mark-read`. The server may have pushed since the box was last drawn.
+      if (previous !== "settings") deps.refreshUpstreamClear();
+      if (!stands()) return false;
+      // `#602 history-settings-and-limits`. The walk has gone on since the box was last drawn.
+      if (previous !== "settings") deps.refreshChannelHistory();
+      if (!stands()) return false;
+      // `#303 voice-post-prefix`. Another device may have saved or reset the tag since sign-in.
+      if (previous !== "settings") deps.refreshAgentPrefix();
+      if (!stands()) return false;
+      // `#1825`. Labels and groups may have changed since the list was drawn.
+      if (previous !== "settings") deps.refreshLabels();
+      if (!stands()) return false;
+      // `#193 compose-draft-loss`. Its ages and channel names as they are now, and none past its days.
+      if (previous !== "settings") deps.renderDismissedSends();
+      if (!stands()) return false;
+      // `#402 who-is-who-channel-box`. Who is who in the box's channel, as the census stands now.
+      if (previous !== "settings") deps.renderIdentities();
+      if (!stands()) return false;
+    }
     if (name !== previous || deps.focusLost()) deps.settleFocus();
     // `#3505`: the main screen is up and its lists are laid out, so a reader shelved on
     // the way into Settings, Help or sign-in cues itself held on the return. A quiet
@@ -211,6 +253,7 @@ export function createScreenShowing(deps: ScreenShowingDependencies): ScreenShow
     if (main) deps.tryRestoreReader?.();
     // `#304 back-gesture-in-app`. A screen opened has an entry to go back through, and one left has none.
     deps.scheduleBackSync();
+    return stands();
   }
 
   /**

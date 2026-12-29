@@ -11,6 +11,7 @@ import { moduleForTests } from "../../../web/build.mjs";
 
 const SHELL = await moduleForTests("src/view/shell/index.ts");
 const NAVCORE = await moduleForTests("src/core/navigation/index.ts");
+const API = await moduleForTests("src/core/api/index.ts");
 
 /** A page stand-in: every dep a thunk over `state`, which a test moves under the factory. */
 function makeNavigation(state) {
@@ -38,9 +39,10 @@ function makeNavigation(state) {
     visitKey: NAVCORE.visitKey, deepLinkQuery: NAVCORE.deepLinkQuery,
     clock: { setTimeout: (run, ms) => { state.timers.push({ run, ms }); return state.timers.length; }, clearTimeout: () => {} },
     session: "test-session",
-    screens: () => ({
-      screen: () => state.screen, beforeSettings: () => "main", helpReturn: () => "settings",
-      setHelpReturn: () => {}, view: () => state.view,
+    screens: () => state.screenOwner ?? ({
+      screen: () => state.screen, beforeSettings: () => state.beforeSettings ?? "main",
+      helpReturn: () => state.helpReturn ?? "settings",
+      setHelpReturn: (name) => { state.helpReturn = name; }, view: () => state.view,
       setView: (name) => { calls.push(["showView", name]); state.view = name; },
     }),
     root: () => el("root"),
@@ -56,7 +58,9 @@ function makeNavigation(state) {
     closeSpeedPopover: () => { calls.push("closeSpeed"); state.hidden.add("speed-popover"); },
     setPromptsOpen: () => {}, setActionMenuOpen: () => {},
     closeDismissedPopout: () => false, focusList: () => {}, sidePane: () => "side", focusLost: () => false,
-    closeSideThread: () => {}, closeHelp: () => calls.push("closeHelp"), closeSettings: () => calls.push("closeSettings"),
+    closeSideThread: () => {},
+    closeHelp: (stands) => state.closeHelp ? state.closeHelp(stands) : calls.push("closeHelp"),
+    closeSettings: () => state.closeSettings ? state.closeSettings() : calls.push("closeSettings"),
     closeReply: () => calls.push("closeReply"),
     threadListBack: () => { calls.push("listBack"); if (state.onListBack) state.onListBack(); },
     // The session's scope as far as order goes; the count itself is driven
@@ -73,15 +77,19 @@ function makeNavigation(state) {
     closeDocumentOutline: () => { calls.push("closeOutline"); const was = state.outline === true; state.outline = false; return was; },
     openDocument: (key) => { calls.push(["openDocument", key]); state.view = "docs"; state.docs.push(key); },
     leaveThread: () => calls.push("leaveThread"),
-    showScreen: (name) => { calls.push(["showScreen", name]); state.screen = name; if (state.onShowScreen) state.onShowScreen(name); },
-    showHelp: (entry) => { calls.push(["showHelp", entry]); state.screen = "help"; },
+    showScreen: (name, stands) => {
+      calls.push(["showScreen", name]);
+      if (state.showScreen) return state.showScreen(name, stands);
+      state.screen = name; if (state.onShowScreen) state.onShowScreen(name); return true;
+    },
+    showHelp: (entry) => { calls.push(["showHelp", entry]); if (state.showHelp) state.showHelp(entry); else state.screen = "help"; },
     helpEntries: () => [], threadListOffered: () => true, threadStillKnown: () => true, threading: () => true,
     chooseView: (which) => { calls.push(["chooseView", which]); if (state.onChooseView) state.onChooseView(which); },
     selectSideThread: (id) => calls.push(["sideThread", id]),
     openThreadFromList: (id) => calls.push(["threadFromList", id]),
     chooseOneColumn: (choice) => calls.push(["oneColumn", choice.view]),
     defaultChannelView: () => "main", threadsOfChannel: () => [], threadIdOf: (thread) => thread.id,
-    token: () => "tok", channels: () => [{ id: "C1" }], chooseChannel: () => {},
+    token: () => state.token ?? "tok", channels: () => [{ id: "C1" }], chooseChannel: () => {},
     viewKey: () => "main", viewsHas: () => true, readsBusy: () => false, readsStarted: () => 1,
     seekMessage: async (target, land, openAll) => { calls.push(["seek", target]); state.seekOpensAll = openAll ? openAll() : null; if (state.landSeek) land(); },
     rowHolding: () => state.row ?? null, answeredElsewhere: () => state.elsewhere === true,
@@ -126,6 +134,7 @@ function makeNavigation(state) {
     loadDiscord: async (options) => { calls.push(["loadDiscord", options]); if (state.onLoad) state.onLoad(options); return state.loadAnswer ?? true; },
     readSideColumn: async (reason, since) => { calls.push(["readSide", reason, since]); return state.sideAnswer ?? true; },
     captureCredential: () => state.captureCredential?.(),
+    captureCredentialAct: () => (state.captureCredentialAct ?? state.captureCredential)?.(),
     scheduleDiscordPoll: () => calls.push("schedulePoll"),
     putDockedReplyAway: () => {}, gatherState: () => state.gather, listState: () => state.list,
     dropReplyArrowTap: () => {}, applyChannelProvider: () => {}, rememberActiveChannel: () => {},
@@ -1025,4 +1034,212 @@ test("`#3469 system-messages-page`: Back to Settings reads nothing under a repla
     assert.ok(help.calls.some((call) => Array.isArray(call) && call[0] === "showHelp"),
       "an ordinary arrival at Help from Settings didn't show it");
   }
+});
+
+/**
+ * The real navigation, screens, screen showing, screen keys and
+ * credential session together (`#3469`), because the defects here
+ * lived between them: a fake capture that always had a token couldn't
+ * reach signed-out navigation, and a fake screen with no refreshes
+ * couldn't reach a swap inside Settings. The refresh stubs do what
+ * the real boxes do at entry — capture fresh, stand down where that
+ * capture doesn't stand, otherwise record a read under the token
+ * storage then held — and a hook can swap the token before a helper
+ * captures or behind the read it started.
+ */
+function realScreens({ token = "old", refused = false } = {}) {
+  globalThis.document ??= { activeElement: null };
+  const state = freshState();
+  state.token = token;
+  const hooks = {};
+  const reads = [];
+  const forgets = [];
+  const screens = SHELL.createScreens();
+  state.screenOwner = screens;
+  const session = API.createCredentialSession(() => state.token, (why) => {
+    forgets.push(why);
+    // The forget's tail in the entry: a replacement with no token
+    // left puts the page on sign-in, a tokened one schedules recovery.
+    if (why === "replaced" && !state.token) screens.arrive("signin", screens.screen());
+  });
+  if (refused) {
+    session.refuse(session.capture(), 401, "unauthenticated");
+    forgets.length = 0;
+  }
+  const captureCredential = () => {
+    const capture = session.capture();
+    return () => capture !== null && session.stands(capture);
+  };
+  state.captureCredential = captureCredential;
+  state.captureCredentialAct = () => session.captureAct();
+  const refresh = (name) => () => {
+    hooks[`${name}Before`]?.();
+    if (captureCredential()()) reads.push(`${name}@${state.token}`);
+    hooks[name]?.();
+  };
+  const elements = new Map();
+  const el = (id) => {
+    if (!elements.has(id)) {
+      elements.set(id, { id, hidden: true, textContent: "", attrs: {},
+        setAttribute(name, value) { this.attrs[name] = value; },
+        getAttribute(name) { return this.attrs[name] ?? null; } });
+    }
+    return elements.get(id);
+  };
+  const showing = SHELL.createScreenShowing(new Proxy({
+    screens, el, browserReading: () => false, focusLost: () => false,
+    renderControlBar: () => hooks.controlBar?.(),
+    pointSettingsAtReading: () => hooks.point?.(),
+    refreshUpstreamClear: refresh("upstream"), refreshChannelHistory: refresh("history"),
+    refreshAgentPrefix: refresh("prefix"), refreshLabels: refresh("labels"),
+    renderDismissedSends: () => hooks.dismissed?.(),
+    captureCredentialAct: () => session.captureAct(),
+  }, { get: (held, name) => (name in held ? held[name] : () => {}) }));
+  const keys = SHELL.createScreenKeys(new Proxy({
+    screens,
+    showScreen: (name, stands) => showing.showScreen(name, stands),
+    closeSettings: () => showing.closeSettings(),
+    showHelp: () => showing.showScreen("help"),
+    byId: el, openMenus: () => [],
+  }, { get: (held, name) => (name in held ? held[name] : () => false) }));
+  state.showScreen = (name, stands) => showing.showScreen(name, stands);
+  state.closeHelp = (stands) => keys.closeHelp(stands);
+  state.closeSettings = () => showing.closeSettings();
+  state.showHelp = () => showing.showScreen("help");
+  const made = makeNavigation(state);
+  return { state, hooks, reads, forgets, screens, session, showing, keys, refresh, ...made };
+}
+
+test("`#3469 system-messages-page`: Back and Forward work with no credential, and the places survive", () => {
+  // A request capture answers null for a noticed replacement, no
+  // token and a refused token alike, and the first guard treated all
+  // three as "don't go". It was worse than a dead key: `visits.walk`
+  // moves the index before the act runs, so `notePlace` behind a
+  // refused press overwrote the Settings place with the Help place
+  // the reader never left, and Forward had nothing to recover. This
+  // is at the keyboard for that reason.
+  for (const [label, made, channel] of [
+    ["signed out", realScreens({ token: "" }), ""],
+    ["refused", realScreens({ refused: true }), "C1"],
+  ]) {
+    const { state, screens, showing, nav, reads, forgets } = made;
+    state.channel = channel;
+    if (channel) showing.showScreen("main");
+    showing.showScreen("settings");
+    nav.notePlace();
+    screens.setHelpReturn("settings");
+    showing.showScreen("help");
+    nav.notePlace();
+    assert.deepStrictEqual(nav.visits.position(), { at: 1, length: 2 }, `${label}: fixture places`);
+    assert.equal(nav.placeFromKeyboard(-1), true);
+    assert.equal(screens.screen(), "settings", `${label}: Ctrl/Cmd+[ didn't show Settings`);
+    assert.deepStrictEqual(nav.visits.position(), { at: 0, length: 2 }, `${label}: the index`);
+    assert.equal(nav.placeFromKeyboard(1), true);
+    assert.equal(screens.screen(), "help", `${label}: Ctrl/Cmd+] didn't show Help again`);
+    // And once more, which is what an overwritten Settings place
+    // couldn't do: the place at the first index is still Settings.
+    assert.equal(nav.placeFromKeyboard(-1), true);
+    assert.deepStrictEqual([screens.screen(), nav.visits.position()],
+      ["settings", { at: 0, length: 2 }], `${label}: the Settings place was overwritten`);
+    assert.deepStrictEqual(reads, [], `${label}: a refresh didn't stand down on its own capture`);
+    assert.deepStrictEqual(forgets, [], `${label}: ordinary navigation spent a clear`);
+  }
+
+  // The control with a token standing, so the cases above aren't
+  // passing on a fixture whose refreshes never read.
+  const whole = realScreens();
+  whole.showing.showScreen("main");
+  whole.showing.showScreen("settings");
+  whole.nav.notePlace();
+  whole.screens.setHelpReturn("settings");
+  whole.showing.showScreen("help");
+  whole.nav.notePlace();
+  whole.reads.length = 0;
+  assert.equal(whole.nav.placeFromKeyboard(-1), true);
+  assert.equal(whole.screens.screen(), "settings");
+  assert.deepStrictEqual(whole.reads,
+    ["upstream@old", "history@old", "prefix@old", "labels@old"],
+    "an ordinary Back to Settings didn't refresh once, inside Help's close");
+  assert.equal(whole.nav.placeFromKeyboard(1), true);
+  assert.equal(whole.screens.screen(), "help");
+});
+
+test("`#3469 system-messages-page`: a swap inside Settings ends its sequence where it ran", () => {
+  // The screen had no ask between its refreshes, so a swap during
+  // its DOM work had the first helper notice it and stand down while
+  // every helper behind that one captured fresh and read under the
+  // replacement. Each case swaps at a different joint and the reads
+  // are the whole assertion.
+  const opening = (swapAt, options) => {
+    const made = realScreens(options);
+    made.showing.showScreen("main");
+    if (swapAt) made.hooks[swapAt] = () => { made.state.token = "new"; };
+    // The gear as the entry wires it: its labels refresh stands
+    // behind the opening only where the opening stood.
+    const stood = made.showing.showScreen("settings");
+    if (stood) made.refresh("labels")();
+    return { ...made, stood };
+  };
+  for (const [label, swapAt, wanted] of [
+    ["the control bar", "controlBar", []],
+    ["pointing at the reading channel", "point", []],
+    ["upstream-clear, behind its read", "upstream", ["upstream@old"]],
+    ["history, before it captures", "historyBefore", ["upstream@old"]],
+    ["the agent prefix, behind its read", "prefix", ["upstream@old", "history@old", "prefix@old"]],
+    ["labels, before it captures", "labelsBefore", ["upstream@old", "history@old", "prefix@old"]],
+  ]) {
+    const { reads, forgets, stood } = opening(swapAt);
+    assert.deepStrictEqual(reads, wanted, `a swap in ${label} read under the replacement`);
+    assert.deepStrictEqual(forgets, ["replaced"], `a swap in ${label} wasn't forgotten once`);
+    assert.equal(stood, false, `the opening answered stood behind a swap in ${label}`);
+  }
+  // A token arriving where none stood is a state that moved too,
+  // which only the remembered generation can tell from ordinary
+  // signed-out navigation.
+  const arrived = opening("controlBar", { token: "" });
+  assert.deepStrictEqual([arrived.reads, arrived.forgets, arrived.stood], [[], ["replaced"], false],
+    "a token another tab saved mid-opening was read under");
+  // A swap already standing when the gear is pressed: the opening
+  // notices it, the forget runs, and the screen doesn't open at all.
+  const before = realScreens();
+  before.showing.showScreen("main");
+  before.state.token = "new";
+  assert.equal(before.showing.showScreen("settings"), false);
+  assert.deepStrictEqual([before.screens.screen(), before.reads, before.forgets],
+    ["main", [], ["replaced"]], "Settings opened under a replacement its capture noticed");
+  // The control.
+  const whole = opening(null);
+  assert.deepStrictEqual(whole.reads,
+    ["upstream@old", "history@old", "prefix@old", "labels@old", "labels@old"],
+    "an ordinary gear press didn't refresh Settings and its labels");
+  assert.equal(whole.stood, true);
+
+  // Help's own Back captures for itself, and Back hands the same
+  // close the act's capture; a swap in the control bar either way
+  // reads nothing behind it.
+  for (const label of ["Help's Back", "the chord"]) {
+    const made = realScreens();
+    made.showing.showScreen("main");
+    made.showing.showScreen("settings");
+    made.nav.notePlace();
+    made.screens.setHelpReturn("settings");
+    made.showing.showScreen("help");
+    made.nav.notePlace();
+    made.reads.length = 0;
+    made.hooks.controlBar = () => { made.state.token = "new"; };
+    if (label === "the chord") made.nav.placeFromKeyboard(-1);
+    else made.keys.closeHelp();
+    assert.deepStrictEqual(made.reads, [], `${label} read under a replacement the screen noticed`);
+    assert.deepStrictEqual(made.forgets, ["replaced"], `${label} didn't forget once`);
+  }
+  // Help reached from a Settings place: the screen on the way loses
+  // the credential, and Help doesn't show behind it.
+  const help = realScreens();
+  help.showing.showScreen("main");
+  help.hooks.controlBar = () => { help.state.token = "new"; };
+  const under = { screen: "main", channel: "C1", layout: "one", view: "main",
+    thread: null, origin: null, side: null };
+  help.nav.showPlace({ screen: "help", channel: "C1", under, from: "settings", entry: null });
+  assert.deepStrictEqual(help.reads, [], "the Settings on the way to Help read under the replacement");
+  assert.notEqual(help.screens.screen(), "help", "Help showed behind a Settings that lost the credential");
 });

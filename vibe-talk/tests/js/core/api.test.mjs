@@ -915,3 +915,43 @@ test("`#3469` review: both askings hear of every physical attempt, the page's co
   assert.deepStrictEqual(client.trace.slice(12),
     ["caller", "wire /api/v1/channels/c/messages/m/summary"]);
 });
+
+test("`#3469 system-messages-page`: an act capture stands for no token and a refused one, and stops where the state moves", () => {
+  const { createCredentialSession } = SERVER_API;
+  // No token at all: the act stands while nothing changes, and a
+  // token another tab saves is noticed at the next ask, once.
+  let held = "";
+  const forgets = [];
+  const empty = createCredentialSession(() => held, (why) => forgets.push(why));
+  const signedOut = empty.captureAct();
+  assert.equal(signedOut(), true, "signed-out navigation didn't stand");
+  held = "new-token";
+  assert.equal(signedOut(), false, "a token arriving mid-act wasn't noticed");
+  assert.deepEqual(forgets, ["replaced"]);
+  assert.equal(signedOut(), false, "the lost act revived once storage agreed again");
+  // An act that notices the swap at its start never stands.
+  held = "third-token";
+  assert.equal(empty.captureAct()(), false, "the noticing act finished for the replacement");
+  assert.deepEqual(forgets, ["replaced", "replaced"]);
+
+  // A refused token stands as refused; saving it again, refusing a
+  // standing one and invalidating each move the state.
+  let token = "old-token";
+  const session = createCredentialSession(() => token, () => {});
+  const standing = session.captureAct();
+  session.refuse(session.capture(), 401, "unauthenticated");
+  assert.equal(standing(), false, "a refusal mid-act left the act standing");
+  const refused = session.captureAct();
+  assert.equal(refused(), true, "a refused token's navigation didn't stand");
+  session.adopt("old-token");
+  assert.equal(refused(), false, "lifting the refusal left the old act standing");
+  const adopted = session.captureAct();
+  session.invalidate();
+  assert.equal(adopted(), false, "an invalidation left the act standing");
+  // A helper that noticed first: storage agrees with what the
+  // session last saw by then, and only the generation remembers.
+  const act = session.captureAct();
+  token = "replacement";
+  assert.equal(session.capture(), null, "fixture: the helper didn't notice");
+  assert.equal(act(), false, "an act continued behind a helper that had forgotten");
+});

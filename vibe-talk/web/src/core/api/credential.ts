@@ -148,6 +148,26 @@ export interface CredentialSession {
    * belongs to the forget in every case, never to the request that noticed.
    */
   capture(): CredentialCapture | null;
+  /**
+   * The credential state one non-request act belongs to, as a closure
+   * answering whether that state still stands (`#3469`).
+   *
+   * A request capture answers null for a replacement it just noticed,
+   * for no token, and for a refused token alike, because none of them
+   * may go on the wire. Navigation isn't a request, though: a
+   * signed-out reader can open Settings and Help from sign-in, and
+   * treating those three nulls as one made Back between their places
+   * do nothing while the visits index had already moved. This capture
+   * therefore remembers the generation, the token and the refusal as
+   * they stood, empty and refused included. An act that notices a
+   * replacement at its start never stands, and one whose state moves
+   * underneath it — a swap another helper noticed first, a refusal,
+   * an invalidation, a local adoption — stops standing at its next
+   * ask. A state that simply hasn't changed stands, so the reads
+   * inside an ordinary signed-out act still stand down on their own
+   * request captures rather than on this one.
+   */
+  captureAct(): () => boolean;
   /** Whether `capture` still describes the credential the page holds. */
   stands(capture: CredentialCapture): boolean;
   /**
@@ -270,6 +290,22 @@ export function createCredentialSession(
       if (noticeReplacement()) return null;
       if (seen === "" || refusedToken === seen) return null;
       return { generation, token: seen };
+    },
+    captureAct() {
+      // The act that noticed the swap isn't the replacement's to
+      // finish, exactly as the noticing request isn't its to send.
+      if (noticeReplacement()) return () => false;
+      const heldGeneration = generation;
+      const heldSeen = seen;
+      const heldRefusal = refusedToken;
+      return () => {
+        // Generation first: a helper inside the act may already have
+        // noticed a swap and forgotten for it, after which storage
+        // agrees with `seen` again and only the generation remembers.
+        if (generation !== heldGeneration) return false;
+        if (noticeReplacement()) return false;
+        return seen === heldSeen && refusedToken === heldRefusal;
+      };
     },
     stands,
     recheck: noticeReplacement,

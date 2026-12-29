@@ -22,8 +22,11 @@ glossary, often at a term — and one press opens runs whose terms read
 as text, with a capped day saying it has no rate.
 
 `--screenshots DIR` is the ungated evidence instead of the walk: phone
-and desktop, light and dark, the ledger folded and opened — eight
-stills, every state asserted before its shutter, plus BUILD.txt in the
+and desktop, light and dark, the ledger folded, opened at its mixed
+merge and scrolled to its unattributed tail — twelve stills, because
+four runs don't fit a phone and an opened frame alone pictured the
+mixed label while the older run stood below the fold. Every state is
+asserted in the viewport before its shutter, plus BUILD.txt in the
 reader-bar walk's format. The daily page's own section is markdown the
 shared fixture checks (`cross/understanding_report/section.md`), so no
 still pretends to be that page.
@@ -365,7 +368,33 @@ def check_states(page: Page, where: str, shots: Path | None, label: str) -> list
     check(cast(float, held["left"]) >= 0
           and cast(float, held["right"]) <= cast(float, held["width"]) + 1,
           f"{where}: the ledger isn't whole in the frame: {held}")
+
+    def pictured(words: str, what: str) -> None:
+        # In the viewport, not merely in the ledger (#3457 stills):
+        # innerText carries every run however far below the fold it
+        # stands, which is how an opened frame can pass its words
+        # while picturing none of the older run.
+        seen = page.evaluate("""(words) => {
+          const run = [...document.querySelectorAll('.glossary-understanding-run')]
+            .find((one) => one.innerText.includes(words));
+          if (!run) return null;
+          const head = (run.firstElementChild ?? run).getBoundingClientRect();
+          const note = (run.children[1] ?? run).getBoundingClientRect();
+          return {top: head.top, bottom: note.bottom, height: window.innerHeight};
+        }""", words)
+        check(seen is not None and cast(float, seen["top"]) >= 0
+              and cast(float, seen["bottom"]) <= cast(float, seen["height"]) + 1,
+              f"{where}: {what} isn't in the frame: {seen}")
+
+    pictured("summary messages_api (vertex)", "the mixed merge's label")
     shot("opened")
+    page.evaluate("""() => {
+      const runs = [...document.querySelectorAll('.glossary-understanding-run')];
+      runs[runs.length - 1].scrollIntoView({block: 'center'});
+    }""")
+    pictured("unattributed (configured", "the unattributed older run")
+    pictured("Quiet, unproven", "the pending-only quiet run")
+    shot("opened-tail")
     return names
 
 
@@ -404,7 +433,7 @@ def stills(browser: Browser, server: Server, folder: Path, binary: Path) -> None
             check_clean(page, errors, label)
             page.context.close()
     write_build_stamp(folder, cast("object", server), binary)  # type: ignore[arg-type]
-    check(len(names) == 8, f"{len(names)} stills, not eight")
+    check(len(names) == 12, f"{len(names)} stills, not twelve")
     print(f"understanding_browser: {len(names)} stills in {folder}")
     for name in names:
         print(f"  {name}")
@@ -414,7 +443,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--screenshots", type=Path, default=None,
-                        help="write the eight-still evidence and BUILD.txt here, "
+                        help="write the twelve-still evidence and BUILD.txt here, "
                              "instead of running the walk")
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/vibe-talk",
                         help="the server binary to run (default: this checkout's release build)")

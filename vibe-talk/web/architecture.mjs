@@ -257,12 +257,16 @@ function importsOf(ts, file, text, source = parseModule(ts, file, text)) {
  * shape can teach the checker, which is a smaller cost than another owner that never got wired.
  *
  * The honest limits are worth saying plainly. Constructions match by name, resolved through each
- * file's imports and the re-exports behind them, so an ordinary import alias is judged as the
- * factory it names; a local alias isn't (`const makePanel = createDiscussPanel` used as the
- * factory walks past this, and so does a factory handed around as a value), which is the price of
- * reading syntax rather than running a type checker over it. This also doesn't prove the module
- * asks a capture it received in the right places, and it deliberately leaves required captures
- * to the type checker, which already refuses a construction that omits one.
+ * file's imports and the re-exports behind them — an import alias, a renamed re-export behind an
+ * `export *` barrel, a namespace member however the re-export renamed it, and a default export
+ * in either spelling are each judged as the factory they name. A factory handed around as a
+ * value isn't: a local alias (`const makePanel = createDiscussPanel`), one destructured out of a
+ * namespace, `(0, make)({})` and `make.call(null, {})` all walk past this, which is the price of
+ * reading syntax rather than running a type checker over it. The other direction fails closed
+ * instead, since a parameter that shadows an imported alias is judged as the factory it shadows,
+ * exactly as a bare factory name always was. This also doesn't prove the module asks a capture it
+ * received in the right places, and it deliberately leaves required captures to the type checker,
+ * which already refuses a construction that omits one.
  */
 function captureWiringOf(src, ts, parsed = null) {
   const problems = [];
@@ -280,7 +284,7 @@ function captureWiringOf(src, ts, parsed = null) {
     : undefined;
 
   // 1. The dependency types, each file's own kept apart from every other's. An optional
-  // `captureCredential` is one; an optional `credential` counts only where its type names the
+  // `captureCredential` or `captureCredentialAct` is one; an optional `credential` counts only where its type names the
   // session, because core/outbox has a `credential` that means the token itself. Type literals
   // under an alias and a capture inherited through `extends` are read as interfaces are, since
   // spelling a dependency type differently shouldn't take it out of the check.
@@ -298,8 +302,14 @@ function captureWiringOf(src, ts, parsed = null) {
       if (!ts.isImportDeclaration(statement) || !statement.importClause ||
           !ts.isStringLiteral(statement.moduleSpecifier)) continue;
       const target = targetOf(module, statement.moduleSpecifier.text);
+      if (!target) continue;
+      // A default import names the target's `default` export (`#3469`), alone or beside named
+      // bindings and a namespace; reading only the named bindings left all three unjudged.
+      if (statement.importClause.name) {
+        module.imports.set(statement.importClause.name.text, { target, imported: "default" });
+      }
       const bindings = statement.importClause.namedBindings;
-      if (!target || !bindings) continue;
+      if (!bindings) continue;
       if (ts.isNamespaceImport(bindings)) module.namespaces.set(bindings.name.text, target);
       else for (const element of bindings.elements) {
         module.imports.set(element.name.text, { target, imported: (element.propertyName ?? element.name).text });
@@ -318,7 +328,8 @@ function captureWiringOf(src, ts, parsed = null) {
       for (const member of (literal ?? node).members) {
         if (!ts.isMethodSignature(member) && !ts.isPropertySignature(member)) continue;
         const name = member.name?.text;
-        if (name === "captureCredential" || (name === "credential" && mentionsSession(member.type))) {
+        if (name === "captureCredential" || name === "captureCredentialAct" ||
+            (name === "credential" && mentionsSession(member.type))) {
           record.own.set(name, { optional: Boolean(member.questionToken) });
         }
       }
@@ -477,23 +488,76 @@ function captureWiringOf(src, ts, parsed = null) {
   // code, it's the spelling somebody reaches for at a name collision, which is exactly when a
   // second construction appears beside the first. A re-export's alias resolves the same way, so
   // an index that renames a factory doesn't take its constructions out of the check either.
-  const originalName = (module, name, seen = new Set()) => {
-    if (!module || seen.has(`${module.file}:${name}`)) return name;
+  const hasModifier = (node, kind) => node.modifiers?.some((one) => one.kind === kind);
+  // What an exported name means in the module that exports it, or null where the module doesn't
+  // export that name at all — the answer a star barrel needs, since only one of its targets may
+  // hold the name and giving up on the first star is what left a renamed re-export behind an
+  // index unjudged (`#3469`). Explicit exports answer before stars, as the language has it, and
+  // a star never carries a default. `exportedType` above follows a star for types the same way.
+  const exportedName = (module, name, seen = new Set()) => {
+    if (!module || seen.has(`${module.file}:${name}`)) return null;
     seen.add(`${module.file}:${name}`);
+    const local = (held) => {
+      const imported = module.imports.get(held);
+      return imported ? exportedName(imported.target, imported.imported, new Set(seen)) ?? imported.imported : held;
+    };
     for (const statement of module.source.statements) {
+      if (name === "default" && ts.isExportAssignment(statement) && !statement.isExportEquals) {
+        const expression = unwrap(statement.expression);
+        return ts.isIdentifier(expression) ? local(expression.text) : null;
+      }
       if (!ts.isExportDeclaration(statement)) continue;
       const elements = statement.exportClause && ts.isNamedExports(statement.exportClause)
         ? statement.exportClause.elements : [];
       const element = elements.find((one) => one.name.text === name);
       if (!element) continue;
-      const local = (element.propertyName ?? element.name).text;
+      const held = (element.propertyName ?? element.name).text;
       if (statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier)) {
-        return originalName(targetOf(module, statement.moduleSpecifier.text), local, seen);
+        return exportedName(targetOf(module, statement.moduleSpecifier.text), held, new Set(seen)) ?? held;
       }
-      const imported = module.imports.get(local);
-      return imported ? originalName(imported.target, imported.imported, seen) : local;
+      return local(held);
     }
-    return name;
+    // A declaration the module exports itself. A named default function is its `default` export
+    // alone, not a named one, so the default modifier decides which name it answers for.
+    for (const statement of module.source.statements) {
+      if (!hasModifier(statement, ts.SyntaxKind.ExportKeyword)) continue;
+      if (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) {
+        if (!statement.name) continue;
+        const answers = hasModifier(statement, ts.SyntaxKind.DefaultKeyword) ? "default" : statement.name.text;
+        if (answers === name) return statement.name.text;
+      } else if (ts.isVariableStatement(statement)) {
+        for (const declaration of statement.declarationList.declarations) {
+          if (ts.isIdentifier(declaration.name) && declaration.name.text === name) return name;
+        }
+      } else if ((ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement) ||
+          ts.isEnumDeclaration(statement)) && statement.name.text === name) return name;
+    }
+    if (name === "default") return null;
+    for (const statement of module.source.statements) {
+      if (!ts.isExportDeclaration(statement) || statement.exportClause ||
+          !statement.moduleSpecifier || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+      const found = exportedName(targetOf(module, statement.moduleSpecifier.text), name, new Set(seen));
+      if (found) return found;
+    }
+    return null;
+  };
+  const originalName = (module, name) => exportedName(module, name) ?? name;
+  // The module a namespace identifier stands for: a namespace import, or a named import of an
+  // `export * as panel`, which is the same namespace behind a re-export.
+  const namespaceOf = (module, identifier) => {
+    const direct = module.namespaces.get(identifier.text);
+    if (direct) return direct;
+    const imported = module.imports.get(identifier.text);
+    if (!imported) return undefined;
+    for (const statement of imported.target.source.statements) {
+      if (ts.isExportDeclaration(statement) && statement.exportClause &&
+          ts.isNamespaceExport(statement.exportClause) &&
+          statement.exportClause.name.text === imported.imported &&
+          statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier)) {
+        return targetOf(imported.target, statement.moduleSpecifier.text);
+      }
+    }
+    return undefined;
   };
   const calleeName = (module, expression) => {
     const callee = unwrap(expression);
@@ -501,11 +565,15 @@ function captureWiringOf(src, ts, parsed = null) {
       const imported = module.imports.get(callee.text);
       return imported ? originalName(imported.target, imported.imported) : callee.text;
     }
-    if (ts.isPropertyAccessExpression(callee)) return callee.name.text;
-    if (ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression)) {
-      return callee.argumentExpression.text;
-    }
-    return null;
+    const member = ts.isPropertyAccessExpression(callee) ? callee.name.text
+      : ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression)
+        ? callee.argumentExpression.text : null;
+    if (member === null) return null;
+    // A namespace member resolves through the module behind the namespace (`#3469`), so
+    // `p.make({})` is judged where `p.createPanel({})` always was. Anything else keeps its
+    // member name, which is how the search owners arrive through `deps.factories`.
+    const namespace = ts.isIdentifier(callee.expression) ? namespaceOf(module, callee.expression) : undefined;
+    return namespace ? originalName(namespace, member) : member;
   };
   for (const module of modules.values()) {
     visit(module.source, (node) => {
@@ -607,7 +675,7 @@ function captureWiringOf(src, ts, parsed = null) {
     return null;
   };
 
-  // The page's own captures, named where they live: the entry's `captureCredential` and the
+  // The page's own captures, named where they live: the entry's two captures and the
   // credential session it took from the server access, plus that same session inside
   // app/server.ts, which is where `createApi` is constructed. Spelling the name in another file
   // proves nothing, and neither does a parameter or a local that shadows it, so anything else
@@ -619,7 +687,7 @@ function captureWiringOf(src, ts, parsed = null) {
       return binding.kind === "function" && mentionsSession(binding.node.type);
     }
     if (module.file !== "app/main.js") return false;
-    if (identifier.text === "captureCredential") {
+    if (identifier.text === "captureCredential" || identifier.text === "captureCredentialAct") {
       return binding.kind === "function" && ts.isSourceFile(binding.node.parent);
     }
     if (identifier.text !== "credential" || binding.kind !== "variable" || !binding.element ||
@@ -635,14 +703,14 @@ function captureWiringOf(src, ts, parsed = null) {
   // Where a forward's capture comes from. A parent whose own capture is required already counts,
   // since the type checker refuses a construction that leaves it out and this checker deliberately
   // leaves required captures there. An optional parent counts only through the graph below.
-  const forwardOf = (module, identifier) => {
+  const forwardOf = (module, identifier, property) => {
     const binding = bindingOf(identifier);
     if (binding?.kind !== "parameter" || binding.element || !ts.isIdentifier(binding.node.name)) {
       return { bad: `${identifier.text} is not the dependency parameter of the function around this construction` };
     }
-    const type = typesOfParameter(module, binding.node).find((one) => one.members.has("captureCredential"));
-    if (!type) return { bad: `${identifier.text}'s type declares no captureCredential to forward` };
-    if (!type.members.get("captureCredential").optional) return { kind: "proven" };
+    const type = typesOfParameter(module, binding.node).find((one) => one.members.has(property));
+    if (!type) return { bad: `${identifier.text}'s type declares no ${property} to forward` };
+    if (!type.members.get(property).optional) return { kind: "proven" };
     const factory = factories.find((one) => one.node === binding.fn && one.parameter === binding.node && one.type === type);
     return factory ? { kind: "forward", factory }
       : { bad: `the function around this construction is no factory this checker recognises for ${type.name}` };
@@ -687,7 +755,7 @@ function captureWiringOf(src, ts, parsed = null) {
     const value = unwrap(expression);
     const accepted = property === "credential"
       ? "`credential()` or `() => credential()`, the page's own session"
-      : "`() => captureCredential()` in the entry, `deps.captureCredential`, or `() => deps.captureCredential()`";
+      : `\`() => ${property}()\` in the entry, \`deps.${property}\`, or \`() => deps.${property}()\``;
     const unknown = { bad: `is constructed with ${property}: ${shown(module, value)}, which is no capture this checker recognises; write ${accepted}, or teach web/architecture.mjs the shape` };
     if (property === "credential") {
       const call = plainCall(value) ?? arrowCall(value);
@@ -695,15 +763,15 @@ function captureWiringOf(src, ts, parsed = null) {
         isPageCapture(module, call.expression) ? { kind: "proven" } : unknown;
     }
     const arrow = arrowCall(value);
-    if (arrow && ts.isIdentifier(arrow.expression) && arrow.expression.text === "captureCredential") {
+    if (arrow && ts.isIdentifier(arrow.expression) && arrow.expression.text === property) {
       return isPageCapture(module, arrow.expression) ? { kind: "proven" } : unknown;
     }
     const read = ts.isPropertyAccessExpression(value) ? value
       : arrow && ts.isPropertyAccessExpression(arrow.expression) ? arrow.expression : null;
-    if (!read || read.questionDotToken || read.name.text !== "captureCredential" || !ts.isIdentifier(read.expression)) return unknown;
-    const forward = forwardOf(module, read.expression);
+    if (!read || read.questionDotToken || read.name.text !== property || !ts.isIdentifier(read.expression)) return unknown;
+    const forward = forwardOf(module, read.expression, property);
     return forward.bad
-      ? { bad: `is constructed forwarding ${read.expression.text}.captureCredential, but ${forward.bad}` }
+      ? { bad: `is constructed forwarding ${read.expression.text}.${property}, but ${forward.bad}` }
       : forward;
   };
   const judgeCall = (factory, call, property) => {
@@ -769,14 +837,14 @@ function captureWiringOf(src, ts, parsed = null) {
       if (judged.kind === "bad") proven = false;
       else if (judged.kind === "forward") {
         const parent = judged.factory;
-        if (state.get(`${parent.id}:captureCredential`) === "open") {
+        if (state.get(`${parent.id}:${property}`) === "open") {
           proven = false;
-          const at = stack.findIndex((one) => one.factory === parent && one.property === "captureCredential");
+          const at = stack.findIndex((one) => one.factory === parent && one.property === property);
           const ring = [...stack.slice(at).map((one) => one.factory.name), parent.name].join(" -> ");
           problems.push(`${judged.call.file}:${judged.call.line}: ${factory.name} is constructed inside a cycle of forwards (${ring}), so none of those captures reaches the page's own`);
-        } else if (!prove(parent, "captureCredential")) {
+        } else if (!prove(parent, property)) {
           proven = false;
-          problems.push(`${judged.call.file}:${judged.call.line}: ${factory.name} is constructed forwarding the captureCredential of ${parent.name} (${parent.type.name} in ${parent.type.file}:${parent.type.line}), but that capture isn't proven real at every construction of ${parent.name}`);
+          problems.push(`${judged.call.file}:${judged.call.line}: ${factory.name} is constructed forwarding the ${property} of ${parent.name} (${parent.type.name} in ${parent.type.file}:${parent.type.line}), but that capture isn't proven real at every construction of ${parent.name}`);
         }
       }
     }
@@ -899,5 +967,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const problems = checkArchitecture(at > 0 ? resolve(process.argv[at + 1]) : undefined);
   for (const problem of problems) console.error(problem);
   if (problems.length > 0) process.exit(1);
-  console.log("web/src: every import goes the page's way, no module says what the page's modules do not, and every optional capture is wired");
+  console.log("web/src: every import goes the page's way, no module says what the page's modules do not, and no resolved construction leaves an optional capture unwired");
 }

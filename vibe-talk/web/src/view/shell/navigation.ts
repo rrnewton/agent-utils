@@ -276,7 +276,7 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
   sidePane(): Pane;
   focusLost(): boolean;
   closeSideThread(): void;
-  closeHelp(): void;
+  closeHelp(stands?: () => boolean): void;
   closeSettings(): void;
   closeReply(): void;
   /** Whether a document is open in the Documents view (its back level). */
@@ -348,7 +348,7 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
    * way nests its hold in this one, so only the arrival asks. */
   holdingPendingReply<T>(act: () => T): T;
   leaveThread(): void;
-  showScreen(name: string): void;
+  showScreen(name: string, stands?: () => boolean): boolean;
   showHelp(entry: string | null): void;
   // Places and views.
   helpEntries(): readonly { id: unknown; open: boolean }[];
@@ -370,6 +370,8 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
   loadDiscord(options: NavReadOptions): Promise<boolean>;
   readSideColumn(reason: string, since: number): Promise<boolean>;
   captureCredential?(): () => boolean;
+  /** The credential state a place act belongs to (`#3469`): it stands for no token and a refused one. */
+  captureCredentialAct?(): () => boolean;
   scheduleDiscordPoll(): void;
   putDockedReplyAway(): void;
   gatherState(): NavGatherState;
@@ -1063,18 +1065,33 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
    * Go to place `place`: off the screens over the channel, the channel on the place under, and on
    * to its screen.
    *
-   * One capture covers the whole act (`#3469 system-messages-page`). The arrival below captured
-   * and asked on its own, but its refusal didn't stop the screen behind it: a swap in another tab
-   * and then Back to a Settings place had the arrival notice the swap, run the whole forget and
-   * return, after which showing Settings pointed it at the reading channel and refreshed five
-   * routes, each capturing fresh and finding the replacement simply standing there. Help reached
-   * from Settings took the same door. So the capture stands in front of the closing screens, the
-   * channel and each screen behind them, and a forget anywhere in the act ends it where it ran.
+   * One act capture covers the screens in this act (`#3469
+   * system-messages-page`). The channel arrival captured and asked on
+   * its own, but its refusal didn't stop the screen behind it: a swap
+   * in another tab and then Back to a Settings place had the arrival
+   * notice the swap, run the whole forget and return, after which
+   * showing Settings pointed it at the reading channel and refreshed
+   * its routes, each capturing fresh and finding the replacement
+   * simply standing there. Help reached from Settings took the same
+   * door. An act capture isn't a request capture, though, and the
+   * first version of this guard used one: no token and a refused
+   * token answered null exactly as a noticed replacement did, so
+   * Back and Forward between Settings and Help stopped working in
+   * precisely the states with no credential to protect, and the
+   * visits index had already moved when the act refused, which let
+   * `notePlace` overwrite the place landed on. Only a state that
+   * moves stops this act now. Ordinary signed-out and refused
+   * navigation shows its screens, the refreshes inside stand down on
+   * their own request captures, and the channel arrival keeps its
+   * request capture, since moving the channel is the half that reads.
+   * The capture travels into Help's close and into Settings, whose
+   * own asks between its helpers are what end the sequence there; the
+   * asks here cover the screens and the channel around them.
    */
   function showPlace(place: NavPlace): void {
-    const stands = deps.captureCredential?.() ?? (() => true);
+    const stands = deps.captureCredentialAct?.() ?? (() => true);
     if (!stands()) return;
-    if (deps.screens().screen() === "help" && deps.visitKey(place) !== deps.visitKey(currentPlace())) deps.closeHelp();
+    if (deps.screens().screen() === "help" && deps.visitKey(place) !== deps.visitKey(currentPlace())) deps.closeHelp(stands);
     if (!stands()) return;
     const under = place.screen === "main" ? place : place.under;
     if (deps.screens().screen() === "settings" && (place.screen === "main" || (place.screen === "help" && place.from !== "settings"))) {
@@ -1083,9 +1100,10 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     if (!stands()) return;
     if (deps.screens().screen() === "main" && under) showChannelPlace(under);
     if (!stands()) return;
-    if (place.screen === "settings" && deps.screens().screen() !== "settings") deps.showScreen("settings");
+    if (place.screen === "settings" && deps.screens().screen() !== "settings") deps.showScreen("settings", stands);
+    if (!stands()) return;
     if (place.screen === "help" && deps.screens().screen() !== "help") {
-      if (place.from === "settings" && deps.screens().screen() !== "settings") deps.showScreen("settings");
+      if (place.from === "settings" && deps.screens().screen() !== "settings") deps.showScreen("settings", stands);
       if (!stands()) return;
       deps.screens().setHelpReturn(deps.screens().screen());
       deps.showHelp(place.entry);
