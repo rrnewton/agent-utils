@@ -7,8 +7,9 @@ service, and no warnings about tools that aren't there. The one
 amendment somebody decided rather than drifted into is the automatic
 tab timer's warning on an ordinary start where no ``systemctl``
 stands: a visible degraded state beats promised silence, so the eval
-names exactly that line as accepted and still reports any absent-tool
-line beyond it, the same words on another command included.
+names exactly that warning as accepted, in the stderr line and in the
+start result's JSON ``detail`` field alike, and still reports any
+absent-tool line beyond it, the same words on another command included.
 This eval walks
 that small product as far as today's binary lets a fake take it, and it
 says plainly where the walk stops. That second half matters as much as
@@ -174,14 +175,21 @@ AMBIENCE = (
     "no herdr workspace",
     "systemctl --user disable",
 )
-# The one absent-tool line an ordinary start may carry, by decision
-# rather than by drift (see the header). It matches the whole line on
-# a start and nothing else, so a reworded warning, the same words on
-# list, status or adopt, or a second line beside it all stay findings.
-ACCEPTED_TAB_TIMER_WARNING = (
-    "agentctl: warning: tab gardening isn't running cleanly "
+# The one absent-tool warning an ordinary start may carry, by decision
+# rather than by drift (see the header). A start says it twice: as the
+# stderr warning, and again as the ``detail`` field of the degraded
+# tab-gardening object inside its JSON result, without the prefix. Each
+# spelling matches its whole line on its own stream and nothing else,
+# so a reworded warning, another key, the same words on list, status
+# or adopt, or a second absent-tool line beside it all stay findings.
+# Matching phrases instead would accept exactly the drift this eval
+# exists to report.
+_TAB_TIMER_DETAIL = (
+    "tab gardening isn't running cleanly "
     "(systemctl is not installed, so no systemd runner can be probed), "
     "and the automatic timer left the existing runner state alone")
+ACCEPTED_TAB_TIMER_WARNING = "agentctl: warning: " + _TAB_TIMER_DETAIL
+ACCEPTED_TAB_TIMER_JSON_LINE = f'"detail": "{_TAB_TIMER_DETAIL}",'
 REGISTRIES = ("work/.agentctl", "default-registry", "refusal-registry",
               "interactive-registry", "old")
 # An old-record fixture as the capture left it and as the eval stages
@@ -637,14 +645,15 @@ def missing_tool_ambience(records: Sequence[CommandRecord]) -> list[str]:
     Repeats collapse by command and phrase, since ``status`` polled in
     a wait isn't twenty findings. A warning on stderr and a JSON field
     reporting the same absence both count, because section 8.3 doesn't
-    give machine-readable output a pass.
+    give machine-readable output a pass. The decided tab-timer warning
+    on a start is the one exception, and it holds in both spellings.
     """
     seen: dict[tuple[str, str], str] = {}
     for record in records:
         if not record.ordinary:
             continue
-        for line in (record.stderr + "\n" + record.stdout).splitlines():
-            if _accepted_tab_timer(record, line):
+        for stream, line in _record_lines(record):
+            if _accepted_tab_timer(record, stream, line):
                 continue
             lowered = line.lower()
             for phrase in AMBIENCE:
@@ -654,18 +663,31 @@ def missing_tool_ambience(records: Sequence[CommandRecord]) -> list[str]:
     return [seen[key] for key in sorted(seen)]
 
 
-def _accepted_tab_timer(record: CommandRecord, line: str) -> bool:
-    return (record.ordinary and record.label.split()[0] == "start"
-            and line.strip() == ACCEPTED_TAB_TIMER_WARNING)
+def _record_lines(record: CommandRecord) -> list[tuple[str, str]]:
+    return ([("stderr", line) for line in record.stderr.splitlines()]
+            + [("stdout", line) for line in record.stdout.splitlines()])
+
+
+def _accepted_tab_timer(record: CommandRecord, stream: str,
+                        line: str) -> bool:
+    if not record.ordinary or record.label.split()[0] != "start":
+        return False
+    accepted = (ACCEPTED_TAB_TIMER_WARNING if stream == "stderr"
+                else ACCEPTED_TAB_TIMER_JSON_LINE)
+    return line.strip() == accepted
 
 
 def accepted_tab_timer_warnings(
         records: Sequence[CommandRecord]) -> list[str]:
-    """The decided start warning, once per command that carried it."""
+    """The decided start warning, once per command that carried it.
+
+    A start that carries it in both spellings still counts once, under
+    the stderr line, since stderr is read first.
+    """
     seen: dict[str, str] = {}
     for record in records:
-        for line in (record.stderr + "\n" + record.stdout).splitlines():
-            if _accepted_tab_timer(record, line):
+        for stream, line in _record_lines(record):
+            if _accepted_tab_timer(record, stream, line):
                 seen.setdefault(record.label,
                                 f"{record.label}: {line.strip()}")
     return [seen[key] for key in sorted(seen)]

@@ -222,6 +222,52 @@ def test_the_tab_timer_warning_is_accepted_on_a_start_and_nowhere_else(
         [_record("status worker", stderr=warning)])
 
 
+def test_the_tab_timer_json_detail_is_accepted_on_a_start_and_nowhere_else(
+        ) -> None:
+    # The detail line as the live walk captured it: the degraded
+    # tab_hygiene_default object repeats the warning under "detail",
+    # without the stderr prefix. The literal is spelled out here rather
+    # than read from the eval, so the test can actually disagree with it.
+    detail = (
+        '    "detail": "tab gardening isn\'t running cleanly '
+        '(systemctl is not installed, so no systemd runner can be '
+        'probed), and the automatic timer left the existing runner '
+        'state alone",\n')
+    warning = ev.ACCEPTED_TAB_TIMER_WARNING + "\n"
+    both = [_record("start worker", stderr=warning, stdout=(
+        '{\n  "tab_hygiene_default": {\n    "state": "degraded",\n'
+        + detail
+        + '    "fix": "run agentctl tabs check, then agentctl tabs '
+          'enable --timer when the dry run is safe"\n  }\n}\n'))]
+    assert ev.missing_tool_ambience(both) == []
+    accepted = ev.accepted_tab_timer_warnings(both)
+    assert len(accepted) == 1 and "agentctl: warning:" in accepted[0]
+    assert ev.missing_tool_ambience(
+        [_record("start worker", stdout=detail)]) == []
+    # Nothing near it is accepted: the same field on another command,
+    # a rewording, another key, a field that ends the object, extra
+    # text on the line, or either spelling on the wrong stream.
+    for record in (_record("status worker", stdout=detail),
+                   _record("adopt worker", stdout=detail),
+                   _record("list", stdout=detail),
+                   _record("start worker", stdout=detail.replace(
+                       "isn't running cleanly", "is off")),
+                   _record("start worker", stdout=detail.replace(
+                       '"detail"', '"problem"')),
+                   _record("start worker", stdout=detail.rstrip(",\n")),
+                   _record("start worker",
+                           stdout=detail.rstrip("\n") + " // note\n"),
+                   _record("start worker", stderr=detail),
+                   _record("start worker", stdout=warning)):
+        assert ev.accepted_tab_timer_warnings([record]) == [], record
+        assert ev.missing_tool_ambience([record]), record
+    # Another absent-tool field beside the accepted one still fails.
+    beside = [_record("start worker", stderr=warning, stdout=detail + (
+        '    "keeper": "cannot run systemctl: No such file",\n'))]
+    ambience = ev.missing_tool_ambience(beside)
+    assert len(ambience) == 1 and "cannot run systemctl" in ambience[0]
+
+
 def test_leftover_processes_excludes_the_eval_and_its_ancestors(
         tmp_path: Path) -> None:
     proc = tmp_path / "proc"
