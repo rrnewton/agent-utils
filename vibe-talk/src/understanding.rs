@@ -36,7 +36,7 @@ use crate::glossary_resolver::{occurrences, Status};
 pub use crate::glossary_resolver::{Definition, Origin};
 
 /// Shape version.
-pub const RECORD_VERSION: u32 = 6;
+pub const RECORD_VERSION: u32 = 7;
 /// The series a record belongs to: candidate extractor plus the
 /// grounding rules its snapshot was taken under.
 ///
@@ -148,11 +148,34 @@ pub const RECORD_VERSION: u32 = 6;
 /// search runs this channel and the rest apart, which moves learning
 /// outcomes whether or not a candidate moved. No field changes, so
 /// the record shape stays 6.
-pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v9";
+///
+/// `v10` (`#3464 daily-repair-pass`) makes `repaired` mean what the
+/// `v6` description above already claimed for it, and the series
+/// splits rather than the claim being quietly rewritten under a name
+/// an earlier commit of the same stack introduced. A changed sentence
+/// kept three quarters of its words in any order beside a few new
+/// ones, so a rewrite could gloss a term honestly while inserting
+/// `do not` in front of its verb, trading `survive` for `vanish`,
+/// deleting the term into a broken sentence or adding `999`, and each
+/// of those filed as repaired. The draft's content words and citations
+/// now stand in their old order with no negation or number beyond the
+/// sentence's definitions, and a dropped term leaves a definition word
+/// the rewrite added where the reader first met it. Candidates and
+/// grounded rates still describe the draft, but which text stands can
+/// move, so summary terms, citations and the repair counts aren't the
+/// `v9` numbers. The record shape moved with it ([`RECORD_VERSION`]
+/// 7): the repair counts carry the drafts too large to check, which an
+/// older record doesn't say and a defaulted zero mustn't pool into
+/// this series.
+pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v10";
 /// The aggregate export's own schema name (`#3457`). A report
 /// generator refuses a schema it doesn't know rather than formatting
-/// counts whose meaning moved under it.
-pub const EXPORT_SCHEMA: &str = "understanding-export/v1";
+/// counts whose meaning moved under it. `v2` is the drafts too large
+/// to check (`#3464 daily-repair-pass`): the Python formatter requires
+/// the new key the way it requires every other count, so a `v1` export
+/// meets the regenerate message rather than a missing-key complaint or
+/// a quiet zero where a budget refused work.
+pub const EXPORT_SCHEMA: &str = "understanding-export/v2";
 /// The zone a report day belongs to, the daily page's own.
 pub const REPORT_TIMEZONE: &str = "America/New_York";
 /// The longest standing summary whose terms the record scans: the
@@ -208,14 +231,17 @@ pub struct Coverage {
 /// daily-repair-pass`), counted rather than named where an aggregate
 /// carries it.
 ///
-/// The statuses partition `checked`, and the parser-cut count stands
-/// beside them because those terms never reached the check.
-/// Unattempted covers every budget that kept work from running — the
-/// learning cap, the repair packet, a draft too large to send back —
-/// because none of those says the term has no definition, and folding
-/// one into dangling would make a busy day read as a less understood
-/// one. Unglossed is its own count for the mirror reason: a definition
-/// stands and the reader still met the term bare.
+/// The statuses partition `checked`, and two counts stand beside them
+/// because neither reached the check: the terms the parser cut, and
+/// the drafts too large to check at all. Unattempted covers the
+/// budgets that kept a checked term's work from running — the learning
+/// cap and the repair packet — because neither says the term has no
+/// definition, and folding one into dangling would make a busy day
+/// read as a less understood one. An oversized draft was never scanned,
+/// so it holds no terms for that count to speak for, which is how a
+/// draft between the repair bound and the metric's own used to read as
+/// a quiet day. Unglossed is its own count for the mirror reason: a
+/// definition stands and the reader still met the term bare.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepairCounts {
     /// Registered terms and reported unknowns the draft used.
@@ -239,6 +265,13 @@ pub struct RepairCounts {
     /// Reported unknowns the parser cut before the check saw them.
     #[serde(default)]
     pub unknown_terms_cut_by_parser: usize,
+    /// Drafts the check stopped at its length bound: zero or one a
+    /// record, summed in an aggregate. Nothing scans one to learn this,
+    /// since the receipt already records the skip and its reason.
+    /// Absent from an older record, whose silence the record shape
+    /// keeps out of this series rather than pooling as a zero.
+    #[serde(default)]
+    pub drafts_too_large_to_check: usize,
     /// Logical repair calls spent: zero or one a record. Failover
     /// attempts inside one aren't counted, because the trait doesn't
     /// report them.
@@ -1285,6 +1318,7 @@ fn aggregate_population(
         out.repair.ineligible += record.repair.ineligible;
         out.repair.unglossed += record.repair.unglossed;
         out.repair.unknown_terms_cut_by_parser += record.repair.unknown_terms_cut_by_parser;
+        out.repair.drafts_too_large_to_check += record.repair.drafts_too_large_to_check;
         out.repair.logical_model_calls += record.repair.logical_model_calls;
         not_measured.extend(record.not_measured.clone());
         if !record.reference_extractor.is_empty() {
@@ -1927,8 +1961,19 @@ fn population_line(name: &str, series: &Series, a: &PopulationAggregate) -> Stri
         || "citations attempted unmeasured".to_owned(),
         |held| format!("citations {}/{held} standing", v.cited_messages),
     );
+    // Record shape 7 is where an oversized draft started counting
+    // itself. An older record's defaulted zero is its silence, and
+    // the identity beside the count is what tells the two apart.
+    let too_large = if identity.record_version >= 7 {
+        format!(
+            "{} drafts too large to check",
+            a.repair.drafts_too_large_to_check
+        )
+    } else {
+        "drafts too large to check unmeasured".to_owned()
+    };
     format!(
-        "{name} [{} v{} model {} prompt {}] {} {} {} {}: {} records in {} channels, {} shown messages ({} unread), {} shown words, {} system messages excluded; {} unknown terms; grounded {}/{} candidates ({} reviewed, {} learned), reported-unknown-defined {}, dangling {} ({}), capped {}, ineligible {}, unmeasured {}, recurring {}/{} ({} missed the warm-up, {} reached it and still failed), sourced summary terms {}/{} in {} summary words, {} cited, {cited_unread}, {attempted}; draft check {} terms, {} repaired in {} records, {} unglossed, {} dangling, {} unattempted, {} parser-cut, {} logical repair calls; {references}; not measured: {}\n",
+        "{name} [{} v{} model {} prompt {}] {} {} {} {}: {} records in {} channels, {} shown messages ({} unread), {} shown words, {} system messages excluded; {} unknown terms; grounded {}/{} candidates ({} reviewed, {} learned), reported-unknown-defined {}, dangling {} ({}), capped {}, ineligible {}, unmeasured {}, recurring {}/{} ({} missed the warm-up, {} reached it and still failed), sourced summary terms {}/{} in {} summary words, {} cited, {cited_unread}, {attempted}; draft check {} terms, {} repaired in {} records, {} unglossed, {} dangling, {} unattempted, {} parser-cut, {too_large}, {} logical repair calls; {references}; not measured: {}\n",
         identity.extractor,
         identity.record_version,
         if identity.model.is_empty() {
@@ -2452,7 +2497,7 @@ mod tests {
             ..RepairCounts::default()
         };
         let r = record(&f);
-        assert_eq!(r.v, 6);
+        assert_eq!(r.v, 7);
         assert_eq!(r.summary_pass, "repaired");
         assert_eq!(r.denominators.candidates, draft.denominators.candidates);
         assert_eq!(r.views.grounded, draft.views.grounded);
@@ -2501,7 +2546,25 @@ mod tests {
         // that gap rather than filing a counted zero.
         let mut f = busy();
         f.summary = "The splice landed after the gate. ".repeat(400);
+        f.repair = RepairCounts {
+            drafts_too_large_to_check: 1,
+            ..RepairCounts::default()
+        };
         let r = record(&f);
+        assert_eq!(r.repair.drafts_too_large_to_check, 1);
+        assert_eq!(r.repair.checked, 0);
+        assert_eq!(
+            only_population(std::slice::from_ref(&r))
+                .repair
+                .drafts_too_large_to_check,
+            1,
+            "the aggregate carries the refused work rather than a quiet day"
+        );
+        assert!(
+            run_report(std::slice::from_ref(&r), 7, false, 86_400_000)
+                .contains("1 drafts too large to check"),
+            "the text report says it beside the parser-cut count"
+        );
         assert_eq!(r.denominators.summary_terms, 0);
         assert!(
             r.not_measured
@@ -2727,6 +2790,15 @@ mod tests {
         truncated.unknowns_source = "merge".into();
         truncated.period_messages_held = 500;
         truncated.period_words_held = 9_000;
+        // The busy merge's draft passed the repair bound, so its check
+        // holds no terms and the export has to say why (`#3464
+        // daily-repair-pass`). A fixture where every count here read
+        // zero would ship the display half unproved.
+        truncated.repair = RepairCounts {
+            drafts_too_large_to_check: 1,
+            unknown_terms_cut_by_parser: 2,
+            ..RepairCounts::default()
+        };
         let mut capped = fixture_day("2026-12-26", "channel-secret-beta");
         capped.unknowns_capped = true;
         capped.unknowns_listed = 90;
@@ -2920,6 +2992,12 @@ mod tests {
         assert_eq!(reported.denominators.summary_terms, 4);
         assert_eq!(reported.views.summary_terms_with_sourced_definition, 3);
         assert_eq!(reported.rates.citations_standing_of_attempted, Some(0.5));
+        assert_eq!(
+            current.populations[3].repair.drafts_too_large_to_check, 1,
+            "the truncated merge's draft was too large to check, and the export says so"
+        );
+        assert_eq!(current.populations[3].repair.checked, 0);
+        assert_eq!(export.schema, "understanding-export/v2");
         // The old series measured none of the counter-measures, and
         // absence doesn't become a zero on the way out.
         let old = &export.series[0].populations[0];
@@ -3004,7 +3082,7 @@ mod tests {
         held.reference_extractor = String::new();
         moved.push(("empty reference extractor", held));
         let mut held = base.clone();
-        held.v = 7;
+        held.v = 6;
         moved.push(("record shape", held));
         let mut held = base.clone();
         held.views.glossary_cap = 16;

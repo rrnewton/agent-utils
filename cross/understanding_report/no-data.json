@@ -1,5 +1,5 @@
 {
-  "schema": "understanding-export/v1",
+  "schema": "understanding-export/v2",
   "timezone": "America/New_York",
   "first_day": "2026-12-23",
   "last_day": "2026-12-29",

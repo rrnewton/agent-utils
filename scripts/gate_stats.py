@@ -1126,7 +1126,11 @@ def render_timing(report: dict[str, object]) -> str:
 # to prove the printed number is the exported one. Nothing below
 # sums, divides or groups: even a day's run count arrives counted.
 
-UNDERSTANDING_SCHEMA = "understanding-export/v1"
+# v2 carries the drafts too large to check (#3464 daily-repair-pass).
+# This formatter requires the key the way it requires every other
+# count, so a v1 export meets the regenerate message below rather
+# than a missing-key complaint or a zero where a budget refused work.
+UNDERSTANDING_SCHEMA = "understanding-export/v2"
 # Keys that would mean private deployment state reached a daily
 # page. Counts wear some of the same names (`candidates`, `terms`),
 # so those refuse only in the shape that names something.
@@ -1340,12 +1344,20 @@ def _u_population_lines(a: dict[str, object], identity: dict[str, object]) -> li
         f"of grounded ({_u_int(v, 'grounded_learned')} learned), "
         f"{_u_int(v, 'newly_learned')} newly learned and "
         f"{_u_int(v, 'learned_from_pending')} learned from pending replies.")
+    # Record shape 7 is where an oversized draft started counting
+    # itself. The key is still required, but an older series' zero is
+    # its silence and doesn't print as a measured quiet day.
+    too_large = _u_int(repair, "drafts_too_large_to_check")
+    too_large_text = (f"{too_large} drafts too large to check"
+                      if _u_int(identity, "record_version") >= 7
+                      else "drafts too large to check unmeasured")
     lines.append(
         f"- Draft check: {_u_int(repair, 'checked')} terms, "
         f"{_u_int(repair, 'repaired')} repaired in {_u_int(a, 'repaired_records')} runs, "
         f"{_u_int(repair, 'unglossed')} unglossed, {_u_int(repair, 'dangling')} dangling, "
         f"{_u_int(repair, 'unattempted')} unattempted, {_u_int(repair, 'ineligible')} "
         f"ineligible, {_u_int(repair, 'unknown_terms_cut_by_parser')} parser-cut, "
+        f"{too_large_text}, "
         f"{_u_int(repair, 'logical_model_calls')} logical repair calls.")
     if _u_str(identity, "reference_extractor"):
         x = _u_obj(a.get("references"), "references")

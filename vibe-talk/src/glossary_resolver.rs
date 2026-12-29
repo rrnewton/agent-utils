@@ -886,9 +886,27 @@ pub async fn snapshot(state: &AppState, channel_id: &str) -> DefinitionSnapshot 
 /// definition, which is exactly the mature-glossary cost a check over
 /// a draft shouldn't have.
 pub fn occurrences(text: &str, term: &str, case_sensitive: bool) -> usize {
+    occurrence_spans(text, term, case_sensitive).len()
+}
+
+/// Where `term` occurs in `text` as its own words, by the same rule
+/// [`occurrences`] counts (`#3464 daily-repair-pass`).
+///
+/// The repair check needs the places rather than the count, because a
+/// draft sentence can hold `row` in front of a case-sensitive `Row`,
+/// or `gate` in front of `merge gate`. Removing the first word that
+/// folds the same way then sets aside the wrong token, and overlapping
+/// targets set aside more than any of them covered. Overlapping
+/// spellings still each keep their span here, exactly as they each
+/// kept their count.
+pub fn occurrence_spans(
+    text: &str,
+    term: &str,
+    case_sensitive: bool,
+) -> Vec<std::ops::Range<usize>> {
     let term = term.trim();
     if term.is_empty() {
-        return 0;
+        return Vec::new();
     }
     let needle: Vec<char> = if case_sensitive {
         term.chars().collect()
@@ -898,7 +916,7 @@ pub fn occurrences(text: &str, term: &str, case_sensitive: bool) -> usize {
     let guard_before = needle.first().is_some_and(|c| c.is_alphanumeric());
     let guard_after = needle.last().is_some_and(|c| c.is_alphanumeric());
     let joins = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
-    let mut count = 0;
+    let mut spans = Vec::new();
     let mut before: Option<char> = None;
     for (at, first) in text.char_indices() {
         // One match attempt per character, so overlapping spellings
@@ -940,12 +958,12 @@ pub fn occurrences(text: &str, term: &str, case_sensitive: bool) -> usize {
                 && wanted.as_slice().is_empty()
                 && (!guard_after || text[end..].chars().next().is_none_or(|c| !joins(c)))
             {
-                count += 1;
+                spans.push(at..end);
             }
         }
         before = Some(first);
     }
-    count
+    spans
 }
 
 /// One candidate the pure extractor found.
@@ -5969,5 +5987,25 @@ mod tests {
         );
         assert_eq!(occurrences("", "gate", false), 0);
         assert_eq!(occurrences("gate", "  ", false), 0);
+        // The places beside the count (`#3464 daily-repair-pass`): a
+        // case-sensitive term names only its own spelling, and a
+        // longer term's span covers the shorter one inside it.
+        let text = "a row, the Row, the merge gate";
+        for (term, case_sensitive, span) in [
+            ("Row", true, 11..14),
+            ("merge gate", false, 20..30),
+            ("gate", false, 26..30),
+        ] {
+            let spans = occurrence_spans(text, term, case_sensitive);
+            assert_eq!(spans.len(), 1, "{term}: {spans:?}");
+            assert_eq!(
+                spans[0], span,
+                "{term}: overlapping spellings each keep their span"
+            );
+        }
+        assert_eq!(
+            occurrence_spans("Gate, gate", "gate", false).len(),
+            occurrences("Gate, gate", "gate", false)
+        );
     }
 }

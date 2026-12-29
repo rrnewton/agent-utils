@@ -53,7 +53,7 @@ if TYPE_CHECKING:
 
 CHANNEL = "100000000000000303"
 DAY = 24 * 60 * 60_000
-EXTRACTOR = "shown-glossary-terms-plus-reported-unknowns/v9"
+EXTRACTOR = "shown-glossary-terms-plus-reported-unknowns/v10"
 
 Json = dict[str, object]
 
@@ -65,7 +65,7 @@ def record(now: int, *, channel: str = CHANNEL, end: int, outcome: str = "summar
     terms = candidates or []
     summarised = outcome == "summarised"
     return {
-        "v": 6, "extractor": EXTRACTOR, "channel": channel,
+        "v": 7, "extractor": EXTRACTOR, "channel": channel,
         "period": [end - DAY, end], "outcome": outcome,
         "model": "small" if summarised else "",
         "prompt_fingerprint": 111 if summarised else 0, "warmup_fingerprint": 7,

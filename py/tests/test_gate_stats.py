@@ -372,6 +372,7 @@ def test_the_understanding_section_matches_the_shared_fixture() -> None:
     assert "1 missed the warm-up and 1 reached it and still failed" in text
     assert "cited shown unread 1/3 (33.3%)" in text
     assert "citations 2/4 (50.0%) standing" in text
+    assert "1 drafts too large to check" in text  # the truncated merge's (#3464)
     for private in ("channel-secret", "splice", "quiesce", "example.com"):
         assert private not in text
     empty = gate_stats.load_understanding(FIXTURES / "no-data.json", "2026-12-29")
@@ -432,7 +433,7 @@ def test_the_daily_and_range_pages_carry_the_section(tmp_path: Path) -> None:
         capture_output=True, text=True)
     assert structured.returncode == 0, structured.stderr
     assert json.loads(structured.stdout)["understanding"]["schema"] == \
-        "understanding-export/v1"
+        "understanding-export/v2"
     ranged = subprocess.run(
         [sys.executable, str(SCRIPT), "--range", "2026-12-29", "2026-12-29",
          "--ledger", str(led), "--journals", str(tmp_path / "journals"),

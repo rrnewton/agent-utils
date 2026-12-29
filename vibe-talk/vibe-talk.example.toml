@@ -728,9 +728,13 @@ enabled = true
 # definition the warm-up didn't keep can gloss a term the draft used bare. That call
 # carries the draft and a bounded packet of definitions, never the messages again, and
 # the server checks the rewrite sentence by sentence -- sections, ordered citations,
-# every sentence without a target copied exactly, and each target glossed with its
-# definition's substance or dropped -- before it replaces the draft. Undefined terms
-# get marked dangling rather than a call, since the model has nothing true to add.
+# every sentence without a target copied exactly, the draft's words and citations kept
+# in their order inside a changed sentence with no negation or number its definitions
+# don't carry, and each target glossed with its definition's substance or replaced by
+# plain words where the reader first meets it -- before it replaces the draft. A draft
+# too large to check is counted as one, since a check that never ran holds no terms of
+# its own. Undefined terms get marked dangling rather than a call, since the model has
+# nothing true to add.
 # Each run also appends one understanding record, quiet_unproven included
 # (#3447) to <state>/understanding/records.jsonl (0700 directory, 0600 file, kept whole):
 # the unknown-term count with the messages and words it came from, plus grounded, dangling

@@ -1,5 +1,5 @@
 {
-  "schema": "understanding-export/v1",
+  "schema": "understanding-export/v2",
   "timezone": "America/New_York",
   "first_day": "2026-12-23",
   "last_day": "2026-12-29",
@@ -53,6 +53,7 @@
                 "unattempted": 0,
                 "ineligible": 0,
                 "unknown_terms_cut_by_parser": 0,
+                "drafts_too_large_to_check": 0,
                 "logical_model_calls": 0
               },
               "references": {
@@ -150,8 +151,8 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
-            "record_version": 6,
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+            "record_version": 7,
             "model": "model-a",
             "prompt_fingerprint": 111,
             "reference_extractor": "shown-reference-shapes/v2",
@@ -183,6 +184,7 @@
                 "unattempted": 0,
                 "ineligible": 0,
                 "unknown_terms_cut_by_parser": 0,
+                "drafts_too_large_to_check": 0,
                 "logical_model_calls": 0
               },
               "references": {
@@ -282,8 +284,8 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
-            "record_version": 6,
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+            "record_version": 7,
             "model": "model-a",
             "prompt_fingerprint": 111,
             "reference_extractor": "shown-reference-shapes/v2",
@@ -315,6 +317,7 @@
                 "unattempted": 0,
                 "ineligible": 0,
                 "unknown_terms_cut_by_parser": 0,
+                "drafts_too_large_to_check": 0,
                 "logical_model_calls": 0
               },
               "references": {
@@ -425,7 +428,8 @@
                 "dangling": 0,
                 "unattempted": 0,
                 "ineligible": 0,
-                "unknown_terms_cut_by_parser": 0,
+                "unknown_terms_cut_by_parser": 2,
+                "drafts_too_large_to_check": 1,
                 "logical_model_calls": 0
               },
               "references": {
@@ -525,8 +529,8 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
-            "record_version": 6,
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+            "record_version": 7,
             "model": "",
             "prompt_fingerprint": 0,
             "reference_extractor": "shown-reference-shapes/v2",
@@ -558,6 +562,7 @@
                 "unattempted": 0,
                 "ineligible": 0,
                 "unknown_terms_cut_by_parser": 0,
+                "drafts_too_large_to_check": 0,
                 "logical_model_calls": 0
               },
               "references": {
@@ -648,8 +653,8 @@
         },
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
-            "record_version": 6,
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+            "record_version": 7,
             "model": "model-a",
             "prompt_fingerprint": 111,
             "reference_extractor": "shown-reference-shapes/v2",
@@ -681,6 +686,7 @@
                 "unattempted": 0,
                 "ineligible": 0,
                 "unknown_terms_cut_by_parser": 0,
+                "drafts_too_large_to_check": 0,
                 "logical_model_calls": 0
               },
               "references": {
@@ -779,8 +785,8 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
-            "record_version": 6,
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+            "record_version": 7,
             "model": "model-b",
             "prompt_fingerprint": 111,
             "reference_extractor": "shown-reference-shapes/v2",
@@ -812,6 +818,7 @@
                 "unattempted": 0,
                 "ineligible": 0,
                 "unknown_terms_cut_by_parser": 0,
+                "drafts_too_large_to_check": 0,
                 "logical_model_calls": 0
               },
               "references": {
@@ -911,8 +918,8 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
-            "record_version": 6,
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+            "record_version": 7,
             "model": "",
             "prompt_fingerprint": 0,
             "reference_extractor": "shown-reference-shapes/v2",
@@ -944,6 +951,7 @@
                 "unattempted": 0,
                 "ineligible": 0,
                 "unknown_terms_cut_by_parser": 0,
+                "drafts_too_large_to_check": 0,
                 "logical_model_calls": 0
               },
               "references": {
@@ -1034,8 +1042,8 @@
         },
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
-            "record_version": 6,
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+            "record_version": 7,
             "model": "model-b",
             "prompt_fingerprint": 111,
             "reference_extractor": "shown-reference-shapes/v2",
@@ -1067,6 +1075,7 @@
                 "unattempted": 0,
                 "ineligible": 0,
                 "unknown_terms_cut_by_parser": 0,
+                "drafts_too_large_to_check": 0,
                 "logical_model_calls": 0
               },
               "references": {
@@ -1196,6 +1205,7 @@
             "unattempted": 0,
             "ineligible": 0,
             "unknown_terms_cut_by_parser": 0,
+            "drafts_too_large_to_check": 0,
             "logical_model_calls": 0
           },
           "references": {
@@ -1286,8 +1296,8 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
-        "record_version": 6,
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+        "record_version": 7,
         "model": "model-a",
         "prompt_fingerprint": 111,
         "reference_extractor": "shown-reference-shapes/v2",
@@ -1319,6 +1329,7 @@
             "unattempted": 0,
             "ineligible": 0,
             "unknown_terms_cut_by_parser": 0,
+            "drafts_too_large_to_check": 0,
             "logical_model_calls": 0
           },
           "references": {
@@ -1429,6 +1440,7 @@
             "unattempted": 0,
             "ineligible": 0,
             "unknown_terms_cut_by_parser": 0,
+            "drafts_too_large_to_check": 0,
             "logical_model_calls": 0
           },
           "references": {
@@ -1540,6 +1552,7 @@
             "unattempted": 0,
             "ineligible": 0,
             "unknown_terms_cut_by_parser": 0,
+            "drafts_too_large_to_check": 0,
             "logical_model_calls": 0
           },
           "references": {
@@ -1648,7 +1661,8 @@
             "dangling": 0,
             "unattempted": 0,
             "ineligible": 0,
-            "unknown_terms_cut_by_parser": 0,
+            "unknown_terms_cut_by_parser": 2,
+            "drafts_too_large_to_check": 1,
             "logical_model_calls": 0
           },
           "references": {
@@ -1741,8 +1755,8 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
-        "record_version": 6,
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+        "record_version": 7,
         "model": "",
         "prompt_fingerprint": 0,
         "reference_extractor": "shown-reference-shapes/v2",
@@ -1774,6 +1788,7 @@
             "unattempted": 0,
             "ineligible": 0,
             "unknown_terms_cut_by_parser": 0,
+            "drafts_too_large_to_check": 0,
             "logical_model_calls": 0
           },
           "references": {
@@ -1882,6 +1897,7 @@
             "unattempted": 0,
             "ineligible": 0,
             "unknown_terms_cut_by_parser": 0,
+            "drafts_too_large_to_check": 0,
             "logical_model_calls": 0
           },
           "references": {
@@ -1972,8 +1988,8 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
-        "record_version": 6,
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+        "record_version": 7,
         "model": "model-b",
         "prompt_fingerprint": 111,
         "reference_extractor": "shown-reference-shapes/v2",
@@ -2005,6 +2021,7 @@
             "unattempted": 0,
             "ineligible": 0,
             "unknown_terms_cut_by_parser": 0,
+            "drafts_too_large_to_check": 0,
             "logical_model_calls": 0
           },
           "references": {

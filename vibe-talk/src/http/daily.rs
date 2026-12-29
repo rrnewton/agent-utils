@@ -1219,8 +1219,11 @@ fn mark_targets(
 /// that judgement, and it's the server's check rather than the
 /// prompt's promise: length first, sections and each section's
 /// ordered citations, then a sentence-scoped diff that lets only a
-/// target's sentences change and wants each target glossed with its
-/// definition's substance or dropped. An invented or owner citation
+/// target's sentences change, keeps the draft's words and citations
+/// in their order inside one with no negation or number its definitions
+/// don't carry, and wants each target glossed with its definition's
+/// substance or replaced by plain words where the reader first met it.
+/// An invented or owner citation
 /// the draft's packet dropped isn't shown to the repair at all, so the
 /// cleaned draft is what both sides compare. A failure, a rejection
 /// or an unchanged answer leaves the draft standing, its targets

@@ -2459,7 +2459,7 @@ fn samples() -> Value {
                     truncated: true,
                     measurement: "reported".into(),
                     unknowns_source: "merge".into(),
-                    extractor: "shown-glossary-terms-plus-reported-unknowns/v9".into(),
+                    extractor: vibe_talk::understanding::EXTRACTOR.into(),
                     model: "small".into(),
                     shown_messages: 400,
                     unknown_terms: 2,

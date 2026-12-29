@@ -11,12 +11,14 @@ These files are the boundary between them:
 
 - `export.json` is one deterministic week. It holds a day no run
   ended on, a quiet-unproven and an empty day, a busy truncated
-  merge, a capped and an unreported day, a recurring term that
-  missed the warm-up beside one that reached it and still failed,
-  citations that don't all stand, and both an extractor and a model
-  change. The Rust test builds the records and compares the export
-  whole; channel ids, term names and message text mustn't appear in
-  it.
+  merge whose draft was too large to check, a capped and an
+  unreported day, a recurring term that missed the warm-up beside one
+  that reached it and still failed, citations that don't all stand,
+  and both an extractor and a model change. The old series keeps its
+  own extractor, record shape and reference shapes, and the count it
+  never measured reads unmeasured rather than as a zero. The Rust
+  test builds the records and compares the export whole; channel ids,
+  term names and message text mustn't appear in it.
 - `no-data.json` is the same window with nothing in it, which isn't
   a week of zeros.
 - `section.md` is exactly what the Python formatter draws from

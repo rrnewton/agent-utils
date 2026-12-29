@@ -1382,7 +1382,7 @@ async fn asking_off_still_posts_nothing_and_says_why() {
         learning.unasked,
         vec![vibe_talk::glossary_calibration::UnattemptedTerm {
             term: "Moonbase".to_owned(),
-            key: String::new(),
+            key: "moonbase".to_owned(),
             reason: vibe_talk::glossary_calibration::UnattemptedReason::AskingDisabled,
         }]
     );
@@ -1426,7 +1426,7 @@ async fn a_bridge_without_the_sender_class_gets_no_request() {
         learning.unasked,
         vec![vibe_talk::glossary_calibration::UnattemptedTerm {
             term: "Moonbase".to_owned(),
-            key: String::new(),
+            key: "moonbase".to_owned(),
             reason: vibe_talk::glossary_calibration::UnattemptedReason::SenderClassNotConfigured,
         }]
     );
@@ -5336,10 +5336,13 @@ async fn standing_summary(
         .expect("a summary stands")
 }
 
-/// `#3464 daily-repair-pass`: the cold review's handler probe, and the
-/// section shape beside it. A rewrite that adds "today", leaves
+/// `#3464 daily-repair-pass`: both reviews' handler probes, and the
+/// section shape beside them. A rewrite that adds "today", leaves
 /// quiesce bare and swaps the citations used to file as repaired and
-/// clear the reader's unknown term.
+/// clear the reader's unknown term, and the sentence check that
+/// closed that still let a rewrite gloss quiesce honestly while
+/// flipping the claim around it. Each case below filed as repaired
+/// under the check it was written against.
 #[tokio::test]
 async fn a_trivial_or_malformed_rewrite_leaves_the_draft_standing_through_the_handler() {
     use axum::body::Body;
@@ -5375,6 +5378,31 @@ async fn a_trivial_or_malformed_rewrite_leaves_the_draft_standing_through_the_ha
             "an extra section",
             format!("{GLOSSED_QUIESCE}\n\n## Notes\n\nNothing else happened."),
             "sections",
+        ),
+        // The delta review's four, each behind an honest gloss except
+        // the deletion, which needed nothing behind it at all.
+        (
+            "a negation the definitions don't carry",
+            GLOSSED_QUIESCE.replace("Bookmarks survive", "Bookmarks do not survive"),
+            "claim_changed",
+        ),
+        (
+            "the claim's verb traded for its opposite",
+            GLOSSED_QUIESCE.replace("Bookmarks survive", "Bookmarks vanish"),
+            "claim_changed",
+        ),
+        (
+            "the term deleted into a broken sentence",
+            GLOSSED_QUIESCE.replace(
+                "after quiesce — waiting until the cache writer has filed everything it was handed",
+                "after",
+            ),
+            "target_unglossed",
+        ),
+        (
+            "a number nobody gave it",
+            GLOSSED_QUIESCE.replace("Bookmarks survive", "999 Bookmarks survive"),
+            "claim_changed",
         ),
     ];
     for (why, rewrite, reason) in cases {
@@ -5419,6 +5447,13 @@ async fn a_trivial_or_malformed_rewrite_leaves_the_draft_standing_through_the_ha
             "{why}: both sections stand in {text}"
         );
         assert!(!text.contains("today"), "{why}: {text}");
+        assert!(
+            text.contains("Bookmarks survive a reload after quiesce"),
+            "{why}: the draft's own claim stands in {text}"
+        );
+        for flipped in ["do not survive", "vanish", "999"] {
+            assert!(!text.contains(flipped), "{why}: {flipped} in {text}");
+        }
         assert_eq!(
             body["current_summary"]["unknown_terms"],
             serde_json::json!(["quiesce"]),
@@ -5663,7 +5698,11 @@ async fn a_discarded_chunk_doesnt_rank_the_warmup_or_hide_it_from_the_merge() {
 
 /// `#3464 daily-repair-pass`: length answers before the glossary does.
 /// An oversized draft spends no summary-only lookup, and the terms the
-/// parser cut past its cap stand in the repair record as a count.
+/// parser cut past its cap stand in the repair record as a count. The
+/// draft sits in the band the delta review named — past the repair
+/// bound and under the metric's own — because that's where the metric
+/// still measured its summary terms, named nothing unmeasured, and
+/// let the refused check read as a quiet day.
 #[tokio::test]
 async fn an_oversized_draft_skips_the_check_and_names_what_the_parser_cut() {
     use vibe_talk::glossary_calibration::RepairOutcome;
@@ -5715,7 +5754,7 @@ async fn an_oversized_draft_skips_the_check_and_names_what_the_parser_cut() {
         format!(
             "## Product changes\n\n{}\n\n## Ops and infrastructure\n\nThe cache behaved.\n\n\
              ## Terms I didn't understand\n{unknowns}",
-            "Moonbase ran cleanly and search finds a bookmarked passage. ".repeat(160)
+            "Moonbase ran cleanly and search finds a bookmarked passage. ".repeat(115)
         ),
         "{\"term\": null}".to_owned(),
         "{\"term\": null}".to_owned(),
@@ -5746,6 +5785,23 @@ async fn an_oversized_draft_skips_the_check_and_names_what_the_parser_cut() {
     let records = vibe_talk::understanding::read_records(dir.path());
     assert_eq!(records[0].repair.unknown_terms_cut_by_parser, 5);
     assert_eq!(records[0].repair.checked, 0);
+    assert_eq!(records[0].repair.unattempted, 0);
+    assert_eq!(
+        records[0].repair.drafts_too_large_to_check, 1,
+        "the budget refused work, and the record says so rather than reading quiet"
+    );
+    assert_eq!(
+        records[0].denominators.summary_terms, 1,
+        "the metric still measured the standing summary in this band"
+    );
+    assert!(
+        !records[0]
+            .not_measured
+            .iter()
+            .any(|held| held == "summary_terms_past_the_repair_bound"),
+        "{:?}",
+        records[0].not_measured
+    );
 }
 
 /// `#3464 daily-repair-pass`: a term only the draft's own check found

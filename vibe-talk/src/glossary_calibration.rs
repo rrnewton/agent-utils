@@ -42,7 +42,8 @@ use serde::{Deserialize, Serialize};
 use crate::auth::Scope;
 use crate::glossary_dynamic::normalize;
 use crate::glossary_resolver::{
-    closure, occurrences, Definition, Origin, ResolveError, Spend, Status, TermKey,
+    closure, occurrence_spans, occurrences, Definition, Origin, ResolveError, Spend, Status,
+    TermKey,
 };
 use crate::model::{ChannelInfo, Message};
 use crate::state::AppState;
@@ -248,7 +249,10 @@ pub enum UnattemptedReason {
     /// definition packet, closure included (`#3464 daily-repair-pass`).
     RepairBound,
     /// The draft itself was too large to send back for one repair,
-    /// so the check filed what it found and spent no call (`#3464 daily-repair-pass`).
+    /// so the check stopped at its bound and spent no call (`#3464
+    /// daily-repair-pass`). The understanding record counts the draft
+    /// itself, since a check that never ran holds no terms to call
+    /// unattempted.
     SummaryTooLarge,
     /// `daily_glossary_terms` is zero, which skips the glossary cycle
     /// and its repair call along with it (`#3464 daily-repair-pass`).
@@ -457,9 +461,12 @@ pub enum SummaryTermStatus {
     /// nobody received.
     Unglossed,
     /// The one repair call carried a grounded definition the warm-up
-    /// hadn't kept, and the rewrite glossed the term's first standing
-    /// use with that definition's substance or dropped the term,
-    /// inside the sentences that used it and nowhere else.
+    /// hadn't kept, and the rewrite glossed the sentence the reader
+    /// first met the term in with that definition's substance, or
+    /// replaced the term there with plain words from the definition.
+    /// Every changed sentence kept the draft's words and citations in
+    /// their order beside that, inside the sentences that used a
+    /// target and nowhere else.
     Repaired,
     /// No grounded definition stands, for the reason beside it. A
     /// repair call can't invent one, so this is a mark and not a spend.
@@ -566,12 +573,18 @@ pub struct RepairReceipt {
 
 impl RepairReceipt {
     /// This receipt as the understanding record counts it, terms left
-    /// behind where they belong.
+    /// behind where they belong. The oversized draft comes from the
+    /// outcome and reason this receipt already records, since a
+    /// second field beside them could only disagree with them.
     #[must_use]
     pub fn counts(&self) -> crate::understanding::RepairCounts {
         let mut counts = crate::understanding::RepairCounts {
             checked: self.terms.len(),
             unknown_terms_cut_by_parser: self.unknown_terms_cut_by_parser,
+            drafts_too_large_to_check: usize::from(
+                self.outcome == RepairOutcome::Skipped
+                    && self.reason.as_deref() == Some(UnattemptedReason::SummaryTooLarge.as_str()),
+            ),
             logical_model_calls: self.logical_model_calls,
             ..crate::understanding::RepairCounts::default()
         };
@@ -2625,15 +2638,28 @@ pub struct Learning {
 /// One term cheap evidence didn't ground, with what the resolver held
 /// for it. The request loop needs all of it: a bare name would ask the
 /// agent to start from nothing, which is the work Discuss already did.
+///
+/// The checked key rides this far and into the unasked receipts, so
+/// the receipt names the term learning judged rather than a name a
+/// later reader would normalize again (`#3464 daily-repair-pass`).
+/// It goes no further in this pass, and claiming otherwise would be
+/// the dishonest half: standing requests, attempt history and the
+/// wire envelope all outlive the run, so the asking dedupe still goes
+/// by normalized name and a wrong-case `row` can still be suppressed
+/// by `Row`'s standing request or attempts. That can only suppress or
+/// duplicate a definition request, never clear an unknown, and
+/// closing it is a persisted-state change in the request loop rather
+/// than a repair-validator delta.
 struct Unresolved {
     term: String,
+    key: TermKey,
     reason: crate::definition_requests::DanglingReason,
     evidence: Vec<crate::glossary_resolver::EvidenceRef>,
     dependencies: Vec<crate::definition_requests::DependencyTried>,
 }
 
 fn unresolved_of(
-    term: String,
+    held: KeyedTerm,
     reason: crate::definition_requests::DanglingReason,
     answer: &crate::glossary_resolver::SeedOutcome,
     nodes: &BTreeMap<TermKey, crate::glossary_resolver::Node>,
@@ -2642,6 +2668,7 @@ fn unresolved_of(
     // Edges only where the node is this term. A prefix hit's node
     // belongs to the shorter name, and its dependencies aren't the
     // reported term's.
+    let KeyedTerm { key, term } = held;
     let dependencies = if answer.key == normalize(&term) {
         // Reviewed files, learned rows and answer-named names all
         // reach a node without cleaning, so the wire rule applies
@@ -2671,6 +2698,7 @@ fn unresolved_of(
     };
     Unresolved {
         term,
+        key,
         reason,
         evidence: answer.evidence.clone(),
         dependencies,
@@ -2961,7 +2989,7 @@ pub async fn learn_after_summary(
         if let Some(error) = answer.error.take() {
             outcomes.push((term.clone(), TermOutcome::LookupError));
             unresolved.push(unresolved_of(
-                term.term.clone(),
+                term.clone(),
                 crate::definition_requests::DanglingReason::LookupError,
                 &answer,
                 &nodes,
@@ -2991,7 +3019,7 @@ pub async fn learn_after_summary(
                     nodes.get(&answer.key).map(|node| node.status)
                 {
                     unresolved.push(unresolved_of(
-                        term.term.clone(),
+                        term.clone(),
                         why.into(),
                         &answer,
                         &nodes,
@@ -3013,7 +3041,7 @@ pub async fn learn_after_summary(
         } else if answer.state == SeedState::Found {
             outcomes.push((term.clone(), TermOutcome::FoundPrefix));
             unresolved.push(unresolved_of(
-                term.term.clone(),
+                term.clone(),
                 crate::definition_requests::DanglingReason::NoDefinition,
                 &answer,
                 &nodes,
@@ -3040,13 +3068,7 @@ pub async fn learn_after_summary(
                 Some(crate::glossary_resolver::Status::Dangling(why)) => why.into(),
                 _ => crate::definition_requests::DanglingReason::NoDefinition,
             };
-            unresolved.push(unresolved_of(
-                term.term.clone(),
-                reason,
-                &answer,
-                &nodes,
-                &edges,
-            ));
+            unresolved.push(unresolved_of(term.clone(), reason, &answer, &nodes, &edges));
         }
     }
     receipt.outcomes = outcomes
@@ -3075,8 +3097,14 @@ pub async fn learn_after_summary(
                 "the coding agent wasn't asked, because this channel isn't writable".to_owned(),
             );
         }
-        let terms: Vec<String> = unresolved.iter().map(|held| held.term.clone()).collect();
-        receipt.unasked = unattempted(&terms, reason);
+        receipt.unasked = unresolved
+            .iter()
+            .map(|held| UnattemptedTerm {
+                term: held.term.clone(),
+                key: held.key.clone(),
+                reason,
+            })
+            .collect();
         return Learning {
             receipt,
             definitions,
@@ -3380,9 +3408,11 @@ fn folded_word(word: &str) -> String {
     held
 }
 
-/// The words `text` says something with, citations and grammar aside,
-/// in the order and number it says them.
-fn content_words(text: &str) -> Vec<String> {
+/// Whether a folded word is grammar rather than anything a claim
+/// says. Grammar insertions stay free under the repair check, which
+/// is a named limit rather than an oversight: `may survive` weakens
+/// a claim the check accepts, because modals aren't content here.
+fn is_grammar(folded: &str) -> bool {
     const GRAMMAR: &[&str] = &[
         "a", "an", "and", "are", "as", "at", "be", "been", "by", "can", "could", "d", "did", "do",
         "does", "each", "for", "from", "had", "has", "have", "in", "into", "is", "it", "its", "ll",
@@ -3390,23 +3420,92 @@ fn content_words(text: &str) -> Vec<String> {
         "that", "the", "then", "to", "until", "ve", "was", "were", "what", "when", "where",
         "which", "while", "who", "will", "with", "would",
     ];
-    let mut bare = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("[m:") {
-        bare.push_str(&rest[..at]);
-        match rest[at..].find(']') {
-            Some(end) if !rest[at..at + end].contains('\n') => rest = &rest[at + end + 1..],
-            _ => {
-                bare.push_str("[m:");
-                rest = &rest[at + 3..];
+    GRAMMAR.contains(&folded)
+}
+
+/// One alphanumeric run where it stands, in both spellings the check
+/// asks about. The folded form carries a claim's wording, while the
+/// raw lowercase form carries its negations and numbers, since
+/// `nothing` folds to `noth` and `can't` isn't a content word at all.
+struct ScannedWord {
+    span: std::ops::Range<usize>,
+    raw: String,
+    folded: String,
+    /// A `can` with `'t` or `’t` right behind it, which the word
+    /// split would otherwise lose as grammar `can` beside grammar `t`.
+    cant: bool,
+}
+
+/// A word or a citation, in the order the text carries them.
+enum ScannedToken {
+    Word(ScannedWord),
+    Citation(String),
+}
+
+/// Scan `text` once: the citation spans
+/// [`crate::catchup::citation_spans`] accepts, and the alphanumeric
+/// runs in the gaps between them (`#3464 daily-repair-pass`).
+///
+/// Three scans disagreed before this one existed. The word scan
+/// stripped anything from `[m:` to the next `]` on the line, so a
+/// malformed `[m: [not]` vanished whole although the citation grammar
+/// had never accepted it, and term matching knew places the word scan
+/// couldn't see. Everything the repair check judges now comes from
+/// here, substance and foreign words included, so brackets nobody
+/// accepted can't hide a word from one half of the check while the
+/// other half counts it.
+fn scan_tokens(text: &str) -> Vec<ScannedToken> {
+    let mut tokens = Vec::new();
+    let mut at = 0;
+    let words = |tokens: &mut Vec<ScannedToken>, from: usize, until: usize| {
+        let mut start: Option<usize> = None;
+        for (offset, held) in text[from..until].char_indices() {
+            let at = from + offset;
+            if held.is_alphanumeric() {
+                start.get_or_insert(at);
+            } else if let Some(begin) = start.take() {
+                tokens.push(ScannedToken::Word(scanned_word(text, begin..at)));
             }
         }
+        if let Some(begin) = start {
+            tokens.push(ScannedToken::Word(scanned_word(text, begin..until)));
+        }
+    };
+    for (span, id) in crate::catchup::citation_spans(text) {
+        words(&mut tokens, at, span.start);
+        at = span.end;
+        tokens.push(ScannedToken::Citation(id.0));
     }
-    bare.push_str(rest);
-    bare.split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(folded_word)
-        .filter(|word| !GRAMMAR.contains(&word.as_str()))
+    words(&mut tokens, at, text.len());
+    tokens
+}
+
+fn scanned_word(text: &str, span: std::ops::Range<usize>) -> ScannedWord {
+    let word = &text[span.clone()];
+    let raw = word.to_lowercase();
+    let cant = raw == "can" && {
+        let mut rest = text[span.end..].chars();
+        matches!(rest.next(), Some('\'' | '’'))
+            && rest.next().is_some_and(|c| c.eq_ignore_ascii_case(&'t'))
+            && rest.next().is_none_or(|c| !c.is_alphanumeric())
+    };
+    ScannedWord {
+        span,
+        raw,
+        folded: folded_word(word),
+        cant,
+    }
+}
+
+/// The words `text` says something with, citations and grammar aside,
+/// in the order and number it says them.
+fn content_words(text: &str) -> Vec<String> {
+    scan_tokens(text)
+        .into_iter()
+        .filter_map(|token| match token {
+            ScannedToken::Word(word) if !is_grammar(&word.folded) => Some(word.folded),
+            _ => None,
+        })
         .collect()
 }
 
@@ -3749,54 +3848,251 @@ fn word_counts(words: &[String]) -> BTreeMap<&str, usize> {
     counts
 }
 
-/// Whether a changed sentence still makes the draft's claim. The
-/// target terms themselves may go, since replacing one with plain
-/// words is the repair working, and a little grammar around the gloss
-/// may move. Numbers and negations may not: a sentence that keeps
-/// three quarters of its words while losing its `not` says the
-/// opposite of what the draft said.
+/// One token of a claim: a content word in its folded form, or a
+/// citation under its own id.
+#[derive(PartialEq, Eq)]
+enum ClaimToken {
+    Word(String),
+    Citation(String),
+}
+
+/// Where the standing targets occur in `text`, every spelling and
+/// every overlap of them.
+fn target_spans(text: &str, targets: &[&Definition]) -> Vec<std::ops::Range<usize>> {
+    targets
+        .iter()
+        .flat_map(|definition| occurrence_spans(text, &definition.term, definition.case_sensitive))
+        .collect()
+}
+
+fn intersects(span: &std::ops::Range<usize>, held: &[std::ops::Range<usize>]) -> bool {
+    held.iter()
+        .any(|other| span.start < other.end && other.start < span.end)
+}
+
+/// A sentence's content words and citations interleaved in textual
+/// order, with words a target span covers set aside. Citations never
+/// go, since a target matching inside a citation id shouldn't erase
+/// the citation it matched in.
+fn claim_tokens(text: &str, excluded: &[std::ops::Range<usize>]) -> Vec<ClaimToken> {
+    scan_tokens(text)
+        .into_iter()
+        .filter_map(|token| match token {
+            ScannedToken::Citation(id) => Some(ClaimToken::Citation(id)),
+            ScannedToken::Word(word)
+                if !is_grammar(&word.folded) && !intersects(&word.span, excluded) =>
+            {
+                Some(ClaimToken::Word(word.folded))
+            }
+            ScannedToken::Word(_) => None,
+        })
+        .collect()
+}
+
+/// Whether a changed sentence still makes the draft's claim (`#3464
+/// daily-repair-pass`).
+///
+/// The old sentence's content words and citations, targets aside,
+/// have to stand in the new sentence in their old order. That's the
+/// whole rule, and it's shaped like the work: a gloss is an insertion,
+/// and a plain-words replacement removes only the target, so neither
+/// needs a word of the claim to move or go. Counting retained words
+/// at three quarters was the earlier idea, and the delta review filed
+/// what it let through — `survive` traded for `vanish` in a short
+/// sentence, two claims trading places around citations that never
+/// moved, and a subject and object swapped, all as repaired. Order
+/// with the citations interleaved catches each of those, and repeated
+/// words and duplicate citations come free, since the draft's second
+/// `cache` needs a second `cache` in its place.
+///
+/// Target spans decide what goes aside, never word removal. A
+/// sentence holding `row` in front of a case-sensitive `Row` used to
+/// lose the lowercase token, `gate` in front of `merge gate` lost the
+/// wrong `gate`, and overlapping targets removed more between them
+/// than any of them covered. The new sentence keeps all of its
+/// tokens, since a target that stands is just an insertion as far as
+/// this check cares, and an old sentence that held only a target — a
+/// heading, in practice — passes here and leaves the verdict to the
+/// gloss check.
+///
+/// Honest shapes fail, and the prompt prices them in advance by
+/// promising the claim's wording stays. A verb that conjugates
+/// irregularly around a replacement (`held` and `holds` don't fold
+/// together), a number reformatted (`6,000` to `6000`) and any
+/// reordering for readability all leave the draft standing.
 fn claim_kept(old: &str, new: &str, targets: &[&Definition]) -> bool {
+    let wanted = claim_tokens(old, &target_spans(old, targets));
+    let mut held = claim_tokens(new, &[]).into_iter();
+    // Earliest matching decides whether a subsequence stands. Nothing
+    // downstream needs a truer alignment, so this doesn't try to
+    // recover one where a gloss word coincides with a draft word.
+    wanted
+        .iter()
+        .all(|token| held.by_ref().any(|standing| &standing == token))
+}
+
+/// What a word counts as where negations and numbers answer, where it
+/// counts as either.
+///
+/// Negations share one key, so the comparison reads counts alone: a
+/// definition saying `doesn't file` has to permit a gloss saying
+/// `does not file`. A spelled cardinal canonicalizes to digits for
+/// the mirror reason, while a word carrying a numeric character keys
+/// by its own lowercase form, so `3a` and `999` aren't each other.
+/// `one`, `first` and `second` stay out. They're pronouns and
+/// ordinals as often as quantities, and refusing them would cost
+/// honest glosses for very little.
+fn load_bearing_key(word: &ScannedWord) -> Option<String> {
     const NEGATIONS: &[&str] = &[
-        "aren", "cannot", "couldn", "didn", "doesn", "don", "hadn", "hasn", "isn", "neither",
-        "never", "no", "none", "nor", "not", "shouldn", "wasn", "weren", "without", "won",
-        "wouldn",
+        "ain", "aint", "aren", "arent", "cannot", "cant", "couldn", "couldnt", "didn", "didnt",
+        "doesn", "doesnt", "don", "dont", "hadn", "hadnt", "hasn", "hasnt", "haven", "havent",
+        "isn", "isnt", "mightn", "mightnt", "mustn", "mustnt", "needn", "neednt", "neither",
+        "never", "no", "nobody", "non", "none", "nor", "not", "nothing", "nowhere", "oughtn",
+        "oughtnt", "shan", "shant", "shouldn", "shouldnt", "wasn", "wasnt", "weren", "werent",
+        "without", "won", "wont", "wouldn", "wouldnt",
     ];
-    let mut wanted = content_words(old);
-    for definition in targets {
-        for _ in 0..occurrences(old, &definition.term, definition.case_sensitive) {
-            for word in content_words(&definition.term) {
-                if let Some(at) = wanted.iter().position(|held| *held == word) {
-                    wanted.remove(at);
+    if word.cant || NEGATIONS.contains(&word.raw.as_str()) {
+        return Some("negation".to_owned());
+    }
+    let spelled = match word.raw.as_str() {
+        "zero" => Some("0"),
+        "two" => Some("2"),
+        "three" => Some("3"),
+        "four" => Some("4"),
+        "five" => Some("5"),
+        "six" => Some("6"),
+        "seven" => Some("7"),
+        "eight" => Some("8"),
+        "nine" => Some("9"),
+        "ten" => Some("10"),
+        "eleven" => Some("11"),
+        "twelve" | "dozen" => Some("12"),
+        "thirteen" => Some("13"),
+        "fourteen" => Some("14"),
+        "fifteen" => Some("15"),
+        "sixteen" => Some("16"),
+        "seventeen" => Some("17"),
+        "eighteen" => Some("18"),
+        "nineteen" => Some("19"),
+        "twenty" => Some("20"),
+        "thirty" => Some("30"),
+        "forty" => Some("40"),
+        "fifty" => Some("50"),
+        "sixty" => Some("60"),
+        "seventy" => Some("70"),
+        "eighty" => Some("80"),
+        "ninety" => Some("90"),
+        "hundred" => Some("100"),
+        "thousand" => Some("1000"),
+        "million" => Some("1000000"),
+        _ => None,
+    };
+    if let Some(digits) = spelled {
+        return Some(digits.to_owned());
+    }
+    word.raw
+        .chars()
+        .any(|c| c.is_numeric())
+        .then(|| word.raw.clone())
+}
+
+/// The negations and numbers `text` carries, counted, with words a
+/// target span covers set aside where the caller asks for that.
+fn load_bearing_counts(text: &str, excluded: &[std::ops::Range<usize>]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for token in scan_tokens(text) {
+        if let ScannedToken::Word(word) = token {
+            if !intersects(&word.span, excluded) {
+                if let Some(key) = load_bearing_key(&word) {
+                    *counts.entry(key).or_default() += 1;
                 }
             }
         }
     }
-    if wanted.is_empty() {
-        return true;
-    }
-    let held_words = content_words(new);
-    let held = word_counts(&held_words);
-    let wanted_counts = word_counts(&wanted);
-    let retained: usize = wanted_counts
-        .iter()
-        .map(|(word, count)| (*count).min(held.get(word).copied().unwrap_or(0)))
-        .sum();
-    let load_bearing_kept = wanted_counts.iter().all(|(word, count)| {
-        !(word.chars().any(|c| c.is_numeric()) || NEGATIONS.contains(word))
-            || held.get(word).copied().unwrap_or(0) >= *count
-    });
-    load_bearing_kept && retained * 4 >= wanted.len() * 3
+    counts
 }
 
-/// Whether a rewrite's sentence explains a target the draft's didn't.
-/// The sentence has to carry the definition's substance, and the
-/// rewrite has to be what put it there: words the draft already had
-/// nearby don't become a gloss because the model added `today`.
-fn gloss_added(old: &str, new: &str, definition: &Definition) -> bool {
-    let wanted = definition_words(definition);
-    if wanted.is_empty() {
+fn add_load_bearing(into: &mut BTreeMap<String, usize>, held: &BTreeMap<String, usize>) {
+    for (key, count) in held {
+        *into.entry(key.clone()).or_default() += count;
+    }
+}
+
+/// What a set of definitions permits a gloss to introduce: each term
+/// and its definition together, since a gloss may bring a supporting
+/// term's own name into the prose beside its meaning.
+fn definitions_load_bearing<'a>(
+    definitions: impl IntoIterator<Item = &'a Definition>,
+) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for definition in definitions {
+        add_load_bearing(&mut counts, &load_bearing_counts(&definition.term, &[]));
+        add_load_bearing(
+            &mut counts,
+            &load_bearing_counts(&definition.definition, &[]),
+        );
+    }
+    counts
+}
+
+/// Whether a changed sentence kept its negations and numbers, in both
+/// directions (`#3464 daily-repair-pass`).
+///
+/// Keeping the draft's words in their order doesn't stop an inserted
+/// `not` or `999`, which is exactly how the delta review flipped a
+/// claim behind an honest gloss, so additions answer here beside
+/// drops. The two directions take different baselines, and the
+/// asymmetry carries weight. Drops are judged against the old
+/// sentence with its target spans removed, because the subsequence
+/// already covers content negations and only `can't` needs this
+/// second look, while a numeric target like `step 3A` mustn't fail
+/// its own replacement. Additions are judged against the whole old
+/// sentence, targets included, since a numeric target used twice and
+/// kept twice would otherwise exceed a packet allowance of one.
+///
+/// The allowance is this sentence's standing targets plus the
+/// supporting definitions, never the whole packet, so one target's
+/// `not` can't launder a flip in another target's sentence. Two
+/// limits stay. Supporting provenance isn't in the plan, so a
+/// supporting definition of a different target still counts here, and
+/// counting is all this does, so a packet negation can still be spent
+/// in the wrong run of the right sentence. Requiring it to stand
+/// inside an inserted run holding definition words is a real option;
+/// it costs alignment edge cases wherever a gloss word coincides with
+/// a draft word, and this pass doesn't take it.
+fn load_bearing_kept(
+    old: &str,
+    new: &str,
+    targets: &[&Definition],
+    supporting: &BTreeMap<String, usize>,
+) -> bool {
+    let spans = target_spans(old, targets);
+    let standing = load_bearing_counts(new, &[]);
+    if load_bearing_counts(old, &spans)
+        .iter()
+        .any(|(key, count)| standing.get(key).copied().unwrap_or(0) < *count)
+    {
         return false;
     }
+    let mut allowed = load_bearing_counts(old, &[]);
+    add_load_bearing(&mut allowed, supporting);
+    add_load_bearing(
+        &mut allowed,
+        &definitions_load_bearing(targets.iter().copied()),
+    );
+    standing
+        .iter()
+        .all(|(key, count)| *count <= allowed.get(key).copied().unwrap_or(0))
+}
+
+/// How many distinct words of a definition a sentence carries, and
+/// how many of those the rewrite is what put there. Requiring an
+/// added word matters in both directions this serves: words the draft
+/// already had nearby don't become a gloss because the model added
+/// `today`, and a draft sentence that already mentioned the cache
+/// can't let a bare deletion claim the cache as its replacement.
+fn definition_words_present(old: &str, new: &str, definition: &Definition) -> (usize, usize) {
+    let wanted = definition_words(definition);
     let old_words = content_words(old);
     let new_words = content_words(new);
     let old_counts = word_counts(&old_words);
@@ -3812,8 +4108,20 @@ fn gloss_added(old: &str, new: &str, definition: &Definition) -> bool {
                 > old_counts.get(word.as_str()).copied().unwrap_or(0)
         })
         .count();
-    let needed = substance_needed(wanted.len());
-    total >= needed && (added >= needed.min(2) || (total == wanted.len() && added >= 1))
+    (total, added)
+}
+
+/// Whether a rewrite's sentence explains a target the draft's didn't.
+/// The sentence has to carry the definition's substance, and the
+/// rewrite has to be what put it there.
+fn gloss_added(old: &str, new: &str, definition: &Definition) -> bool {
+    let wanted = definition_words(definition).len();
+    if wanted == 0 {
+        return false;
+    }
+    let (total, added) = definition_words_present(old, new, definition);
+    let needed = substance_needed(wanted);
+    total >= needed && (added >= needed.min(2) || (total == wanted && added >= 1))
 }
 
 /// Whether the words a changed sentence gained are the packet's own.
@@ -3860,18 +4168,29 @@ fn added_words_are_the_packets(old: &str, new: &str, packet: &[Definition]) -> b
 /// included, so a citation can't move between claims or shed a
 /// second use. The gloss itself is a sentence-scoped diff: the same
 /// sentences in the same order, every sentence that used no target
-/// copied exactly, every changed sentence still making its claim
-/// under its own citations, and each target either glossed with its
-/// definition's substance where the reader first meets it or dropped
-/// from the summary altogether. A changed answer that did none of
-/// that isn't a repair, however well shaped it is.
+/// copied exactly, every changed sentence keeping the draft's content
+/// words and citations in their old order with no negation or number
+/// added beyond its definitions or dropped at all, and each target
+/// answering for the sentence the reader first met it in — glossed
+/// with its definition's substance where it still stands there, or
+/// replaced by at least one definition word the rewrite added where
+/// it's gone. A changed answer that did none of that isn't a repair,
+/// however well shaped it is, and neither is one that glossed a term
+/// honestly while flipping the claim around it.
 ///
 /// What this can't judge stays named. A keyword's worth of definition
 /// words worked into a sentence in the wrong sense passes, because
 /// deciding sense is the second model call this pass exists not to
-/// make, and a claim reworded past the word bound fails even where
-/// the rewording was honest. Both costs land on the draft standing,
-/// which is the safe side for an unattended summary.
+/// make, and so do an inserted `zeta`, an antonym beside an intact
+/// claim, since the small foreign-word allowance ordinary paraphrase
+/// needs can't tell those from `to finish filing`, and a grammar
+/// insertion like `may survive` costs nothing at all. A packet
+/// negation can also be spent in
+/// the wrong run of the right sentence, because that check counts.
+/// The other direction costs something too: an irregular verb, a
+/// reformatted number or a claim reordered for readability fails even
+/// where the rewording was honest. That cost lands on the draft
+/// standing, which is the safe side for an unattended summary.
 ///
 /// # Errors
 ///
@@ -3934,6 +4253,16 @@ pub fn validate_summary_rewrite(
     if targets.len() != plan.receipt.target_keys.len() {
         return Err("target_unglossed");
     }
+    // The supporting definitions' allowance, counted once. Each
+    // sentence adds its own standing targets beside this, so a
+    // target's negation stays in the sentences that target stands in.
+    let supporting = definitions_load_bearing(
+        plan.definition_keys
+            .iter()
+            .zip(&plan.definitions)
+            .filter(|(key, _)| !plan.receipt.target_keys.contains(key))
+            .map(|(_, definition)| definition),
+    );
     for (old, new) in &pairs {
         if old == new {
             continue;
@@ -3946,28 +4275,45 @@ pub fn validate_summary_rewrite(
         if standing.is_empty() {
             return Err("sentences_changed");
         }
+        // The subsequence below covers this, but the sequence keeps
+        // its own refusal name: a dropped or swapped citation reads
+        // `citations`, while one that merely moved across a word
+        // reads `claim_changed`.
         if crate::catchup::citation_sequence(old) != crate::catchup::citation_sequence(new) {
             return Err("citations");
         }
-        if !claim_kept(old, new, &standing) {
+        if !claim_kept(old, new, &standing) || !load_bearing_kept(old, new, &standing, &supporting)
+        {
             return Err("claim_changed");
         }
     }
-    let standing: Vec<String> = pairs.iter().map(|(_, new)| new.clone()).collect();
+    // The first sentence of the draft answers for each target, not
+    // the first sentence the rewrite left it in. Anchoring on the new
+    // text let a term deleted bare from its first use pass on a proper
+    // gloss later, and a term deleted everywhere pass on nothing at
+    // all. One added definition word is the bar where the term is
+    // gone, rather than the gloss threshold: `the wait` is a plain
+    // replacement working, and it separates that from nothing.
+    let old_units: Vec<String> = pairs.iter().map(|(old, _)| old.clone()).collect();
     for definition in &targets {
-        let Some(at) = first_use(&standing, definition) else {
-            // Dropped from the summary altogether. The sentences that
-            // used it still had to keep their claims above.
-            continue;
+        let Some(at) = first_use(&old_units, definition) else {
+            return Err("target_unglossed");
         };
         let (old, new) = &pairs[at];
-        if occurrences(old, &definition.term, definition.case_sensitive) == 0
-            || old == new
-            || !gloss_added(old, new, definition)
-        {
+        let explained = if occurrences(new, &definition.term, definition.case_sensitive) > 0 {
+            old != new && gloss_added(old, new, definition)
+        } else {
+            definition_words_present(old, new, definition).1 >= 1
+        };
+        if !explained {
             return Err("target_unglossed");
         }
     }
+    // The foreign-word allowance keeps running last, after the target
+    // loop, so `today` alone still reads `target_unglossed` while
+    // `today` in a later use reads `claim_changed`. Negations and
+    // numbers answered earlier, beside the claim, because an added
+    // `not` shouldn't get to spend allowance it was never entitled to.
     if pairs
         .iter()
         .any(|(old, new)| old != new && !added_words_are_the_packets(old, new, &plan.definitions))
@@ -4063,6 +4409,35 @@ fn choose_sources(
     ordered
 }
 
+/// The checked key this run's batch held for `term`, where exactly
+/// one term of the batch spelled it that way. The envelope split and
+/// the driver answer in names, because the wire carries no key, and
+/// matching an ambiguous name back by spelling would invent the very
+/// identity the key exists to carry; an ambiguous or unknown name
+/// keeps an empty key instead.
+fn asked_key(asked: &[Unresolved], term: &str) -> TermKey {
+    let mut matching = asked.iter().filter(|held| held.term == term);
+    match (matching.next(), matching.next()) {
+        (Some(held), None) => held.key.clone(),
+        _ => String::new(),
+    }
+}
+
+fn unasked_terms(
+    asked: &[Unresolved],
+    terms: &[String],
+    reason: UnattemptedReason,
+) -> Vec<UnattemptedTerm> {
+    terms
+        .iter()
+        .map(|term| UnattemptedTerm {
+            key: asked_key(asked, term),
+            term: term.clone(),
+            reason,
+        })
+        .collect()
+}
+
 /// File one day's batch and post it into the week's thread.
 ///
 /// Intent before the external side effect, with learning's receipt so
@@ -4071,7 +4446,10 @@ fn choose_sources(
 /// dropped: a term already standing in an earlier thread, one the
 /// agent called not a term, one asked too recently, and one that has
 /// had its asks are four different facts, and only the last means the
-/// loop has given up on it.
+/// loop has given up on it. Their receipts carry the checked key, but
+/// the standing and attempt questions below still go by normalized
+/// name, because that state outlives the run and carries no key yet;
+/// [`Unresolved`] says what closing that half would take.
 #[allow(clippy::too_many_lines)]
 async fn ask_coding_agent(
     state: &AppState,
@@ -4133,7 +4511,7 @@ async fn ask_coding_agent(
         match reason {
             Some(reason) => receipt.unasked.push(UnattemptedTerm {
                 term: held.term,
-                key: String::new(),
+                key: held.key,
                 reason,
             }),
             None => asked.push(held),
@@ -4269,9 +4647,11 @@ async fn ask_coding_agent(
             glossary,
             format!("glossary intent wasn't filed: {why}"),
         );
-        receipt
-            .unasked
-            .extend(unattempted(&terms, UnattemptedReason::IntentNotFiled));
+        receipt.unasked.extend(unasked_terms(
+            &asked,
+            &terms,
+            UnattemptedReason::IntentNotFiled,
+        ));
         return;
     }
     let driven = drive_request(
@@ -4292,11 +4672,19 @@ async fn ask_coding_agent(
     // too-large terms were already refunded where the split removed
     // them.
     receipt.question_posted = driven.posted > 0;
-    receipt.unasked.extend(unattempted(
+    receipt.unasked.extend(unasked_terms(
+        &asked,
         &driven.too_large,
         UnattemptedReason::EnvelopeTooLarge,
     ));
-    receipt.unasked.extend(driven.deferred.iter().cloned());
+    receipt
+        .unasked
+        .extend(driven.deferred.iter().cloned().map(|mut held| {
+            if held.key.is_empty() {
+                held.key = asked_key(&asked, &held.term);
+            }
+            held
+        }));
     let unposted: BTreeSet<&str> = driven
         .too_large
         .iter()
@@ -5251,11 +5639,27 @@ mod tests {
             error: None,
         };
         let held = unresolved_of(
-            "moonbase".to_owned(),
+            KeyedTerm {
+                key: "moonbase\u{1}moonbase".to_owned(),
+                term: "moonbase".to_owned(),
+            },
             crate::definition_requests::DanglingReason::NoDefinition,
             &answer,
             &nodes,
             &edges,
+        );
+        assert_eq!(
+            held.key, "moonbase\u{1}moonbase",
+            "the checked identity rides into the request loop, wrong-case suffix included"
+        );
+        assert_eq!(
+            asked_key(std::slice::from_ref(&held), "moonbase"),
+            "moonbase\u{1}moonbase"
+        );
+        assert_eq!(
+            asked_key(std::slice::from_ref(&held), "Moonbase"),
+            "",
+            "a name this batch never held doesn't invent a key"
         );
         let terms: Vec<&str> = held
             .dependencies
@@ -5493,9 +5897,9 @@ mod tests {
         assert_eq!(alpha.reason.as_deref(), Some("repair_bound"));
 
         let oversized = "Alpha met the gate. ".repeat(MAX_REPAIR_DRAFT_CHARS / 10);
-        for (cap, draft, why) in [
-            (3, oversized.as_str(), "summary_too_large"),
-            (0, "Alpha met the gate.", "glossary_cycle_disabled"),
+        for (cap, draft, why, too_large) in [
+            (3, oversized.as_str(), "summary_too_large", 1),
+            (0, "Alpha met the gate.", "glossary_cycle_disabled", 0),
         ] {
             let plan = plan_summary_repair(&check, &definitions, &[], &learning, cap, draft, 0);
             assert!(plan.receipt.targets.is_empty(), "{why}");
@@ -5508,6 +5912,12 @@ mod tests {
                     .all(|term| term.status == SummaryTermStatus::Unattempted),
                 "{why}: {:?}",
                 plan.receipt.terms
+            );
+            assert_eq!(
+                plan.receipt.counts().drafts_too_large_to_check,
+                too_large,
+                "{why}: only the bound itself counts a draft, and it counts this \
+                 defensive path beside the check that stopped"
             );
         }
     }
@@ -5729,7 +6139,8 @@ mod tests {
             Err("citations")
         );
 
-        // Numbers and negations aren't grammar a gloss may shed.
+        // Numbers and negations aren't grammar a gloss may shed, and
+        // the subsequence is what catches a shed one now.
         let target = learned("quiesce", "waiting for the cache writer");
         assert!(!claim_kept(
             "The lane did not run quiesce before three checks.",
@@ -5741,6 +6152,534 @@ mod tests {
             "Quiesce, waiting for the cache writer, held checks back.",
             &[&target],
         ));
+    }
+
+    #[test]
+    fn a_changed_sentence_keeps_the_drafts_words_and_citations_in_their_order() {
+        // `#3464 daily-repair-pass`, the delta review's pure probes.
+        // Every sentence below kept its words under the old count, and
+        // several of them say something the draft didn't.
+        let quiesce = learned(
+            "quiesce",
+            "waiting until the cache writer has filed everything it was handed",
+        );
+        let gloss = "waiting until the cache writer has filed everything it was handed";
+        let targets = [&quiesce];
+
+        // Claims trading places around citations that never move, and
+        // a subject and object swapped. The citation sequence is the
+        // draft's own in both, which is why the citations have to sit
+        // inside the word order rather than beside it.
+        let old = "The gate passed the release [m:1.2], while quiesce blocked the deploy [m:2].";
+        assert!(claim_kept(
+            old,
+            &format!(
+                "The gate passed the release [m:1.2], while quiesce, {gloss}, blocked the deploy [m:2]."
+            ),
+            &targets,
+        ));
+        assert!(
+            !claim_kept(
+                old,
+                &format!(
+                    "Quiesce, {gloss}, blocked the deploy [m:1.2], while the gate passed the release [m:2]."
+                ),
+                &targets,
+            ),
+            "the claims traded citations without moving one"
+        );
+        assert!(!claim_kept(
+            "Quiesce blocked the deploy [m:2].",
+            &format!("The deploy blocked quiesce, {gloss} [m:2]."),
+            &targets,
+        ));
+        assert!(
+            !claim_kept(
+                "Bookmarks survive a reload after quiesce [m:1].",
+                &format!("Bookmarks vanish a reload after quiesce — {gloss} [m:1]."),
+                &targets,
+            ),
+            "a short sentence has no room to lose its verb"
+        );
+
+        // Repeats and duplicates answer in place, a citation moving
+        // across one word is a claim change, and a gloss may stand on
+        // either side of the citation it belongs to.
+        let old = "The lane fed the lane after quiesce [m:1] [m:1].";
+        assert!(claim_kept(
+            old,
+            &format!("The lane fed the lane after quiesce — {gloss} [m:1] [m:1]."),
+            &targets,
+        ));
+        assert!(!claim_kept(
+            old,
+            &format!("The lane fed after quiesce — {gloss} [m:1] [m:1]."),
+            &targets,
+        ));
+        assert!(!claim_kept(
+            old,
+            &format!("The lane fed the lane after quiesce — {gloss} [m:1]."),
+            &targets,
+        ));
+        assert!(!claim_kept(
+            "Quiesce held the gate [m:1] back.",
+            &format!("Quiesce, {gloss}, held the gate back [m:1]."),
+            &targets,
+        ));
+        for new in [
+            format!("Bookmarks survive after quiesce — {gloss} [m:1]."),
+            format!("Bookmarks survive after quiesce [m:1] — {gloss}."),
+        ] {
+            assert!(
+                claim_kept("Bookmarks survive after quiesce [m:1].", &new, &targets),
+                "{new}"
+            );
+        }
+
+        // Spans, never word removal. The first `gate` isn't the merge
+        // gate's, overlapping targets don't remove more between them
+        // than they cover, a hyphenated term covers both its runs, and
+        // a lowercase `row` isn't the case-sensitive term beside it.
+        let merge_gate = reviewed("merge gate", "the validation run");
+        let gate = reviewed("gate", "the validation run");
+        assert!(claim_kept(
+            "The gate held the merge gate back.",
+            "The gate held the merge gate, the validation run, back.",
+            &[&merge_gate],
+        ));
+        assert!(
+            !claim_kept(
+                "The gate held the merge gate back.",
+                "Held the merge gate, the validation run, back.",
+                &[&merge_gate],
+            ),
+            "the first gate was the claim's, not the target's"
+        );
+        assert!(claim_kept(
+            "The merge gate held the lane.",
+            "The validation run held the lane.",
+            &[&gate, &merge_gate],
+        ));
+        assert!(!claim_kept(
+            "The merge gate held the lane.",
+            "The validation run the lane.",
+            &[&gate, &merge_gate],
+        ));
+        let writer = reviewed("cache-writer", "the process that files bookmarks");
+        assert!(claim_kept(
+            "The cache-writer filed the bookmarks before quiesce.",
+            "The process filed the bookmarks before quiesce.",
+            &[&writer],
+        ));
+        assert!(!claim_kept(
+            "The cache-writer filed the bookmarks before quiesce.",
+            "The process the bookmarks before quiesce.",
+            &[&writer],
+        ));
+        let mut row = reviewed("Row", "one tracked unit of work");
+        row.case_sensitive = true;
+        assert!(claim_kept(
+            "A row filled the cache before the Row moved.",
+            "A row filled the cache before the Row, one tracked unit of work, moved.",
+            &[&row],
+        ));
+        assert!(
+            !claim_kept(
+                "A row filled the cache before the Row moved.",
+                "Filled the cache before the Row, one tracked unit of work, moved.",
+                &[&row],
+            ),
+            "the lowercase row can't be spent as the registered one"
+        );
+
+        // The honest shapes this costs, named where a reader finds
+        // them: an irregular verb and a reformatted number.
+        assert!(!claim_kept(
+            "Quiesce held the lane.",
+            &format!("Quiesce, {gloss}, holds the lane."),
+            &targets,
+        ));
+        assert!(!claim_kept(
+            "Quiesce held 6,000 checks back.",
+            &format!("Quiesce, {gloss}, held 6000 checks back."),
+            &targets,
+        ));
+        // A heading that held only its target leaves the verdict to
+        // the gloss check.
+        assert!(claim_kept("### Quiesce", "### Quiesce, waiting", &targets));
+    }
+
+    #[test]
+    fn an_added_negation_or_number_needs_a_definition_that_carries_it() {
+        // `#3464 daily-repair-pass`: order alone doesn't stop an
+        // insertion, and an honest gloss used to earn the foreign
+        // allowance a `not` then spent.
+        let quiesce = learned(
+            "quiesce",
+            "waiting until the cache writer has filed everything it was handed",
+        );
+        let gloss = "waiting until the cache writer has filed everything it was handed";
+        let targets = [&quiesce];
+        let none = BTreeMap::new();
+        let old = "Bookmarks survive a reload after quiesce [m:1].";
+        assert!(load_bearing_kept(
+            old,
+            &format!("Bookmarks survive a reload after quiesce — {gloss} [m:1]."),
+            &targets,
+            &none,
+        ));
+        for inserted in [
+            "do not", "can't", "can’t", "never", "without", "nothing", "dont", "999", "three",
+            "#3457",
+        ] {
+            let new =
+                format!("Bookmarks {inserted} survive a reload after quiesce — {gloss} [m:1].");
+            assert!(
+                claim_kept(old, &new, &targets),
+                "{inserted}: order alone lets this through, which is the point"
+            );
+            assert!(
+                !load_bearing_kept(old, &new, &targets, &none),
+                "{inserted} beside an honest gloss: {new}"
+            );
+        }
+        // Pronouns and ordinals stay ordinary words.
+        assert!(load_bearing_kept(
+            old,
+            &format!(
+                "Bookmarks survive one reload, the first after the second quiesce — {gloss} [m:1]."
+            ),
+            &targets,
+            &none,
+        ));
+        // Brackets the citation grammar never accepted don't hide a
+        // negation from the word scan.
+        assert!(!load_bearing_kept(
+            old,
+            &format!("Bookmarks survive a reload after quiesce — {gloss} [m: [not] [m:1]."),
+            &targets,
+            &none,
+        ));
+        assert!(content_words("[m: [not]").contains(&"not".to_owned()));
+
+        // A definition's own negation and number travel once, in
+        // either spelling, and a second one doesn't.
+        let batch = learned("quiesce", "waiting while the writer doesn't file 3 batches");
+        let old = "The lane ran quiesce before the check.";
+        assert!(load_bearing_kept(
+            old,
+            "The lane ran quiesce, waiting while the writer does not file three batches, before the check.",
+            &[&batch],
+            &none,
+        ));
+        assert!(
+            !load_bearing_kept(
+                old,
+                "The lane never ran quiesce, waiting while the writer does not file three batches, before the check.",
+                &[&batch],
+                &none,
+            ),
+            "one packet negation doesn't cover two"
+        );
+        assert!(!load_bearing_kept(
+            old,
+            "The lane ran quiesce, waiting while the writer does not file 999 batches, before the check.",
+            &[&batch],
+            &none,
+        ));
+        // The named limit, priced rather than hidden: counting lets a
+        // packet negation be spent in the claim's run instead of the
+        // gloss's, and a grammar insertion costs nothing at all.
+        assert!(load_bearing_kept(
+            old,
+            "The lane did not run quiesce, waiting while the writer files three batches, before the check.",
+            &[&batch],
+            &none,
+        ));
+
+        // Drops. The subsequence covers content negations, while
+        // `can't` vanishes as grammar and needs this look.
+        let old = "The lane can't run quiesce before the check.";
+        let new = format!("The lane can run quiesce, {gloss}, before the check.");
+        assert!(claim_kept(old, &new, &targets));
+        assert!(!load_bearing_kept(old, &new, &targets, &none));
+        assert!(load_bearing_kept(
+            old,
+            &format!("The lane can't run quiesce, {gloss}, before the check."),
+            &targets,
+            &none,
+        ));
+
+        // A numeric target answers for neither baseline wrongly: its
+        // replacement doesn't owe the draft a `3a`, and keeping it
+        // twice doesn't exceed an allowance of one.
+        let step = reviewed("step 3A", "the third rollout stage");
+        assert!(load_bearing_kept(
+            "Step 3A held the lane back.",
+            "The third rollout stage held the lane back.",
+            &[&step],
+            &none,
+        ));
+        assert!(claim_kept(
+            "Step 3A held step 3A back.",
+            "Step 3A, the third rollout stage, held step 3A back.",
+            &[&step],
+        ));
+        assert!(load_bearing_kept(
+            "Step 3A held step 3A back.",
+            "Step 3A, the third rollout stage, held step 3A back.",
+            &[&step],
+            &none,
+        ));
+        // A supporting definition's term and text both permit what
+        // they carry.
+        let supporting = definitions_load_bearing([&reviewed(
+            "sweep 12",
+            "the pass that doesn't run a dozen times",
+        )]);
+        assert!(load_bearing_kept(
+            "The lane ran quiesce.",
+            &format!("The lane ran quiesce, {gloss}, the sweep that doesn't run twelve times."),
+            &targets,
+            &supporting,
+        ));
+    }
+
+    #[test]
+    fn a_dropped_target_leaves_plain_words_where_the_reader_first_met_it() {
+        // `#3464 daily-repair-pass`: the first sentence of the draft
+        // answers for each target, and the check's named limits stand
+        // beside the refusals rather than being quietly tightened.
+        let (draft, _, check, plan, unknowns) = repair_fixture();
+        let glossed = draft.replace(
+            "after quiesce [m:111]",
+            "after quiesce — waiting until the cache writer has filed everything \
+             it was handed [m:111]",
+        );
+        let judge = |rewrite: &str| {
+            validate_summary_rewrite(&draft, rewrite, &check, &plan, &unknowns, &[])
+        };
+        for (why, rewrite, reason) in [
+            (
+                "deleted into a broken sentence",
+                draft
+                    .replace("after quiesce [m:111]", "after [m:111]")
+                    .replace("ran quiesce again", "ran again"),
+                "target_unglossed",
+            ),
+            (
+                "the first use bare beside a proper later gloss",
+                draft
+                    .replace("after quiesce [m:111]", "after [m:111]")
+                    .replace(
+                        "ran quiesce again",
+                        "ran quiesce, waiting until the cache writer has filed \
+                         everything it was handed, again",
+                    ),
+                "target_unglossed",
+            ),
+            (
+                "a flip beside an honest gloss",
+                glossed.replace("Bookmarks survive", "Bookmarks do not survive"),
+                "claim_changed",
+            ),
+            (
+                "an added number beside an honest gloss",
+                glossed.replace("Bookmarks survive", "999 Bookmarks survive"),
+                "claim_changed",
+            ),
+        ] {
+            assert_eq!(judge(&rewrite), Err(reason), "{why}: {rewrite}");
+        }
+        // Sense isn't judged, and neither is a stray word the paraphrase
+        // allowance can't tell from ordinary glue. An inserted `zeta`,
+        // definition words without sense, an antonym beside an intact
+        // claim, and a grammar insertion that weakens one all stand;
+        // the changelog and the validator's own documentation say so.
+        for (why, rewrite) in [
+            (
+                "zeta beside an intact claim",
+                glossed.replace("after quiesce", "after zeta quiesce"),
+            ),
+            (
+                "keyword stuffing",
+                draft.replace(
+                    "after quiesce [m:111]",
+                    "after quiesce — cache writer filed handed [m:111]",
+                ),
+            ),
+            (
+                "an antonym beside an intact claim",
+                glossed.replace("a reload after", "a reload vanish after"),
+            ),
+            (
+                "a modal the check reads as grammar",
+                glossed.replace("Bookmarks survive", "Bookmarks may survive"),
+            ),
+        ] {
+            assert_eq!(judge(&rewrite), Ok(()), "{why}: {rewrite}");
+        }
+
+        // A small judge for drafts the shared fixture doesn't hold.
+        let judge_draft = |draft: &str, definitions: &[Definition], rewrite: &str| {
+            let check = check_summary_terms(draft, definitions, &[], &[]);
+            let plan = plan_summary_repair(
+                &check,
+                definitions,
+                &[],
+                &learning_of(&[], &[]),
+                3,
+                draft,
+                0,
+            );
+            validate_summary_rewrite(draft, rewrite, &check, &plan, &[], &[])
+        };
+        let quiesce = vec![reviewed(
+            "quiesce",
+            "waiting until the cache writer has filed everything it was handed",
+        )];
+        let gloss = "waiting until the cache writer has filed everything it was handed";
+
+        // A citation that merely moved across a word keeps the section
+        // sequence, so the claim is what refuses it.
+        let draft = "## Product changes\n\nQuiesce held the gate [m:1] back before the \
+                     check.\n\n## Ops and infrastructure\n\nThe disk behaved [m:2].";
+        assert_eq!(
+            judge_draft(
+                draft,
+                &quiesce,
+                &draft.replace("Quiesce held", &format!("Quiesce, {gloss}, held")),
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            judge_draft(
+                draft,
+                &quiesce,
+                &draft
+                    .replace("Quiesce held", &format!("Quiesce, {gloss}, held"))
+                    .replace(
+                        "the gate [m:1] back before the check",
+                        "the gate back before the check [m:1]"
+                    ),
+            ),
+            Err("claim_changed")
+        );
+
+        // A definition word the draft already held isn't a replacement,
+        // while the same word added by the rewrite is.
+        let draft = "## Product changes\n\nThe cache survived a reload after quiesce \
+                     [m:1].\n\n## Ops and infrastructure\n\nThe disk behaved [m:2].";
+        assert_eq!(
+            judge_draft(draft, &quiesce, &draft.replace("after quiesce", "after")),
+            Err("target_unglossed")
+        );
+        assert_eq!(
+            judge_draft(
+                draft,
+                &quiesce,
+                &draft.replace("after quiesce", "after the cache")
+            ),
+            Ok(())
+        );
+
+        // A heading doesn't count where prose follows, and a heading
+        // alone takes the gloss itself, which is what the prompt says
+        // now that it matches the check.
+        let draft = "## Product changes\n\n### Quiesce\nBookmarks survive a reload after \
+                     quiesce [m:1].\n\n## Ops and infrastructure\n\nThe disk behaved [m:2].";
+        assert_eq!(
+            judge_draft(
+                draft,
+                &quiesce,
+                &draft.replace("### Quiesce\n", &format!("### Quiesce, {gloss}\n")),
+            ),
+            Err("target_unglossed"),
+            "glossing the heading leaves the prose bare"
+        );
+        assert_eq!(
+            judge_draft(
+                draft,
+                &quiesce,
+                &draft.replace(
+                    "after quiesce [m:1]",
+                    &format!("after quiesce — {gloss} [m:1]")
+                ),
+            ),
+            Ok(())
+        );
+        let draft = "## Product changes\n\n### Quiesce\nBookmarks survive a reload \
+                     [m:1].\n\n## Ops and infrastructure\n\nThe disk behaved [m:2].";
+        assert_eq!(
+            judge_draft(
+                draft,
+                &quiesce,
+                &draft.replace("### Quiesce\n", &format!("### Quiesce, {gloss}\n")),
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            judge_draft(draft, &quiesce, &draft.replace("### Quiesce\n", "###\n")),
+            Err("target_unglossed")
+        );
+
+        // The allowance belongs to a sentence's own targets. The gate's
+        // definition carries a negation, and it doesn't launder a flip
+        // in quiesce's sentence; a supporting definition's negation and
+        // number do travel, since a gloss may bring that term in.
+        let definitions = vec![
+            reviewed(
+                "quiesce",
+                "waiting until the cache writer has filed everything it was handed",
+            ),
+            reviewed(
+                "gate",
+                "the validation run that doesn't land a change alone",
+            ),
+        ];
+        let draft = "## Product changes\n\nBookmarks survive after quiesce [m:1]. The gate \
+                     held the lane [m:2].\n\n## Ops and infrastructure\n\nThe disk behaved \
+                     [m:3].";
+        let honest = draft
+            .replace(
+                "after quiesce [m:1]",
+                &format!("after quiesce — {gloss} [m:1]"),
+            )
+            .replace(
+                "The gate held",
+                "The gate, the validation run that doesn't land a change alone, held",
+            );
+        assert_eq!(judge_draft(draft, &definitions, &honest), Ok(()));
+        assert_eq!(
+            judge_draft(
+                draft,
+                &definitions,
+                &honest.replace("Bookmarks survive", "Bookmarks do not survive"),
+            ),
+            Err("claim_changed")
+        );
+        let definitions = vec![
+            reviewed(
+                "quiesce",
+                "waiting for moonbase to finish filing everything",
+            ),
+            reviewed("moonbase", "the sweep that doesn't run 3 times a night"),
+        ];
+        let draft = "## Product changes\n\nBookmarks survive after quiesce [m:1].\n\n\
+                     ## Ops and infrastructure\n\nThe disk behaved [m:2].";
+        assert_eq!(
+            judge_draft(
+                draft,
+                &definitions,
+                &draft.replace(
+                    "after quiesce [m:1]",
+                    "after quiesce, waiting for moonbase to finish filing everything, \
+                     the sweep that doesn't run 3 times a night [m:1]",
+                ),
+            ),
+            Ok(()),
+            "a supporting term may join the prose with what its definition carries"
+        );
     }
 
     #[test]
@@ -5846,6 +6785,13 @@ mod tests {
         assert_eq!(plan.receipt.outcome, RepairOutcome::Skipped);
         assert_eq!(plan.receipt.reason.as_deref(), Some("summary_too_large"));
         assert_eq!(plan.receipt.unknown_terms_cut_by_parser, 2);
+        assert_eq!(plan.receipt.counts().checked, 0);
+        assert_eq!(plan.receipt.counts().unattempted, 0);
+        assert_eq!(
+            plan.receipt.counts().drafts_too_large_to_check,
+            1,
+            "no terms were checked, so the draft itself is what the record counts"
+        );
         assert_eq!(
             plan.final_definitions.len(),
             2,
