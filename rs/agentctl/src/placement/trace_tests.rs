@@ -4513,3 +4513,71 @@ fn a_lease_whose_bytes_are_not_text_is_tamper_and_the_node_still_answers() {
     );
     assert!(row.tamper);
 }
+
+// ---------- delta review 2: a bundle build that fails leaves nothing the door can hash ----------
+
+fn the_bundle_path(lab: &Lab) -> String {
+    let declaration: Declaration = load(&lab.p.backend.store(), DECLARATION).expect("declaration");
+    declaration.output_abs(&declaration.bundle().output_id)
+}
+
+#[test]
+fn a_bundle_build_that_dies_part_way_is_cleared_before_the_door_can_hash_what_it_left() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    dirty(&lab, 1);
+    lab.host().make_bundle_fail_part_way(false);
+    to_teardown(&mut lab);
+    lab.advance(2 * policy.poll_interval);
+    let bundle = the_bundle_path(&lab);
+    assert!(
+        !lab.host().disk(&bundle).exists(),
+        "the half-written file is gone, not left for the door to hash"
+    );
+    let export = lab.node().sections.export;
+    assert_ne!(export.state, ExportState::Exported);
+    assert_ne!(
+        export.rescue,
+        Some(RescueState::Present),
+        "a rescue that was never finished is no rescue"
+    );
+    assert!(export.remaining.iter().any(|r| r.name == "rescue-missing"));
+    assert!(
+        lab.lane_bytes() > 0,
+        "nothing is deleted on the strength of it"
+    );
+
+    // The build works again: the next window exports a whole bundle.
+    lab.host().heal_bundle();
+    lab.advance(2 * policy.poll_interval);
+    assert_eq!(lab.node().sections.export.state, ExportState::Exported);
+    assert_eq!(
+        lab.node().sections.export.rescue,
+        Some(RescueState::Present)
+    );
+}
+
+#[test]
+fn a_half_built_bundle_that_cannot_be_cleared_makes_the_window_not_call() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    dirty(&lab, 1);
+    lab.host().make_bundle_fail_part_way(true);
+    to_teardown(&mut lab);
+    lab.advance(policy.poll_interval);
+    let attempt = lab.node().sections.export.attempts[0].clone();
+    assert_eq!(attempt.answer, AttemptAnswer::NotCalled);
+    assert_eq!(attempt.reason.unwrap().kind, "rescue-clear-failed");
+    assert_eq!(
+        lab.p.backend.channel.calls, 0,
+        "no call carries a file nobody could clear"
+    );
+    assert!(lab.lane_bytes() > 0);
+    lab.host().heal_bundle();
+    lab.advance(2 * policy.poll_interval);
+    assert_eq!(lab.node().sections.export.state, ExportState::Exported);
+}

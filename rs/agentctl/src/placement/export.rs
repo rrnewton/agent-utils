@@ -1010,7 +1010,7 @@ pub(crate) fn run_window(
             if !reusable {
                 row.staged_rescue = None;
                 // Whatever stands there now is not trusted: clear it, then build. A failed build
-                // leaves no file, and the door says `rescue-missing`.
+                // is cleared again below, and the door says `rescue-missing`.
                 if ctx.host.remove_file(&bundle_abs).is_err() {
                     return close_not_called(
                         ctx,
@@ -1042,7 +1042,22 @@ pub(crate) fn run_window(
                             report,
                         );
                     }
-                    Err(_) => {} // a failed build leaves no file: the door says `rescue-missing`
+                    Err(_) => {
+                        // A build that failed may have left a half-written file, and nothing in
+                        // the host's contract says it did not. Whatever stands there is cleared
+                        // before the door can hash it, and a file that cannot be cleared is a
+                        // window that does not call. With none left, the door says
+                        // `rescue-missing`.
+                        if ctx.host.remove_file(&bundle_abs).is_err() {
+                            return close_not_called(
+                                ctx,
+                                row,
+                                n,
+                                AttemptReason::named("rescue-clear-failed"),
+                                report,
+                            );
+                        }
+                    }
                 }
             }
         }

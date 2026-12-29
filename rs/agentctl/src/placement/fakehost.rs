@@ -70,6 +70,14 @@ struct HostFile {
     /// Building the rescue bundle fails.
     #[serde(default)]
     bundle_fails: bool,
+    /// Building the rescue bundle dies part-way: a half-written file stands at the bundle path
+    /// and the build answers an error. `Some(true)` also leaves that file one the node cannot
+    /// remove.
+    #[serde(default)]
+    bundle_part_way: Option<bool>,
+    /// Removing a file fails.
+    #[serde(default)]
+    removal_stuck: bool,
     /// Freezing the lane cgroup is refused.
     #[serde(default)]
     freeze_fails: bool,
@@ -297,6 +305,20 @@ impl FakeHost {
         self.edit(|file| file.bundle_fails = fails);
     }
 
+    /// Make building the rescue bundle die part-way, leaving a half-written file at its path;
+    /// with `stuck` the file also cannot be removed.
+    pub(crate) fn make_bundle_fail_part_way(&self, stuck: bool) {
+        self.edit(|file| file.bundle_part_way = Some(stuck));
+    }
+
+    /// The bundle builds whole again and files can be removed.
+    pub(crate) fn heal_bundle(&self) {
+        self.edit(|file| {
+            file.bundle_part_way = None;
+            file.removal_stuck = false;
+        });
+    }
+
     /// What the door sees of `rel` under `root`. A link anywhere on the way is a link out: the
     /// door does not follow links, and says so by name rather than reading through it.
     fn facts_under(&self, root: &Path, rel: &str) -> Option<FileFacts> {
@@ -412,6 +434,9 @@ impl NodeHost for FakeHost {
     }
 
     fn remove_file(&mut self, node_path: &str) -> Result<(), String> {
+        if self.load().removal_stuck {
+            return Err("the node would not remove the file".to_owned());
+        }
         match fs::remove_file(self.disk(node_path)) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -516,6 +541,15 @@ impl NodeHost for FakeHost {
         };
         if self.load().bundle_fails {
             return Err("git bundle failed".to_owned());
+        }
+        if let Some(stuck) = self.load().bundle_part_way {
+            let disk = self.disk(bundle_abs);
+            if let Some(parent) = disk.parent() {
+                fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            fs::write(disk, "a bundle that was never finished").map_err(|e| e.to_string())?;
+            self.edit(|file| file.removal_stuck = stuck);
+            return Err("git bundle died part-way".to_owned());
         }
         self.edit(|file| file.rescue_made += 1);
         let disk = self.disk(bundle_abs);
