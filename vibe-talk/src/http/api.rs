@@ -1518,14 +1518,7 @@ pub async fn client_config(
             })
         }),
         summaries_unavailable: state.summarizer.unavailable_reason(),
-        summarizer_warning: {
-            let health = crate::diagnostics::summarizer_health(&state);
-            if health.overall == "ok" {
-                None
-            } else {
-                health.headline
-            }
-        },
+        summarizer_warning: crate::diagnostics::summarizer_health(&state).headline,
         // `#528 thread-card-markdown-and-cap`: only where a summary can come for this caller: a
         // summariser that works, and the write scope, the only one whose reads queue a naming.
         thread_names_supported: scope >= Scope::Write
@@ -4832,6 +4825,8 @@ pub async fn catchup(
     let held_nothing = fetched.messages.is_empty();
     let mut chunked = false;
     let model_began = std::time::Instant::now();
+    let mut completed_backend: Option<String> = None;
+    let mut completed_model: Option<String> = None;
     let raw =
         if held_nothing {
             if fetched.system_hidden > 0 {
@@ -4852,15 +4847,18 @@ pub async fn catchup(
             // chunks, then merged — every message covered by exactly one chunk.
             let chunks = crate::catchup::chunk_contexts(&fetched.messages, &fetched.read, &owner);
             if chunks.len() <= 1 {
-                agent
-                    .complete_prompt(&system, &built.prompt)
+                let done = agent
+                    .complete_prompt_with_meta(&system, &built.prompt)
                     .await
                     .map_err(|error| match error {
                         // A backend with no free-form prompt in the side-agent seat is the same
                         // deployment fact as no side agent at all, and gets the same clear answer.
                         crate::summarize::SummaryError::NotConfigured(_) => discuss_not_available(),
                         other => ApiError::from(OpError::Summarizer(other)),
-                    })?
+                    })?;
+                completed_backend = Some(done.backend);
+                completed_model = done.model;
+                done.text
             } else {
                 chunked = true;
                 let mut answers: Vec<String> = Vec::with_capacity(chunks.len());
@@ -4879,8 +4877,8 @@ pub async fn catchup(
                         },
                     )?);
                 }
-                agent
-                    .complete_prompt(
+                let done = agent
+                    .complete_prompt_with_meta(
                         &system,
                         &crate::catchup::merge_prompt(&answers, fetched.messages.len()),
                     )
@@ -4888,7 +4886,10 @@ pub async fn catchup(
                     .map_err(|error| match error {
                         crate::summarize::SummaryError::NotConfigured(_) => discuss_not_available(),
                         other => ApiError::from(OpError::Summarizer(other)),
-                    })?
+                    })?;
+                completed_backend = Some(done.backend);
+                completed_model = done.model;
+                done.text
             }
         };
     let model_ms = if held_nothing {
@@ -5022,11 +5023,10 @@ pub async fn catchup(
         system_hidden: fetched.system_hidden,
         fetch_blocked: fetched.fetch_blocked,
     };
-    let model = state
-        .catchup_model
-        .as_deref()
-        .unwrap_or_else(|| agent.backend())
-        .to_owned();
+    let backend = completed_backend.unwrap_or_else(|| agent.active_backend());
+    let model = completed_model
+        .or_else(|| state.catchup_model.as_deref().map(str::to_owned))
+        .unwrap_or_else(|| backend.clone());
     // Save the record (`discuss-transcript-persist`): this summary becomes the top,
     // the one it replaces collapses into the timeline. Best-effort beside the answer —
     // a deployment without a store still gets its summary, and says so in the log.
@@ -5048,7 +5048,7 @@ pub async fn catchup(
             text: text.clone(),
             text_html: text_html.clone(),
             unknown_terms: unknown_terms.clone(),
-            backend: agent.backend().to_owned(),
+            backend: backend.clone(),
             model: model.clone(),
             stamp: stamp.clone(),
             created_ms: crate::store::now_ms(),
@@ -5094,7 +5094,7 @@ pub async fn catchup(
         text,
         text_html,
         unknown_terms,
-        backend: agent.backend().to_owned(),
+        backend,
         model,
         stamp,
     })))
@@ -5249,11 +5249,10 @@ pub async fn catchup_update(
     let covered: std::collections::HashSet<&str> =
         summary.covered_ids.iter().map(|id| id.as_str()).collect();
     let delta_ids: Vec<MessageId> = new_unread_ids(&summary, &fetched, &built);
-    let model = state
-        .catchup_model
-        .as_deref()
-        .unwrap_or_else(|| agent.backend())
-        .to_owned();
+    let model = agent
+        .active_model()
+        .or_else(|| state.catchup_model.as_deref().map(str::to_owned))
+        .unwrap_or_else(|| agent.active_backend());
     // Nothing new: no model call. The Update still clears the green.
     if delta_ids.is_empty() {
         let mut cleared = summary.clone();
@@ -5291,8 +5290,8 @@ pub async fn catchup_update(
             text: cleared.text.clone(),
             text_html: cleared.text_html.clone(),
             unknown_terms: cleared.unknown_terms.clone(),
-            backend: agent.backend().to_owned(),
-            model,
+            backend: cleared.backend.clone(),
+            model: cleared.model.clone(),
             stamp: crate::contract::CatchupStamp {
                 context_ms,
                 model_ms: 0,
@@ -5321,13 +5320,16 @@ pub async fn catchup_update(
     prompt.push_str(&summary.text);
     let system = crate::catchup::effective_system_prompt(None);
     let model_began = std::time::Instant::now();
-    let raw = agent
-        .complete_prompt(&system, &prompt)
+    let completion = agent
+        .complete_prompt_with_meta(&system, &prompt)
         .await
         .map_err(|error| match error {
             crate::summarize::SummaryError::NotConfigured(_) => discuss_not_available(),
             other => ApiError::from(OpError::Summarizer(other)),
         })?;
+    let raw = completion.text;
+    let backend = completion.backend;
+    let model = completion.model.unwrap_or(model);
     let model_ms = u64::try_from(model_began.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (raw, delta_terms) = {
         let (raw, parsed) = crate::catchup::split_unknown_terms(&raw);
@@ -5473,7 +5475,7 @@ pub async fn catchup_update(
         text,
         text_html,
         unknown_terms: merged_terms,
-        backend: agent.backend().to_owned(),
+        backend: backend.clone(),
         model: model.clone(),
         stamp: stamp.clone(),
         created_ms: crate::store::now_ms(),
@@ -5510,7 +5512,7 @@ pub async fn catchup_update(
         text: merged.text.clone(),
         text_html: merged.text_html.clone(),
         unknown_terms: merged.unknown_terms.clone(),
-        backend: agent.backend().to_owned(),
+        backend,
         model,
         stamp,
     })))
@@ -5586,11 +5588,10 @@ pub async fn catchup_new_summary(
             "no new messages since the last summary".to_owned(),
         ));
     }
-    let model = state
-        .catchup_model
-        .as_deref()
-        .unwrap_or_else(|| agent.backend())
-        .to_owned();
+    let model = agent
+        .active_model()
+        .or_else(|| state.catchup_model.as_deref().map(str::to_owned))
+        .unwrap_or_else(|| agent.active_backend());
     let delta_set: std::collections::HashSet<MessageId> = delta_ids.iter().cloned().collect();
     let delta_messages: Vec<Message> = fetched
         .messages
@@ -5602,13 +5603,16 @@ pub async fn catchup_new_summary(
     let (prompt, _) = with_discuss_warmup(&state, &channel_id, &delta_built.prompt).await;
     let system = crate::catchup::effective_system_prompt(None);
     let model_began = std::time::Instant::now();
-    let raw = agent
-        .complete_prompt(&system, &prompt)
+    let completion = agent
+        .complete_prompt_with_meta(&system, &prompt)
         .await
         .map_err(|error| match error {
             crate::summarize::SummaryError::NotConfigured(_) => discuss_not_available(),
             other => ApiError::from(OpError::Summarizer(other)),
         })?;
+    let raw = completion.text;
+    let backend = completion.backend;
+    let model = completion.model.unwrap_or(model);
     let model_ms = u64::try_from(model_began.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (raw, delta_terms) = {
         let (raw, parsed) = crate::catchup::split_unknown_terms(&raw);
@@ -5662,8 +5666,8 @@ pub async fn catchup_new_summary(
             text: summary.text.clone(),
             text_html: summary.text_html.clone(),
             unknown_terms: summary.unknown_terms.clone(),
-            backend: agent.backend().to_owned(),
-            model,
+            backend: summary.backend.clone(),
+            model: summary.model.clone(),
             stamp: crate::contract::CatchupStamp {
                 context_ms,
                 model_ms,
@@ -5727,7 +5731,7 @@ pub async fn catchup_new_summary(
         text: text.clone(),
         text_html: text_html.clone(),
         unknown_terms: delta_terms.clone(),
-        backend: agent.backend().to_owned(),
+        backend: backend.clone(),
         model: model.clone(),
         stamp: stamp.clone(),
         created_ms: crate::store::now_ms(),
@@ -5771,7 +5775,7 @@ pub async fn catchup_new_summary(
         text,
         text_html,
         unknown_terms: delta_terms,
-        backend: agent.backend().to_owned(),
+        backend,
         model,
         stamp,
     })))

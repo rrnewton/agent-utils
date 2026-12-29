@@ -76,7 +76,9 @@ export function createHealthBanner(deps: HealthBannerDependencies): HealthBanner
             ? "Summaries are off: no model configured"
             : lastWarning.startsWith("Summaries paused:")
               ? "Summaries paused: all backends out of tokens"
-              : "Summaries may be incomplete",
+              : lastWarning.startsWith("Using ")
+                ? lastWarning
+                : "Summaries may be incomplete",
       );
       fullLines.push(lastWarning);
     }

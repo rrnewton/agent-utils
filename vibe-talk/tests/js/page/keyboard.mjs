@@ -4247,7 +4247,7 @@ test("`#2107 vibe-talk-shortcut-hover-hints`: every button with a shortcut shows
     const discussTip = await hover(page.el("discuss-open"));
     assert.ok(discussTip && !discussTip.hidden, `${platform}: no hint over Discuss`);
     assert.deepStrictEqual(discussTip.children.map((kid) => kid.textContent),
-      ["Discuss is unavailable: no summarizer is configured"],
+      ["Discuss is unavailable: no summarizer is configured (run 'vibe-talk status' or 'vibe-talk login')"],
       `${platform}: hint over Discuss says ${JSON.stringify(discussTip.children.map((kid) => kid.textContent))}`);
     await leave(page.el("discuss-open"));
     await shows(page.el("channel-send"), "Enter", "Send");

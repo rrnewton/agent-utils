@@ -91,6 +91,10 @@ export interface CatchupAnswer {
   /** Terms the answer said it did not understand (`#1351`), drawn collapsed. */
   unknown_terms: string[];
   stamp: CatchupStamp | null;
+  /** Backend slug that produced this summary (e.g. `codex_session`, `claude_session`, `gemini_api`). */
+  backend?: string;
+  /** Model name that produced this summary. */
+  model?: string;
   /** `#3233`: an unattended daily summary over 24 hours, read or not. */
   daily?: boolean;
 }
@@ -370,7 +374,7 @@ export interface DiscussPanel {
 }
 
 /** Why Discuss cannot work on a deployment with no direct LLM summarizer, said once. */
-export const DISCUSS_UNAVAILABLE_HINT = "Discuss is unavailable: no summarizer is configured";
+export const DISCUSS_UNAVAILABLE_HINT = "Discuss is unavailable: no summarizer is configured (run 'vibe-talk status' or 'vibe-talk login')";
 
 /** Why Discuss cannot work when the AI gateway refuses this server's agent identity (`#2964`). */
 export const DISCUSS_GATEWAY_HINT = "Discuss is unavailable: the AI gateway refused this server's agent identity";
@@ -494,6 +498,8 @@ export function asCatchupAnswer(value: unknown): CatchupAnswer {
     text: typeof record.text === "string" ? record.text : "",
     text_html: typeof record.text_html === "string" ? record.text_html : "",
     unknown_terms: stringsOf(record.unknown_terms),
+    backend: typeof record.backend === "string" ? record.backend : undefined,
+    model: typeof record.model === "string" ? record.model : undefined,
     stamp: rawStamp === null ? null : {
       context_ms: numberOrNull(rawStamp.context_ms) ?? 0,
       model_ms: numberOrNull(rawStamp.model_ms) ?? 0,
@@ -560,6 +566,8 @@ function asSavedAnswer(value: unknown): { answer: CatchupAnswer; created_ms: num
       text: typeof record.text === "string" ? record.text : "",
       text_html: typeof record.text_html === "string" ? record.text_html : "",
       unknown_terms: stringsOf(record.unknown_terms),
+      backend: typeof record.backend === "string" ? record.backend : undefined,
+      model: typeof record.model === "string" ? record.model : undefined,
       daily: record.view === "daily",
       stamp: rawStamp === null ? null : {
         context_ms: numberOrNull(rawStamp.context_ms) ?? 0,
@@ -896,18 +904,39 @@ export function countSince(unread: readonly CatchupUnreadRef[], time: string): n
   return count;
 }
 
+/** Short human-readable label for the subscription/backend that wrote a summary. */
+function formatBackendLabel(backend?: string, model?: string): string {
+  const name = backend === "codex_session"
+    ? "Codex"
+    : backend === "claude_session"
+      ? "Claude"
+      : backend === "gemini_api"
+        ? "Gemini"
+        : backend === "messages_api"
+          ? "Anthropic"
+          : backend || "";
+  if (name && model) return `${name} (${model})`;
+  return name || model || "";
+}
+
 /**
- * The debug line for one answer: `cache X ms · model Y ms · total Z ms · in A · out B`.
+ * The debug line for one answer: `[Provider (model) · ]cache X ms · model Y ms · total Z ms · in A · out B`.
  * Sizes are tokens where the gateway really reported them and characters where it did
  * not, and the unit is always named, so a char count never reads as a token count.
  */
-export function formatStampLine(stamp: CatchupStamp | null): string {
+export function formatStampLine(
+  stamp: CatchupStamp | null,
+  source?: { backend?: string; model?: string } | null,
+): string {
   if (stamp === null) return "";
-  const parts: string[] = [
+  const parts: string[] = [];
+  const label = source ? formatBackendLabel(source.backend, source.model) : "";
+  if (label) parts.push(label);
+  parts.push(
     `cache ${Math.round(stamp.context_ms)} ms`,
     `model ${Math.round(stamp.model_ms)} ms`,
     `total ${Math.round(stamp.total_ms)} ms`,
-  ];
+  );
   const size = (tokens: number | null, chars: number): string => tokens !== null ? `${tokens} tokens` : `${chars} chars`;
   parts.push(`in ${size(stamp.input_tokens, stamp.input_chars)}`);
   parts.push(`out ${size(stamp.output_tokens, stamp.output_chars)}`);
@@ -1027,7 +1056,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     drawAnswer(cached.answer, null);
     drawTerms(cached.answer);
     drawFooter(cached.answer, scope);
-    const stampLine = formatStampLine(cached.answer.stamp);
+    const stampLine = formatStampLine(cached.answer.stamp, cached.answer);
     deps.byId("discuss-stamp").textContent = stampLine;
     deps.byId("discuss-stamp").hidden = stampLine === "";
     deps.byId("discuss-retry").hidden = true;
@@ -2303,7 +2332,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         drawAnswer(answer, null);
         drawTerms(answer);
         drawFooter(answer, scope);
-        const stampLine = formatStampLine(answer.stamp);
+        const stampLine = formatStampLine(answer.stamp, answer);
         deps.byId("discuss-stamp").textContent = stampLine;
         deps.byId("discuss-stamp").hidden = stampLine === "";
         recordFor(scope, true);
@@ -2362,7 +2391,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         drawAnswer(answer, null);
         drawTerms(answer);
         drawFooter(answer, scope);
-        const stampLine = formatStampLine(answer.stamp);
+        const stampLine = formatStampLine(answer.stamp, answer);
         deps.byId("discuss-stamp").textContent = stampLine;
         deps.byId("discuss-stamp").hidden = stampLine === "";
         recordFor(scope, true);
@@ -2449,7 +2478,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
           drawAnswer(shape.summary, recordKeyFor(scope, shape.created_ms));
           drawTerms(shape.summary);
           drawFooter(shape.summary, scope);
-          const stampLine = formatStampLine(shape.summary.stamp);
+          const stampLine = formatStampLine(shape.summary.stamp, shape.summary);
           deps.byId("discuss-stamp").textContent = stampLine;
           deps.byId("discuss-stamp").hidden = stampLine === "";
           if (!quiet) {
@@ -2863,7 +2892,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         drawAnswer(answer, null);
         drawTerms(answer);
         drawFooter(answer, scope);
-        const stampLine = formatStampLine(answer.stamp);
+        const stampLine = formatStampLine(answer.stamp, answer);
         deps.byId("discuss-stamp").textContent = stampLine;
         deps.byId("discuss-stamp").hidden = stampLine === "";
         deps.byId("discuss-stale").hidden = true;
@@ -2880,7 +2909,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
           drawAnswer(previous, foldRecord);
           drawTerms(previous);
           drawFooter(previous, scope);
-          const stampLine = formatStampLine(previous.stamp);
+          const stampLine = formatStampLine(previous.stamp, previous);
           deps.byId("discuss-stamp").textContent = stampLine;
           deps.byId("discuss-stamp").hidden = stampLine === "";
           deps.byId("discuss-stale").hidden = staleWasHidden;
@@ -3349,7 +3378,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       drawAnswer(answer, restoredRecord);
       drawTerms(answer);
       drawFooter(answer, scope);
-      const stampLine = formatStampLine(answer.stamp);
+      const stampLine = formatStampLine(answer.stamp, answer);
       deps.byId("discuss-stamp").textContent = stampLine;
       deps.byId("discuss-stamp").hidden = stampLine === "";
       deps.byId("discuss-retry").hidden = true;

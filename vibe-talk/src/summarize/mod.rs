@@ -82,6 +82,7 @@ pub mod counters;
 pub mod discuss;
 pub mod failover;
 pub mod fake;
+pub mod gemini_api;
 pub mod health;
 pub mod messages_api;
 pub mod meta_gateway;
@@ -124,6 +125,7 @@ fn single_summarizer_for(llm: crate::config::LlmConfig) -> Arc<dyn Summarizer> {
         crate::config::LlmBackend::ClaudeSession => Arc::new(claude_session::new(llm)),
         crate::config::LlmBackend::CodexSession => Arc::new(codex_session::new(llm)),
         crate::config::LlmBackend::MuseExec => Arc::new(muse_exec::MuseExecSummarizer::new(llm)),
+        crate::config::LlmBackend::GeminiApi => Arc::new(gemini_api::GeminiApiSummarizer::new(llm)),
     }
 }
 
@@ -136,7 +138,8 @@ fn retune_for_catchup(mut llm: crate::config::LlmConfig) -> crate::config::LlmCo
         crate::config::LlmBackend::MessagesApi
         | crate::config::LlmBackend::ClaudeSession
         | crate::config::LlmBackend::CodexSession
-        | crate::config::LlmBackend::MuseExec => CATCHUP_MAX_TOKENS_MESSAGES,
+        | crate::config::LlmBackend::MuseExec
+        | crate::config::LlmBackend::GeminiApi => CATCHUP_MAX_TOKENS_MESSAGES,
     });
     llm.timeout_secs = llm.timeout_secs.max(match llm.backend {
         crate::config::LlmBackend::MuseExec => CATCHUP_MUSE_TIMEOUT_SECS,
@@ -173,6 +176,8 @@ pub fn summarizer_for(
                 .iter()
                 .map(|entry| failover::FailoverBackend {
                     label: format!("{}:{}", entry.backend.as_str(), entry.model),
+                    backend_slug: entry.backend.as_str(),
+                    model: entry.model.clone(),
                     provider: entry.backend.quota_provider(),
                     summarizer: single_summarizer_for(entry.clone()),
                 })
@@ -227,6 +232,8 @@ pub fn catchup_summarizer_for(summaries: &SummariesConfig) -> Option<Arc<dyn Sum
                 let tuned = retune_for_catchup(entry.clone());
                 failover::FailoverBackend {
                     label: format!("{}:{}", tuned.backend.as_str(), tuned.model),
+                    backend_slug: tuned.backend.as_str(),
+                    model: tuned.model.clone(),
                     provider: tuned.backend.quota_provider(),
                     summarizer: single_summarizer_for(tuned),
                 }
@@ -457,6 +464,17 @@ impl SummaryError {
     }
 }
 
+/// One completed prompt answer paired with the backend and model that produced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptCompletion {
+    /// Model text response.
+    pub text: String,
+    /// Backend slug that actually produced this response.
+    pub backend: String,
+    /// Model name that actually produced this response, when known.
+    pub model: Option<String>,
+}
+
 /// Something that can turn one message into one line.
 #[async_trait]
 pub trait Summarizer: Send + Sync {
@@ -472,6 +490,19 @@ pub trait Summarizer: Send + Sync {
     /// line — and a cache key naming a backend that is not the one answering is the
     /// silent-stale-summary failure with the labels swapped.
     fn backend(&self) -> &'static str;
+
+    /// The backend slug that served the most recent successful call.
+    /// Differs from [`Self::backend`] on failover chains, where the active entry moves as
+    /// subscriptions run out of quota.
+    fn active_backend(&self) -> String {
+        self.backend().to_owned()
+    }
+
+    /// The model name that served the most recent successful call, when known dynamically
+    /// (for failover chains).
+    fn active_model(&self) -> Option<String> {
+        None
+    }
 
     /// Everything else this backend contributes to [`policy_version`].
     ///
@@ -545,6 +576,21 @@ pub trait Summarizer: Send + Sync {
     async fn complete_prompt(&self, system: &str, prompt: &str) -> Result<String, SummaryError> {
         let _ = (system, prompt);
         Err(SummaryError::NotConfigured("summaries.llm"))
+    }
+
+    /// Run a free-form prompt and return the answer together with the exact backend/model
+    /// that produced it (avoiding shared-state races on failover chains).
+    async fn complete_prompt_with_meta(
+        &self,
+        system: &str,
+        prompt: &str,
+    ) -> Result<PromptCompletion, SummaryError> {
+        let text = self.complete_prompt(system, prompt).await?;
+        Ok(PromptCompletion {
+            text,
+            backend: self.backend().to_owned(),
+            model: self.active_model(),
+        })
     }
 
     /// Answer one Discuss follow-up, with read-only tools offered. `#1356
@@ -674,6 +720,9 @@ pub fn policy_version_v2(prompt: &str, config: &SummariesConfig, backend: &str) 
                 llm.model,
                 llm.reasoning_effort.as_str()
             ),
+            crate::config::LlmBackend::GeminiApi => {
+                format!("{}|{}|{}", llm.backend.as_str(), llm.model, llm.max_tokens)
+            }
         };
         // `#1324 per-kind-summarizer-model`: cache keys use the EFFECTIVE model per kind.
         // No overrides, no segment: existing deployments keep their keys byte for byte.

@@ -935,6 +935,8 @@ pub enum LlmBackend {
     /// One isolated `muse exec` harness process per call, bounded by a pool.
     /// `#2964 vibe-talk-summariser-gateway-403`.
     MuseExec,
+    /// One direct Google Gemini `generateContent` HTTP call per summary, tools off.
+    GeminiApi,
 }
 
 impl LlmBackend {
@@ -947,6 +949,7 @@ impl LlmBackend {
             Self::ClaudeSession => "claude_session",
             Self::CodexSession => "codex_session",
             Self::MuseExec => "muse_exec",
+            Self::GeminiApi => "gemini_api",
         }
     }
 
@@ -957,7 +960,7 @@ impl LlmBackend {
         match self {
             Self::ClaudeSession => Some("claude"),
             Self::CodexSession => Some("codex"),
-            Self::MessagesApi | Self::MetaGateway | Self::MuseExec => None,
+            Self::MessagesApi | Self::MetaGateway | Self::MuseExec | Self::GeminiApi => None,
         }
     }
 }
@@ -1297,6 +1300,10 @@ pub const DEFAULT_LLM_MODEL: &str = "claude-haiku-4-5";
 pub const DEFAULT_CLAUDE_SESSION_MODEL: &str = "claude-haiku-5-5";
 /// Default cheapest model for the `codex_session` backend.
 pub const DEFAULT_CODEX_SESSION_MODEL: &str = "gpt-5.4-mini";
+/// Default cheapest model for the `gemini_api` backend.
+pub const DEFAULT_GEMINI_API_MODEL: &str = "gemini-2.5-flash-lite";
+/// Default base URL for the Google Gemini `generateContent` API.
+pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 /// Warm sessions the `claude_session` backend keeps when unnamed. `#1331`.
 pub const DEFAULT_CLAUDE_POOL_SIZE: u32 = 1;
 /// Turns one warm session serves before recycling when unnamed. `#1331`.
@@ -4096,19 +4103,22 @@ fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigE
     // from one to the other fails loudly instead of half-applying.
     let backend = file.backend.unwrap_or(LlmBackend::MessagesApi);
     let reasoning_effort = file.reasoning_effort.unwrap_or(ReasoningEffort::DEFAULT);
-    if backend == LlmBackend::MessagesApi && file.reasoning_effort.is_some() {
+    if matches!(backend, LlmBackend::MessagesApi | LlmBackend::GeminiApi)
+        && file.reasoning_effort.is_some()
+    {
         return Err(invalid(
             "reasoning_effort",
             "is a meta_gateway or muse_exec setting and this section says neither; \
-             the messages_api backend sends no reasoning effort"
+             this backend sends no reasoning effort"
                 .to_owned(),
         ));
     }
-    if backend == LlmBackend::MetaGateway && file.dialect.is_some() {
+    if matches!(backend, LlmBackend::MetaGateway | LlmBackend::GeminiApi) && file.dialect.is_some()
+    {
         return Err(invalid(
             "dialect",
-            "names a messages_api wire dialect and this section says backend = \"meta_gateway\"; \
-             the gateway backend has one wire shape, so delete this line"
+            "names a messages_api wire dialect and this section does not use messages_api; \
+             delete this line"
                 .to_owned(),
         ));
     }
@@ -4132,6 +4142,7 @@ fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigE
         }
         None if backend == LlmBackend::ClaudeSession => DEFAULT_CLAUDE_SESSION_MODEL.to_owned(),
         None if backend == LlmBackend::CodexSession => DEFAULT_CODEX_SESSION_MODEL.to_owned(),
+        None if backend == LlmBackend::GeminiApi => DEFAULT_GEMINI_API_MODEL.to_owned(),
         None => DEFAULT_LLM_MODEL.to_owned(),
     };
     // Each of these is spliced into a URL path on the Vertex dialect, so each is held to the
@@ -4251,6 +4262,30 @@ fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigE
             return Err(ConfigError::Missing(
                 "summaries.llm.client_identity_file (the meta_gateway backend authenticates by \
                  client certificate, from a PEM file holding the certificate chain and its key)"
+                    .to_owned(),
+            ));
+        }
+    } else if backend == LlmBackend::GeminiApi {
+        for (field, set) in [
+            ("project", project.is_some()),
+            ("region", region.is_some()),
+            ("bearer_token_file", bearer_token_file.is_some()),
+            ("bearer_token_command", bearer_token_command.is_some()),
+            ("client_identity_file", client_identity_file.is_some()),
+        ] {
+            if set {
+                return Err(invalid(
+                    field,
+                    "is not a gemini_api setting; the Gemini API backend authenticates with \
+                     api_key_file alone"
+                        .to_owned(),
+                ));
+            }
+        }
+        if api_key_file.is_none() {
+            return Err(ConfigError::Missing(
+                "summaries.llm.api_key_file (the gemini_api backend requires a file holding the \
+                 Google AI Studio / Gemini API key)"
                     .to_owned(),
             ));
         }
@@ -4413,7 +4448,7 @@ fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigE
                     .to_owned(),
             )?;
         }
-        LlmBackend::MessagesApi | LlmBackend::MetaGateway => {
+        LlmBackend::MessagesApi | LlmBackend::MetaGateway | LlmBackend::GeminiApi => {
             refuse(
                 &claude_keys,
                 "is a claude_session setting and this section does not say backend = \
@@ -4468,13 +4503,14 @@ fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigE
                     .to_owned(),
             ));
         }
+        None if backend == LlmBackend::GeminiApi => DEFAULT_GEMINI_BASE_URL.to_owned(),
         None => match dialect {
             LlmDialect::Anthropic => DEFAULT_ANTHROPIC_BASE_URL.to_owned(),
             LlmDialect::Vertex => vertex_base_url(region.as_deref().unwrap_or("global")),
         },
     };
     let parsed = reqwest::Url::parse(&base_url)
-        .map_err(|error| invalid("base_url", format!("{base_url:?} is not a URL ({error})")))?;
+        .map_err(|_| invalid("base_url", "is not a valid URL".to_owned()))?;
     let loopback = matches!(
         parsed.host(),
         Some(url::Host::Ipv4(ip)) if ip.is_loopback()
@@ -4489,13 +4525,16 @@ fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigE
             return Err(invalid(
                 "base_url",
                 format!(
-                    "{base_url:?} uses {other:?}; use https (plain http is accepted only for a \
-                     loopback address)"
+                    "uses {other:?}; use https (plain http is accepted only for a loopback address)"
                 ),
             ))
         }
     }
-    if parsed.query().is_some() || parsed.fragment().is_some() || !parsed.username().is_empty() {
+    if parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
         return Err(invalid(
             "base_url",
             "must be a plain base URL, with no credentials, query or fragment".to_owned(),
@@ -4540,7 +4579,7 @@ fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigE
     }
 
     let max_tokens = file.max_tokens.unwrap_or(match backend {
-        LlmBackend::MessagesApi => DEFAULT_LLM_MAX_TOKENS,
+        LlmBackend::MessagesApi | LlmBackend::GeminiApi => DEFAULT_LLM_MAX_TOKENS,
         LlmBackend::MetaGateway => DEFAULT_META_GATEWAY_MAX_TOKENS,
         LlmBackend::ClaudeSession | LlmBackend::CodexSession | LlmBackend::MuseExec => {
             DEFAULT_LLM_MAX_TOKENS

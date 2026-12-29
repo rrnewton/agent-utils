@@ -2365,6 +2365,46 @@ framework. The default model is `claude-haiku-4-5`, a small fast model whose nam
 
 The startup log names the summariser, its backend or dialect and the model, never a credential.
 
+### Dedicated server sign-ins (Codex and Claude warm sessions)
+
+When using `codex_session` or `claude_session` (alone or inside `[[summaries.llm.backends]]`),
+signing the server in is an explicit setup step. Give the server its **own** dedicated credential
+directories (`~/.config/vibe-talk/creds/codex` and `~/.config/vibe-talk/creds/claude`) and never
+copy or bind-mount the host coding agents' `~/.codex` or `~/.claude` logins:
+
+- **Rotating OAuth refresh tokens:** a token renewed by the server invalidates the copy held by
+  your coding agents (and vice versa), breaking whichever side refreshes second.
+- **Least privilege:** the server only needs the narrow summary/Discuss login, not agent session
+  histories, workspace settings, or other host credentials.
+
+Check provider status and sign in headless (no browser required on the server host):
+
+```bash
+vibe-talk status            # exits 1 if any configured provider is not signed in
+vibe-talk login codex       # headless device auth into ~/.config/vibe-talk/creds/codex
+vibe-talk login claude      # prints OAuth URL and prompts for paste-back code
+```
+
+Because the container bind-mounts those credential directories `:rw,Z`, a new sign-in takes effect
+without restarting the server.
+
+### Google Gemini API (`gemini_api`)
+
+```toml
+[summaries.llm]
+backend = "gemini_api"
+api_key_file = "/run/secrets/gemini-api-key"   # the key alone, read at call time
+# model = "gemini-2.5-flash-lite"              # default (cheapest Gemini model; configurable)
+```
+
+Sent as `POST https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`
+with `x-goog-api-key` and **no `tools` or `toolConfig` fields** (tool-free by construction).
+**Privacy warning:** under Google's Gemini API Additional Terms of Service
+(`https://ai.google.dev/gemini-api/terms`, Unpaid Services), free-tier prompts and responses may
+be used to improve Google products and read by human reviewers (*"Do not submit sensitive,
+confidential, or personal information to the Unpaid Services."*). Only use a **Paid-tier** API
+key (with Cloud Billing linked) for private chats.
+
 ### The Anthropic API
 
 ```toml

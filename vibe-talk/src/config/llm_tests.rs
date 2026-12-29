@@ -963,3 +963,49 @@ fn multi_harness_backends_parse_in_order_with_cheapest_defaults() {
     assert_eq!(llm.fallback_cooldown_seconds, 180);
     assert_eq!(llm.backends[1].fallback_cooldown_seconds, 180);
 }
+
+#[test]
+fn gemini_api_parses_standalone_and_in_three_provider_failover_chain() {
+    let solo = load(
+        "[summaries.llm]\n\
+         backend = \"gemini_api\"\n\
+         api_key_file = \"/run/secrets/gemini-key\"\n",
+    )
+    .expect("valid standalone gemini_api config");
+    let llm = solo.summaries.llm.expect("llm configured");
+    assert_eq!(llm.backend, LlmBackend::GeminiApi);
+    assert_eq!(llm.model, DEFAULT_GEMINI_API_MODEL);
+    assert_eq!(llm.base_url, DEFAULT_GEMINI_BASE_URL);
+
+    // Missing api_key_file is refused.
+    assert!(load("[summaries.llm]\nbackend = \"gemini_api\"\n").is_err());
+
+    // URL userinfo (including password-only) is refused before logging.
+    assert!(load(
+        "[summaries.llm]\n\
+         backend = \"gemini_api\"\n\
+         api_key_file = \"/run/secrets/gemini-key\"\n\
+         base_url = \"https://:secret@generativelanguage.googleapis.com/v1beta\"\n",
+    )
+    .is_err());
+
+    // Three-provider failover chain: Codex -> Claude -> Gemini API.
+    let chain = load(
+        "[summaries.llm]\n\
+         requests_per_minute = 15\n\
+         [[summaries.llm.backends]]\n\
+         backend = \"codex_session\"\n\
+         [[summaries.llm.backends]]\n\
+         backend = \"claude_session\"\n\
+         [[summaries.llm.backends]]\n\
+         backend = \"gemini_api\"\n\
+         api_key_file = \"/run/secrets/gemini-key\"\n",
+    )
+    .expect("valid three-provider failover config");
+    let chain_llm = chain.summaries.llm.expect("llm configured");
+    assert_eq!(chain_llm.backends.len(), 3);
+    assert_eq!(chain_llm.backends[0].backend, LlmBackend::CodexSession);
+    assert_eq!(chain_llm.backends[1].backend, LlmBackend::ClaudeSession);
+    assert_eq!(chain_llm.backends[2].backend, LlmBackend::GeminiApi);
+    assert_eq!(chain_llm.backends[2].model, DEFAULT_GEMINI_API_MODEL);
+}
