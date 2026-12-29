@@ -3618,8 +3618,19 @@ fn handle(
                         resources.disk_bytes,
                     );
                 }
+                let last_submitter_slot =
+                    ad.submitter_limits.get(&j.submitter).is_some_and(|limit| {
+                        let running = mine
+                            .iter()
+                            .filter(|active| active.submitter == j.submitter)
+                            .count() as u64;
+                        running.saturating_add(1) >= limit.jobs
+                    });
                 eligible.retain(|(i, _)| {
-                    all[*i].id == j.id || fits_beside_reservation(&ad, j, &all[*i], &backfill)
+                    let candidate = &all[*i];
+                    candidate.id == j.id
+                        || ((!last_submitter_slot || candidate.submitter != j.submitter)
+                            && fits_beside_reservation(&ad, j, candidate, &backfill))
                 });
                 if eligible.is_empty() {
                     return Ok((
@@ -6028,6 +6039,90 @@ mod tests {
         young.submitted_ms = now;
         let why = explain(&cfg, &young, &all, &w, now);
         assert!(why.starts_with("eligible"), "{why}");
+    }
+
+    #[test]
+    fn a_large_reservation_keeps_its_submitter_slot_during_claim() {
+        let now = now_ms();
+        let state = std::env::temp_dir().join(format!(
+            "farmd-reserved-submitter-slot-{}-{now}",
+            std::process::id()
+        ));
+        dirs(&state).unwrap();
+        let cfg = ServerConfig::new(state.clone());
+        let worker_token = mint(&state, "box", "worker").unwrap();
+        let call = |verb: &str, body: Value| {
+            handle(
+                &cfg,
+                Request {
+                    schema: WIRE.into(),
+                    verb: verb.into(),
+                    token: Some(worker_token.clone()),
+                    body,
+                    blob_len: 0,
+                    blob_sha256: None,
+                },
+                Incoming::Bytes(vec![]),
+                Duration::from_secs(2),
+            )
+            .unwrap()
+            .0
+        };
+
+        let record = |sequence: u64, submitter: &str, cpus: u64, age: u64, running: bool| -> Record {
+            let id = format!("job-{sequence:06}");
+            let submitted = now - age;
+            let attempts = if running {
+                json!([{"worker": "box", "generation": 1, "lease_expires_ms": now + 60_000,
+                        "started_ms": now - 1_000, "outcome": null, "reason": null}])
+            } else {
+                json!([])
+            };
+            serde_json::from_value(json!({
+                "schema": JOB_SCHEMA, "id": id, "sequence": sequence, "submitter": submitter,
+                "body_sha256": "0".repeat(64), "state": if running {"running"} else {"queued"},
+                "submitted_ms": submitted, "updated_ms": if running {now - 1_000} else {submitted},
+                "attempts": attempts,
+                "cancel_requested": false, "log_bytes": 0, "log_truncated": false,
+                "artifacts": [], "missing_outputs": [], "stale_rejections": [],
+                "result_reason": null, "exit_code": null, "progress": null,
+                "spec": {"idempotency_key": id, "label": id, "class": "ci", "profile": "p",
+                    "input": {"kind": "none"}, "resources": {"cpus": cpus,
+                    "memory_bytes": 1000, "disk_bytes": 0, "exclusive": false},
+                    "requirements": [], "timeout_secs": 60, "max_attempts": 1, "outputs": []}
+            }))
+            .unwrap()
+        };
+        let old = record(1, "older", 8, 700_000, true);
+        let large = record(2, "guest", 16, 600_001, false);
+        let same_submitter = record(3, "guest", 2, 1_000, false);
+        let spare = record(4, "peer", 2, 1_000, false);
+        for job in [&old, &large, &same_submitter, &spare] {
+            save_job(&state, job).unwrap();
+        }
+        atomic_write(&priority_path(&state, &same_submitter), b"50").unwrap();
+
+        let claim = |free_cpus: u64| call("claim", json!({"ad": {
+            "labels": [], "profiles": [{"name": "p", "classes": ["ci"]}],
+            "allowed_submitters": ["older", "guest", "peer"],
+            "submitter_limits": {"guest": {"classes": ["ci"], "cpu_millicores": 16000,
+                "memory_bytes": 2000, "timeout_secs": 60, "jobs": 1}},
+            "slots": 4, "cpus": 18, "memory_bytes": 10_000, "disk_bytes": 0,
+            "free_cpus": free_cpus, "free_memory_bytes": 9_000, "free_disk_bytes": 0,
+            "running": 1, "vetoed": false, "can_claim": true
+        }}));
+        assert_eq!(claim(10)["job"]["id"], spare.id);
+        assert_eq!(
+            jobs(&state).unwrap().iter().find(|job| job.id == same_submitter.id)
+                .unwrap().state,
+            "queued"
+        );
+        call("report", json!({
+            "job_id": old.id, "generation": 1, "outcome": "succeeded",
+            "reason": "older job finished", "exit_code": 0, "missing_outputs": []
+        }));
+        assert_eq!(claim(16)["job"]["id"], large.id);
+        std::fs::remove_dir_all(&state).unwrap();
     }
 
     #[test]
