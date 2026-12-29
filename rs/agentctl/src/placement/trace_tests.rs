@@ -4213,7 +4213,11 @@ fn a_second_cache_is_its_own_allocation_at_census_with_its_own_face_and_reading(
         .iter()
         .filter(|a| a.category == Category::Cache)
         .collect();
-    assert_eq!(caches.len(), 2, "two caches, not one overwritten by the other");
+    assert_eq!(
+        caches.len(),
+        2,
+        "two caches, not one overwritten by the other"
+    );
     let first = caches
         .iter()
         .find(|a| a.path.as_deref() == Some("/lane/inc-1/cache"))
@@ -4233,4 +4237,132 @@ fn a_second_cache_is_its_own_allocation_at_census_with_its_own_face_and_reading(
         Some(lab.host().measure("/lane/inc-1/cache2").unwrap())
     );
     assert!(second.last_known_referenced > first.last_known_referenced);
+}
+
+// ---------- delta review 2: the hash chain is anchored and compared ----------
+
+fn forge_the_lease(lab: &Lab) {
+    // A lease for this incarnation that parses, with a later `effective`: not foreign, not
+    // corrupt, only not what the reaper wrote.
+    let mut forged = lab.lease();
+    forged.effective += 3600;
+    lab.p
+        .backend
+        .lane_writes_contract_file(LEASE, &serde_json::to_string_pretty(&forged).unwrap())
+        .expect("an accident-only boundary does not prevent the write");
+}
+
+#[test]
+fn a_lease_the_lane_rewrote_is_tamper_before_the_next_fire_and_the_chain_is_never_repaired() {
+    // Before any fire sees it: the coordinator reads the files as they are now against the
+    // digest the reaper wrote.
+    let mut lab = Lab::new();
+    lab.p.backend.caps.contract_boundary = Boundary::AccidentOnly;
+    let _ = lab.est();
+    lab.advance(lab.policy().poll_interval);
+    assert!(!lab.p.census_pass(INC).unwrap().tamper);
+    forge_the_lease(&lab);
+    assert!(
+        lab.p.census_pass(INC).unwrap().tamper,
+        "a valid lease that the reaper did not write is a break at the next observation"
+    );
+
+    // After a fire has seen it and acted on what the files say: the chain is broken for good, its
+    // head is not recomputed over the forged lease, and later fires do not repair it.
+    let mut lab = Lab::new();
+    lab.p.backend.caps.contract_boundary = Boundary::AccidentOnly;
+    let _ = lab.est();
+    lab.advance(lab.policy().poll_interval);
+    let head = lab.node().chain_head;
+    forge_the_lease(&lab);
+    lab.advance(2 * lab.policy().poll_interval);
+    assert_eq!(
+        lab.node().chain_head,
+        head,
+        "the head is not silently rehashed over the lease the lane wrote"
+    );
+    assert!(lab.p.census_pass(INC).unwrap().tamper);
+    lab.advance(3 * lab.policy().poll_interval);
+    assert_eq!(lab.node().chain_head, head, "and no later fire repairs it");
+    assert!(
+        lab.p.census_pass(INC).unwrap().tamper,
+        "the flag is not cleared either"
+    );
+}
+
+#[test]
+fn a_lease_that_does_not_parse_is_tamper_and_the_node_still_answers() {
+    let mut lab = Lab::new();
+    lab.p.backend.caps.contract_boundary = Boundary::AccidentOnly;
+    let _ = lab.est();
+    lab.advance(lab.policy().poll_interval);
+    lab.p
+        .backend
+        .lane_writes_contract_file(LEASE, "{ not a lease")
+        .expect("an accident-only boundary does not prevent the write");
+    let row = lab.p.census_pass(INC).unwrap();
+    assert_eq!(
+        row.node,
+        Reachable::Yes,
+        "a corrupt lease is not a silent node"
+    );
+    assert!(row.tamper, "it is tamper");
+}
+
+#[test]
+fn leases_the_reaper_extended_move_the_chain_and_the_anchor_and_are_no_tamper() {
+    let mut lab = Lab::new();
+    lab.p.backend.caps.contract_boundary = Boundary::AccidentOnly;
+    let est = lab.est();
+    lab.advance(lab.policy().poll_interval);
+    let first = lab.p.census_pass(INC).unwrap();
+    assert!(!first.tamper);
+    let anchor = first.contract_chain_anchor.clone();
+    // Two renewals, two fires, and no observation between them: the anchor is two links back,
+    // which the node's chain still reaches.
+    for _ in 0..2 {
+        let ours = lab.lease().ours;
+        lab.p
+            .backend
+            .request(
+                &est.node,
+                &InboxRequest::Renew {
+                    new_ours: ours - 60,
+                },
+            )
+            .unwrap();
+        lab.advance(lab.policy().poll_interval);
+    }
+    assert!(lab.node().chain_head != *first.contract_hash_chain.last().unwrap());
+    let row = lab.p.census_pass(INC).unwrap();
+    assert!(!row.tamper, "the reaper's own changes are no tamper");
+    assert_eq!(
+        row.contract_hash_chain.len(),
+        first.contract_hash_chain.len() + 2
+    );
+    assert_ne!(row.contract_chain_anchor, anchor, "the anchor moved");
+    assert_eq!(
+        row.contract_chain_anchor,
+        *row.contract_hash_chain.last().unwrap()
+    );
+    assert!(row.contract_hash_chain.contains(&anchor));
+}
+
+#[test]
+fn a_chain_that_does_not_reach_the_anchor_is_tamper() {
+    use super::super::nodefiles::{NodeRow, ROW};
+    let mut lab = Lab::new();
+    lab.p.backend.caps.contract_boundary = Boundary::AccidentOnly;
+    let _ = lab.est();
+    lab.advance(lab.policy().poll_interval);
+    assert!(!lab.p.census_pass(INC).unwrap().tamper);
+    // The lane rewrites the reaper's row, history included: a chain of its own making.
+    let mut node: NodeRow = load(&lab.p.backend.store(), ROW).unwrap();
+    node.chain_links = vec!["a-chain-of-the-lanes-own".to_owned()];
+    node.chain_head = "a-chain-of-the-lanes-own".to_owned();
+    lab.p
+        .backend
+        .lane_writes_contract_file(ROW, &serde_json::to_string_pretty(&node).unwrap())
+        .unwrap();
+    assert!(lab.p.census_pass(INC).unwrap().tamper);
 }

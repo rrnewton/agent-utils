@@ -20,7 +20,8 @@ pub(crate) enum Fence {
 }
 
 /// How the contract is protected from the lane.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum Boundary {
     /// Files owned by another uid.
     OtherUid,
@@ -90,7 +91,8 @@ impl Capabilities {
 }
 
 /// What the plan promises the node can reach.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum EgressPlan {
     /// A private checkout, reached through the platform's own adopted checkout.
     AdoptedCheckout,
@@ -291,6 +293,14 @@ pub(crate) struct NodeObservation {
     pub(crate) begun_at: Option<Secs>,
     /// The hash chain over the contract files and the lease, as the reaper last wrote it.
     pub(crate) chain_head: String,
+    /// Every head of that chain since the contract was written, oldest first.
+    pub(crate) chain_links: Vec<String>,
+    /// The reaper found the files other than as it last wrote them, at a fire. Sticky.
+    pub(crate) chain_broken: bool,
+    /// The files read now are not what the reaper last wrote: changed since its last fire.
+    pub(crate) files_changed: bool,
+    /// The lease file is there and does not parse.
+    pub(crate) lease_unreadable: bool,
     /// The reaper's own state.
     pub(crate) reaper: super::nodefiles::ReaperState,
     /// The incarnation was swept.

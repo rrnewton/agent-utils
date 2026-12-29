@@ -617,6 +617,13 @@ impl<B: Backend> Placement<B> {
             Err(refusal) => return Err(self.refuse_held(&mut row, refusal)),
         };
         self.record_checkout(&mut row, &facts);
+        row.plans = super::census::Plans {
+            egress: Some(request.egress.clone()),
+            build_pin: request.pin.build_id.clone(),
+            base_commit: facts.base.clone(),
+            dirty: !facts.clean,
+        };
+        row.contract_boundary = Some(self.backend.capabilities().contract_boundary);
         self.save(&row);
         if let Some(refusal) = self.judge_checkout(request, &facts) {
             return Err(self.refuse_held(&mut row, refusal));
@@ -627,6 +634,14 @@ impl<B: Backend> Placement<B> {
         self.save(&row);
         if let Err(refusal) = self.backend.write_contract(&node, &contract) {
             return Err(self.refuse_held(&mut row, refusal));
+        }
+        // The anchor starts at the first head of the chain the node holds for the contract just
+        // written, before the lane has run anything.
+        if let Ok(observation) = self.backend.observe_node(&reservation) {
+            if let Some(first) = observation.chain_links.first() {
+                row.contract_chain_anchor.clone_from(first);
+            }
+            row.contract_hash_chain = observation.chain_links;
         }
 
         // StartReaper. The coordinator first records that arming began: a crash between the verb
@@ -700,7 +715,7 @@ impl<B: Backend> Placement<B> {
         }
         let plan = Self::plan(request);
         // The plan is the coordinator's to record, and it is recorded before an input is sent.
-        row.plans = plan
+        row.deliveries = plan
             .inputs
             .iter()
             .map(|input| super::census::PlannedInput {
@@ -1256,10 +1271,27 @@ impl<B: Backend> Placement<B> {
                 {
                     row.tamper = true;
                 }
+                // The chain is tamper evidence: the coordinator's anchor must be a head the node's
+                // chain reaches, the files must read as the reaper last wrote them, and the
+                // lease must parse. A break is `contract-tamper` for good, and the anchor does
+                // not move past it.
+                let chain_holds = row.contract_chain_anchor.is_empty()
+                    || observation.chain_links.contains(&row.contract_chain_anchor);
+                if !chain_holds
+                    || observation.chain_broken
+                    || observation.files_changed
+                    || observation.lease_unreadable
+                {
+                    row.tamper = true;
+                } else if !row.tamper {
+                    if let Some(head) = observation.chain_links.last() {
+                        row.contract_chain_anchor.clone_from(head);
+                    }
+                }
                 // A stale revision is refused, never merged: its flags do not merge either.
                 let flags = NodeFlags {
                     begun_at: observation.begun_at,
-                    chain_head: observation.chain_head.clone(),
+                    chain_links: observation.chain_links.clone(),
                     reaper: Some(observation.reaper.clone()),
                     swept: observation.swept,
                     refused: observation.refused,

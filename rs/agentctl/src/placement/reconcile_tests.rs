@@ -631,16 +631,28 @@ fn the_census_row_keeps_what_the_node_wrote_and_what_the_coordinator_expects_as_
         "the reaper's acknowledgement of begin, and when, is a field of the row"
     );
     assert!(
-        !row.contract_chain_head.is_empty(),
+        !row.contract_hash_chain.is_empty(),
         "the contract's hash chain is kept"
     );
+    assert_eq!(
+        row.contract_chain_anchor,
+        *row.contract_hash_chain.last().unwrap(),
+        "and the coordinator holds its head as the anchor"
+    );
+    assert_eq!(row.contract_boundary, Some(Boundary::OtherUid));
+    assert_eq!(row.plans.egress, Some(EgressPlan::AdoptedCheckout));
+    assert!(!row.plans.build_pin.is_empty() && !row.plans.base_commit.is_empty());
+    assert!(!row.plans.dirty);
     let reaper = row
         .contract_reaper
         .clone()
         .expect("the reaper's own state is kept");
     assert!(reaper.armed && reaper.last_fire > 0 && reaper.next_fire >= reaper.last_fire);
     assert_eq!(
-        row.plans.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(),
+        row.deliveries
+            .iter()
+            .map(|p| p.key.as_str())
+            .collect::<Vec<_>>(),
         vec!["placement:inc-1:brief"],
         "the delivery plan the coordinator wrote before it sent anything"
     );
@@ -1020,7 +1032,7 @@ fn the_first_begin_acknowledgement_stands_and_the_chain_and_reaper_state_follow_
     let mut row = row(true);
     let first = super::super::census::NodeFlags {
         begun_at: Some(100),
-        chain_head: "head-1".to_owned(),
+        chain_links: vec!["head-1".to_owned()],
         ..Default::default()
     };
     row.merge_flags(first);
@@ -1028,12 +1040,12 @@ fn the_first_begin_acknowledgement_stands_and_the_chain_and_reaper_state_follow_
     // restarted): when teardown began is when it was first seen to begin, not when it was last read.
     let later = super::super::census::NodeFlags {
         begun_at: Some(900),
-        chain_head: "head-2".to_owned(),
+        chain_links: vec!["head-1".to_owned(), "head-2".to_owned()],
         ..Default::default()
     };
     row.merge_flags(later);
     assert_eq!(row.begun_at, Some(100));
-    assert_eq!(row.contract_chain_head, "head-2");
+    assert_eq!(row.contract_hash_chain, ["head-1", "head-2"]);
     // A node that does not say it began never erases a begin it did say.
     row.merge_flags(super::super::census::NodeFlags::default());
     assert_eq!(row.begun_at, Some(100));

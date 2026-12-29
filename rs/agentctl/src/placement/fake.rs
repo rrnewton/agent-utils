@@ -22,7 +22,7 @@ use super::nodefiles::{
     HARVEST_CREDENTIAL, LEASE, MANIFEST, NODE_CREDENTIAL, REJECTED, ROW,
 };
 use super::policy::PlacementPolicy;
-use super::reaper::{chain_head, tick, Rejection, TickEnv, TickReport};
+use super::reaper::{files_digest, start_chain, tick, Rejection, TickEnv, TickReport};
 use super::store::{FlakyStore, FsStore, NodeStore, SyncLog};
 use super::types::{Reason, Refusal, Secs, Step};
 use std::path::PathBuf;
@@ -903,11 +903,23 @@ impl Backend for FakeBackend {
             return Err(Unreadable("the node does not answer".to_owned()));
         }
         let store = self.store();
-        let (Some(row), Some(lease)) = (load::<NodeRow>(&store, ROW), load(&store, LEASE)) else {
+        let Some(row) = load::<NodeRow>(&store, ROW) else {
             return Err(Unreadable("no node row".to_owned()));
         };
+        // A lease file that is there and does not parse is a thing to report, not a node that
+        // does not answer: the row's last copy stands in for it, and the flag says so.
+        let lease = load::<super::lease::Lease>(&store, LEASE);
+        let lease_unreadable = lease.is_none() && store.read(LEASE).is_some();
+        if lease.is_none() && !lease_unreadable {
+            return Err(Unreadable("no lease".to_owned()));
+        }
+        let files_changed = lease.as_ref().is_none_or(|lease| {
+            !row.files_digest.is_empty() && files_digest(&store, lease) != row.files_digest
+        });
         let mut sections = row.sections.clone();
-        sections.lease = Some(lease);
+        if lease.is_some() {
+            sections.lease = lease;
+        }
         let rejected = store
             .list(REJECTED)
             .iter()
@@ -918,6 +930,10 @@ impl Backend for FakeBackend {
             sections,
             begun_at: row.begun_at,
             chain_head: row.chain_head.clone(),
+            chain_links: row.chain_links.clone(),
+            chain_broken: row.chain_broken,
+            files_changed,
+            lease_unreadable,
             reaper: row.reaper.clone(),
             swept: row.swept,
             refused: row.refused,
@@ -1037,7 +1053,7 @@ impl FakeBackend {
             export,
         );
         let mut row = NodeRow::fresh(now, sections);
-        row.chain_head = chain_head(store, &contract.lease);
+        start_chain(&mut row, store, &contract.lease);
         write(store, ROW, &row)?;
         let read_back: Option<Declaration> = load(store, DECLARATION);
         if read_back.as_ref() != Some(&contract.declaration) {

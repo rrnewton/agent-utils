@@ -6,6 +6,7 @@
 //! the coordinator writes its sections, and node-owned sections arrive only through
 //! [`Row::merge_node`], which refuses a stale revision.
 
+use super::backend::{Boundary, EgressPlan};
 use super::export::ExportSection;
 use super::lease::Lease;
 use super::policy::PlacementPolicy;
@@ -509,16 +510,26 @@ pub(crate) struct Row {
     /// Node-owned: when the reaper acknowledged `begin`, in the node's clock.
     #[serde(default)]
     pub(crate) begun_at: Option<Secs>,
-    /// Node-owned: the hash chain over the contract files and the lease, as the reaper last
-    /// computed it.
+    /// Coordinator-owned: the chain head the coordinator last accepted (`contract.chain_anchor`),
+    /// which something the lane cannot write holds. It moves only to a head the node's chain
+    /// reaches from it, and never past a break.
     #[serde(default)]
-    pub(crate) contract_chain_head: String,
+    pub(crate) contract_chain_anchor: String,
+    /// Node-owned: every head of the contract's hash chain since it was written.
+    #[serde(default)]
+    pub(crate) contract_hash_chain: Vec<String>,
+    /// Coordinator-owned: how the contract is kept from the lane, as the backend promised it.
+    #[serde(default)]
+    pub(crate) contract_boundary: Option<Boundary>,
     /// Node-owned: the reaper's own state (armed, its period, its last and next fire).
     #[serde(default)]
     pub(crate) contract_reaper: Option<super::nodefiles::ReaperState>,
     /// Coordinator-owned: the delivery plan, as written before any input was sent.
     #[serde(default)]
-    pub(crate) plans: Vec<PlannedInput>,
+    pub(crate) deliveries: Vec<PlannedInput>,
+    /// Coordinator-owned: what the establish was planned on (`plans` of the design).
+    #[serde(default)]
+    pub(crate) plans: Plans,
     /// Node-owned: the incarnation was swept (terminal).
     #[serde(default)]
     pub(crate) swept: bool,
@@ -585,6 +596,19 @@ pub(crate) struct BoundFact {
     pub(crate) cgroup: String,
 }
 
+/// What the establish was planned on, as the design's `plans` spells it.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Plans {
+    /// The egress plan the probe proved.
+    pub(crate) egress: Option<EgressPlan>,
+    /// The build the node was pinned to.
+    pub(crate) build_pin: String,
+    /// The commit the adopted checkout sat at.
+    pub(crate) base_commit: String,
+    /// Whether that checkout was dirty when adopted.
+    pub(crate) dirty: bool,
+}
+
 /// One input of the delivery plan, as the row records it before anything is sent.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PlannedInput {
@@ -601,8 +625,8 @@ pub(crate) struct PlannedInput {
 pub(crate) struct NodeFlags {
     /// When the reaper acknowledged `begin`.
     pub(crate) begun_at: Option<Secs>,
-    /// The hash chain over the contract files and the lease.
-    pub(crate) chain_head: String,
+    /// The hash chain over the contract files and the lease: every head since it was written.
+    pub(crate) chain_links: Vec<String>,
     /// The reaper's own state.
     pub(crate) reaper: Option<super::nodefiles::ReaperState>,
     /// The incarnation was swept.
@@ -688,9 +712,12 @@ impl Row {
             recorded_at: now,
             tombstoned_at: None,
             begun_at: None,
-            contract_chain_head: String::new(),
+            contract_chain_anchor: String::new(),
+            contract_hash_chain: Vec::new(),
+            contract_boundary: None,
             contract_reaper: None,
-            plans: Vec::new(),
+            deliveries: Vec::new(),
+            plans: Plans::default(),
             swept: false,
             refused: false,
             last_outcome: None,
@@ -888,7 +915,7 @@ impl Row {
     pub(crate) fn merge_flags(&mut self, flags: NodeFlags) {
         // The first acknowledgement stands: `begun_at` is when it happened, not when it was read.
         self.begun_at = self.begun_at.or(flags.begun_at);
-        self.contract_chain_head = flags.chain_head;
+        self.contract_hash_chain = flags.chain_links;
         self.contract_reaper = flags.reaper;
         self.swept |= flags.swept; // terminal on the node, so terminal here
         self.refused |= flags.refused;

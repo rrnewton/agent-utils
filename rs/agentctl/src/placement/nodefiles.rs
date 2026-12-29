@@ -181,6 +181,18 @@ pub(crate) struct NodeRow {
     pub(crate) reaper: ReaperState,
     /// The chain head over the contract files, for tamper evidence.
     pub(crate) chain_head: String,
+    /// The digest of the declaration, manifest and lease as the reaper last wrote them.
+    #[serde(default)]
+    pub(crate) files_digest: String,
+    /// Every head of the chain since the contract was written, oldest first. A head is added
+    /// only when the reaper itself changed the files; each is the hash of the one before it
+    /// and the files' digest.
+    #[serde(default)]
+    pub(crate) chain_links: Vec<String>,
+    /// The files were found other than as the reaper last wrote them. Sticky: the chain is
+    /// never silently repaired.
+    #[serde(default)]
+    pub(crate) chain_broken: bool,
     /// The digest of the declaration and manifest as the node last read them.
     pub(crate) contract_digest: String,
     /// The last typed outcome a waiting `stop` can read.
@@ -223,6 +235,9 @@ impl NodeRow {
                 next_fire: 0,
             },
             chain_head: String::new(),
+            files_digest: String::new(),
+            chain_links: Vec::new(),
+            chain_broken: false,
             contract_digest: String::new(),
             last_outcome: None,
             staged_rescue: None,

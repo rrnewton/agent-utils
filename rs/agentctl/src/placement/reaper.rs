@@ -163,13 +163,39 @@ pub(crate) struct Rejection {
     pub(crate) reason: String,
 }
 
-/// The chain head over the contract files, so tamper shows against the coordinator's anchor.
-pub(crate) fn chain_head(store: &dyn NodeStore, lease: &Lease) -> String {
+/// The digest of the contract files (declaration, manifest and the lease as it parses), which
+/// the reaper records every time it writes them and compares at the start of every fire.
+pub(crate) fn files_digest(store: &dyn NodeStore, lease: &Lease) -> String {
     digest(&[
         store.read(DECLARATION),
         store.read(MANIFEST),
         Some(serde_json::to_string(lease).expect("a lease serializes")),
     ])
+}
+
+/// Start the hash chain over a contract just written.
+pub(crate) fn start_chain(row: &mut NodeRow, store: &dyn NodeStore, lease: &Lease) {
+    let files = files_digest(store, lease);
+    let head = digest(&[Some(String::new()), Some(files.clone())]);
+    row.files_digest = files;
+    row.chain_links = vec![head.clone()];
+    row.chain_head = head;
+}
+
+/// Add a link when the reaper's own writes changed the files: a head over the one before it and
+/// the files' digest. A chain that broke is never extended and the digest is never refreshed, so
+/// a repair is never made quietly.
+fn extend_chain(row: &mut NodeRow, store: &dyn NodeStore, lease: &Lease) {
+    if row.chain_broken {
+        return;
+    }
+    let files = files_digest(store, lease);
+    if files != row.files_digest {
+        let head = digest(&[Some(row.chain_head.clone()), Some(files.clone())]);
+        row.chain_links.push(head.clone());
+        row.chain_head = head;
+        row.files_digest = files;
+    }
 }
 
 fn reject(
@@ -355,6 +381,15 @@ fn run_tick(
         report.idle_until = report.next_fire;
         return report;
     }
+    // Tamper evidence, not a barrier: files that read other than as this reaper last wrote them
+    // break the chain for good. The reaper goes on acting on what the files say (the contract
+    // boundary decides what a lane can reach), and the coordinator is told.
+    if !row.files_digest.is_empty()
+        && !row.chain_broken
+        && files_digest(ctx.store, &lease) != row.files_digest
+    {
+        row.chain_broken = true;
+    }
     let before = serde_json::to_string(&(&row, &lease)).expect("a row serializes");
 
     row.reaper.armed = true;
@@ -405,7 +440,7 @@ fn run_tick(
     export::mark_stranded(&mut row, ctx.clock.now().max(now), &lease, &mut report);
 
     row.sections.lease = Some(lease.clone());
-    row.chain_head = chain_head(ctx.store, &lease);
+    extend_chain(&mut row, ctx.store, &lease);
     row.contract_digest = digest(&[ctx.store.read(DECLARATION), ctx.store.read(MANIFEST)]);
     let end = ctx.clock.now().max(now);
     report.next_fire = next_fire(&row, &lease, policy, end);
