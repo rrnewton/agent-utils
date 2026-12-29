@@ -232,6 +232,17 @@ impl ThreadNamingHealth {
     }
 }
 
+/// A configured summarizer backend currently benched for quota exhaustion.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ExhaustedBackend {
+    /// Backend slug (e.g. `codex_session`, `claude_session`, `gemini_api`).
+    pub backend: String,
+    /// Configured model name for this backend entry.
+    pub model: String,
+    /// Seconds remaining until this backend's quota cooldown ends.
+    pub reset_in_secs: u64,
+}
+
 /// The one health report: diagnostics' `summarizer_health`, the page banner's source.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SummarizerHealthReport {
@@ -243,6 +254,9 @@ pub struct SummarizerHealthReport {
     pub per_kind: Vec<KindHealth>,
     /// Thread-naming starvation, folded in by diagnostics.
     pub thread_naming: ThreadNamingHealth,
+    /// Structured list of backends currently benched for quota exhaustion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exhausted_backends: Vec<ExhaustedBackend>,
 }
 
 #[derive(Debug)]
@@ -607,6 +621,7 @@ impl SummarizerHealth {
                 state: "ok".to_owned(),
                 ..ThreadNamingHealth::default()
             },
+            exhausted_backends: Vec::new(),
         }
     }
 }

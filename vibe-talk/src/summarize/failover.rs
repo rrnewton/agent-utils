@@ -332,6 +332,7 @@ impl FailoverSummarizer {
         let mut any_rate_limited = false;
         let mut soonest_wait: Option<Duration> = None;
         let mut exhausted_labels: Vec<String> = Vec::new();
+        let mut exhausted_backends: Vec<super::health::ExhaustedBackend> = Vec::new();
         let mut soonest_quota_wait: Option<Duration> = None;
         for (idx, status) in guard.statuses.iter().enumerate() {
             match status.benched_until {
@@ -346,6 +347,11 @@ impl FailoverSummarizer {
                             any_quota_exhausted = true;
                             if let Some(b) = self.backends.get(idx) {
                                 exhausted_labels.push(b.label.clone());
+                                exhausted_backends.push(super::health::ExhaustedBackend {
+                                    backend: b.backend_slug.to_owned(),
+                                    model: b.model.clone(),
+                                    reset_in_secs: rem.as_secs(),
+                                });
                             }
                             soonest_quota_wait = Some(match soonest_quota_wait {
                                 Some(best) => best.min(rem),
@@ -414,6 +420,7 @@ impl FailoverSummarizer {
                     state: "ok".to_owned(),
                     ..Default::default()
                 },
+                exhausted_backends,
             };
         }
         let partial_headline = if !exhausted_labels.is_empty() {
@@ -445,6 +452,7 @@ impl FailoverSummarizer {
                 state: "ok".to_owned(),
                 ..Default::default()
             },
+            exhausted_backends,
         }
     }
 

@@ -136,6 +136,7 @@ pub mod speakable;
 pub mod speech;
 pub mod speech_tickets;
 pub mod state;
+pub mod status_cli;
 pub mod store;
 pub mod summarize;
 pub mod summary;
