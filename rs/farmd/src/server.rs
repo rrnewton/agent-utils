@@ -5076,6 +5076,33 @@ struct HttpContext {
 const MAX_WIRE_BODY: usize = 4 << 20;
 /// A submitter's first bundle carries a whole history, not a difference.
 const MAX_SUBMIT_BODY: usize = 32 << 20;
+/// Worker uploads use the smaller of the server artifact cap and this limit.
+const MAX_HTTPS_ARTIFACT: u64 = 64 << 20;
+const MAX_HTTPS_UPLOAD_WORKERS_FILE: u64 = 64 << 10;
+
+fn https_upload_worker(state: &Path, who: &TokenRecord) -> bool {
+    // Approval is a separate operator decision and follows the credential,
+    // so reissuing a worker token does not inherit its former upload access.
+    let Ok(file) = std::fs::File::open(state.join("https-upload-workers.json")) else {
+        return false;
+    };
+    let mut raw = Vec::new();
+    if file
+        .take(MAX_HTTPS_UPLOAD_WORKERS_FILE + 1)
+        .read_to_end(&mut raw)
+        .is_err()
+        || raw.len() as u64 > MAX_HTTPS_UPLOAD_WORKERS_FILE
+    {
+        return false;
+    }
+    let Ok(workers) = serde_json::from_slice::<HashMap<String, String>>(&raw) else {
+        return false;
+    };
+    workers
+        .get(&who.id)
+        .is_some_and(|hash| ct_eq(hash, &who.sha256))
+}
+
 /// Bodies over the ordinary size held in memory at the same time.
 const MAX_LARGE_BODIES: usize = 2;
 
@@ -5304,6 +5331,7 @@ fn handle_http_conn<S: Read + Write>(
     // limits, and enforce per-route body size caps BEFORE reading or parsing
     // any request body bytes.
     let mut reservation = None;
+    let mut large_worker_upload = false;
     let (preauth_who, max_body_len) = match (method, route) {
         ("POST", "/challenge") => {
             reservation = limits.challenge.reserve(&client_ip, None);
@@ -5347,6 +5375,13 @@ fn handle_http_conn<S: Read + Write>(
                 16 * 1024
             } else if who.role == "submitter" {
                 MAX_SUBMIT_BODY
+            } else if content_len > MAX_WIRE_BODY
+                && who.role == "worker"
+                && https_upload_worker(&cfg.state, &who)
+            {
+                large_worker_upload = true;
+                let artifact = cfg.artifact_cap.min(MAX_HTTPS_ARTIFACT) as usize;
+                artifact.div_ceil(3) * 4 + REQUEST_BODY_CAP as usize
             } else {
                 MAX_WIRE_BODY
             };
@@ -5423,6 +5458,11 @@ fn handle_http_conn<S: Read + Write>(
         Some(permit)
     } else {
         None
+    };
+    let read_deadline = if large_worker_upload {
+        read_deadline + Duration::from_secs(50)
+    } else {
+        read_deadline
     };
     let mut body = buf[split + 4..].to_vec();
     while body.len() < content_len {
@@ -5507,6 +5547,14 @@ fn handle_http_conn<S: Read + Write>(
                 return;
             };
             let verb = v["verb"].as_str().unwrap_or("").to_string();
+            if large_worker_upload && verb != "upload" {
+                write_http_json(
+                    &mut stream,
+                    413,
+                    &json!({"ok": false, "error": "body-too-large"}),
+                );
+                return;
+            }
             let token_str = Some(bearer_token.clone());
             let Some((allowed_roles, blob_cap)) = verb_caps(cfg, &verb) else {
                 write_http_json(
@@ -5521,6 +5569,11 @@ fn handle_http_conn<S: Read + Write>(
                 return;
             }
             let req_body = v.get("body").cloned().unwrap_or_else(|| json!({}));
+            let blob_cap = if large_worker_upload {
+                blob_cap.min(MAX_HTTPS_ARTIFACT)
+            } else {
+                blob_cap
+            };
             let blob_bytes = match v.get("blob_b64").and_then(|b| b.as_str()) {
                 Some(s) if !s.is_empty() => {
                     if blob_cap == 0
