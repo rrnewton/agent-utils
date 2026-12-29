@@ -163,15 +163,17 @@ impl NativeThread {
             Some(Value::Null) => Some(numeric),
             _ => None,
         };
+        let title = value
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or("Thread")
+            .to_owned();
+        crate::short_refs::note_thread_title(&parent, &id, &title);
         Ok(Self {
             id,
             parent,
-            title: value
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or("Thread")
-                .to_owned(),
+            title,
             last_message,
             last_said,
             replies: value.get("message_count").and_then(Value::as_u64),
