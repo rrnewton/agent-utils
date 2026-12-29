@@ -1,0 +1,532 @@
+//! The coordinator's reconciliation after `gone` (design section 8): what the channel still holds,
+//! read from the newest harvested copy of the node's journal, or, when none parses, what the node
+//! last reported, labelled as such. Unit tests of `reconcile` over journal copies built by hand,
+//! plus the adapter's own reading after a node vanishes. Each test is named for what it proves.
+
+use super::super::census::{ChannelHolds, ReconSource};
+use super::super::channel::{
+    Destination, EmptyRescue, ExportStatusReport, ExportedEntry, OperationsReport, ReceiptStatus,
+    RefusedEntry,
+};
+use super::super::export::{Journal, JournalObject, JournalResult, ReceiptRef, Remaining};
+use super::super::reconcile::reconcile;
+use super::*;
+
+const PREFIX: &str = "journal/inc-1/";
+
+fn row(armed: bool) -> Row {
+    let policy = PlacementPolicy::proposal();
+    let mut row = Row::intent(
+        INC,
+        owner(),
+        "fake",
+        &[(Category::Slot, GIB)],
+        &policy,
+        START,
+        request().actor,
+        Journal {
+            destination: "bucket-0".to_owned(),
+            prefix: PREFIX.to_owned(),
+            config_digest: String::new(),
+        },
+    );
+    row.arming_started = armed;
+    row
+}
+
+fn manifold(locator: &str) -> Destination {
+    Destination {
+        store: "manifold".to_owned(),
+        locator: locator.to_owned(),
+    }
+}
+
+fn on_node(locator: &str) -> Destination {
+    Destination {
+        store: "tree".to_owned(),
+        locator: locator.to_owned(),
+    }
+}
+
+fn entry(output_id: &str, sha: &str, destination: Destination) -> ExportedEntry {
+    ExportedEntry {
+        output_id: output_id.to_owned(),
+        kind: if output_id == "rescue" {
+            OutputKind::RescueBundle
+        } else {
+            OutputKind::LargeEvidence
+        },
+        commit: "head-1".to_owned(),
+        sha256: sha.to_owned(),
+        bytes: 10,
+        destination,
+        expires_at: START + 30 * 24 * HOUR,
+        owner: "lane-owner".to_owned(),
+    }
+}
+
+fn empty_proof() -> EmptyRescue {
+    EmptyRescue {
+        head: "head-1".to_owned(),
+        upstream: "origin/main".to_owned(),
+        ahead: 0,
+        behind: 0,
+        porcelain_status: String::new(),
+        unpushed_refs: Vec::new(),
+        stash_entries: 0,
+        quiesced_at: START,
+        captured_at: START,
+    }
+}
+
+fn op(
+    id: &str,
+    status: ReceiptStatus,
+    exported: Vec<ExportedEntry>,
+    remaining: Vec<RefusedEntry>,
+    empty_rescue: Option<EmptyRescue>,
+) -> ExportStatusReport {
+    ExportStatusReport {
+        operation_id: id.to_owned(),
+        assignment_id: Some("assignment-1".to_owned()),
+        status,
+        teardown_allowed: status == ReceiptStatus::Exported,
+        exported,
+        remaining,
+        empty_rescue,
+        cold_storage: String::new(),
+    }
+}
+
+fn refused(output_id: &str, name: &str) -> RefusedEntry {
+    RefusedEntry {
+        output_id: Some(output_id.to_owned()),
+        name: name.to_owned(),
+        detail: format!("{name} detail"),
+    }
+}
+
+fn listing(operations: Vec<ExportStatusReport>) -> JournalResult {
+    JournalResult::Listing(OperationsReport {
+        assignment_id: "assignment-1".to_owned(),
+        op_prefix: "export:inc-1:".to_owned(),
+        operations,
+    })
+}
+
+fn copy(revision: u64, result: JournalResult) -> (String, String) {
+    let object = JournalObject {
+        node_revision: revision,
+        taken_at: START + revision as i64,
+        result,
+    };
+    (
+        format!("{PREFIX}{revision}.json"),
+        serde_json::to_string(&object).unwrap(),
+    )
+}
+
+fn read(row: &Row, copies: &[(String, String)]) -> super::super::census::Reconciliation {
+    reconcile(
+        row,
+        copies,
+        &request().outputs,
+        START + 5 * HOUR,
+        &PlacementPolicy::proposal(),
+        false,
+    )
+}
+
+fn good_operation() -> ExportStatusReport {
+    op(
+        "export:inc-1:1",
+        ReceiptStatus::Exported,
+        vec![
+            entry("handoff", "aa", manifold("m/handoff")),
+            entry("rescue", "bb", manifold("m/rescue")),
+        ],
+        Vec::new(),
+        None,
+    )
+}
+
+fn missing_names(reading: &super::super::census::Reconciliation) -> Vec<(Option<String>, String)> {
+    reading
+        .missing
+        .iter()
+        .map(|entry| (entry.output_id.clone(), entry.name.clone()))
+        .collect()
+}
+
+#[test]
+fn a_row_with_arming_started_false_is_not_applicable_with_every_field_set() {
+    let reading = read(&row(false), &[copy(3, listing(vec![good_operation()]))]);
+    assert_eq!(reading.channel_holds, ChannelHolds::NotApplicable);
+    assert_eq!(reading.source, None, "null only for not_applicable");
+    assert!(reading.finished);
+    assert!(reading.objects.is_empty() && reading.missing.is_empty());
+    assert_eq!(reading.best_operation, None);
+    assert_eq!(reading.rescue, None);
+    assert!(!reading.ask);
+    assert_eq!(reading.read_at, START + 5 * HOUR);
+}
+
+#[test]
+fn a_row_that_may_have_armed_is_read_even_without_a_copy() {
+    let reading = read(&row(true), &[]);
+    assert_eq!(reading.channel_holds, ChannelHolds::Unread);
+    assert_eq!(reading.source, Some(ReconSource::NoHarvest));
+}
+
+#[test]
+fn all_is_one_operation_reading_exported_and_nothing_is_stitched_across_operations() {
+    let first = op(
+        "export:inc-1:1",
+        ReceiptStatus::Partial,
+        vec![entry("handoff", "aa", manifold("m/handoff"))],
+        vec![refused("rescue", "rescue-missing")],
+        None,
+    );
+    let second = op(
+        "export:inc-1:2",
+        ReceiptStatus::Partial,
+        vec![entry("rescue", "bb", manifold("m/rescue"))],
+        vec![refused("handoff", "output-missing")],
+        None,
+    );
+    let reading = read(&row(true), &[copy(4, listing(vec![first, second]))]);
+    assert_eq!(
+        reading.channel_holds,
+        ChannelHolds::Some,
+        "two partial operations together are not an all"
+    );
+    assert_eq!(reading.objects.len(), 2, "both objects are held and named");
+    // One operation reading exported is an all.
+    let reading = read(&row(true), &[copy(5, listing(vec![good_operation()]))]);
+    assert_eq!(reading.channel_holds, ChannelHolds::All);
+    assert_eq!(reading.best_operation.as_deref(), Some("export:inc-1:1"));
+    assert_eq!(reading.source, Some(ReconSource::Harvested));
+    assert_eq!(reading.journal_as_of, Some(5));
+    assert!(reading.objects.iter().all(|object| object.confirmed));
+    assert_eq!(reading.rescue, Some(RescueState::Present));
+    assert!(reading.missing.is_empty());
+}
+
+#[test]
+fn an_accepted_empty_rescue_counts_as_held() {
+    let only_proof = op(
+        "export:inc-1:1",
+        ReceiptStatus::Refused,
+        Vec::new(),
+        vec![refused("handoff", "output-missing")],
+        Some(empty_proof()),
+    );
+    let reading = read(&row(true), &[copy(2, listing(vec![only_proof]))]);
+    assert_eq!(reading.channel_holds, ChannelHolds::Some);
+    assert_eq!(reading.rescue, Some(RescueState::Empty));
+    assert_eq!(missing_names(&reading), vec![(Some("handoff".to_owned()), "output-missing".to_owned())]);
+}
+
+#[test]
+fn an_empty_listing_is_nothing_with_the_declared_outputs_missing_as_never_framed() {
+    let reading = read(&row(true), &[copy(2, listing(Vec::new()))]);
+    assert_eq!(reading.channel_holds, ChannelHolds::Nothing);
+    assert_eq!(reading.best_operation, None);
+    assert_eq!(
+        missing_names(&reading),
+        vec![
+            (Some("handoff".to_owned()), "never-framed".to_owned()),
+            (Some("rescue".to_owned()), "never-framed".to_owned()),
+        ]
+    );
+    assert_eq!(reading.rescue, Some(RescueState::Missing));
+    assert_eq!(reading.source, Some(ReconSource::Harvested), "an empty listing is a reading, not a gap");
+}
+
+#[test]
+fn best_operation_ties_go_to_the_later_in_journal_order() {
+    let earlier = op(
+        "export:inc-1:1",
+        ReceiptStatus::Partial,
+        vec![entry("handoff", "aa", manifold("m/one"))],
+        vec![refused("rescue", "rescue-missing")],
+        None,
+    );
+    let later = op(
+        "export:inc-1:2",
+        ReceiptStatus::Partial,
+        vec![entry("handoff", "aa", manifold("m/two"))],
+        vec![refused("rescue", "rescue-missing")],
+        None,
+    );
+    let reading = read(&row(true), &[copy(3, listing(vec![earlier, later]))]);
+    assert_eq!(reading.channel_holds, ChannelHolds::Some);
+    assert_eq!(reading.best_operation.as_deref(), Some("export:inc-1:2"));
+}
+
+#[test]
+fn identical_bytes_under_two_names_both_appear_in_objects() {
+    let twin = op(
+        "export:inc-1:1",
+        ReceiptStatus::Exported,
+        vec![
+            entry("handoff", "same", manifold("m/handoff")),
+            entry("rescue", "same", manifold("m/rescue")),
+        ],
+        Vec::new(),
+        None,
+    );
+    let reading = read(&row(true), &[copy(2, listing(vec![twin]))]);
+    let ids: Vec<_> = reading.objects.iter().map(|o| o.output_id.as_str()).collect();
+    assert_eq!(ids, vec!["handoff", "rescue"]);
+}
+
+#[test]
+fn reconciliation_never_counts_an_on_node_entry_as_held_and_lists_it_lost_with_node() {
+    let mixed = op(
+        "export:inc-1:1",
+        ReceiptStatus::Partial,
+        vec![
+            entry("handoff", "aa", manifold("m/handoff")),
+            entry("rescue", "bb", on_node("/work/outputs/rescue.bundle")),
+        ],
+        Vec::new(),
+        None,
+    );
+    let reading = read(&row(true), &[copy(2, listing(vec![mixed]))]);
+    assert_eq!(reading.channel_holds, ChannelHolds::Some);
+    assert_eq!(reading.objects.len(), 1, "only the off-node object is held");
+    assert_eq!(
+        missing_names(&reading),
+        vec![(Some("rescue".to_owned()), "lost-with-node".to_owned())]
+    );
+    assert_eq!(reading.rescue, Some(RescueState::Missing));
+}
+
+#[test]
+fn reconciliation_falls_back_to_the_newest_readable_copy_and_records_the_newer_unreadable_one() {
+    let good = copy(4, listing(vec![good_operation()]));
+    let torn = ("journal/inc-1/9.json".to_owned(), "{not json".to_owned());
+    let reading = read(&row(true), &[good.clone(), torn]);
+    assert_eq!(reading.channel_holds, ChannelHolds::All);
+    assert_eq!(reading.journal_as_of, Some(4));
+    assert_eq!(reading.newer_unreadable, Some(9));
+    // A copy whose revision disagrees with its key does not parse either.
+    let (_, body) = copy(7, listing(vec![good_operation()]));
+    let lying = ("journal/inc-1/8.json".to_owned(), body);
+    let reading = read(&row(true), &[good, lying]);
+    assert_eq!(reading.newer_unreadable, Some(8));
+    assert_eq!(reading.journal_as_of, Some(4));
+}
+
+#[test]
+fn newer_unreadable_is_null_when_no_copy_is_newer_than_the_one_read() {
+    let reading = read(&row(true), &[copy(4, listing(vec![good_operation()]))]);
+    assert_eq!(reading.newer_unreadable, None);
+}
+
+#[test]
+fn copies_are_ordered_by_node_revision_never_by_a_clock() {
+    let older_but_later_clock = {
+        let (key, body) = copy(3, listing(Vec::new()));
+        let mut object: JournalObject = serde_json::from_str(&body).unwrap();
+        object.taken_at = START + 100 * HOUR; // a node clock that stepped forward
+        (key, serde_json::to_string(&object).unwrap())
+    };
+    let newer = copy(6, listing(vec![good_operation()]));
+    let reading = read(&row(true), &[older_but_later_clock, newer]);
+    assert_eq!(reading.journal_as_of, Some(6), "the higher revision wins whatever the clock says");
+    assert_eq!(reading.channel_holds, ChannelHolds::All);
+}
+
+#[test]
+fn an_unreadable_listing_with_a_node_error_reads_as_node_error() {
+    let error = JournalResult::Error {
+        error: "unknown-assignment".to_owned(),
+        detail: "the assignment is not in the store".to_owned(),
+    };
+    let reading = read(&row(true), &[copy(5, error)]);
+    assert_eq!(reading.channel_holds, ChannelHolds::Unread);
+    assert_eq!(reading.source, Some(ReconSource::NodeError));
+    assert_eq!(reading.newer_unreadable, Some(5));
+    assert!(reading.ask, "a copy of any kind proves teardown began");
+    // It differs from an empty listing (nothing) and from a copy that does not parse.
+    let torn = ("journal/inc-1/5.json".to_owned(), "garbage".to_owned());
+    assert_eq!(read(&row(true), &[torn]).source, Some(ReconSource::UnreadableCopy));
+}
+
+#[test]
+fn unread_lists_every_output_once_the_bundle_included_a_remaining_entry_wins_and_a_settled_rescue_is_omitted() {
+    // (e) nothing known: every declared output, the bundle included, is unjudged.
+    let reading = read(&row(true), &[]);
+    assert_eq!(
+        missing_names(&reading),
+        vec![
+            (Some("handoff".to_owned()), "journal-not-harvested".to_owned()),
+            (Some("rescue".to_owned()), "journal-not-harvested".to_owned()),
+        ]
+    );
+    // (a) a `remaining` entry the node wrote wins, whatever its code, and is listed nowhere else.
+    let mut with_remaining = row(true);
+    with_remaining.export.remaining.push(Remaining {
+        output_id: Some("handoff".to_owned()),
+        name: "output-missing".to_owned(),
+        detail: "the node said so".to_owned(),
+    });
+    let reading = read(&with_remaining, &[]);
+    assert_eq!(
+        missing_names(&reading),
+        vec![
+            (Some("handoff".to_owned()), "output-missing".to_owned()),
+            (Some("rescue".to_owned()), "journal-not-harvested".to_owned()),
+        ]
+    );
+    // (b)+(c) a node-reported receipt is an object, not missing; a settled rescue is omitted.
+    let mut settled = row(true);
+    settled.export.receipts.push(ReceiptRef {
+        output_id: "handoff".to_owned(),
+        sha256: "aa".to_owned(),
+        destination: manifold("m/handoff"),
+        expires_at: START + HOUR,
+        operation_id: "export:inc-1:1".to_owned(),
+    });
+    settled.export.rescue = Some(RescueState::Empty);
+    let reading = read(&settled, &[]);
+    assert!(reading.missing.is_empty());
+    assert_eq!(reading.objects.len(), 1);
+    assert!(!reading.objects[0].confirmed, "what the node last reported is not confirmed");
+    // (d) the bundle the row said is missing keeps that code.
+    let mut lost = row(true);
+    lost.export.rescue = Some(RescueState::Missing);
+    let reading = read(&lost, &[]);
+    assert_eq!(
+        missing_names(&reading)[1],
+        (Some("rescue".to_owned()), "rescue-missing".to_owned())
+    );
+}
+
+#[test]
+fn the_ask_precedence_for_an_unread_reading() {
+    let now = START + 5 * HOUR;
+    // (1) any copy proves teardown began.
+    let copy_only = [("journal/inc-1/2.json".to_owned(), "x".to_owned())];
+    assert!(read(&row(true), &copy_only).ask);
+    // (2) swept or refused raises none.
+    let mut swept = row(true);
+    swept
+        .extensions
+        .insert("node_outcome".to_owned(), serde_json::json!("swept"));
+    swept.teardown_phase = TeardownPhase::Exporting;
+    assert!(!read(&swept, &[]).ask, "a swept incarnation never exports");
+    let mut refused_row = row(true);
+    refused_row.establish = Establish::Refused;
+    refused_row.teardown_phase = TeardownPhase::Exporting;
+    assert!(!read(&refused_row, &[]).ask);
+    // (3) a teardown phase the coordinator saw, or its clock past E.
+    let mut seen = row(true);
+    seen.teardown_phase = TeardownPhase::Exporting;
+    assert!(read(&seen, &[]).ask);
+    let mut past = row(true);
+    past.lease = Some(super::super::lease::Lease {
+        effective: now - 1,
+        ..lease_for(&past)
+    });
+    assert!(read(&past, &[]).ask);
+    // (4) otherwise none: no phase, and the effective time not reached.
+    let mut early = row(true);
+    early.lease = Some(super::super::lease::Lease {
+        effective: now + 10 * HOUR,
+        ..lease_for(&early)
+    });
+    assert!(!read(&early, &[]).ask);
+    assert!(!read(&row(true), &[]).ask, "no lease and no phase: nothing is known to be due");
+}
+
+fn lease_for(_: &Row) -> super::super::lease::Lease {
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    lab.lease()
+}
+
+#[test]
+fn the_reading_is_final_only_after_the_grace_and_is_then_kept() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    lab.advance(policy.lane_lease + HOUR);
+    lab.p.backend.platform_expires();
+    let first = lab.p.census_pass(INC).expect("row");
+    let reading = first.export_reconciliation.clone().expect("a reading at gone");
+    assert!(!reading.finished, "the first reading is inside the grace");
+    assert_eq!(reading.channel_holds, ChannelHolds::All);
+    // Inside the grace a later pass reads nothing new.
+    let again = lab.p.census_pass(INC).expect("row");
+    assert_eq!(again.export_reconciliation, Some(reading.clone()));
+    // After the grace one more read settles it, and a final reading is never replaced.
+    lab.p.backend.coord.advance(policy.harvest_grace + 1);
+    let last = lab.p.census_pass(INC).expect("row");
+    let settled = last.export_reconciliation.clone().unwrap();
+    assert!(settled.finished);
+    lab.p.backend.coord.advance(HOUR);
+    let once_more = lab.p.census_pass(INC).expect("row");
+    assert_eq!(once_more.export_reconciliation, Some(settled));
+}
+
+#[test]
+fn a_destination_that_cannot_be_read_never_closes_the_reading() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    lab.advance(policy.lane_lease + HOUR);
+    lab.p.backend.platform_expires();
+    lab.p.backend.journal.set_unreachable(true);
+    let row = lab.p.census_pass(INC).expect("row");
+    assert_eq!(row.export_reconciliation, None, "retried on the next pass");
+    lab.p.backend.journal.set_unreachable(false);
+    let row = lab.p.census_pass(INC).expect("row");
+    assert_eq!(
+        row.export_reconciliation.unwrap().channel_holds,
+        ChannelHolds::All
+    );
+}
+
+#[test]
+fn early_disappearance_reconciles_the_channel() {
+    // The platform takes the node back before any window ran: no copy, nothing due, no ask, and
+    // every declared output is listed as unjudged.
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    lab.lane_works();
+    lab.p.backend.platform_expires();
+    let row = lab.p.census_pass(INC).expect("row");
+    let reading = row.export_reconciliation.expect("a reading at gone");
+    assert_eq!(reading.channel_holds, ChannelHolds::Unread);
+    assert_eq!(reading.source, Some(ReconSource::NoHarvest));
+    assert!(!reading.ask, "teardown was neither seen nor due");
+    assert_eq!(
+        missing_names(&reading),
+        vec![
+            (Some("handoff".to_owned()), "journal-not-harvested".to_owned()),
+            (Some("rescue".to_owned()), "journal-not-harvested".to_owned()),
+        ]
+    );
+    // The platform takes it back right after the export window and its harvest: the copy says
+    // what the channel holds, which the node can no longer say.
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    let effective = lab.lease().effective;
+    let now = lab.p.backend.node_clock.now();
+    lab.advance(effective - now - 1);
+    lab.advance(policy.poll_interval);
+    assert_eq!(lab.node().sections.export.state, ExportState::Exported);
+    lab.p.backend.platform_expires();
+    let row = lab.p.census_pass(INC).expect("row");
+    let reading = row.export_reconciliation.expect("a reading at gone");
+    assert_eq!(reading.channel_holds, ChannelHolds::All);
+    assert_eq!(reading.source, Some(ReconSource::Harvested));
+    assert_eq!(reading.rescue, Some(RescueState::Empty), "a clean lane's proof of an empty rescue");
+}

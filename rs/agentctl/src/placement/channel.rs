@@ -563,6 +563,11 @@ impl FakeChannel {
             .map(|assignment| assignment.declared.clone())
     }
 
+    /// The coordinator lanes the store was seeded with, when it was seeded.
+    pub(crate) fn seeded_lanes(&self) -> Option<&[(String, String)]> {
+        self.seeded.as_ref().map(|(_, lanes)| lanes.as_slice())
+    }
+
     /// Lose the store, as a node whose checkout did not survive does.
     pub(crate) fn lose_store(&mut self) {
         self.seeded = None;

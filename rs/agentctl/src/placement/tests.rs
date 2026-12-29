@@ -2534,3 +2534,12 @@ fn renewal_applied_in_a_tick_governs_that_ticks_expiry_decision() {
 
 #[path = "export_tests.rs"]
 mod export_tests;
+
+#[path = "harvest_tests.rs"]
+mod harvest_tests;
+
+#[path = "reconcile_tests.rs"]
+mod reconcile_tests;
+
+#[path = "adapter_tests.rs"]
+mod adapter_tests;
