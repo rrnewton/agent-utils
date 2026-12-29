@@ -3557,22 +3557,48 @@ fn test_index() -> (BTreeMap<&'static str, Vec<&'static str>>, Vec<&'static str>
     (names, ignored)
 }
 
+/// The design and its section 13 table, read from the source tree's `ai_docs/plans/`, which is
+/// outside this crate. They are read at run time and not with `include_str!`: a packaged crate
+/// carries neither, and a compile-time read breaks its smoke build. In the source tree (told by
+/// the repository's validator two directories up) they must be there, so a moved or renamed
+/// document fails the check; in a package the check has nothing to read and says so.
+fn plans_documents() -> Option<(String, String)> {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let plans = manifest.join("../../ai_docs/plans");
+    if !plans.is_dir() {
+        assert!(
+            !manifest.join("../../scripts/validate.py").exists(),
+            "the source tree has no {}",
+            plans.display()
+        );
+        eprintln!(
+            "the section 13 check reads the design from the source tree; this package has none"
+        );
+        return None;
+    }
+    let read = |name: &str| {
+        std::fs::read_to_string(plans.join(name)).unwrap_or_else(|error| panic!("{name}: {error}"))
+    };
+    Some((
+        read("2026-12-28-remote-lane-placement-section13-trace.md"),
+        read("2026-12-28-remote-lane-placement.md"),
+    ))
+}
+
 #[test]
 fn the_section13_table_names_every_design_name_and_cites_only_real_tests() {
-    const TABLE: &str = include_str!(
-        "../../../../ai_docs/plans/2026-12-28-remote-lane-placement-section13-trace.md"
-    );
-    const DESIGN: &str =
-        include_str!("../../../../ai_docs/plans/2026-12-28-remote-lane-placement.md");
+    let Some((table, design_text)) = plans_documents() else {
+        return;
+    };
     // The design's own list: the proof-plan table of section 13.
-    let from = DESIGN
+    let from = design_text
         .find("| Group | Tests (each named for what it proves) |")
         .expect("the proof plan table");
-    let to = DESIGN
+    let to = design_text
         .find("The fake cannot prove kernel quota enforcement")
         .expect("the paragraph after it");
     let mut design: Vec<&str> = Vec::new();
-    for word in backticked(&DESIGN[from..to]) {
+    for word in backticked(&design_text[from..to]) {
         let name_like = word
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
@@ -3591,7 +3617,7 @@ fn the_section13_table_names_every_design_name_and_cites_only_real_tests() {
         ignored.is_empty(),
         "ignored tests prove nothing: {ignored:?}"
     );
-    let limits: BTreeSet<&str> = TABLE
+    let limits: BTreeSet<&str> = table
         .lines()
         .filter_map(|line| line.strip_prefix("- **L"))
         .filter_map(|rest| rest.split(',').next())
@@ -3599,7 +3625,7 @@ fn the_section13_table_names_every_design_name_and_cites_only_real_tests() {
     assert!(!limits.is_empty(), "the named limits are defined");
 
     let mut seen: Vec<&str> = Vec::new();
-    for line in TABLE.lines() {
+    for line in table.lines() {
         let cells: Vec<&str> = line.split('|').map(str::trim).collect();
         // `| n | name | status | tests | limit |` has an empty cell at each end.
         if cells.len() != 7 || cells[1].parse::<u32>().is_err() {
