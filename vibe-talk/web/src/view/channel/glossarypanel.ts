@@ -170,6 +170,15 @@ export interface GlossaryPanel {
   isOpen(): boolean;
   /** `#2714`: redraw an open glossary after a hide/unhide. */
   refresh(): void;
+  /**
+   * The credential is gone (`#3469` review): the popup closes and its terms go
+   * whole, in memory and in the hidden list `close()` deliberately keeps for a
+   * reopen, with the current term, the count and the search words. A load
+   * already on the wire draws and says nothing when it settles, and nothing
+   * is read again here. Which terms the reader hid isn't this module's and
+   * stands where it was kept.
+   */
+  forget(): void;
   unmount(): void;
 }
 
@@ -634,5 +643,28 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
     }
   });
 
-  return { open, close, isOpen, refresh() { if (isOpen()) render(); }, unmount };
+  function forget(): void {
+    // The generation first: a load still on the wire then finds itself another
+    // credential's, whether it answers with terms or with a stale refusal the
+    // panel would otherwise word as "Couldn't load the glossary".
+    generation += 1;
+    // Closed without the focus going back: what opened it stood in a list the
+    // same forget is clearing, and `close` is what gives the page behind the
+    // popup its taps and keys back. Already closed, it does nothing and the
+    // blanking below is the whole of it.
+    close(false);
+    terms = [];
+    state = "loading";
+    current = null;
+    returnFocus = null;
+    list().replaceChildren();
+    deps.byId("glossary-panel-count").textContent = "";
+    // The search words go with the list they were typed against; opening the
+    // popup has always started them empty, so nothing the reader kept is lost.
+    search().value = "";
+    say("");
+    panel().scrollTop = 0;
+  }
+
+  return { open, close, isOpen, refresh() { if (isOpen()) render(); }, forget, unmount };
 }

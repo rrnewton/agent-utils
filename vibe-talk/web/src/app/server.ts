@@ -6,8 +6,8 @@
 
 import { createWebPorts } from "../platform/web/index.ts";
 import type { WebPorts } from "../platform/web/index.ts";
-import { createApi } from "../core/api/index.ts";
-import type { ApiRequestOptions, ServerApi, SystemReadsState } from "../core/api/index.ts";
+import { createApi, createCredentialSession } from "../core/api/index.ts";
+import type { ApiRequestOptions, CredentialSession, ServerApi, SystemReadsState } from "../core/api/index.ts";
 import { createCredentials, createDeviceSettings } from "../core/settings/index.ts";
 import type { Credentials, DeviceSettings } from "../core/settings/index.ts";
 import { sentenceStart } from "../foundation/index.ts";
@@ -16,7 +16,8 @@ import type { Contract } from "../contract/index.ts";
 
 /** What the page's server access asks of the page, at the moment of use. */
 export interface ServerAccessDependencies {
-  readRefused(): void;
+  /** The token itself was refused: forget everything it read (`#3469` review). */
+  credentialInvalid(why: "invalid" | "replaced"): void;
   noteAsked(): void;
   chatServiceOf(channel: unknown): string;
   /** A request reached the server (`#2730` observed connectivity). */
@@ -38,6 +39,8 @@ export interface ServerAccess {
   credentialStore(): Credentials;
   token(): string;
   signedOutByRename(): boolean;
+  /** The one credential session the client, both streams and speech capture (`#3469` review). */
+  credential(): CredentialSession;
   theServer(): ServerApi;
   api(path: string, options?: ApiRequestOptions): Promise<unknown>;
   apiDecoded<K extends keyof Contract>(type: K, path: string, options?: ApiRequestOptions): Promise<Contract[K]>;
@@ -140,15 +143,27 @@ export function createServerAccess(deps: ServerAccessDependencies): ServerAccess
    *
    */
   let serverApi: ServerApi | undefined;
+  let session: CredentialSession | undefined;
+
+  /**
+   * The credential session, made on first use like the rest. One for the page,
+   * because a generation only means anything where every transport captures the
+   * same one: the client's requests, both streams' attaches, and the speech
+   * fetch that carries bytes. Its forget is the page's, asked only after the
+   * generation has moved.
+   */
+  function credential(): CredentialSession {
+    if (!session) session = createCredentialSession(token, (why) => deps.credentialInvalid(why));
+    return session;
+  }
 
   /** {@link serverApi}, made if it is not yet. */
   function theServer(): ServerApi {
     if (!serverApi) {
       serverApi = createApi(browserPorts(), {
         token,
-        // A token the server no longer accepts, or a read it refuses, ends this device's copy of
-        // what that token read.
-        readRefused: () => deps.readRefused(),
+        credential: credential(),
+        credentialInvalid: () => deps.credentialInvalid("invalid"),
         // `remote-ops-audit` W7. Every timeline read the page sends passes here, and is counted as it
         // is sent, so a read given up on can tell whether any was sent after it (`abandonedReadStands`).
         asking: (type: keyof Contract) => {
@@ -213,6 +228,6 @@ export function createServerAccess(deps: ServerAccessDependencies): ServerAccess
 
   return {
     browserPorts, deviceStorage, deviceStorageOnUse, clockOnUse, windowStorage,
-    deviceSettings, credentialStore, token, signedOutByRename, theServer, api, apiDecoded, within, actorFor,
+    deviceSettings, credentialStore, token, signedOutByRename, credential, theServer, api, apiDecoded, within, actorFor,
   };
 }

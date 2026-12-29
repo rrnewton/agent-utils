@@ -101,6 +101,13 @@ export interface TranscriptsView {
    * isn't flagged and stays.
    */
   rereadDay(): void;
+  /**
+   * The credential went (`#3469` review): the index with the day, since both were
+   * read with that token, and the follow timer stops rather than asking again.
+   * `loaded` goes too, so the next visit reads the index afresh instead of
+   * drawing an empty one it believes it already has.
+   */
+  forget(): void;
 }
 
 /** Create the view over its panel in the page. */
@@ -544,7 +551,11 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
   }
 
   async function refresh(): Promise<void> {
+    // The index answers to the generation too (`#3469` review): it had no guard at
+    // all, so a slow index could land after a forget and mark itself loaded.
+    const gen = generation;
     const answer = await deps.api("/api/v1/transcripts") as { transcripts?: TranscriptThread[] };
+    if (gen !== generation) return;
     rows = answer.transcripts || [];
     loaded = true;
     if (openRow) renderDay();
@@ -654,6 +665,20 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
         .catch(() => {
           if (gen === generation) deps.setStatus?.("That transcript couldn't be read again.");
         });
+    },
+    forget() {
+      generation += 1;
+      clearDay();
+      openRow = null;
+      rows = [];
+      loaded = false;
+      // Drawn empty whichever screen stands: a hidden log nobody touches would
+      // otherwise bring the day back on the next visit, as `rereadDay` says.
+      renderList();
+      renderDay();
+      deps.el("transcripts-day").hidden = true;
+      deps.el("transcripts-list").hidden = false;
+      deps.el("transcripts-title").textContent = "";
     },
     place: () => currentPlace(),
     async restore(place) {

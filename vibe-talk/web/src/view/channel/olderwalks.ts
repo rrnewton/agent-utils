@@ -191,6 +191,7 @@ export interface OlderWalksDependencies {
     end(): void;
     holds(walk: unknown): boolean;
     noteFor(key: () => string): string;
+    forgetNote(): void;
   };
   sideCardsShown(): boolean;
   layoutColumnsShown(): boolean;
@@ -258,9 +259,10 @@ export interface OlderWalks {
   /**
    * End every walk and forget the server search whole (`#3469`): its hits, the rows placed
    * from them, the seams and their measures, and the fold's counts. An open search is asked
-   * again under the new flag, since its key carries the toggle.
+   * again under the new flag, since its key carries the toggle; a `credential` forget
+   * asks nothing, because no credential stands to ask with.
    */
-  forgetSearchState(): void;
+  forgetSearchState(how?: "toggle" | "credential"): void;
   dispose(): void;
 }
 
@@ -2861,11 +2863,14 @@ function renderOlderControl() {
   }
 
 
-  function forgetSearchState(): void {
-    // The walks end first: each one reads older pages from a cursor the toggle is dropping,
-    // and the filter's own walk back is no different.
+  function forgetSearchState(how: "toggle" | "credential" = "toggle"): void {
+    // The walks and the gathering end first: each one reads older pages from a cursor
+    // the forget is dropping, the filter's own walk back is no different, and a
+    // gathering left polling would ask again on its timer and redraw the search.
+    stopSearchFurther();
     endSearchWalks();
     endFilterWalk();
+    repliesWalks.forgetNote();
     for (const column of [columns.main, columns.side]) {
       column.searchNote = null;
       inColumn(column, clearServerHits);
@@ -2880,6 +2885,8 @@ function renderOlderControl() {
     foldCache = null;
     identityCache = null;
     threadSearchStart = null;
+    hideBucketChips();
+    if (how === "credential") return;
     // An open search asks again: its key carries the toggle, so this is a new question and
     // not a re-ask of one already answered. A shut one schedules nothing.
     scheduleServerSearch();

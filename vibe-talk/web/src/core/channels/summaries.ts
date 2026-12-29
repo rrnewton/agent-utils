@@ -109,11 +109,29 @@ export interface Summaries {
    * where rows it refused while it held them off were forgotten, and the page asks again.
    */
   settingLanded(heldOn: () => boolean): boolean;
+  /**
+   * The credential is gone (`#3469` review): everything the server said goes — the
+   * summaries, the failures and refused rows, the backend, the times and both
+   * unavailable reasons — with the queue and the failure timer, and a request
+   * already on the wire neither lands nor sends the next queued row when it
+   * settles. The mode itself is the reader's setting and stands, so the next
+   * proved token asks about the rows it draws without the reader switching
+   * anything back on. Nothing here asks the server anything.
+   */
+  forget(): void;
 }
 
 /** Off, nothing held and nothing asked. */
 export function createSummaries(deps: SummariesDependencies): Summaries {
   let summaryMode = false;
+  // Which credential's summaries these are (`#3469` review). The central client
+  // discards an answer that was on the wire when the credential went, but the
+  // queue behind it hadn't gone out yet: the pump's `finally` would send the
+  // next row fresh, possibly under the next token, and a stale rejection would
+  // put its failure back into the cache the forget had just emptied. Every
+  // request captures this and checks it when it settles and before the pump
+  // moves; the forget moves it before it clears anything.
+  let generation = 0;
 
   /**
    * Rows the server refused because the owner's setting, as IT holds it, is off: this page turned it
@@ -222,7 +240,12 @@ export function createSummaries(deps: SummariesDependencies): Summaries {
         continue;
       }
       summariesInFlight += 1;
-      fetchSummary(next.id, next.also, next.key, next.channel, next.thread).finally(() => {
+      const mine = generation;
+      fetchSummary(next.id, next.also, next.key, next.channel, next.thread, mine).finally(() => {
+        // A request the forget left behind frees no room and pumps nothing
+        // (`#3469` review): the count was reset with the cache, and the queue
+        // standing now belongs to whoever asked since.
+        if (mine !== generation) return;
         summariesInFlight -= 1;
         pumpSummaries();
       });
@@ -249,7 +272,7 @@ export function createSummaries(deps: SummariesDependencies): Summaries {
   }
 
   async function fetchSummary(id: string, alsoIds: readonly string[], key: string, channel: string,
-    thread: string | null): Promise<void> {
+    thread: string | null, mine: number): Promise<void> {
     if (!channel) {
       // Never asked, so not left asked: the row is asked about when a channel is there.
       summariesAsked.delete(key);
@@ -259,6 +282,8 @@ export function createSummaries(deps: SummariesDependencies): Summaries {
     try {
       payload = await deps.fetch(channel, id, alsoIds, thread);
     } catch (thrown) {
+      // A superseded credential's refusal is nobody's failure (`#3469` review).
+      if (mine !== generation) return;
       const error = thrown as SummaryRefusal;
       // `#564 message-summary-toggle`. The server holds the owner's setting off: not a failure, and
       // asked again once this page's write of it lands.
@@ -272,6 +297,7 @@ export function createSummaries(deps: SummariesDependencies): Summaries {
       summaryFailed(key, error.message, error.code, error.detail);
       return;
     }
+    if (mine !== generation) return;
     summaryRecheckAnswered();
     if (payload && payload.backend) {
       summaryBackend = payload.backend as string;
@@ -335,7 +361,10 @@ export function createSummaries(deps: SummariesDependencies): Summaries {
     }
     pendingSummaryFailures.add(key);
     if (summaryFailureTimer === null) {
-      summaryFailureTimer = deps.clock.setTimeout(reportSummaryFailures, 0);
+      const mine = generation;
+      summaryFailureTimer = deps.clock.setTimeout(() => {
+        if (mine === generation) reportSummaryFailures();
+      }, 0);
     }
   }
 
@@ -434,6 +463,24 @@ export function createSummaries(deps: SummariesDependencies): Summaries {
       for (const key of summariesRefusedOff) summariesAsked.delete(key);
       summariesRefusedOff.clear();
       return true;
+    },
+    forget() {
+      generation += 1;
+      summaries.clear();
+      summariesAsked.clear();
+      summariesRefusedOff.clear();
+      summaryQueue.length = 0;
+      summariesInFlight = 0;
+      pendingSummaryFailures.clear();
+      if (summaryFailureTimer !== null) deps.clock.clearTimeout(summaryFailureTimer);
+      summaryFailureTimer = null;
+      summaryBackend = "";
+      summariesUnavailable = "";
+      // Client-config's reason goes too: it was read with that token, and the
+      // next sign-in's config says it again where it still holds.
+      summariesDisabledByServer = "";
+      summaryRecheck = false;
+      summaryTimes.length = 0;
     },
   };
 }

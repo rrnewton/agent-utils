@@ -26,7 +26,7 @@ function makeAccess() {
   globalThis.sessionStorage = windowStore;
   device.setItem("vibe-talk.token", "tok-123");
   const access = APP.createServerAccess({
-    readRefused: () => asked.push("refused"),
+    credentialInvalid: () => asked.push("refused"),
     noteAsked: () => asked.push("noteAsked"),
     chatServiceOf: (channel) => channel === "C1" ? "Slack" : channel === "111" ? "Discord" : "the chat service",
   });

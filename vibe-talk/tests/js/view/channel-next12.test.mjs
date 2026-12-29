@@ -121,8 +121,9 @@ function popWindow(name) {
   const head = new PopNode("head");
   const body = new PopNode("body");
   return {
-    name, closed: false, focuses: 0,
+    name, closed: false, focuses: 0, closes: 0,
     focus() { this.focuses += 1; },
+    close() { this.closes += 1; this.closed = true; },
     document: { documentElement, head, body, title: "", createElement: (tag) => new PopNode(tag), importNode: (node) => popClone(node) },
   };
 }
@@ -293,4 +294,36 @@ test("`#2863`: a link to a channel this app does not read is the browser's; a bl
   assert.equal(blocked.owner.open("C1", POP_MESSAGES), null);
   assert.deepEqual(blocked.said.slice(1), ["blocked"]);
   assert.deepEqual(blocked.owner.openNames(), []);
+}));
+
+test("`#3469` review: a forgotten credential's pop-outs are blanked and closed, not bannered, and a window the browser keeps is still empty", () => withPopDocument(() => {
+  const { owner, said, windows } = popoutHarness();
+  owner.open("C1", POP_MESSAGES);
+  owner.open("C2", [{ ...POP_MESSAGES[0], id: "400", author: "bo", content: "other words", links: [] }]);
+  const [first, second] = windows;
+  const [root] = first.document.body.children;
+  const [message] = root.children[2].all().filter((node) => node.tagName === "a");
+  // The browser won't close the second one: that may not stop the first,
+  // and the kept window may not stand as it was either.
+  second.close = () => { throw new Error("kept"); };
+  said.length = 0;
+  owner.forget();
+  for (const win of windows) {
+    assert.equal(win.document.title, "", "the title still names the author and channel");
+    assert.deepEqual(win.document.body.children, [], "the message still stands in the window");
+    assert.deepEqual(win.document.head.children, []);
+    assert.equal(win.document.body.className, "");
+  }
+  assert.deepEqual([first.closes, first.closed], [1, true], "the window wasn't closed");
+  assert.deepEqual(owner.openNames(), [], "the map kept a forgotten window");
+  // A tap already on its way drives nothing, and mirroring finds nothing.
+  const event = { target: message, button: 0, prevented: false, preventDefault() { this.prevented = true; } };
+  root.dispatch("click", event);
+  owner.mirror();
+  owner.staleAll();
+  assert.deepEqual(said, [], "a forgotten window still drove the main window");
+  // The same message pops out afresh under the next credential.
+  const again = owner.open("C1", POP_MESSAGES);
+  assert.equal(again.document.body.children.length, 1);
+  assert.match(again.document.title, /^ada ·/);
 }));

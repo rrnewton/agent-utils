@@ -7,6 +7,8 @@
 export interface GuardedFailure {
   message?: string;
   shownInPill?: unknown;
+  /** A superseded credential's answer (`#3469` review): the forget already said everything. */
+  credentialStale?: unknown;
 }
 
 /** What the quiet guards ask of the page. */
@@ -30,6 +32,7 @@ export function createPageGuards(deps: PageGuardsDependencies): PageGuards {
   function guardQuietly<A extends unknown[], R>(fn: (...args: A) => R): (...args: A) => Promise<Awaited<R> | undefined> {
     return (...args) =>
       Promise.resolve(fn(...args)).catch((error) => {
+        if (error && error.credentialStale) return;
         deps.showError(error.message);
       }) as Promise<Awaited<R> | undefined>;
   }
@@ -47,7 +50,7 @@ export function createPageGuards(deps: PageGuardsDependencies): PageGuards {
   function refreshQuietly<A extends unknown[], R>(fn: (...args: A) => R): (...args: A) => Promise<Awaited<R> | undefined> {
     return (...args) =>
       Promise.resolve(fn(...args)).catch((error) => {
-        if (error && error.shownInPill) return;
+        if (error && (error.shownInPill || error.credentialStale)) return;
         deps.showError(deps.readableChannelFailure(error));
       }) as Promise<Awaited<R> | undefined>;
   }

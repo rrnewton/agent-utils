@@ -768,7 +768,7 @@ def handler_for(api: FakeApi) -> type[BaseHTTPRequestHandler]:
                 api.requests.append(f"GET {self.path}")
             scope = SCOPES.get(self.headers.get("Authorization") or "")
             if scope is None:
-                self.json(401, {"error": "unauthorized", "detail": "unknown token"})
+                self.json(401, {"error": "unauthenticated", "detail": "unknown token"})
             elif path == "/api/v1/client-config":
                 self.json(200, api.client_config(scope))
             elif path in ("/api/v1/conversations", "/api/v1/transcript"):

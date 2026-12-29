@@ -8,7 +8,9 @@
 // the legacy script opens the section.
 
 import type { ClockPort } from "../../ports/index.ts";
-import { letGoOfStreamBody, readEventStream } from "./events.ts";
+import { createCredentialSession } from "../api/index.ts";
+import type { CredentialSession } from "../api/index.ts";
+import { letGoOfStreamBody, readEventStream, streamRefusal } from "./events.ts";
 import type { ByteReader, EventFrame, TextChunkDecoder } from "./events.ts";
 import { LIVE_RETRY_MS, createStreamGeneration } from "./streams.ts";
 
@@ -17,6 +19,8 @@ export interface StreamResponse {
   readonly ok: boolean;
   readonly status: number;
   readonly body: { getReader?(): ByteReader } | null;
+  /** The refusal body, where the transport exposes it (`#3469` review). */
+  text?(): Promise<string>;
 }
 
 /** What following a stream asks of the page. */
@@ -42,6 +46,11 @@ export interface ChannelFollowDependencies {
   guard(run: () => Promise<void>): void;
   /** Whether system messages are shown (`#3469`). Absent: hidden, and no attach is flagged. */
   systemShown?(): boolean;
+  /**
+   * The credential every transport captures (`#3469` review). Absent, this stream
+   * keeps a session of its own, so a token replaced on the wire still ends it.
+   */
+  credential?: CredentialSession;
 }
 
 /** The followed stream's commands and questions. */
@@ -67,6 +76,7 @@ export interface ChannelFollow {
 
 /** Following nothing. */
 export function createChannelFollow(deps: ChannelFollowDependencies): ChannelFollow {
+  const credential = deps.credential ?? createCredentialSession(deps.token, () => {});
   /** The channel the stream is following, or null when nothing is attached. */
   let liveChannel: string | null = null;
   /**
@@ -108,8 +118,9 @@ export function createChannelFollow(deps: ChannelFollowDependencies): ChannelFol
    */
   async function followChannel(channelId: string, generation: number): Promise<void> {
     while (generation === liveGeneration.current()) {
+      let ended: "ended" | "refused" = "ended";
       try {
-        await readChannelStream(channelId, generation);
+        ended = await readChannelStream(channelId, generation);
       } catch (error) {
         if (generation !== liveGeneration.current()) {
           return;
@@ -123,6 +134,17 @@ export function createChannelFollow(deps: ChannelFollowDependencies): ChannelFol
       }
       liveAttached = false;
       deps.changed();
+      // A refusal the server's code names isn't retried (`#3469` review): an invalid
+      // token has already ended the session through the forget, and a scoped one —
+      // the test credential outside its allowlist — would meet the same answer on
+      // every retry while the timeline it may read stands. A later start, under a
+      // credential the reader has since proved, asks afresh.
+      if (ended === "refused") {
+        liveChannel = null;
+        liveLastEventId = null;
+        deps.changed();
+        return;
+      }
       const resumed = await liveRetryDelay(generation);
       if (!resumed) {
         return;
@@ -137,17 +159,27 @@ export function createChannelFollow(deps: ChannelFollowDependencies): ChannelFol
     });
   }
 
-  async function readChannelStream(channelId: string, generation: number): Promise<void> {
-    const headers: Record<string, string> = { Authorization: `Bearer ${deps.token()}` };
+  async function readChannelStream(channelId: string, generation: number): Promise<"ended" | "refused"> {
+    // Captured per attach, as the client captures per request: a reconnect is a
+    // new request, and the frames behind an open belong to the credential that
+    // opened it however long the stream then stands.
+    const capture = credential.capture();
+    const headers: Record<string, string> = { Authorization: `Bearer ${capture.token}` };
     if (liveLastEventId) {
       // The one thing that makes a reconnect neither duplicate nor drop: the server replays what
       // came after this id out of its own bounded tail, and anything it cannot replay arrives as an
       // `event: reset` instead of as a silent gap.
       headers["Last-Event-ID"] = liveLastEventId;
     }
-    const response = await deps.open(
-      `/api/v1/channels/${encodeURIComponent(channelId)}/stream${liveSystemShown ? "?include_system=true" : ""}`,
-      headers);
+    let response: StreamResponse;
+    try {
+      response = await deps.open(
+        `/api/v1/channels/${encodeURIComponent(channelId)}/stream${liveSystemShown ? "?include_system=true" : ""}`,
+        headers);
+    } catch (error) {
+      if (!credential.stands(capture)) return "refused";
+      throw error;
+    }
     // `#3469` review: the open is a wait like any other, and a toggle or a channel
     // change can start the replacement while this one is on the wire. Asked here,
     // before anything standing is touched — the watch-all stream already asked, and
@@ -156,13 +188,19 @@ export function createChannelFollow(deps: ChannelFollowDependencies): ChannelFol
     // for the old stream until its first chunk happened to arrive. A refusal that
     // arrives this late isn't this generation's to report either. Its body goes with
     // it, refused or not: nothing else holds this connection.
-    if (generation !== liveGeneration.current()) {
+    if (generation !== liveGeneration.current() || !credential.stands(capture)) {
       letGoOfStreamBody(response.body);
-      return;
+      return generation === liveGeneration.current() ? "refused" : "ended";
     }
     if (!response.ok) {
+      const refusal = await streamRefusal(response, credential, capture);
+      if (refusal || !credential.stands(capture)) {
+        if (refusal === "scoped") deps.dropped(`the live stream was refused (HTTP ${response.status})`);
+        return "refused";
+      }
       throw new Error(`the live stream was refused (HTTP ${response.status})`);
     }
+    credential.noteAnswered(capture);
     const body = response.body;
     if (!body || typeof body.getReader !== "function") {
       throw new Error("this browser cannot read a streaming response");
@@ -175,7 +213,18 @@ export function createChannelFollow(deps: ChannelFollowDependencies): ChannelFol
     // The server subscribed this stream before it answered, so its replay tail is everything a read
     // begun from here on will see.
     deps.attached();
-    await readEventStream(reader, () => generation === liveGeneration.current(), onStreamFrame, deps.decoder());
+    // Asked for every frame beside the stream's own generation: a buffered burst
+    // behind a revocation can't fold a row into the canon the forget just emptied,
+    // even where nothing has stopped this stream yet.
+    try {
+      await readEventStream(reader,
+        () => generation === liveGeneration.current() && credential.stands(capture),
+        onStreamFrame, deps.decoder());
+    } catch (error) {
+      if (!credential.stands(capture)) return "refused";
+      throw error;
+    }
+    return credential.stands(capture) ? "ended" : "refused";
   }
 
   /** Take down the frame's cursor, then hand it to the page. */

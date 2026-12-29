@@ -56,6 +56,16 @@ export interface LabelsFilter {
   setOpen(open: boolean): void;
   /** Restate the closed button (its word and accessible name) from the page. */
   syncButton(): void;
+  /**
+   * The credential is gone (`#3469` review): the panel closes and its drawn
+   * rows go, names and counts together, in memory and in the hidden listbox
+   * a close keeps. A labels read the opening started draws nothing when it
+   * settles. The filter words the reader typed, and the search they're
+   * filtering, aren't this module's to take, so the button is restated from
+   * whatever the page still holds: a label search the reader kept still
+   * names itself there, as their own words do in the field beside it.
+   */
+  forget(): void;
   /** Take every listener down again. */
   unmount(): void;
 }
@@ -86,6 +96,9 @@ export function createLabelsFilter(deps: LabelsFilterDependencies): LabelsFilter
   let drawnValues: string[] = [];
   /** The drawn options by value: the keyboard reaches them here, not by a lookup of their ids. */
   let drawnItems = new Map<string, HTMLElement>();
+  // Which credential's labels the panel is drawing (`#3469` review): a read
+  // an opening started checks this before it draws behind itself.
+  let generation = 0;
 
   /** The filter in force: "pinned", a label name (`#kvm`, `merge queue`), or null. */
   function activeLabel(): string | null {
@@ -223,9 +236,10 @@ export function createLabelsFilter(deps: LabelsFilterDependencies): LabelsFilter
     el("labels-button").setAttribute("aria-expanded", String(open));
     if (open) {
       draw();
+      const mine = generation;
       deps.guard(async () => {
         await deps.refreshLabels();
-        if (isOpen) draw();
+        if (mine === generation && isOpen) draw();
       });
       (el("labels-filter-input") as HTMLInputElement).focus();
     }
@@ -283,6 +297,20 @@ export function createLabelsFilter(deps: LabelsFilterDependencies): LabelsFilter
     open: () => isOpen,
     setOpen,
     syncButton,
+    forget() {
+      generation += 1;
+      isOpen = false;
+      el("labels-panel").hidden = true;
+      el("labels-button").setAttribute("aria-expanded", "false");
+      activeValue = "";
+      drawnValues = [];
+      drawnItems = new Map();
+      // Emptied, not redrawn: the built-ins alone would still name this
+      // channel's pin count where the pins hadn't been cleared yet.
+      el("labels-listbox").replaceChildren();
+      el("labels-panel-state").textContent = "";
+      syncButton();
+    },
     unmount,
   };
 }

@@ -83,6 +83,15 @@ export interface PostFactoLabels {
    * doesn't name. The applied states stay — a label is a label in either state.
    */
   forgetRevisions(): void;
+  /**
+   * The credential is gone (`#3469` review): the applied states go with the
+   * revisions, and the picker forgets its row. A label is a label in either
+   * toggle state, which is why the toggle keeps them; a token is another
+   * matter, since the states name its channels and messages and the picker
+   * folds one into whatever copy it holds. A channel list still on the wire
+   * folds nothing when it lands, and nothing is read again here.
+   */
+  forget(): void;
   /** A pointer down anywhere: closes the picker when it is outside it. */
   closeOutside(event: { target?: unknown } | null): void;
 }
@@ -96,6 +105,11 @@ export function mountPostFactoLabels(deps: PostFactoLabelsDependencies): PostFac
   const states = new Map<string, ServedLabelState>();
   /** Channel → the labels revision this page last caught up to. */
   const revisions = new Map<string, number>();
+  // Which credential's labels these are (`#3469` review): a catch-up list
+  // checks this behind its read, since folding a superseded one would put
+  // the states back and redraw rows from a store the forget had cleared.
+  // The toggle doesn't move it, as it doesn't take the states.
+  let generation = 0;
 
   function redraw(): void {
     deps.saveChannelScope();
@@ -195,8 +209,10 @@ export function mountPostFactoLabels(deps: PostFactoLabelsDependencies): PostFac
     revisions.set(channel, revision);
     // A server where no label was ever added from a menu has nothing to catch up on.
     if (had === undefined && revision === 0) return;
+    const mine = generation;
     deps.guard(async () => {
-      applyList(channel, await deps.readChannelLabels(channel));
+      const list = await deps.readChannelLabels(channel);
+      if (mine === generation) applyList(channel, list);
     });
   }
 
@@ -228,6 +244,13 @@ export function mountPostFactoLabels(deps: PostFactoLabelsDependencies): PostFac
     forgetRevisions() {
       revisions.clear();
       picker.close();
+    },
+    forget() {
+      generation += 1;
+      applied.clear();
+      states.clear();
+      revisions.clear();
+      picker.forget();
     },
     closeOutside(event) {
       if (!picker.isOpen()) return;

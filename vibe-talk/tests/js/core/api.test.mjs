@@ -79,7 +79,7 @@ test("`#2730 vibe-talk-navigator-online-not-trusted`: observed connectivity star
     clock: { setTimeout: () => ({}), clearTimeout: () => {} },
     cancellation: { create: () => null },
   }, {
-    token: () => "tok", readRefused: () => {}, asking: () => {},
+    token: () => "tok", credentialInvalid: () => {}, asking: () => {},
     noteReachable: () => events.push("reachable"), noteUnreachable: () => events.push("unreachable"),
   });
   await assert.rejects(api.request("/api/v1/ping"), /Could not reach/);
@@ -168,7 +168,7 @@ function systemClient(script, state) {
     } },
     clock: { setTimeout: () => ({}), clearTimeout: () => {} },
     cancellation: { create: () => null },
-  }, { token: () => "tok", readRefused: () => { refusals += 1; },
+  }, { token: () => "tok", credentialInvalid: () => { refusals += 1; },
     ...(state === null ? {} : { systemReads: () => ({ ...state }) }) });
   return { api, seen, refusals: () => refusals };
 }
@@ -277,25 +277,132 @@ test("`#3469 system-messages-page`: a caller that aborted keeps what stopping ga
 });
 
 test("`#3469` review: a stale refusal isn't asked again, whatever the connection does next", async () => {
-  // A 401 or a 403 describes the credential, not the toggle state. Asking again let a
-  // dropped connection answer in its place, and the rows a revoked token read then stood
-  // on screen labelled offline. Ordinary failures still go again; that's the test above.
-  for (const status of [401, 403]) {
+  // A refusal the server's code names describes the credential, not the toggle
+  // state. Asking again let a dropped connection answer in its place, and the
+  // rows a revoked token read then stood on screen labelled offline. Ordinary
+  // failures still go again; that's the test above. Only the invalid token ends
+  // what it read, though: a scoped 403 keeps every row.
+  for (const [status, code, forgets] of [[401, "unauthenticated", 1], [403, "forbidden", 0]]) {
     const state = { shown: true, epoch: 0 };
     const client = systemClient([
       { response: { ok: false, status,
-          text: async () => JSON.stringify({ error: "unauthorized", detail: "the token is gone" }) },
+          text: async () => JSON.stringify({ error: code, detail: "refused" }) },
         flip: { shown: false, epoch: 1 } },
       { throws: true },
     ], state);
     const error = await client.api.request("/api/v1/channels/c/timeline?view=flat")
       .then(() => null, (failure) => failure);
     assert.equal(error?.refused, true, `a stale ${status} came back as something else`);
+    assert.equal(error.refusal, status === 401 ? "invalid" : "scoped");
     assert.equal(error.status, status);
     assert.notEqual(error.network, true, "the dropped connection answered for the refusal");
     assert.equal(client.seen.length, 1, `a stale ${status} was asked again`);
-    assert.equal(client.refusals(), 1, "the page wasn't told the credential was refused");
+    assert.equal(client.refusals(), forgets, `${code} forgot ${client.refusals()} times`);
   }
+});
+
+test("`#3469` review: the code separates a gone token from a scoped refusal", () => {
+  const { classifyRefusal } = SERVER_API;
+  assert.equal(classifyRefusal(401, "unauthenticated"), "invalid");
+  // Every scoped code the server answers today. A read token opening Discuss and
+  // the test credential meeting its allowlist are the first three, and they're
+  // why status alone couldn't decide this.
+  for (const code of ["forbidden", "test_read_route_refused", "test_read_speech_refused",
+      "test_read_cache_only", "channel_not_writable", "channel_directory_denied",
+      "probe_disabled", "send_not_requested"]) {
+    assert.equal(classifyRefusal(403, code), "scoped", code);
+  }
+  // Nothing without this server's own code, and no code under the other status.
+  for (const [status, code] of [[401, null], [401, "unauthorized"], [401, "forbidden"],
+      [403, null], [403, "unauthenticated"], [403, "request_refused"], [500, "unauthenticated"]]) {
+    assert.equal(classifyRefusal(status, code), null, `${status} ${code}`);
+  }
+});
+
+/** A client whose answers land when the test says, over a credential the test holds. */
+function credentialClient() {
+  const { createApi, createCredentialSession } = SERVER_API;
+  const wire = [];
+  const events = [];
+  let held = "old-token";
+  let forgets = 0;
+  const credential = createCredentialSession(() => held, () => { forgets += 1; });
+  const api = createApi({
+    http: { fetch: (path, init) => {
+      let resolve, reject;
+      const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+      wire.push({ path, init, resolve, reject });
+      return promise;
+    } },
+    clock: { setTimeout: () => ({}), clearTimeout: () => {} },
+    cancellation: { create: () => null },
+  }, { token: () => held, credential, credentialInvalid: () => { forgets += 1; },
+    asking: () => {},
+    noteReachable: () => events.push("reachable"), noteUnreachable: () => events.push("unreachable") });
+  return { api, wire, events, credential, forgets: () => forgets,
+    replace: (token) => { held = token; } };
+}
+const answer = (status, body) => ({ ok: status < 300, status,
+  text: async () => JSON.stringify(body) });
+const invalid = () => answer(401, { error: "unauthenticated", detail: "gone" });
+
+test("`#3469` review: a late answer of a gone credential reaches nobody, and an old refusal can't wipe the new one", async () => {
+  // Rows on the wire beside the request that met the revocation: the forget ran
+  // first, so their success is stale rather than a reason to rebuild the cache.
+  // A write answers to the same generation, since a request is a request.
+  const client = credentialClient();
+  const rows = client.api.request("/api/v1/channels/c/timeline");
+  const write = client.api.request("/api/v1/settings", { method: "PUT", body: {} });
+  const refused = client.api.request("/api/v1/client-config");
+  assert.deepEqual(client.wire.map((one) => one.init.headers.Authorization),
+    ["Bearer old-token", "Bearer old-token", "Bearer old-token"]);
+  client.wire[2].resolve(invalid());
+  await assert.rejects(refused, (error) => error.refusal === "invalid");
+  assert.equal(client.forgets(), 1);
+  assert.equal(client.credential.refused(), true);
+  client.wire[0].resolve(answer(200, { messages: ["old row"] }));
+  client.wire[1].reject(new TypeError("Failed to fetch"));
+  await assert.rejects(rows, (error) => error.credentialStale === true);
+  await assert.rejects(write, (error) => error.credentialStale === true);
+  assert.deepEqual(client.events, ["reachable"],
+    "a gone credential's answer judged the connection");
+
+  // The reader saves a replacement while an old request still travels. Its 401
+  // describes the token nobody holds, so it clears nothing the new one read.
+  const late = client.api.request("/api/v1/channels/c/timeline");
+  client.credential.invalidate();
+  client.replace("new-token");
+  client.credential.revive();
+  const fresh = client.api.request("/api/v1/channels/c/timeline");
+  assert.equal(client.wire[4].init.headers.Authorization, "Bearer new-token");
+  client.wire[4].resolve(answer(200, { messages: ["new row"] }));
+  assert.deepEqual(await fresh, { messages: ["new row"] });
+  client.wire[3].resolve(invalid());
+  await assert.rejects(late, (error) => error.credentialStale === true);
+  assert.equal(client.forgets(), 1, "the old token's refusal wiped the new token's page");
+  assert.equal(client.credential.refused(), false);
+});
+
+test("`#3469` review: a scoped refusal keeps the generation, and a gateway's 401 names no credential", async () => {
+  const client = credentialClient();
+  const discuss = client.api.request("/api/v1/channels/c/catchup/preview");
+  const rows = client.api.request("/api/v1/channels/c/timeline");
+  client.wire[0].resolve(answer(403, { error: "forbidden", detail: "this token may read but not post" }));
+  await assert.rejects(discuss, (error) => error.refusal === "scoped" && error.refused === true);
+  client.wire[1].resolve(answer(200, { messages: ["kept"] }));
+  assert.deepEqual(await rows, { messages: ["kept"] },
+    "a scoped 403 ended the generation around a read it may make");
+  // The test credential's own cases, and a proxy's JSON with no code of ours.
+  for (const body of [{ error: "test_read_route_refused", detail: "no" },
+      { error: "test_read_cache_only", detail: "cache" }]) {
+    const ask = client.api.request("/api/v1/channels/c/timeline");
+    client.wire.at(-1).resolve(answer(403, body));
+    await assert.rejects(ask, (error) => error.refusal === "scoped");
+  }
+  const gateway = client.api.request("/api/v1/channels/c/timeline");
+  client.wire.at(-1).resolve(answer(401, { message: "proxy authentication" }));
+  await assert.rejects(gateway, (error) => error.refused === true && error.refusal === undefined);
+  assert.equal(client.forgets(), 0);
 });
 
 /**
@@ -337,7 +444,7 @@ function boundedClient(state, { cancellable = true } = {}) {
       controllers.push(controller);
       return controller;
     } },
-  }, { token: () => "tok", readRefused: () => {},
+  }, { token: () => "tok", credentialInvalid: () => {},
     asking: (type) => trace.push(`page ${type}`),
     systemReads: () => ({ ...state }) });
   return {

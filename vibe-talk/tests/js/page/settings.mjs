@@ -262,7 +262,7 @@ test("the title is the name the server gives its app, and stays as served when i
 
 test("a token the server REFUSES sends you back to sign in, and says which thing was wrong", async () => {
   const page = newPage();
-  page.clientConfig = async () => json(401, { error: "unauthorized", detail: "unknown token" });
+  page.clientConfig = async () => json(401, { error: "unauthenticated", detail: "unknown token" });
   page.el("api-token").value = "write-token-aaaaaaaaaaaaaaaa";
 
   await page.el("save-token").click();

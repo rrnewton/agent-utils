@@ -142,7 +142,7 @@ def documents_handler(api: LinkedApi) -> type:
             path = unquote(urlsplit(self.path).path)
             if path in ("/api/v1/documents", f"/api/v1/documents/{DOC_KEY}"):
                 if SCOPES.get(self.headers.get("Authorization") or "") is None:
-                    self.json(401, {"error": "unauthorized", "detail": "unknown token"})
+                    self.json(401, {"error": "unauthenticated", "detail": "unknown token"})
                 elif path == "/api/v1/documents":
                     self.json(200, {"documents": [DOC_ROW], "total": 1, "revision": 1})
                 else:

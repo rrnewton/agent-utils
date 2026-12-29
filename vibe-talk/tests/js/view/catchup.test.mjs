@@ -4005,3 +4005,191 @@ test("catchup: Send acknowledges at once while the model thinks (#3319)", async 
     assert.equal(box.readOnly, false);
   } finally { fx.restore(); }
 });
+
+// ---- the credential forget (`#3469` review) ---------------------------------------------------
+// The panel's generation already turned most late answers away, but
+// nothing cleared what had landed, and a mark captured no generation
+// at all. These stage the surfaces `clearScopeBody` leaves standing,
+// then a forgotten mark and Summarize settling under newer ones.
+
+const staleAnswer = () => Object.assign(new Error("the credential is gone"), { credentialStale: true });
+
+test("catchup forget: summary, timeline, Latest and preview go; coverage, folds, layout and search words stand (#3469)", async () => {
+  const fx = fixture();
+  for (const id of ["discuss-latest", "discuss-timeline-section", "discuss-timeline-fold",
+    "discuss-timeline-count", "discuss-timeline-new", "discuss-split"]) {
+    fx.els[id] = fakeElement(id === "discuss-timeline-fold" ? "button" : "div");
+  }
+  const record = savedRecord({
+    timeline: [
+      { kind: "summary", summary: { view: "flat", window: { count: 9, unread_count: 1 }, covered_ids: ["m0"], markable_ids: ["m0"], footer_links: [], text: "older point", text_html: "", unknown_terms: [], stamp: null, created_ms: T1 } },
+      { kind: "turn", turn: { speaker: "you", text: "newest question", text_html: "", at_ms: T2 } },
+      { kind: "turn", turn: { speaker: "agent", text: "newest answer", text_html: "", at_ms: T2 } },
+    ],
+  });
+  record.current_summary.unknown_terms = ["secret term"];
+  fx.deps.catchupRecord = () => Promise.resolve(record);
+  // The reader's own device state, kept where the page keeps it.
+  const coverage = new Map([["chan-1:main", { ranges: [{ start: T1, end: T1 }] }]]);
+  const folds = { value: { record: `chan-1||${T2}`, open: ["Secret heading"] }, keeps: [] };
+  let keptPanel = null;
+  const panelKeeps = [];
+  const view = createDiscussView({
+    ...fx.deps,
+    storedCoverage: (key) => coverage.get(key) ?? null,
+    keepCoverage: (key, value) => coverage.set(key, value),
+    storedFolds: () => folds.value,
+    keepFolds: (state) => { folds.value = state; folds.keeps.push(state); },
+    storedPanelState: () => keptPanel,
+    keepPanelState: (state) => { keptPanel = state; panelKeeps.push(state); },
+  });
+  try {
+    view.mountControls();
+    view.open();
+    await flush();
+    assert.equal(fx.els["discuss-answer"].textContent, "saved point");
+    assert.match(fx.els["discuss-timeline"].textContent, /older point/);
+    assert.match(fx.els["discuss-latest"].textContent, /newest answer/);
+    assert.equal(fx.els["discuss-timeline-count"].textContent, " · 1");
+    assert.match(fx.els["discuss-links"].textContent, /09:51/);
+    // Search words standing, with hits cloned from the summaries, and
+    // a question in the box the draft owner already holds keyed.
+    fx.els["discuss-search"].hidden = false;
+    fx.els["discuss-search-input"].value = "point";
+    fireInput(fx.els["discuss-search-input"]);
+    assert.ok(fx.els["discuss-search-results"].children.length > 0, "the search drew no hits to forget");
+    fx.els["discuss-followup"].value = "and the deploy?";
+    view.setWidth(700);
+    const calls = [fx.calls.posts.length, fx.calls.previews.length, fx.calls.records.length];
+    const keeps = panelKeeps.length;
+
+    view.forget();
+    // The page runs its forgets in one pass, so a sync may well follow
+    // this view's: it mustn't aim the closed panel at the channel again.
+    view.sync();
+    await flush();
+
+    assert.equal(view.isOpen(), false);
+    assert.equal(view.boundScope(), null);
+    for (const id of ["discuss-answer", "discuss-timeline", "discuss-latest", "discuss-links",
+      "discuss-terms-list", "discuss-terms-summary", "discuss-current-covers", "discuss-stamp",
+      "discuss-stale-text", "discuss-uncovered-text", "discuss-search-results",
+      "discuss-search-status", "discuss-scope", "discuss-status", "discuss-timeline-count",
+      "discuss-timeline-new"]) {
+      assert.equal(fx.els[id].textContent, "", `${id} still says something after the forget`);
+      assert.equal(fx.els[id].children.length, 0, `${id} still holds children after the forget`);
+    }
+    assert.equal(fx.els["discuss-title"].textContent, "Discuss: main channel");
+    assert.equal(fx.els["discuss-timeline-section"].hidden, true);
+    assert.equal(fx.els["discuss-latest"].hidden, true);
+    assert.equal(fx.els["discuss-count"].value, "0", "the preview's bound stood");
+    assert.equal(fx.els["discuss-hours"].value, "");
+    assert.equal(fx.els["discuss-since"].value, "");
+    assert.equal(fx.els["discuss-followup"].value, "", "one scope's question stood for the next");
+    assert.equal(fx.els["discuss-send"].textContent, "Send");
+    assert.deepEqual([fx.calls.posts.length, fx.calls.previews.length, fx.calls.records.length], calls,
+      "the forget or the sync behind it read the server again");
+    // A history entry pushed before the forget can carry a whole
+    // answer and can't be reached to clear, so the restore refuses it.
+    assert.equal(view.restoreFromHistory({
+      discussOpen: true,
+      scope: { channelId: "chan-1", threadId: null, view: "flat", label: "Channel chan-1" },
+      recordKey: "chan-1:global",
+      snapshot: { scope: { channelId: "chan-1", threadId: null, view: "flat", label: "Channel chan-1" }, answer: answer() },
+    }), false, "a pre-forget history entry restored its answer");
+    assert.equal(fx.els["discuss-answer"].textContent, "");
+    // The reader's own state, whole.
+    assert.deepEqual(coverage.get("chan-1:main"), { ranges: [{ start: T1, end: T1 }] }, "the coverage went");
+    assert.deepEqual(folds.value, { record: `chan-1||${T2}`, open: ["Secret heading"] }, "the folds went");
+    assert.equal(panelKeeps.length, keeps, "the forget rewrote the kept panel state on its way out");
+    assert.equal(view.width(), 700, "the layout went");
+    assert.equal(fx.els["discuss-search-input"].value, "point", "the typed search words went");
+    assert.equal(fx.els["discuss-search"].hidden, false, "the search's open state went");
+  } finally { fx.restore(); }
+});
+
+test("catchup forget: a late mark and Summarize can't redraw, announce, or free a newer request's controls (#3469)", async () => {
+  const fx = fixture();
+  fx.deps.catchupRecord = () => Promise.resolve(savedRecord());
+  const posts = [];
+  const dismissals = [];
+  fx.deps.catchupPost = (channelId, body) => {
+    fx.calls.posts.push({ channelId, body });
+    const gate = deferred();
+    posts.push(gate);
+    return gate.promise;
+  };
+  fx.deps.dismissMessages = (body) => {
+    fx.calls.dismiss.push(body);
+    const gate = deferred();
+    dismissals.push(gate);
+    return gate.promise;
+  };
+  try {
+    const view = createDiscussView(fx.deps);
+    view.mountControls();
+    view.open();
+    await flush();
+    assert.equal(fx.els["discuss-answer"].textContent, "saved point");
+    click(fx.els["discuss-mark-read"]);
+    click(fx.els["discuss-summarize"]);
+    await flush();
+    assert.equal(dismissals.length, 1);
+    assert.equal(posts.length, 1);
+
+    view.forget();
+    // A new credential's panel, with its own mark and Summarize in
+    // flight: the controls the old ones mustn't free.
+    view.open();
+    await flush();
+    assert.equal(fx.els["discuss-answer"].textContent, "saved point");
+    click(fx.els["discuss-mark-read"]);
+    click(fx.els["discuss-summarize"]);
+    await flush();
+    assert.equal(dismissals.length, 2);
+    assert.equal(posts.length, 2);
+    assert.equal(fx.els["discuss-status"].textContent, "Reading…");
+    assert.equal(fx.els["discuss-answer"].textContent, "");
+
+    dismissals[0].reject(staleAnswer());
+    posts[0].reject(staleAnswer());
+    await flush();
+    assert.equal(fx.els["discuss-answer"].textContent, "",
+      "the forgotten Summarize's failure put the previous summary back whole");
+    assert.equal(fx.els["discuss-status"].textContent, "Reading…", "a late answer said something");
+    assert.deepEqual(fx.calls.statuses, [], "the forgotten mark announced itself");
+    assert.deepEqual(fx.calls.errors, [], "a stale error reached the reader");
+    assert.equal(fx.els["discuss-mark-read"].disabled, true, "the old mark freed the newer mark's buttons");
+    assert.equal(fx.els["discuss-summarize"].disabled, true, "the old request freed the newer request's controls");
+    assert.equal(fx.els["discuss-open"].getAttribute("aria-disabled"), "true", "the entry points freed up mid-request");
+
+    // The newer ones still finish as themselves.
+    dismissals[1].resolve();
+    posts[1].resolve(answer({ text: "fresh point" }));
+    await flush();
+    assert.deepEqual(fx.calls.statuses, ["Marked read."]);
+    assert.equal(fx.els["discuss-mark-read"].disabled, false);
+    assert.match(fx.els["discuss-answer"].textContent, /saved point|fresh point/);
+  } finally { fx.restore(); }
+});
+
+test("catchup forget: a preview retry timed before it asks nothing when it fires (#3469)", async () => {
+  const fx = fixture({
+    selection: { view: "thread", threadId: "t1", thread: { title: "Long thread" } },
+    previewBodies: [preview({ fetch_pending: true, window: { count: 99, unread_count: 2, truncated: true } })],
+  });
+  try {
+    const view = createDiscussView(fx.deps);
+    view.mountControls();
+    view.open();
+    await flush();
+    assert.equal(fx.timers.length, 1, "no retry was timed, so stopping one proves nothing");
+    view.forget();
+    fx.timers.shift().run();
+    await flush();
+    assert.equal(fx.calls.previews.length, 1, "the retry re-previewed a forgotten thread");
+    assert.deepEqual(fx.timers, [], "the retry timed another");
+    assert.equal(fx.els["discuss-status"].textContent, "");
+    assert.equal(fx.els["discuss-scope"].textContent, "");
+  } finally { fx.restore(); }
+});

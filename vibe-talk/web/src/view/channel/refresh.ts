@@ -229,6 +229,14 @@ function pollDiscord(): void {
       // view, one delta, never Main's again — nor the thread's again, when it was selected under
       // Main's read and read for that (`#231 two-column-polish`).
       if (!refused) await readSideColumn("poll", since);
+    } catch (error) {
+      // `#3469` review: a refused credential ends the poll with the rest of the
+      // session's activity. Arming the next one here would undo the forget's stop
+      // and meet the same 401 every forty-five seconds; a scoped failure still
+      // polls, because the connection and the credential both stand.
+      const failure = error as { refusal?: unknown; credentialStale?: unknown } | null;
+      if (failure && (failure.refusal === "invalid" || failure.credentialStale)) refused = true;
+      throw error;
     } finally {
       if (screens.view() === "discord" && !refused) {
         scheduleDiscordPoll();

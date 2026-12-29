@@ -223,7 +223,7 @@ def handler_for(api: FakeApi, web_root: Path) -> type[BaseHTTPRequestHandler]:
             if not path.startswith("/api/"):
                 self.asset(path)
             elif self.headers.get("Authorization") != f"Bearer {TOKEN}":
-                self.json(401, {"error": "unauthorized", "detail": "unknown token"})
+                self.json(401, {"error": "unauthenticated", "detail": "unknown token"})
             elif path == "/api/v1/client-config":
                 self.json(200, api.client_config())
             elif path == "/api/v1/voice-session":
@@ -245,7 +245,7 @@ def handler_for(api: FakeApi, web_root: Path) -> type[BaseHTTPRequestHandler]:
             body: Json = {str(key): value for key, value in raw.items()} if isinstance(raw, dict) else {}
             turns = TURNS_PATH.match(path)
             if self.headers.get("Authorization") != f"Bearer {TOKEN}":
-                self.json(401, {"error": "unauthorized", "detail": "unknown token"})
+                self.json(401, {"error": "unauthenticated", "detail": "unknown token"})
             elif path == "/api/v1/voice-end":
                 with api.changed:
                     api.ends.append(body)

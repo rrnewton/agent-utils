@@ -171,3 +171,62 @@ test("`#2569 walk-boot-signin-stall`: a failure handler that throws itself does 
   app.start();
   assert.deepStrictEqual(log, ["start:after"]);
 });
+
+test("`#3469` review: post-facto labels forget their applied states with the revisions, and a late channel list folds nothing", async () => {
+  const { mountPostFactoLabels } = APP;
+  // The picker's elements, as far as mounting and forgetting it touch them.
+  const els = new Map();
+  const byId = (id) => {
+    if (!els.has(id)) {
+      els.set(id, {
+        hidden: false, textContent: "", value: "", children: [],
+        addEventListener() {}, removeEventListener() {},
+        replaceChildren(...kids) { this.children = kids; },
+        setAttribute() {}, getAttribute: () => null,
+      });
+    }
+    return els.get(id);
+  };
+  const patched = [];
+  let landList;
+  const labels = mountPostFactoLabels({
+    byId,
+    entries: () => [],
+    refreshLabels: async () => {},
+    canon: () => ({ channel: "C1", messages: [] }),
+    selectedChannel: () => "C1",
+    threading: () => false,
+    patchFlatRows: (change) => {
+      patched.push(change({ id: "m1", content: "words", labels: [], plain_labels: [], manual_labels: [] }));
+    },
+    holdingRow: (id, act) => act(),
+    isPinned: () => false,
+    togglePin: async () => {},
+    writeLabel: async () => { throw new Error("no write in this test"); },
+    readChannelLabels: () => new Promise((resolve) => { landList = resolve; }),
+    followPlacement: () => {},
+    saveChannelScope: () => {},
+    online: () => true,
+    narrow: () => false,
+    visibleViewport: () => ({ top: 0, height: 800, width: 1200 }),
+    guard: (run) => { void run(); },
+  });
+  const settle = async () => { for (let at = 0; at < 5; at += 1) await new Promise((r) => setImmediate(r)); };
+  const state = { channel_id: "C1", message_id: "m1", revision: 5,
+    labels: ["kvm"], plain_labels: [], manual_labels: ["#kvm"], derived: true };
+  labels.onLabelsEvent(state);
+  labels.onLabelsEvent(state);
+  assert.equal(patched.length, 1, "one revision applied twice");
+  // A catch-up list on the wire when the credential goes folds nothing behind
+  // the clear, however complete it is.
+  labels.noteRead({ labels_revision: 6, channel: { id: "C1" } });
+  labels.forget();
+  landList({ messages: [state], revision: 6 });
+  await settle();
+  assert.equal(patched.length, 1, "a superseded channel list put the labels back");
+  // The applied states went with the revisions, unlike the toggle's forget:
+  // the same revision is news again to the next credential.
+  labels.onLabelsEvent(state);
+  assert.equal(patched.length, 2, "an applied state survived the credential");
+  assert.deepStrictEqual(patched[1].manual_labels, ["#kvm"]);
+});

@@ -418,3 +418,32 @@ test("`#1816 vibe-talk-search-history-up-arrow`: the history holds runs newest f
   assert.deepStrictEqual(bounded.entries(), ["d", "c", "b"]);
   assert.equal(SEARCH_HISTORY_LIMIT, 50);
 });
+
+test("`#3469` review: forgetting the server search moves its ticket, so a late answer and a shut search's hits both go", async () => {
+  const { createServerSearch } = SEARCH;
+  const clock = testClock();
+  const waiting = [];
+  let renders = 0;
+  const owner = createServerSearch({
+    clock,
+    pathFor: () => "/search",
+    fetchAnswer: () => new Promise((resolve) => waiting.push(resolve)),
+    render: () => { renders += 1; },
+    guard: (fn) => { fn(); },
+  });
+  owner.schedule("kestrel", true);
+  clock.fire();
+  owner.forget();
+  assert.deepEqual(owner.state().hits, []);
+  waiting[0]({ hits: [{ id: "1", channel_id: "C" }], scopes: [], resume_below_ms: null });
+  await new Promise((done) => setImmediate(done));
+  assert.deepEqual(owner.state().hits, [], "a search answered after the forget rebuilt its hits");
+  // A timer standing when the credential goes doesn't ask afterwards either,
+  // and the reader's All-channels choice is theirs to keep.
+  owner.chooseAllChannels(1);
+  owner.schedule("again", true);
+  owner.forget();
+  assert.equal(clock.timers.size, 0);
+  assert.equal(owner.allChannels(), true);
+  void renders;
+});

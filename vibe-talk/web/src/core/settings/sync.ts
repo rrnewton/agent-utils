@@ -480,10 +480,16 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
       }
       deps.status("");
     } catch (error) {
+      // The credential went while this pass was on the wire (`#3469` review). The
+      // forget has already un-proved the sync, so the timer's passes ask nothing
+      // until sign-in proves a token again; a 401 used to miss the permanent case
+      // below and retry its PUT every pass, running the whole clear each time.
+      if (!settingsSyncProven) return;
       if (settingsSyncRefused(error)) {
         settingsSyncSupported = false;
-        deps.status(
-          "This server does not keep settings, so yours stay on this device.");
+        deps.status((error as { refusal?: unknown } | null)?.refusal === "scoped"
+          ? "This token cannot use synced settings, so yours stay on this device."
+          : "This server does not keep settings, so yours stay on this device.");
         return;
       }
       deps.status(
@@ -558,7 +564,7 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
     syncOnce: syncSettingsOnce,
     refresh: refreshServerSettings,
     onFrame(frame) {
-      if (!frame.data) return;
+      if (!settingsSyncProven || !frame.data) return;
       let payload: unknown = null;
       try {
         payload = JSON.parse(frame.data);
@@ -590,8 +596,10 @@ export function mergedIdentities(local: string, server: string): string | null {
 
 /** Whether this refusal is the permanent kind: no such route, or no store to keep settings in. */
 function settingsSyncRefused(error: unknown): boolean {
-  // No route, no store, a token that may only read, or a write the server will never
-  // take as written: asking again in two seconds gets the same answer forever.
+  // No route, no store, a token outside the route's scope, or a write the server will
+  // never take as written: asking again in two seconds gets the same answer forever.
+  // An invalid token isn't here, because the credential forget un-proves the sync
+  // before this is asked, and the next proven token deserves its own answer.
   const failed = error as { status?: unknown; code?: unknown } | null | undefined;
   return !!failed && (failed.status === 404 || failed.status === 400 || failed.status === 403 ||
     failed.code === "storage_not_configured");

@@ -251,7 +251,7 @@ def handler_for(api: FakeApi, web_root: Path) -> type[BaseHTTPRequestHandler]:
             if not path.startswith("/api/"):
                 self.asset(path)
             elif self.headers.get("Authorization") != f"Bearer {TOKEN}":
-                self.json(401, {"error": "unauthorized", "detail": "unknown token"})
+                self.json(401, {"error": "unauthenticated", "detail": "unknown token"})
             elif path == "/api/v1/client-config":
                 self.json(200, api.client_config())
             elif path == "/api/v1/voice-session":
@@ -275,7 +275,7 @@ def handler_for(api: FakeApi, web_root: Path) -> type[BaseHTTPRequestHandler]:
             raw: object = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"null")
             body: Json = {str(key): value for key, value in raw.items()} if isinstance(raw, dict) else {}
             if self.headers.get("Authorization") != f"Bearer {TOKEN}":
-                self.json(401, {"error": "unauthorized", "detail": "unknown token"})
+                self.json(401, {"error": "unauthenticated", "detail": "unknown token"})
             elif path == "/api/v1/post-proposals/commit":
                 message = api.commit(body)
                 if message is None:

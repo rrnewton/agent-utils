@@ -175,9 +175,12 @@ export interface ThreadList {
    * cursor and every channel's picker pages. Only the reader's Pinned choice survives, since
    * that's theirs and not the server's answer, and a Pinned filter standing open is read
    * again from its first page rather than left saying there are none. The thread-pin records
-   * stay too — that route excludes system traffic always, so they didn't change.
+   * stay too — that route excludes system traffic always, so they didn't change. A
+   * `credential` forget is the same owner without those two mercies (`#3469` review):
+   * the records were read with that token, the picker states name its channels, and
+   * nothing is read again until a credential has been proved.
    */
-  forgetReadState(): void;
+  forgetReadState(how?: "toggle" | "credential"): void;
 }
 
 /** No thread list read, no walk back under way. */
@@ -345,7 +348,11 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     const channel = String(deps.selectedChannelId());
     if (!channel || pinChannel === channel || pinLoadInFlight === channel) return;
     pinLoadInFlight = channel;
+    // The directory generation covers the records too (`#3469` review): a load a
+    // forget overtook neither lands its records nor clears its replacement's mark.
+    const generation = directoryGeneration;
     void readThreadPins(channel).then((payload) => {
+      if (generation !== directoryGeneration) return;
       pinRecords = new Map((payload.records || []).map((r) => [String(r.thread_id), Boolean(r.pinned)]));
       pinChannel = channel;
       // `#2919`: the records moved (or first landed): fetched pinned pages are stale.
@@ -354,7 +361,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     }).catch(() => {
       // No list: defaults alone (bang-bound pinned) still order the picker.
     }).finally(() => {
-      if (pinLoadInFlight === channel) pinLoadInFlight = "";
+      if (generation === directoryGeneration && pinLoadInFlight === channel) pinLoadInFlight = "";
     });
   }
 
@@ -1535,8 +1542,11 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     deps.drawThreadsPage?.(payload);
   }
 
-  function forgetReadState(): void {
+  function forgetReadState(how: "toggle" | "credential" = "toggle"): void {
+    // The generation first, whichever forget this is: a directory read, a walk and
+    // a pin load already on the wire all belong to what is about to go.
     directoryGeneration += 1;
+    pinLoadInFlight = "";
     threadDirectoryInFlight.clear();
     threadDirectoryReadAt.clear();
     threadListFailures.clear();
@@ -1553,6 +1563,19 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     // Every channel, not only the open one: a pinned page fetched under the old flag would
     // otherwise stand for a channel the reader comes back to. Fresh state objects, so a page
     // still on the wire fills the one nobody holds any more.
+    if (how === "credential") {
+      // Records, revision and picker places whole, and the popup put away with its
+      // rows: reopening Pinned used to draw the kept page first, beside a failure
+      // note about the very token that had just been refused.
+      pinRecords = new Map();
+      pinChannel = "";
+      threadPinsRevisionSeen = null;
+      pickerStates.clear();
+      closeThreadPickerPopup();
+      pickerThreadsPane?.replaceChildren();
+      pickerFixedBar?.replaceChildren();
+      return;
+    }
     for (const [channel, state] of pickerStates) {
       pickerStates.set(channel, { pinnedOnly: state.pinnedOnly, pageAll: 1, pagePinned: 1,
         pinnedPages: new Map(), pinnedById: new Map(), pinnedTotal: null, loading: "", failure: "" });

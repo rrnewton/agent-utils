@@ -68,7 +68,12 @@ export interface ServerSearch {
   run(more: boolean): Promise<void>;
   /** The next page, where there is one and nothing is being asked already. */
   more(): Promise<void>;
-  /** Forget which search this answers, so the next `schedule` starts it afresh (the copy it searched grew). */
+  /**
+   * Forget the search whole — ticket, timer, hits and cursor — so the next `schedule`
+   * starts it afresh and an answer already on the wire lands nothing (`#3469` review).
+   * The ticket used to move only through `schedule`, which left a closed search's
+   * hits standing and an in-flight ask free to rebuild them after a forget.
+   */
   forget(): void;
   /** Whether the search covers every channel the server answers for, not only the one on screen. Off at first. */
   allChannels(): boolean;
@@ -153,7 +158,10 @@ export function createServerSearch(deps: ServerSearchDependencies): ServerSearch
     },
     run,
     forget() {
-      serverSearch.key = "";
+      if (serverSearchTimer !== null) deps.clock.clearTimeout(serverSearchTimer);
+      serverSearchTimer = null;
+      serverSearch = { key: "", ticket: serverSearch.ticket + 1, loading: false, failed: "",
+        hits: [], transcriptHits: [], scopes: [], dismissed: new Map(), examined: 0, resume: null };
     },
     allChannels: () => searchAllChannels,
     chooseAllChannels(on) {

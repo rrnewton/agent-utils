@@ -7432,7 +7432,7 @@ test("a dropped connection's episode ends: at its deadline, at refused credentia
 
   const refused = newPage();
   const refusedSocket = await startNeutralCall(refused);
-  refused.setFetch(errorResponse(401, "unauthorized", "the token is refused"));
+  refused.setFetch(errorResponse(401, "unauthenticated", "the token is refused"));
   refusedSocket.onclose({ code: 1006, reason: "" });
   await passTime(refused, 600);
   assert.match(refused.el("error").textContent, /^The voice connection dropped and the page could not reconnect:/);

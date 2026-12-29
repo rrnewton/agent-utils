@@ -76,6 +76,15 @@ export interface LabelPicker {
   isOpen(): boolean;
   /** Draw again if open: a live event or a re-read changed what the messages carry. */
   refresh(): void;
+  /**
+   * The credential is gone (`#3469` review): the picker closes and forgets the
+   * row whole — `originals` are whole messages, and `close()` is a no-op
+   * where the picker isn't open, so they'd survive it either way — with
+   * everything drawn from them. A write run already under way stops where
+   * it stands rather than writing the rest of its messages, or re-reading
+   * the labels, under the next token.
+   */
+  forget(): void;
   unmount(): void;
 }
 
@@ -102,6 +111,13 @@ export function createLabelPicker(deps: LabelPickerDependencies): LabelPicker {
   let drawnValues: string[] = [];
   let note = "";
   let busy = false;
+  // Which credential's row this is (`#3469` review). Removing a label writes
+  // every message the menu added it to, one at a time, and re-reads the
+  // labels behind the run; only the write on the wire is the central
+  // client's to discard. Every run captures this and checks it before each
+  // further ask and before its `finally` touches `busy`, which a later run
+  // may own by then; the forget moves it before it clears anything.
+  let generation = 0;
 
   /** The row's messages as the store holds them now. */
   function messages(): Message[] {
@@ -226,13 +242,16 @@ export function createLabelPicker(deps: LabelPickerDependencies): LabelPicker {
   function pick(row: PickerRow): void {
     if (busy) return;
     if (row.kind === "pinned") {
+      const mine = generation;
       deps.guard(async () => {
         busy = true;
         try {
           await deps.togglePin(messages());
         } finally {
-          busy = false;
-          draw();
+          if (mine === generation) {
+            busy = false;
+            draw();
+          }
         }
       });
       return;
@@ -266,26 +285,35 @@ export function createLabelPicker(deps: LabelPickerDependencies): LabelPicker {
       ? [held[0]].filter(Boolean) as Message[]
       : held.filter((message) => ((message as { manual_labels?: string[] }).manual_labels || []).includes(name));
     if (targets.length === 0) return;
+    const mine = generation;
     busy = true;
     deps.guard(async () => {
       try {
         for (const message of targets) {
+          if (mine !== generation) return;
           const answer = await deps.write(channel, String(message.id), name, present);
+          if (mine !== generation) return;
           deps.apply(answer);
           if (!present && answer.text_derived) note = `${answer.name} is in the message text, so it stays while the text has it.`;
         }
         if (present) (el("label-picker-input") as HTMLInputElement).value = "";
       } catch (error) {
+        if (mine !== generation) return;
         // The server's refusal (a name it will not take, a bound), said where the owner looks.
         const refusal = error as { detail?: string; message?: string };
         note = refusal.detail || refusal.message || "The server did not answer.";
       } finally {
-        busy = false;
-        draw();
-        deps.guard(async () => {
-          await deps.refreshLabels();
+        // Only a run still standing frees the picker and re-reads the labels
+        // (`#3469` review): a forgotten one would otherwise hand the next
+        // credential a fresh read, and clear a `busy` its own run had set.
+        if (mine === generation) {
+          busy = false;
           draw();
-        });
+          deps.guard(async () => {
+            await deps.refreshLabels();
+            if (mine === generation) draw();
+          });
+        }
       }
     });
   }
@@ -339,14 +367,15 @@ export function createLabelPicker(deps: LabelPickerDependencies): LabelPicker {
     // A phone opens its keyboard only when the field is tapped: picking a known label needs none.
     if (!deps.narrow()) (el("label-picker-input") as HTMLInputElement).focus({ preventScroll: true });
     else el("label-picker-close").focus({ preventScroll: true });
+    const mine = generation;
     deps.guard(async () => {
       await deps.refreshLabels();
-      draw();
+      if (mine === generation) draw();
     });
   }
 
-  function close(): void {
-    if (!opened) return;
+  /** Take the picker off the screen; where the focus goes is the caller's. */
+  function hide(): void {
     opened = false;
     const picker = el("label-picker") as TopLayer;
     if (typeof picker.hidePopover === "function") {
@@ -357,9 +386,35 @@ export function createLabelPicker(deps: LabelPickerDependencies): LabelPicker {
       }
     }
     picker.hidden = true;
+  }
+
+  function close(): void {
+    if (!opened) return;
+    hide();
     const back = anchorEl;
     anchorEl = null;
     if (back && typeof back.focus === "function" && back.isConnected !== false) back.focus({ preventScroll: true });
+  }
+
+  function forget(): void {
+    generation += 1;
+    // No focus back to the anchor: it stood in a row the same forget clears.
+    hide();
+    ids = [];
+    originals = [];
+    anchorEl = null;
+    activeValue = "";
+    drawnValues = [];
+    note = "";
+    busy = false;
+    el("label-picker-current").replaceChildren();
+    el("label-picker-current").hidden = true;
+    el("label-picker-note").textContent = "";
+    el("label-picker-error").textContent = "";
+    // Opening the picker has always started the field empty, so the typed
+    // name goes with the row it was typed for.
+    (el("label-picker-input") as HTMLInputElement).value = "";
+    el("label-picker-list").replaceChildren();
   }
 
   function focusValue(value: string): void {
@@ -418,6 +473,7 @@ export function createLabelPicker(deps: LabelPickerDependencies): LabelPicker {
     close,
     isOpen: () => opened,
     refresh: () => draw(),
+    forget,
     unmount,
   };
 }

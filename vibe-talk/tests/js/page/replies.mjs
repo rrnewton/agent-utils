@@ -2983,7 +2983,7 @@ test("`#193 compose-draft-loss`: the Draft mark comes back with its draft after 
   assert.equal(draftMarkerOf(rowOf(reloaded, "1311")).hidden, false, "a reload lost the mark");
 
   // The token is refused at the reopen, and the reader signs in again.
-  const revoked = errorResponse(401, "unauthorized", "token revoked");
+  const revoked = errorResponse(401, "unauthenticated", "token revoked");
   const page = reloadPage(new Map(first.storage), (p) => {
     p.onlineConfig = p.clientConfig;
     p.clientConfig = revoked;

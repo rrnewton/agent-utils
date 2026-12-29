@@ -56,7 +56,9 @@ export const PACKAGES = Object.freeze({
   "core/transcripts": BASE,
   "core/settings": BASE,
   "core/speech": BASE,
-  "core/sync": BASE,
+  // The streams are transports to the same server (`#3469` review), so they
+  // capture core/api's credential session rather than keeping a second one.
+  "core/sync": [...BASE, "core/api"],
   "platform/web": BASE,
   "present/call": BASE,
   "present/notices": [...BASE, "core/api", "present/time"],

@@ -23,6 +23,8 @@ interface Refusal {
   readonly detail?: string;
   readonly message?: string;
   readonly network?: boolean;
+  readonly credentialStale?: unknown;
+  readonly refusal?: unknown;
 }
 
 /** What keeping the pins asks of the page. */
@@ -119,6 +121,8 @@ export function createPinSync(deps: PinSyncDependencies): PinSync {
       if (!deps.pins.isCurrent(read) || deps.channel() !== channel) return;
       applyPinsList(payload);
     } catch (error) {
+      // A gone credential's answer isn't a pins failure to say over nothing.
+      if ((error as Refusal).credentialStale || (error as Refusal).refusal === "invalid") return;
       if (!deps.pins.isCurrent(read) || deps.channel() !== channel) return;
       // SAID, by the filter that would have shown them; a channel read is not failed for it.
       const refusal = error as Refusal;
@@ -248,6 +252,11 @@ export function createPinSync(deps: PinSyncDependencies): PinSync {
           revision = answer.revision;
         }
       } catch (error) {
+        // `#3469` review: the forget emptied the list while this run travelled,
+        // so a rollback would put the old pins back and the loop's next write
+        // would go out under a credential nobody proved. The stale error ends
+        // the run where it stands.
+        if ((error as Refusal).credentialStale || (error as Refusal).refusal === "invalid") return;
         if (deps.pins.channel() === channel) {
           // Back to what it was — for the messages the server did not answer for. Any it did are
           // its truth now, and the list is read again to be sure of them.

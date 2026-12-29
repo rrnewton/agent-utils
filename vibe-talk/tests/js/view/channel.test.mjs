@@ -7810,3 +7810,434 @@ test("`#1838`/`#3505`: two columns carry a thread's read to the right, and a rea
   await settle(state);
   assert.deepStrictEqual(state.log, []);
 });
+
+// ---- `#3469` review: the credential forget, surface by surface ----------------------------------
+//
+// One fake element for the glossary and label surfaces below: what they touch and no more, with
+// `textContent` reading through children so a blanking can be judged whole.
+
+class ForgetNode {
+  constructor(tagName = "div") {
+    this.tagName = String(tagName).toUpperCase();
+    this.nodeType = 1;
+    this.className = "";
+    this.children = [];
+    this.parentNode = null;
+    this.hidden = false;
+    this.disabled = false;
+    this.value = "";
+    this.title = "";
+    this.scrollTop = 0;
+    this.isConnected = true;
+    this.attributes = new Map();
+    this.listeners = new Map();
+    this.style = { setProperty() {}, removeProperty() {} };
+    this._text = "";
+  }
+  get textContent() { return this._text + this.children.map((kid) => kid.textContent ?? "").join(""); }
+  set textContent(value) { this._text = String(value ?? ""); this.children = []; }
+  get classList() {
+    const node = this;
+    return { contains: (name) => node.className.split(/\s+/).includes(name) };
+  }
+  setAttribute(name, value) { this.attributes.set(name, String(value)); }
+  getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null; }
+  hasAttribute(name) { return this.attributes.has(name); }
+  removeAttribute(name) { this.attributes.delete(name); }
+  append(...kids) { for (const kid of kids) { kid.parentNode = this; this.children.push(kid); } }
+  replaceChildren(...kids) { this._text = ""; this.children = []; this.append(...kids); }
+  replaceWith(next) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    next.parentNode = parent;
+    parent.children[parent.children.indexOf(this)] = next;
+    this.parentNode = null;
+  }
+  addEventListener(type, fn) { this.listeners.set(type, [...(this.listeners.get(type) || []), fn]); }
+  removeEventListener(type, fn) { this.listeners.set(type, (this.listeners.get(type) || []).filter((one) => one !== fn)); }
+  fire(type, event = {}) {
+    for (const fn of [...(this.listeners.get(type) || [])]) {
+      fn({ target: this, currentTarget: this, preventDefault() {}, stopPropagation() {}, ...event });
+    }
+  }
+  focus() {}
+  getBoundingClientRect() { return { top: 100, left: 100, bottom: 140, right: 300, width: 200, height: 40 }; }
+  contains(node) { return node === this || this.children.some((kid) => kid.contains?.(node)); }
+  closest() { return null; }
+  all() { return this.children.flatMap((kid) => [kid, ...(kid.all?.() || [])]); }
+  querySelectorAll(selector) {
+    const wanted = selector.startsWith(".") ? selector.slice(1) : null;
+    return this.all().filter((one) => wanted ? one.classList?.contains(wanted)
+      : one.tagName === selector.toUpperCase());
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+}
+
+/** A page of forgotten surfaces: elements made on first ask, and the globals they read. */
+function forgetPage() {
+  const els = new Map();
+  const byId = (id) => {
+    if (!els.has(id)) { const node = new ForgetNode("div"); node.id = id; els.set(id, node); }
+    return els.get(id);
+  };
+  const documentNode = new ForgetNode("document");
+  documentNode.createElement = (tag) => new ForgetNode(tag);
+  documentNode.createTextNode = (text) => ({ nodeType: 3, textContent: String(text), parentNode: null });
+  documentNode.getElementById = (id) => els.get(id) ?? null;
+  documentNode.documentElement = Object.assign(new ForgetNode("html"), { clientWidth: 1200, clientHeight: 800 });
+  documentNode.body = new ForgetNode("body");
+  documentNode.activeElement = null;
+  return { els, byId, document: documentNode };
+}
+
+async function forgetSettle() {
+  for (let at = 0; at < 5; at += 1) await new Promise((resolve) => setImmediate(resolve));
+}
+
+test("`#3469` review: the summary watch stops and a card re-read already under way draws nothing behind itself", async () => {
+  const { createSummaryWatch, createCardRefresh } = CHANNEL_VIEW;
+  const timers = [];
+  let fired = 0;
+  const watch = createSummaryWatch({
+    setTimer: (run, ms) => { const timer = { run, ms, cleared: false }; timers.push(timer); return timer; },
+    clearTimer: (timer) => { timer.cleared = true; },
+    fired: () => { fired += 1; },
+  });
+  watch.owe("cards", 5000, 1000);
+  watch.forget();
+  assert.deepStrictEqual([timers[0].cleared, watch.at()], [true, Infinity]);
+  timers[0].run();
+  assert.equal(fired, 0, "a firing already queued re-read the channel");
+  // Cards drawn since say what they're owed again.
+  watch.owe("cards", 9000, 1000);
+  timers[1].run();
+  assert.equal(fired, 1);
+
+  // The re-read itself is the thread list's; the renders behind it are this owner's.
+  const log = [];
+  let land;
+  const refresh = createCardRefresh({
+    notePageBuild: () => false,
+    pageBuildChanged: () => {},
+    view: () => "discord",
+    selectedChannelId: () => "c1",
+    forgetThreadRead: () => {},
+    refreshThreadDirectory: () => new Promise((resolve) => { land = resolve; }),
+    renderThreadHeading: () => log.push("heading"),
+    renderSideColumn: () => log.push("side"),
+    selectionView: () => "thread",
+    renderReplyLinks: () => log.push("links"),
+    isTextField: () => false,
+    collapsedCurrent: () => 3,
+    collapsedChanged: (n) => n,
+    setStatus: () => {},
+  });
+  const under = refresh.summaryWatchFired();
+  refresh.forget();
+  land();
+  await under;
+  assert.deepStrictEqual(log, [], "a forgotten re-read drew the heading, side column or links back");
+});
+
+test("`#3469` review: the glossary goes whole, the agent check stands down before its next ask, and the reader's hidden terms stand", async () => {
+  const { createGlossaryView } = CHANNEL_VIEW;
+  const page = forgetPage();
+  const calls = [];
+  const timers = [];
+  let lookups = 0;
+  const api = async (path) => {
+    calls.push(path);
+    if (path.startsWith("/api/v1/glossary/terms")) {
+      return { terms: [{ term: "zephyr", definition: "the runner cache", source: null, origin: "dynamic" }] };
+    }
+    if (path.endsWith("/glossary/candidate")) return { term: "zephyr" };
+    if (path.endsWith("/glossary/lookup")) {
+      lookups += 1;
+      return lookups === 1
+        ? { state: "found", term: "zephyr", definition: "the runner cache", saved: true,
+            source: { kind: "message", href: "?m=discord:C1:204", label: "ada in #lead" } }
+        : { state: "missing", reason: "nothing said it" };
+    }
+    if (path.endsWith("/reply")) return { posted: { id: "q1" } };
+    return { state: "waiting" };
+  };
+  const row = new ForgetNode("li");
+  row.textContent = "the zephyr is warm again";
+  const range = {
+    toString: () => "zephyr",
+    startContainer: row,
+    getBoundingClientRect: () => ({ top: 100, left: 100, bottom: 120 }),
+    cloneRange() { return range; },
+  };
+  const was = { document: globalThis.document, window: globalThis.window,
+    getSelection: globalThis.getSelection, setTimeout: globalThis.setTimeout };
+  globalThis.document = page.document;
+  globalThis.window = { document: page.document, innerHeight: 800, scrollY: 0, scrollX: 0 };
+  globalThis.getSelection = () => ({ isCollapsed: false, rangeCount: 1, getRangeAt: () => range });
+  globalThis.setTimeout = (run, ms) => { timers.push({ run, ms }); return timers.length; };
+  try {
+    page.byId("discord-log");
+    page.byId("glossary-panel").hidden = true;
+    page.byId("glossary-popover").hidden = true;
+    const view = createGlossaryView({
+      byId: page.byId,
+      api,
+      selectedChannelId: () => "C1",
+      glossaryAvailable: () => true,
+      idsOf: () => ["m1"],
+      openDocument: () => {},
+      tokenKnown: () => true,
+      jumpToMessage: () => {},
+      storage: () => ({ getItem: () => JSON.stringify(["moonbase"]), setItem() {} }),
+    });
+    // The first selection loads the terms, lazily, and only once for the channel.
+    page.document.fire("selectionchange");
+    await forgetSettle();
+    page.document.fire("selectionchange");
+    await forgetSettle();
+    assert.equal(calls.filter((path) => path.startsWith("/api/v1/glossary/terms")).length, 1);
+    // A linked term in the list, as a linking pass would have left it.
+    const linked = new ForgetNode("button");
+    linked.className = "glossary-term";
+    linked.setAttribute("data-glossary-term", "zephyr");
+    linked.textContent = "zephyr";
+    page.byId("discord-log").append(linked);
+    // The popover with a definition and its source, then the full-screen glossary
+    // opened and closed again: `close()` keeps its list for a reopen.
+    page.byId("selection-chip-wtf").fire("click");
+    await forgetSettle();
+    page.byId("glossary-popover-define").fire("click");
+    await forgetSettle();
+    assert.match(page.byId("glossary-popover-body").textContent, /runner cache/);
+    assert.equal(page.byId("glossary-popover-link").getAttribute("href"), "?m=discord:C1:204");
+    page.byId("glossary-popover-open").fire("click");
+    await forgetSettle();
+    assert.match(page.byId("glossary-panel-list").textContent, /zephyr/);
+    assert.equal(view.closePanel(), true);
+    assert.match(page.byId("glossary-panel-list").textContent, /zephyr/, "a close emptied what it keeps");
+    // A second lookup finds nothing, the reader asks the agent, and the check
+    // is waiting out its fifteen seconds when the credential goes.
+    page.byId("selection-chip-wtf").fire("click");
+    await forgetSettle();
+    page.byId("glossary-popover-define").fire("click");
+    await forgetSettle();
+    page.byId("glossary-popover-ask").fire("click");
+    await forgetSettle();
+    assert.equal(calls.filter((path) => path.endsWith("/glossary/extract")).length, 1);
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].ms, 15000);
+
+    view.forget();
+    assert.deepStrictEqual(
+      [page.byId("glossary-popover").hidden, page.byId("glossary-popover-term").textContent,
+        page.byId("glossary-popover-body").textContent, page.byId("glossary-popover-state").textContent,
+        page.byId("glossary-candidate").value, page.byId("glossary-popover-link").textContent,
+        page.byId("glossary-popover-link").getAttribute("href")],
+      [true, "", "", "", "", "", null], "the hidden popover kept the term, its words or its source");
+    assert.deepStrictEqual(
+      [page.byId("glossary-panel").hidden, page.byId("glossary-panel-list").children.length,
+        page.byId("glossary-panel-count").textContent, page.byId("glossary-panel-search").value],
+      [true, 0, "", ""], "the hidden glossary kept its terms");
+    assert.equal(page.byId("discord-log").querySelectorAll(".glossary-term").length, 0,
+      "a glossary link still names its term in the list");
+    assert.match(page.byId("glossary-hidden-list").textContent, /moonbase/,
+      "the terms the reader hid went with the credential");
+    // The check's timer fires and asks nothing, however often it would have.
+    const askedAtForget = calls.length;
+    timers[0].run();
+    await forgetSettle();
+    assert.equal(calls.length, askedAtForget, "the agent check re-asked under the next credential");
+    // `termsAskedFor` went too, so the same channel loads again.
+    page.document.fire("selectionchange");
+    await forgetSettle();
+    assert.ok(calls.slice(askedAtForget).some((path) => path.startsWith("/api/v1/glossary/terms")),
+      "the same channel never loaded its terms again");
+  } finally {
+    Object.assign(globalThis, was);
+  }
+});
+
+test("`#3469` review: the label picker forgets its messages whole and a write run stops where it stands; the filter's drawn rows go", async () => {
+  const { createLabelPicker, createLabelsFilter } = CHANNEL_VIEW;
+  const page = forgetPage();
+  const entries = [{ name: "kvm", count: 3 }, { name: "merge queue", count: 2, plain: true }];
+  const writes = [];
+  const applied = [];
+  let refreshes = 0;
+  let landWrite;
+  const was = { document: globalThis.document, window: globalThis.window };
+  globalThis.document = page.document;
+  globalThis.window = { document: page.document };
+  try {
+    const picker = createLabelPicker({
+      byId: page.byId,
+      entries: () => entries,
+      refreshLabels: async () => { refreshes += 1; },
+      channel: () => "C1",
+      held: (id, fallback) => fallback,
+      isPinned: () => false,
+      togglePin: async () => {},
+      write: (channel, id, name, present) => {
+        writes.push([channel, id, name, present]);
+        return new Promise((resolve) => { landWrite = resolve; });
+      },
+      apply: (answer) => applied.push(answer),
+      online: () => true,
+      narrow: () => false,
+      visibleViewport: () => ({ top: 0, left: 0, panTop: 0, panLeft: 0, height: 800, width: 1200 }),
+      guard: (run) => { void run(); },
+    });
+    const messages = ["m1", "m2"].map((id) => ({
+      id, channel_id: "C1", content: `whole words of ${id}`,
+      labels: ["kvm"], plain_labels: [], manual_labels: ["#kvm"],
+    }));
+    picker.open(messages, new ForgetNode("li"), new ForgetNode("button"));
+    await forgetSettle();
+    assert.match(page.byId("label-picker-list").textContent, /merge queue/);
+    assert.equal(refreshes, 1);
+    // Closed first, as the toggle leaves it: `close()` is where the messages
+    // used to survive, so reopening isn't what this forget is judged on.
+    picker.close();
+    picker.open(messages, new ForgetNode("li"), new ForgetNode("button"));
+    await forgetSettle();
+    // Removing #kvm writes both messages, one at a time; the first is held.
+    const remove = page.byId("label-picker-current").all()
+      .find((node) => node.className === "label-picker-remove");
+    remove.fire("click");
+    await forgetSettle();
+    assert.deepStrictEqual(writes, [["C1", "m1", "#kvm", false]]);
+    const refreshesAtForget = refreshes;
+    picker.forget();
+    assert.deepStrictEqual(
+      [picker.isOpen(), page.byId("label-picker").hidden, page.byId("label-picker-list").children.length,
+        page.byId("label-picker-current").children.length, page.byId("label-picker-note").textContent,
+        page.byId("label-picker-input").value],
+      [false, true, 0, 0, "", ""], "the hidden picker kept the row's labels");
+    landWrite({ event: { channel_id: "C1", message_id: "m1", revision: 9 }, name: "#kvm", changed: true });
+    await forgetSettle();
+    assert.deepStrictEqual(writes, [["C1", "m1", "#kvm", false]],
+      "the run wrote the rest of its messages under the next credential");
+    assert.deepStrictEqual([applied, refreshes], [[], refreshesAtForget],
+      "a forgotten write folded its answer in, or re-read the labels behind itself");
+    // Not left busy: the next credential's picker opens and draws.
+    picker.open(messages, new ForgetNode("li"), new ForgetNode("button"));
+    await forgetSettle();
+    assert.equal(picker.isOpen(), true);
+
+    // The filter: drawn names and counts, the pin count included, and a labels
+    // read the opening started that lands after the forget.
+    let query = "label:#kvm";
+    let landLabels;
+    const word = new ForgetNode("span");
+    word.className = "labels-filter-word";
+    page.byId("labels-button").append(word);
+    const filter = createLabelsFilter({
+      byId: page.byId,
+      entries: () => entries.map((entry) => ({ ...entry, grouped: false, spellings: [entry.name] })),
+      refreshLabels: () => new Promise((resolve) => { landLabels = resolve; }),
+      pinCount: () => 7,
+      pinLoaded: () => true,
+      pinnedOnly: () => false,
+      setPinnedOnly: () => {},
+      query: () => query,
+      filterToLabel: () => {},
+      clearLabelQuery: () => { query = ""; },
+      guard: (run) => { void run(); },
+    });
+    page.byId("labels-filter-input").value = "kv";
+    filter.setOpen(true);
+    assert.match(page.byId("labels-listbox").textContent, /7 in this channel/);
+    // The page clears its own search first, which is what leaves the button
+    // saying only "Labels" once the filter restates it.
+    query = "";
+    filter.forget();
+    landLabels();
+    await forgetSettle();
+    assert.deepStrictEqual(
+      [filter.open(), page.byId("labels-panel").hidden, page.byId("labels-listbox").children.length,
+        page.byId("labels-panel-state").textContent, word.textContent,
+        page.byId("labels-button").getAttribute("data-active-label")],
+      [false, true, 0, "", "Labels", null],
+      "the hidden listbox kept its rows, or a late read drew them back");
+    assert.equal(page.byId("labels-filter-input").value, "kv", "the reader's filter words went");
+  } finally {
+    Object.assign(globalThis, was);
+  }
+});
+
+test("`#3469` review: the folds blank every summary they drew and both notes, and a redraw already scheduled draws nothing back", async () => {
+  const { createFolding } = CHANNEL_VIEW;
+  const page = forgetPage();
+  const frames = [];
+  let column = "main";
+  const tools = { held: 1, owed: false };
+  const was = { document: globalThis.document, requestAnimationFrame: globalThis.requestAnimationFrame };
+  globalThis.document = page.document;
+  globalThis.requestAnimationFrame = (run) => { frames.push(run); return frames.length; };
+  try {
+    const folding = createFolding({
+      clock: { setTimeout: () => 1, clearTimeout() {} },
+      byId: (id) => page.byId(column === "side" && id === "summary-note" ? "side-summary-note" : id),
+      leftById: page.byId,
+      inThisColumn: (fn) => fn,
+      inOtherColumn: () => {},
+      eachColumn: (fn) => { for (const one of ["main", "side"]) { column = one; fn(); } column = "main"; },
+      preservingScroll: (fn) => fn(),
+      collapsedLines: { current: () => 3 },
+      api: async (path) => ({ summary: `words for ${path.split("/").at(-2)}`, backend: "a model" }),
+      withThreadQuery: (path) => path,
+      selectedChannelId: () => "C1",
+      threadForMessageId: () => null,
+      setStatus: () => {},
+      view: () => "discord",
+      searchLinks: () => false,
+      threadOf: () => null,
+      rowMessages: () => [],
+      currentScope: () => "",
+      threadHue: () => 0,
+      activeTools: () => tools,
+    });
+    // One folded row in a list the reader isn't looking at, as a hidden column leaves it.
+    const li = new ForgetNode("li");
+    li.setAttribute("data-collapsed", "true");
+    const entry = {
+      li, body: new ForgetNode("div"), fold: new ForgetNode("button"), foldText: "long",
+      id: "m1", also: [], note: new ForgetNode("div"), mark: new ForgetNode("span"),
+      said: new ForgetNode("span"), elided: new ForgetNode("div"),
+    };
+    entry.note.append(entry.mark, entry.said);
+    li.foldEntry = entry;
+    li.append(entry.body, entry.note);
+    page.byId("side-log").append(li);
+    folding.summaryRows.setMode(true);
+    folding.expandedIds.add("m9");
+    folding.summaryRows.ask([{ id: "m1" }]);
+    await forgetSettle();
+    frames.shift()();
+    assert.match(entry.said.textContent, /words for m1/);
+    assert.equal(entry.body.hidden, true, "the summary didn't cover the opening lines");
+    assert.match(page.byId("summary-note").textContent, /a model/);
+    page.byId("side-summary-note").textContent = page.byId("summary-note").textContent;
+    folding.summaryRows.setDisabledByServer("no key here");
+    page.byId("summarise").disabled = true;
+    page.byId("summarise").title = "Summaries are unavailable on this server: no key here";
+    // Another answer lands and schedules its redraw; the credential goes first.
+    folding.summaryRows.ask([{ id: "m2" }]);
+    await forgetSettle();
+    assert.equal(frames.length, 1);
+    folding.forgetSummaries();
+    frames.shift()();
+    assert.deepStrictEqual(
+      [entry.said.textContent, entry.note.hidden, entry.body.hidden, li.getAttribute("data-summarised"),
+        li.getAttribute("title"), page.byId("summary-note").textContent, page.byId("summary-note").hidden,
+        page.byId("side-summary-note").textContent, page.byId("summarise").disabled,
+        page.byId("summarise").title, folding.summaryRows.held("m1")],
+      ["", true, false, "false", "", "", true, "", false, "", undefined],
+      "a summary, a note or the disabled reason survived, or the scheduled redraw put one back");
+    assert.deepStrictEqual(
+      [folding.summaryRows.mode(), li.getAttribute("data-collapsed"), folding.expandedIds.has("m9")],
+      [true, "true", true], "the reader's mode, fold or opened messages went with the credential");
+  } finally {
+    Object.assign(globalThis, was);
+  }
+});

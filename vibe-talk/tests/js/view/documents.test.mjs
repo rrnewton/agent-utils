@@ -2109,7 +2109,7 @@ function realApi(answer) {
     },
     clock: { setTimeout: () => 0, clearTimeout: () => {} },
     cancellation: { create: () => ({ signal: { aborted: false }, abort() {} }) },
-  }, { token: () => "tok", readRefused: () => {}, asking: () => {} });
+  }, { token: () => "tok", credentialInvalid: () => {}, asking: () => {} });
   return { api: (path, options) => server.request(path, options), sent };
 }
 
@@ -2221,7 +2221,7 @@ test("documents reader: Retry runs the load again, and a load that then lands sh
       },
       clock: { setTimeout: () => 0, clearTimeout: () => {} },
       cancellation: { create: () => ({ signal: { aborted: false }, abort() {} }) },
-    }, { token: () => "tok", readRefused: () => {}, asking: () => {} });
+    }, { token: () => "tok", credentialInvalid: () => {}, asking: () => {} });
     const { els, statuses, reader } = await openFailing((path, options) => server.request(path, options));
     const box = failureBox(els);
     const retry = box.children.find((kid) => kid.tagName === "BUTTON");
@@ -5806,5 +5806,182 @@ test("#3448: a provisional list row isn't knowledge when the load fails terminal
     dispatchClick(byId("doc-jump-mention"));
     assert.match(errors.at(-1).text, /mentions couldn't be read/);
     assert.deepEqual(jumps, [], "a provisional row jumped anywhere");
+  });
+});
+
+// ---- the credential forget (`#3469` review) ---------------------------------------------------
+// The central session invalidates its generation first, so a late answer
+// arrives as a `credentialStale` error. These stage the runs that used to
+// swallow such an error and keep going — the bulk fetch, the freshness
+// pool and the behind-fetch poll — beside the whole view.
+
+const staleAnswer = () => Object.assign(new Error("the credential is gone"), { credentialStale: true });
+
+test("documents forget: a bulk fetch held mid-run dispatches nothing more, and its late stale answers announce nothing (#3469)", async () => {
+  const rows = Array.from({ length: 6 }, (_one, i) => unfetchedRow(`f${i + 1}`, (i + 1) * 100));
+  const pending = new Map();
+  const started = [];
+  await withList((_path, options) => {
+    if (options?.method === "POST") {
+      started.push(options.body.key);
+      const gate = deferredCheck();
+      pending.set(options.body.key, gate);
+      return gate.promise;
+    }
+    return { documents: rows, total: rows.length };
+  }, async ({ list, listEl, paths, statuses }) => {
+    await list.refresh();
+    const progress = [];
+    const outcome = list.fetchVisible((done, total) => progress.push([done, total]))
+      .then(() => null, (error) => error);
+    await settle();
+    assert.equal(started.length, 4, "the pool did not fill before the forget");
+    list.forget();
+    assert.equal(listEl.children.length, 0, "the cards stood after the forget");
+    assert.equal(list.rowFor("f6"), null, "a row stayed in memory after the forget");
+    const reads = paths.length;
+    for (const gate of pending.values()) gate.reject(staleAnswer());
+    const error = await outcome;
+    await settle();
+    assert.equal(error?.credentialStale, true, "the run returned counts its caller would announce");
+    assert.equal(started.length, 4, "the run dispatched the rest of its rows after the forget");
+    assert.deepEqual(progress, [[0, 6]], "progress fired for a forgotten run");
+    assert.deepEqual(statuses, [], `a stale answer named a file on the status line (${statuses.join(" | ")})`);
+    assert.equal(listEl.children.length, 0, "a late answer redrew the list");
+    assert.equal(paths.length, reads, "the forget or its late answers read the server again");
+  });
+});
+
+test("documents forget: a stale freshness check isn't current, and the pool stops checking (#3469)", async () => {
+  const rows = Array.from({ length: 6 }, (_one, i) => docRow(`c${i + 1}`, (i + 1) * 100));
+  const gates = new Map();
+  const checked = [];
+  await withList((path) => {
+    if (path.startsWith("/api/v1/documents?")) return { documents: rows, total: rows.length };
+    const key = freshnessKey(path);
+    if (key) {
+      checked.push(key);
+      const gate = deferredCheck();
+      gates.set(key, gate);
+      return gate.promise;
+    }
+    throw new Error(`unexpected api ${path}`);
+  }, async ({ list, listEl, statuses }) => {
+    await list.refresh();
+    const progress = [];
+    const outcome = list.refreshFetched((done, total) => progress.push([done, total]))
+      .then(() => null, (error) => error);
+    await flush([]);
+    assert.equal(checked.length, 4, "the pool did not fill before the forget");
+    list.forget();
+    const said = statuses.length;
+    for (const gate of gates.values()) gate.reject(staleAnswer());
+    const error = await outcome;
+    await settle();
+    assert.equal(error?.credentialStale, true, "the run returned a current count its caller would announce");
+    assert.equal(checked.length, 4, "the pool went on checking the forgotten rows");
+    assert.deepEqual(progress, [], "progress fired for a forgotten run");
+    assert.equal(statuses.length, said, "a stale check announced something");
+    assert.equal(listEl.children.length, 0, "a late check redrew the list");
+  });
+});
+
+test("documents forget: the behind-fetch poll stops asking, and a late flight event draws nothing (#3469)", async () => {
+  let polls = 0;
+  let gets = 0;
+  const api = async (_path, options = {}) => {
+    if (options.method === "POST") return { key: "doc-a", fetching: true, held: { version: "v1", fetched_ms: 1 } };
+    gets += 1;
+    if (gets === 1) return { document: heldRow("doc-a"), content: "# Doc A\n\nHeld words.\n", outline: [] };
+    polls += 1;
+    return { document: { ...heldRow("doc-a"), fetching: true }, content: "# Doc A\n\nHeld words.\n", outline: [] };
+  };
+  await withScriptedReader(api, async ({ reader, els, statuses }) => {
+    await reader.open("doc-a");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.ok(polls > 0, "the poll never started, so stopping it proves nothing");
+    assert.match(els["doc-body"].innerHTML + els["doc-body"].textContent, /Held words|Fetching/);
+    reader.forget();
+    const asked = polls;
+    const said = statuses.length;
+    // The flight's own event, and enough intervals for the poll to have
+    // re-asked several times over had its flag not been set.
+    reader.takeDocumentEvent({ key: "doc-a", stored: true, version: "v2", fetched_ms: 2 });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(polls, asked, "the poll went on asking after the forget");
+    assert.equal(reader.current(), null, "currentDoc survived the forget as it survives a close");
+    assert.equal(els["doc-body"].children.length, 0, "the body stood after the forget");
+    assert.equal(els["doc-body"].innerHTML, "", "the document's markup stood after the forget");
+    assert.equal(els["doc-title"].textContent, "", "the title stood after the forget");
+    assert.equal(statuses.length, said, "a late flight announced something");
+  }, { fetchPollMs: 5 });
+});
+
+test("documents forget: the open document and the list go, the reader's stars, bookmark and search words stand (#3469)", async () => {
+  const mention = { channel_id: "chan-2", message_id: "m-2", thread_id: null, posted_ms: 100, author: "Ada", label: "secret snippet" };
+  const kept = new Map([
+    ["vibe-talk.voice.documents-channel", "chan-2"],
+    ["vibe-talk.voice.doc-states", JSON.stringify({ "doc-a": { s: 1 }, "doc-b": { h: 1 } })],
+    ["vibe-talk.voice.doc-bookmarks", JSON.stringify({ "doc-a": { b: 1, w: "alpha" } })],
+  ]);
+  const storage = () => ({ getItem: (k) => kept.get(k) ?? null,
+    setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) });
+  const flight = deferredCheck();
+  const calls = [];
+  await withDocumentsView({
+    storage,
+    listRows: [{ ...docRow("doc-a", 100), mentions: [mention] }],
+    onApi: async (path, options) => {
+      calls.push(String(path));
+      if (String(path).startsWith("/api/v1/documents/search")) {
+        return { searched: 1, terms: ["alpha"], hits: [{ key: "doc-a", title: "Doc A", kind: "file",
+          fetched_ms: 1, title_match: false, snippet: "the alpha secret", snippet_start: 0 }] };
+      }
+      // The behind fetch stands in flight across the forget.
+      if (String(path) === "/api/v1/documents/fetch" && options?.method === "POST") return flight.promise;
+      return undefined;
+    },
+  }, async ({ view, byId, statuses, stops }) => {
+    await view.show();
+    assert.equal(view.channelScope(), "chan-2");
+    byId("docs-search-field").value = "alpha";
+    byId("docs-search-fulltext").checked = true;
+    dispatchClick(byId("docs-search-go"));
+    await flush([]);
+    assert.match(byId("docs-search-results").textContent, /alpha secret/, "the search hit never drew");
+    await view.show("doc-a");
+    await drain();
+    assert.equal(view.reading(), true);
+    assert.match(byId("doc-body").innerHTML, /Alpha/);
+    view.readAloud();
+    view.forget();
+    const said = statuses.length;
+    const asked = calls.length;
+    flight.reject(staleAnswer());
+    await drain();
+    view.syncChannelPicker("docs");
+    await drain();
+    assert.equal(view.reading(), false);
+    assert.equal(view.depth(), 0);
+    assert.equal(view.current(), null);
+    assert.equal(view.channelScope(), null, "the channel scope stood, or a sync wrote it back");
+    assert.equal(byId("doc-body").innerHTML, "", "the open document stood after the forget");
+    assert.equal(byId("doc-title").textContent, "");
+    assert.equal(byId("documents-list").children.length, 0, "the list stood after the forget");
+    assert.equal(byId("docs-search-results").children.length, 0, "the search hits stood after the forget");
+    assert.equal(byId("docs-fetch").textContent, "Fetch");
+    assert.equal(byId("docs-fetch").disabled, false);
+    assert.equal(statuses.length, said, `a late stale answer announced something (${statuses.join(" | ")})`);
+    assert.equal(calls.length, asked, "the forget read the server again");
+    assert.ok(stops.includes("doc-a"), "the reading wasn't stopped while its key still named it");
+    // The reader's own state, whole: a revoked token on their own
+    // device doesn't delete their bookmarks.
+    assert.equal(kept.has("vibe-talk.voice.documents-channel"), false, "the scope stayed on the device");
+    assert.deepEqual(JSON.parse(kept.get("vibe-talk.voice.doc-states")), { "doc-a": { s: 1 }, "doc-b": { h: 1 } },
+      "the stars or hidden flags went with the credential");
+    assert.deepEqual(JSON.parse(kept.get("vibe-talk.voice.doc-bookmarks")), { "doc-a": { b: 1, w: "alpha" } },
+      "the bookmark went with the credential");
+    assert.equal(byId("docs-search-field").value, "alpha", "the typed search words went");
+    assert.equal(byId("docs-search-fulltext").checked, true, "the search mode went");
   });
 });

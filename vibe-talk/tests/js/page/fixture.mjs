@@ -2701,6 +2701,10 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     clientSettingsAt: 1700000000000,
     /** Every synced-settings request, as `{method, body}`, so what reached the server is checkable. */
     clientSettingsCalls: [],
+    /** A refusal the client-settings route answers instead, as `[status, code]` (`#3469` review). */
+    clientSettingsRefusal: null,
+    /** The same for Discuss's opening reads: a read token meets `forbidden` there (`#3469` review). */
+    discussRefusal: null,
     /** `#2858`: every timeline answer stamps this channel thread-only. */
     threadContainer: false,
     threads: [],
@@ -3341,6 +3345,8 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     openStreams: [],
     /** Status the stream route answers with. Anything but 200 is a refusal the page must survive. */
     streamStatus: 200,
+    /** The code a refused stream carries (`#3469` review: the code decides what it meant). */
+    streamCode: "unknown_channel",
     /** A promise the stream route waits on before answering, or null: a network slow to attach. */
     streamHeld: null,
     /** The controller for the attach currently open, or undefined before the first one. */
@@ -3354,6 +3360,7 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     watchStreams: [],
     /** Status it answers with: 404 is a server that predates it. */
     watchStatus: 200,
+    watchCode: "not_found",
     /** The controller for its attach currently open, or undefined before the first one. */
     watchStream: () => page.watchStreams[page.watchStreams.length - 1],
     /** What the reply route answers. Swap it for an error to test the failure path. */
@@ -4215,6 +4222,10 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         const method = (options && options.method) || "GET";
         const body = options && options.body ? JSON.parse(options.body) : null;
         page.clientSettingsCalls.push({ method, body });
+        if (page.clientSettingsRefusal) {
+          return json(page.clientSettingsRefusal[0],
+            { error: page.clientSettingsRefusal[1], detail: "refused" });
+        }
         if (method === "PUT") {
           for (const entry of (body && body.seed) || []) {
             if (!page.clientSettings.has(entry.key)) {
@@ -5168,7 +5179,7 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
           authorization: sent.Authorization || null,
         });
         if (page.watchStatus !== 200) {
-          return json(page.watchStatus, { error: "not_found", detail: "no such route" });
+          return json(page.watchStatus, { error: page.watchCode, detail: "no such route" });
         }
         const opened = openStream();
         page.watchStreams.push(opened.controller);
@@ -5183,7 +5194,7 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         });
         if (page.streamHeld) await page.streamHeld;
         if (page.streamStatus !== 200) {
-          return json(page.streamStatus, { error: "unknown_channel", detail: "no such channel" });
+          return json(page.streamStatus, { error: page.streamCode, detail: "no such channel" });
         }
         const opened = openStream();
         page.openStreams.push(opened.controller);
@@ -5536,6 +5547,9 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       // POSTs stay unserved. The contract's shapes (`CatchupPreview`, `CatchupRecordResponse`),
       // though the panel narrows them itself rather than decoding them.
       const catchup = /^\/api\/v1\/channels\/([^/]+)\/catchup\/(preview|record)(\?.*)?$/.exec(String(path));
+      if (catchup && page.discussRefusal) {
+        return json(page.discussRefusal[0], { error: page.discussRefusal[1], detail: "this token may read but not post" });
+      }
       if (catchup && page.discussSummary) {
         const query = new URLSearchParams((catchup[3] ?? "").slice(1));
         const threadId = query.get("thread_id");

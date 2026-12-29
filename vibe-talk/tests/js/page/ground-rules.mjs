@@ -307,7 +307,7 @@ function apiOnPorts(answers = []) {
   };
   const server = SERVER_API.createApi(ports, {
     token: () => "tok",
-    readRefused: () => { record.refused += 1; },
+    credentialInvalid: () => { record.refused += 1; },
     asking: (type) => { record.asked.push({ type, sentBefore: record.sent.length }); },
   });
   return { server, record };
@@ -324,16 +324,20 @@ test("`#624 voice-page-modularity`: the requests module sends through its transp
     { method: "POST", headers: { Authorization: "Bearer tok", "Content-Type": "application/json" }, body: '{"b":2}' });
 });
 
-test("`#624 voice-page-modularity`: the requests module keeps the error taxonomy, and ends the device's copy only on a refused token or read", async () => {
-  const refusal = (status) => ({ status, text: JSON.stringify({ error: "nope", detail: "Not yours." }) });
-  for (const [status, method, refused] of [[401, "POST", 1], [403, "GET", 1], [403, "POST", 0], [500, "GET", 0]]) {
-    const { server, record } = apiOnPorts([refusal(status)]);
+test("`#624 voice-page-modularity`: the requests module keeps the error taxonomy, and ends the device's copy only on a gone token", async () => {
+  // `#3469` review: the code decides, whatever the method. A scoped 403 keeps
+  // what the token may read, and a code this server never sends names nothing.
+  const refusal = (status, code = "nope") => ({ status, text: JSON.stringify({ error: code, detail: "Not yours." }) });
+  for (const [status, method, code, refused] of [[401, "POST", "unauthenticated", 1],
+      [401, "GET", "nope", 0], [403, "GET", "forbidden", 0], [403, "POST", "channel_not_writable", 0],
+      [500, "GET", "nope", 0]]) {
+    const { server, record } = apiOnPorts([refusal(status, code)]);
     const error = await server.request("/api/v1/x", { method }).then(() => null, (e) => e);
     assert.ok(error, `HTTP ${status} to a ${method} succeeded`);
-    assert.equal(error.message, `HTTP ${status} nope: Not yours.`);
+    assert.equal(error.message, `HTTP ${status} ${code}: Not yours.`);
     assert.deepStrictEqual([error.status, error.code, error.detail, error.refused],
-      [status, "nope", "Not yours.", status === 401 || status === 403]);
-    assert.deepStrictEqual(error.body, { error: "nope", detail: "Not yours." });
+      [status, code, "Not yours.", status === 401 || status === 403]);
+    assert.deepStrictEqual(error.body, { error: code, detail: "Not yours." });
     assert.equal(record.refused, refused, `HTTP ${status} to a ${method}: the page's copy was dropped ${record.refused} times`);
   }
   // Not this server speaking: a proxy's page, a gateway's JSON, the network.

@@ -53,6 +53,13 @@ export interface ServerFacts {
   pageBuild(): string;
   /** A read said the server serves `build`: whether that is news, a build said and not the one held. */
   notePageBuild(build: string): boolean;
+  /**
+   * The credential went (`#3469` review): its scope and the proof client-config
+   * made go with it, which stands the draft sync, the visibility refresh and
+   * the glossary's lazy loader down at once. What the server is — thread names,
+   * system messages, the page build — isn't the credential's, and stays.
+   */
+  forgetCredential(): void;
 }
 
 /** Nothing said yet. */
@@ -115,6 +122,10 @@ export function createServerFacts(): ServerFacts {
       if (!build || build === serverPageBuild) return false;
       serverPageBuild = build;
       return true;
+    },
+    forgetCredential() {
+      tokenScope = null;
+      clientConfigApplied = false;
     },
   };
 }

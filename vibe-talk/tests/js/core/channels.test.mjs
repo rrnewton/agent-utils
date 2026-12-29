@@ -913,6 +913,65 @@ test("`#624 voice-page-modularity`: summaries are asked once per row, two at a t
   assert.ok(renders > 0);
 });
 
+test("`#3469` review: a forgotten credential's summaries go whole, the pump sends nothing behind a stale answer, and the reader's mode stands", async () => {
+  const { createSummaries } = CHANNELS;
+  const timers = [];
+  const answers = [];
+  const asked = [];
+  const said = [];
+  let renders = 0;
+  const rows = createSummaries({
+    clock: {
+      setTimeout: (run) => { const timer = { run, cleared: false }; timers.push(timer); return timer; },
+      clearTimeout: (timer) => { timer.cleared = true; },
+    },
+    channel: () => "c1",
+    threadOf: () => null,
+    fetch: (where, id) => {
+      asked.push(id);
+      return new Promise((resolve, reject) => answers.push({ id, resolve, reject }));
+    },
+    render: () => { renders += 1; },
+    failuresReported: (count, why) => said.push(`${count} ${why}`),
+    askAgain: () => assert.fail("a forgotten re-check asked about the rest"),
+  });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  rows.setMode(true);
+  rows.ask([{ id: "1" }, { id: "2" }, { id: "3" }, { id: "4" }, { id: "5" }]);
+  assert.deepStrictEqual(asked, ["1", "2"], "more than two on the wire");
+  answers[0].resolve({ summary: "old words", backend: "old model", generated_in_ms: 900 });
+  await settle();
+  assert.deepStrictEqual(asked, ["1", "2", "3"]);
+  // One failure waiting on its timer, two requests on the wire, one row queued.
+  answers[1].reject({ code: "summarizer_error", message: "vendor down" });
+  await settle();
+  assert.deepStrictEqual(asked, ["1", "2", "3", "4"]);
+  rows.setDisabledByServer("off here");
+  rows.forget();
+  assert.deepStrictEqual(
+    [rows.held("1"), rows.held("2"), rows.backend(), rows.times(), rows.unavailable(), rows.disabledByServer(), rows.mode()],
+    [undefined, undefined, "", [], "", "", true],
+    "the cache kept something the server said, or the reader's mode was switched off");
+  assert.equal(timers[0].cleared, true, "the failure timer still standing");
+  timers[0].run();
+  // The wire answers late, one with words and one with a stale refusal: neither
+  // lands, neither is said, and the pump behind them sends nothing at all.
+  const rendersAtForget = renders;
+  answers[2].resolve({ summary: "late words", backend: "late model", generated_in_ms: 10 });
+  const stale = Object.assign(new Error("stale"), { credentialStale: true });
+  answers[3].reject(stale);
+  await settle();
+  assert.deepStrictEqual(asked, ["1", "2", "3", "4"], "the pump sent a queued row under the next credential");
+  assert.deepStrictEqual([rows.held("3"), rows.held("4"), said, renders], [undefined, undefined, [], rendersAtForget]);
+  // The same rows are asked about afresh, two at a time, without the mode moving.
+  rows.ask([{ id: "1" }, { id: "2" }, { id: "3" }]);
+  assert.deepStrictEqual(asked.slice(4), ["1", "2"], "an asked row wasn't asked again, or the old count held the pump");
+  answers[4].resolve({ summary: "new words" });
+  await settle();
+  assert.deepStrictEqual(asked.slice(4), ["1", "2", "3"]);
+  assert.deepStrictEqual(rows.held("1"), { text: "new words" });
+});
+
 test("`#624 voice-page-modularity`: the channel directory holds what the server said the channels and services are", () => {
   const { createChannelDirectory } = CHANNELS;
   const directory = createChannelDirectory();

@@ -18,7 +18,10 @@ export interface SignInDependencies {
   signedOutByRename(): boolean;
   config(): Promise<ClientConfigLike>;
   applyClientConfig(config: ClientConfigLike): void;
+  /** The page's one credential forget, every surface (`#3469` review). */
   forgetMessages(): void;
+  /** The reader asked for this credential again, so its timers may run behind the proof. */
+  reviveCredential?(): void;
   showError(text: string): void;
   setStatus(text: string): void;
   refusalSentence(error: { message: string; status?: unknown }): string;
@@ -91,10 +94,15 @@ export function createSignIn(deps: SignInDependencies): SignIn {
     try {
       config = await deps.config();
     } catch (error) {
-      const failure = error as { refused?: boolean; status?: number; message: string; network?: boolean };
+      const failure = error as { refused?: boolean; refusal?: string; credentialStale?: boolean; status?: number; message: string; network?: boolean };
+      // A newer credential owns the page now; this proof describes neither it nor
+      // the server, so it neither signs anyone out nor arms a poll behind it.
+      if (failure.credentialStale) return false;
       if (failure.refused) {
-        // Whatever this credential read before, it can no longer read it.
-        deps.forgetMessages();
+        // An invalid token's reads are already gone — the central forget ran before
+        // this error reached sign-in (`#3469` review) — and a scoped 403 here kept
+        // them, because the token may still read what it read. Only the words and
+        // the screen are sign-in's.
         deps.showError(
           failure.status === 403
             ? `That token may read but not post, and this page needs the write-scope one — ` +
@@ -176,6 +184,7 @@ export function createSignIn(deps: SignInDependencies): SignIn {
     deps.revertSaveLater(() => {
       deps.markSave(SAVE_LABEL, "", false);
     }, 2500);
+    deps.reviveCredential?.();
     // Only once the server took it: a refused token stays in the box, to be corrected, not pasted again.
     if (await signIn()) deps.field("api-token").value = "";
   }

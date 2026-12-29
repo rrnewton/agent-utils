@@ -178,7 +178,6 @@ import {createOutboxDispatch} from "../core/outbox/index.ts";
 import {createSendTakeBack} from "../view/channel/index.ts";
 import {createThreadList as createThreadListView} from "../view/channel/index.ts";
 import {createTranscriptsView} from "../view/transcript/index.ts";
-import {createWebPorts} from "../platform/web/index.ts";
 import {createOfflineCache, createThreadStrip} from "../view/channel/index.ts";
 import {createScrollTrace, createScrollTraceControls} from "../view/channel/index.ts";
 import {createReadActs} from "../view/channel/index.ts";
@@ -402,18 +401,19 @@ const serverAccess = createServerAccess({
   // `#3469` review: the whole credential's read goes, not only the device cache.
   // The caller that used to clear the screen may have been overtaken by the toggle,
   // and an overtaken read reports no failure at all, so a revoked token followed by
-  // a dropped connection left its rows standing as offline. `forgetMessages` also
-  // ends `freshAt`, which is why the reset's later network error can't mark
-  // anything offline. It's made far below; a request only answers after this
-  // module has finished, so the closure resolves it then.
-  readRefused: () => forgetMessages(),
+  // a dropped connection left its rows standing as offline. Only the code's invalid
+  // token reaches here, and only while it still stands: the session ended its
+  // generation before it asked, so nothing on the wire can land inside the clear.
+  // The owner is made far below; a request only answers after this module has
+  // finished, so the closure resolves it then.
+  credentialInvalid: (why) => forgetCredential(why),
   noteAsked: () => readOrder.noteAsked(),
   chatServiceOf: (channel) => chatServiceOf(channel),
   noteReachable: () => connectivity.noteOnline(),
   noteUnreachable: () => connectivity.noteOffline(),
   systemReads: () => ({ shown: systemShown(), epoch: systemEpoch }),
 });
-const { browserPorts, deviceStorage, deviceStorageOnUse, clockOnUse, windowStorage, deviceSettings, credentialStore, token, signedOutByRename, theServer, api, apiDecoded, within, actorFor } = serverAccess;
+const { browserPorts, deviceStorage, deviceStorageOnUse, clockOnUse, windowStorage, deviceSettings, credentialStore, token, signedOutByRename, credential, theServer, api, apiDecoded, within, actorFor } = serverAccess;
 
 // `#2577 settings-reload-loses-change`. The synced settings as this load found them, and this device's record of
 // what it last agreed with the server, taken here, before the sign-in reads any stored value as this page reads it:
@@ -1147,6 +1147,7 @@ function readAloudOwner() {
       window: () => windowStorage(),
       identity: () => tokenFingerprint(token()),
     },
+    credential: () => credential(),
   });
   return pageReadAloud;
 }
@@ -5639,6 +5640,7 @@ const channelScope = createChannelScope({
   channelContextKey: () => channelContextKey(), threadPresence,
   voiceCall: () => voiceCall(), renderColumns: () => renderColumns(), saveUiState: () => saveUiState(),
   systemMessagesWanted: () => showSystemSwitch.on(),
+  credentialReplaced: () => forgetCredential("replaced"),
 });
 const { syncCanonDismissed, saveChannelScope: saveChannelScopePass, hydrateChannelScope, hydrateFromCache, clearChannelScreen, screenBelongsToToken, forgetMessages, noteChannelReadFailure, reconcileChannelSnapshot } = channelScope;
 // Saving the channel's rows to the device, as the client debug mode's span (`#2276`, `#2282` section 6).
@@ -5771,41 +5773,27 @@ const reopenReadOwed = createReopenRead();
  * the wiring over. The store on the server stays the pins' only truth.
  */
 function createThreadList(deps) {
-  const ports = createWebPorts();
-  const keptToken = () => {
-    try {
-      return ports.deviceStorage.getItem("vibe-talk.token") || "";
-    } catch (_error) {
-      return "";
-    }
-  };
   return createThreadListView({
     ...deps,
-    readThreadPins: deps.readThreadPins ?? (async (channel) => {
-      const response = await ports.http.fetch(
-        `/api/v1/channels/${encodeURIComponent(channel)}/thread-pins`,
-        { method: "GET", headers: { authorization: `Bearer ${keptToken()}` } },
-      );
-      if (!response.ok) throw new Error(`thread pins: ${response.status}`);
-      return JSON.parse(await response.text());
-    }),
+    // `#3469` review: through the central client, records and writes included. The
+    // records exclude system traffic always, which is why the toggle keeps them,
+    // but they were still read with a credential — and a raw fetch here carried
+    // the token past the generation and the refusal every other transport answers
+    // to, so a slow pin load could land its records after a revocation.
+    readThreadPins: deps.readThreadPins ?? ((channel) =>
+      api(`/api/v1/channels/${encodeURIComponent(channel)}/thread-pins`)),
     // `#2919 thread-picker-pinned-paging`: one page of pinned threads from the
     // server's copy. A failure carries the server's own words for the pane.
-    // `#3469`: through the central client, unlike the pin records either side of it. A pinned
-    // page displays threads, so it follows the system-messages toggle and its epoch; the
-    // records exclude system traffic always and have nothing to inherit.
+    // `#3469`: a pinned page displays threads, so it follows the system-messages
+    // toggle and its epoch; the records above have nothing to inherit from that.
     readPinnedThreads: deps.readPinnedThreads ?? (async (channel, before, limit) => {
       const query = new URLSearchParams({ limit: String(limit) });
       if (before) query.set("before", before);
       return api(`/api/v1/channels/${encodeURIComponent(channel)}/pinned-threads?${query}`);
     }),
-    setThreadPin: deps.setThreadPin ?? (async (channel, threadId, pinned) => {
-      const response = await ports.http.fetch(
-        `/api/v1/channels/${encodeURIComponent(channel)}/thread-pins/${encodeURIComponent(threadId)}`,
-        { method: pinned ? "PUT" : "DELETE", headers: { authorization: `Bearer ${keptToken()}` } },
-      );
-      if (!response.ok) throw new Error(`thread pin: ${response.status}`);
-    }),
+    setThreadPin: deps.setThreadPin ?? ((channel, threadId, pinned) =>
+      api(`/api/v1/channels/${encodeURIComponent(channel)}/thread-pins/${encodeURIComponent(threadId)}`,
+        { method: pinned ? "PUT" : "DELETE" })),
   });
 }
 // `#1608 agent-transcripts-timeline`: the Transcripts view, beside
@@ -7003,36 +6991,7 @@ function applySystemToggle(read) {
     canon.hasThreads = false;
     threadPresence.forget();
   }
-  // Everything a read proved, in the owners that hold it. Held contexts go whole: a context is
-  // a view's rows, cursor and place as one, and there's no part of it a new flag leaves true.
-  channelContexts.clear();
-  timelineView.forgetReadState();
-  threadList.forgetReadState();
-  unpackReadQueue.forget();
-  unpackWatch.stop();
-  cardsDrawn.forget();
-  postFactoLabelsRef?.forgetRevisions();
-  channelReads.payCursor();
-  for (const column of [columns.main, columns.side]) {
-    column.older = freshOlderPages();
-    column.entry = freshEntryState();
-    for (const id of gone) column.done.archived.delete(id);
-    const kept = withoutSystem(column.rows.messages, column.rows.threads);
-    column.rows.messages = shown ? column.rows.messages : kept.messages;
-    column.rows.threads = shown ? column.rows.threads : kept.threads;
-    inColumn(column, () => {
-      pendingReplies.forget();
-      putRepliesBack();
-      dropReplyArrowTap();
-      forgetPins();
-      el("pinned-log").replaceChildren();
-    });
-  }
-  // The search ends its walks and asks an open one again; an open transcript day is read again
-  // whole. Discuss, Documents, the labels tally and the transcripts index aren't flagged and
-  // don't move, and neither do drafts, the outbox, bookmarks, hues or summaries of rows that stay.
-  olderWalks.forgetSearchState();
-  transcriptsView.rereadDay();
+  forgetReadSurfaces("toggle", shown, gone);
   if (leftInSystem) {
     // Back to the list the thread was opened from, where that's a list this column can show,
     // and otherwise to the channel's default. The rows go with it: they were that thread's.
@@ -7094,6 +7053,142 @@ function applySystemToggle(read) {
     await timelineView.loadDiscord({ keepPosition: true, reason: "reset" });
     await readSideColumn("reset");
   })();
+}
+
+/**
+ * Everything a read proved, in the owners that hold it (`#3469`, shared in its
+ * review). The toggle and a lost credential forget the same surfaces for
+ * different reasons, so they share this owner rather than keeping two lists
+ * that drift — the credential's list was the shorter one, and that's how an
+ * open thread picker, a server search and a transcript day stayed standing
+ * beside a channel the clear had emptied.
+ *
+ * The caller has already moved whichever generation judges the wire — the
+ * toggle's epoch, or the credential session's — and each owner here moves its
+ * own before it clears anything, so an answer already held can't rebuild what
+ * goes. What differs is only what may stand and what asks again. The toggle
+ * keeps ordinary rows, the pin records and the transcripts index, because a
+ * flag didn't change them, and it re-asks an open search and day. A credential
+ * keeps none of it and asks nothing: nothing stands to ask with, and the next
+ * proved token reads for itself. Discuss, Documents and the other surfaces no
+ * flag reaches belong to the credential alone, in `forgetCredential` below;
+ * drafts, the outbox's words and the reader's own device state move for neither.
+ *
+ * @param {"toggle" | "credential"} how
+ * @param {boolean} [shown] the toggle's new state
+ * @param {Set<string>} [gone] rows the toggle's purge took
+ */
+function forgetReadSurfaces(how, shown = false, gone = new Set()) {
+  // Held contexts go whole: a context is a view's rows, cursor and place as one,
+  // and there's no part of it either forget leaves true.
+  channelContexts.clear();
+  timelineView.forgetReadState();
+  threadList.forgetReadState(how);
+  unpackReadQueue.forget();
+  unpackWatch.stop();
+  cardsDrawn.forget();
+  if (how === "toggle") postFactoLabelsRef?.forgetRevisions();
+  channelReads.payCursor();
+  for (const column of [columns.main, columns.side]) {
+    column.older = freshOlderPages();
+    column.entry = freshEntryState();
+    if (how === "credential") {
+      column.done.archived = new Set();
+      column.rows = freshTimelineRows();
+    } else {
+      for (const id of gone) column.done.archived.delete(id);
+      const kept = withoutSystem(column.rows.messages, column.rows.threads);
+      column.rows.messages = shown ? column.rows.messages : kept.messages;
+      column.rows.threads = shown ? column.rows.threads : kept.threads;
+    }
+    inColumn(column, () => {
+      pendingReplies.forget();
+      putRepliesBack();
+      dropReplyArrowTap();
+      forgetPins();
+      el("pinned-log").replaceChildren();
+    });
+  }
+  // The search ends its walks either way, and asks an open one again only for the
+  // toggle. A transcript day follows the flag, so the toggle reads it again whole;
+  // the credential takes the index with the day and stops the follow timer.
+  olderWalks.forgetSearchState(how);
+  if (how === "credential") transcriptsView.forget();
+  else transcriptsView.rereadDay();
+}
+
+/**
+ * The credential went — refused outright, replaced, or signed out — and
+ * everything it read goes with it (`#3469` review). This is the one owner for
+ * all three, because they differ only in what the caller does next: a refusal
+ * leaves the reader to prove a token again, a replacement proves its own at
+ * once, and a sign-out also forgets the address.
+ *
+ * The generation moves first, before any surface is touched. The session has
+ * already moved it for a refusal, and moving it again costs nothing; what it
+ * buys is that a directory read, a pinned page, a search, a transcript window,
+ * a document, a summary or a buffered stream frame started earlier can't land
+ * inside the clear and write the device cache again. The session's activity
+ * stops next, in the same act — streams, poll, queued reads, holds, the
+ * coalesced refresh, settings sync and outgoing retries — since a timer left
+ * running would meet the same 401 and run this clear again, settings sync
+ * every couple of seconds. Only then do the surfaces go, the toggle's through
+ * the shared owner above and the rest here, each moving its own generation
+ * before it clears.
+ *
+ * The reader's own state stays. Drafts and unsent words are theirs, and so are
+ * bookmarks, stars, coverage, folds, search words and every device or synced
+ * preference: a rotated token on their own device shouldn't cost them their
+ * bookmarks. What's cleared is what the server told this credential, in memory
+ * and in the DOM, hidden DOM included.
+ */
+function forgetCredential(why) {
+  credential().invalidate();
+  stopChannelStream();
+  stopWatchAll();
+  stopDiscordPolling();
+  hiddenStream.takeResume();
+  hiddenStream.takeArrivals(() => false);
+  channelReads.forgetQueued();
+  readHolds.forget();
+  mutationRefresh.forget();
+  // Before the lists go: stopping sends redraws outgoing rows as it works.
+  stopOutgoingSends();
+  settingsSync().forget();
+  serverFacts.forgetCredential();
+  forgetReadSurfaces("credential");
+  glossaryView.forget();
+  folding.forgetSummaries();
+  cardLinesOwner.forgetSummaryWatch();
+  cardRefresh.forget();
+  labelsView.forget();
+  postFactoLabelsRef?.forget();
+  labelsFilterRef?.forget();
+  messagePopouts.forget();
+  transcriptPlace = null;
+  transcriptsChannelPlace = null;
+  threadPresence.forget();
+  documentsView.forget();
+  discussView.forget();
+  readAloudOwner().forgetSpeech();
+  // Another device's draft was read with this token; the local draft behind it
+  // is the reader's and stays.
+  mainDraftOffer = null;
+  discussDraftOffer = null;
+  discussDraftKey = null;
+  lastOfferFetch = { id: "", at: 0 };
+  for (const id of ["draft-sync-offer", "discuss-draft-offer"]) el(id).hidden = true;
+  for (const id of ["draft-sync-offer-text", "discuss-draft-offer-text"]) el(id).textContent = "";
+  // The channel's share last among the reads: it drops the device cache, clears
+  // the screen and opens the channel view again over nothing.
+  forgetMessages();
+  renderChannelNavigation();
+  renderThreadSelect();
+  syncUnreadReplies();
+  // A token another tab saved is unproven here, not refused: the poll proves
+  // it before it reads, as it does for a page that opened offline, rather
+  // than leaving an empty page with nothing behind it.
+  if (why === "replaced" && token()) scheduleDiscordPoll();
 }
 
 /** The reader moved the switch here (`#3469`); Settings says what it did. */
@@ -9550,6 +9645,7 @@ const liveFollow = createChannelFollow({
   dropped: (why) => addDetail(`live stream dropped: ${why}`),
   guard: (run) => guardQuietly(run)(),
   systemShown: () => systemShown(),
+  credential: credential(),
 });
 
 const liveState = createLiveState({
@@ -10001,6 +10097,7 @@ const watchAll = createWatchAll({
   unsupported: () => addDetail("this server cannot stream every channel at once, so a call reads out new messages only " +
     "from the channel on screen"),
   guard: (run) => guardQuietly(run)(),
+  credential: credential(),
 });
 
 /** What one frame of that stream means: web/src/view/voice's now (`createWatchFrame`, `#624`). */
@@ -10309,7 +10406,8 @@ const { signIn, saveToken, forgetToken, setTokenState, noTokenSentence } = creat
   signedOutByRename: () => signedOutByRename(),
   config: () => readClientConfig(),
   applyClientConfig: (config) => { applyClientConfig(config); discussView.sync(); readAloudOwner().tryRestoreReader(); },
-  forgetMessages: () => forgetMessages(),
+  forgetMessages: () => forgetCredential(),
+  reviveCredential: () => credential().revive(),
   showError: (text) => showError(text),
   setStatus: (text) => setStatus(text),
   refusalSentence: (error) => refusalSentence(error),
@@ -12248,6 +12346,6 @@ el("settings-push-restart-tail").onclick = async () => {
   setTimeout(() => el("settings-push-recheck").click(), 1500);
 };
 if (typeof setInterval === "function") setInterval(async () => {
-  if (!token() || document.hidden) return;
+  if (!token() || document.hidden || credential().refused()) return;
   try { renderPushDelivery(await readClientConfig()); } catch (_error) { /* the next read says */ }
 }, 30_000);

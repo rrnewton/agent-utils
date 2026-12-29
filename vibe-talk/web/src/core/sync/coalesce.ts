@@ -20,12 +20,20 @@ export interface MutationRefreshDependencies {
 export interface MutationRefresh {
   /** An edit or a removal arrived: re-read, once for a whole burst, and again for one arriving during it. */
   request(): void;
+  /**
+   * The credential went (`#3469` review): a refresh waiting out a busy read must
+   * not go out afterwards with the token that was just refused. The generation
+   * is what the loop checks, since clearing the owed flag alone can't stop a
+   * loop already past it.
+   */
+  forget(): void;
 }
 
 /** Nothing owed, nothing running. */
 export function createMutationRefresh(deps: MutationRefreshDependencies): MutationRefresh {
   let liveMutationRefreshRunning = false;
   let liveMutationRefreshNeeded = false;
+  let generation = 0;
 
   return {
     request() {
@@ -34,9 +42,10 @@ export function createMutationRefresh(deps: MutationRefreshDependencies): Mutati
         return;
       }
       liveMutationRefreshRunning = true;
+      const asked = generation;
       deps.launch(async () => {
         try {
-          while (liveMutationRefreshNeeded) {
+          while (liveMutationRefreshNeeded && asked === generation) {
             liveMutationRefreshNeeded = false;
             // If an ordinary page read is already in flight, wait for it. It may have started before
             // the adapter applied this mutation, so treating it as the refresh could preserve a stale
@@ -46,12 +55,17 @@ export function createMutationRefresh(deps: MutationRefreshDependencies): Mutati
                 deps.clock.setTimeout(resolve, 50);
               });
             }
+            if (asked !== generation) return;
             await deps.read();
           }
         } finally {
           liveMutationRefreshRunning = false;
         }
       });
+    },
+    forget() {
+      generation += 1;
+      liveMutationRefreshNeeded = false;
     },
   };
 }

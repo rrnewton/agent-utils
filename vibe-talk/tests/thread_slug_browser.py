@@ -254,7 +254,7 @@ def handler_for(api: FakeApi, web_root: Path) -> type[BaseHTTPRequestHandler]:
         def authorized(self) -> bool:
             if self.headers.get("Authorization") == f"Bearer {TOKEN}":
                 return True
-            self.json(401, {"error": "unauthorized", "detail": "unknown token"})
+            self.json(401, {"error": "unauthenticated", "detail": "unknown token"})
             return False
 
         def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler's API

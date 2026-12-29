@@ -737,7 +737,9 @@ test("`#624 voice-page-modularity`: sign-in shows the main screen on a network f
   };
   const refused = make(() => Promise.reject(Object.assign(new Error("no"), { refused: true, status: 401 })));
   assert.equal(await refused.sign.signIn(), false);
-  assert.ok(refused.log.includes("screen:signin") && refused.log.includes("forget"), "a refusal kept the main screen");
+  // `#3469` review: the central forget ran before this error reached sign-in,
+  // and a scoped refusal keeps the rows, so sign-in itself forgets nothing.
+  assert.ok(refused.log.includes("screen:signin") && !refused.log.includes("forget"), "a refusal kept the main screen");
   const down = make(() => Promise.reject(Object.assign(new Error("down"), { network: true })));
   assert.equal(await down.sign.signIn(), true);
   assert.ok(down.log.includes("screen:main") && down.log.includes("reopen-read"), "a network failure bounced to sign-in");
@@ -920,4 +922,109 @@ test("`#2862 vibe-talk-windowed-lists-setting`: Message loading draws the kept c
   assert.equal(nodes["message-loading-state"].textContent, messageLoadingWords(false, "balanced"));
   assert.match(nodes["message-loading-state"].textContent, /refused/);
   assert.doesNotMatch(Object.values(MESSAGE_LOADING_WORDS).join(" "), /window(?:ed)? list/i, "the old name is back in the words");
+});
+
+test("`#3469` review: Settings' labels go whole with their editor, a late read draws nothing, and a group write doesn't re-read behind itself", async () => {
+  const { mountLabels } = VIEW_SETTINGS;
+  class LabelNode {
+    constructor(tag = "div") {
+      this.tagName = tag.toUpperCase();
+      this.children = [];
+      this.hidden = false;
+      this.disabled = false;
+      this.checked = false;
+      this.value = "";
+      this.className = "";
+      this.title = "";
+      this._text = "";
+      this.attributes = new Map();
+      this.listeners = new Map();
+    }
+    get textContent() { return this._text + this.children.map((kid) => kid.textContent ?? "").join(""); }
+    set textContent(value) { this._text = String(value ?? ""); this.children = []; }
+    append(...kids) { this.children.push(...kids); }
+    replaceChildren(...kids) { this._text = ""; this.children = [...kids]; }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    addEventListener(type, fn) { this.listeners.set(type, [...(this.listeners.get(type) || []), fn]); }
+    fire(type) { for (const fn of this.listeners.get(type) || []) fn({ type }); }
+    all() { return this.children.flatMap((kid) => [kid, ...kid.all()]); }
+  }
+  const els = new Map();
+  const lookup = (id) => {
+    if (!els.has(id)) els.set(id, new LabelNode());
+    return els.get(id);
+  };
+  const data = {
+    labels: [{ name: "kvm", count: 3 }, { name: "kvms", count: 1 }],
+    plain: [{ name: "merge queue", count: 2 }],
+    groups: [{ id: 4, display: "gates", spellings: ["gate"] }],
+  };
+  const calls = [];
+  const held = [];
+  let holdNext = false;
+  const request = (path, options) => {
+    calls.push(`${options.method} ${path}`);
+    if (holdNext) {
+      holdNext = false;
+      return new Promise((resolve) => held.push(resolve));
+    }
+    return Promise.resolve(path === "/api/v1/labels" ? data : { groups: data.groups });
+  };
+  const settle = async () => { for (let at = 0; at < 5; at += 1) await new Promise((r) => setImmediate(r)); };
+  const was = globalThis.document;
+  globalThis.document = { createElement: (tag) => new LabelNode(tag) };
+  try {
+    const view = mountLabels({
+      lookup, request,
+      openLabel: () => {},
+      guard: (run) => () => { void run(); },
+    });
+    await view.refresh();
+    assert.match(lookup("labels-list").textContent, /merge queue/);
+    assert.deepStrictEqual(view.expand("gates"), ["gate"]);
+    // Two spellings checked and the editor open on them, the reader's own
+    // filter words and sort set beside it.
+    for (const box of lookup("labels-list").all().filter((node) => node.tagName === "INPUT" && !node.disabled)) {
+      box.checked = true;
+      box.fire("change");
+    }
+    lookup("labels-filter").value = "kv";
+    lookup("labels-sort").fire("click");
+    lookup("labels-combine").fire("click");
+    assert.equal(lookup("label-group-dialog").hidden, false);
+    assert.match(lookup("label-group-spellings").value, /kvm/);
+    // The group write is on the wire when the credential goes.
+    holdNext = true;
+    lookup("label-group-save").fire("click");
+    await settle();
+    assert.equal(calls.at(-1), "POST /api/v1/label-groups");
+    view.forget();
+    assert.deepStrictEqual(
+      [lookup("labels-list").children.length, lookup("label-group-dialog").hidden,
+        lookup("label-group-name").value, lookup("label-group-spellings").value,
+        lookup("label-group-title").textContent, lookup("labels-combine").textContent,
+        view.dropdownEntries(), view.expand("gates")],
+      [0, true, "", "", "", "Combine (0)", [], ["gates"]],
+      "the hidden list, its editor or the drop-down's rows kept the labels");
+    assert.deepStrictEqual([lookup("labels-filter").value, lookup("labels-sort").textContent],
+      ["kv", "Sort: A–Z"], "the reader's filter or sort went with the credential");
+    const askedAtForget = calls.length;
+    held[0]({ groups: data.groups });
+    await settle();
+    assert.equal(calls.length, askedAtForget, "a forgotten group write re-read the labels behind itself");
+    // A read held across a second forget lands nothing and says nothing.
+    holdNext = true;
+    const reading = view.refresh();
+    view.forget();
+    held[1](data);
+    await reading;
+    assert.equal(lookup("labels-list").children.length, 0, "a late read drew the old labels back");
+    assert.doesNotMatch(lookup("labels-state").textContent, /3 labels/);
+    // The next credential reads its own, under the filter still standing.
+    await view.refresh();
+    assert.match(lookup("labels-list").textContent, /#kvm/);
+  } finally {
+    globalThis.document = was;
+  }
 });

@@ -36,7 +36,7 @@ export interface DocumentsChannelScopeDependencies {
   /** The picker's All channels value (`ALL_CHANNELS`), never a channel id. */
   allChannels?: string;
   /** The device storage the choice is kept in, read on use; memory alone without one. */
-  storage?(): { getItem(key: string): string | null; setItem(key: string, value: string): void };
+  storage?(): { getItem(key: string): string | null; setItem(key: string, value: string): void; removeItem?(key: string): void };
 }
 
 /** The Documents channel scope, once created. */
@@ -61,6 +61,14 @@ export interface DocumentsChannelScope {
   enter(from?: string, meetingList?: boolean): boolean;
   /** A choice on the picker over Documents: the All value, or a channel. Says whether the scope changed. */
   choose(value: string): boolean;
+  /**
+   * The credential is gone (`#3469` review): the scope names a channel
+   * that credential read, so it goes from memory and from the device,
+   * and the next visit is a first one again. The reader's stars and
+   * bookmarks aren't this module's and aren't touched anywhere in the
+   * forget — those are theirs, however the token ended.
+   */
+  forget(): void;
 }
 
 /** Create the scope. Nothing is read or drawn until an explicit call. */
@@ -138,6 +146,21 @@ export function createDocumentsChannelScope(
     choose(value: string): boolean {
       if (value === "") return false;
       return set(value === all ? null : value);
+    },
+    forget(): void {
+      // Loaded, so nothing reads the key back in behind the clear where
+      // a host's storage can't remove it; unvisited, so the next meeting
+      // with the list is All channels, as a first visit is.
+      loaded = true;
+      visited = false;
+      current = null;
+      try {
+        deps.storage?.().removeItem?.(DOCS_CHANNEL_KEY);
+      } catch {
+        // A device that cannot drop the choice keeps it only as bytes:
+        // this page has already forgotten it, and a reload's first read
+        // is the most such a host can leak.
+      }
     },
   };
 }

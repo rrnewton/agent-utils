@@ -34,6 +34,7 @@ import { createDocumentsSearch } from "./search.ts";
 import type { OpenDocument } from "./reader.ts";
 import type { ListAnchor, ReaderAnchor } from "./viewstate.ts";
 import { createDocumentsChannelScope } from "./channelscope.ts";
+import { credentialStale, credentialStaleError } from "./loadfailure.ts";
 
 /** What the Documents view needs from the page. */
 export interface DocumentsViewDependencies {
@@ -174,6 +175,18 @@ export interface DocumentsView {
   reloadDocStates(): void;
   /** A document flight ended on the live stream (`#2852`): reader and list each take theirs. */
   takeDocumentEvent(event: unknown): void;
+  /**
+   * The credential is gone (`#3469` review): forget everything this
+   * view read with it — the list, the open document, the search hits,
+   * the chain and its places, the channel scope — and stop the minute
+   * poll and any run still in flight, so no late answer draws or
+   * announces anything. The reader's own state stands whole: stars,
+   * hidden flags and bookmarks, the bucket and toggles, and the search
+   * words they typed. Nothing is read again and the server's cached
+   * documents aren't touched. A picker sync after this writes no
+   * channel back in; the next showing is what starts the view again.
+   */
+  forget(): void;
   /** Take down every listener the view added. */
   unmount(): void;
 }
@@ -239,6 +252,22 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
   let freshList = false;
   /** Which landing refresh owns `listLanding` and the place it lands on (`#3417`). */
   let landingTicket = 0;
+  // Which credential this view stands under (`#3469` review), and
+  // whether the forget has run since the last showing. The owners
+  // below guard their own reads; this epoch covers what the view
+  // itself holds across an await — a discussion jump, a React send
+  // the composer still owns, an open's landing — while `forgotten`
+  // keeps a picker sync that arrives after the forget from writing
+  // a channel back into a view nobody has shown again.
+  let epoch = 0;
+  let forgotten = false;
+  // The Fetch menu's armed clear and the run that owns the button.
+  // They live here rather than in `wire()` (`#3469` review): a forget
+  // that only fixed the DOM would leave "Clear cached documents"
+  // armed for the next press, and a forgotten run settling late
+  // would free the button a newer run is using.
+  let clearArmed = false;
+  let fetchRun = 0;
 
   /** The shared scroller's place now, or 0 where it cannot be read. */
   function scrollTopNow(): number {
@@ -285,6 +314,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
    * already recorded stands where this look measures nothing).
    */
   function captureReaderPlace(): void {
+    if (forgotten) return;
     const topEntry = readingNow ? chain[chain.length - 1] : undefined;
     if (!topEntry) return;
     topEntry.scrollTop = scrollTopNow();
@@ -296,7 +326,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
    * each kept where this look finds nothing (off screen, unmeasured).
    */
   function captureListPlace(): void {
-    if (readingNow || listLanding) return;
+    if (forgotten || readingNow || listLanding) return;
     const anchor = list.capturePlace();
     if (anchor !== null) listAnchor = anchor;
     const raw = listPlaceNow();
@@ -475,8 +505,14 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
       // and the list still owes Back this landing.
       if (await refreshWithLanding({ top: 0, follow: true }) && !readingNow) freshList = false;
     } catch (error) {
-      deps.onStatus?.(error instanceof Error ? error.message : "Could not load the documents.");
+      sayLoadFailure(error);
     }
+  }
+
+  /** A list read's failure, said once — unless it belongs to a gone credential. */
+  function sayLoadFailure(error: unknown): void {
+    if (credentialStale(error)) return;
+    deps.onStatus?.(error instanceof Error ? error.message : "Could not load the documents.");
   }
 
   /**
@@ -500,6 +536,25 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     }
   }
 
+  // Every Fetch label re-measures the reserve (`#3417`), counted ones included.
+  function setFetchLabel(label: string): void {
+    try {
+      deps.byId("docs-fetch").textContent = label;
+    } catch {
+      // A host without the button has no label to stand.
+    }
+    reserveFetchRoom();
+  }
+
+  function setBusy(on: boolean, label?: string): void {
+    try {
+      (deps.byId("docs-fetch") as HTMLButtonElement).disabled = on;
+    } catch {
+      // A host without the button keeps the list as it was.
+    }
+    setFetchLabel(on ? (label ?? "Fetching…") : "Fetch");
+  }
+
   /**
    * The bar's selector for `view` (`#3417`, `#3418`). A view switch always
    * redraws it, because the other view's level may not name this subject
@@ -508,6 +563,10 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
    * scope is still listed by the server, so it doesn't fall anywhere.
    */
   function syncChannelPicker(view: string): void {
+    // After the forget, until the next showing (`#3469` review): the
+    // page runs its forgets in one pass and a sync may well follow
+    // this view's, so the view itself refuses to write a channel back.
+    if (forgotten) return;
     redrawChannelPicker();
     if (view !== "docs") return;
     if (applyChannelScope() && entered && !readingNow && freshList) void refreshFreshList();
@@ -521,7 +580,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
    * with a list to redraw.
    */
   function channelPickerFilled(view: string): void {
-    if (redrawingPicker || view !== "docs") return;
+    if (forgotten || redrawingPicker || view !== "docs") return;
     if (applyChannelScope() && entered && !readingNow && freshList) void refreshFreshList();
   }
 
@@ -654,9 +713,17 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     const context = policy === "discussion"
       ? `Replying in 'Discussion of document ${name}' — will start 'Discussion of document ${name}' in the channel that last mentioned it if it is not there yet`
       : `Replying in the thread of the last mention of this document${mention.author ? `, by ${mention.author}` : ""}`;
+    const asked = epoch;
     deps.openDocumentReply(react.text, react.box, context, async (text) => {
+      // The composer owns this closure (`#3469` review), so the forget
+      // can't take it back: it checks for itself, before every post,
+      // rather than posting a forgotten document's mention under
+      // whatever credential came next.
+      const standing = (): void => { if (asked !== epoch) throw credentialStaleError(); };
+      standing();
       if (policy === "discussion") {
         let root = await findDiscussionRoot(mention.channel_id);
+        standing();
         if (root === null) {
           const rootText = discussionRootText();
           let hash = 0;
@@ -664,7 +731,9 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
           await postReply(mention.channel_id, {
             text: rootText, idempotency_key: `doc-discussion-${(hash >>> 0).toString(36)}`,
           });
+          standing();
           root = await findDiscussionRoot(mention.channel_id);
+          standing();
           if (root === null) throw new Error("The discussion could not be started; try again.");
         }
         await postReply(mention.channel_id, {
@@ -744,7 +813,18 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
       return;
     }
     if (deps.reactPolicy() === "discussion") {
-      const root = await findDiscussionRoot(mention.channel_id);
+      const asked = epoch;
+      let root: string | null;
+      try {
+        root = await findDiscussionRoot(mention.channel_id);
+      } catch (error) {
+        // A lookup the forget left behind jumps nowhere and says
+        // nothing (`#3469` review); it had no catch at all, so a stale
+        // answer stood as an unhandled rejection naming the channel.
+        if (credentialStale(error) || asked !== epoch) return;
+        throw error;
+      }
+      if (asked !== epoch) return;
       if (root === null) {
         deps.onError?.("No discussion of this document yet. The last mention is where it was talked about.", {
           actionLabel: "Jump to last mention",
@@ -885,6 +965,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
   }
 
   async function openDocument(key: string, highlightTerms?: readonly string[]): Promise<void> {
+    const asked = epoch;
     const current = readingNow ? chain[chain.length - 1] : undefined;
     // A new chain entry is a first open of that document in this chain
     // (`#1264`): it lands at the document's top once drawn. Reopening the
@@ -944,7 +1025,9 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     // click path awaits this open first), and Back to a previous document
     // restores its own saved place the same way.
     // A search open lands at its match instead (`#1266 documents-search`).
-    if (opened && firstOpen && highlightTerms === undefined) restoreScrollTop(0);
+    // A forget during the open leaves no document to land, and the
+    // scroller belongs to whatever stands now.
+    if (opened && asked === epoch && firstOpen && highlightTerms === undefined) restoreScrollTop(0);
   }
 
   function wire(): void {
@@ -993,35 +1076,39 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     }
     const menu = deps.byId("docs-fetch-menu");
     const since = deps.byId("docs-since");
-    let clearArmed = false;
-    // Every label re-measures the reserve (`#3417`), counted ones included.
-    const setFetchLabel = (label: string): void => {
-      button.textContent = label;
-      reserveFetchRoom();
-    };
-    const setBusy = (on: boolean, label?: string): void => {
-      button.disabled = on;
-      setFetchLabel(on ? (label ?? "Fetching…") : "Fetch");
-    };
+    // One run owns the button (`#3469` review). A run the forget left
+    // behind settles with the stale mark and says nothing; where a
+    // newer run has taken the button since, the old one's progress,
+    // outcome and `finally` mustn't touch it either.
     const report = (run: Promise<unknown>, done: (value: never) => string): void => {
+      const mine = ++fetchRun;
       setBusy(true);
       run.then(
-        (value) => deps.onStatus?.(done(value as never)),
-        (error: unknown) => deps.onStatus?.(error instanceof Error ? error.message : String(error)),
-      ).finally(() => setBusy(false));
+        (value) => { if (mine === fetchRun) deps.onStatus?.(done(value as never)); },
+        (error: unknown) => {
+          if (mine === fetchRun && !credentialStale(error)) {
+            deps.onStatus?.(error instanceof Error ? error.message : String(error));
+          }
+        },
+      ).finally(() => { if (mine === fetchRun) setBusy(false); });
     };
     // A counted fetch (`#1307 doc-fetch-visible-viewport`): the button reads
     // "Fetching done/total" as each document lands, then returns to "Fetch".
     const reportFetching = (
       run: (progress: (done: number, total: number) => unknown) => Promise<number>,
     ): void => {
+      const mine = ++fetchRun;
       setBusy(true);
       run((doneCount, total) => {
-        if (total > 0) setFetchLabel(`Fetching ${doneCount}/${total}`);
+        if (mine === fetchRun && total > 0) setFetchLabel(`Fetching ${doneCount}/${total}`);
       }).then(
-        (n) => deps.onStatus?.(`Fetched ${n} document${n === 1 ? "" : "s"}.`),
-        (error: unknown) => deps.onStatus?.(error instanceof Error ? error.message : String(error)),
-      ).finally(() => setBusy(false));
+        (n) => { if (mine === fetchRun) deps.onStatus?.(`Fetched ${n} document${n === 1 ? "" : "s"}.`); },
+        (error: unknown) => {
+          if (mine === fetchRun && !credentialStale(error)) {
+            deps.onStatus?.(error instanceof Error ? error.message : String(error));
+          }
+        },
+      ).finally(() => { if (mine === fetchRun) setBusy(false); });
     };
     // The bottom bar's Starred toggle (`#1909`, beside the hamburger since
     // `#2001`): the list owns the state; its render syncs this button's
@@ -1083,23 +1170,30 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
         else if (act === "refresh") {
           // The button names what the count counts (`#1309`); the list says
           // the full scope in a status sentence as the run starts.
+          const mine = ++fetchRun;
           setBusy(true, "Checking fetched…");
           list
             .refreshFetched((doneCount, total) => {
-              if (total > 0) setFetchLabel(`Checking ${doneCount}/${total} fetched…`);
+              if (mine === fetchRun && total > 0) setFetchLabel(`Checking ${doneCount}/${total} fetched…`);
             })
             .then(
-              ({ updated, current, skipped }) =>
+              ({ updated, current, skipped }) => {
+                if (mine !== fetchRun) return;
                 deps.onStatus?.(
                   skipped > 0 && updated === 0 && current === 0
                     ? `All ${skipped} fetched document${skipped === 1 ? " was" : "s were"} checked just now.`
                     : skipped > 0
                       ? `${updated} updated, ${current} current, ${skipped} checked just now.`
                       : `${updated} updated, ${current} current.`,
-                ),
-              (error: unknown) => deps.onStatus?.(error instanceof Error ? error.message : String(error)),
+                );
+              },
+              (error: unknown) => {
+                if (mine === fetchRun && !credentialStale(error)) {
+                  deps.onStatus?.(error instanceof Error ? error.message : String(error));
+                }
+              },
             )
-            .finally(() => setBusy(false));
+            .finally(() => { if (mine === fetchRun) setBusy(false); });
         } else if (act === "clear") {
           if (!clearArmed) {
             clearArmed = true;
@@ -1148,6 +1242,8 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
 
   return {
     async show(key?: string, from?: string): Promise<void> {
+      // A showing is what starts the view again after a forget.
+      forgotten = false;
       wire();
       // The scope before any read (`#3417`), and the selector pointed at
       // it in the same task as the pane switch, so the control doesn't
@@ -1177,7 +1273,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
         try {
           if (await refreshWithLanding(takeListPlace()) && !readingNow) freshList = false;
         } catch (error) {
-          deps.onStatus?.(error instanceof Error ? error.message : "Could not load the documents.");
+          sayLoadFailure(error);
         }
         return;
       }
@@ -1224,12 +1320,13 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
       try {
         painted = await refreshWithLanding(takeListPlace());
       } catch (error) {
-        deps.onStatus?.(error instanceof Error ? error.message : "Could not load the documents.");
+        sayLoadFailure(error);
       }
       if (painted) list.restorePlace(place);
     },
     channelScope: () => channelScope.scope(),
     chooseChannelScope(value: string): void {
+      forgotten = false;
       wire();
       if (!channelScope.choose(value)) {
         redrawChannelPicker();
@@ -1279,6 +1376,9 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
       }
     },
     reloadDocStates(): void {
+      // Synced stars landing after the forget stay where they were
+      // kept; redrawing for them would stand an empty list nobody asked for.
+      if (forgotten) return;
       list.reloadStates();
       if (readingNow) {
         reader.refreshStar();
@@ -1288,6 +1388,85 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     takeDocumentEvent(event: unknown): void {
       reader.takeDocumentEvent(event);
       list.takeDocumentEvent(event);
+    },
+    forget(): void {
+      // The view's own guards move before the owners' (`#3469` review),
+      // so a waiter one of them settles below already finds its landing
+      // and its Fetch run gone. The minute poll is stopped rather than
+      // left to notice: it reschedules itself forever once armed, and
+      // the next showing arms it again.
+      epoch += 1;
+      forgotten = true;
+      landingTicket += 1;
+      fetchRun += 1;
+      clearArmed = false;
+      if (liveTimer !== 0) clearTimeout(liveTimer);
+      liveTimer = 0;
+      const wasReading = readingNow;
+      readingNow = false;
+      chain = [];
+      listPlace = null;
+      listAnchor = null;
+      entered = false;
+      listLanding = false;
+      freshList = false;
+      currentRow = null;
+      currentName = null;
+      currentRowFailed = false;
+      reader.forget();
+      list.forget();
+      search.forget();
+      channelScope.forget();
+      // The chrome stands on the list, but not through `toList()`:
+      // that would enter the channel scope just removed and read the
+      // list again, and its reader close keeps the document for a
+      // reopen. Nothing here asks the server anything.
+      syncShowHiddenOffer();
+      const el = (id: string): HTMLElement | null => {
+        try {
+          return deps.byId(id) ?? null;
+        } catch {
+          return null;
+        }
+      };
+      const readerPane = el("docs-reader");
+      if (readerPane !== null) readerPane.hidden = true;
+      const listView = el("docs-list-view");
+      if (listView !== null) listView.hidden = false;
+      markDocs("list");
+      // Only where Documents is the pane standing: a first sign-in forgets an
+      // empty credential too, and Fetch has no business on the call's bar.
+      const pane = el("pane-docs");
+      if (pane !== null && !pane.hidden) {
+        for (const id of ["docs-fetch", "docs-filter-bar", "docs-starred-toggle", "docs-downloaded-toggle"]) {
+          const found = el(id);
+          if (found !== null) found.hidden = false;
+        }
+      }
+      // The mentions picker carries authors and snippets in its buttons,
+      // so it empties as well as closing; the Fetch menu and the since
+      // prompt only close, their words being the page's and the reader's.
+      const mentions = el("docs-mentions");
+      if (mentions !== null) {
+        mentions.replaceChildren();
+        mentions.hidden = true;
+      }
+      for (const id of ["docs-fetch-menu", "docs-since"]) {
+        const found = el(id);
+        if (found !== null) found.hidden = true;
+      }
+      const clear = el("docs-fetch-clear");
+      if (clear !== null) clear.textContent = "Clear cached documents";
+      const button = el("docs-fetch");
+      if (button !== null) button.setAttribute("aria-expanded", "false");
+      setBusy(false);
+      syncJumpTargets();
+      try {
+        deps.byId("bar-pack").appendChild(deps.byId("audio-source"));
+      } catch {
+        // A host without the bar pack keeps the toggle where it is.
+      }
+      if (wasReading) deps.onLevelChange?.();
     },
     unmount(): void {
       if (liveTimer !== 0) clearTimeout(liveTimer);

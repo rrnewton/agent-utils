@@ -36,6 +36,19 @@ import type {
   CatchupWindow as WireWindow,
 } from "../../contract/index.ts";
 
+/**
+ * Whether one failure is the credential session saying the answer
+ * belongs to a credential that no longer stands (`#3469` review). The
+ * panel may not import `core/api`, so it reads the mark the session
+ * left on the error, as the channel scope already does. Most handlers
+ * here never need it — the generation the forget moves already turns
+ * their late answers away — but a mark captures no generation.
+ */
+export function credentialStale(error: unknown): boolean {
+  return typeof error === "object" && error !== null
+    && (error as { credentialStale?: unknown }).credentialStale === true;
+}
+
 /** What one catch-up asks for: a thread, or the channel in `view` when `thread_id` is null. */
 export interface CatchupRequestBody {
   thread_id: string | null;
@@ -373,6 +386,16 @@ export interface DiscussPanel {
    * stands); false when the panel is closed or has no summary yet.
    */
   readSummary(): boolean;
+  /**
+   * The credential is gone (`#3469` review): the scope, every answer
+   * and timeline, the preview and its bound, and the follow-up box go,
+   * in memory and on screen, and no late answer draws or announces
+   * anything. Coverage, folds and the whole layout are the reader's
+   * own device state, so the device keeps them and only this panel's
+   * copies go; the search words they typed stand too. Nothing is read
+   * again.
+   */
+  forget(): void;
 }
 
 /** Why Discuss cannot work on a deployment with no direct LLM summarizer, said once. */
@@ -953,6 +976,10 @@ export function formatStampLine(
 /** A Discuss panel over the shell's `#discuss-panel`, idle until opened. */
 export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel {
   const listening = createListening();
+  // The processed links' own listeners, apart from the controls'
+  // (`#3469` review): each closure holds its link and scope, so the
+  // forget can drop them without unwiring the panel.
+  const drawn = createListening();
   let mounted = false;
   let generation = 0;
   let lastScope: DiscussScope | null = null;
@@ -960,6 +987,12 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
   // `#2265`: every drawn summary bullet, current and earlier, by cited id.
   const strikeIndex = createStrikeIndex();
   let marking = false;
+  // Which mark owns the buttons (`#3469` review), and which credential
+  // a read report belongs to. A mark captures no generation — closing
+  // the panel shouldn't strand its flag — so it carries its own ticket,
+  // which the forget moves before it frees the buttons.
+  let markTicket = 0;
+  let credentialEpoch = 0;
   // `#1841 vibe-talk-discuss-title-and-body-match-scope`: one Discuss state
   // per scope. The answer each scope last showed, keyed by channel plus
   // thread (main is its own scope), so switching scope restores that
@@ -1250,7 +1283,16 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       return tag.startsWith("h") ? "heading" : "paragraph";
     };
     const kinds = blocks.length === texts.length ? blocks.map(kindOf) : undefined;
-    const doc = { key: readKey, title: lastScope.label, texts, ...(kinds ? { kinds } : {}), onReadingBlock };
+    // Bound to this credential (`#3469` review): the owner may still
+    // hold the callback after a forget and a new summary, and a late
+    // report mustn't light a summary it was never reading.
+    const asked = credentialEpoch;
+    const doc = {
+      key: readKey, title: lastScope.label, texts, ...(kinds ? { kinds } : {}),
+      onReadingBlock: (block: number | null, element?: number | null) => {
+        if (asked === credentialEpoch) onReadingBlock(block, element);
+      },
+    };
     void Promise.resolve(
       fromBlock === null ? deps.readDocument(doc) : deps.readDocument(doc, { part: 0, block: fromBlock }),
     ).catch(() => undefined);
@@ -2342,7 +2384,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     setPending(true);
     void deps.catchupUpdate(scope.channelId, scope).then(
       (value) => {
-        setPending(false);
+        setPending(false, asked);
         if (asked !== generation || !isOpen()) return;
         const answer = asCatchupAnswer(value);
         lastAnswer = answer;
@@ -2357,7 +2399,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         recordFor(scope, true);
       },
       (error: unknown) => {
-        setPending(false);
+        setPending(false, asked);
         if (asked !== generation || !isOpen()) return;
         // `#1787`: the old summary stands again, its terms current once more.
         if (lastAnswer !== null) drawTerms(lastAnswer);
@@ -2398,7 +2440,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     setPending(true);
     void deps.catchupNewSummary(scope.channelId, scope).then(
       (value) => {
-        setPending(false);
+        setPending(false, asked);
         if (asked !== generation || !isOpen()) return;
         const answer = asCatchupAnswer(value);
         lastAnswer = answer;
@@ -2416,7 +2458,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         recordFor(scope, true);
       },
       (error: unknown) => {
-        setPending(false);
+        setPending(false, asked);
         if (asked !== generation || !isOpen()) return;
         if (lastAnswer !== null) drawTerms(lastAnswer);
         const refusal = discussRefusal(error);
@@ -2460,8 +2502,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     }
     void deps.catchupFollowup(scope.channelId, scope, text).then(
       () => {
-        setPending(false);
-        send.disabled = false; send.textContent = "Send"; box.readOnly = false;
+        if (setPending(false, asked)) { send.disabled = false; send.textContent = "Send"; box.readOnly = false; }
         if (asked !== generation || !isOpen()) return;
         box.value = "";
         deps.onFollowupCleared?.(scope);
@@ -2469,8 +2510,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         recordFor(scope, true);
       },
       (error: unknown) => {
-        setPending(false);
-        send.disabled = false; send.textContent = "Send"; box.readOnly = false;
+        if (setPending(false, asked)) { send.disabled = false; send.textContent = "Send"; box.readOnly = false; }
         if (asked !== generation || !isOpen()) return;
         sayError(error instanceof Error ? error.message : String(error));
         deps.byId("discuss-retry").hidden = true;
@@ -2525,7 +2565,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       button.type = "button";
       button.className = "discuss-link";
       button.textContent = link.label.split(" · ")[0] ?? link.label;
-      listening.listen(button, "click", () => {
+      drawn.listen(button, "click", () => {
         const ref: MessageLinkRef = {
           service: deps.serviceName(scope.channelId),
           channel: scope.channelId,
@@ -2599,6 +2639,8 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
   let drawingBound = false;
   let lastSinceMs: number | null = null;
   let pending = false;
+  // The generation that asked for the pending state, where one did.
+  let pendingFor: number | null = null;
 
   function nowMs(): number {
     return deps.now ? deps.now() : Date.now();
@@ -2661,11 +2703,23 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     sayStatusDetail("");
   }
 
-  /** Say whether a request is in flight, here and on the page's entry points. */
-  function setPending(on: boolean): void {
+  /**
+   * Say whether a request is in flight, here and on the page's entry
+   * points. Pending has an owner (`#3469` review): every handler used
+   * to clear it before checking its generation, so a request the
+   * forget left behind, settling after a new one started, freed the
+   * controls mid-request. A handler names its generation and only a
+   * match clears; a close, a rescope and the forget name none and
+   * always do. Says whether this call was the one that acted.
+   */
+  function setPending(on: boolean, owner?: number): boolean {
+    if (on) pendingFor = generation;
+    else if (owner !== undefined && owner !== pendingFor) return false;
+    else pendingFor = null;
     pending = on;
     deps.onBusy?.(on);
     drawBound();
+    return true;
   }
 
   /** Draw the Summarize bound: its button, and the three linked ends of it. */
@@ -2889,7 +2943,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     const body: CatchupRequestBody = { thread_id: scope.threadId, view: scope.view, since_ms: sinceMs, ...(messageIds && messageIds.length ? { message_ids: messageIds } : {}) };
     void deps.catchupPost(scope.channelId, body).then(
       (value) => {
-        setPending(false);
+        setPending(false, asked);
         if (asked !== generation || !isOpen()) return;
         const answer = asCatchupAnswer(value);
         lastAnswer = answer;
@@ -2918,7 +2972,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         recordFor(scope, true);
       },
       (error: unknown) => {
-        setPending(false);
+        setPending(false, asked);
         if (asked !== generation || !isOpen()) return;
         // `#1787`: a failed ask changes nothing — the summary it would have
         // replaced stands again whole, its terms unmarked.
@@ -2956,15 +3010,26 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     const ids = [...lastAnswer.markable_ids];
     if (ids.length === 0) return;
     marking = true;
+    const ticket = ++markTicket;
     const readButton = deps.byId("discuss-mark-read") as HTMLButtonElement;
     const unreadButton = deps.byId("discuss-mark-unread") as HTMLButtonElement;
     readButton.disabled = true;
     unreadButton.disabled = true;
     const run = read ? deps.dismissMessages({ messages: ids }) : deps.restoreMessages(ids);
     void run.then(
-      () => deps.setStatus?.(read ? "Marked read." : "Marked unread."),
-      (error: unknown) => deps.showError?.(error instanceof Error ? error.message : String(error)),
+      // `#3469` review: this was the one handler with no guard at all.
+      // A Done write landing after the forget would announce "Marked
+      // read" over a panel that holds nothing, show the stale error,
+      // restrike ids the index no longer has, and — in the `finally` —
+      // clear a newer mark's flag and free its buttons.
+      () => { if (ticket === markTicket) deps.setStatus?.(read ? "Marked read." : "Marked unread."); },
+      (error: unknown) => {
+        if (ticket === markTicket && !credentialStale(error)) {
+          deps.showError?.(error instanceof Error ? error.message : String(error));
+        }
+      },
     ).finally(() => {
+      if (ticket !== markTicket) return;
       marking = false;
       readButton.disabled = false;
       unreadButton.disabled = false;
@@ -3305,6 +3370,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         unmount() {
           mounted = false;
           drag = null;
+          drawn.unmount();
           listening.unmount();
           // `#2301` item 7: no listener is left to clear the composer's flag.
           markComposing(false);
@@ -3423,5 +3489,145 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       restrike(ids);
     },
     readSummary,
+    forget(): void {
+      // Every guard moves before anything clears (`#3469` review). The
+      // generation alone turns away the update, the new summary, the
+      // follow-up, the record, Summarize — whose failure would put the
+      // previous summary back whole — and the preview's retry timer,
+      // which checks it on entry however many retries it had left.
+      // The mark and the read reports carry their own, above.
+      generation += 1;
+      credentialEpoch += 1;
+      markTicket += 1;
+      stopOwnReading();
+      lastScope = null;
+      lastAnswer = null;
+      scopeAnswers.clear();
+      searchTimeline = [];
+      drawn.unmount();
+      // Clearing the DOM alone wouldn't release the index: it holds the
+      // detached bullets and citation links by message id until an
+      // event happens to touch each one.
+      strikeIndex.replace("answer", null);
+      strikeIndex.replace("timeline", null);
+      // This panel's copies only. The device keeps the coverage and
+      // the folds, which are the reader's, and `coverageOf` and
+      // `keptFoldsFor` read them back on the next open.
+      coverageByScope.clear();
+      foldRecord = null;
+      foldOpen = new Set();
+      lastFoldRecord = null;
+      currentToggleRefresh = null;
+      readCreatedMs = 0;
+      readKey = null;
+      summaryReadActive = false;
+      marking = false;
+      previewUnread = [];
+      previewWindowCount = 0;
+      boundCount = 0;
+      boundStartMs = null;
+      boundOwner = null;
+      boundHours = null;
+      boundUnit = "hours";
+      boundTyped = null;
+      editingBoundInput = null;
+      drawingBound = false;
+      lastSinceMs = null;
+      drag = null;
+      heightDrag = null;
+      split.forget();
+      // `clearScopeBody` isn't enough here: it leaves the footer links,
+      // the covers line, the stale and uncovered words, the terms
+      // heading, the status, the search hits and both header toggles
+      // standing, because a scope switch redraws them at once and a
+      // forget doesn't.
+      const clear = (id: string): HTMLElement | null => {
+        const el = maybe(id);
+        if (el !== null) { el.replaceChildren(); el.textContent = ""; }
+        return el;
+      };
+      const hide = (id: string): void => {
+        const el = maybe(id);
+        if (el !== null) el.hidden = true;
+      };
+      clear("discuss-answer");
+      clear("discuss-timeline");
+      clear("discuss-links");
+      clear("discuss-terms-list");
+      clear("discuss-terms-summary");
+      clear("discuss-search-results");
+      clear("discuss-search-status");
+      clear("discuss-scope");
+      const title = maybe("discuss-title");
+      if (title !== null) title.textContent = "Discuss: main channel";
+      for (const id of ["discuss-current-covers", "discuss-stamp", "discuss-stale-text",
+        "discuss-uncovered-text", "discuss-unmarkable"]) {
+        const el = clear(id);
+        if (el !== null) el.hidden = true;
+      }
+      const latest = clear("discuss-latest");
+      if (latest !== null) latest.hidden = true;
+      for (const id of ["discuss-footer", "discuss-retry", "discuss-stale", "discuss-uncovered",
+        "discuss-timeline-section"]) hide(id);
+      for (const id of ["discuss-terms", "discuss-processed"]) {
+        const el = maybe(id) as (HTMLElement & { open?: boolean }) | null;
+        if (el !== null) {
+          el.hidden = true;
+          el.open = false;
+          el.removeAttribute("data-stale");
+        }
+      }
+      const covers = maybe("discuss-covers");
+      if (covers !== null) covers.textContent = "Other messages processed:";
+      for (const id of ["discuss-current-head", "discuss-timeline-head"]) {
+        const head = maybe(id);
+        if (head === null) continue;
+        for (const kid of Array.from(head.children as unknown as ArrayLike<HTMLElement>)) {
+          if (String((kid as HTMLElement).className ?? "").includes("discuss-toggle")) {
+            head.removeChild(kid as never);
+          }
+        }
+      }
+      // The controls a request may have left mid-flight, the stale
+      // banner's reasons included: they describe a summary that's gone.
+      for (const id of ["discuss-update", "discuss-new-summary", "discuss-mark-read", "discuss-mark-unread"]) {
+        const button = maybe(id) as HTMLButtonElement | null;
+        if (button !== null) {
+          button.disabled = false;
+          button.title = "";
+          button.removeAttribute("aria-disabled");
+        }
+      }
+      if (maybe("discuss-status") !== null) sayStatus("");
+      // The box clears rather than carrying one scope's question into
+      // the next, and says nothing to the draft owner about it: that
+      // owner already holds the draft keyed by scope from the moment
+      // it was typed, so the reader's words are still theirs to get back.
+      const box = maybe("discuss-followup") as HTMLTextAreaElement | null;
+      if (box !== null) {
+        box.value = "";
+        box.readOnly = false;
+      }
+      const send = maybe("discuss-send") as HTMLButtonElement | null;
+      if (send !== null) {
+        send.disabled = false;
+        send.textContent = "Send";
+      }
+      const root = maybe("discuss-panel");
+      if (root !== null) root.removeAttribute("data-composing");
+      // Pending last among the controls, so the bound it redraws is the
+      // empty one and the entry points free up over a cleared panel.
+      try {
+        setPending(false);
+      } catch {
+        // A host without the bound still forgets; pending is already off.
+      }
+      // Not `close()`, which stashes the answer on its way out.
+      try {
+        setOpen(false);
+      } catch {
+        // No panel in this host: nothing stood open to close.
+      }
+    },
   };
 }

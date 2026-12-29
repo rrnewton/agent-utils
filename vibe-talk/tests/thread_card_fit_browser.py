@@ -149,7 +149,7 @@ class FakeApi:
                           content_type=mimetypes.guess_type(target.name)[0] or "application/octet-stream",
                           headers={"Cache-Control": "no-store"})
         elif request.headers.get("authorization") != f"Bearer {TOKEN}":
-            self.json(route, 401, {"error": "unauthorized", "detail": "unknown token"})
+            self.json(route, 401, {"error": "unauthenticated", "detail": "unknown token"})
         elif path == "/api/v1/client-config":
             self.json(route, 200, {
                 "token_scope": "write", "version": "browser-check", "chat_provider_name": "Slack",

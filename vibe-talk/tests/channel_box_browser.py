@@ -113,7 +113,7 @@ def handler_for(api: BoxApi, web_root: Path) -> type:
             parts = path.split("/")
             shown = api.show_again(parts[4]) if len(parts) == 6 and parts[5] == "hidden" else None
             if self.headers.get("Authorization") != f"Bearer {TOKEN}":
-                self.json(401, {"error": "unauthorized", "detail": "unknown token"})
+                self.json(401, {"error": "unauthenticated", "detail": "unknown token"})
             elif shown is None:
                 self.json(404, {"error": "unknown_channel", "detail": "not hidden here"})
             else:

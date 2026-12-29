@@ -9,7 +9,8 @@ import { isNoise, isSystemMessage } from "../../present/rows/index.ts";
 import { childByClass } from "../../view/dom/index.ts";
 import { createFollowPause, createStartScrollWatch, followBand, followBehavior, followDelta, inFollowBand, inTallPort, SCROLL_KEYS, tallFollowDelta, topAlignDelta } from "./followscroll.ts";
 import type { Message } from "../../contract/index.ts";
-import type { ApiRequestOptions } from "../../core/api/index.ts";
+import { credentialStaleError } from "../../core/api/index.ts";
+import type { ApiRequestOptions, CredentialSession } from "../../core/api/index.ts";
 import type { DeviceSettings, ReadAudioSource } from "../../core/settings/index.ts";
 import type { PreparedBlock, PreparedEntry, ReadReason, ReaderPlaceRecord, SpeechMoment } from "../../core/speech/index.ts";
 
@@ -297,6 +298,8 @@ export interface ReadAloudDependencies<Column = unknown> {
    * fingerprint the record is scoped to. Absent where a host keeps no place.
    */
   readerPlace?: { device(): StoragePort; window(): StoragePort; identity(): string };
+  /** The credential every transport captures (`#3469` review); the speech fetch is one. */
+  credential?(): CredentialSession;
 }
 
 export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
@@ -2191,24 +2194,47 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (speed !== null) params.set("speed", speed.toFixed(2));
     if (readAudioSource === "wit" && witVoice) params.set("voice", witVoice);
     const pace = params.toString() ? `?${params.toString()}` : "";
-    const response = await deps.fetch(
-      deps.withThreadQuery(`/api/v1/channels/${encodeURIComponent(channel)}/messages/${encodeURIComponent(id)}/speak${pace}`, deps.threadForMessageId(id)),
-      { method: "POST", headers: { Authorization: `Bearer ${deps.token()}` } }
-    );
+    // `#3469` review: bytes keep this out of `api`, not out of the credential. The
+    // capture goes out with the request, a superseded answer is nobody's however
+    // it landed, and the failure body's code is judged by the same session, so an
+    // invalid token met here ends what it read and a scoped one keeps it.
+    const session = deps.credential?.();
+    const capture = session?.capture();
+    const stands = (): void => {
+      if (session && capture && !session.stands(capture)) throw credentialStaleError();
+    };
+    let response;
+    try {
+      response = await deps.fetch(
+        deps.withThreadQuery(`/api/v1/channels/${encodeURIComponent(channel)}/messages/${encodeURIComponent(id)}/speak${pace}`, deps.threadForMessageId(id)),
+        { method: "POST", headers: { Authorization: `Bearer ${capture ? capture.token : deps.token()}` } }
+      );
+    } catch (error) {
+      stands();
+      throw error;
+    }
+    stands();
     if (!response.ok) {
       // The FAILURE body is JSON even though the success body is audio, so the reason survives.
       let detail = `HTTP ${response.status}`;
+      let code: string | null = null;
       try {
         const payload = JSON.parse(await response.text());
         if (payload && payload.detail) {
           detail = payload.detail;
         }
+        if (payload && typeof payload.error === "string") code = payload.error;
       } catch (_error) {
         // A non-JSON failure body is not worth a second failure; the status still says something.
       }
+      stands();
+      if (session && capture) session.refuse(capture, response.status, code);
       throw new Error(detail);
     }
-    return response.blob();
+    const bytes = await response.blob();
+    stands();
+    if (session && capture) session.noteAnswered(capture);
+    return bytes;
   }
 
   /**
@@ -6312,6 +6338,18 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   get readState() { return readState; }, set readState(value: typeof readState) { readState = value; },
   setReadState,
   stopReading,
+  /**
+   * The credential went (`#3469` review). Stopping isn't enough on its own: a
+   * prepared ticket is a capability URL for a row that token read, and a
+   * standing document payload holds its whole text, so both go with the read.
+   */
+  forgetSpeech() {
+    stopReading();
+    preparedSpeech.clear();
+    pendingDocument = null;
+    standingDocument = null;
+    readingMode = false;
+  },
   get readStopLog() { return readStopLog.slice(); },
   readerSnapshot,
   resumeReader,

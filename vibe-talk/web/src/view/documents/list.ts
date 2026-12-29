@@ -14,7 +14,7 @@ import { createDocStatesStore, docStateOf } from "./docstate.ts";
 import type { DocStatesStore } from "./docstate.ts";
 import type { DocumentRow, DocumentsListAnswer } from "./types.ts";
 import { listAnchorDelta, listAnchorOf } from "./viewstate.ts";
-import { documentLoadFailure } from "./loadfailure.ts";
+import { credentialStale, credentialStaleError, documentLoadFailure } from "./loadfailure.ts";
 import type { ListAnchor } from "./viewstate.ts";
 
 export interface DocumentsListDependencies {
@@ -118,6 +118,18 @@ export interface DocumentsList {
   restorePlace(place: ListAnchor | null): void;
   /** The row held for `key`, or null where the list has not drawn it (`#2006`). */
   rowFor(key: string): DocumentRow | null;
+  /**
+   * The credential is gone (`#3469` review): every row the list read
+   * goes, in memory and on screen, the refresh stream settles without
+   * starting the read it owed, and a bulk run still in flight stops
+   * where it stands instead of dispatching the rest of its rows under
+   * whatever credential comes next. The bucket, the toggles and the
+   * name filter are the reader's own choices, so they stand; so do
+   * their stars and hidden flags, which this forget never touches.
+   * Nothing here asks the server anything — the fetched copies are
+   * the server's cache, not this device's to delete.
+   */
+  forget(): void;
   unmount(): void;
 }
 
@@ -386,6 +398,14 @@ const HIDE_UNDO_MS = 10_000;
 
 export function createDocumentsList(deps: DocumentsListDependencies): DocumentsList {
   const listening = createListening();
+  // Which credential's list this is (`#3469` review). The refresh stream
+  // has its generation below, but the bulk runs never captured one: a
+  // fetch held mid-run would go on dispatching its pending rows, patching
+  // cards and naming files on the status line after the credential that
+  // read those rows was gone. Every run captures this epoch and checks
+  // it before it dispatches, after every await, and before it draws or
+  // reports; the forget moves it before it clears anything.
+  let epoch = 0;
   const busy = new Set<string>();
   const errors = new Map<string, string>();
   // When each fetched row last completed a freshness check, in ms (`#1309`):
@@ -418,6 +438,18 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
   let undoOffer: { key: string; timer: ReturnType<typeof setTimeout> } | null = null;
   // A committed swipe's click, claimed so the card does not also open.
   let swipeClaimedClick = false;
+
+  /**
+   * Stop a run whose epoch the forget has moved past (`#3469` review),
+   * in the one shape its callers already know to keep quiet about. A run
+   * that merely returned its counts would be announced — "0 updated, N
+   * current" over a list that no longer stands — and one that returned
+   * a row failure would name the file it failed on.
+   */
+  function checkEpoch(asked: number): void {
+    if (asked === epoch) return;
+    throw credentialStaleError();
+  }
 
   function visibleRows(): readonly DocumentRow[] {
     const held = states.states();
@@ -838,8 +870,11 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       pullY = null;
       const end = event.changedTouches[0]?.clientY;
       if (start !== null && end !== undefined && start - end > REFRESH_PULL_PX && atBottom(scroller, PULL_EDGE_SLACK_PX)) {
+        // Only a read that painted is current (`#3469` review): a
+        // superseded or forgotten one answers false, and saying the
+        // list is current over it would announce a list that isn't there.
         void refresh()
-          .then(() => deps.onStatus?.("The list is current."))
+          .then((painted) => { if (painted) deps.onStatus?.("The list is current."); })
           .catch(() => undefined);
       }
     });
@@ -863,6 +898,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     loadingOlder = true;
     const scope = channelScope;
     const generation = refreshGeneration;
+    const asked = epoch;
     try {
       const answer = (await deps.api(listPath(100, scope, oldest))) as DocumentsListAnswer;
       // A scope change or a refresh while this page was in flight makes it
@@ -885,7 +921,10 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     } catch {
       // Scrolling on is its own retry.
     } finally {
-      loadingOlder = false;
+      // A page the forget left behind doesn't free the paging a later
+      // list started (`#3469` review); within one epoch nothing else
+      // could have started, since this flag is what held it.
+      if (asked === epoch) loadingOlder = false;
     }
   }
 
@@ -1171,14 +1210,21 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
    * landed without a readable entry, or `false` where it failed — the failure recorded
    * on the row and said, as a single fetch always has.
    */
-  async function fetchRowEntry(row: DocumentRow): Promise<FetchedEntryPatch | null | false> {
+  async function fetchRowEntry(row: DocumentRow, asked: number): Promise<FetchedEntryPatch | null | false> {
     try {
       // An explicit download or bulk run keeps its awaited shape (`#2852`):
       // its busy card, progress and count are the outcome, so it waits —
       // single-flighted on the server with any reader flight for the key.
       const answer = await deps.api(FETCH_PATH, { method: "POST", body: { key: row.key, wait: true } });
+      checkEpoch(asked);
       return fetchedPatchOf(answer, row.key);
     } catch (error) {
+      // A stale answer isn't this row's failure (`#3469` review), and
+      // neither is any answer that lands after the forget: recording it
+      // would put the file's name back on the status line from a row
+      // only this closure still holds. The run stops instead.
+      if (credentialStale(error)) throw error;
+      checkEpoch(asked);
       // vibe-talk's own cause as it wrote it; anything else — a proxy's or
       // tunnel's error page above all — in the reader's words, which say whose
       // answer it was and never the raw parse error (`#2241`).
@@ -1192,8 +1238,8 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     }
   }
 
-  async function fetchRow(row: DocumentRow): Promise<boolean> {
-    return (await fetchRowEntry(row)) !== false;
+  async function fetchRow(row: DocumentRow, asked: number): Promise<boolean> {
+    return (await fetchRowEntry(row, asked)) !== false;
   }
 
   /** Mark `key` fetched in the drawn rows, from its fetch answer's patch where one landed. */
@@ -1217,16 +1263,30 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     // the card put back at the top the tap found it at.
     const place = captureCardPlace(row.key);
     const era = refreshLandings;
+    const asked = epoch;
     const hadError = errors.has(row.key);
     busy.add(row.key);
     errors.delete(row.key);
     render(rowsNow);
     restoreCardPlace(place);
-    const ok = await fetchRow(row);
+    let ok: boolean;
+    try {
+      ok = await fetchRow(row, asked);
+    } catch (error) {
+      // The forget already cleared the busy set and the card with it;
+      // deleting the key here could free a later list's fetch of the
+      // same document (`#3469` review).
+      if (credentialStale(error)) return;
+      throw error;
+    }
+    if (asked !== epoch) return;
     busy.delete(row.key);
     if (ok) {
       try {
         await refresh();
+      } catch (error) {
+        if (credentialStale(error)) return;
+        throw error;
       } finally {
         // Behind a landing this re-read paints the list the reader was
         // taken to (`#3417`); the tapped card's old top isn't a place
@@ -1235,7 +1295,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       }
       // A retry that lands replaces the failure it retried (`#1999`): the
       // status line must not go on saying the fetched document failed.
-      if (hadError) deps.onStatus?.(`Fetched ${row.file_name}.`);
+      if (hadError && asked === epoch) deps.onStatus?.(`Fetched ${row.file_name}.`);
     } else {
       render(rowsNow);
       if (era === refreshLandings) restoreCardPlace(place);
@@ -1446,10 +1506,12 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     let landedTop = scroller.scrollTop;
     const raf = (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
     if (typeof raf !== "function") return;
+    const asked = epoch;
     let frames = 0;
     const again = (): void => {
       frames += 1;
-      if (!listOnScreen()) return;
+      // Frames owed to a forgotten list don't scroll the next one.
+      if (asked !== epoch || !listOnScreen()) return;
       if (Math.abs(scroller.scrollTop - landedTop) <= 1 && !atBottom(scroller, 1)) {
         deps.toFoot(scroller);
         landedTop = scroller.scrollTop;
@@ -1473,12 +1535,16 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       .filter((row) => !row.fetched && !busy.has(row.key))
       .sort((a, b) => (b.last_mentioned_ms ?? 0) - (a.last_mentioned_ms ?? 0));
     const total = pending.length;
+    const asked = epoch;
     let arrived = 0;
     let done = 0;
     let next = 0;
     progress?.(0, total);
     async function worker(): Promise<void> {
       while (true) {
+        // Before the dispatch, not only after the answer: the rows
+        // still pending are the forgotten credential's (`#3469` review).
+        checkEpoch(asked);
         const at = next;
         next += 1;
         if (at >= total) return;
@@ -1491,7 +1557,8 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
         busy.add(row.key);
         errors.delete(row.key);
         render(rowsNow);
-        const entry = await fetchRowEntry(row);
+        const entry = await fetchRowEntry(row, asked);
+        checkEpoch(asked);
         busy.delete(row.key);
         if (entry !== false) {
           patchFetched(row.key, entry);
@@ -1505,6 +1572,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     await Promise.all(
       Array.from({ length: Math.min(FETCH_CONCURRENCY, total) }, () => worker()),
     );
+    checkEpoch(asked);
     return arrived;
   }
 
@@ -1514,18 +1582,22 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     fetchSince: (cutoffMs: number, progress) =>
       fetchMany(visibleRows().filter((row) => (row.last_mentioned_ms ?? 0) >= cutoffMs), progress),
     async fetchRecent(): Promise<number> {
+      const asked = epoch;
       const answer = (await deps.api(FETCH_RECENT_PATH, {
         method: "POST",
         body: { limit: FETCH_RECENT_LIMIT },
       })) as { attempts?: unknown } | null;
       const attempts = Array.isArray(answer?.attempts) ? answer.attempts.length : 0;
+      checkEpoch(asked);
       await refresh();
+      checkEpoch(asked);
       return attempts;
     },
     async refreshFetched(progress) {
       // Say the scope (`#1309`): fetched rows only, and among them only the
       // ones not checked within FRESH_CHECK_SKIP_MS. `total` is that checked
       // set, so progress never reads as a bare fraction of something unnamed.
+      const asked = epoch;
       const fetchedRows = rowsNow.filter((row) => row.fetched);
       const now = Date.now();
       const toCheck: DocumentRow[] = [];
@@ -1556,10 +1628,16 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
         let fresh: { update_available?: unknown } | null = null;
         try {
           fresh = (await deps.api(FRESHNESS_PATH(row.key))) as { update_available?: unknown } | null;
-        } catch {
+        } catch (error) {
+          // A stale check hasn't found the row current (`#3469` review):
+          // counting it so would keep the pool checking the forgotten
+          // credential's rows and then announce the total.
+          if (credentialStale(error)) throw error;
+          checkEpoch(asked);
           current += 1;
           return;
         }
+        checkEpoch(asked);
         if (fresh?.update_available !== true) {
           freshCheckedAt.set(row.key, Date.now());
           current += 1;
@@ -1581,9 +1659,12 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
             if (typeof one.fetched_ms === "number") patch.fetched_ms = one.fetched_ms;
             if (patch.title !== undefined || patch.fetched_ms !== undefined) patches.set(row.key, patch);
           }
+          checkEpoch(asked);
           freshCheckedAt.set(row.key, Date.now());
           updated += 1;
-        } catch {
+        } catch (error) {
+          if (credentialStale(error)) throw error;
+          checkEpoch(asked);
           current += 1;
         }
       }
@@ -1591,9 +1672,11 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       let nextIndex = 0;
       async function worker(): Promise<void> {
         while (nextIndex < toCheck.length) {
+          checkEpoch(asked);
           const row = toCheck[nextIndex]!;
           nextIndex += 1;
           await checkOne(row);
+          checkEpoch(asked);
           done += 1;
           progress?.(done, total);
         }
@@ -1601,6 +1684,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       await Promise.all(
         Array.from({ length: Math.min(REFRESH_CHECK_CONCURRENCY, total) }, () => worker()),
       );
+      checkEpoch(asked);
       if (updated > 0) {
         if (patches.size >= updated) {
           render(rowsNow.map((row) => {
@@ -1620,14 +1704,18 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
           await refresh();
         }
       }
+      checkEpoch(asked);
       return { updated, current, skipped };
     },
     async clearCached(): Promise<number> {
+      const asked = epoch;
       const answer = (await deps.api("/api/v1/documents/cache", { method: "DELETE" })) as {
         cleared?: unknown;
       } | null;
       const cleared = typeof answer?.cleared === "number" ? answer.cleared : 0;
+      checkEpoch(asked);
       await refresh();
+      checkEpoch(asked);
       return cleared;
     },
     showHidden: () => showingHidden,
@@ -1703,6 +1791,48 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       // never a read beside a landing. The minute's re-check says the
       // same rows where this one fails.
       void refresh().catch(() => undefined);
+    },
+    forget(): void {
+      // Every guard moves before anything clears (`#3469` review), so a
+      // continuation landing in between finds itself forgotten rather
+      // than drawing over the clear. The stream settles rather than
+      // dropping its waiters: an owed list left standing would start a
+      // fresh read after the forget, and one dropped unresolved would
+      // hang its callers. `driveRefresh` sees the standing run isn't
+      // its own any more and stops there.
+      epoch += 1;
+      refreshGeneration += 1;
+      refreshLandings += 1;
+      const standing = refreshStanding;
+      const owed = refreshOwed;
+      refreshStanding = null;
+      refreshOwed = null;
+      standing?.landing?.resolve(false);
+      for (const waiter of standing?.waiters ?? []) waiter.resolve(false);
+      for (const waiter of owed ?? []) waiter.resolve(false);
+      endUndoOffer();
+      busy.clear();
+      errors.clear();
+      freshCheckedAt.clear();
+      rowsNow = [];
+      rowsChannel = undefined;
+      channelScope = null;
+      totalNow = 0;
+      loadingOlder = false;
+      anchoredOnRender = false;
+      swipeClaimedClick = false;
+      // The cards' and chips' listeners go with the cards. The list and
+      // its filter bar empty rather than rendering an empty list, whose
+      // bucket chips would still say what kinds the old list held; the
+      // bucket, toggles and name filter behind them are the reader's.
+      listening.unmount();
+      for (const id of [LIST_ID, "docs-filter-bar"]) {
+        try {
+          deps.byId(id)?.replaceChildren();
+        } catch {
+          // A host without the element holds nothing to clear there.
+        }
+      }
     },
     unmount(): void {
       endUndoOffer();

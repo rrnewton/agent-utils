@@ -897,7 +897,7 @@ test("with a token saved, a reload never shows the sign-in form while the token 
   const refusedShown = [];
   const refused = reloadPage(new Map([[TOKEN_STORAGE_KEY, "write-token-eeeeeeeeeeeeeeee"]]), (p) => {
     noteSigninShown(refusedShown)(p);
-    p.clientConfig = errorResponse(401, "unauthorized", "token revoked");
+    p.clientConfig = errorResponse(401, "unauthenticated", "token revoked");
   });
   assert.deepStrictEqual(refusedShown, [], "the form came up before the server refused the token");
   await refused.settle();
@@ -944,7 +944,7 @@ test("a refusal at start removes the snapshot it had already drawn", async () =>
   await signIn(first);
   await showDiscord(first, [message({ id: "1301", content: "revoked" })]);
   const page = reloadPage(first.storage, (p) => {
-    p.clientConfig = errorResponse(401, "unauthorized", "token revoked");
+    p.clientConfig = errorResponse(401, "unauthenticated", "token revoked");
   });
   assert.deepStrictEqual(shownIds(page), ["1301"]);
   await page.settle();
@@ -957,7 +957,7 @@ test("a refused channel read removes that credential's messages too", async () =
   const page = newPage();
   await signIn(page);
   await showDiscord(page, [message({ id: "1401", content: "no longer allowed" })]);
-  page.channelPage = errorResponse(401, "unauthorized", "token revoked");
+  page.channelPage = errorResponse(401, "unauthenticated", "token revoked");
   await reReadChannel(page);
   assert.deepStrictEqual(shownIds(page), []);
   assert.equal(page.storage.has(MESSAGE_CACHE_KEY), false);

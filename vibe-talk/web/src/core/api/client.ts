@@ -4,6 +4,8 @@
 // message cache, the name of the chat service) comes in as dependencies.
 
 import { decode, is } from "../../contract/index.ts";
+import { createCredentialSession, credentialStaleError, isCredentialStale } from "./credential.ts";
+import type { CredentialSession, RefusalKind } from "./credential.ts";
 import type { Contract } from "../../contract/index.ts";
 import type {
   CancelSignal,
@@ -26,7 +28,12 @@ import type {
  */
 export type ApiRequestError = Error & {
   network?: boolean;
+  /** A 401 or 403, for the words a reader gets; `refusal` below is what the code proved. */
   refused?: boolean;
+  /** The server's code judged (`#3469` review): the token gone, or one route out of its scope. */
+  refusal?: RefusalKind;
+  /** This request's credential was superseded on the wire; its answer is nobody's. */
+  credentialStale?: boolean;
   status?: number;
   code?: string;
   detail?: string;
@@ -127,12 +134,19 @@ export interface ApiDependencies {
   /** The bearer token to send. */
   token(): string;
   /**
-   * The server refused this token, or a read with it: the device's copy of what it read
-   * ends, and the rows it read go with it (`#3469` review). Central, because the caller
-   * that would clear them may already have been told to ignore its own failure — a read
-   * the toggle overtook reports nothing, and a read the page gave up on never did.
+   * The server refused the token itself: everything it read goes, on every surface
+   * (`#3469` review). Central, because the caller that would clear them may already
+   * have been told to ignore its own failure — a read the toggle overtook reports
+   * nothing, and a read the page gave up on never did. A scoped 403 never reaches
+   * here, and neither does a token the reader has already replaced.
    */
-  readRefused(): void;
+  credentialInvalid(): void;
+  /**
+   * The credential every transport captures (`./credential.ts`). Absent, this client
+   * keeps one of its own over `token` and `credentialInvalid`, which is what a double
+   * without streams wants; the page hands in the one its streams share.
+   */
+  credential?: CredentialSession;
   /** A decoded request of `type` is about to be sent. */
   asking(type: keyof Contract): void;
   /** A request reached the server and got an answer of any kind (`#2730`). */
@@ -162,6 +176,7 @@ export interface ServerApi {
 
 /** A {@link ServerApi} on `ports`, asking `deps` for what only the page knows. */
 export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
+  const credential = deps.credential ?? createCredentialSession(deps.token, () => deps.credentialInvalid());
   /**
    * The bound `within` gave one request, keyed by the signal it handed the request
    * (`#3469` review). The toggle's re-issue happens inside `request`, where the timer
@@ -197,10 +212,11 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
    * state says nothing about this one — and the same request goes again under the epoch now
    * standing, for as long as the reader keeps moving the toggle. A caller that aborted is
    * one exception: it asked to stop, and it gets what stopping gave it. A refusal is the
-   * other (`#3469` review). A 401 or a 403 describes the credential rather than the toggle
-   * state, so the epoch has nothing to say about it, and asking again only lets a dropped
-   * connection answer in its place — which is how rows a revoked token read stayed on
-   * screen labelled offline.
+   * other (`#3469` review). A refusal the server's code names describes the credential
+   * rather than the toggle state, so the epoch has nothing to say about it, and asking
+   * again only lets a dropped connection answer in its place — which is how rows a
+   * revoked token read stayed on screen labelled offline. A superseded credential's
+   * answer isn't re-issued either: the forget that ended it owns whatever reads next.
    *
    * Central on purpose. The page builds these paths in a dozen places, and a helper each
    * caller had to remember is a helper one of them would forget; the epoch would have
@@ -242,14 +258,22 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
         const payload = await (bound ? bound.attempt(reissued, attempt) : attempt());
         if (!stale()) return payload;
       } catch (error) {
-        if (!stale() || (error as ApiRequestError).refused) throw error;
+        if (!stale() || (error as ApiRequestError).refusal || isCredentialStale(error)) throw error;
       }
       reissued = true;
     }
   }
 
   async function requestOnce(path: string, options?: ApiRequestOptions): Promise<unknown> {
-    const headers: Record<string, string> = { Authorization: `Bearer ${deps.token()}` };
+    // `#3469` review: the credential this attempt belongs to, taken before the wire
+    // and asked after every wait on it. The header sends the capture's token rather
+    // than a second reading, so the request can't carry one credential while its
+    // answer is judged by another.
+    const capture = credential.capture();
+    const stands = (): void => {
+      if (!credential.stands(capture)) throw credentialStaleError();
+    };
+    const headers: Record<string, string> = { Authorization: `Bearer ${capture.token}` };
     const init: HttpRequestInit = { method: (options && options.method) || "GET", headers };
     // A bound-only signal never reaches the transport: it isn't one the platform knows.
     if (options && options.signal && !boundOnly.has(options.signal)) init.signal = options.signal;
@@ -264,6 +288,9 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
     try {
       response = await ports.http.fetch(path, init);
     } catch (cause) {
+      // A superseded credential's dropped connection says nothing about the server
+      // the page is reading now, so it neither marks it offline nor reaches a caller.
+      stands();
       // `#3205 vibe-talk-read-lock-preempt`: a request this page itself aborted says nothing
       // about the server: never offline, and named so its holder can leave quietly.
       if (options && options.signal && options.signal.aborted) {
@@ -281,6 +308,7 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
       error.network = true;
       throw error;
     }
+    stands();
     // Any answer at all — even an HTTP error — is the server reachable (`#2730`).
     deps.noteReachable?.();
     // `#2614 vibe-talk-send-auto-retry`. A Retry-After answer (seconds, or an HTTP date) rides
@@ -295,6 +323,9 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
       }
     } catch (_error) { /* no header to honour */ }
     const text = await response.text();
+    // The body is a wait like any other: a slow one can outlive the credential that
+    // asked for it, and its rows are exactly what the forget just took away.
+    stands();
     let payload: unknown = null;
     try {
       payload = text ? JSON.parse(text) : null;
@@ -316,12 +347,14 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
       // a reason that signing in again will not fix, and bouncing the owner back to the sign-in
       // screen for those would be a lie about which thing is broken.
       error.refused = response.status === 401 || response.status === 403;
-      // A token the server no longer accepts, or a read it refuses, ends this device's copy of
-      // what that token read, the screen included. A 403 on a WRITE is narrower — a read-only
-      // channel — and is not this.
-      if (response.status === 401 || (response.status === 403 && init.method === "GET")) {
-        deps.readRefused();
-      }
+      // The code says which refusal this is (`#3469` review), and only the session
+      // acts on it: an invalid token ends its generation and forgets what it read,
+      // whatever the method, while a scoped 403 — Discuss under a read token, the
+      // test credential's allowlist, a read-only channel — keeps every row that
+      // token may read. Anything without this server's own body names no code, so
+      // a gateway's 401 can't clear the page either.
+      const refusal = credential.refuse(capture, response.status, body ? code : null);
+      if (refusal) error.refusal = refusal;
       // THE MACHINE-READABLE HALF, kept rather than folded into the sentence. The server answers
       // with a taxonomy — `summarizer_not_configured` is a fact about the DEPLOYMENT, while
       // `summarizer_error` is a fact about one attempt — and a caller that has to tell those apart
@@ -340,6 +373,7 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
       error.body = payload;
       throw error;
     }
+    credential.noteAnswered(capture);
     return payload;
   }
 

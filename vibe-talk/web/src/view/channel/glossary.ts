@@ -52,6 +52,16 @@ export interface GlossaryView {
   closePanel(): boolean;
   /** `#2714`: another device hid/unhid a term (settings live frame). */
   applyHiddenTerms(): void;
+  /**
+   * The credential is gone (`#3469` review): the terms and the full-screen
+   * glossary go whole, the popover is blanked rather than only hidden, the
+   * links come off the lists, and the agent check stops where it stands
+   * instead of re-asking every fifteen seconds under the next token.
+   * `termsAskedFor` goes too, or the same channel would never load again.
+   * The terms the reader hid are theirs and stand, in Settings as in
+   * storage, and nothing is asked again here.
+   */
+  forget(): void;
   /** Take down the listeners this mount added. */
   unmount(): void;
 }
@@ -69,6 +79,14 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
   let terms: GlossaryTerm[] = [];
   let byNorm = new Map<string, GlossaryTerm>();
   let termsChannel = "";
+  // Which credential's glossary this is (`#3469` review). The central client
+  // discards an answer that was on the wire when the credential went, but the
+  // agent check's next ask hadn't gone out yet, and neither had the term
+  // refresh behind a lookup or a delete: each would go out fresh, possibly
+  // under the next token, for words from a message nobody holds any more.
+  // Every run here captures this and checks it after each answer and before
+  // each further ask; the forget moves it before it clears anything.
+  let generation = 0;
   let anchor: { top: number; left: number; bottom: number } | null = null;
   // `#2233`. The known term the popover shows (null while it looks up or found nothing), and what
   // opened the popover: the full-screen glossary opens at that term and gives the focus back there.
@@ -300,6 +318,7 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     const info = selectionInfo() ?? (lastRange ? selectionInfo(lastRange) : null);
     const channel = deps.selectedChannelId();
     if (!info || !channel) return;
+    const mine = generation;
     pendingInfo = { ...info, channel };
     popoverOpener = wtf();
     anchor = anchor ?? { top: 80, left: 16, bottom: 120 };
@@ -309,6 +328,10 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
       const answer = (await deps.api(`/api/v1/channels/${encodeURIComponent(channel)}/glossary/candidate`, { method: "POST", body: { selected: info.text, context: info.context } })) as { term?: string };
       if (answer?.term) term = answer.term;
     } catch { /* editable local candidate */ }
+    // Forgotten while the candidate was on the wire (`#3469` review): the
+    // local fallback would put the selected words straight back into the
+    // popover the forget had just blanked.
+    if (mine !== generation) return;
     showPopover(term, "Define this term?", null, false);
     deps.byId("glossary-candidate").value = term;
     setHiddenIfChanged(deps.byId("glossary-candidate-row"), false);
@@ -316,42 +339,62 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
   }
   async function defineCandidate(): Promise<void> {
     const info = pendingInfo; if (!info) return;
+    const mine = generation;
     const term = deps.byId("glossary-candidate").value.trim() || info.text;
     setHiddenIfChanged(deps.byId("glossary-candidate-row"), true);
     showPopover(term, "Looking this up…", null, false);
     try {
       const answer = (await deps.api(`/api/v1/channels/${encodeURIComponent(info.channel)}/glossary/lookup`, { method: "POST", body: { selected: term, message_id: info.messageId || null, context: info.context } })) as { state?: string; term?: string; definition?: string | null; source?: GlossaryTerm["source"]; reason?: string | null; saved?: boolean };
+      if (mine !== generation) return;
       if (answer?.state === "found" && answer.definition) {
         showPopover(String(answer.term || term), String(answer.definition), answer.source ?? null, answer.saved === true, true);
         await refreshTerms();
+        if (mine !== generation) return;
         const log = document.getElementById("discord-log"); if (log) linkTermsIn(log, true);
       } else {
         showPopover(term, `Couldn't define “${term}” from history.${answer?.reason ? ` ${answer.reason}` : ""}`, null, false);
         setHiddenIfChanged(deps.byId("glossary-popover-ask"), false);
       }
     } catch {
+      if (mine !== generation) return;
       showPopover(term, `Couldn't define “${term}” from history.`, null, false);
       setHiddenIfChanged(deps.byId("glossary-popover-ask"), false);
     }
   }
   async function askAgent(): Promise<void> {
     const info = pendingInfo; if (!info) return;
+    const mine = generation;
     const term = deps.byId("glossary-popover-term").textContent || info.text;
     setHiddenIfChanged(deps.byId("glossary-popover-ask"), true);
     showPopover(term, "Asking the coding agent…", null, false);
     try {
       const asked = Date.now();
       const posted = (await deps.api(`/api/v1/channels/${encodeURIComponent(info.channel)}/reply`, { method: "POST", body: { text: `What does “${term}” mean here? Please define it in one sentence.`, reply_to: info.messageId || null } })) as { posted?: { id?: string } };
+      if (mine !== generation) return;
       const questionId = posted?.posted?.id || null;
       showPopover(term, "Asked the coding agent. Watching for its reply…", null, false);
       const check = async (left: number): Promise<void> => {
-        const answer = (await deps.api(`/api/v1/channels/${encodeURIComponent(info.channel)}/glossary/extract`, { method: "POST", body: { selected: term, term, question_id: questionId, asked_ms: asked } })) as { state?: string; definition?: string; source?: GlossaryTerm["source"] };
+        // The timer holds no handle to cancel (`#3469` review), so the check
+        // itself stands down: before the ask, which would otherwise go out
+        // fresh every fifteen seconds for ten minutes, and again behind it.
+        if (mine !== generation) return;
+        let answer: { state?: string; definition?: string; source?: GlossaryTerm["source"] };
+        try {
+          answer = (await deps.api(`/api/v1/channels/${encodeURIComponent(info.channel)}/glossary/extract`, { method: "POST", body: { selected: term, term, question_id: questionId, asked_ms: asked } })) as { state?: string; definition?: string; source?: GlossaryTerm["source"] };
+        } catch (error) {
+          if (mine !== generation) return;
+          throw error;
+        }
+        if (mine !== generation) return;
         if (answer?.state === "found" && answer.definition) { showPopover(term, answer.definition, answer.source ?? null, true, true); await refreshTerms(); }
         else if (left > 0) setTimeout(() => void check(left - 1), 15000);
         else showPopover(term, `“${term}” is unresolved: no defining reply yet.`, null, false);
       };
       await check(40);
-    } catch { showPopover(term, "Couldn't ask the coding agent.", null, false); setHiddenIfChanged(deps.byId("glossary-popover-ask"), false); }
+    } catch {
+      if (mine !== generation) return;
+      showPopover(term, "Couldn't ask the coding agent.", null, false); setHiddenIfChanged(deps.byId("glossary-popover-ask"), false);
+    }
   }
 
   function linkTermsIn(root: ParentNode, force = false): void {
@@ -438,11 +481,13 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
 
   /** Read the known terms and link them in the lists; rejects when they could not be read. */
   async function fetchTerms(): Promise<GlossaryTerm[]> {
+    const mine = generation;
     const channel = deps.selectedChannelId();
     const answer = (await deps.api(`/api/v1/glossary/terms?channel=${encodeURIComponent(channel)}`, { method: "GET" })) as {
       terms?: GlossaryTerm[];
     };
-    if (channel !== deps.selectedChannelId()) return [];
+    // Another channel's terms, or another credential's, link nothing here.
+    if (mine !== generation || channel !== deps.selectedChannelId()) return [];
     const list = answer && Array.isArray(answer.terms) ? answer.terms : [];
     for (const id of ["discord-log", "pinned-log"]) {
       const root = document.getElementById(id);
@@ -531,7 +576,13 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
   listen<MouseEvent>(deps.byId("glossary-popover-ask"), "click", () => void askAgent());
   listen<MouseEvent>(deps.byId("glossary-popover-delete"), "click", () => {
     const term = popoverTerm; const channel = deps.selectedChannelId(); if (!term || !channel) return;
-    void deps.api(`/api/v1/channels/${encodeURIComponent(channel)}/glossary/delete`, { method: "POST", body: { selected: term, term } }).then(async () => { closePopover(); await refreshTerms(); });
+    const mine = generation;
+    void deps.api(`/api/v1/channels/${encodeURIComponent(channel)}/glossary/delete`, { method: "POST", body: { selected: term, term } }).then(async () => {
+      // The refresh behind a delete is a fresh read (`#3469` review): a
+      // forgotten credential's delete doesn't earn the next token one.
+      if (mine !== generation) return;
+      closePopover(); await refreshTerms();
+    }, (error: unknown) => { if (mine === generation) throw error; });
   });
   listen<MouseEvent>(deps.byId("glossary-popover-close"), "click", () => closePopover());
   // `#2233`. The Glossary button: the popover gives way to the full-screen glossary, at the term the
@@ -651,6 +702,48 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
       : null;
   if (observer && log) observer.observe(log, { childList: true, subtree: true });
 
+  function forget(): void {
+    generation += 1;
+    panel.forget();
+    terms = [];
+    byNorm = new Map();
+    termsChannel = "";
+    termsAskedFor = "";
+    pendingInfo = null;
+    lastRange = null;
+    anchor = null;
+    popoverTerm = null;
+    popoverOpener = null;
+    popoverSource = null;
+    skippedForSelection.clear();
+    changedRows.clear();
+    // The links come off whichever lists still stand, since each button names
+    // its term in an attribute the row's own clearing may not have reached
+    // yet; the words under one are the row's, and the row's owner takes them.
+    for (const id of ["discord-log", "pinned-log"]) {
+      const root = document.getElementById(id);
+      if (!root) continue;
+      for (const button of Array.from(root.querySelectorAll(".glossary-term"))) {
+        button.replaceWith(document.createTextNode(button.textContent || ""));
+      }
+    }
+    // Blanked, not only hidden (`#3469` review): `closePopover` keeps the term,
+    // its definition, the candidate and the source's address where the next
+    // open, or anyone inspecting the page, would still find them.
+    deps.byId("glossary-popover-state").textContent = "";
+    deps.byId("glossary-popover-term").textContent = "";
+    deps.byId("glossary-popover-body").textContent = "";
+    deps.byId("glossary-candidate").value = "";
+    const link = deps.byId("glossary-popover-link");
+    link.textContent = "";
+    for (const name of ["href", "target", "rel", "data-glossary-doc", "data-msg"]) link.removeAttribute(name);
+    for (const id of ["glossary-popover-source", "glossary-candidate-row", "glossary-popover-ask",
+      "glossary-popover-hide", "glossary-popover-delete"] as const) {
+      setHiddenIfChanged(deps.byId(id), true);
+    }
+    closePopover();
+  }
+
   hiddenList = readHidden();
   renderHiddenSettings();
   return {
@@ -658,6 +751,7 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     applyHiddenTerms() { hiddenList = readHidden(); applyHiddenToLists(); },
     panelOpen: () => panel.isOpen(),
     closePanel: () => panel.close(),
+    forget,
     unmount() {
       observer?.disconnect();
       panel.unmount();

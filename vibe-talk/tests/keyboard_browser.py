@@ -290,7 +290,7 @@ def handler_for(api: FakeApi, web_root: Path) -> type[BaseHTTPRequestHandler]:
             if not path.startswith("/api/"):
                 self.asset(path)
             elif self.headers.get("Authorization") != f"Bearer {TOKEN}":
-                self.json(401, {"error": "unauthorized", "detail": "unknown token"})
+                self.json(401, {"error": "unauthenticated", "detail": "unknown token"})
             elif path == "/api/v1/client-config":
                 self.json(200, api.client_config())
             elif path == "/api/v1/conversations":
@@ -310,7 +310,7 @@ def handler_for(api: FakeApi, web_root: Path) -> type[BaseHTTPRequestHandler]:
             path = unquote(urlsplit(self.path).path)
             raw: object = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"null")
             if self.headers.get("Authorization") != f"Bearer {TOKEN}":
-                self.json(401, {"error": "unauthorized", "detail": "unknown token"})
+                self.json(401, {"error": "unauthenticated", "detail": "unknown token"})
             # Either channel: the Mac tab opens on the one Ctrl+K chose last, and Cmd+E marks Done there.
             elif path in {f"/api/v1/channels/{one}/dismiss" for one in CHANNELS} and isinstance(raw, dict):
                 self.json(200, api.dismiss({str(key): value for key, value in raw.items()}))

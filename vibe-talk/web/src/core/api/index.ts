@@ -3,6 +3,8 @@
 
 export { CHANNEL_READ_TIMEOUT_MS, createApi, isSystemReadPath } from "./client.ts";
 export type { ApiDependencies, ApiPorts, ApiRequestError, ApiRequestOptions, ServerApi, SystemReadsState } from "./client.ts";
+export { classifyRefusal, createCredentialSession, credentialStaleError, isCredentialStale, refusalCodeOf } from "./credential.ts";
+export type { CredentialCapture, CredentialSession, RefusalKind } from "./credential.ts";
 export { SLOW_WORDS, isSlowFailure, providerWords, readableFailure } from "./failures.ts";
 export type { FailureFacts } from "./failures.ts";
 export { createServerFacts } from "./serverfacts.ts";

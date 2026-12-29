@@ -48,6 +48,16 @@ export interface LabelsView {
   /** The drop-down's rows (`#1853`): groups collapsed as `entries` collapses
    * them, most used first (A–Z on ties), spellings kept for filtering. */
   dropdownEntries(): LabelDropdownEntry[];
+  /**
+   * The credential is gone (`#3469` review): the labels, groups and counts go
+   * whole, in memory and in the hidden list, with the checked spellings and
+   * an editor dialog that names them. A read already on the wire draws and
+   * says nothing, and a group write still in flight doesn't read the list
+   * again behind itself. The sort and the reader's own filter words are
+   * theirs and stand; the drop-down and the picker draw from here, so this
+   * is what leaves them nothing to draw.
+   */
+  forget(): void;
 }
 
 /** Mount the browser: first read at once, then on `refresh`. */
@@ -61,6 +71,12 @@ export function mountLabels(deps: LabelsDependencies): LabelsView {
   const checked = new Set<string>();
   /** The group the dialog edits, or null when combining fresh. */
   let editing: number | null = null;
+  // Which credential's labels these are (`#3469` review): the central client
+  // discards an answer that was on the wire, but a group write's own re-read
+  // hadn't gone out yet and would go out fresh under the next token. Every
+  // run captures this and checks it after each answer; the forget moves it
+  // before it clears anything.
+  let generation = 0;
 
   const el = (id: string): HTMLElement => deps.lookup(id);
   const input = (id: string): HTMLInputElement => deps.lookup(id) as HTMLInputElement;
@@ -185,6 +201,7 @@ export function mountLabels(deps: LabelsDependencies): LabelsView {
   }
 
   async function save(): Promise<void> {
+    const mine = generation;
     const display = input("label-group-name").value.trim().toLowerCase();
     const spellings = (el("label-group-spellings") as HTMLTextAreaElement).value
       .split("\n")
@@ -195,11 +212,13 @@ export function mountLabels(deps: LabelsDependencies): LabelsView {
         editing === null ? "/api/v1/label-groups" : `/api/v1/label-groups/${editing}`,
         { method: editing === null ? "POST" : "PUT", body: { display, spellings } },
       )) as { groups?: LabelGroupRow[] };
+      if (mine !== generation) return;
       groups = answer.groups || [];
       checked.clear();
       closeDialog();
       await refresh();
     } catch (error) {
+      if (mine !== generation) return;
       const refusal = error as { detail?: string; message?: string };
       el("label-group-state").textContent =
         refusal.detail || refusal.message || "The server did not answer.";
@@ -208,14 +227,17 @@ export function mountLabels(deps: LabelsDependencies): LabelsView {
 
   async function dissolve(): Promise<void> {
     if (editing === null) return;
+    const mine = generation;
     try {
       const answer = (await deps.request(`/api/v1/label-groups/${editing}`, {
         method: "DELETE",
       })) as { groups?: LabelGroupRow[] };
+      if (mine !== generation) return;
       groups = answer.groups || [];
       closeDialog();
       await refresh();
     } catch (error) {
+      if (mine !== generation) return;
       const refusal = error as { detail?: string; message?: string };
       el("label-group-state").textContent =
         refusal.detail || refusal.message || "The server did not answer.";
@@ -223,18 +245,22 @@ export function mountLabels(deps: LabelsDependencies): LabelsView {
   }
 
   async function refresh(): Promise<void> {
+    const mine = generation;
     try {
       const answer = (await deps.request("/api/v1/labels", { method: "GET" })) as {
         labels?: LabelRow[];
         plain?: LabelRow[];
         groups?: LabelGroupRow[];
       };
+      if (mine !== generation) return;
       const { labels: rows, groups: held } = answer;
       labels = rows || [];
       plain = answer.plain || [];
       groups = held || [];
       draw();
     } catch {
+      // A superseded credential's refusal isn't a fact about this server.
+      if (mine !== generation) return;
       el("labels-state").textContent = "Labels could not be read from this server.";
     }
   }
@@ -276,6 +302,26 @@ export function mountLabels(deps: LabelsDependencies): LabelsView {
         (held) => held.display === slug || held.spellings.includes(slug),
       );
       return group ? [...group.spellings] : [slug];
+    },
+    forget(): void {
+      generation += 1;
+      labels = [];
+      plain = [];
+      groups = [];
+      checked.clear();
+      // The dialog is blanked, not only hidden (`#3469` review): `closeDialog`
+      // keeps the group's name in its title and every spelling in the box,
+      // and an unsaved edit there can't be told from the server's copy it
+      // started as, so the edit goes with it.
+      closeDialog();
+      input("label-group-name").value = "";
+      (el("label-group-spellings") as HTMLTextAreaElement).value = "";
+      el("label-group-title").textContent = "";
+      el("label-group-state").textContent = "";
+      el("label-group-dissolve").hidden = true;
+      // Drawn empty whichever screen stands, which also puts Combine back to
+      // nothing checked; the reader's filter words and sort are untouched.
+      draw();
     },
   };
 }

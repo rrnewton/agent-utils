@@ -2,6 +2,9 @@
 // `#624 voice-page-modularity`, moved from the legacy script; plan step 14). Why the page reads the
 // stream by hand rather than with `EventSource` is told where the legacy script opens it.
 
+import { refusalCodeOf } from "../api/index.ts";
+import type { CredentialCapture, CredentialSession, RefusalKind } from "../api/index.ts";
+
 /** One SSE frame, as fields. */
 export interface EventFrame {
   id: string | null;
@@ -115,4 +118,29 @@ export function parseEventFrame(text: string): EventFrame {
     }
   }
   return frame;
+}
+
+/**
+ * A stream attach the server refused, taken by the credential session the REST
+ * client uses (`#3469` review). Both streams used to turn any non-OK status into
+ * a retryable error, so a reconnect that met the 401 and then lost the connection
+ * left the old rows standing as offline — the exact shape the central refusal was
+ * meant to close, arriving by the other transport. The body is read only here,
+ * where nothing was going to stream from it; a double without `text` names no
+ * code, and no code is no refusal of the credential.
+ */
+export async function streamRefusal(
+  response: { readonly status: number; text?(): Promise<string> },
+  credential: CredentialSession,
+  capture: CredentialCapture,
+): Promise<RefusalKind | null> {
+  let code: string | null = null;
+  if (typeof response.text === "function") {
+    try {
+      code = refusalCodeOf(await response.text());
+    } catch (_error) {
+      // A body that won't read names no code of the server's.
+    }
+  }
+  return credential.refuse(capture, response.status, code);
 }

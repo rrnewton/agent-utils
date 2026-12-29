@@ -169,6 +169,15 @@ export interface Folding {
   renderSummaries(): void;
   requestVisibleSummaries(limit?: number): void;
   setSummaryMode(on: boolean): void;
+  /**
+   * The credential is gone (`#3469` review): the summary cache forgets what
+   * the server said, and every line it drew goes with it — each row's summary
+   * and failure mark in every list, hidden ones included, both columns'
+   * standing notes, and the control's disabled reason. Summary mode, the
+   * folds and which messages the reader opened are theirs and stand, and
+   * nothing is asked again here.
+   */
+  forgetSummaries(): void;
   freshScrollPlace(): ScrollPlace;
   freshScrollTools(): ScrollToolsPass;
   setJumpNewest(wanted: boolean, view?: string, arrived?: number | null): void;
@@ -334,6 +343,11 @@ export function createFolding(deps: FoldingDependencies): Folding {
 
   /** Whether a summaries redraw is already asked for in the next frame. */
   let summariesDue = false;
+  // Which credential's summaries a scheduled redraw belongs to (`#3469` review):
+  // a frame asked for before the forget would otherwise draw the standing note
+  // and a "summarising…" line back over what the forget had just blanked, and
+  // its scroll-tools pass would measure a page still being cleared.
+  let summariesGeneration = 0;
 
   /**
    * `#1210 ui-stability-no-async-shift`. Answers land one fetch at a time, each asking for a
@@ -350,7 +364,9 @@ export function createFolding(deps: FoldingDependencies): Folding {
       return;
     }
     summariesDue = true;
+    const mine = summariesGeneration;
     const again = deps.inThisColumn(() => {
+      if (mine !== summariesGeneration) return;
       summariesDue = false;
       renderSummaries();
     });
@@ -397,6 +413,39 @@ export function createFolding(deps: FoldingDependencies): Folding {
     deps.eachColumn(renderSummaries);
     requestVisibleSummaries(recheck ? 1 : Infinity);
     if (!recheck) deps.inOtherColumn(requestVisibleSummaries);
+  }
+
+  function forgetSummaries(): void {
+    // Both generations first, this owner's and the cache's, so neither a
+    // redraw already scheduled nor a request already on the wire can draw
+    // or ask anything behind the clear.
+    summariesGeneration += 1;
+    summariesDue = false;
+    summaryRows.forget();
+    for (const entry of FOLD_LISTS.flatMap((id) => foldsOf(leftEl(id)))) {
+      entry.summaryState = undefined;
+      if (entry.said) entry.said.textContent = "";
+      if (entry.mark) entry.mark.textContent = SUMMARY_MARK;
+      if (entry.note) {
+        entry.li.setAttribute("data-summary-failed", "false");
+        entry.li.setAttribute("title", "");
+      }
+      // The fold itself is the reader's and stands; restating it is what
+      // puts the row's own opening lines back where a summary had covered
+      // them, and takes the summary's hue off with it.
+      setFolded(entry, isFolded(entry));
+    }
+    deps.eachColumn(() => {
+      const note = el("summary-note");
+      note.hidden = true;
+      note.textContent = "";
+      note.setAttribute("data-unavailable", "false");
+    });
+    // The control's disabled reason was the server's sentence, in a title a
+    // hidden button keeps; whether the button is offered at all is the next
+    // scroll-tools pass's, over rows a proved token drew.
+    (el("summarise") as HTMLButtonElement).disabled = false;
+    el("summarise").title = "";
   }
 
   function freshScrollPlace(): ScrollPlace {
@@ -944,7 +993,7 @@ export function createFolding(deps: FoldingDependencies): Folding {
   return {
     collapsedLines, summaryRows, expandedIds, jumpNewestWanted, inScrollback,
     foldsOf, setFolded, isFolded, foldable, applySummarizeCollapsed, storedSummarizeCollapsed,
-    summariesSettingLanded, renderSummaries, requestVisibleSummaries, setSummaryMode,
+    summariesSettingLanded, renderSummaries, requestVisibleSummaries, setSummaryMode, forgetSummaries,
     freshScrollPlace, freshScrollTools, setJumpNewest, renderJumpNewest, renderJumpUnread, jumpToUnread, visibleFolds,
     holdingScrollTools, renderScrollTools, setAllFolded, foldStepFromKeyboard,
   };

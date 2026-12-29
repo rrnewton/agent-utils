@@ -9,6 +9,8 @@ import { moduleForTests } from "../../../web/build.mjs";
 
 /** How the page keeps its channels current: reads, streams and their order (web/src/core/sync). */
 const SYNC = await moduleForTests("src/core/sync/index.ts");
+/** The credential session both streams share with the REST client (`#3469` review). */
+const API = await moduleForTests("src/core/api/index.ts");
 
 test("`#624 voice-page-modularity`: a Server-Sent Events stream read into frames, across chunk boundaries, from the module alone", async () => {
   const { parseEventFrame, readEventStream } = SYNC;
@@ -1139,4 +1141,117 @@ test("`#3469` review: a re-issue redraws an abandoned read's hold and doesn't mo
   page.asked = 19;
   reads.askedAgain(ranOut, now);
   assert.equal(pollHeld(), true, "a hold that ran out left the replacement unheld");
+});
+
+test("`#3469` review: both streams are credential transports — a 401 forgets, a scoped 403 stands down, and buffered frames die with the generation", async () => {
+  const { createChannelFollow, createWatchAll, LIVE_RETRY_MS } = SYNC;
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const refusal = (status, code) => ({ ok: false, status, body: null,
+    text: async () => JSON.stringify({ error: code, detail: "refused" }) });
+  const harness = (make) => {
+    const timers = [];
+    const opened = [];
+    const waiting = [];
+    const frames = [];
+    let forgets = 0;
+    let held = "old-token";
+    const credential = API.createCredentialSession(() => held, () => { forgets += 1; });
+    const common = {
+      clock: { setTimeout: (run, ms) => { timers.push({ run, ms }); return timers.length; },
+        clearTimeout: () => {} },
+      token: () => held,
+      delivery: () => "push",
+      credential,
+      open: (path, headers) => {
+        opened.push([path, { ...headers }]);
+        return new Promise((resolve, reject) => waiting.push({ resolve, reject }));
+      },
+      decoder: () => ({ decode: (bytes) => (bytes === undefined ? "" : String(bytes)) }),
+      frame: (frame) => { frames.push(frame); },
+      dropped: () => {},
+      guard: (run) => { run().catch(() => {}); },
+    };
+    return { stream: make(common), timers, opened, waiting, frames, credential,
+      forgets: () => forgets, replace: (token) => { held = token; },
+      fire() { for (const timer of timers.splice(0)) if (timer.ms === LIVE_RETRY_MS) timer.run(); } };
+  };
+  const bodyOf = (chunks) => {
+    const queue = [...chunks];
+    return { ok: true, status: 200, body: { getReader: () => ({
+      read: async () => (queue.length ? { done: false, value: queue.shift() } : { done: true }),
+    }) } };
+  };
+
+  for (const [name, make, start] of [
+    ["channel", (common) => createChannelFollow({ ...common, attached: () => {}, changed: () => {} }),
+      (stream) => stream.start("42")],
+    ["watch-all", (common) => createWatchAll({ ...common, abortable: () => null, unsupported: () => {} }),
+      (stream) => stream.start()],
+  ]) {
+    // A reconnect meeting the 401: the session forgets once and the stream
+    // doesn't retry behind it, where a dropped connection used to answer next.
+    const gone = harness(make);
+    start(gone.stream);
+    gone.waiting[0].resolve(refusal(401, "unauthenticated"));
+    await settle();
+    gone.fire();
+    await settle();
+    assert.equal(gone.forgets(), 1, `${name}: the 401 didn't end the credential`);
+    assert.equal(gone.opened.length, 1, `${name}: a refused stream retried`);
+
+    // The test credential outside its allowlist: nothing forgotten, nothing
+    // retried, and not remembered as a server without the stream — a later
+    // start under a proved credential asks afresh.
+    const scoped = harness(make);
+    start(scoped.stream);
+    scoped.waiting[0].resolve(refusal(403, "test_read_route_refused"));
+    await settle();
+    scoped.fire();
+    await settle();
+    assert.deepEqual([scoped.forgets(), scoped.opened.length], [0, 1], name);
+    start(scoped.stream);
+    assert.equal(scoped.opened.length, 2, `${name}: a scoped refusal stuck to the server`);
+
+    // Frames buffered behind a revocation, and an open the forget overtook.
+    const burst = harness(make);
+    start(burst.stream);
+    burst.waiting[0].resolve(bodyOf([
+      "id: 1\nevent: message\ndata: {}\n\nid: 2\nevent: message\ndata: {}\n\n"]));
+    // The generation ends as the first frame lands, as a REST 401 would end it.
+    const frames = burst.frames;
+    const push = frames.push.bind(frames);
+    frames.push = (frame) => { const count = push(frame); burst.credential.invalidate(); return count; };
+    await settle();
+    assert.equal(frames.length, 1, `${name}: a buffered frame landed after the credential went`);
+    burst.fire();
+    await settle();
+    assert.equal(burst.opened.length, 1, `${name}: the gone generation retried`);
+
+    const late = harness(make);
+    start(late.stream);
+    late.credential.invalidate();
+    late.replace("new-token");
+    late.waiting[0].resolve(refusal(401, "unauthenticated"));
+    await settle();
+    assert.equal(late.forgets(), 0, `${name}: an old token's 401 wiped the new token`);
+  }
+});
+
+test("`#3469` review: a lost credential ends the queued reads and the holds behind them", () => {
+  const { createChannelReads, createReadHolds } = SYNC;
+  const reads = createChannelReads();
+  const main = { id: "main" };
+  const side = { id: "side" };
+  const holder = { column: main, identity: "a", options: { reason: "poll" },
+    cancellation: { signal: { aborted: false }, abort() {} }, preempted: true,
+    stillCurrent: () => true };
+  assert.equal(reads.claim("a", holder), true);
+  reads.queue(side, { reason: "enter" });
+  reads.forgetQueued();
+  assert.equal(reads.release([main, side]), null,
+    "a read queued behind the refusal went out with the refused token");
+  const holds = createReadHolds({ now: () => 1000 });
+  holds.hold("view", "42", 1000);
+  holds.forget();
+  assert.equal(holds.channelWaits("42"), false);
 });

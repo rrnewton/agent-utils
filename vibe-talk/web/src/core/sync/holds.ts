@@ -43,6 +43,8 @@ export interface ReadHolds {
   liftChannel(channel: string): void;
   /** Whether a view of `channel` is held still; holds past their bound end as they are found. */
   channelWaits(channel: string): boolean;
+  /** The credential went (`#3469` review): no read of its holds the next one's poll. */
+  forget(): void;
 }
 
 /** No view held. */
@@ -82,6 +84,9 @@ export function createReadHolds(deps: ReadHoldsDependencies): ReadHolds {
         else waits = true;
       }
       return waits;
+    },
+    forget() {
+      readHolds.clear();
     },
   };
 }

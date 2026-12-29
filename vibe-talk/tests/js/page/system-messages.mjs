@@ -308,7 +308,7 @@ test("`#3469` review: a revoked token takes its rows with it, even when the togg
     "fixture: the held poll didn't go out flagged");
   await page.el("show-system-messages").setChecked(false);
   await page.settle();
-  release(json(401, { error: "unauthorized", detail: "the token is gone" }));
+  release(json(401, { error: "unauthenticated", detail: "the token is gone" }));
   await page.settle();
   await page.settle();
   await page.settle();
@@ -318,8 +318,8 @@ test("`#3469` review: a revoked token takes its rows with it, even when the togg
   assert.notEqual(page.el("channel-freshness").getAttribute("data-state"), "offline",
     "the reset's dropped connection called the cleared screen offline");
   assert.deepStrictEqual(page.timelineCalls.slice(before).map((path) =>
-    path.replace(/^.*reason=/, "")), ["poll&include_system=true", "reset"],
-    "the refused poll was asked again before the reset");
+    path.replace(/^.*reason=/, "")), ["poll&include_system=true"],
+    "the refused poll, or the reset queued behind it, went out with the refused token");
 });
 
 test("`#3469` review: a synced toggle reads an open Pinned filter again, and a closed one still waits", async () => {
@@ -2107,4 +2107,147 @@ test("`#3469 system-messages-page`: a step back the toggle overtook doesn't unlo
   await page.settle();
   await page.settle();
   assert.ok(shownIds(page).includes("9000"), "the replacement step's rows never landed");
+});
+
+// --- `#3469` review: the credential itself -----------------------------------------------------
+//
+// A cold review of the refusal fix found the status doing work only the code can do, a clear
+// that reached the channel alone, and transports that carried the token past both. The tests
+// below stage the page's half; the generation, the classification table and both stream loops
+// are held directly in ../core/api.test.mjs and ../core/sync.test.mjs.
+
+test("`#3469` review: a scoped 403 keeps the rows — Discuss under a read token, and the test credential's timeline", async () => {
+  const { page } = await systemPage(weeklyData(), new Map(), (p) => {
+    p.tokenScope = "read";
+    p.discussAvailable = true;
+    p.discussRefusal = [403, "forbidden"];
+  });
+  await page.settle();
+  const standing = shownIds(page);
+  assert.ok(standing.length > 0, "fixture: the read token read nothing");
+  await page.el("discuss-open").click();
+  await page.settle();
+  await page.settle();
+  assert.deepStrictEqual(shownIds(page), standing,
+    "opening Discuss with a read token wiped the channel it may read");
+  assert.ok(savedCache(page), "a scoped refusal dropped the device cache");
+
+  // The test credential's cache-only timeline is the sharper case: the route that
+  // credential exists to measure answered 403, and the page blanked it.
+  page.timeline = () => json(403, { error: "test_read_cache_only", detail: "cache only" });
+  await pollOnce(page);
+  assert.deepStrictEqual(shownIds(page), standing,
+    "a cache-only refusal blanked the timeline under test");
+  assert.ok(savedCache(page), "a cache-only refusal dropped the device cache");
+});
+
+test("`#3469` review: a stream reconnect meeting the 401 ends the session, where a dropped connection used to answer next", async () => {
+  const { page } = await shownPage();
+  await page.settle();
+  assert.ok(shownIds(page).length > 0, "fixture: nothing stands to lose");
+  const opens = page.streamOpens.length;
+  page.streamStatus = 401;
+  page.streamCode = "unauthenticated";
+  page.stream().drop();
+  await page.settle();
+  page.expireTimers(sourceConstant("LIVE_RETRY_MS"));
+  await page.settle();
+  await page.settle();
+  assert.equal(page.streamOpens.length, opens + 1, "fixture: the stream never reconnected");
+  assert.deepStrictEqual(shownIds(page), [], "the stream's 401 left the old rows standing");
+  assert.equal(savedCache(page), null);
+  // Nothing retries behind it, and the poll doesn't meet the same 401 either.
+  const calls = page.timelineCalls.length;
+  page.expireTimers(sourceConstant("LIVE_RETRY_MS"));
+  await pollOnce(page);
+  assert.equal(page.streamOpens.length, opens + 1, "a refused stream retried");
+  assert.equal(page.timelineCalls.length, calls, "the poll went out with the refused token");
+});
+
+test("`#3469` review: a revoked token takes the picker, the search, Discuss and the settings sync with the channel", async () => {
+  const data = weeklyData();
+  const { page } = await systemPage(data, new Map([[KEY, "1"]]), (p) => {
+    p.clientSettingsSupported = true;
+    p.discussAvailable = true;
+    p.messageCache = messageCacheStatus();
+    p.discussSummary = { text: "The runner was restarted by hand.",
+      textHtml: "<p>The runner was restarted by hand.</p>", createdMs: 1800000000000 };
+    p.threadPinRecords.set(WEEKLY, { pinned: true, updated_ms: p.clock() - 3600000 });
+  });
+  await page.settle();
+  await page.el("discuss-open").click();
+  await page.settle();
+  assert.ok(page.el("discuss-answer").children.length > 0, "fixture: Discuss holds no summary");
+  await openPicker(page);
+  await pickerPinnedToggle(page).click();
+  await page.settle();
+  assert.deepStrictEqual(pickerRowIds(page), [WEEKLY], "fixture: the pinned page isn't up");
+  const elsewhere = { ...message({ id: "990", content: "a kestrel definition from the server",
+    timestamp: "2026-08-03T09:00:00Z" }), channel_id: "2220000000000000002" };
+  page.serverSearch = async () => json(200, { hits: [elsewhere],
+    scopes: [{ channel: { ...CHANNEL, id: "2220000000000000002", label: "ops" },
+      state: "searched", examined: 12, searched_back_to_ms: 1, held_from_ms: 1,
+      top_level_only: true, whole: true, expanding: false, capped: 0, partial: 0,
+      withheld: 0, stale: 0 }],
+    upstream: "none", untrusted_content_notice: "third-party text" });
+  await search(page, "kestrel");
+  await page.settle();
+  page.expireTimers(sourceConstant("SERVER_SEARCH_DELAY_MS"));
+  await page.settle();
+  await page.el("search-all-channels").setChecked(true);
+  await page.settle();
+  page.expireTimers(sourceConstant("SERVER_SEARCH_DELAY_MS"));
+  await page.settle();
+  assert.ok(page.el("discord-log").children.some((li) => li.getAttribute("data-server-hit")),
+    "fixture: the server search holds no hit");
+
+  page.timeline = () => json(401, { error: "unauthenticated", detail: "the token is gone" });
+  await pollOnce(page);
+  await page.settle();
+  assert.deepStrictEqual(shownIds(page), [], "the channel stood");
+  assert.equal(page.el("discord-log").children.length, 0, "a search hit stood in the list");
+  assert.equal(page.el("discuss-answer").children.length, 0, "the summary stood in Discuss");
+  assert.equal(pickerPopup(page).hidden, true, "the picker stood open over nothing");
+  // Reopening Pinned used to draw the kept page first, beside a failure note
+  // about the token that had just been refused.
+  page.threadPinRecords.clear();
+  await openPicker(page);
+  await page.settle();
+  assert.deepStrictEqual(pickerRowIds(page), [], "the kept pinned page came back");
+
+  // Settings sync stood down with the rest: its passes ask nothing until a
+  // token is proved again, however many timers the page walks past.
+  const calls = page.clientSettingsCalls.length;
+  assert.ok(calls > 0, "fixture: settings sync never ran, so its silence proves nothing");
+  for (let pass = 0; pass < 4; pass += 1) {
+    page.expireTimers(SETTINGS_SYNC_MS);
+    await page.settle();
+  }
+  assert.equal(page.clientSettingsCalls.length, calls,
+    "settings sync kept asking with the refused token");
+});
+
+test("`#3469` review: a search answered after the revocation doesn't rebuild what the clear took", async () => {
+  const { page } = await systemPage(weeklyData(), new Map(), (p) => {
+    p.messageCache = messageCacheStatus();
+  });
+  await page.settle();
+  let release;
+  page.serverSearch = () => new Promise((resolve) => { release = resolve; });
+  await search(page, "kestrel");
+  await page.settle();
+  page.expireTimers(sourceConstant("SERVER_SEARCH_DELAY_MS"));
+  await page.settle();
+  assert.ok(release, "fixture: the search never went out");
+  page.timeline = () => json(401, { error: "unauthenticated", detail: "the token is gone" });
+  await pollOnce(page);
+  assert.deepStrictEqual(shownIds(page), []);
+  release(json(200, { hits: [{ ...message({ id: "990", content: "a kestrel definition" }),
+      channel_id: "2220000000000000002" }],
+    scopes: [], upstream: "none", untrusted_content_notice: "third-party text" }));
+  await page.settle();
+  await page.settle();
+  assert.equal(page.el("discord-log").children.length, 0,
+    "a late search answer put its hit back in the cleared list");
+  assert.equal(savedCache(page), null, "a late answer wrote the device cache again");
 });

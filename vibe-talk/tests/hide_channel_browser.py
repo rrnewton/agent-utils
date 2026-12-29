@@ -121,7 +121,7 @@ def handler_for(api: HideApi, web_root: Path) -> type:
             path = unquote(urlsplit(self.path).path)
             raw: object = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"null")
             if self.headers.get("Authorization") != f"Bearer {TOKEN}":
-                self.json(401, {"error": "unauthorized", "detail": "unknown token"})
+                self.json(401, {"error": "unauthenticated", "detail": "unknown token"})
             elif path == "/api/v1/client-settings" and isinstance(raw, dict):
                 self.json(200, api.apply(raw))
             else:
