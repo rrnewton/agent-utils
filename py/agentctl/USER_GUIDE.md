@@ -122,7 +122,7 @@ Differences from Herdr to know before relying on them:
   Harness detection reads the process tree under the pane's shell, so a
   harness started through a wrapper script still reports its kind.
 - agentctl launches the harness executable itself. It resolves Codex,
-  Claude, and Muse from fixed install locations, or from
+  Claude, and Muse from an override, then `PATH`, then fixed install locations, or from
   `AGENTCTL_CODEX_BIN`, `AGENTCTL_CLAUDE_BIN`, or `AGENTCTL_MUSE_BIN`
   when those absolute paths are set.
 - The process proofs behind send, adopt, stop, and revive read `/proc`

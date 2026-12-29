@@ -89,6 +89,7 @@ NAMESPACE_ALLOWANCES: dict[str, str] = {
                                              "unavailable",
     "py/wrkslots/tests/test_handoff_write_rust.py": "skips: unprivileged mount namespaces are "
                                                     "unavailable",
+    "scripts/suite10_drills.py": "skips the PID-namespace and masked-/proc drills when the unshare probe fails",
 }
 #: Files that carry one of the inventory's spellings without a test creating a namespace there:
 #: production code that creates one when asked, and test files that assert, build or describe the
