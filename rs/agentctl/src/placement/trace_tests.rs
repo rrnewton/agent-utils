@@ -3983,7 +3983,7 @@ fn a_second_cache_the_request_states_is_a_lane_root_the_manifest_lists_and_the_d
         .establish_with(|request| {
             request
                 .extra_paths
-                .push((Category::Cache, "/lane/inc-1/cache2".to_owned()))
+                .push((Category::Cache, "/lane/inc-1/cache2".to_owned(), GIB / 8))
         })
         .expect("establishes");
     lab.lane_works();
@@ -4185,4 +4185,52 @@ fn a_continuation_needs_monotonic_time_left_whatever_the_wall_chain_says() {
         Some(ClosedAs::Spent),
         "W2w closed the window"
     );
+}
+
+#[test]
+fn a_second_cache_is_its_own_allocation_at_census_with_its_own_face_and_reading() {
+    let mut lab = Lab::new();
+    let _ = lab
+        .establish_with(|request| {
+            request
+                .extra_paths
+                .push((Category::Cache, "/lane/inc-1/cache2".to_owned(), GIB / 8))
+        })
+        .expect("establishes");
+    lab.lane_works();
+    lab.p
+        .backend
+        .lane_writes("/lane/inc-1/cache/first.bin", 1000)
+        .unwrap();
+    lab.p
+        .backend
+        .lane_writes("/lane/inc-1/cache2/second.bin", 4096)
+        .unwrap();
+    lab.advance(lab.policy().poll_interval);
+    let row = lab.p.census_pass(INC).expect("row");
+    let caches: Vec<_> = row
+        .allocations
+        .iter()
+        .filter(|a| a.category == Category::Cache)
+        .collect();
+    assert_eq!(caches.len(), 2, "two caches, not one overwritten by the other");
+    let first = caches
+        .iter()
+        .find(|a| a.path.as_deref() == Some("/lane/inc-1/cache"))
+        .expect("the default cache");
+    let second = caches
+        .iter()
+        .find(|a| a.path.as_deref() == Some("/lane/inc-1/cache2"))
+        .expect("the second cache");
+    assert_eq!(second.face_bytes, GIB / 8, "it was asked for, and charged");
+    assert_ne!(first.face_bytes, second.face_bytes);
+    assert_eq!(
+        first.last_known_referenced,
+        Some(lab.host().measure("/lane/inc-1/cache").unwrap())
+    );
+    assert_eq!(
+        second.last_known_referenced,
+        Some(lab.host().measure("/lane/inc-1/cache2").unwrap())
+    );
+    assert!(second.last_known_referenced > first.last_known_referenced);
 }

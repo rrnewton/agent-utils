@@ -611,7 +611,7 @@ fn a_request_states_its_own_geometry_and_eden_is_a_lane_root() {
             "a second slot",
             Box::new(|r| {
                 r.extra_paths
-                    .push((Category::Slot, "/work/second".to_owned()))
+                    .push((Category::Slot, "/work/second".to_owned(), GIB))
             }),
         ),
         (

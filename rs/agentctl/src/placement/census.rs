@@ -853,11 +853,14 @@ impl Row {
         };
         for reading in report.allocations {
             let kept = reading.referenced.bytes().or(reading.last_known_referenced);
-            if let Some(slot) = self
-                .allocations
-                .iter_mut()
-                .find(|allocation| allocation.category == reading.category)
-            {
+            // An allocation is told by its path, which is how the node names it; only one that
+            // has no path yet is told by its category, and a second cache is not the first.
+            if let Some(slot) = self.allocations.iter_mut().find(|allocation| {
+                match (&allocation.path, &reading.path) {
+                    (Some(mine), Some(theirs)) => mine == theirs,
+                    (None, _) | (_, None) => allocation.category == reading.category,
+                }
+            }) {
                 let face = slot.face_bytes;
                 let last = kept.or(slot.last_known_referenced);
                 *slot = Allocation {

@@ -332,7 +332,12 @@ fn plan_paths(request: &PlacementRequest, policy: &PlacementPolicy) -> Vec<(Cate
             None => paths.push((*category, path.clone())),
         }
     }
-    paths.extend(request.extra_paths.iter().cloned());
+    paths.extend(
+        request
+            .extra_paths
+            .iter()
+            .map(|(category, path, _)| (*category, path.clone())),
+    );
     paths
 }
 
@@ -502,6 +507,10 @@ impl<B: Backend> Placement<B> {
         ];
         if request.eden_bytes > 0 {
             requested.push((Category::Eden, request.eden_bytes));
+        }
+        // What the request states beside the planned layout is asked for, and so charged, too.
+        for (category, _, bytes) in &request.extra_paths {
+            requested.push((*category, *bytes));
         }
         let mut row = Row::intent(
             &request.incarnation,
