@@ -2010,6 +2010,18 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     return true;
   }
 
+  /**
+   * `#3505`: keep a capture held where the move that took it didn't land
+   * where it was going — a layout change the reader walked away from
+   * while its thread was still landing, say. The stop that captured it
+   * erased the kept place, as a carry's stop does, so without this the
+   * capture would be the only copy and dropping it would lose the read.
+   */
+  function shelveReaderCarry(snapshot: ReaderSnapshot): void {
+    saveReaderPlace(true, { ...snapshot, paused: true });
+    readerRestoreDone = false;
+  }
+
   /** `#3505`: no read stands to reopen with — the reader stopped it, or heard it to its end. */
   function clearReaderPlace(): void {
     readerPlaceWritten = "";
@@ -6294,6 +6306,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   tryRestoreReader,
   readerRowsLanded,
   shelveReader,
+  shelveReaderCarry,
   saveReaderPlace,
   readOnDevice,
   readAloudAudioContext,

@@ -3,7 +3,7 @@ steps:
     job: unit
     desc: the Rust suites, and the contract's page suite through its harness
     labels: [validation-vibe-talk, validation-vibe-talk-page]
-    cmd: cd vibe-talk && ../scripts/with-node22 python3 ../scripts/case_timings.py run-cargo -- cargo test --release --locked --no-fail-fast -- --skip the_voice_page_suite_passes --exact
+    cmd: cd vibe-talk && ../scripts/with-node22 python3 ../scripts/case_timings.py run-cargo -- cargo test --release --locked --target-dir target --no-fail-fast -- --skip the_voice_page_suite_passes --exact
     jobs_flag: ""
     jobs_env: CARGO_BUILD_JOBS
     deps: [build.tests, setup.contract-tools]

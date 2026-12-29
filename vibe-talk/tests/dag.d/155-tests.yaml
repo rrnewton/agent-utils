@@ -3,7 +3,7 @@ steps:
     job: tests
     desc: the release test binaries the Rust and page suites run
     labels: [validation-vibe-talk, validation-vibe-talk-page]
-    cmd: cd vibe-talk && ../scripts/with-node22 cargo test --release --locked --no-run
+    cmd: cd vibe-talk && ../scripts/with-node22 cargo test --release --locked --target-dir target --no-run
     jobs_flag: ""
     jobs_env: CARGO_BUILD_JOBS
     deps: [build.release]

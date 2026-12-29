@@ -49,7 +49,7 @@ dag-check:
 
 
 check:
-	cargo clippy --all-targets --locked -- -D warnings
+	cargo clippy --all-targets --locked --target-dir target -- -D warnings
 
 # These are deployed operator tools, not incidental repository helpers. Keep their strict typing
 # in this tool's own gate so changing one does not need the unrelated root workspaces merely to
@@ -87,7 +87,7 @@ typecheck:
 # not only the Rust half. Those suites FAIL rather than skip when node is missing, which is what
 # stops a page regression from passing silently on a machine without a node toolchain.
 test:
-	cargo test --locked
+	cargo test --locked --target-dir target
 
 # The page suites on their own, for the edit-run loop. Seconds rather than a full cargo test.
 #
@@ -261,7 +261,7 @@ whole-threads-browser:
 # `#1864 vibe-talk-whole-threads-no-duplicate-hits` against the real server binary
 # (--fake-discord upstream, loopback model stub): a server hit already on screen is
 # not drawn again, with the Whole-threads toggle off and on, phone and desk, light
-# and dark. Needs `cargo build --release` first.
+# and dark. Needs `cargo build --release --target-dir target` first, since the walk runs that path and a slot box exports another cache root.
 whole-threads-server-browser:
 	python3 tests/whole_threads_server_browser.py $(if $(SCREENSHOTS),--screenshots $(SCREENSHOTS))
 
@@ -318,7 +318,7 @@ whole-threads-server-browser:
 # in-process stand-in. The page is compiled into the binary, so it builds that first.
 live-relay-check:
 	@test -n "$(BRIDGE)" || { echo "BRIDGE=ws://... (or wss://..., or fake) is required" >&2; exit 2; }
-	cargo build --release --locked
+	cargo build --release --locked --target-dir target
 	python3 scripts/live-relay-check.py --bridge "$(BRIDGE)" $(LIVE_RELAY_ARGS)
 
 # The LAUNCHER -- run.sh, the script the owner types -- as opposed to the image it starts, which

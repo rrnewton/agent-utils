@@ -59,10 +59,10 @@ export interface HeldViewContext {
 
 
 /** `#3505 reader-exact-resume`: a carried read whole, heard time and sentence included. */
-interface ReaderCarry {
+export interface ReaderCarry {
   id: string; parts: string[]; part: number; block: number | null; chunk: number | null;
   paused: boolean; heardMs?: number; heardDone?: boolean; sentence?: number | null;
-  channel?: string; voice?: string; pace?: number | null;
+  channel?: string; voice?: string; selectedVoice?: string; digest?: string | null; pace?: number | null;
 }
 
 /** What the channel views are handed by the page. */

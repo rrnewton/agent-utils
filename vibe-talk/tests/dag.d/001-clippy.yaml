@@ -3,7 +3,7 @@ steps:
     job: clippy
     desc: clippy over every target, warnings denied
     labels: [validation-vibe-talk]
-    cmd: cd vibe-talk && ../scripts/with-node22 cargo clippy --all-targets --locked -- -D warnings
+    cmd: cd vibe-talk && ../scripts/with-node22 cargo clippy --all-targets --locked --target-dir target -- -D warnings
     jobs_flag: ""
     jobs_env: CARGO_BUILD_JOBS
     deps: [setup.contract-tools]

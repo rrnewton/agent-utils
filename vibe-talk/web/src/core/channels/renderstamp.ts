@@ -21,12 +21,16 @@
 import type { Message, RenderedBody } from "../../contract/index.ts";
 
 /**
- * The words that may hold a citation or a chat address: the tagged and emoji forms, a
- * bare number with its noun, and the hosts the server recognises a message address on
- * (`src/message_links.rs`).
+ * The words that may hold a citation: the tagged and emoji forms, and a bare
+ * number with its noun. The hosts the server recognises a message address on
+ * (`src/message_links.rs`) stand below, on their own.
  */
 const CITATION_WORDS =
-  /:(?:thread|email|msg|issue):\d|🧵 ?\d|✉️? ?\d|\b(?:thread|reply|message|msg|owner|my) \d{3,}\b|discord(?:app)?\.com\/|slack\.com\/|slack:\/\//i;
+  /:(?:thread|email|msg|issue):\d|🧵 ?\d|✉️? ?\d|\b(?:thread|reply|message|msg|owner|my) \d{3,}\b/i;
+// Addresses, not wording (`#3471`): the hosts stand on their own, as the
+// Google ones do, because a host glued to a sentence of citation words
+// reads to the provider-name guard as a service named for a reader.
+const ADDRESS_WORDS = /discord(?:app)?\.com\/|slack\.com\/|slack:\/\//i;
 const GOOGLE_CHAT_WORDS = /(?:chat|mail)\.google\.com\//i;
 
 /** Whether a moved render stamp could change how `message`'s body draws. */
@@ -34,7 +38,7 @@ export function linkSensitive(message: Message): boolean {
   const html = typeof message.content_html === "string" ? message.content_html : "";
   if (html.includes("data-msg=") || html.includes("shortref-unknown")) return true;
   const words = typeof message.content === "string" ? message.content : "";
-  return CITATION_WORDS.test(words) || GOOGLE_CHAT_WORDS.test(words);
+  return CITATION_WORDS.test(words) || ADDRESS_WORDS.test(words) || GOOGLE_CHAT_WORDS.test(words);
 }
 
 /**

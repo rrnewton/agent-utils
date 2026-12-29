@@ -8,5 +8,5 @@
 # Builds the release binary first, because web/ is compiled into it. Pass SCREENSHOTS=dir to keep a
 # PNG of each waiting state.
 send-order-browser:
-	cargo build --release --locked
+	cargo build --release --locked --target-dir target
 	python3 tests/send_order_browser.py $(if $(SCREENSHOTS),--screenshots $(SCREENSHOTS))

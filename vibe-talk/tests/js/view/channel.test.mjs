@@ -7468,3 +7468,128 @@ test("`#3214 vt-drafts-trash`: the trashcan deletes that draft from its store an
     assert.equal(list.isOpen(), true);
   } finally { globalThis.document = prior; }
 });
+
+test("`#1838`/`#3505`: two columns carry a thread's read to the right, and a reader who moves on during the landing keeps the page", async () => {
+  const { createTwoColumns } = CHANNEL_VIEW;
+  const carry = { id: "206", parts: ["206"], part: 0, block: 2, chunk: 1, paused: false, heardMs: 740, sentence: 3 };
+  const make = () => {
+    const state = {
+      columns: false, screen: "main", view: "discord", channel: "C1",
+      selection: { view: "thread", threadId: "t1", thread: { id: "t1" }, origin: null },
+      mode: true, busy: false, snapshot: carry, log: [], land: null, owner: null,
+    };
+    const shown = {
+      columns: () => state.columns, threadList: () => false, layout: () => "one",
+      noteFit: () => false, takeListCards: () => null, takeLeftColumn: () => null,
+      sideUp: () => state.columns, setColumns: (on) => { state.columns = on; },
+      setThreadList() {}, askOneColumn() {}, takeOneColumn: () => null,
+      whileRestoring() {}, holdListCards() {}, holdLeftColumn() {}, holdListPlace() {},
+    };
+    const choice = {
+      chosen: () => "two", beforeColumns: () => "one", choose() {},
+      noteListBefore() {}, listBefore: () => null, restoreBeforeColumns() {},
+    };
+    state.owner = createTwoColumns({
+      el: () => ({}), leftEl: () => ({}),
+      layoutChoice: choice, layoutShown: shown,
+      mainColumn: () => ({ name: "main" }), sideColumn: () => ({ name: "side", mode: "thread" }),
+      activeColumn: () => ({ name: "main" }), columnSide: () => false,
+      useColumn: () => {}, inColumn: (_c, act) => act(),
+      screen: () => state.screen, view: () => state.view, transcriptsOpen: () => false,
+      columnsFitNow: () => true, threading: () => true,
+      selectedChannelId: () => state.channel, selection: () => state.selection,
+      channelCanon: () => ({ channel: "C1", scope: null, threads: [] }),
+      settleFocus: () => {}, setStatus: () => {}, noteDeepLinkReaderMove: () => {},
+      guardQuietly: (fn) => () => Promise.resolve(fn()).catch(() => {}),
+      renderThreadSelect: () => {}, scheduleColumnLinks: () => {}, scheduleBackSync: () => {},
+      cardAnchor: () => null, renderSideCards: () => {},
+      readerPlace: () => ({ pinned: true, seen: [] }), keepReaderPlace: () => true,
+      // A view switch with nothing to carry, as both of them are here.
+      changeChannelView: (view) => { state.log.push(`view:${view}`); state.mode = false; state.selection.view = view; },
+      viewOnScreen: () => null, rememberView: () => {}, settleUiState: () => {}, saveUiState: () => {},
+      configApplied: () => true, hydrateChannelScope: () => {}, restoreChannelComposer: () => {},
+      selectSideThread: (id, summary) => {
+        state.owner.sideThreads.set("C1", { id, summary });
+        state.mode = false;
+        return new Promise((resolve) => { state.land = resolve; });
+      },
+      readerSnapshot: () => state.snapshot,
+      resumeReader: (snapshot) => { state.log.push(["resume", snapshot]); return true; },
+      stopReading: () => { state.log.push("stop"); state.snapshot = null; },
+      shelveReaderCarry: (snapshot) => state.log.push(["shelve", snapshot]),
+      setReadingMode: (on) => { state.mode = on; },
+      readingMode: () => state.mode, readerBusy: () => state.busy,
+      showSideList: () => {}, renderSearchInAll: () => {}, refreshSearchCount: () => {},
+      closeReply: () => {}, replyState: () => ({ docked: false, target: null, pending: null, focusTaken: false }),
+      nodeWithin: () => false, focusLost: () => false,
+      endSearchWalk: () => {}, endRepliesWalk: () => {},
+      dropReplyArrowTap: () => {}, putRepliesBack: () => {},
+      rememberChannelDraft: () => {}, rememberChannelContext: () => {},
+      reopenPendingReply: () => true, holdingPendingReply: (act) => act(),
+      renderMainToggle: () => {}, renderOrderToggle: () => {},
+      placeMainCard: () => {}, renderUnpackToggle: () => {}, renderRepliesSearch: () => {},
+      noteLinkedSelection: () => {}, closeOverscroll: () => {}, renderSideFreshness: () => {},
+      setTextIfChanged: () => {}, nameSideRegion: () => {},
+      paintThreadCard: () => {}, replyTally: () => null,
+      knownThreadChoice: () => null, openThreadChoice: () => null,
+      threadName: () => "thread", threadStillKnown: () => false,
+      defaultChannelView: () => "main",
+      openingChannelView: () => ({ view: "main", thread: null, summary: null, origin: null }),
+      followIfPinned: () => {}, scrollToNewest: () => {},
+      pinsView: () => ({ only: false }), leaveThreadList: () => {},
+      catchUpHeldView: () => false, readFilterKeeps: () => () => true,
+      settleAfterRead: () => {}, timelineRows: () => ({ messages: [] }),
+      hiddenEmpty: () => false, hidingRead: () => false,
+      channelReadPosition: () => ({}), syncUnreadReplies: () => {},
+      placeCardAnchor: () => true, cardsPlacedUnderLists: () => {},
+      sameCardPlace: () => false, liveFollowersMain: () => false,
+      transcriptPlacePostCard: () => {}, transcriptCardShown: () => false,
+      reopenedViewsIncludes: () => false, channelOnScreen: () => true,
+    });
+    return state;
+  };
+  const settle = async (state) => { state.land(); await Promise.resolve(); await Promise.resolve(); };
+
+  // The thread lands where it was going: the exact capture comes back,
+  // and reading mode stood through the landing rather than after it.
+  let state = make();
+  state.owner.enterColumns("one", null);
+  assert.equal(state.mode, true, "reading mode went off for the landing");
+  assert.deepStrictEqual(state.log, ["stop", "view:main"]);
+  await settle(state);
+  assert.deepStrictEqual(state.log.at(-1), ["resume", carry]);
+
+  // Voice, Documents, another screen, leaving the mode, another channel
+  // or thread, and leaving columns each shelve it held instead — two
+  // columns stay up behind the first three, so the layout alone can't say.
+  for (const move of [
+    (s) => { s.view = "voice"; }, (s) => { s.view = "docs"; },
+    (s) => { s.screen = "settings"; }, (s) => { s.mode = false; },
+    (s) => { s.channel = "C2"; }, (s) => { s.columns = false; },
+    (s) => { s.owner.sideThreads.set("C1", { id: "t2", summary: null }); },
+  ]) {
+    state = make();
+    state.owner.enterColumns("one", null);
+    move(state);
+    await settle(state);
+    assert.deepStrictEqual(state.log.at(-1), ["shelve", carry],
+      `the capture wasn't shelved held: ${JSON.stringify(state.log)}`);
+  }
+
+  // A read of the reader's own standing — a document's, which has no
+  // snapshot — drops the capture rather than killing that read or
+  // shelving over its one kept place.
+  state = make();
+  state.owner.enterColumns("one", null);
+  state.busy = true;
+  await settle(state);
+  assert.deepStrictEqual(state.log, ["stop", "view:main"]);
+
+  // A read in Main keeps the view switch's own rules: no capture at all.
+  state = make();
+  state.selection = { view: "main", threadId: null, thread: null, origin: null };
+  state.owner.sideThreads.set("C1", { id: "t1", summary: null });
+  state.owner.enterColumns("one", null);
+  await settle(state);
+  assert.deepStrictEqual(state.log, []);
+});

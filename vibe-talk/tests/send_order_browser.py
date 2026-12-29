@@ -11,8 +11,11 @@ speaks the Discord-compatible bridge API on loopback:
   a few seconds -> B is sent, and waits behind A, saying so; the bridge never sees it -> A goes again
   under the same nonce and lands -> B lands after it.
 
-  C is sent and the bridge keeps failing it -> D is sent and waits -> a real reload -> C is left to
-  the reader, nothing is sent on its own, and D still waits behind C -> Retry on C -> C lands, then D.
+  C is sent and the bridge keeps failing it -> D is sent and waits -> a real reload -> C comes back
+  unconfirmed with nothing armed (`#3507 uncertain-send-blocks-later`), nothing is sent on its own,
+  and D reads as not sent with a Retry of its own rather than waiting behind a message that may
+  already have posted -> Retry on D lands D while C stands -> Retry on C lands it after D, under
+  the key its first attempt carried.
 
   E keeps failing -> F waits behind it -> Dismiss on E -> F lands, and E never does.
 
@@ -25,7 +28,7 @@ speaks the Discord-compatible bridge API on loopback:
 
 The bridge records every post in the order it arrived, so "A then B" is what reached the chat
 service, not what the page drew. It needs the release binary, which has web/ compiled into it:
-`cargo build --release` first (the `send-order-browser` make target does). Pass --server-bin to use
+`cargo build --release --target-dir target` first (the `send-order-browser` make target does). Pass --server-bin to use
 another build, --port P to put the server on P and the bridge on P+1 (default: free ports), and
 --screenshots DIR to keep a PNG of each waiting state. Pass --benchmark to also enforce the one
 timing reading (the drawn countdown began at 3 s); gating never does — the 3 s wait counts from
@@ -463,30 +466,49 @@ def main() -> int:
                 check(0 <= listed.find("A is the first") < listed.find("B is what I wrote"),
                       f"the channel does not show A before B: {listed!r}")
 
-                # 2. C keeps failing; D waits; a real reload keeps D waiting, and sends nothing.
+                # 2. C keeps failing; D waits behind its armed retry; a real reload
+                # sends nothing, and D no longer waits behind C (`#3507`): C's hold
+                # isn't saved, so it comes back unconfirmed with nothing armed, the
+                # one state that doesn't block, and D reads as not sent with a Retry
+                # of its own. This walk kept the old reading until the gate's stale
+                # binary stopped hiding it, so it now proves the new one against the
+                # real server as well as the fixture.
                 bridge.failing.add("C")
                 send(page, "C is stuck for now")
                 until(page, "C did not fail", lambda: [state for state, _ in rows(page)] == ["retrying"])
+                c_key = [key for word, key, _ in bridge.tried() if word == "C"][0]
                 send(page, "D comes after C")
                 until(page, "D was not shown waiting behind C",
                       lambda: [state for state, _ in rows(page)] == ["retrying", "queued"])
                 page.reload(wait_until="load")
                 page.wait_for_selector("#channel-compose-text", state="visible", timeout=10_000)
-                until(page, "the reload did not restore C and D in order",
-                      lambda: [state for state, _ in rows(page)] == ["unconfirmed", "queued"])
-                held = rows(page)[1][1]
-                check("“C is stuck for now” goes first, and its delivery is unconfirmed." in held,
-                      f"after the reload D does not say what it waits behind: {held!r}")
+                until(page, "the reload did not restore C unconfirmed and D on its own terms",
+                      lambda: [state for state, _ in rows(page)] == ["unconfirmed", "failed"])
+                uncertain, held = rows(page)[0][1], rows(page)[1][1]
+                check("Messages you send after it still go out." in uncertain,
+                      f"after the reload C still reads as one to clear first: {uncertain!r}")
+                check("Not sent. This page closed before this message was sent." in held,
+                      f"after the reload D does not read as not sent: {held!r}")
+                controls = page.evaluate(
+                    "() => [...document.querySelectorAll('#outgoing-log li.outgoing-message')[1]"
+                    ".querySelectorAll('button')].map((button) => button.textContent)")
+                check(controls == ["Retry", "Edit", "Dismiss"],
+                      f"D cannot be sent or taken back on its own terms: {controls!r}")
                 tries = len(bridge.tried())
                 page.wait_for_timeout(4000)
                 check(len(bridge.tried()) == tries, f"the reloaded page sent on its own: {bridge.tried()[tries:]}")
                 check("D" not in [word for word, _, _ in bridge.tried()], f"D reached the bridge: {bridge.tried()}")
-                shoot(page, "d-behind-c-after-reload")
+                shoot(page, "d-on-its-own-after-reload")
+                # One tap on D, not on the uncertain head, lands D while C stands.
+                page.click("#outgoing-log li.outgoing-message:nth-child(2) .outgoing-retry")
+                until(page, "D did not land on its own Retry", lambda: bridge.landed() == ["A", "B", "D"])
+                until(page, "C did not stay standing for the reader",
+                      lambda: [state for state, _ in rows(page)] == ["unconfirmed"])
                 bridge.failing.discard("C")
                 page.click("#outgoing-log li.outgoing-message:first-child .outgoing-retry")
-                until(page, "C and D did not land after Retry", lambda: bridge.landed() == ["A", "B", "C", "D"])
-                landed_words = [word for word, _, status in bridge.tried() if status == 200]
-                check(landed_words[-2:] == ["C", "D"], f"D landed before C: {bridge.tried()}")
+                until(page, "C did not land after its own Retry", lambda: bridge.landed() == ["A", "B", "D", "C"])
+                check([key for word, key, status in bridge.tried() if word == "C" and status == 200] == [c_key],
+                      f"C's retry after the reload went under another key: {bridge.tried()}")
                 until(page, "the outbox did not empty after the reload", lambda: rows(page) == [])
 
                 # 3. E keeps failing; F waits behind it; Dismiss on E lets F go.
@@ -533,8 +555,9 @@ def main() -> int:
                 context.close()
         print(f"{version} at 412x915 against the real server and a mock Google Chat bridge: A failed at"
               " once and said when it would go again, B waited behind it and the bridge never saw it, A went again under the"
-              " same nonce and landed, then B; C kept failing, D waited behind it across a real reload that"
-              " sent nothing, and Retry on C landed C, then D; Dismiss on a failing E let F go; G, H and I"
+              " same nonce and landed, then B; C kept failing, a real reload sent nothing and left D a"
+              " Retry of its own, D landed while C stood unconfirmed and C then landed after it under its"
+              " first key; Dismiss on a failing E let F go; G, H and I"
               " reached a slow bridge one at a time, in order; and Q did not reach the bridge until P, whose"
               " caller hung up mid-post, had landed")
         return 0

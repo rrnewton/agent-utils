@@ -209,6 +209,38 @@ def test_only_the_release_build_step_builds_the_release_binary() -> None:
     assert builders == ["vibe-talk.build.release"], builders
     documents = config.by_tag()["vibe-talk.check.documents-browser"]
     assert "vibe-talk.build.release" in documents.deps
+    # The walks run `vibe-talk/target/release/vibe-talk` by that path, while
+    # a slot box exports CARGO_TARGET_DIR for its own cache root (#2946).
+    # An unpinned build step therefore builds today's binary somewhere
+    # else and leaves the walks an earlier checkout's, which is how a gate
+    # photographed a page without the toggle it was gating and waited on
+    # a server with no render stamp. Every vibe-talk cargo step names the
+    # workspace's own target, the screenshot launcher included, so the
+    # binary built and the binary run can't be two different builds.
+    unpinned = [
+        step.tag for step in config.steps
+        if step.tag.startswith("vibe-talk.")
+        and re.search(r"\bcargo (?:build|test|clippy|check)\b", step.cmd)
+        and "--target-dir target" not in step.cmd
+    ]
+    assert unpinned == [], unpinned
+    launcher = (REPO_ROOT / "vibe-talk/scripts/run.sh").read_text(encoding="utf-8")
+    builds = [line for line in launcher.splitlines() if "cargo build --release" in line]
+    assert builds, "run.sh no longer builds the server it photographs"
+    assert '--target-dir "$VIBE_TALK_DIR/target"' in launcher
+    # The make targets that build or check vibe-talk outside the graph owe
+    # the same pin: they run `target/release` by path too, and clippy
+    # sharing another cache is how the two builds drift apart again.
+    makefiles = [REPO_ROOT / "vibe-talk/Makefile",
+                 *sorted((REPO_ROOT / "vibe-talk/tests/dag.d").glob("*.mk"))]
+    unpinned_make = [
+        f"{path.relative_to(REPO_ROOT)}: {line.strip()}"
+        for path in makefiles for line in path.read_text(encoding="utf-8").splitlines()
+        if line.startswith("\t")
+        and re.search(r"\bcargo (?:build|test|clippy|check)\b", line)
+        and "--target-dir target" not in line
+    ]
+    assert unpinned_make == [], unpinned_make
 
 
 def test_timing_browser_steps_hold_every_browser_slot() -> None:

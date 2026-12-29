@@ -17,12 +17,19 @@ function makeScope() {
     archived: new Set(["m2"]), freshAt: 0, token: "tok",
     canon: { channel: "c1", dismissed: new Set(["m1"]) },
     cache: null, belongs: true,
+    render: { stamp: "stamp-1", stale: new Set(["m1"]) },
   };
   const load = { generation: 0, freshAt: 0 };
   const done = { archived: state.archived };
   const listing = { newestId: "m9" };
   const older = { moreAbove: true, cursor: "cur" };
-  const rows = { messages: [{ id: "m1" }, { id: "m2" }], threads: [{ id: "t1" }] };
+  const rows = {
+    messages: [
+      { id: "m1", content: "see https://discord.com/channels/1/2/3", content_html: "<p>old</p>" },
+      { id: "m2", content: "plain", content_html: "<p>plain</p>" },
+    ],
+    threads: [{ id: "t1" }],
+  };
   const scope = CHANNEL.createChannelScope({
     providerFacts: { threading: () => state.threading, liveDelivery: () => "off", setThreading: () => {}, setBroadcast: () => {}, broadcastSupported: () => false },
     channelStore: { current: () => state.canon, open: () => { calls.push("openStore"); state.canon = { channel: "", dismissed: new Set() }; } },
@@ -46,6 +53,8 @@ function makeScope() {
     readModes: () => ({ hiding: () => state.hiding }),
     bookmarkToSave: () => "bm",
     listedMessages: () => rows.messages,
+    flatRender: (channel) => { calls.push(["flatRender", channel]); return state.render; },
+    noteFlatRender: (channel, stamp) => calls.push(["noteFlatRender", channel, stamp]),
     plainReach: () => ({ gapFrom: () => null, restore: () => {} }),
     loadCanon: () => calls.push("loadCanon"),
     inheritAllCover: () => calls.push("inheritAllCover"),
@@ -112,7 +121,20 @@ test("a page-mode scope is recorded with its dismissed rows and gap", () => {
   assert.equal(entry.mode, "page");
   assert.deepEqual(entry.dismissed, ["m2"]);
   assert.equal(entry.bookmark, "bm");
-  assert.deepEqual(calls, ["trim", "writeCache"]);
+  // `#3510`: the stamp rides beside the rows, and a row it left behind
+  // keeps its words alone, so a reload asks again instead of trusting
+  // HTML drawn under knowledge the server has moved past.
+  assert.equal(entry.renderStamp, "stamp-1");
+  assert.equal(entry.messages[0].content, "see https://discord.com/channels/1/2/3");
+  assert.equal("content_html" in entry.messages[0], false);
+  assert.equal(entry.messages[1].content_html, "<p>plain</p>");
+  assert.deepEqual(calls, [["flatRender", "c1"], "trim", "writeCache"]);
+
+  // Hydrating that entry hands its stamp back, which is what lets the
+  // next read tell a moved stamp from the one already saved.
+  assert.equal(scope.hydrateChannelScope(), true);
+  assert.ok(calls.some((c) => Array.isArray(c) && c[0] === "noteFlatRender" && c[1] === "c1" && c[2] === "stamp-1"),
+    `the saved stamp wasn't noted: ${JSON.stringify(calls)}`);
 });
 
 test("forgetting takes every row a credential read off the screen", () => {

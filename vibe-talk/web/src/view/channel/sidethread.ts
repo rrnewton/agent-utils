@@ -54,6 +54,8 @@ export interface SideThreadActsDependencies {
   selectionView(): string;
   selectionThreadId(): unknown;
   rowsMissDone(): boolean;
+  /** Drawn from the store where what it shows changed since, as a held view is. */
+  catchUpHeldView?(): boolean;
   renderCachedTimeline(): void;
   changeChannelView(view: string, thread: string, known: unknown): unknown;
   /** A waiting reply held through the selection (`#3359` review). Holds nest:
@@ -179,9 +181,12 @@ export function createSideThreadActs(deps: SideThreadActsDependencies): SideThre
       deps.renderSideMode();
       const opened = deps.inSideColumn(() => {
         if (was === "thread" && deps.selectionView() === "thread" && String(deps.selectionThreadId()) === thread) {
-          // Shown again as it was put away, two columns coming back to it: drawn again where a Done or an
+          // Shown again as it was put away, two columns coming back to it: caught up from the store
+          // first, as a held view is, since a reply that arrived while the reader was in one column
+          // isn't on these rows at all — and it may be the very reply they're reading, which the
+          // layout is carrying over to this column (`#3505`). Else drawn again where a Done or an
           // Undo made meanwhile in one column left its rows behind its copy. `#306 done-stale-across-views`.
-          if (deps.rowsMissDone()) deps.renderCachedTimeline();
+          if (!deps.catchUpHeldView?.() && deps.rowsMissDone()) deps.renderCachedTimeline();
           return undefined;
         }
         return deps.changeChannelView("thread", thread, known);

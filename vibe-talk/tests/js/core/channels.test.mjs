@@ -1376,3 +1376,26 @@ test("`#3418 hide-channel`: picker-hidden ids parse, bound and persist as one sy
   full.set("y", true);
   assert.equal(full.hidden("y"), true);
 });
+
+test("`#3510 discord-short-links`: a moved stamp asks again for every address and citation it could place", () => {
+  const { linkSensitive } = CHANNELS;
+  const sensitive = (content, content_html) => linkSensitive({ id: "1", content, content_html });
+  // The hosts stand apart from the citation words, so each one has to answer
+  // for itself here rather than riding the others.
+  for (const words of [
+    "https://discord.com/channels/1/2/3",
+    "https://discordapp.com/channels/1/2/3",
+    "https://example.slack.com/archives/C1/p1",
+    "slack://channel?team=T1&id=C1",
+    "https://chat.google.com/room/AAA",
+    "https://mail.google.com/mail/u/0/#chat/space/AAA",
+    ":thread:42",
+    "🧵 42",
+    "✉️942",
+    "message 942",
+  ]) assert.equal(sensitive(words), true, words);
+  assert.equal(sensitive("ordinary words", '<a data-msg="1">x</a>'), true);
+  assert.equal(sensitive("ordinary words", '<span class="shortref-unknown">x</span>'), true);
+  assert.equal(sensitive("the build is green and the queue is draining"), false);
+  assert.equal(sensitive("https://example.com/channels/1/2/3"), false);
+});

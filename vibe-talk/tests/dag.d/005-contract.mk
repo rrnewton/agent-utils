@@ -11,6 +11,6 @@
 # Both, and `typecheck`, need the generator's pinned tools: `npm ci --prefix contract` once.
 # Serving the page never does -- web/contract.js is plain checked-in JavaScript.
 contract:
-	VIBE_TALK_UPDATE_CONTRACT=1 cargo test --locked --test integration -- contract:: --skip the_browser_validators
+	VIBE_TALK_UPDATE_CONTRACT=1 cargo test --locked --target-dir target --test integration -- contract:: --skip the_browser_validators
 	node contract/generate.mjs
-	cargo test --locked --test integration contract::
+	cargo test --locked --target-dir target --test integration contract::

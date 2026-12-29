@@ -10,6 +10,8 @@
 // thread's move takes them. The columns, the store, the cards and everything the layout
 // walks are handed in; the words are the page's.
 
+import type { ReaderCarry } from "./channelviews.ts";
+
 /** What the layout last chose was chosen from, for Esc on the thread list (`ListBefore`). */
 export interface ListBefore {
   readonly layout: string;
@@ -133,7 +135,21 @@ export interface TwoColumnsDependencies {
   configApplied(): boolean;
   hydrateChannelScope(): void;
   restoreChannelComposer(): void;
-  selectSideThread(id: string, summary: unknown): void;
+  selectSideThread(id: string, summary: unknown): unknown;
+  /**
+   * `#1838`/`#3505`: the read in progress and taking it up again, for a
+   * thread that moves to the right column as two columns come up.
+   * Optional: a page or test without a reader carries nothing.
+   */
+  readerSnapshot?(): ReaderCarry | null;
+  resumeReader?(snapshot: ReaderCarry): boolean;
+  stopReading?(): void;
+  shelveReaderCarry?(snapshot: ReaderCarry): void;
+  setReadingMode?(on: boolean): void;
+  readingMode?(): boolean;
+  /** Any read standing or pending, a document's included: a snapshot
+   * can't say that, since it answers null for a document read. */
+  readerBusy?(): boolean;
   showSideList(): void;
   renderSearchInAll(): void;
   refreshSearchCount(): void;
@@ -1002,9 +1018,61 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
     const open = deps.selection().view === "thread" && deps.selection().threadId
       ? { id: String(deps.selection().threadId), summary: deps.selection().thread }
       : sideThreads.get(channel) || null;
+    // `#1838`/`#3505`: a read in the thread moving to the right is this
+    // layout's to carry, not the left column's. Main doesn't draw a
+    // thread reply, so the switch below judged the carry against Main
+    // alone, said the message wasn't in this view, and shelved it held
+    // a moment before the right column drew that very message — the
+    // reader then owed a Resume for a layout change they only asked to
+    // widen. Captured here and taken up once the side thread lands, it
+    // keeps playing (or stays held, where it was held) in the column
+    // that draws it. Only that thread: a remembered side thread, and a
+    // read in Main or All, keep the view switch's own rules.
+    const moving = deps.selection().view === "thread" && open !== null &&
+      String(deps.selection().threadId) === open.id
+      ? deps.readerSnapshot?.() ?? null : null;
+    if (moving !== null) deps.stopReading?.();
     leftColumnToMain(left ? left.place : null);
     deps.renderThreadSelect();
-    if (open) deps.guardQuietly(() => deps.selectSideThread(open.id, open.summary))();
+    if (open) {
+      let opened: unknown;
+      try {
+        opened = deps.guardQuietly(() => deps.selectSideThread(open.id, open.summary))();
+      } catch (error) {
+        // `guardQuietly` catches a rejected read, not a throw on the way
+        // to it, and the capture is the read's only copy by now.
+        if (moving !== null) deps.shelveReaderCarry?.(moving);
+        throw error;
+      }
+      if (moving !== null) {
+        // Both switches saw nothing to carry and turned reading mode off;
+        // this carry is the read going on, so the mode stands through the
+        // landing unless the reader leaves it there, as autoplay's thread
+        // advance holds it. Left off, a press of Read on a slow landing
+        // would start a fresh read of the first row, and a shelved capture
+        // would record a mode nobody chose.
+        deps.setReadingMode?.(true);
+        void Promise.resolve(opened).then(() => {
+          // A reader who moved on while the thread was landing owns the
+          // page now. Two columns stay up behind Voice and Documents, and
+          // a document read has no snapshot, so the screen, the view, the
+          // mode and any standing read all have to answer here as well as
+          // the layout, channel and thread — otherwise channel sound
+          // starts over a call, or kills a summary read docked beside it.
+          // A read of their own standing drops the capture rather than
+          // shelving it over that read's one kept place.
+          if (deps.readerBusy?.()) return;
+          if (!layoutShown.columns() || deps.screen() !== "main" || deps.view() !== "discord" ||
+              deps.readingMode?.() === false ||
+              String(deps.selectedChannelId()) !== channel ||
+              sideThreads.get(channel)?.id !== open.id) {
+            deps.shelveReaderCarry?.(moving);
+            return;
+          }
+          if (!deps.resumeReader?.(moving)) deps.setReadingMode?.(false);
+        });
+      }
+    }
     else if (from === "list") renderSideMode();
     else deps.showSideList();
     // `#262 search-load-older`. Not one column any more: Search All goes, even where the left column was

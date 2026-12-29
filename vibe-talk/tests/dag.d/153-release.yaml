@@ -3,7 +3,16 @@ steps:
     job: release
     desc: the release binary the server-shaped suites run against
     labels: [validation-vibe-talk, validation-vibe-talk-page]
-    cmd: cd vibe-talk && ../scripts/with-node22 cargo build --release --locked
+    # `--target-dir target`, here and in every vibe-talk cargo step: the
+    # suites below run `target/release/vibe-talk` by that path, while a
+    # slot box exports CARGO_TARGET_DIR for its own cache root (#2946).
+    # Unpinned, this step built today's binary into the slot's cache and
+    # the walks then ran whatever an earlier checkout had left in
+    # `target/release` — a gate photographed a page without the toggle
+    # it was gating, and a Discord walk waited on a server with no
+    # render stamp at all. The route is the workspace's own, so a routed
+    # checkout (#3472) still builds in the central cache.
+    cmd: cd vibe-talk && ../scripts/with-node22 cargo build --release --locked --target-dir target
     jobs_flag: ""
     jobs_env: CARGO_BUILD_JOBS
     deps: [setup.contract-tools]

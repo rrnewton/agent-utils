@@ -624,7 +624,7 @@ stale binary serves last build's markup. Install Rust, or build the binary yours
     note "the running vibe-talk, its config and its logs are not touched."
 
     if [ "$DRY_RUN" = 1 ]; then
-        note "(dry run) cargo build --release --manifest-path $VIBE_TALK_DIR/Cargo.toml"
+        note "(dry run) cargo build --release --manifest-path $VIBE_TALK_DIR/Cargo.toml --target-dir $VIBE_TALK_DIR/target"
         note "(dry run) $VIBE_TALK_DIR/target/release/vibe-talk-mock-elevenlabs --scenario no_tool_call --http-port 0 --ws-port 0 --ports-file <tmp>/mock-ports --bridge-base http://127.0.0.1:$SHOTS_PORT --bridge-token <write token>"
         note "(dry run) python3 $SCRIPT_DIR/model_stub.py --port 0 --port-file <tmp>/model-port"
         note "(dry run) $VIBE_TALK_DIR/target/release/vibe-talk --config $SHOTS_TMP/vibe-talk.toml --fake-discord"
@@ -637,7 +637,13 @@ stale binary serves last build's markup. Install Rust, or build the binary yours
     [ -f "$VIBE_TALK_DIR/contract/node_modules/esbuild/package.json" ] || die "--screenshots rebuilds the
 server, and its build needs the page build's pinned tools, which are not installed. Run
 npm ci --prefix $VIBE_TALK_DIR/contract and re-run."
+    # `--target-dir` beside the manifest, because the binary photographed
+    # below is read from there by path: a slot box exports
+    # CARGO_TARGET_DIR for its own cache root, and unpinned this build
+    # landed in that cache while the walk ran whatever an earlier
+    # checkout had left here.
     cargo build --release --manifest-path "$VIBE_TALK_DIR/Cargo.toml" \
+        --target-dir "$VIBE_TALK_DIR/target" \
         || die "the build failed, so there is no binary serving today's web/ to photograph."
     SHOTS_BIN="$VIBE_TALK_DIR/target/release/vibe-talk"
     [ -x "$SHOTS_BIN" ] || die "the build reported success but $SHOTS_BIN is not there."

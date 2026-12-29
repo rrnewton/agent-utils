@@ -170,7 +170,7 @@ export type { Placing, PlacingDependencies } from "./placing.ts";
 export type { ReplyCounts, ReplyCountsDependencies } from "./replycounts.ts";
 export type { DismissalOffer, DoneAct, DoneActDependencies, DoneLedger, DoneState } from "./doneact.ts";
 export type { LiveFollowSwitch, LiveState, LiveStateDependencies, LiveStorage } from "./livestate.ts";
-export type { ChannelViews, ChannelViewsDependencies, HeldViewContext, ReaderPlaceResult, ThreadRecordLike, ViewSelection } from "./channelviews.ts";
+export type { ChannelViews, ChannelViewsDependencies, HeldViewContext, ReaderCarry, ReaderPlaceResult, ThreadRecordLike, ViewSelection } from "./channelviews.ts";
 export type { FilterAnchor, FilterHold, FilterMark, FilterPane, FilterPlace, FilterPlaceDependencies, FilterState } from "./filterplace.ts";
 export type { CardParts, SideCard, SideCards, SideCardsDependencies, SideChoice, SideTally } from "./sidecards.ts";
 export type { LayoutChoiceLike, LayoutColumn, LayoutName, LayoutShownLike, LeftColumnPlace, ListBefore, OneColumnView, ReaderPlace, TwoColumns, TwoColumnsDependencies } from "./twocolumns.ts";
