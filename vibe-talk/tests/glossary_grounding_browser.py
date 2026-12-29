@@ -11,7 +11,12 @@ whose source moved, and a term redefined after its dependency arrived
 — because a fake API handing the page its own verdicts would let the
 page pass on a mark nobody serves. The server's own answers are
 checked first, press, term list and dated check together, so a page
-claim can't pass on a closure the server never computed.
+claim can't pass on a closure the server never computed. The dated
+cases are words-only, a learned term and a reviewed one alike:
+neither carries an explicit edge to the zephyr cache, since no
+reviewed or model-learned definition ever does, and an explicit edge
+in this fixture is exactly what once hid a server that called the
+January closure grounded.
 
 Then the page. Tapped terms draw the definition from the term list at
 once and fill the dated verdict in behind it: grounded where the terms
@@ -127,12 +132,15 @@ class Server:
         now = self.now
         (work / "model-key").write_text("glossary-grounding-stub-key\n")
         (work / "glossary.md").write_text(
-            "# Synthetic glossary\n\n- **gate**: the validation run a change passes\n")
+            "# Synthetic glossary\n\n- **gate**: the validation run a change passes\n"
+            "- **harbor light**: the lamp the zephyr cache switches on\n")
         glossary = work / "glossary"
         glossary.mkdir()
+        # No explicit edge. The words are the whole statement, as they
+        # are for a definition a model filed, so the dated check below
+        # proves discovery reads the all-time register.
         moonbase_first = event(
-            "moonbase", "the nightly sweep the zephyr cache feeds", now - 30 * DAY,
-            dependencies=["zephyr cache"])
+            "moonbase", "the nightly sweep the zephyr cache feeds", now - 30 * DAY)
         events = [
             event("beta sweep", "the nightly cleanup of old files", now - 40 * DAY),
             moonbase_first,
@@ -246,24 +254,45 @@ def check_server(server: Server) -> None:
           f"a moved source serves as known: {by_term['splice']}")
     check(grounding_of(by_term["moonbase"])["status"] == "grounded",
           f"the standing moonbase doesn't close: {by_term['moonbase']}")
+    check(grounding_of(by_term["harbor light"])["status"] == "grounded",
+          f"a reviewed term whose dependency arrived doesn't close: {by_term['harbor light']}")
     wide = grounding_of(by_term["wide lane"])
     check(wide["status"] == "unattempted" and wide["unattempted"] == 2
           and len(dependencies_of(wide)) == 12,
           f"a closure past the bound read as finished: {wide}")
 
     # The date changes the answer, which is why no verdict in the term
-    # list could have stood for every message in an interval.
-    def dated(days_ago: int) -> Json:
+    # list could have stood for every message in an interval. Both
+    # terms name the zephyr cache in words alone, so a server that
+    # discovered mentions in the dated definitions would call the
+    # older check grounded and these stills couldn't be produced.
+    def dated(term: str, days_ago: int) -> Json:
         at = server.now - days_ago * DAY
         return grounding_of(call(
             server.base, "GET",
-            f"/api/v1/channels/{CHANNEL}/glossary/grounding?term=moonbase&at_ms={at}",
+            f"/api/v1/channels/{CHANNEL}/glossary/grounding"
+            f"?term={term.replace(' ', '%20')}&at_ms={at}",
             READ_TOKEN))
 
-    check(dated(20)["status"] == "dangling",
-          "the zephyr cache held before anybody defined it")
-    check(dated(7)["status"] == "grounded",
+    def absent(held: Json, why: str) -> None:
+        rows = dependencies_of(held)
+        check(held["status"] == "dangling" and len(rows) == 1
+              and rows[0]["term"] == "zephyr cache"
+              and rows[0]["reason"] == "no_definition"
+              and rows[0]["origin"] is None and rows[0]["definition"] is None
+              and rows[0]["depth"] == 1,
+              f"{why}: {held}")
+
+    absent(dated("moonbase", 20),
+           "the zephyr cache held before anybody defined it")
+    check(dated("moonbase", 7)["status"] == "grounded",
           "the same meaning didn't hold once its dependency arrived")
+    # A reviewed term stands at every date, and its dependencies still
+    # move under it.
+    absent(dated("harbor light", 20),
+           "a reviewed definition naming a later term read as grounded")
+    check(dated("harbor light", 7)["status"] == "grounded",
+          "the same reviewed words didn't hold once the cache arrived")
     print("server: the press names the missing term with no model call, the term list "
           "refuses a moved source as known and counts a wide closure's remainder, "
           "and the dated check changes with the instant")
@@ -383,7 +412,7 @@ def check_states(page: Page, where: str, shots: Path | None, label: str) -> list
     check(str(held["state"]).startswith("Not grounded —"),
           f"{where}: a dangling definition wasn't called not grounded outright: {held['state']}")
     check(any(row["chip"] == "Dangling" and "wave three" in str(row["words"])
-              and "no definition in this glossary" in str(row["words"]) for row in rows),
+              and "no definition stood for it" in str(row["words"]) for row in rows),
           f"{where}: the missing term isn't named as dangling: {rows}")
     check(any(row["chip"] == "Grounded" and "beta sweep" in str(row["words"]) for row in rows),
           f"{where}: the term that holds isn't beside the one that doesn't: {rows}")

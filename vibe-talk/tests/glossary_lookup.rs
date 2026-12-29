@@ -1792,6 +1792,15 @@ fn sourced_row(
 /// source moved used to serve here unchecked while the metric called
 /// it ungrounded and the warm-up refused it, so the page linked it
 /// plain; now it serves with its verdict beside it.
+///
+/// The dated cases are words-only on purpose, a learned term and a
+/// reviewed one alike. This fixture first gave moonbase an explicit
+/// edge to the zephyr cache, which no reviewed or model-learned
+/// definition ever carries, and that edge was the only reason the
+/// January check found a dependency the dated snapshot didn't hold:
+/// without it the words vanished from the closure and the popover said
+/// grounded. Discovery reads the all-time register now, and these
+/// assertions are what would catch it going back.
 #[tokio::test]
 async fn grounding_reaches_the_press_the_term_list_and_the_dated_check() {
     use vibe_talk::glossary_dynamic::glossary_path;
@@ -1801,7 +1810,7 @@ async fn grounding_reaches_the_press_the_term_list_and_the_dated_check() {
     let reviewed = dir.path().join("glossary.md");
     std::fs::write(
         &reviewed,
-        "# Synthetic glossary\n\n- **gate**: the validation run a change passes\n",
+        "# Synthetic glossary\n\n- **gate**: the validation run a change passes\n- **harbor light**: the lamp the zephyr cache switches on\n",
     )
     .expect("reviewed glossary");
     let text = format!(
@@ -1853,7 +1862,8 @@ async fn grounding_reaches_the_press_the_term_list_and_the_dated_check() {
         "the nightly sweep the zephyr cache feeds",
         Some(WRITE_CHANNEL),
     );
-    moonbase.dependencies = vec!["zephyr cache".to_owned()];
+    // No explicit edge: the words are the whole statement, as they are
+    // for every definition a model or a person filed here.
     moonbase.created = "2026-01-12T00:00:00Z".to_owned();
     let first = file(&moonbase, "2026-01-10T12:00:00Z");
     let mut zephyr = sourced_row(
@@ -1956,6 +1966,16 @@ async fn grounding_reaches_the_press_the_term_list_and_the_dated_check() {
         json!("grounded"),
         "the standing meaning leans on nothing: {body}"
     );
+    assert_eq!(
+        term("harbor light")["grounding"]["status"],
+        json!("grounded"),
+        "a reviewed term whose dependency has arrived: {body}"
+    );
+    assert_eq!(
+        term("harbor light")["grounding"]["dependencies"][0]["term"],
+        json!("zephyr cache"),
+        "the reviewed words found their dependency: {body}"
+    );
     assert!(
         terms.iter().all(|one| one["term"] != json!("wave three")),
         "{body}"
@@ -1978,10 +1998,19 @@ async fn grounding_reaches_the_press_the_term_list_and_the_dated_check() {
         json!("dangling"),
         "the zephyr cache wasn't defined yet: {january}"
     );
-    assert_eq!(
-        january["grounding"]["dependencies"][0]["reason"],
-        json!("no_definition")
-    );
+    // The row itself, since a count or a status alone could pass on an
+    // edge the words never made.
+    let january_deps = january["grounding"]["dependencies"]
+        .as_array()
+        .expect("dependencies");
+    assert_eq!(january_deps.len(), 1, "{january}");
+    assert_eq!(january_deps[0]["term"], json!("zephyr cache"), "{january}");
+    assert_eq!(january_deps[0]["status"], json!("dangling"));
+    assert_eq!(january_deps[0]["reason"], json!("no_definition"));
+    assert_eq!(january_deps[0]["origin"], Value::Null, "{january}");
+    assert_eq!(january_deps[0]["definition"], Value::Null, "{january}");
+    assert_eq!(january_deps[0]["depth"], json!(1), "{january}");
+    assert_eq!(january["grounding"]["unattempted"], json!(0));
     assert_eq!(
         january["grounding"]["at_ms"],
         json!(instant_ms("2026-01-20T12:00:00Z").unwrap())
@@ -2005,6 +2034,45 @@ async fn grounding_reaches_the_press_the_term_list_and_the_dated_check() {
         "{before}"
     );
     assert_eq!(before["grounding"]["status"], json!("dangling"));
+    assert_eq!(
+        before["grounding"]["dependencies"][0]["term"],
+        json!("zephyr cache"),
+        "a dependency arriving after the clamped instant still dangles: {before}"
+    );
+    // A reviewed term stands at every date and its dependencies still
+    // move under it. Reviewed entries can't carry explicit edges at
+    // all, so this is the case no fixture edge could ever have covered.
+    let (status, january) = check("harbor light", "2026-01-20T12:00:00Z").await;
+    assert_eq!(status, StatusCode::OK, "{january}");
+    assert_eq!(
+        january["grounding"]["status"],
+        json!("dangling"),
+        "a reviewed definition naming a later term read as grounded: {january}"
+    );
+    assert_eq!(january["grounding"]["reason"], json!("missing_dependency"));
+    let deps = january["grounding"]["dependencies"]
+        .as_array()
+        .expect("dependencies");
+    assert_eq!(deps.len(), 1, "{january}");
+    assert_eq!(deps[0]["term"], json!("zephyr cache"), "{january}");
+    assert_eq!(deps[0]["reason"], json!("no_definition"));
+    assert_eq!(deps[0]["origin"], Value::Null);
+    assert_eq!(deps[0]["depth"], json!(1));
+    assert_eq!(
+        january["grounding"]["at_ms"],
+        json!(instant_ms("2026-01-20T12:00:00Z").unwrap()),
+        "a reviewed term keeps the instant it was asked about: {january}"
+    );
+    let (_, february) = check("harbor light", "2026-02-15T12:00:00Z").await;
+    assert_eq!(
+        february["grounding"]["status"],
+        json!("grounded"),
+        "the same reviewed words, once the cache arrived: {february}"
+    );
+    assert_eq!(
+        february["grounding"]["dependencies"][0]["origin"],
+        json!("dynamic")
+    );
     // No such term is a 404, not a dangling definition, and no term at
     // all is the caller's mistake.
     let (status, _) = check("wave three", "2026-02-15T12:00:00Z").await;
@@ -2016,6 +2084,44 @@ async fn grounding_reaches_the_press_the_term_list_and_the_dated_check() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// `#3462`: a definition the store doesn't carry yet joins the
+/// register as well as the definitions, so an existing term that
+/// mentions it in words still closes the circle back to it. A probe
+/// files nothing and an append can fail, and in both cases the press
+/// checks the definition the reader is about to see; registering only
+/// what the store held would read the cycle it just made as grounded.
+#[tokio::test]
+async fn a_fresh_root_keeps_the_circle_an_existing_terms_words_make_with_it() {
+    let backend = backend_with(vec![message(1, "the orbit lane ran")]);
+    let (state, _summarizer, dir) = cached_state(backend, true).await;
+    file_row(
+        dir.path(),
+        &sourced_row(
+            "orbit lane",
+            "the lane the fresh lane schedules each night",
+            Some(WRITE_CHANNEL),
+        ),
+    );
+    let root = vibe_talk::glossary_resolver::Definition {
+        term: "fresh lane".to_owned(),
+        definition: "the crew that runs the orbit lane".to_owned(),
+        origin: vibe_talk::glossary_resolver::Origin::Learned,
+        sourced: true,
+        case_sensitive: false,
+        source: None,
+        dependencies: Vec::new(),
+    };
+    let grounding = vibe_talk::glossary_grounding::for_definition(&state, WRITE_CHANNEL, root)
+        .await
+        .expect("the check finishes");
+    assert_eq!(grounding.status, "dangling", "{grounding:?}");
+    assert_eq!(grounding.reason.as_deref(), Some("cycle"), "{grounding:?}");
+    assert_eq!(grounding.dependencies.len(), 1, "{grounding:?}");
+    assert_eq!(grounding.dependencies[0].term, "orbit lane");
+    assert_eq!(grounding.dependencies[0].reason.as_deref(), Some("cycle"));
+    assert_eq!(grounding.dependencies[0].depth, 1);
 }
 
 /// `#3462`: a closure wider than the bound comes back unattempted with
@@ -2083,4 +2189,126 @@ async fn a_closure_past_the_bound_reads_unattempted_through_the_router() {
         .clone();
     assert_eq!(alpha["grounding"]["status"], json!("unattempted"), "{body}");
     assert_eq!(alpha["grounding"]["unattempted"], json!(2));
+}
+
+/// `#3462`: a words-only definition naming a deleted term dangles,
+/// through the term list and the dated check alike. Replay clears a
+/// deletion's meanings at every date, so the histories that survived
+/// were all the register read and the term vanished from the closure
+/// exactly as a dependency defined later used to — including on dates
+/// before somebody deleted it, which is the store's undated deletion
+/// rather than a verdict this check invents.
+///
+/// The other two names in the same words are the bounds. A term another
+/// channel defined and deleted isn't this channel's to register, and a
+/// proposal alone was never a definition, so neither may dangle it.
+#[tokio::test]
+async fn a_deleted_dependency_dangles_through_the_words() {
+    use vibe_talk::glossary_dynamic::glossary_path;
+    use vibe_talk::glossary_history::{
+        append_definition, append_event, instant_ms, HistoryEvent, ProposalEvent,
+    };
+    let backend = backend_with(vec![message(1, "the alpha lane ran")]);
+    let (state, _summarizer, dir) = cached_state(backend, true).await;
+    fill(&state).await;
+    let path = glossary_path(dir.path());
+    let file = |row: &vibe_talk::glossary_dynamic::DynamicEntry, site: &str| {
+        append_definition(&path, row, instant_ms(site), None).expect("dated definition")
+    };
+    let delete = |term: &str, channel: &str, at: &str| {
+        let mut row = learned_row(term, "", Some(channel));
+        row.deleted = true;
+        row.source = None;
+        row.created = at.to_owned();
+        file_row(dir.path(), &row);
+    };
+    let mut zephyr = sourced_row(
+        "zephyr cache",
+        "a cache for runner results",
+        Some(WRITE_CHANNEL),
+    );
+    zephyr.created = "2026-01-02T00:00:00Z".to_owned();
+    file(&zephyr, "2026-01-02T12:00:00Z");
+    let mut orbit = sourced_row(
+        "orbit lane",
+        "another channel's lane",
+        Some(testing::READ_CHANNEL),
+    );
+    orbit.created = "2026-01-03T00:00:00Z".to_owned();
+    file(&orbit, "2026-01-03T12:00:00Z");
+    let mut gamma = sourced_row("gamma job", "maybe a cleanup", Some(WRITE_CHANNEL));
+    gamma.created = "2026-01-04T00:00:00Z".to_owned();
+    append_event(
+        &path,
+        &HistoryEvent::Proposal(ProposalEvent::coding_agent(&gamma, None, None, false)),
+    )
+    .expect("proposal alone");
+    let mut alpha = sourced_row(
+        "alpha lane",
+        "the crew that runs the zephyr cache past the orbit lane and the gamma job",
+        Some(WRITE_CHANNEL),
+    );
+    // No explicit edge, as every model-learned definition stands.
+    alpha.created = "2026-01-12T00:00:00Z".to_owned();
+    file(&alpha, "2026-01-10T12:00:00Z");
+    delete("zephyr cache", WRITE_CHANNEL, "2026-02-01T00:00:00Z");
+    delete("orbit lane", testing::READ_CHANNEL, "2026-02-01T00:00:00Z");
+
+    let app = vibe_talk::http::router(state);
+    // Before the deletion as well as after it: the meanings are gone at
+    // every date, so a January message can't be answered from them.
+    for at in ["2026-01-20T12:00:00Z", "2026-03-01T12:00:00Z"] {
+        let (status, body) = get(
+            &app,
+            &format!(
+                "/api/v1/channels/{WRITE_CHANNEL}/glossary/grounding?term=alpha%20lane&at_ms={}",
+                instant_ms(at).unwrap()
+            ),
+            READ_TOKEN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["grounding"]["status"],
+            json!("dangling"),
+            "a definition naming a deleted term read grounded at {at}: {body}"
+        );
+        assert_eq!(body["grounding"]["reason"], json!("missing_dependency"));
+        let deps = body["grounding"]["dependencies"]
+            .as_array()
+            .expect("dependencies");
+        assert_eq!(
+            deps.len(),
+            1,
+            "another channel's term or a proposal registered here: {body}"
+        );
+        assert_eq!(deps[0]["term"], json!("zephyr cache"), "{body}");
+        assert_eq!(deps[0]["reason"], json!("no_definition"));
+        assert_eq!(deps[0]["origin"], Value::Null, "{body}");
+        assert_eq!(deps[0]["depth"], json!(1), "{body}");
+    }
+    // The term list says the same thing, and the deleted term itself
+    // still isn't a row a reader links.
+    let (status, body) = get(
+        &app,
+        &format!("/api/v1/glossary/terms?channel={WRITE_CHANNEL}"),
+        READ_TOKEN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let terms = body["terms"].as_array().expect("terms");
+    assert!(
+        terms.iter().all(|one| one["term"] != json!("zephyr cache")),
+        "{body}"
+    );
+    let alpha = terms
+        .iter()
+        .find(|one| one["term"] == json!("alpha lane"))
+        .expect("alpha lane");
+    assert_eq!(alpha["grounding"]["status"], json!("dangling"), "{body}");
+    assert_eq!(
+        alpha["grounding"]["dependencies"][0]["term"],
+        json!("zephyr cache"),
+        "{body}"
+    );
 }

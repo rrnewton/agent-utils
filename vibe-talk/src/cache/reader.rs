@@ -714,6 +714,61 @@ pub(crate) fn threads_of(
     Ok(found)
 }
 
+/// Which of `ids` the file holds whole in `chan`, with each row's home
+/// scope key (`#3462 wtf-grounding-page`).
+///
+/// Ids alone, never text, as [`threads_of`] returns ids: the glossary
+/// asks whether a definition's source still links, and reading the
+/// message to answer that materialised its whole row per learned term.
+/// A row held only as a push no read proved whole stays out, which is
+/// the refusal the per-message read made after the fact and the query
+/// makes here instead. Rows the file doesn't hold, and rows another
+/// channel holds under the same id, are simply absent. A row whose
+/// columns don't decode as the text they should be is absent too, and
+/// only itself: the per-message read lost that one message, while
+/// collecting this query whole let one damaged row fail its channel
+/// and dangle every source in it. A failure to step the query still
+/// travels, since the file couldn't answer at all.
+pub(crate) fn held_whole_ids(
+    connection: &Connection,
+    chan: &ChanKey,
+    ids: &[String],
+) -> rusqlite::Result<Vec<(String, String)>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(chan_id) = chan_id(connection, chan)? else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    // Bounded placeholder counts, as `threads_of` binds its ids: a
+    // glossary's sources can outnumber SQLite's variable limit.
+    for chunk in ids.chunks(400) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT m.message_id, m.home_scope, m.thread_id FROM message m
+             WHERE m.chan = ? AND m.content_partial = 0 AND m.message_id IN ({marks})"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+        values.push(chan_id.into());
+        values.extend(chunk.iter().map(|id| id.clone().into()));
+        let mut rows = statement.query(rusqlite::params_from_iter(values))?;
+        while let Some(row) = rows.next()? {
+            let decoded = (|| {
+                Ok::<_, rusqlite::Error>((
+                    row.get::<_, String>(0)?,
+                    home_key(&row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?),
+                ))
+            })();
+            if let Ok(held) = decoded {
+                found.push(held);
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Held rows whose text might be the fixed weekly title (`#3470`): the
 /// trigram index chooses them, and the caller judges each whole root
 /// through the typed entry point, so a long root discussing the title is

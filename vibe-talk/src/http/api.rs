@@ -4271,6 +4271,17 @@ fn glossary_source_view(
     crate::glossary_grounding::source_view(source)
 }
 
+/// A blocking glossary task that didn't finish (`#3462`). The request
+/// fails rather than answering from an empty snapshot, which would
+/// call every definition grounded on the strength of a panic.
+fn glossary_task_error(error: tokio::task::JoinError) -> ApiError {
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "glossary_check_failed",
+        format!("the glossary dependency check did not finish: {error}"),
+    )
+}
+
 /// `#3211` candidate/extract/delete bodies.
 #[derive(Debug, Deserialize)]
 pub struct GlossaryCandidateRequest {
@@ -4449,9 +4460,11 @@ pub async fn glossary_extract(
     // node holds the definition that answered, which is a held one
     // where the race went that way.
     let grounding = match found.node.definition.clone() {
-        Some(root) => {
-            Some(crate::glossary_grounding::for_definition(&state, &channel_id, root).await)
-        }
+        Some(root) => Some(
+            crate::glossary_grounding::for_definition(&state, &channel_id, root)
+                .await
+                .map_err(glossary_task_error)?,
+        ),
         None => None,
     };
     Ok(Json(
@@ -4571,13 +4584,29 @@ pub async fn glossary_terms(
         .as_deref()
         .map(str::trim)
         .filter(|held| !held.is_empty() && state.channel(held).is_some());
-    let history = channel.and_then(|_| {
-        crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref())
-            .map(|dir| crate::glossary_history::load_history(&dir))
-    });
-    let mut dynamic = match (&history, channel) {
-        (Some(history), Some(channel)) => history.for_channel(channel),
-        _ => Vec::new(),
+    // The whole history, uses included, because the rows carry them —
+    // and off the async worker (`#3462`), since parsing a uses file
+    // that grows with Daily runs and replaying it per channel is file
+    // work, not request work. A task that doesn't finish fails the
+    // request rather than serving a glossary nobody read.
+    let (history, mut dynamic, retracted) = {
+        let (held_state, held_channel) = (state.clone(), channel.map(str::to_owned));
+        tokio::task::spawn_blocking(move || {
+            let history = held_channel.as_deref().and_then(|_| {
+                crate::glossary_dynamic::state_dir_of(held_state.config.storage.path.as_deref())
+                    .map(|dir| crate::glossary_history::load_history(&dir))
+            });
+            let (dynamic, retracted) = match (&history, held_channel.as_deref()) {
+                (Some(history), Some(channel)) => (
+                    history.for_channel(channel),
+                    history.retracted_names(channel),
+                ),
+                _ => (Vec::new(), Vec::new()),
+            };
+            (history, dynamic, retracted)
+        })
+        .await
+        .map_err(glossary_task_error)?
     };
     // Grouped once for the reviewed entries below, as `for_channel`
     // groups them for its own: asking per entry scanned every use the
@@ -4590,7 +4619,9 @@ pub async fn glossary_terms(
     // Before the rows are assembled, and over the entries they come
     // from (`#3462`): a verdict from a second read of the store could
     // be about a glossary this answer doesn't carry.
-    let grounding = crate::glossary_grounding::standing(&state, &reviewed, &dynamic).await;
+    let grounding = crate::glossary_grounding::standing(&state, &reviewed, &dynamic, &retracted)
+        .await
+        .map_err(glossary_task_error)?;
     let mut terms: Vec<crate::contract::GlossaryTermView> = Vec::new();
     for entry in &reviewed {
         let norm = crate::glossary_dynamic::normalize(&entry.term);
@@ -4679,6 +4710,7 @@ pub async fn glossary_grounding(
     }
     let (term, grounding) = crate::glossary_grounding::at(&state, &channel_id, term, query.at_ms)
         .await
+        .map_err(glossary_task_error)?
         .ok_or_else(|| {
             ApiError::new(
                 StatusCode::NOT_FOUND,
@@ -4767,23 +4799,29 @@ pub async fn glossary_lookup(
     // called missing here. The definition itself is taken as given,
     // because a probe filed nothing and an append can fail. No
     // dependency spends a retrieval or a model call: the press
-    // already spent its one call on the selected term.
+    // already spent its one call on the selected term. A check that
+    // doesn't finish fails the request below rather than answering
+    // without a verdict, and it waits for the record, since the press
+    // really did spend what it spent whether or not its verdict
+    // arrived.
     let grounding = match (seed.error.is_none(), seed.state) {
         (true, crate::glossary_resolver::SeedState::Found) => match resolution
             .nodes
             .get(&seed.key)
             .and_then(|node| node.definition.clone())
         {
-            Some(root) => {
-                Some(crate::glossary_grounding::for_definition(&state, &channel_id, root).await)
-            }
-            None => None,
+            Some(root) => crate::glossary_grounding::for_definition(&state, &channel_id, root)
+                .await
+                .map(Some)
+                .map_err(glossary_task_error),
+            None => Ok(None),
         },
-        _ => None,
+        _ => Ok(None),
     };
-    let result = match seed.error {
-        Some(error) => Err(glossary_resolve_error(error)),
-        None => Ok(crate::contract::GlossaryLookupResponse {
+    let result = match (seed.error, grounding) {
+        (Some(error), _) => Err(glossary_resolve_error(error)),
+        (None, Err(error)) => Err(error),
+        (None, Ok(grounding)) => Ok(crate::contract::GlossaryLookupResponse {
             // Unattempted travels as itself now (`#3462`). A press's
             // own budget covers its one term, so this is still the
             // honest name for a state the route shouldn't invent a

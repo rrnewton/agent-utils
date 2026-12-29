@@ -120,11 +120,15 @@ export function glossaryGroundingOf(value: unknown): GlossaryGrounding | null {
   };
 }
 
-/** Why a dependency doesn't hold, in words a reader can act on. */
+/**
+ * Why a dependency doesn't hold, in words a reader can act on. A missing definition says
+ * none stood for it rather than that the glossary hasn't got one: under an old message the
+ * term may well be defined today, and it's the date the check couldn't satisfy.
+ */
 export function glossaryDependencyNote(dependency: GlossaryDependency): string {
   if (dependency.status === "grounded") return "holds";
   switch (dependency.reason) {
-    case "no_definition": return "no definition in this glossary";
+    case "no_definition": return "no definition stood for it";
     case "inaccessible_source": return "the server can't still link its source";
     case "cycle": return "part of a circle of definitions";
     case "missing_dependency": return "a term it leans on doesn't hold";

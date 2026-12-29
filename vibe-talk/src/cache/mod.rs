@@ -2928,6 +2928,26 @@ impl MessageCache {
         })
     }
 
+    /// Which of `ids` the cache holds whole in `chan` (`#3462`), for a
+    /// caller asking whether sources still link rather than reading
+    /// them. A row whose home scope is blocked is left out rather than
+    /// blocking the whole answer, as [`Self::message`] refuses that one
+    /// message and [`Self::threads_of`] leaves its row out: a glossary
+    /// source in a doubted thread dangles, and the rest of the snapshot
+    /// still answers.
+    #[must_use]
+    pub fn held_whole_ids(&self, chan: &ChanKey, ids: &[String]) -> Read<HashSet<String>> {
+        let read = self.read(Some(chan), |connection| {
+            reader::held_whole_ids(connection, chan, ids)
+        });
+        read.map(|rows| {
+            rows.into_iter()
+                .filter(|(_, home)| !self.scope_blocked(chan, home))
+                .map(|(id, _)| id)
+                .collect()
+        })
+    }
+
     /// Held rows that might carry the fixed weekly title
     /// ([`reader::definition_title_candidates`], `#3470`). A row whose home
     /// scope is blocked is left out, as [`Self::threads_of`] leaves one out:

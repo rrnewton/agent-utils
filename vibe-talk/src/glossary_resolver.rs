@@ -77,7 +77,7 @@ pub struct Definition {
     pub origin: Origin,
     /// A source a reader can still open, or a reviewed file. For a
     /// learned row this is checked, not assumed from the row naming a
-    /// source: see [`source_still_links`].
+    /// source: see [`sources_still_link`].
     pub sourced: bool,
     /// Exact case only.
     pub case_sensitive: bool,
@@ -88,6 +88,28 @@ pub struct Definition {
     /// Reviewed entries carry none, because their file is the whole
     /// statement a person reviewed.
     pub dependencies: Vec<String>,
+}
+
+/// One glossary name a definition's words can mention, whether or not
+/// a definition stands for it in the snapshot being checked.
+///
+/// Discovery and presence are different questions, and the dated
+/// grounding check needs them apart (`#3462`): names come from the
+/// all-time glossary, while the definitions beside them hold only what
+/// stood at the instant asked about. Scanning the dated definitions
+/// for mentions, as the check first did, made a dependency defined
+/// next month vanish from a words-only definition altogether — the
+/// usual kind, since reviewed and model-learned definitions carry no
+/// explicit edges — and the popover called the result grounded. The
+/// spelling and the case rule travel with the name because they're
+/// what the word scan matches by, and they're the dated meaning's
+/// where one stood and the first meaning's where none had yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisteredName {
+    /// The term as written.
+    pub term: String,
+    /// Exact case only.
+    pub case_sensitive: bool,
 }
 
 /// The resources one resolution may spend, counted where they cost.
@@ -590,9 +612,9 @@ pub fn learned_entries(state: &AppState) -> Vec<crate::glossary_dynamic::Dynamic
         .unwrap_or_default()
 }
 
-/// Whether a learned row's source still links to something a reader
-/// can open, checked cache-only like every other piece of resolver
-/// evidence.
+/// Whether each learned row's source still links to something a
+/// reader can open, in the caller's order, checked cache-only like
+/// every other piece of resolver evidence.
 ///
 /// A message source links while its channel is still configured and
 /// the message cache still holds the message whole. That doesn't prove
@@ -611,27 +633,86 @@ pub fn learned_entries(state: &AppState) -> Vec<crate::glossary_dynamic::Dynamic
 /// cache file all come back as no message, and the routing case makes
 /// that channel-wide: every learned row for the channel dangles at
 /// once, and Daily relearns or asks about them again.
-pub async fn source_still_links(state: &AppState, source: &GlossarySource) -> bool {
-    match source {
-        GlossarySource::Message {
-            channel, message, ..
-        } => {
-            state.channel(channel).is_some()
-                && (!state.message_cache.cache_open()
-                    || state
-                        .message_cache
-                        .held_message(&ChannelId(channel.clone()), &MessageId(message.clone()))
-                        .await
-                        .is_some())
+///
+/// The batch is the point (`#3462`). Every caller checks a whole
+/// snapshot, and asking per source meant a blocking task, a reader
+/// checkout and a full-row query that materialised the message text
+/// for each row, serially, to answer an existence question — twice on
+/// a press, once for the resolver's snapshot and once for the page's
+/// verdict. Message sources now group by channel, each channel
+/// answers with one held-ids query that returns ids alone, and a
+/// source several rows share is asked about once. The sink decides
+/// whether a cache stood open, per channel and at its query, rather
+/// than this function sampling that once ahead of the snapshot. The
+/// gates are the ones the per-message read kept, not the served
+/// reads': this isn't
+/// [`crate::cache::sink::Sink::held_messages`], whose account check
+/// would silently change which sources count as linked, because no
+/// text travels here for that check to guard.
+pub async fn sources_still_link(state: &AppState, sources: &[GlossarySource]) -> Vec<bool> {
+    let mut out = vec![false; sources.len()];
+    let mut wanted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Asked once per channel rather than once per row, so one batch
+    // reads one answer and a snapshot names one channel anyway.
+    let mut configured: BTreeMap<String, bool> = BTreeMap::new();
+    for (at, source) in sources.iter().enumerate() {
+        match source {
+            GlossarySource::Message {
+                channel, message, ..
+            } => {
+                if !*configured
+                    .entry(channel.clone())
+                    .or_insert_with(|| state.channel(channel).is_some())
+                {
+                    continue;
+                }
+                wanted
+                    .entry(channel.clone())
+                    .or_default()
+                    .insert(message.clone());
+            }
+            GlossarySource::Document { key, .. } => {
+                out[at] = state.documents.index.get(key).is_some();
+            }
+            // Never fetched (`#3455`): the server holds no copy of an
+            // outside site and mustn't go and get one to judge a
+            // gloss, so the shape check the answer passed is re-run
+            // and that's the whole verdict. A site that later moves
+            // stays linked until a person or a newer answer replaces
+            // the row.
+            GlossarySource::Link { href, .. } => {
+                out[at] = crate::glossary_dynamic::valid_link(href);
+            }
         }
-        GlossarySource::Document { key, .. } => state.documents.index.get(key).is_some(),
-        // Never fetched (`#3455`): the server holds no copy of an
-        // outside site and mustn't go and get one to judge a gloss,
-        // so the shape check the answer passed is re-run and that's
-        // the whole verdict. A site that later moves stays linked
-        // until a person or a newer answer replaces the row.
-        GlossarySource::Link { href, .. } => crate::glossary_dynamic::valid_link(href),
     }
+    // One query per channel, each its own blocking task. Channels run
+    // in turn rather than together: a snapshot names one channel and
+    // whatever legacy rows cite, so there's rarely a second to wait
+    // for, and nothing here should fan out over the reader pool.
+    let mut held: BTreeMap<String, Option<std::collections::HashSet<String>>> = BTreeMap::new();
+    for (channel, ids) in wanted {
+        let ids: Vec<String> = ids.into_iter().collect();
+        let whole = state
+            .message_cache
+            .held_whole_ids(&ChannelId(channel.clone()), &ids)
+            .await;
+        held.insert(channel, whole);
+    }
+    for (at, source) in sources.iter().enumerate() {
+        if let GlossarySource::Message {
+            channel, message, ..
+        } = source
+        {
+            // `None` inside the map is the closed-cache carve-out, as
+            // above; a channel the map doesn't hold wasn't configured.
+            out[at] = match held.get(channel) {
+                Some(None) => true,
+                Some(Some(whole)) => whole.contains(message),
+                None => false,
+            };
+        }
+    }
+    out
 }
 
 /// One learned row in a snapshot, with its source already checked.
@@ -693,13 +774,14 @@ impl DefinitionSnapshot {
 /// before — after pending replies, before summarising — so the
 /// metric's timing doesn't move with the code. Daily isn't the only
 /// caller, though, and the cost isn't Daily's alone: `resolve` and
-/// `extract_reply` take a snapshot too, each source check is its own
-/// `spawn_blocking`, and a snapshot pays one per learned row in the
-/// channel on every WTF? press, not just for the pressed term. The
-/// batch snapshot also can't see a row another surface files while
-/// Daily runs, where the old per-term reread could, so a concurrent
-/// press no longer short-circuits a later seed and Daily's append can
-/// land on top of it.
+/// `extract_reply` take a snapshot too, and a snapshot checks every
+/// learned row in the channel on every WTF? press, not just the
+/// pressed term. The checks go in one batch now (`#3462`,
+/// [`sources_still_link`]), where each row used to pay its own blocking
+/// task and full-row query in turn. The snapshot also can't see a row
+/// another surface files while Daily runs, where the old per-term
+/// reread could, so a concurrent press no longer short-circuits a
+/// later seed and Daily's append can land on top of it.
 pub async fn snapshot(state: &AppState, channel_id: &str) -> DefinitionSnapshot {
     let reviewed = reviewed_entries(state, Some(channel_id));
     let rows: Vec<_> =
@@ -711,17 +793,31 @@ pub async fn snapshot(state: &AppState, channel_id: &str) -> DefinitionSnapshot 
                     .any(|entry| normalize(&entry.term) == row.norm)
             })
             .collect();
-    let mut learned = Vec::with_capacity(rows.len());
-    for row in rows {
-        let source_still_links = match &row.source {
-            Some(source) => source_still_links(state, source).await,
-            None => false,
-        };
-        learned.push(LearnedDefinition {
+    let sourced: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.source.is_some())
+        .map(|(at, _)| at)
+        .collect();
+    let sources: Vec<GlossarySource> = sourced
+        .iter()
+        .filter_map(|at| rows[*at].source.clone())
+        .collect();
+    let mut links = vec![false; rows.len()];
+    for (at, held) in sourced
+        .into_iter()
+        .zip(sources_still_link(state, &sources).await)
+    {
+        links[at] = held;
+    }
+    let learned = rows
+        .into_iter()
+        .zip(links)
+        .map(|(row, source_still_links)| LearnedDefinition {
             row,
             source_still_links,
-        });
-    }
+        })
+        .collect();
     DefinitionSnapshot { reviewed, learned }
 }
 
@@ -882,13 +978,60 @@ pub fn candidates(
     }
 }
 
-/// The terms one definition names: registered definitions first in key
+/// The register a caller without a date reads: every definition's own
+/// name. The metric, the warm-up and a fresh resolution all close over
+/// one standing snapshot, where discovery and presence are the same
+/// set, so deriving the names here keeps their closure exactly the one
+/// they had before the dated check needed the two apart.
+fn names_of(definitions: &BTreeMap<TermKey, Definition>) -> BTreeMap<TermKey, RegisteredName> {
+    definitions
+        .iter()
+        .map(|(key, definition)| {
+            (
+                key.clone(),
+                RegisteredName {
+                    term: definition.term.clone(),
+                    case_sensitive: definition.case_sensitive,
+                },
+            )
+        })
+        .collect()
+}
+
+/// How the answers that filed these definitions spelled the
+/// dependencies they named outright, first spelling winning in key
+/// order. Collected once per closure or graph, because recovering one
+/// missing name's spelling used to scan every definition's edge list
+/// again, per missing node.
+fn explicit_spellings(definitions: &BTreeMap<TermKey, Definition>) -> BTreeMap<TermKey, String> {
+    let mut out: BTreeMap<TermKey, String> = BTreeMap::new();
+    for term in definitions
+        .values()
+        .flat_map(|held| held.dependencies.iter())
+    {
+        out.entry(normalize(term)).or_insert_with(|| term.clone());
+    }
+    out
+}
+
+/// The terms one definition names: registered names first in key
 /// order, then supplied candidate or reported names it also mentions,
 /// then the dependencies the answer that filed it named outright
 /// (`#3455`). Those last ones join even where nobody has defined them
 /// and the definition's words don't spell them, because the agent said
 /// the gloss leans on them; a missing one keeps the term dangling
 /// instead of letting it read as plain English.
+///
+/// The first scan reads names rather than definitions (`#3462`), and
+/// that separation is the whole fix for the dated check: a caller with
+/// a dated snapshot registers the all-time glossary's names beside the
+/// definitions that stood, so a dependency defined later is discovered
+/// in the words and then found absent, instead of never being
+/// discovered at all. Absent names spend the bound in key order with
+/// everything else and keep their case rule, which is why they don't go
+/// through `known` — that loop runs after the register and matches
+/// case-insensitively. Callers without a date derive the register from
+/// their definitions ([`names_of`]), and their edges don't move.
 ///
 /// Mentioning itself isn't a dependency, with one exception the metric
 /// already had: a term the model reported unknown today, sitting
@@ -897,14 +1040,14 @@ pub fn candidates(
 /// definition of it didn't match, exactly as the metric's unknown
 /// scan did.
 fn dependencies_of(
-    definitions: &BTreeMap<TermKey, Definition>,
+    names: &BTreeMap<TermKey, RegisteredName>,
     known: &BTreeMap<TermKey, String>,
     flagged: &BTreeSet<TermKey>,
     key: &str,
     definition: &Definition,
 ) -> Vec<TermKey> {
     let mut out: Vec<TermKey> = Vec::new();
-    for (dep_key, dep) in definitions {
+    for (dep_key, dep) in names {
         if dep_key == key {
             continue;
         }
@@ -938,8 +1081,15 @@ fn dependencies_of(
 
 struct ClosureWalk<'a> {
     definitions: &'a BTreeMap<TermKey, Definition>,
+    names: &'a BTreeMap<TermKey, RegisteredName>,
+    spellings: &'a BTreeMap<TermKey, String>,
     known: &'a BTreeMap<TermKey, String>,
     flagged: &'a BTreeSet<TermKey>,
+    /// Edges a [`DependencyGraph`] already computed, where one is
+    /// asking. Those edges carry no supplied names, so a walk with any
+    /// in `known` or `flagged` mustn't be handed them; the full
+    /// closure passes an empty map and computes as it always did.
+    adjacency: &'a BTreeMap<TermKey, Vec<TermKey>>,
     nodes: BTreeMap<TermKey, Node>,
     edges: BTreeSet<Edge>,
     settled: BTreeMap<TermKey, Status>,
@@ -954,16 +1104,15 @@ impl ClosureWalk<'_> {
         let term = definition
             .as_ref()
             .map(|d| d.term.clone())
+            // A name the glossary registers and this snapshot doesn't
+            // hold — a term defined after the instant being checked —
+            // keeps the register's spelling, which is the meaning that
+            // hadn't arrived yet.
+            .or_else(|| self.names.get(key).map(|held| held.term.clone()))
             .or_else(|| self.known.get(key).cloned())
             // A dependency an answer named and nobody has defined yet
             // keeps the spelling that answer used.
-            .or_else(|| {
-                self.definitions
-                    .values()
-                    .flat_map(|held| held.dependencies.iter())
-                    .find(|term| normalize(term) == key)
-                    .cloned()
-            })
+            .or_else(|| self.spellings.get(key).cloned())
             .unwrap_or_else(|| key.to_owned());
         self.nodes.insert(
             key.to_owned(),
@@ -1003,7 +1152,13 @@ impl ClosureWalk<'_> {
             self.settled.insert(key.to_owned(), status);
             return status;
         }
-        let deps = dependencies_of(self.definitions, self.known, self.flagged, key, &definition);
+        // A graph's adjacency where one stands, so the verdict doesn't
+        // rescan the register for edges the bounded walk already read.
+        // Anything unlisted computes here, which is every node of a
+        // full closure and nothing a bounded walk expands.
+        let deps = self.adjacency.get(key).cloned().unwrap_or_else(|| {
+            dependencies_of(self.names, self.known, self.flagged, key, &definition)
+        });
         for dep in &deps {
             self.ensure(dep);
             self.edges.insert(Edge {
@@ -1065,6 +1220,10 @@ impl ClosureWalk<'_> {
     }
 }
 
+/// The full closure over one standing snapshot, where the register is
+/// the definitions' own names and no edge is computed twice for a
+/// second caller to reuse. A dated or bounded check goes through
+/// [`DependencyGraph`] instead, which owns the register and the edges.
 fn closure_with(
     nodes: BTreeMap<TermKey, Node>,
     definitions: &BTreeMap<TermKey, Definition>,
@@ -1072,14 +1231,26 @@ fn closure_with(
     flagged: &BTreeSet<TermKey>,
     seeds: &[TermKey],
 ) -> Closure {
-    let mut walk = ClosureWalk {
-        definitions,
-        known,
-        flagged,
-        nodes,
-        edges: BTreeSet::new(),
-        settled: BTreeMap::new(),
-    };
+    let names = names_of(definitions);
+    let spellings = explicit_spellings(definitions);
+    let adjacency = BTreeMap::new();
+    closure_over(
+        ClosureWalk {
+            definitions,
+            names: &names,
+            spellings: &spellings,
+            known,
+            flagged,
+            adjacency: &adjacency,
+            nodes,
+            edges: BTreeSet::new(),
+            settled: BTreeMap::new(),
+        },
+        seeds,
+    )
+}
+
+fn closure_over(mut walk: ClosureWalk<'_>, seeds: &[TermKey]) -> Closure {
     let mut keys: Vec<TermKey> = seeds.to_vec();
     for key in walk.nodes.keys() {
         if !keys.contains(key) {
@@ -1117,117 +1288,227 @@ pub fn closure(
     closure_with(BTreeMap::new(), definitions, undefined, &flagged, seeds)
 }
 
-/// Close one definition over at most `bound` dependencies, direct
-/// ones first, and label the known remainder unattempted (`#3462`).
+/// One snapshot's definitions, the names their words can mention, and
+/// the edges between them as far as anyone has asked (`#3462`).
 ///
-/// A reader's popover can't carry a whole glossary, and a list the
-/// server checked whole before cutting it for display would call work
-/// it really did unattempted. So the bound is on the checking itself:
-/// the walk expands the root, then the dependencies it took in the
-/// order it reached them, and a name reached after the bound stands
-/// in the closure as an unattempted node whose own words are never
-/// read. The verdicts then come from [`closure_with`] itself, over
-/// that seeded walk, so a cycle, a moved source and a missing
-/// dependency mean here exactly what they mean to the metric, and a
-/// proven dangling dependency still decides a parent whose other
-/// dependencies weren't checked. A root nobody defined, or one whose
-/// source moved, has no dependencies to check: an untrusted
-/// definition's words don't become edges, as in the full closure.
-#[must_use]
-pub fn bounded_closure(
-    definitions: &BTreeMap<TermKey, Definition>,
-    root: &str,
-    bound: usize,
-) -> BoundedClosure {
-    let empty_known = BTreeMap::new();
-    let empty_flagged = BTreeSet::new();
-    let Some(held) = definitions.get(root) else {
-        return BoundedClosure {
-            status: Status::Dangling(Dangling::NoDefinition),
-            dependencies: Vec::new(),
-            unattempted: 0,
-        };
-    };
-    if !held.sourced {
-        return BoundedClosure {
-            status: Status::Dangling(Dangling::InaccessibleSource),
-            dependencies: Vec::new(),
-            unattempted: 0,
-        };
-    }
-    // Breadth first, so the bound spends itself on the terms nearest
-    // the definition the reader is looking at rather than on one
-    // deep chain. The root counts as visited without counting toward
-    // the bound, which is how a circle back to it stays a circle
-    // instead of the root listing itself as its own dependency.
-    let mut checked: Vec<(TermKey, usize)> = Vec::new();
-    let mut remainder: BTreeSet<TermKey> = BTreeSet::new();
-    let mut queue: Vec<(TermKey, usize)> = vec![(root.to_owned(), 0)];
-    let mut at = 0;
-    while at < queue.len() {
-        let (key, depth) = queue[at].clone();
-        at += 1;
-        let Some(definition) = definitions.get(&key).filter(|held| held.sourced) else {
-            continue;
-        };
-        for dep in dependencies_of(definitions, &empty_known, &empty_flagged, &key, definition) {
-            if dep == root
-                || checked.iter().any(|(held, _)| held == &dep)
-                || remainder.contains(&dep)
-            {
-                continue;
-            }
-            if checked.len() < bound {
-                checked.push((dep.clone(), depth + 1));
-                queue.push((dep, depth + 1));
-            } else {
-                remainder.insert(dep);
-            }
+/// The graph owns the adjacency because the bound on a closure never
+/// bounded the work behind it. A term list asking for every root in
+/// turn rescanned the whole register for the root and each checked
+/// node, then rescanned it again for the verdict, so 2,000 chained
+/// definitions took about nine seconds of word matching to produce
+/// lists of at most twelve. Edges now compute once per sourced
+/// definition and stand for every root and every verdict after that,
+/// which leaves one honest pass of names against texts. That pass is
+/// still the cost — discovery inherently scans names against texts,
+/// and each match lowercases both sides afresh — so folding each text
+/// and name once is the next step if a real glossary ever shows this
+/// hot, rather than something to do on a synthetic one's say-so.
+///
+/// Names and definitions are separate maps on purpose. A dated check
+/// registers the all-time glossary and holds only the definitions that
+/// stood, so a name with no definition here is a dependency the walk
+/// discovers and finds absent. Only sourced definitions get edges: an
+/// untrusted definition's words don't become edges, as in the full
+/// closure, and an absent name has no words to read.
+#[derive(Clone, Debug)]
+pub struct DependencyGraph {
+    definitions: BTreeMap<TermKey, Definition>,
+    names: BTreeMap<TermKey, RegisteredName>,
+    spellings: BTreeMap<TermKey, String>,
+    adjacency: BTreeMap<TermKey, Vec<TermKey>>,
+}
+
+impl DependencyGraph {
+    /// A graph over `definitions`, discovering mentions of `names`.
+    /// The explicit edges' spellings are collected here, once; no edge
+    /// is computed until somebody asks for one.
+    #[must_use]
+    pub fn new(
+        definitions: BTreeMap<TermKey, Definition>,
+        names: BTreeMap<TermKey, RegisteredName>,
+    ) -> Self {
+        let spellings = explicit_spellings(&definitions);
+        Self {
+            definitions,
+            names,
+            spellings,
+            adjacency: BTreeMap::new(),
         }
     }
-    let seeded: BTreeMap<TermKey, Node> = remainder
-        .iter()
-        .map(|key| {
-            (
-                key.clone(),
-                Node {
-                    key: key.clone(),
-                    term: key.clone(),
-                    definition: None,
-                    status: Status::Unattempted(Unattempted::ClosureBound),
-                    evidence: Vec::new(),
-                    attempted: false,
-                    reported_unknown: false,
-                },
-            )
-        })
-        .collect();
-    let closed = closure_with(
-        seeded,
-        definitions,
-        &empty_known,
-        &empty_flagged,
-        &[root.to_owned()],
-    );
-    BoundedClosure {
-        status: closed.nodes[root].status,
-        dependencies: checked
-            .into_iter()
-            .filter_map(|(key, depth)| {
-                closed.nodes.get(&key).map(|node| CheckedDependency {
-                    // Checked against the snapshot, missing ones
-                    // included: the full closure leaves a missing node
-                    // unattempted because nobody looked it up, while
-                    // this walk's whole job was looking.
-                    node: Node {
-                        attempted: true,
-                        ..node.clone()
+
+    /// Every term a definition stands for, in key order. Absent names
+    /// aren't roots: there's no definition there to check.
+    #[must_use]
+    pub fn definition_keys(&self) -> Vec<TermKey> {
+        self.definitions.keys().cloned().collect()
+    }
+
+    /// Whether a definition stands for `key` in this snapshot.
+    #[must_use]
+    pub fn holds(&self, key: &str) -> bool {
+        self.definitions.contains_key(key)
+    }
+
+    /// One sourced definition's edges, computed on first asking and
+    /// kept. A term with no definition here, or one whose source moved,
+    /// has none and isn't remembered, so the adjacency holds exactly
+    /// the sourced nodes somebody expanded.
+    fn edges(&mut self, key: &str) -> Vec<TermKey> {
+        if let Some(held) = self.adjacency.get(key) {
+            return held.clone();
+        }
+        let Some(definition) = self.definitions.get(key).filter(|held| held.sourced) else {
+            return Vec::new();
+        };
+        // No supplied names: a bounded check judges the glossary alone,
+        // which is what makes these edges safe to share between roots.
+        let edges = dependencies_of(
+            &self.names,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            key,
+            definition,
+        );
+        self.adjacency.insert(key.to_owned(), edges.clone());
+        edges
+    }
+
+    /// Compute every sourced definition's edges now, for a caller about
+    /// to ask about most of them. The term list does this once and then
+    /// answers every root from the adjacency. A single dated check or
+    /// press shouldn't, since it expands at most the bound plus its
+    /// root, and eager adjacency would make the popover pay for the
+    /// whole glossary to fix the list; its walk memoizes the nodes it
+    /// actually visits instead.
+    pub fn build_adjacency(&mut self) {
+        let keys: Vec<TermKey> = self
+            .definitions
+            .iter()
+            .filter(|(_, held)| held.sourced)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            self.edges(&key);
+        }
+    }
+
+    /// Close one definition over at most `bound` dependencies, direct
+    /// ones first, and label the known remainder unattempted (`#3462`).
+    ///
+    /// A reader's popover can't carry a whole glossary, and a list the
+    /// server checked whole before cutting it for display would call work
+    /// it really did unattempted. So the bound is on the checking itself:
+    /// the walk expands the root, then the dependencies it took in the
+    /// order it reached them, and a name reached after the bound stands
+    /// in the closure as an unattempted node whose own words are never
+    /// read. A registered name with no definition in this snapshot is a
+    /// checked dependency like any other where the bound reaches it — it
+    /// dangles, and a proven dangling term decides its parent — while one
+    /// past the bound is unattempted, because the walk never looked. The
+    /// verdicts then come from the full closure's own walk, over that
+    /// seeded remainder and the same adjacency, so a cycle, a moved source
+    /// and a missing dependency mean here exactly what they mean to the
+    /// metric. A root nobody defined here, or one whose source moved, has
+    /// no dependencies to check: an untrusted definition's words don't
+    /// become edges, as in the full closure.
+    #[must_use]
+    pub fn bounded_closure(&mut self, root: &str, bound: usize) -> BoundedClosure {
+        let Some(held) = self.definitions.get(root) else {
+            return BoundedClosure {
+                status: Status::Dangling(Dangling::NoDefinition),
+                dependencies: Vec::new(),
+                unattempted: 0,
+            };
+        };
+        if !held.sourced {
+            return BoundedClosure {
+                status: Status::Dangling(Dangling::InaccessibleSource),
+                dependencies: Vec::new(),
+                unattempted: 0,
+            };
+        }
+        // Breadth first, so the bound spends itself on the terms nearest
+        // the definition the reader is looking at rather than on one
+        // deep chain. The root counts as visited without counting toward
+        // the bound, which is how a circle back to it stays a circle
+        // instead of the root listing itself as its own dependency.
+        let mut checked: Vec<(TermKey, usize)> = Vec::new();
+        let mut remainder: BTreeSet<TermKey> = BTreeSet::new();
+        let mut queue: Vec<(TermKey, usize)> = vec![(root.to_owned(), 0)];
+        let mut at = 0;
+        while at < queue.len() {
+            let (key, depth) = queue[at].clone();
+            at += 1;
+            // Memoized where the node is sourced, and empty where it isn't
+            // or where no definition stands for it here.
+            for dep in self.edges(&key) {
+                if dep == root
+                    || checked.iter().any(|(held, _)| held == &dep)
+                    || remainder.contains(&dep)
+                {
+                    continue;
+                }
+                if checked.len() < bound {
+                    checked.push((dep.clone(), depth + 1));
+                    queue.push((dep, depth + 1));
+                } else {
+                    remainder.insert(dep);
+                }
+            }
+        }
+        let seeded: BTreeMap<TermKey, Node> = remainder
+            .iter()
+            .map(|key| {
+                (
+                    key.clone(),
+                    Node {
+                        key: key.clone(),
+                        term: key.clone(),
+                        definition: None,
+                        status: Status::Unattempted(Unattempted::ClosureBound),
+                        evidence: Vec::new(),
+                        attempted: false,
+                        reported_unknown: false,
                     },
-                    depth,
-                })
+                )
             })
-            .collect(),
-        unattempted: remainder.len(),
+            .collect();
+        let empty_known = BTreeMap::new();
+        let empty_flagged = BTreeSet::new();
+        let closed = closure_over(
+            ClosureWalk {
+                definitions: &self.definitions,
+                names: &self.names,
+                spellings: &self.spellings,
+                known: &empty_known,
+                flagged: &empty_flagged,
+                adjacency: &self.adjacency,
+                nodes: seeded,
+                edges: BTreeSet::new(),
+                settled: BTreeMap::new(),
+            },
+            &[root.to_owned()],
+        );
+        BoundedClosure {
+            status: closed.nodes[root].status,
+            dependencies: checked
+                .into_iter()
+                .filter_map(|(key, depth)| {
+                    closed.nodes.get(&key).map(|node| CheckedDependency {
+                        // Checked against the snapshot, missing ones
+                        // included: the full closure leaves a missing node
+                        // unattempted because nobody looked it up, while
+                        // this walk's whole job was looking.
+                        node: Node {
+                            attempted: true,
+                            ..node.clone()
+                        },
+                        depth,
+                    })
+                })
+                .collect(),
+            unattempted: remainder.len(),
+        }
     }
 }
 
@@ -4000,6 +4281,13 @@ mod tests {
             .collect()
     }
 
+    /// A graph whose register is exactly its definitions, as a
+    /// standing snapshot's is.
+    fn graph(definitions: BTreeMap<TermKey, Definition>) -> DependencyGraph {
+        let names = names_of(&definitions);
+        DependencyGraph::new(definitions, names)
+    }
+
     /// A search that errors still spent a search and its time. The
     /// counters used to land only after a page answered, so an errored
     /// first page filed zero of both and an error on the second lost the
@@ -4770,15 +5058,15 @@ mod tests {
             "the crew that runs the beta sweep and gamma job",
         );
         root.dependencies = vec!["wave three".to_owned()];
-        let definitions = map(vec![
+        let mut held = graph(map(vec![
             root,
             defined("beta sweep", "the nightly cleanup the delta job schedules"),
             defined("gamma job", "a scheduled cleanup of old files"),
             defined("delta job", "the scheduler for old files"),
-        ]);
+        ]));
         // Whole, the answer-named term nobody defined keeps it dangling,
         // and every checked term carries the distance it was reached at.
-        let whole = bounded_closure(&definitions, "alpha lane", 12);
+        let whole = held.bounded_closure("alpha lane", 12);
         assert_eq!(whole.status, Status::Dangling(Dangling::MissingDependency));
         assert_eq!(whole.unattempted, 0);
         let shown: Vec<(&str, usize, Status)> = whole
@@ -4801,7 +5089,7 @@ mod tests {
         // Cut at two, the direct terms are what got checked, the deep
         // chain didn't spend the bound, and the missing term the walk
         // never reached says nothing either way.
-        let cut = bounded_closure(&definitions, "alpha lane", 2);
+        let cut = held.bounded_closure("alpha lane", 2);
         assert_eq!(
             cut.status,
             Status::Unattempted(Unattempted::ClosureBound),
@@ -4825,25 +5113,25 @@ mod tests {
         // the remainder might have held anything.
         let mut moved = defined("beta sweep", "the nightly cleanup of old files");
         moved.sourced = false;
-        let definitions = map(vec![
+        let mut held = graph(map(vec![
             defined(
                 "alpha lane",
                 "the crew that runs the beta sweep and gamma job",
             ),
             moved,
             defined("gamma job", "a scheduled cleanup of old files"),
-        ]);
-        let cut = bounded_closure(&definitions, "alpha lane", 1);
+        ]));
+        let cut = held.bounded_closure("alpha lane", 1);
         assert_eq!(cut.status, Status::Dangling(Dangling::MissingDependency));
         assert_eq!(cut.unattempted, 1);
 
         // A circle back to the root is a circle, and the root doesn't
         // list itself; a moved root has no edges at all.
-        let definitions = map(vec![
+        let mut held = graph(map(vec![
             defined("splice", "the assembly lane output"),
             defined("assembly lane", "the lane that makes the splice"),
-        ]);
-        let closed = bounded_closure(&definitions, "splice", 12);
+        ]));
+        let closed = held.bounded_closure("splice", 12);
         assert_eq!(closed.status, Status::Dangling(Dangling::Cycle));
         assert_eq!(closed.dependencies.len(), 1);
         assert_eq!(
@@ -4852,16 +5140,258 @@ mod tests {
         );
         let mut moved = defined("splice", "the assembly lane output");
         moved.sourced = false;
-        let definitions = map(vec![moved, defined("assembly lane", "a lane in the fleet")]);
-        let closed = bounded_closure(&definitions, "splice", 12);
+        let mut held = graph(map(vec![
+            moved,
+            defined("assembly lane", "a lane in the fleet"),
+        ]));
+        let closed = held.bounded_closure("splice", 12);
         assert_eq!(
             closed.status,
             Status::Dangling(Dangling::InaccessibleSource)
         );
         assert!(closed.dependencies.is_empty());
         assert_eq!(
-            bounded_closure(&definitions, "nowhere", 12).status,
+            held.bounded_closure("nowhere", 12).status,
             Status::Dangling(Dangling::NoDefinition)
+        );
+    }
+
+    /// `#3462`: a registered name with no definition in this snapshot
+    /// is discovered in the words and found absent, at whatever depth
+    /// the words put it. This is the dated check's shape — the register
+    /// knows the all-time glossary, the definitions hold one instant —
+    /// and it's what a dependency defined later used to vanish from.
+    #[test]
+    fn a_registered_name_with_no_definition_here_dangles_through_the_words() {
+        let present = map(vec![
+            defined("alpha lane", "the crew that runs the beta sweep"),
+            defined("beta sweep", "the nightly cleanup the zephyr cache feeds"),
+        ]);
+        let mut names = names_of(&present);
+        names.insert(
+            "zephyr cache".to_owned(),
+            RegisteredName {
+                term: "zephyr cache".to_owned(),
+                case_sensitive: false,
+            },
+        );
+        let mut held = DependencyGraph::new(present, names);
+        let closed = held.bounded_closure("alpha lane", 12);
+        assert_eq!(
+            closed.status,
+            Status::Dangling(Dangling::MissingDependency),
+            "a definition naming a term plainly read as grounded"
+        );
+        let shown: Vec<(&str, usize, Status)> = closed
+            .dependencies
+            .iter()
+            .map(|one| (one.node.term.as_str(), one.depth, one.node.status))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    "beta sweep",
+                    1,
+                    Status::Dangling(Dangling::MissingDependency)
+                ),
+                ("zephyr cache", 2, Status::Dangling(Dangling::NoDefinition)),
+            ]
+        );
+        let absent = &closed.dependencies[1].node;
+        assert!(
+            absent.definition.is_none() && absent.attempted,
+            "{absent:?}"
+        );
+        assert_eq!(closed.unattempted, 0);
+    }
+
+    /// The register carries a name's case rule, so an absent
+    /// case-sensitive term isn't mentioned by the wrong case. Routing
+    /// absent names through the supplied-names loop would have matched
+    /// them case-insensitively and quietly broken this.
+    #[test]
+    fn an_absent_case_sensitive_name_keeps_its_case_rule() {
+        let check = |definition: &str| {
+            let present = map(vec![defined("alpha lane", definition)]);
+            let mut names = names_of(&present);
+            names.insert(
+                "row".to_owned(),
+                RegisteredName {
+                    term: "Row".to_owned(),
+                    case_sensitive: true,
+                },
+            );
+            DependencyGraph::new(present, names).bounded_closure("alpha lane", 12)
+        };
+        let wrong = check("the crew that moves the row each night");
+        assert_eq!(wrong.status, Status::Grounded, "{wrong:?}");
+        assert!(wrong.dependencies.is_empty(), "{wrong:?}");
+        // The control: the exact case is a mention, and it dangles.
+        let exact = check("the crew that moves the Row each night");
+        assert_eq!(exact.status, Status::Dangling(Dangling::MissingDependency));
+        assert_eq!(exact.dependencies[0].node.term, "Row");
+        assert_eq!(
+            exact.dependencies[0].node.status,
+            Status::Dangling(Dangling::NoDefinition)
+        );
+    }
+
+    /// An absent name spends the bound in key order with everything
+    /// else. Inside the bound it decides the root while a remainder
+    /// stands, because checking more couldn't close it; past the bound
+    /// the walk never looked, so it counts as unattempted rather than
+    /// letting the checked part read grounded.
+    #[test]
+    fn an_absent_name_decides_inside_the_bound_and_waits_past_it() {
+        let present = map(vec![
+            defined(
+                "alpha lane",
+                "the crew that runs the beta cache, the delta job and the gamma job",
+            ),
+            defined("delta job", "the scheduler for old files"),
+            defined("gamma job", "a scheduled cleanup of old files"),
+        ]);
+        let mut names = names_of(&present);
+        names.insert(
+            "beta cache".to_owned(),
+            RegisteredName {
+                term: "beta cache".to_owned(),
+                case_sensitive: false,
+            },
+        );
+        let mut held = DependencyGraph::new(present, names);
+        // One place in the bound, and the absent name takes it: it's
+        // first in key order, where a supplied name would have come
+        // after every present definition.
+        let cut = held.bounded_closure("alpha lane", 1);
+        assert_eq!(cut.status, Status::Dangling(Dangling::MissingDependency));
+        assert_eq!(cut.dependencies.len(), 1);
+        assert_eq!(cut.dependencies[0].node.term, "beta cache");
+        assert_eq!(
+            cut.dependencies[0].node.status,
+            Status::Dangling(Dangling::NoDefinition)
+        );
+        assert_eq!(cut.unattempted, 2, "the remainder still stands: {cut:?}");
+
+        let present = map(vec![
+            defined(
+                "alpha lane",
+                "the crew that runs the beta sweep, the gamma job and the zephyr cache",
+            ),
+            defined("beta sweep", "the nightly cleanup of old files"),
+            defined("gamma job", "a scheduled cleanup of old files"),
+        ]);
+        let mut names = names_of(&present);
+        names.insert(
+            "zephyr cache".to_owned(),
+            RegisteredName {
+                term: "zephyr cache".to_owned(),
+                case_sensitive: false,
+            },
+        );
+        let cut = DependencyGraph::new(present, names).bounded_closure("alpha lane", 2);
+        assert_eq!(
+            cut.status,
+            Status::Unattempted(Unattempted::ClosureBound),
+            "an absent term the walk never reached read as grounded: {cut:?}"
+        );
+        assert_eq!(cut.unattempted, 1);
+        assert!(
+            cut.dependencies
+                .iter()
+                .all(|one| one.node.term != "zephyr cache" && one.node.status == Status::Grounded),
+            "what was checked holds; the verdict is about the rest: {cut:?}"
+        );
+    }
+
+    /// The adjacency stands once it's built, which is the structural
+    /// half of the term list's cost: no wall clock, since a hot machine
+    /// shouldn't decide this. A single check memoizes only the sourced
+    /// nodes it expands, so the popover doesn't pay for the list.
+    #[test]
+    fn the_adjacency_is_built_once_and_a_single_check_reads_only_what_it_visits() {
+        let fixture = || {
+            let mut moved = defined("splice", "the assembly output");
+            moved.sourced = false;
+            let present = map(vec![
+                defined("alpha lane", "the crew that runs the beta sweep"),
+                defined("beta sweep", "the nightly cleanup the gamma job schedules"),
+                defined("gamma job", "a scheduled cleanup of old files"),
+                defined("delta lane", "the lane the zephyr cache feeds"),
+                moved,
+            ]);
+            let mut names = names_of(&present);
+            names.insert(
+                "zephyr cache".to_owned(),
+                RegisteredName {
+                    term: "zephyr cache".to_owned(),
+                    case_sensitive: false,
+                },
+            );
+            DependencyGraph::new(present, names)
+        };
+
+        let mut held = fixture();
+        held.build_adjacency();
+        assert_eq!(
+            held.adjacency.keys().collect::<Vec<_>>(),
+            ["alpha lane", "beta sweep", "delta lane", "gamma job"],
+            "every sourced definition once, and neither a moved source nor an absent name"
+        );
+        assert_eq!(held.adjacency["delta lane"], ["zephyr cache"]);
+        let built = held.adjacency.clone();
+        for key in held.definition_keys() {
+            for bound in [0, 1, 12] {
+                let _ = held.bounded_closure(&key, bound);
+            }
+        }
+        assert_eq!(
+            held.adjacency, built,
+            "a closure rescanned the register for an edge the graph already held"
+        );
+        // An unchanged map alone wouldn't prove that, since a verdict
+        // that rescanned the register without recording anything would
+        // leave it unchanged too. So the words and the register move
+        // under the built edges: only a walk reading the adjacency can
+        // still find the chain, and the absent name at the end of it.
+        held.names.clear();
+        for definition in held.definitions.values_mut() {
+            definition.definition = "plain words about old files".to_owned();
+            definition.dependencies.clear();
+        }
+        let closed = held.bounded_closure("delta lane", 12);
+        assert_eq!(closed.status, Status::Dangling(Dangling::MissingDependency));
+        assert_eq!(
+            closed
+                .dependencies
+                .iter()
+                .map(|one| one.node.term.as_str())
+                .collect::<Vec<_>>(),
+            ["zephyr cache"],
+            "the verdict rescanned words the adjacency already answered for"
+        );
+        assert_eq!(
+            held.bounded_closure("alpha lane", 12).dependencies.len(),
+            2,
+            "the chain came from the edges rather than the words"
+        );
+
+        // Breadth first at a bound of one expands the root and the one
+        // term it took, since that term's edges name the remainder.
+        // The rest of the glossary is never read.
+        let mut single = fixture();
+        let cut = single.bounded_closure("alpha lane", 1);
+        assert_eq!(cut.unattempted, 1);
+        assert_eq!(
+            single.adjacency.keys().collect::<Vec<_>>(),
+            ["alpha lane", "beta sweep"]
+        );
+        // Asking again, wider, adds only the node the wider walk reaches.
+        let _ = single.bounded_closure("alpha lane", 12);
+        assert_eq!(
+            single.adjacency.keys().collect::<Vec<_>>(),
+            ["alpha lane", "beta sweep", "gamma job"]
         );
     }
 

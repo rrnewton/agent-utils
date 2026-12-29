@@ -1275,6 +1275,116 @@ fn a_blocked_scopes_title_candidate_goes_and_the_rest_stand() {
     );
 }
 
+#[test]
+fn held_whole_ids_answers_a_channel_in_one_batch_and_each_row_for_its_own_home() {
+    // `#3462`: a glossary snapshot asks whether its sources still link,
+    // and the answer is ids alone. A push snippet, a message the file
+    // doesn't hold and one another channel holds are all absent, while
+    // a row in doubt goes without discarding the rest of the batch.
+    let fx = Fixture::new("cache-held-whole-ids");
+    fx.list(
+        vec![
+            message("whole", "ada", "the definition site", T0),
+            threaded_root("weekly-root", "weekly", "the weekly thread", T0 + STEP, 1),
+        ],
+        T0 + STEP,
+        None,
+    );
+    fx.list_scope(
+        Scope::Thread("weekly".to_owned()),
+        vec![reply(
+            "in-thread",
+            "weekly",
+            "a reply that defines it",
+            T0 + 2 * STEP,
+        )],
+        T0 + 2 * STEP,
+        None,
+    );
+    fx.offer(
+        &fx.chan,
+        Observation::Push {
+            push: Push::Upsert {
+                message: Box::new(Incoming::new(
+                    message("snippet", "ada", "only a push", T0 + 3 * STEP),
+                    Scope::Main,
+                )),
+                update: false,
+                partial: true,
+            },
+            observed_ms: T0 + 3 * STEP,
+        },
+    );
+    let other = ChanKey::new("p", "C2");
+    fx.offer(
+        &other,
+        Observation::Listing(Listing {
+            scope: Scope::Main,
+            rows: vec![Incoming::new(
+                message("elsewhere", "ada", "another channel's site", T0),
+                Scope::Main,
+            )],
+            observed_ms: T0 + STEP,
+            proof: None,
+        }),
+    );
+    // Past one chunk of placeholders, since a glossary's sources can
+    // outnumber SQLite's variable limit where a dismissal's ids rarely do.
+    let mut wanted = ids(&["whole", "in-thread", "snippet", "elsewhere", "gone"]);
+    wanted.extend((0..500).map(|at| format!("missing-{at}")));
+    let whole = |chan: &ChanKey| {
+        fx.cache
+            .held_whole_ids(chan, &wanted)
+            .served()
+            .expect("served")
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        whole(&fx.chan),
+        BTreeSet::from(["in-thread".to_owned(), "whole".to_owned()]),
+        "a snippet, a missing message or another channel's row linked"
+    );
+    assert_eq!(
+        whole(&other),
+        BTreeSet::from(["elsewhere".to_owned()]),
+        "the batch answered for the wrong channel"
+    );
+    fx.cache
+        .block_scope(&fx.chan, &Scope::Thread("weekly".to_owned()));
+    assert_eq!(
+        whole(&fx.chan),
+        BTreeSet::from(["whole".to_owned()]),
+        "a doubted thread's source stood, or took the batch with it"
+    );
+    fx.cache
+        .unblock(&fx.chan, Some(&Scope::Thread("weekly".to_owned())));
+    fx.cache.block_scope(&fx.chan, &Scope::Main);
+    assert_eq!(
+        whole(&fx.chan),
+        BTreeSet::from(["in-thread".to_owned()]),
+        "Main in doubt discarded a source nobody doubted"
+    );
+    fx.cache.unblock(&fx.chan, Some(&Scope::Main));
+    // A damaged row loses itself and nothing else. The per-message read
+    // came back with no message for this one, while collecting the batch
+    // whole let its undecodable thread id fail the channel's query and
+    // dangle every source in it.
+    rusqlite::Connection::open(fx.path())
+        .expect("open")
+        .execute(
+            "UPDATE message SET thread_id = CAST(x'ff' AS TEXT) \
+             WHERE message_id = 'in-thread'",
+            [],
+        )
+        .expect("damage one row");
+    assert_eq!(
+        whole(&fx.chan),
+        BTreeSet::from(["whole".to_owned()]),
+        "one undecodable row took its channel with it"
+    );
+}
+
 #[tokio::test]
 async fn a_forum_name_survives_in_the_copy_and_joins_its_root() {
     // `#3470`: the copy didn't keep a forum thread's held name, so without

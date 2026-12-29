@@ -1659,6 +1659,29 @@ impl TermHistory {
     }
 }
 
+/// The name one deleted term last stood under, for a caller that
+/// discovers mentions in words (`#3462`).
+///
+/// A deletion isn't dated in this store: a retraction clears a scope's
+/// accepted meanings whole rather than ending their intervals, so a
+/// deleted term has no meaning at any date, the dates before somebody
+/// deleted it included. That makes the term vanish from every history
+/// view, which is right for the glossary a reader links and wrong for
+/// discovering what a definition's words lean on — a words-only
+/// definition naming the deleted term read grounded, at every date,
+/// because nothing registered the name. Dating deletions, so a meaning
+/// stands until its retraction, is a change of its own; what travels
+/// here is the name alone, and presence stays what replay says it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetractedName {
+    /// Normalized identity.
+    pub norm: String,
+    /// The term as its last accepted meaning spelled it.
+    pub term: String,
+    /// Only the exact case links, as that meaning had it.
+    pub case_sensitive: bool,
+}
+
 type Scope = (Option<String>, String);
 
 /// What one scope holds while the log is replayed in recorded order.
@@ -1666,6 +1689,11 @@ type Scope = (Option<String>, String);
 struct Held {
     accepted: Vec<DefinitionEvent>,
     proposals: Vec<ProposalEvent>,
+    /// The last meaning this scope accepted, kept through a retraction
+    /// so [`History::retracted_names`] can still name the term. A
+    /// proposal nobody accepted never lands here, and neither does a
+    /// tombstone for a term this store never defined.
+    last_accepted: Option<DefinitionEvent>,
 }
 
 impl History {
@@ -1694,10 +1722,9 @@ impl History {
                         &mut held,
                         (definition.channel.clone(), definition.norm.clone()),
                     );
-                    held.get_mut(&key)
-                        .expect("scoped")
-                        .accepted
-                        .push(definition.clone());
+                    let slot = held.get_mut(&key).expect("scoped");
+                    slot.last_accepted = Some(definition.clone());
+                    slot.accepted.push(definition.clone());
                 }
                 HistoryEvent::Proposal(proposal) => {
                     let key = scope(
@@ -1724,6 +1751,7 @@ impl History {
                         let proposal = slot.proposals.remove(at);
                         if decision.accepted {
                             if let Some(definition) = accepted(&proposal, decision) {
+                                slot.last_accepted = Some(definition.clone());
                                 slot.accepted.push(definition);
                             }
                         }
@@ -1922,6 +1950,7 @@ impl History {
                         Held {
                             accepted: legacy.accepted,
                             proposals,
+                            last_accepted: legacy.last_accepted,
                         },
                     )
                 }
@@ -1934,6 +1963,56 @@ impl History {
                 .unwrap_or_default();
             if let Some(term) = Self::term(scope, &norm, slot, uses) {
                 out.push(term);
+            }
+        }
+        out
+    }
+
+    /// The names of the terms one channel once defined and now doesn't
+    /// (`#3462`): what [`Self::for_channel`] can't carry, since a
+    /// retraction cleared the meanings and a history with none isn't a
+    /// term a reader links. The grounding register is the caller, and a
+    /// words-only definition naming one of these dangles instead of
+    /// reading as plain English.
+    ///
+    /// The scope rules are `for_channel`'s. A term any scope this channel
+    /// reads still defines isn't here, because its history registers the
+    /// dated or first meaning's name — a deleted scoped meaning beside a
+    /// standing legacy one included, since the legacy meaning is what
+    /// the channel reads. A term only another channel defined isn't here
+    /// either, whatever happened to it there, and a proposal alone
+    /// registers nothing: only a meaning somebody accepted, a decision's
+    /// included, leaves a name behind. Where both scopes accepted and
+    /// neither stands, the channel's own spelling and case rule answer,
+    /// as its meaning would have.
+    #[must_use]
+    pub fn retracted_names(&self, channel: &str) -> Vec<RetractedName> {
+        let (order, held) = self.replay();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut out = Vec::new();
+        for (scope, norm) in &order {
+            if !(scope.is_none() || scope.as_deref() == Some(channel)) || !seen.insert(norm.clone())
+            {
+                continue;
+            }
+            let scoped = held.get(&(Some(channel.to_owned()), norm.clone()));
+            let legacy = held.get(&(None, norm.clone()));
+            if [scoped, legacy]
+                .iter()
+                .flatten()
+                .any(|slot| !slot.accepted.is_empty())
+            {
+                continue;
+            }
+            if let Some(event) = scoped
+                .and_then(|slot| slot.last_accepted.as_ref())
+                .or_else(|| legacy.and_then(|slot| slot.last_accepted.as_ref()))
+            {
+                out.push(RetractedName {
+                    norm: norm.clone(),
+                    term: event.term.clone(),
+                    case_sensitive: event.case_sensitive,
+                });
             }
         }
         out
@@ -4258,6 +4337,139 @@ mod tests {
             );
             assert_eq!(std::fs::read(&victim).unwrap(), b"not yours\n");
         }
+    }
+
+    /// Which deleted terms leave a name for one channel (`#3462`). A
+    /// meaning somebody accepted does, a decision's included; a proposal
+    /// alone, another channel's term, and a term a standing legacy
+    /// meaning still defines don't.
+    #[test]
+    fn a_deleted_term_leaves_its_name_only_where_the_channel_defined_it() {
+        let dir = crate::testing::TempDir::new("history-retracted-names");
+        let path = glossary_path(dir.path());
+        let delete = |term: &str, channel: Option<&str>, at: &str| {
+            let mut held = row(term, "", at, "99");
+            held.deleted = true;
+            held.source = None;
+            held.channel = channel.map(str::to_owned);
+            append_row(&path, &held, 0).unwrap();
+        };
+        let mut zephyr = row(
+            "Zephyr Cache",
+            "the runner cache",
+            "2026-01-02T00:00:00Z",
+            "6",
+        );
+        zephyr.case_sensitive = true;
+        append_definition(&path, &zephyr, None, None).unwrap();
+        delete("Zephyr Cache", Some("c1"), "2026-02-01T00:00:00Z");
+        // A legacy term, deleted in its own scope.
+        let mut harbor = row(
+            "harbor",
+            "the queue a lane waits in",
+            "2026-01-03T00:00:00Z",
+            "7",
+        );
+        harbor.channel = None;
+        append_definition(&path, &harbor, None, None).unwrap();
+        delete("harbor", None, "2026-02-02T00:00:00Z");
+        // Another channel's, defined and deleted there.
+        let mut other = row("orbit lane", "their lane", "2026-01-04T00:00:00Z", "8");
+        other.channel = Some("c2".to_owned());
+        append_definition(&path, &other, None, None).unwrap();
+        delete("orbit lane", Some("c2"), "2026-02-03T00:00:00Z");
+        // A proposal alone, which was never a definition.
+        let proposal = ProposalEvent::coding_agent(
+            &row("gamma job", "maybe a cleanup", "2026-01-05T00:00:00Z", "9"),
+            None,
+            None,
+            false,
+        );
+        append_event(&path, &HistoryEvent::Proposal(proposal)).unwrap();
+        // A meaning a decision accepted, then deleted.
+        let proposal = ProposalEvent::coding_agent(
+            &row(
+                "splice",
+                "the assembly output",
+                "2026-01-06T00:00:00Z",
+                "10",
+            ),
+            None,
+            None,
+            false,
+        );
+        append_event(&path, &HistoryEvent::Proposal(proposal.clone())).unwrap();
+        decide(
+            dir.path(),
+            &proposal.id,
+            true,
+            "the coding agent",
+            DecisionRole::CodingAgent,
+            "",
+            "2026-01-07T00:00:00Z",
+        )
+        .unwrap();
+        delete("splice", Some("c1"), "2026-02-04T00:00:00Z");
+        // A scoped meaning deleted beside a legacy one that stands: the
+        // channel reads the legacy history, so nothing is retracted.
+        let mut legacy_gate = row("gate", "the legacy runner", "2026-01-08T00:00:00Z", "11");
+        legacy_gate.channel = None;
+        append_definition(&path, &legacy_gate, None, None).unwrap();
+        append_definition(
+            &path,
+            &row(
+                "gate",
+                "this channel's runner",
+                "2026-01-09T00:00:00Z",
+                "12",
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        delete("gate", Some("c1"), "2026-02-05T00:00:00Z");
+
+        let history = load_history(dir.path());
+        let names = history.retracted_names("c1");
+        assert_eq!(
+            names
+                .iter()
+                .map(|held| held.norm.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["harbor", "splice", "zephyr cache"]),
+            "{names:?}"
+        );
+        let zephyr = names
+            .iter()
+            .find(|held| held.norm == "zephyr cache")
+            .unwrap();
+        assert_eq!(zephyr.term, "Zephyr Cache");
+        assert!(zephyr.case_sensitive, "the case rule didn't travel");
+        assert_eq!(
+            history
+                .retracted_names("c2")
+                .iter()
+                .map(|held| held.norm.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["harbor", "orbit lane"]),
+            "a legacy deletion reads in every channel and a scoped one doesn't"
+        );
+        assert_eq!(
+            definitions(
+                history
+                    .for_channel("c1")
+                    .iter()
+                    .find(|term| term.norm == "gate")
+                    .unwrap()
+            ),
+            ["the legacy runner"]
+        );
+        // The deletion itself stays undated: no history carries the
+        // term at any date, which is why the name has to travel alone.
+        assert!(!history
+            .for_channel("c1")
+            .iter()
+            .any(|term| term.norm == "zephyr cache"));
     }
 
     /// Two different events under one id, which only a hand-edited or

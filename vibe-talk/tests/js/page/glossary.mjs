@@ -690,7 +690,9 @@ test("`#3462 wtf-grounding-page`: a definition explaining pidgin with more pidgi
   assert.deepStrictEqual(rows.map(([chip, status]) => [chip, status]),
     [["Grounded", "grounded"], ["Dangling", "dangling"], ["Unattempted", "unattempted"]],
     `the rows don't carry one of each: ${JSON.stringify(rows)}`);
-  assert.match(rows[1][2], /wave three.*no definition in this glossary/,
+  // "Stood", not "in this glossary": under an old message the term may be defined today,
+  // and it's the date the check couldn't satisfy.
+  assert.match(rows[1][2], /wave three.*no definition stood for it/,
     "the term nobody defined isn't named, which is the whole point of the server sending it");
   assert.match(rows[2][2], /gate.*Reviewed · its own dependencies weren't checked/);
   assert.match(page.el("glossary-popover-grounding-more").text(),
