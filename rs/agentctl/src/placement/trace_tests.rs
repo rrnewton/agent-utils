@@ -2,7 +2,7 @@
 //! no earlier test named or proved. Each test carries the design's own name, so the table in
 //! `ai_docs/plans/2026-12-28-remote-lane-placement-section13-trace.md` finds it verbatim.
 
-use super::super::census::{Attribution, ChannelHolds, Measured, ReconSource};
+use super::super::census::{Attribution, ChannelHolds, ReconSource};
 use super::super::channel::{
     ChannelConfig, ColdHome, Destination, ExportReceipt, ExportRequest, OutputsChannel,
     ReceiptStatus, UNDECLARED,
