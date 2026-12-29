@@ -9018,7 +9018,7 @@ const olderWalks = mountOlderWalks({
   measureBetween: (olderId, newerId, basePx, capPx) => timelineView.measureBetween(olderId, newerId, basePx, capPx),
   foundRow: () => filterPlaceOwner.foundRow(),
   keepingCardPlace, walkCursorOwed: timelineView.walkCursorOwed, loadOlder: timelineView.loadOlder,
-  guardQuietly: (fn) => guardQuietly(fn), renderJumpNewest, applySearch, refreshSearchCount: () => refreshSearchCount(), preservingScroll, inputStamp: () => scrollKeeping.inputStamp(), beginUserChange: () => scrollKeeping.beginUserChange(), toPosition: (area, top) => scrollKeeping.toPosition(area, top), intoView: (element, block) => scrollKeeping.intoView(element, block), setStatus,
+  guardQuietly: (fn) => guardQuietly(fn), renderJumpNewest, applySearch, refreshSearchCount: () => refreshSearchCount(), preservingScroll, inputStamp: () => scrollKeeping.inputStamp(), beginUserChange: () => scrollKeeping.beginUserChange(), toPosition: (area, top) => scrollKeeping.toPosition(area, top), nudge: (area, delta) => scrollKeeping.nudge(area, delta), intoView: (element, block) => scrollKeeping.intoView(element, block), setStatus,
   columnWork, columns, sideShowing, inColumn, columnSteps: () => /** @type {any} */ (columnSteps()), filterChanges,
   replyJumpCurrent: () => replyJumpTicket.current(), idsOf, rowMessages, plainReach, replyTally, chatServiceOf: (channel) => chatServiceOf(channel),
 });

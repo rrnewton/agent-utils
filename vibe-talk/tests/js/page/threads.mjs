@@ -3040,11 +3040,18 @@ test("`#2691 vibe-talk-thread-list-pack-unpack-last-k`: Unpack is one Packed/Unp
     "a state of the toggle greys read cards");
   assert.doesNotMatch(CSS_CODE, /data-unpack="unread"/, "the dropped state's rule is still in the stylesheet");
   // The scope controls stand on their own heading line, the K field chip-sized, so the
-  // heading's chips keep the room (and the taps) they had.
+  // heading's chips keep the room (and the taps) they had. On a phone they flow with
+  // the rest instead (`#3508 mobile-thread-list-blank`): reserving a line there put
+  // them below a chip that had already wrapped, and most of the heading was blank.
   assert.match(cssBlock("#side-heading"), /flex-wrap:\s*wrap/, "the heading cannot give the scope its line");
   const scope = cssBlock("#side-unpack-scope");
   assert.match(scope, /display:\s*inline-flex/);
   assert.match(scope, /flex:\s*1 0 100%/);
+  const phoneScope = cssBlockIn("(max-width: 599px)", "#side-unpack-scope");
+  assert.match(phoneScope, /flex:\s*0 1 auto/, "a phone still reserves a whole line for the scope");
+  assert.match(phoneScope, /margin-inline-start:\s*auto/, "the scope doesn't keep the chips' end on a phone");
+  assert.match(cssBlockIn("(max-width: 599px)", "#side-heading"), /gap:\s*0\.3rem/,
+    "a phone's chips don't stand close enough to share the packed line");
   assert.match(cssBlock("#side-unpack-k"), /width:\s*3em/, "the K field is not chip-sized");
   // Two columns' cards say no state.
   await press(page, page.el("side-scroll"), "u");

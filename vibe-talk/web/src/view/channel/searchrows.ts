@@ -1064,7 +1064,14 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
   function sayCardCount(): void {
     const typed = searchField.open() && searchTyped(searchField.query());
     const { cards, shown } = deps.cardCount();
-    setTextIfChanged(el("search-count") as never, typed ? `${shown} of ${cards} thread${cards === 1 ? "" : "s"}` : "");
+    const countEl = el("search-count");
+    // `#3508 mobile-thread-list-blank`: the cards' count is the short form,
+    // and it says so. A search carried here from All kept the long form's
+    // mark (`data-form="found"`, `#2200`), so "1 of 3 threads" took a line
+    // of its own under the field and the search bar grew a third row into
+    // the bucket panel below it.
+    if (countEl.getAttribute("data-form")) countEl.setAttribute("data-form", "");
+    setTextIfChanged(countEl as never, typed ? `${shown} of ${cards} thread${cards === 1 ? "" : "s"}` : "");
   }
 
   function pinnedEmptySentence(loaded: number, matched: number, searching: boolean, tally: SearchCount["tally"] | null = null, author: string = "everyone"): string {

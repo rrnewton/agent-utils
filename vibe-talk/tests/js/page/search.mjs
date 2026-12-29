@@ -3259,6 +3259,31 @@ test("`#2200 vibe-talk-search-tab-counts-match-cards`: in All, Main and Threads 
   assert.deepStrictEqual(foldSnapshot(page).visible, ["150", "152", "153", "200", "201", "202"]);
 });
 
+test("`#3508 mobile-thread-list-blank`: the bucket room is the rows the panel took, and the cards keep the short count", async () => {
+  // The owner: "above the word thread list there is empty blank space for
+  // no reason." The room was guessed from the width — two rows at phone
+  // width, whatever the counts and the phone's font actually wrapped to.
+  // The stylesheet now sizes it from the measured rows, one through every
+  // chip to a line; this host lays nothing out, so the browser walk
+  // (tests/thread_list_heading_browser.py) holds the pixels.
+  for (const [rows, room] of [["1", "3.7rem"], ["2", "calc(3.7rem + 2.9rem)"],
+      ["3", "calc(3.7rem + 2 * 2.9rem)"], ["4", "calc(3.7rem + 3 * 2.9rem)"]]) {
+    // Whole-rule text, since cssBlock splits a selector list on commas and
+    // this selector carries one inside :is().
+    assert.ok(CSS.includes(`[data-bucket-rows="${rows}"] :is(#scroll-area, #side-column) {\n  --bucket-head: ${room};`),
+      `${rows} measured rows don't size the room`);
+  }
+  // A search carried in from All: its count wore the long form there, with
+  // a line of its own, and the cards' short count must not keep that line.
+  const page = await foldPage("flat");
+  await searchServer(page, "theme");
+  assert.equal(page.el("search-count").getAttribute("data-form"), "found");
+  await pickThread(page, "threads");
+  assert.match(page.el("search-count").textContent, /threads?$/);
+  assert.equal(page.el("search-count").getAttribute("data-form"), "",
+    "the long form followed the search into the thread list");
+});
+
 test("`#2200 vibe-talk-search-tab-counts-match-cards`: an edited query lands where the fresh query lands, over random edit sequences", async () => {
   let seed = 2200;
   const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };

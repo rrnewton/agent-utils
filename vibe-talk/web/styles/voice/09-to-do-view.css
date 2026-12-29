@@ -1733,13 +1733,42 @@ li[data-labels-below] > .meta > .label-chips {
   --bucket-head: 3.7rem;
 }
 
-/* `#2200`: at phone width the chips can wrap to a second row; the head
-   room carries both rows, so the first result never stands under the
-   panel however the chips fall. */
+/* `#2200`: at phone width the chips can wrap to a second row; until the
+   panel can be measured, the head room carries both rows, so the first
+   result never stands under the panel however the chips fall. */
 @media (max-width: 480px) {
   #screen-main[data-searching][data-bucket-head] :is(#scroll-area, #side-column) {
     --bucket-head: calc(3.7rem + 2.9rem);
   }
+}
+
+/* `#3508 mobile-thread-list-blank`. Once the panel stands, the room is
+   the rows it actually took (`data-bucket-rows`, measured where the
+   chips are drawn and again whenever the panel resizes), never a guess
+   from the width. Whether three chips share a line turns on the counts
+   and on the phone's own font, which no breakpoint knows: in a phone
+   font they fit one line at 412px, and the second row this used to
+   reserve there stood as 54px of blank space above "Thread list" — the
+   owner's words were "above the word thread list there is empty blank
+   space for no reason". Larger type went the other way, with the panel
+   wrapping to three rows at 360px and covering the heading its two
+   reserved rows were meant to clear. Each row past the first is a chip
+   (2.5rem) and the panel's gap (0.4rem); four is every chip a thread
+   view can stand, one to a line. */
+#screen-main[data-searching][data-bucket-head][data-bucket-rows="1"] :is(#scroll-area, #side-column) {
+  --bucket-head: 3.7rem;
+}
+
+#screen-main[data-searching][data-bucket-head][data-bucket-rows="2"] :is(#scroll-area, #side-column) {
+  --bucket-head: calc(3.7rem + 2.9rem);
+}
+
+#screen-main[data-searching][data-bucket-head][data-bucket-rows="3"] :is(#scroll-area, #side-column) {
+  --bucket-head: calc(3.7rem + 2 * 2.9rem);
+}
+
+#screen-main[data-searching][data-bucket-head][data-bucket-rows="4"] :is(#scroll-area, #side-column) {
+  --bucket-head: calc(3.7rem + 3 * 2.9rem);
 }
 
 /* `#2425 vibe-talk-search-date-filter`. The date hint: the syntax reminder. `#2490

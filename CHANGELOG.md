@@ -7,6 +7,9 @@ Older changes are in the git history. If your team went down, start with the
 
 ## Week of 2026-12-27 (Dec 27 - Jan 2)
 
+**vibe-talk**
+- vibe-talk 0.35.2: a search leaves no empty row above "Thread list" on a phone, because the bucket room follows the rows the panel actually took instead of a guess from the width, larger type included, and the cards don't move when that room stands or changes rows, at the foot either way or in two columns; the heading itself packs onto one line and unpacks onto two (#3508 mobile-thread-list-blank).
+
 **agentctl**
 - agentctl 0.57.2: raise `ProviderCursor` limit to 256 KiB (with matching plugin frame and durable record bounds), prune idle Discord threads beyond `auto_archive_duration` from the cursor while still delivering later messages, and alarm the coordinator + mark `chat health` degraded when a subscription fails before receiving any item (#732).
 - agentctl 0.57.1: recognize running Antigravity CLI (`agy`) turns for `send --urgent` and deliver verified mid-turn follow-ups into `agy`'s framed composer while blocking live modals and preserving solid drafts (#719).

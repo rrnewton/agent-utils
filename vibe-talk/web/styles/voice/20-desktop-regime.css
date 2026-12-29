@@ -2281,8 +2281,21 @@ li.discord-message[data-root-continuation] .thread-replies {
   display: none;
 }
 
-/* On a phone the chips say less, so they and the title fit the row beside the glass. */
+/* On a phone the chips say less, so they and the title fit the row beside the glass.
+   `#3508 mobile-thread-list-blank`. They didn't, quite: at 360px the order chip took
+   a second line by itself even packed, and Unpacked made three lines at every ordinary
+   phone width, because `#2691`'s scope controls claimed a whole line of their own
+   below the chip that had already wrapped. Most of the heading was blank space above
+   the cards. The chips stand a little closer here, which keeps the packed heading on
+   one line, and the scope controls flow with the rest instead of reserving a line, so
+   they share the second line wherever a chip wraps and take only the room their own
+   controls need where none does. A desk keeps the scope's own line, where the column
+   has the width for its chips and nothing wraps under it. */
 @media (max-width: 599px) {
+  #side-heading {
+    gap: 0.3rem;
+  }
+
   #side-heading .chip-more,
   #side-heading .chip-whole {
     display: none;
@@ -2293,7 +2306,12 @@ li.discord-message[data-root-continuation] .thread-replies {
   }
 
   #side-heading .chip {
-    padding-inline: 0.55rem;
+    padding-inline: 0.45rem;
+  }
+
+  #side-unpack-scope {
+    flex: 0 1 auto;
+    margin-inline-start: auto;
   }
 }
 

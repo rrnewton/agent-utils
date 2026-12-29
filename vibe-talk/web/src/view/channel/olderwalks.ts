@@ -100,6 +100,8 @@ export interface OlderWalksDependencies {
   beginUserChange?(): void;
   /** Put `area` at a measured scroll position through the scroll owner (`#1251`). */
   toPosition(area: HTMLElement, top: number): void;
+  /** Move `area` by a measured delta through the scroll owner (`#1251`'s one relative write). */
+  nudge(area: HTMLElement, delta: number): void;
   /** Bring `element` into view through the scroll owner (`#1251`). */
   intoView?(element: Element, block: string): void;
   setStatus(text: string): void;
@@ -991,14 +993,74 @@ function searchedLoadedHits(): number {
  * lands below the reader is seen past its bottom edge). At the very top there is no hold: the
  * change lands with the key's own relayout, so the first result lays out below the panel's room
  * and never under the panel (`#2254`).
+ *
+ * `#3508 mobile-thread-list-blank`: that hold is Main's alone, and Main
+ * isn't the only list this room moves. In Main the room is padding inside
+ * `#scroll-area`, so holding a row absorbs it; over the thread list the
+ * same room is `#side-column`'s top padding (20-desktop-regime.css),
+ * outside `#side-scroll` entirely, so the list's window itself slides
+ * and shrinks while its scroll position never changes. Measured at
+ * 465px, counts that wrapped the chips onto a second row carried a
+ * scrolled card 46.4px down the screen while the hidden Main behind it
+ * absorbed the correction. Every caller here can do that — the measured
+ * rows, the room first reserved or dropped, the server line at Main's
+ * foot, whose change simply won't move the cards — so the cards are
+ * held here, once, beside Main rather than instead of it: Main stays
+ * laid out behind the list and its reader's place is still real.
+ *
+ * The hold is in viewport coordinates, because it has to be.
+ * `keepingCardPlace` stores a card's offset inside its scroller, and a
+ * window and a card that slide together keep that offset exactly, so
+ * it would measure no move and write nothing. What stands in for the
+ * cards is the first of `#side-scroll`'s children with a box — the
+ * cards' list, or a thread open in the column — since a change outside
+ * the scroller moves everything in it by the one amount.
+ *
+ * Measuring what that content did after the change, rather than pricing
+ * the padding, is what makes the ends come out right. At the foot a
+ * room that shrinks is absorbed by the browser's own clamp and the
+ * content doesn't move, so the delta reads nothing and nothing counts
+ * the clamp twice; a room that grows there leaves the reader a chip row
+ * above the newest card, and the delta is exactly what returns them.
+ * Two columns carry no bucket padding on the side column at all, so the
+ * delta is nothing there too, and a list laid out behind Transcripts
+ * keeps its cards' place because hidden isn't unlaid-out. At the very
+ * top the cards get no hold either, as Main's don't, and near it a room
+ * that shrinks by more than the reader had scrolled clamps at the top:
+ * that's the list's own end, not a place anyone can keep. The
+ * correction is synchronous and nothing settles after it — the foot
+ * keeper watches the content's size, which padding outside the
+ * scroller never changed, and the watchers that do see this list
+ * resize only fit the room past its foot and redraw its jump.
  */
 function holdingHeadChange(mutate: () => void): void {
+  // The left screen's own list by id, never the column being worked on:
+  // `el("scroll-area")` is this same element inside the side column, and
+  // measuring after the hold below is what keeps that case honest too,
+  // since a change that hold already absorbed reads as no move here.
+  const side = leftEl("side-scroll");
+  let held: { node: HTMLElement; top: number } | null = null;
+  if (side.scrollTop > 0) {
+    for (const child of side.children) {
+      if ((child as HTMLElement).hidden || typeof child.getBoundingClientRect !== "function") continue;
+      const rect = child.getBoundingClientRect();
+      if (rect.height > 0) {
+        held = { node: child as HTMLElement, top: rect.top };
+        break;
+      }
+    }
+  }
   if (el("scroll-area").scrollTop <= 0) {
     mutate();
-    return;
+  } else {
+    if (deps.beginUserChange) deps.beginUserChange();
+    preservingScroll(mutate, "other");
   }
-  if (deps.beginUserChange) deps.beginUserChange();
-  preservingScroll(mutate, "other");
+  if (held === null) return;
+  const now = held.node.getBoundingClientRect();
+  // The owner skips a write that wouldn't move the list (`#2066`), so a
+  // change the cards never felt costs this one measurement and no more.
+  if (now.height > 0) deps.nudge(side, now.top - held.top);
 }
 
 /**
@@ -1028,6 +1090,37 @@ function reserveHeadRoom(loadedHits: number): void {
  * there instead of re-searching the freshness anchor for a chip on every toggle. */
 function markBuckets(on: boolean): void {
   el("screen-main").toggleAttribute("data-buckets", on);
+}
+
+/**
+ * `#3508 mobile-thread-list-blank`: how many rows the bucket panel's chips
+ * actually stand on, or null where this host lays nothing out for them.
+ * The stylesheet sizes the head room from this (`data-bucket-rows`,
+ * 09-to-do-view.css), because a breakpoint can't know it: the counts and
+ * the phone's own font decide whether three chips share a line, and
+ * guessing two rows at phone width left a whole row of blank space above
+ * the thread list wherever they did, while larger type wrapped them to
+ * three and the panel covered the heading instead.
+ */
+function bucketRows(): number | null {
+  const row = el("search-bucket-row");
+  if (row.hidden || typeof row.getBoundingClientRect !== "function") return null;
+  const tops: number[] = [];
+  for (const chip of row.children) {
+    if ((chip as HTMLElement).hidden || typeof chip.getBoundingClientRect !== "function") continue;
+    const rect = chip.getBoundingClientRect();
+    if (!(rect.height > 0)) return null;
+    if (!tops.some((top) => Math.abs(rect.top - top) <= 2)) tops.push(rect.top);
+  }
+  return tops.length > 0 ? Math.min(tops.length, 4) : null;
+}
+
+/** `#3508`: the measured rows onto the screen, held as a head change is; a line that didn't move writes nothing. */
+function noteBucketRows(rows: number | null = bucketRows()): void {
+  if (rows === null) return;
+  const screenMain = el("screen-main");
+  if (screenMain.getAttribute("data-bucket-rows") === String(rows)) return;
+  holdingHeadChange(() => screenMain.setAttribute("data-bucket-rows", String(rows)));
 }
 
 function hideBucketChips(): void {
@@ -2296,6 +2389,12 @@ function renderServerSearch() {
   // threads moved to the search bar, so the row carries buckets alone.)
   if (bucketRow.hidden === anyChip) bucketRow.hidden = !anyChip;
   markBuckets(anyChip);
+  // `#3508`: with the chips drawn, the room above is the rows they took.
+  // In this same pass, so no frame ever shows the width's guess beside
+  // the panel that disproves it; a refined query keeps the last measured
+  // rows while its chips are retired, which is the stable room `#1899`
+  // asks for, and its own chips correct it when they land.
+  if (anyChip) noteBucketRows();
   // `#1901 vibe-talk-search-late-hits-shift-anchor`: a late round (a gated
   // second page, a Search-further-back grow) inserts its hits above the
   // reader's anchor with scrollTop unchanged, shifting what they read down
@@ -2655,6 +2754,15 @@ function renderOlderControl() {
 // THE PAGE ONLY. No route is new, and nothing reaches the server that a scroll up would not have sent.
 
 /** How many older pages one tap of "Search before …", or Enter in the search field, reads at most. */
+
+  // `#3508`: the panel wraps and unwraps as the width, the type or the
+  // counts change, and not every one of those redraws the search — a
+  // rotation redraws nothing here. The room follows the panel itself.
+  // Sizing the list's head moves no part of the panel (it floats on its
+  // anchor), so this can't answer its own change.
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(() => noteBucketRows()).observe(el("search-bucket-row"));
+  }
 
   return {
     measureFarSeams,
