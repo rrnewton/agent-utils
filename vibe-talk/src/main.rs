@@ -435,6 +435,13 @@ async fn main() -> anyhow::Result<()> {
     let mut argv = std::env::args().skip(1);
     match argv.next().as_deref() {
         Some("doctor") => return doctor(argv),
+        Some("status") => {
+            let code = vibe_talk::status_cli::run_cli(argv).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
         Some("pair-link") => return pair_link(argv).await,
         Some("recap") => return recap(argv).await,
         Some("prompts") => return prompts(argv),

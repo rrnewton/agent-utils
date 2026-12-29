@@ -202,6 +202,7 @@ pub fn summarizer_health(state: &AppState) -> crate::summarize::health::Summariz
                 state: "ok".to_owned(),
                 ..Default::default()
             },
+            exhausted_backends: Vec::new(),
         },
     );
     if base.overall == "ok" {

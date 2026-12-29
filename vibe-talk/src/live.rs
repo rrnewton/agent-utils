@@ -6125,6 +6125,7 @@ mod tests {
                 state: "ok".to_owned(),
                 ..Default::default()
             },
+            exhausted_backends: Vec::new(),
         };
         assert_eq!(
             summaries_initial_event(degraded_report),
@@ -6142,6 +6143,7 @@ mod tests {
                 state: "ok".to_owned(),
                 ..Default::default()
             },
+            exhausted_backends: Vec::new(),
         };
         assert_eq!(
             summaries_initial_event(ok_report).overall,

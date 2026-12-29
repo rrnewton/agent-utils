@@ -1217,6 +1217,8 @@ fn health_body(state: &AppState) -> serde_json::Value {
             "headline": health.headline,
             "configured": state.summarizer.unavailable_reason().is_none(),
             "backend": state.summarizer.backend(),
+            "active_backend": state.summarizer.active_backend(),
+            "exhausted_backends": health.exhausted_backends,
             "thread_summaries_enabled": state.summarizer.names_threads()
                 && state.summarizer.unavailable_reason().is_none(),
             "discuss_enabled": state.catchup_summarizer.is_some(),
