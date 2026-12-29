@@ -2630,3 +2630,123 @@ fn the_refusal_counter_changes_reason_and_clock_bound_feeds_it() {
     assert_eq!(export.asks.refusal.count, 0);
     assert_eq!(export.asks.refusal.reason, None);
 }
+
+// ---------- the traceability table is checked, not trusted ----------
+
+/// The words between backticks in `text`, in order.
+fn backticked(text: &str) -> Vec<&str> {
+    text.split('`').skip(1).step_by(2).collect()
+}
+
+/// The names of every `#[test]` function in the module's own sources.
+fn test_names() -> BTreeSet<&'static str> {
+    const SOURCES: &[&str] = &[
+        include_str!("adapter_tests.rs"),
+        include_str!("channel_tests.rs"),
+        include_str!("export_tests.rs"),
+        include_str!("geometry.rs"),
+        include_str!("harvest_tests.rs"),
+        include_str!("lease.rs"),
+        include_str!("reconcile_tests.rs"),
+        include_str!("census.rs"),
+        include_str!("store.rs"),
+        include_str!("tests.rs"),
+        include_str!("trace_tests.rs"),
+    ];
+    let mut names = BTreeSet::new();
+    for source in SOURCES {
+        for chunk in source.split("#[test]").skip(1) {
+            if let Some(rest) = chunk.split_once("fn ").map(|(_, rest)| rest) {
+                let name = rest.split('(').next().unwrap_or("").trim();
+                if !name.is_empty() {
+                    names.insert(name);
+                }
+            }
+        }
+    }
+    names
+}
+
+#[test]
+fn the_section13_table_names_every_design_name_and_cites_only_real_tests() {
+    const TABLE: &str = include_str!(
+        "../../../../ai_docs/plans/2026-12-28-remote-lane-placement-section13-trace.md"
+    );
+    const DESIGN: &str =
+        include_str!("../../../../ai_docs/plans/2026-12-28-remote-lane-placement.md");
+    // The design's own list: the proof-plan table of section 13.
+    let from = DESIGN
+        .find("| Group | Tests (each named for what it proves) |")
+        .expect("the proof plan table");
+    let to = DESIGN
+        .find("The fake cannot prove kernel quota enforcement")
+        .expect("the paragraph after it");
+    let mut design: Vec<&str> = Vec::new();
+    for word in backticked(&DESIGN[from..to]) {
+        let name_like = word
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if name_like && word.contains('_') && !design.contains(&word) {
+            design.push(word);
+        }
+    }
+    assert!(
+        design.len() > 200,
+        "the design lists {} names",
+        design.len()
+    );
+
+    let tests = test_names();
+    let limits: BTreeSet<&str> = TABLE
+        .lines()
+        .filter_map(|line| line.strip_prefix("- **L"))
+        .filter_map(|rest| rest.split(',').next())
+        .collect();
+    assert!(!limits.is_empty(), "the named limits are defined");
+
+    let mut seen: Vec<&str> = Vec::new();
+    for line in TABLE.lines() {
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        // `| n | name | status | tests | limit |` has an empty cell at each end.
+        if cells.len() != 7 || cells[1].parse::<u32>().is_err() {
+            continue;
+        }
+        let (name, status, cited, limit) = (backticked(cells[2]), cells[3], cells[4], cells[5]);
+        assert_eq!(name.len(), 1, "{line}");
+        let name = name[0];
+        assert!(!seen.contains(&name), "{name} is in the table twice");
+        seen.push(name);
+        let cited = backticked(cited);
+        assert!(!cited.is_empty(), "{name} cites no test");
+        for test in &cited {
+            assert!(
+                tests.contains(test),
+                "{name} cites {test}, which is not a test"
+            );
+        }
+        match status {
+            "verbatim" => assert_eq!(cited, vec![name], "a verbatim row cites itself"),
+            "mapped" => assert!(!cited.contains(&name) || cited.len() > 1, "{name}"),
+            other => panic!("{name}: unknown status {other}"),
+        }
+        if status == "verbatim" {
+            assert!(tests.contains(name), "{name} is claimed verbatim");
+        }
+        if !limit.is_empty() {
+            assert!(
+                limits.contains(limit.trim_start_matches('L')),
+                "{name} names the limit {limit}, which is not defined"
+            );
+        }
+    }
+    let missing: Vec<&&str> = design.iter().filter(|n| !seen.contains(n)).collect();
+    assert!(
+        missing.is_empty(),
+        "design names the table lacks: {missing:?}"
+    );
+    let extra: Vec<&&str> = seen.iter().filter(|n| !design.contains(n)).collect();
+    assert!(
+        extra.is_empty(),
+        "table rows the design does not list: {extra:?}"
+    );
+}
