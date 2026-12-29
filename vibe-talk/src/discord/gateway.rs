@@ -362,6 +362,10 @@ fn track_thread(session: &mut Session, guild: &str, thread: &Value) {
     if thread["thread_metadata"]["archived"].as_bool() == Some(true) {
         session.threads.remove(id);
     } else {
+        let name = thread["name"].as_str().map(str::to_owned);
+        if let Some(title) = name.as_deref() {
+            crate::short_refs::note_thread_title(parent, id, title);
+        }
         session.threads.insert(
             id.to_owned(),
             ThreadRoute {
@@ -371,7 +375,7 @@ fn track_thread(session: &mut Session, guild: &str, thread: &Value) {
                 // `GUILD_CREATE`, `THREAD_LIST_SYNC`, `THREAD_CREATE` and
                 // `THREAD_UPDATE` alike — so the name stays current through
                 // a rename rather than standing from the first sync.
-                name: thread["name"].as_str().map(str::to_owned),
+                name,
             },
         );
     }

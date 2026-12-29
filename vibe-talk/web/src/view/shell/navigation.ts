@@ -1490,7 +1490,9 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
           const label = messageLinkLabel(ref);
           kid.replaceChildren(document.createTextNode(label));
         }
-        kid.setAttribute("title", "Opens here");
+        if (!kid.getAttribute("title")) {
+          kid.setAttribute("title", "Opens here");
+        }
       }
     };
     walk(box);

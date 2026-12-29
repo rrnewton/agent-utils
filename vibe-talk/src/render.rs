@@ -1182,8 +1182,7 @@ impl RenderCache {
         channel: Option<&str>,
     ) -> Option<String> {
         let key = self.key(text, markup, rule, mentions, profiles, channel);
-        let names_stamp =
-            crate::pr_names::stamp() ^ crate::short_refs::thread_slugs_stamp().rotate_left(32);
+        let names_stamp = dynamic_names_stamp();
         let prefixes_stamp = document_prefixes().stamp();
         let mut generations = self
             .generations
@@ -1256,8 +1255,7 @@ impl RenderCache {
             mentions: mentions.to_vec(),
             profiles: profiles.map(str::to_owned),
             channel: channel.map(str::to_owned),
-            names_stamp: crate::pr_names::stamp()
-                ^ crate::short_refs::thread_slugs_stamp().rotate_left(32),
+            names_stamp: dynamic_names_stamp(),
             prefixes_stamp: document_prefixes().stamp(),
             html: html.to_owned(),
         };
@@ -1490,14 +1488,38 @@ impl<'a> ammonia::UrlRelativeEvaluate<'a> for TrustedRelative<'a> {
 /// and code is text — and the value written is percent-encoded, so it needs no escaping. The
 /// sanitizer keeps each attribute (`data-doc` included) when it sees the body again
 /// ([`mark_restated`]), which is what lets a headed body keep both marks.
+/// Combined stamp of every dynamic name/reference source that affects rendered HTML:
+/// PR names, filed thread slugs, `short-refs.json` files, channel names, and observed Discord
+/// thread titles. When any of these changes, cached rendered bodies invalidate automatically.
+fn dynamic_names_stamp() -> u64 {
+    crate::pr_names::stamp()
+        ^ crate::short_refs::thread_slugs_stamp().rotate_left(16)
+        ^ crate::short_refs::stamp().rotate_left(32)
+        ^ crate::short_refs::channel_names_stamp().rotate_left(48)
+        ^ crate::short_refs::observed_threads_stamp().rotate_left(7)
+}
+
+/// Mark every recognized chat message link in sanitized HTML with `data-msg` (and `data-shortref`
+/// where appropriate), and rewrite internal `SHORTREF_HOST` placeholders to their in-app deep
+/// links. Handles any attribute ordering on `<a>` (e.g. `<a class="mention" href="...">`).
 fn mark_message_links(html: &str) -> String {
-    const OPEN: &str = "<a href=\"";
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
-    while let Some(at) = rest.find(OPEN) {
-        let start = at + OPEN.len();
-        let Some(end) = rest[start..].find('"').map(|end| start + end) else {
+    while let Some(at) = rest.find("<a ") {
+        let Some(tag_end) = rest[at..].find('>').map(|off| at + off) else {
             break;
+        };
+        let tag = &rest[at..tag_end];
+        let Some(href_rel) = tag.find("href=\"") else {
+            out.push_str(&rest[..=tag_end]);
+            rest = &rest[tag_end + 1..];
+            continue;
+        };
+        let start = at + href_rel + "href=\"".len();
+        let Some(end) = rest[start..tag_end].find('"').map(|off| start + off) else {
+            out.push_str(&rest[..=tag_end]);
+            rest = &rest[tag_end + 1..];
+            continue;
         };
         let mut href = String::with_capacity(end - start);
         push_decoded(&mut href, &rest[start..end]);
@@ -1508,20 +1530,23 @@ fn mark_message_links(html: &str) -> String {
             out.push_str(&deep_link);
             out.push_str(&rest[end..=end]);
             out.push_str(&format!(
-                " {}=\"{}\" data-shortref=\"{kind}\"",
+                " {}=\"{}\"",
                 crate::message_links::ATTRIBUTE,
                 target.attribute()
             ));
+            if let Some(kind) = kind {
+                out.push_str(&format!(" data-shortref=\"{kind}\""));
+            }
             rest = &rest[end + 1..];
             continue;
         }
         // An internal address no shape matches is plain text, never a link:
         // the placeholder host must not reach the page carrying it. `#2579`.
         if href.starts_with(SHORTREF_HOST) {
-            let Some(tag_end) = rest[end..].find('>').map(|at| end + at) else {
-                break;
-            };
-            let Some(close) = rest[tag_end + 1..].find("</a>").map(|at| tag_end + 1 + at) else {
+            let Some(close) = rest[tag_end + 1..]
+                .find("</a>")
+                .map(|off| tag_end + 1 + off)
+            else {
                 break;
             };
             out.push_str(&rest[..at]);
@@ -1547,6 +1572,23 @@ fn mark_message_links(html: &str) -> String {
                 rest = &rest[end + 1..];
                 continue;
             }
+            // A Discord permalink to a thread or a message inside a thread carries the thread's
+            // own snowflake as its channel segment; resolve it through short-refs / observed
+            // threads so `data-msg` names the served parent channel and opens in-app.
+            if let Some((resolved_target, short_kind)) =
+                discord_short_ref_target(&target, &rest[end + 1..])
+            {
+                out.push_str(&format!(
+                    " {}=\"{}\"",
+                    crate::message_links::ATTRIBUTE,
+                    resolved_target.attribute()
+                ));
+                if let Some(kind) = short_kind {
+                    out.push_str(&format!(" data-shortref=\"{kind}\""));
+                }
+                rest = &rest[end + 1..];
+                continue;
+            }
             out.push_str(&format!(
                 " {}=\"{}\"",
                 crate::message_links::ATTRIBUTE,
@@ -1564,6 +1606,84 @@ fn mark_message_links(html: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Resolve a Discord message or thread permalink against `short-refs` / observed threads so
+/// links pointing at a Discord thread snowflake carry the parent channel Vibe Talk serves,
+/// and links shortened to `✉️NNN` / `🧵NNN` carry `data-shortref`.
+fn discord_short_ref_target(
+    target: &crate::message_links::Target,
+    after_tag: &str,
+) -> Option<(crate::message_links::Target, Option<&'static str>)> {
+    if target.service != crate::message_links::Service::Discord {
+        return None;
+    }
+    let label = after_tag
+        .split_once('>')
+        .map(|(_, after)| after.split('<').next().unwrap_or(""))
+        .unwrap_or("");
+    let refs = crate::short_refs::short_refs();
+    if let Some(msg_id) = target.message.as_deref() {
+        if let Some((_n, resolved)) = refs.find_message(&target.channel, msg_id) {
+            let short_kind = label.starts_with('✉').then_some("email");
+            return Some((
+                crate::message_links::Target {
+                    service: crate::message_links::Service::Discord,
+                    channel: resolved.channel,
+                    message: resolved.message,
+                    thread: resolved.thread,
+                },
+                short_kind,
+            ));
+        }
+        if let Some((_n, resolved)) = refs.find_thread(&target.channel) {
+            return Some((
+                crate::message_links::Target {
+                    service: crate::message_links::Service::Discord,
+                    channel: resolved.channel,
+                    message: Some(msg_id.to_owned()),
+                    thread: resolved.thread,
+                },
+                None,
+            ));
+        }
+        if let Some((parent, _)) = crate::short_refs::observed_thread(&target.channel) {
+            return Some((
+                crate::message_links::Target {
+                    service: crate::message_links::Service::Discord,
+                    channel: parent,
+                    message: Some(msg_id.to_owned()),
+                    thread: Some(target.channel.clone()),
+                },
+                None,
+            ));
+        }
+        return None;
+    }
+    if let Some((_n, resolved)) = refs.find_thread(&target.channel) {
+        let short_kind = label.starts_with('🧵').then_some("thread");
+        return Some((
+            crate::message_links::Target {
+                service: crate::message_links::Service::Discord,
+                channel: resolved.channel,
+                message: None,
+                thread: resolved.thread,
+            },
+            short_kind,
+        ));
+    }
+    if let Some((parent, _)) = crate::short_refs::observed_thread(&target.channel) {
+        return Some((
+            crate::message_links::Target {
+                service: crate::message_links::Service::Discord,
+                channel: parent,
+                message: None,
+                thread: Some(target.channel.clone()),
+            },
+            Some("thread"),
+        ));
+    }
+    None
 }
 
 /// The thread target a bridge-expanded thread reference names, or `None`: `target` is what
@@ -1614,7 +1734,9 @@ fn bridge_thread_target(
 /// in-app deep-link address for its `href`, the [`crate::message_links::Target`] for its
 /// `data-msg`, and its kind (`thread` or `email`) for `data-shortref`. The deep link is the
 /// fallback a browser follows when the page does not take the tap. `#1565`.
-fn short_ref_link(href: &str) -> Option<(String, crate::message_links::Target, &'static str)> {
+fn short_ref_link(
+    href: &str,
+) -> Option<(String, crate::message_links::Target, Option<&'static str>)> {
     let path = href.strip_prefix(SHORTREF_HOST)?;
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     let target =
@@ -1635,9 +1757,14 @@ fn short_ref_link(href: &str) -> Option<(String, crate::message_links::Target, &
         if let Some(thread) = thread {
             deep.push_str(&format!(":{}", short_ref_encode(thread)));
         }
-        (deep, target(channel, Some(message), thread), "email")
+        (deep, target(channel, Some(message), thread), Some("email"))
     };
     match parts.as_slice() {
+        ["channel", channel] if !channel.is_empty() => Some((
+            format!("?c={}", short_ref_encode(channel)),
+            target(channel, None, None),
+            None,
+        )),
         ["thread", channel, root] if !root.is_empty() => Some((
             format!(
                 "?c={}&v=thread&t={}",
@@ -1645,7 +1772,7 @@ fn short_ref_link(href: &str) -> Option<(String, crate::message_links::Target, &
                 short_ref_encode(root)
             ),
             target(channel, None, Some(root)),
-            "thread",
+            Some("thread"),
         )),
         // A top-level message has no thread part (`#2579`): the same
         // deep link a reply gets, without its thread suffix.
@@ -3935,6 +4062,46 @@ fn label_link<'a>(node: &'a AstNode<'a>, names: Names, channel: Option<&str>) {
     {
         return;
     }
+    // A bare `discord.com/channels/...` link to a message or thread we have a short-ref
+    // number for draws as `✉️NNN` or `🧵NNN` (with slug if filed), keeping the full
+    // Discord address as its `title` tooltip.
+    if is_address {
+        if let Some(target) = crate::message_links::recognize(&link.url) {
+            if target.service == crate::message_links::Service::Discord {
+                let refs = crate::short_refs::short_refs();
+                let short_label = if let Some(msg_id) = target.message.as_deref() {
+                    refs.find_message(&target.channel, msg_id)
+                        .map(|(n, _)| format!("✉️{n}"))
+                } else {
+                    refs.find_thread(&target.channel).map(|(n, resolved)| {
+                        let slug = match names {
+                            Names::Page => resolved.thread.as_deref().and_then(|root| {
+                                crate::short_refs::thread_slug(&resolved.channel, root)
+                            }),
+                            _ => None,
+                        };
+                        short_ref_label(
+                            ShortRefKind::Thread,
+                            &format!(":thread:{n}"),
+                            slug.as_deref(),
+                        )
+                    })
+                };
+                if let Some(label) = short_label {
+                    link.title = link.url.clone();
+                    drop(ast);
+                    let kids: Vec<_> = node.children().collect();
+                    if let Some((first, rest)) = kids.split_first() {
+                        first.data.borrow_mut().value = NodeValue::Text(label.into());
+                        for kid in rest {
+                            kid.detach();
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
     let name = match (names, &thread) {
         (Names::Page, Some(thread)) => crate::pr_names::name_for(thread, true),
         _ => None,
@@ -3986,16 +4153,21 @@ fn merge_text<'a>(root: &'a AstNode<'a>) {
 }
 
 /// One piece of a text node: words, or a chip and the text it shows. A user chip carries
-/// the profile address it links to when one could be derived (`profiles`), and a channel
-/// chip never does. `#1722 vibe-talk-mention-link-not-clickable`.
+/// the profile address it links to when one could be derived (`profiles`); a known channel
+/// or thread chip carries an in-app placeholder link (`SHORTREF_HOST`) and `"Opens here"`
+/// title so `mark_message_links` turns it into an in-app jump.
 enum Piece {
     Text(String),
-    Chip { label: String, href: Option<String> },
+    Chip {
+        label: String,
+        href: Option<String>,
+        title: Option<String>,
+    },
 }
 
 /// A text node's text, cut at every mention. A user mention `mentions` names shows `@` and the
-/// name; any other shows its id with `@` or `#`. With `profiles` a user mention also carries
-/// its profile address, `{profiles}/team/{id}`; a channel mention never does.
+/// name; a `<#id>` channel/thread mention known to this server shows its name and links
+/// in-app; any other shows its id with `@` or `#`.
 fn mention_pieces(text: &str, mentions: &[MentionName], profiles: Option<&str>) -> Vec<Piece> {
     let mut pieces = Vec::new();
     let mut plain = String::new();
@@ -4008,21 +4180,59 @@ fn mention_pieces(text: &str, mentions: &[MentionName], profiles: Option<&str>) 
                 if !plain.is_empty() {
                     pieces.push(Piece::Text(std::mem::take(&mut plain)));
                 }
-                let id = chip.strip_prefix('@');
-                let named = id.and_then(|id| {
-                    mentions
-                        .iter()
-                        .find(|mention| mention.id == id)
-                        .map(|mention| format!("@{}", mention.name))
-                });
-                let href = match (profiles, id) {
-                    (Some(base), Some(id)) => Some(format!("{base}/team/{id}")),
-                    _ => None,
-                };
-                pieces.push(Piece::Chip {
-                    label: named.unwrap_or(chip),
-                    href,
-                });
+                if let Some(channel_id) = chip.strip_prefix('#') {
+                    match crate::short_refs::resolve_channel_mention(channel_id) {
+                        Some(crate::short_refs::MentionTarget::Channel { channel, name }) => {
+                            pieces.push(Piece::Chip {
+                                label: format!("#{name}"),
+                                href: Some(format!(
+                                    "{SHORTREF_HOST}/channel/{}",
+                                    short_ref_encode(&channel)
+                                )),
+                                title: Some("Opens here".to_owned()),
+                            });
+                        }
+                        Some(crate::short_refs::MentionTarget::Thread {
+                            channel,
+                            thread,
+                            label,
+                        }) => {
+                            pieces.push(Piece::Chip {
+                                label,
+                                href: Some(format!(
+                                    "{SHORTREF_HOST}/thread/{}/{}",
+                                    short_ref_encode(&channel),
+                                    short_ref_encode(&thread)
+                                )),
+                                title: Some("Opens here".to_owned()),
+                            });
+                        }
+                        None => {
+                            pieces.push(Piece::Chip {
+                                label: chip,
+                                href: None,
+                                title: None,
+                            });
+                        }
+                    }
+                } else {
+                    let id = chip.strip_prefix('@');
+                    let named = id.and_then(|id| {
+                        mentions
+                            .iter()
+                            .find(|mention| mention.id == id)
+                            .map(|mention| format!("@{}", mention.name))
+                    });
+                    let href = match (profiles, id) {
+                        (Some(base), Some(id)) => Some(format!("{base}/team/{id}")),
+                        _ => None,
+                    };
+                    pieces.push(Piece::Chip {
+                        label: named.unwrap_or(chip),
+                        href,
+                        title: None,
+                    });
+                }
                 rest = &tail[length..];
             }
             None => {
@@ -4039,19 +4249,13 @@ fn mention_pieces(text: &str, mentions: &[MentionName], profiles: Option<&str>) 
 }
 
 /// Put `pieces` where `node` was.
-///
-/// A chip is a raw node: its text is the mention's id with `@` or `#`, which
-/// [`crate::discord::markup::mention_at`] admits only as ASCII letters and digits, or `@` and the
-/// name of the person it names, which is anybody's choice and is escaped here. Its address,
-/// when it has one, is a validated https origin, `/team/` and that same id, so it holds no
-/// character an attribute would have to escape. The sanitizer still reads it, keeping the
-/// element and its one allowed class and nothing else, and giving every link its new-tab
-/// target as it gives any other.
 fn replace_with<'a>(arena: &'a Arena<'a>, node: &'a AstNode<'a>, pieces: Vec<Piece>) {
     for piece in pieces {
         let value = match piece {
             Piece::Text(text) => NodeValue::Text(text.into()),
-            Piece::Chip { label, href: None } => {
+            Piece::Chip {
+                label, href: None, ..
+            } => {
                 let mut raw = format!("<span class=\"{MENTION_CLASS}\">");
                 escape_text(&mut raw, &label);
                 raw.push_str("</span>");
@@ -4060,8 +4264,15 @@ fn replace_with<'a>(arena: &'a Arena<'a>, node: &'a AstNode<'a>, pieces: Vec<Pie
             Piece::Chip {
                 label,
                 href: Some(href),
+                title,
             } => {
-                let mut raw = format!("<a class=\"{MENTION_CLASS}\" href=\"{href}\">");
+                let mut raw = format!("<a class=\"{MENTION_CLASS}\" href=\"{href}\"");
+                if let Some(title) = title {
+                    raw.push_str(" title=\"");
+                    escape_text(&mut raw, &title);
+                    raw.push('"');
+                }
+                raw.push('>');
                 escape_text(&mut raw, &label);
                 raw.push_str("</a>");
                 NodeValue::Raw(raw)
@@ -8349,5 +8560,111 @@ mod short_ref_tests {
         assert!(html.contains(":wave:42"), "{html}");
         assert!(!html.contains("data-shortref"), "{html}");
         assert!(!html.contains("shortref-unknown"), "{html}");
+    }
+
+    #[test]
+    fn render_cache_invalidates_when_short_refs_change() {
+        let body = "see :email:1228 for details";
+        let _empty = ShortRefsGuard::set(ShortRefs::default(), None);
+        let before = super::to_html_named_in(
+            body,
+            Markup::Discord,
+            &[],
+            None,
+            Some("1538907155300745327"),
+        );
+        assert!(!before.contains("data-shortref=\"email\""), "{before}");
+
+        let updated = ShortRefs::parse(
+            r#"{"schema":"agentctl-short-refs/v1","threads":[],"messages":[{"n":1228,"channel":"1538907155300745327","message":"1587472140297568318"}]}"#,
+        )
+        .expect("updated short-refs parses");
+        let _with_ref = ShortRefsGuard::set(updated, None);
+        let after = super::to_html_named_in(
+            body,
+            Markup::Discord,
+            &[],
+            None,
+            Some("1538907155300745327"),
+        );
+        assert!(after.contains("data-shortref=\"email\""), "{after}");
+        assert!(after.contains("✉️1228"), "{after}");
+        assert!(
+            after.contains("data-msg=\"discord:1538907155300745327:1587472140297568318:\""),
+            "{after}"
+        );
+    }
+
+    #[test]
+    fn discord_permalinks_shorten_to_short_refs_with_full_url_tooltip() {
+        let refs = ShortRefs::parse(
+            r#"{"schema":"agentctl-short-refs/v1","threads":[{"n":1133,"channel":"1538907155300745327","root_ts":"1586157499961315389","root_message":"1587485200160526487"}],"messages":[{"n":1228,"channel":"1538907155300745327","message":"1587472140297568318","thread_root_ts":"1586157499961315389"}]}"#,
+        )
+        .expect("discord short-refs parses");
+        let _guard = ShortRefsGuard::set(refs, None);
+
+        let msg_url = "https://discord.com/channels/1532413953513230568/1586157499961315389/1587472140297568318";
+        let msg_html = to_html(msg_url, Markup::Discord);
+        assert!(msg_html.contains(">✉️1228</a>"), "{msg_html}");
+        assert!(
+            msg_html.contains(&format!("title=\"{msg_url}\"")),
+            "{msg_html}"
+        );
+        assert!(msg_html.contains("data-shortref=\"email\""), "{msg_html}");
+        assert!(
+            msg_html.contains(
+                "data-msg=\"discord:1538907155300745327:1587472140297568318:1586157499961315389\""
+            ),
+            "{msg_html}"
+        );
+
+        let thread_url = "https://discord.com/channels/1532413953513230568/1586157499961315389";
+        let thread_html = to_html(thread_url, Markup::Discord);
+        assert!(thread_html.contains(">🧵1133</a>"), "{thread_html}");
+        assert!(
+            thread_html.contains(&format!("title=\"{thread_url}\"")),
+            "{thread_html}"
+        );
+        assert!(
+            thread_html.contains("data-shortref=\"thread\""),
+            "{thread_html}"
+        );
+        assert!(
+            thread_html.contains("data-msg=\"discord:1538907155300745327::1586157499961315389\""),
+            "{thread_html}"
+        );
+    }
+
+    #[test]
+    fn known_channel_and_thread_mentions_become_clickable_in_app_links() {
+        let _channels = crate::short_refs::ChannelNamesGuard::set(vec![(
+            "1538907155300745327".to_owned(),
+            "agi-coord".to_owned(),
+        )]);
+        let _observed = crate::short_refs::ObservedThreadsGuard::set(vec![(
+            "1586157499961315389".to_owned(),
+            "1538907155300745327".to_owned(),
+            "daily-updates".to_owned(),
+        )]);
+        let html = to_html(
+            "check <#1538907155300745327> and <#1586157499961315389> and <#999999999999999999>",
+            Markup::Discord,
+        );
+        assert!(html.contains(">#agi-coord</a>"), "{html}");
+        assert!(
+            html.contains("data-msg=\"discord:1538907155300745327::\""),
+            "{html}"
+        );
+        assert!(html.contains(">#daily-updates</a>"), "{html}");
+        assert!(
+            html.contains("data-msg=\"discord:1538907155300745327::1586157499961315389\""),
+            "{html}"
+        );
+        assert!(html.contains("data-shortref=\"thread\""), "{html}");
+        assert!(
+            html.contains("<span class=\"mention\">#999999999999999999</span>"),
+            "{html}"
+        );
+        assert!(!html.contains(super::SHORTREF_HOST), "{html}");
     }
 }

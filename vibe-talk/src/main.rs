@@ -1116,6 +1116,30 @@ async fn main() -> anyhow::Result<()> {
         route_health: Arc::new(vibe_talk::route_health::RouteHealth::new()),
         read_aloud_counters: Arc::clone(&read_aloud_counters),
     };
+    struct StateChannelNames(AppState);
+    impl vibe_talk::short_refs::ChannelNames for StateChannelNames {
+        fn channel_name(&self, channel: &str) -> Option<String> {
+            self.0.channel(channel).map(|info| info.label)
+        }
+        fn stamp(&self) -> u64 {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for info in self.0.all_channels() {
+                for byte in info
+                    .id
+                    .as_str()
+                    .bytes()
+                    .chain([0])
+                    .chain(info.label.bytes())
+                    .chain([0])
+                {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            hash
+        }
+    }
+    vibe_talk::short_refs::set_channel_names(Arc::new(StateChannelNames(state.clone())));
     // `#2722 vibe-talk-summaries-health-live-push`: the summariser's health changes
     // go to every open page on the live streams as they happen, so the summaries
     // banner appears and clears without a re-read or a sign-in. The one producer

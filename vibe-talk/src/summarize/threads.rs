@@ -2307,6 +2307,21 @@ impl crate::short_refs::ThreadSlugs for ThreadNames {
         self.known_name(&ChannelId(channel.to_owned()), thread)
     }
 
+    fn thread_by_id(&self, thread: &str) -> Option<(String, String)> {
+        self.lock()
+            .known
+            .iter()
+            .find_map(|((channel, held_thread), record)| {
+                if held_thread == thread {
+                    record
+                        .as_ref()
+                        .map(|record| (channel.0.clone(), record.name.clone()))
+                } else {
+                    None
+                }
+            })
+    }
+
     fn stamp(&self) -> u64 {
         self.named() as u64
     }

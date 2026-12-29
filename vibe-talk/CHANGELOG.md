@@ -18,6 +18,12 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.37.0 — 2026-12-29
+
+- **Render cache short-ref invalidation:** fold `short_refs` file/template state, channel names, and observed Discord thread titles into `render::Cache`'s stamp so messages rendered before a short-ref number existed automatically become links when `short-refs.json` updates.
+- **Shortened Discord permalinks:** bare `discord.com/channels/...` links to a message or thread with a known short-ref number draw as `✉️NNN` or `🧵NNN` (with slug when filed), keep the full Discord URL as their hover tooltip, and resolve thread snowflakes to their served parent channel so they open in-app.
+- **Clickable `<#id>` channel and thread mentions:** Discord `<#channel_id>` and `<#thread_id>` mentions for known channels and threads render as clickable in-app links showing the channel or thread name instead of raw numeric ids.
+
 ## 0.36.0 — 2026-12-29
 
 - **Native `vibe-talk status` subcommand:** reports server version, per-provider sign-in and quota reset state (`signed in [serving]/[standby]`, `NOT SIGNED IN` with `vibe-talk login <provider>`, or `USED UP (resets in ...)`), and one-line Discord, voice, and live-update summaries; exits `1` when a configured provider is not signed in or the server is unreachable.
