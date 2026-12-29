@@ -73,6 +73,9 @@ struct HostFile {
     /// Freezing the lane cgroup is refused.
     #[serde(default)]
     freeze_fails: bool,
+    /// How many steps were abandoned at their limit (a real node kills the child each time).
+    #[serde(default)]
+    abandoned: u32,
 }
 
 /// The fake node.
@@ -195,6 +198,16 @@ impl FakeHost {
     /// How many rescues were made.
     pub(crate) fn rescues_made(&self) -> u32 {
         self.load().rescue_made
+    }
+
+    /// Record that a step was abandoned at its limit and its child killed.
+    pub(crate) fn note_abandoned(&self) {
+        self.edit(|file| file.abandoned += 1);
+    }
+
+    /// How many steps were abandoned at their limit.
+    pub(crate) fn abandoned(&self) -> u32 {
+        self.load().abandoned
     }
 
     /// Make freezing the lane cgroup fail.

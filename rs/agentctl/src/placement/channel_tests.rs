@@ -105,7 +105,10 @@ fn fresh_rig(config: ChannelConfig) -> Rig {
     Rig {
         channel,
         files,
-        auth: Auth { expires: 1_000_000 },
+        auth: Auth {
+            expires: 1_000_000,
+            incarnation: "inc".to_owned(),
+        },
         clock,
     }
 }
@@ -218,7 +221,10 @@ fn a_reused_id_is_spent_whatever_the_first_attempt_answered() {
         .export(&rig.auth, "a1", &request(&rig, 2))
         .unwrap();
     assert_eq!(retry.status, ReceiptStatus::Exported);
-    let listing = rig.channel.export_operations("a1", "export:inc:").unwrap();
+    let listing = rig
+        .channel
+        .export_operations(&rig.auth, "a1", "export:inc:")
+        .unwrap();
     assert_eq!(
         listing.operations.len(),
         2,
@@ -300,7 +306,10 @@ fn at_exactly_300_seconds_is_accepted_and_beyond_it_is_refused_with_the_id_unspe
         Err(ChannelError::AtOutsideClockBound)
     );
     assert!(!rig.channel.framed("export:inc:2"));
-    let listing = rig.channel.export_operations("a1", "export:inc:").unwrap();
+    let listing = rig
+        .channel
+        .export_operations(&rig.auth, "a1", "export:inc:")
+        .unwrap();
     assert_eq!(listing.operations.len(), 1);
     // The id is still free: the same attempt with an honest `at` now frames.
     assert_eq!(
@@ -623,8 +632,15 @@ fn the_listing_is_one_snapshot_in_journal_order_filtered_by_prefix() {
         .unwrap();
     let mut other = request(&rig, 1);
     other.op = "export:inc2:1".to_owned();
-    rig.channel.export(&rig.auth, "a1", &other).unwrap();
-    let listing = rig.channel.export_operations("a1", "export:inc:").unwrap();
+    let neighbour = Auth {
+        incarnation: "inc2".to_owned(),
+        ..rig.auth.clone()
+    };
+    rig.channel.export(&neighbour, "a1", &other).unwrap();
+    let listing = rig
+        .channel
+        .export_operations(&rig.auth, "a1", "export:inc:")
+        .unwrap();
     let ids: Vec<&str> = listing
         .operations
         .iter()
@@ -641,7 +657,8 @@ fn the_listing_is_one_snapshot_in_journal_order_filtered_by_prefix() {
         .all(|op| op.assignment_id.as_deref() == Some("a1")));
     assert_eq!(listing.op_prefix, "export:inc:");
     assert!(matches!(
-        rig.channel.export_operations("nope", "export:inc:"),
+        rig.channel
+            .export_operations(&rig.auth, "nope", "export:inc:"),
         Err(ChannelError::UnknownAssignment(_))
     ));
 }
@@ -723,7 +740,8 @@ fn the_unknown_assignment_text_is_pinned_as_a_template_matched_with_the_assignme
     assert!(is_unknown_assignment(&message, "nope"));
     rig.channel.lose_store();
     assert!(matches!(
-        rig.channel.export_operations("a1", "export:inc:"),
+        rig.channel
+            .export_operations(&rig.auth, "a1", "export:inc:"),
         Err(ChannelError::UnknownAssignment(_))
     ));
 }
@@ -733,6 +751,7 @@ fn an_expired_credential_and_an_unauthorized_actor_are_errors_and_frame_nothing(
     let mut rig = fresh_rig(manifold(true));
     let expired = Auth {
         expires: rig.clock.now(),
+        incarnation: "inc".to_owned(),
     };
     assert_eq!(
         rig.channel.export(&expired, "a1", &request(&rig, 1)),
@@ -812,4 +831,54 @@ fn the_door_collects_the_declared_outputs_and_the_request_carries_none() {
         .all(|e| e.owner == "lane-owner" && e.commit == "c0ffee"));
     assert!(answer.exported.iter().all(|e| e.expires_at == 5_000_000));
     assert_eq!(answer.deadline, Some(request(&rig, 1).deadline()));
+}
+
+#[test]
+fn a_credential_frames_and_lists_only_its_own_incarnations_operations_and_spends_its_own_quota() {
+    let mut rig = fresh_rig(manifold(true));
+    let mut other = request(&rig, 1);
+    other.op = "export:inc2:1".to_owned();
+    assert_eq!(
+        rig.channel.export(&rig.auth, "a1", &other),
+        Err(ChannelError::Other("credential-out-of-scope".to_owned())),
+        "another incarnation's id is not this credential's to frame"
+    );
+    assert!(!rig.channel.framed("export:inc2:1"));
+    assert!(matches!(
+        rig.channel.export_operations(&rig.auth, "a1", "export:inc2:"),
+        Err(ChannelError::Other(text)) if text == "credential-out-of-scope"
+    ));
+    let expired = Auth {
+        expires: rig.clock.now(),
+        incarnation: "inc".to_owned(),
+    };
+    assert_eq!(
+        rig.channel.export_operations(&expired, "a1", "export:inc:"),
+        Err(ChannelError::Other("credential-expired".to_owned())),
+        "listing is a read the credential makes: an expired one cannot"
+    );
+    // The quota one incarnation spends is its own: with room for exactly one export's worth,
+    // a second incarnation under the same assignment still gets its own.
+    let mut tight = fresh_rig(manifold(true));
+    tight.channel.quota_override = Some(120);
+    let first = tight
+        .channel
+        .export(&tight.auth, "a1", &request(&tight, 1))
+        .unwrap();
+    assert_eq!(first.status, ReceiptStatus::Exported);
+    let neighbour = Auth {
+        incarnation: "inc2".to_owned(),
+        ..tight.auth.clone()
+    };
+    // New bytes for the neighbour to land (an object already held is not charged again).
+    tight.files.put("outputs/ev.txt", "sha-ev-2", 100);
+    let mut theirs = request(&tight, 1);
+    theirs.op = "export:inc2:1".to_owned();
+    let second = tight.channel.export(&neighbour, "a1", &theirs).unwrap();
+    assert_eq!(
+        second.status,
+        ReceiptStatus::Exported,
+        "{:?}",
+        second.refused
+    );
 }

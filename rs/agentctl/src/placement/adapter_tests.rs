@@ -495,3 +495,84 @@ fn a_failed_arming_started_write_refuses_row_write_failed_and_never_calls_the_ve
     assert!(lab.p.backend.log.iter().any(|verb| verb == "start_reaper"));
     assert!(lab.row().arming_started);
 }
+
+#[test]
+fn a_request_states_its_own_geometry_and_eden_is_a_lane_root() {
+    // The default layout passes; each of these is a geometry only a request can state.
+    type Change = Box<dyn Fn(&mut PlacementRequest)>;
+    let cases: Vec<(&str, Change)> = vec![
+        (
+            "outputs inside the cache",
+            Box::new(|r| {
+                r.path_overrides
+                    .push((Category::Cache, "/lane/inc-1/cache".to_owned()));
+                r.path_overrides
+                    .push((Category::Outputs, "/lane/inc-1/cache/outputs".to_owned()));
+            }),
+        ),
+        (
+            "a state equal to the incarnation root",
+            Box::new(|r| r.path_overrides.push((Category::State, "/work".to_owned()))),
+        ),
+        (
+            "eden under the checkout",
+            Box::new(|r| {
+                r.eden_bytes = 1 << 20;
+                r.path_overrides
+                    .push((Category::Eden, "/work/checkout/eden".to_owned()));
+            }),
+        ),
+        (
+            "a second slot",
+            Box::new(|r| {
+                r.extra_paths
+                    .push((Category::Slot, "/work/second".to_owned()))
+            }),
+        ),
+        (
+            "the contract under outputs",
+            Box::new(|r| {
+                r.path_overrides
+                    .push((Category::Contract, "/work/outputs/contract".to_owned()))
+            }),
+        ),
+    ];
+    for (name, change) in cases {
+        let mut lab = Lab::new();
+        let outcome = lab.establish_with(|request| change(request));
+        assert_eq!(
+            refusal_of(outcome),
+            (Step::Preflight, Reason::DeclarationInvalid),
+            "{name}"
+        );
+        assert!(lab.p.backend.log.is_empty(), "{name}: no verb ran");
+    }
+    // With an eden allocation beside the others, the lane writes there, the export is whole,
+    // and delete works over it too.
+    let mut lab = Lab::new();
+    let _ = lab
+        .establish_with(|request| request.eden_bytes = 1 << 20)
+        .expect("a lane with eden establishes");
+    lab.lane_works();
+    assert!(lab
+        .p
+        .backend
+        .lane_writes("/lane/inc-1/eden/work.bin", 64)
+        .is_ok());
+    assert!(lab
+        .p
+        .backend
+        .lane_writes("/lane/inc-1/edenx/work.bin", 64)
+        .is_err());
+    let policy = lab.policy();
+    lab.advance(policy.lane_lease + HOUR);
+    let node = lab.node();
+    assert_eq!(node.sections.export.state, ExportState::Exported);
+    assert_eq!(node.sections.teardown_disk, DiskState::DeletedVerified);
+    assert!(!lab.host().disk("/lane/inc-1/eden/work.bin").exists());
+    assert!(lab
+        .row()
+        .allocations
+        .iter()
+        .any(|allocation| allocation.category == Category::Eden));
+}

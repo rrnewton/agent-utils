@@ -10,6 +10,7 @@ use super::channel::{
     SPENT_NAME,
 };
 use super::clock::{Clock, ManualClock};
+use super::host::is_abandoned;
 use super::lease::Lease;
 use super::nodefiles::{
     load, save, Credential, Declaration, HarvestCredential, NodeRow, HARVEST_CREDENTIAL,
@@ -294,6 +295,8 @@ pub(crate) enum JournalResult {
 pub(crate) struct HarvestAuth {
     /// When it stops working, in the node clock.
     pub(crate) expires: Secs,
+    /// The only destination it may create in.
+    pub(crate) destination: String,
     /// The only prefix it may create under.
     pub(crate) prefix: String,
 }
@@ -331,6 +334,8 @@ struct JournalInner {
 pub(crate) struct FakeJournal {
     inner: Rc<RefCell<JournalInner>>,
     clock: ManualClock,
+    /// The bucket this destination is.
+    destination: String,
     /// The destination cannot be reached.
     pub(crate) unreachable: Rc<RefCell<bool>>,
     /// Clocks that move forward by `takes` on every put, so a harvest can spend its budget.
@@ -342,10 +347,11 @@ pub(crate) struct FakeJournal {
 
 impl FakeJournal {
     /// A destination reading `clock` as its own.
-    pub(crate) fn new(clock: ManualClock) -> Self {
+    pub(crate) fn new(clock: ManualClock, destination: &str) -> Self {
         Self {
             inner: Rc::default(),
             clock,
+            destination: destination.to_owned(),
             unreachable: Rc::default(),
             clocks: Rc::default(),
             takes: Rc::default(),
@@ -367,6 +373,11 @@ impl FakeJournal {
     /// Make the destination (un)reachable.
     pub(crate) fn set_unreachable(&self, down: bool) {
         *self.unreachable.borrow_mut() = down;
+    }
+
+    /// The bucket this is.
+    pub(crate) fn destination(&self) -> &str {
+        &self.destination
     }
 
     /// The coordinator's read: every object under `prefix`, by key.
@@ -409,7 +420,7 @@ impl JournalSink for FakeJournal {
         if self.clock.now() >= auth.expires {
             return refuse("credential-expired");
         }
-        if !key.starts_with(&auth.prefix) {
+        if auth.destination != self.destination || !key.starts_with(&auth.prefix) {
             return refuse("outside-credential-scope");
         }
         if *self.unreachable.borrow() {
@@ -738,6 +749,16 @@ fn bundle_sha(ctx: &TickCtx<'_>, declaration: &Declaration) -> Option<String> {
         .map(|facts| facts.sha256)
 }
 
+/// The node credential the channel runs the reaper's calls under: from its own file, scoped to
+/// the incarnation of the declaration. A credential that cannot be read is an expired one.
+fn node_auth(ctx: &TickCtx<'_>, declaration: &Declaration) -> Auth {
+    Auth {
+        expires: load::<Credential>(ctx.store, NODE_CREDENTIAL)
+            .map_or(i64::MIN, |credential| credential.expires),
+        incarnation: declaration.incarnation.clone(),
+    }
+}
+
 fn deadline_left(ctx: &TickCtx<'_>, deadline: Secs) -> Secs {
     deadline - ctx.clock.now()
 }
@@ -812,7 +833,12 @@ pub(crate) fn run_window(
     let over = |ctx: &TickCtx<'_>, limit: Secs| ctx.mono.now() - mono_open > limit;
 
     // (2) Quiesce, again: every window freezes the lane and verifies its holders.
-    if let Err(error) = ctx.host.freeze_lane() {
+    let freeze_left = policy.quiesce - (ctx.mono.now() - mono_open);
+    if let Err(error) = ctx.host.freeze_lane_within(freeze_left) {
+        if is_abandoned(&error) {
+            // Abandoned at its limit: the child was killed, nothing was sent.
+            return close_not_called(ctx, row, n, AttemptReason::named("step-timeout"), report);
+        }
         report.blocked = Some(Blocked::Unverified(vec![error.clone()]));
         return close_not_called(
             ctx,
@@ -922,24 +948,46 @@ pub(crate) fn run_window(
                         report,
                     );
                 }
-                if ctx
+                let capture_left = policy.quiesce + policy.export
+                    - policy.min_export_window
+                    - (ctx.mono.now() - mono_open);
+                match ctx
                     .host
-                    .build_bundle(&checkout, &bundle_abs, &evidence)
-                    .is_ok()
+                    .build_bundle_within(&checkout, &bundle_abs, &evidence, capture_left)
                 {
-                    if let Some(sha) = bundle_sha(ctx, declaration) {
-                        row.staged_rescue = Some(staged_key(&evidence, &sha));
+                    Ok(()) => {
+                        if let Some(sha) = bundle_sha(ctx, declaration) {
+                            row.staged_rescue = Some(staged_key(&evidence, &sha));
+                        }
                     }
+                    Err(error) if is_abandoned(&error) => {
+                        // The half-built file is not trusted: the next window clears it.
+                        return close_not_called(
+                            ctx,
+                            row,
+                            n,
+                            AttemptReason::named("step-timeout"),
+                            report,
+                        );
+                    }
+                    Err(_) => {} // a failed build leaves no file: the door says `rescue-missing`
                 }
             }
         }
         None => {}
     }
-    let manifest: BTreeMap<String, Option<FileFacts>> = ctx
-        .host
-        .read_outputs(&declaration.incarnation_root, &declaration.outputs)
-        .into_iter()
-        .collect();
+    let read_left =
+        policy.quiesce + policy.export - policy.min_export_window - (ctx.mono.now() - mono_open);
+    let manifest: BTreeMap<String, Option<FileFacts>> = match ctx.host.read_outputs_within(
+        &declaration.incarnation_root,
+        &declaration.outputs,
+        read_left,
+    ) {
+        Ok(read) => read.into_iter().collect(),
+        Err(_) => {
+            return close_not_called(ctx, row, n, AttemptReason::named("step-timeout"), report);
+        }
+    };
     let captured_at = ctx.clock.now();
     if let Some(proof) = empty.as_mut() {
         proof.captured_at = captured_at;
@@ -992,10 +1040,7 @@ pub(crate) fn run_window(
             actor: declaration.actor.clone(),
             expected_claim_generation: None,
         };
-        let auth = Auth {
-            expires: load::<Credential>(ctx.store, NODE_CREDENTIAL)
-                .map_or(i64::MIN, |credential| credential.expires),
-        };
+        let auth = node_auth(ctx, declaration);
         let limit = deadline_left(ctx, deadline);
         let before = ctx.mono.now();
         let outcome = ctx
@@ -1214,7 +1259,11 @@ pub(crate) fn harvest(
     let policy = ctx.policy;
     let started = ctx.mono.now();
     let taken_at = ctx.clock.now();
+    // Listing is a read the node credential makes (the harvest credential only creates), so a
+    // missing or expired one fails the listing, not the put.
+    let node_auth = node_auth(ctx, declaration);
     let result = match ctx.channel.export_operations(
+        &node_auth,
         &declaration.assignment_id,
         &op_prefix(&declaration.incarnation),
     ) {
@@ -1247,19 +1296,27 @@ pub(crate) fn harvest(
     let auth = load::<HarvestCredential>(ctx.store, HARVEST_CREDENTIAL).map_or(
         HarvestAuth {
             expires: i64::MIN,
+            destination: row.sections.export.journal.destination.clone(),
             prefix: row.sections.export.journal.prefix.clone(),
         },
         |credential| HarvestAuth {
             expires: credential.expires,
+            destination: credential.destination,
             prefix: credential.prefix,
         },
     );
     let key = format!("{}{covers}.json", row.sections.export.journal.prefix);
-    let put = ctx.journal.put_if_absent(&auth, &key, &body);
+    // The budget covers the listing too: a listing that ate it leaves no time to put, and no put
+    // is made. A put that itself ran over is not an acknowledgement either.
     let outcome = if ctx.mono.now() - started > policy.harvest {
         Err("harvest-timeout".to_owned())
     } else {
-        put
+        let put = ctx.journal.put_if_absent(&auth, &key, &body);
+        if ctx.mono.now() - started > policy.harvest {
+            Err("harvest-timeout".to_owned())
+        } else {
+            put
+        }
     };
     match outcome {
         Ok(_) => {

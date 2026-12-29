@@ -9,7 +9,7 @@ use super::census::{AllocState, Category, DiskState, ExportState, Measured, Tear
 use super::channel::OutputsChannel;
 use super::clock::Clock;
 use super::export::{self, ClosedAs, JournalSink, WriteFailed};
-use super::host::NodeHost;
+use super::host::{is_abandoned, NodeHost};
 use super::lease::Lease;
 use super::nodefiles::{
     digest, load, save, Credential, Declaration, InboxRequest, Manifest, NodeRow, DECLARATION,
@@ -507,8 +507,31 @@ fn delete_and_verify(
         row.sections.teardown_disk = DiskState::PendingDelete;
         // Frozen holders keep their descriptors, so the lane is killed before its files go.
         let _ = ctx.host.kill_lane();
+        // The delete has one budget for every root, on the monotonic clock. A step that cannot
+        // finish inside what is left is abandoned: what it left is retried at the next fire.
+        let started = ctx.mono.now();
+        let mut abandoned = false;
         for root in roots {
-            let _ = ctx.host.remove_tree(root);
+            let left = ctx.policy.delete - (ctx.mono.now() - started);
+            if left <= 0
+                || ctx
+                    .host
+                    .remove_tree_within(root, left)
+                    .is_err_and(|e| is_abandoned(&e))
+            {
+                abandoned = true;
+                break;
+            }
+        }
+        if abandoned {
+            row.last_outcome = Some("delete_unverified".to_owned());
+            report.blocked = Some(Blocked::Unverified(vec![
+                "the delete ran out of its budget; the rest is retried at the next fire".to_owned(),
+            ]));
+            if track_phase {
+                export::commit(ctx, row)?;
+            }
+            return Ok(()); // still pending: nothing is claimed
         }
         row.sections.teardown_disk = DiskState::DeletedUnverified;
         if track_phase {
@@ -520,12 +543,28 @@ fn delete_and_verify(
     }
     // Verify, or retry the delete of whatever is left.
     let mut left: Vec<String> = Vec::new();
+    let verify_started = ctx.mono.now();
     for root in roots {
-        let bytes = ctx.host.measure(root).unwrap_or(u64::MAX);
+        let budget = ctx.policy.verify - (ctx.mono.now() - verify_started);
+        if budget <= 0 {
+            left.push(format!("{root}: not verified inside the verify budget"));
+            continue;
+        }
+        let bytes = match ctx.host.measure_within(root, budget) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                // Not measured, so not proven: never read as zero.
+                left.push(format!("{root}: {error}"));
+                continue;
+            }
+        };
         let holders = ctx.host.holders(root);
         if bytes != 0 || !holders.is_empty() {
             left.push(format!("{root}: {bytes} B, holders {holders:?}"));
-            let _ = ctx.host.remove_tree(root);
+            let retry = ctx.policy.verify - (ctx.mono.now() - verify_started);
+            if retry > 0 {
+                let _ = ctx.host.remove_tree_within(root, retry);
+            }
         }
     }
     if left.is_empty() {

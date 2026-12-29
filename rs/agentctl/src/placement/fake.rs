@@ -101,6 +101,12 @@ pub(crate) struct Faults {
     pub(crate) capture_wall_step: Secs,
     /// How long reading the declared outputs takes on every clock.
     pub(crate) capture_takes: Secs,
+    /// How long building the rescue bundle takes on every clock.
+    pub(crate) bundle_takes: Secs,
+    /// How long measuring one lane root takes on every clock (verify).
+    pub(crate) verify_takes: Secs,
+    /// Deleting a root moves the node's wall clock by this much besides (negative: back).
+    pub(crate) delete_wall_step: Secs,
     /// The node-local store is seeded without the last declared output.
     pub(crate) store_drops_output: bool,
     /// The store's own `init` refuses what it is given.
@@ -152,6 +158,9 @@ impl Faults {
             delete_takes: 0,
             capture_wall_step: 0,
             capture_takes: 0,
+            bundle_takes: 0,
+            verify_takes: 0,
+            delete_wall_step: 0,
             store_drops_output: false,
             store_init_refused: false,
             store_writes_before_failure: None,
@@ -261,7 +270,7 @@ impl FakeBackend {
         let mut channel =
             FakeChannel::new(config.clone(), Box::new(host.clone()), node_clock.clone());
         channel.clocks = vec![coord.clone(), node_clock.clone(), mono.clone()];
-        let journal = FakeJournal::new(node_clock.clone());
+        let journal = FakeJournal::new(node_clock.clone(), "bucket-0");
         journal.spend_on_put(vec![coord.clone(), node_clock.clone(), mono.clone()], 0);
         Self {
             root,
@@ -436,6 +445,9 @@ impl FakeBackend {
             freeze_takes: self.faults.quiesce_takes,
             delete_takes: self.faults.delete_takes,
             capture_takes: self.faults.capture_takes,
+            bundle_takes: self.faults.bundle_takes,
+            verify_takes: self.faults.verify_takes,
+            delete_wall_step: self.faults.delete_wall_step,
         };
         let now = self.node_clock.now();
         let report = {
@@ -869,7 +881,16 @@ impl Backend for FakeBackend {
         self.config.clone()
     }
 
-    fn journal_copies(&self, prefix: &str) -> Result<Vec<(String, String)>, Unreadable> {
+    fn journal_copies(
+        &self,
+        destination: &str,
+        prefix: &str,
+    ) -> Result<Vec<(String, String)>, Unreadable> {
+        if destination != self.journal.destination() {
+            return Err(Unreadable(format!(
+                "no journal destination named {destination}"
+            )));
+        }
         if *self.journal.unreachable.borrow() {
             return Err(Unreadable(
                 "the journal destination does not answer".to_owned(),
@@ -1097,12 +1118,30 @@ struct TimedHost {
     freeze_takes: Secs,
     delete_takes: Secs,
     capture_takes: Secs,
+    bundle_takes: Secs,
+    verify_takes: Secs,
+    delete_wall_step: Secs,
 }
 
 impl TimedHost {
     fn spend(&self, secs: Secs) {
         for clock in &self.clocks {
             clock.advance(secs);
+        }
+    }
+}
+
+impl TimedHost {
+    /// A step that takes `takes` seconds of every clock, abandoned at `limit` (and recorded as
+    /// killed) when it would take longer.
+    fn run(&self, takes: Secs, limit: Secs) -> Result<(), String> {
+        if takes > limit {
+            self.spend(limit.max(0));
+            self.inner.note_abandoned();
+            Err(super::host::ABANDONED.to_owned())
+        } else {
+            self.spend(takes);
+            Ok(())
         }
     }
 }
@@ -1118,6 +1157,10 @@ impl NodeHost for TimedHost {
         self.spend(self.freeze_takes);
         self.inner.freeze_lane()
     }
+    fn freeze_lane_within(&mut self, limit: Secs) -> Result<(), String> {
+        self.run(self.freeze_takes, limit)?;
+        self.inner.freeze_lane()
+    }
     fn kill_lane(&mut self) -> Result<(), String> {
         self.inner.kill_lane()
     }
@@ -1127,8 +1170,17 @@ impl NodeHost for TimedHost {
     fn measure(&self, path: &str) -> Result<u64, String> {
         self.inner.measure(path)
     }
+    fn measure_within(&self, path: &str, limit: Secs) -> Result<u64, String> {
+        self.run(self.verify_takes, limit)?;
+        self.inner.measure(path)
+    }
     fn remove_tree(&mut self, path: &str) -> Result<(), String> {
         self.spend(self.delete_takes);
+        self.inner.remove_tree(path)
+    }
+    fn remove_tree_within(&mut self, path: &str, limit: Secs) -> Result<(), String> {
+        self.wall.advance(self.delete_wall_step);
+        self.run(self.delete_takes, limit)?;
         self.inner.remove_tree(path)
     }
     fn kill_call_scope(&mut self) {
@@ -1167,14 +1219,32 @@ impl NodeHost for TimedHost {
     ) -> Result<(), String> {
         self.inner.build_bundle(checkout, bundle_abs, evidence)
     }
+    fn build_bundle_within(
+        &mut self,
+        checkout: &str,
+        bundle_abs: &str,
+        evidence: &str,
+        limit: Secs,
+    ) -> Result<(), String> {
+        self.run(self.bundle_takes, limit)?;
+        self.inner.build_bundle(checkout, bundle_abs, evidence)
+    }
     fn read_outputs(
         &self,
         incarnation_root: &str,
         outputs: &[super::channel::DeclaredOutput],
     ) -> Vec<(String, Option<super::channel::FileFacts>)> {
-        self.wall.advance(self.capture_wall_step);
-        self.spend(self.capture_takes);
         self.inner.read_outputs(incarnation_root, outputs)
+    }
+    fn read_outputs_within(
+        &self,
+        incarnation_root: &str,
+        outputs: &[super::channel::DeclaredOutput],
+        limit: Secs,
+    ) -> Result<Vec<(String, Option<super::channel::FileFacts>)>, String> {
+        self.wall.advance(self.capture_wall_step);
+        self.run(self.capture_takes, limit)?;
+        Ok(self.inner.read_outputs(incarnation_root, outputs))
     }
 }
 

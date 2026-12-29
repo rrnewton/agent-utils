@@ -265,13 +265,25 @@ fn plan_paths(request: &PlacementRequest, policy: &PlacementPolicy) -> Vec<(Cate
         .map_or_else(String::new, |spec| spec.checkout_root.clone());
     let root = incarnation_root_of(&checkout);
     let inc = &request.incarnation;
-    vec![
+    let mut paths = vec![
         (Category::Slot, checkout),
         (Category::Outputs, format!("{root}/outputs")),
         (Category::State, path_for(inc, "state")),
         (Category::Cache, path_for(inc, "cache")),
         (Category::Contract, format!("/contract/{inc}")),
-    ]
+    ];
+    if request.eden_bytes > 0 {
+        paths.push((Category::Eden, path_for(inc, "eden")));
+    }
+    // What the request fixes itself wins over the layout: it is the declaration's own geometry.
+    for (category, path) in &request.path_overrides {
+        match paths.iter_mut().find(|(known, _)| known == category) {
+            Some(planned) => planned.1 = path.clone(),
+            None => paths.push((*category, path.clone())),
+        }
+    }
+    paths.extend(request.extra_paths.iter().cloned());
+    paths
 }
 
 impl<B: Backend> Placement<B> {
@@ -431,13 +443,16 @@ impl<B: Backend> Placement<B> {
         };
 
         // Intent: durable before the backend is called.
-        let requested = [
+        let mut requested = vec![
             (Category::Slot, request.slot_bytes),
             (Category::State, request.state_bytes),
             (Category::Cache, request.cache_bytes),
             (Category::Outputs, request.outputs_bytes),
             (Category::Contract, self.policy.contract_headroom_bytes),
         ];
+        if request.eden_bytes > 0 {
+            requested.push((Category::Eden, request.eden_bytes));
+        }
         let mut row = Row::intent(
             &request.incarnation,
             request.owner.clone(),
@@ -811,6 +826,7 @@ impl<B: Backend> Placement<B> {
         let harvest_credential = HarvestCredential {
             incarnation: inc.clone(),
             expires,
+            destination: row.export.journal.destination.clone(),
             prefix: row.export.journal.prefix.clone(),
         };
         let config = self.backend.channel_config();
@@ -1150,7 +1166,10 @@ impl<B: Backend> Placement<B> {
             return;
         }
         let declared = row.declared_outputs.clone();
-        let copies = match self.backend.journal_copies(&row.export.journal.prefix) {
+        let copies = match self
+            .backend
+            .journal_copies(&row.export.journal.destination, &row.export.journal.prefix)
+        {
             Ok(copies) => copies,
             Err(_) if after_grace => {
                 // The destination still cannot be read once the grace is over: the reading ends

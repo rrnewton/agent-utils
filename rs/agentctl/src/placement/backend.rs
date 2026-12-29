@@ -351,9 +351,13 @@ pub(crate) trait Backend {
     fn session_goal(&mut self, reservation: &Reservation) -> Option<String>;
     /// The outputs channel's configuration, read by the adapter and handed to preflight.
     fn channel_config(&self) -> ChannelConfig;
-    /// The journal objects under `prefix` at the off-node destination, by key: the coordinator's
-    /// read once the node is gone.
-    fn journal_copies(&self, prefix: &str) -> Result<Vec<(String, String)>, Unreadable>;
+    /// The journal objects under `prefix` at `destination` (the pinned one, never the current
+    /// configuration's), by key: the coordinator's read once the node is gone.
+    fn journal_copies(
+        &self,
+        destination: &str,
+        prefix: &str,
+    ) -> Result<Vec<(String, String)>, Unreadable>;
 }
 
 /// A placement request: everything the adapter needs to establish one lane.
@@ -379,6 +383,14 @@ pub(crate) struct PlacementRequest {
     pub(crate) cache_bytes: u64,
     /// Outputs bytes.
     pub(crate) outputs_bytes: u64,
+    /// Eden backing: no allocation when zero.
+    pub(crate) eden_bytes: u64,
+    /// Allocation paths the request fixes itself, replacing the default layout's for that
+    /// category; preflight judges whatever they say.
+    pub(crate) path_overrides: Vec<(super::census::Category, String)>,
+    /// Further allocation paths beside the planned ones, so a request can state a geometry the
+    /// default layout never produces (two slots, say).
+    pub(crate) extra_paths: Vec<(super::census::Category, String)>,
     /// What the export collects, relative to the incarnation root.
     pub(crate) outputs: Vec<DeclaredOutput>,
     /// The `output_id` of the handoff output.

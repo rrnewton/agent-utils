@@ -713,7 +713,18 @@ impl Row {
     /// Load fail-closed: counting depends on every key, so an unknown one is refused, and an
     /// observe-only allocation without a reason does not parse.
     pub(crate) fn from_json(text: &str) -> Result<Self, String> {
-        serde_json::from_str(text).map_err(|error| error.to_string())
+        let row: Self = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        // A row written under another schema or counting rule is not counted by this one.
+        if row.schema != SCHEMA {
+            return Err(format!("unknown row schema {:?}", row.schema));
+        }
+        if row.rule_version != RULE_VERSION {
+            return Err(format!(
+                "row counted under rule {}, this build counts under {RULE_VERSION}",
+                row.rule_version
+            ));
+        }
+        Ok(row)
     }
 
     /// Whether the census still counts this row.
@@ -1168,6 +1179,17 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_str(&row.to_json()).unwrap();
         value["allocations"][0]["extra"] = serde_json::json!(true);
         assert!(Row::from_json(&value.to_string()).is_err());
+        // So is a row of another schema, or counted under another rule.
+        let mut value: serde_json::Value = serde_json::from_str(&row.to_json()).unwrap();
+        value["schema"] = serde_json::json!("agentctl-remote-lane-row/v2");
+        assert!(Row::from_json(&value.to_string())
+            .unwrap_err()
+            .contains("schema"));
+        let mut value: serde_json::Value = serde_json::from_str(&row.to_json()).unwrap();
+        value["rule_version"] = serde_json::json!(RULE_VERSION + 1);
+        assert!(Row::from_json(&value.to_string())
+            .unwrap_err()
+            .contains("rule"));
     }
 
     #[test]

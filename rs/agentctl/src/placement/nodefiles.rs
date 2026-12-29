@@ -120,6 +120,8 @@ pub(crate) struct HarvestCredential {
     pub(crate) incarnation: String,
     /// When it stops working, in the node clock.
     pub(crate) expires: Secs,
+    /// The only destination it may create in.
+    pub(crate) destination: String,
     /// The only prefix it may create under.
     pub(crate) prefix: String,
 }

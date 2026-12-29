@@ -487,6 +487,11 @@ fn a_hung_requiesce_capture_or_call_is_abandoned_at_its_limit_the_child_is_kille
     assert_eq!(attempt.answer, AttemptAnswer::NotCalled);
     assert_eq!(attempt.reason.unwrap().kind, "step-timeout");
     assert_eq!(lab.p.backend.channel.calls, 0);
+    assert_eq!(
+        lab.host().abandoned(),
+        1,
+        "abandoned at its limit, the child killed"
+    );
     assert!(
         lab.p.backend.store().try_lock("a-later-holder"),
         "the lock was released"
@@ -558,35 +563,73 @@ fn a_stall_parked_between_reading_at_and_the_cli_run_meets_the_bound_without_a_s
 
 #[test]
 fn a_hung_delete_or_verify_is_abandoned_at_its_budget_and_retried() {
-    // The fake models a delete's budget as time spent on the node's clocks, and the reaper
-    // retries whatever the verify finds left on every fire; it cannot model a call that never
-    // returns (limit L1 in the traceability table). What it proves: a slow delete still ends
-    // verified, and a delete that leaves bytes is retried and named until it is whole.
+    // A delete that cannot finish inside its budget is abandoned at the limit (the child is
+    // killed, and the fake records it), nothing is claimed, and the next fire retries.
     let mut lab = Lab::new();
     let policy = lab.policy();
     let _ = lab.est();
     lab.lane_works();
-    lab.p.backend.faults.delete_takes = policy.delete / 4;
-    lab.host().make_delete_stick("/lane/inc-1/state");
-    lab.advance(policy.lane_lease + HOUR);
+    lab.p.backend.faults.delete_takes = policy.delete + 1;
+    to_teardown(&mut lab);
+    lab.advance(policy.poll_interval);
     let node = lab.node();
     assert_eq!(node.sections.export.state, ExportState::Exported);
-    assert_eq!(node.sections.teardown_disk, DiskState::DeletedUnverified);
-    let retries = all_actions(&lab)
-        .iter()
-        .filter(|action| **action == Action::Deleted)
-        .count();
     assert_eq!(
-        retries, 1,
-        "the delete is recorded once; the verify retries the leftovers"
+        node.sections.teardown_disk,
+        DiskState::PendingDelete,
+        "no delete is claimed"
     );
     assert!(
-        lab.p
-            .backend
-            .reports
-            .iter()
-            .any(|(_, report)| matches!(report.blocked, Some(Blocked::Unverified(_)))),
-        "what was left is named"
+        lab.host().abandoned() >= 1,
+        "the step was killed at its limit"
+    );
+    assert!(matches!(
+        lab.p.backend.last_tick.clone().unwrap().blocked,
+        Some(Blocked::Unverified(_))
+    ));
+    assert!(lab.lane_bytes() > 0);
+    lab.p.backend.faults.delete_takes = 0;
+    lab.advance(2 * policy.poll_interval);
+    assert_eq!(
+        lab.node().sections.teardown_disk,
+        DiskState::DeletedVerified,
+        "retried and whole"
+    );
+    assert_eq!(lab.p.backend.channel.calls, 1, "and never exported again");
+
+    // A verify that cannot finish is not a zero: nothing is proven until a measure completes.
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    lab.lane_works();
+    lab.p.backend.faults.verify_takes = policy.verify + 1;
+    to_teardown(&mut lab);
+    lab.advance(policy.poll_interval);
+    let node = lab.node();
+    assert_eq!(node.sections.teardown_disk, DiskState::DeletedUnverified);
+    assert!(matches!(
+        lab.p.backend.last_tick.clone().unwrap().blocked,
+        Some(Blocked::Unverified(_))
+    ));
+    lab.p.backend.faults.verify_takes = 0;
+    lab.advance(2 * policy.poll_interval);
+    assert_eq!(
+        lab.node().sections.teardown_disk,
+        DiskState::DeletedVerified
+    );
+
+    // The budget is the monotonic clock's: a wall clock stepped back while a root is deleted
+    // does not give the delete more time.
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    lab.lane_works();
+    lab.p.backend.faults.delete_takes = policy.delete / 2 + 1;
+    lab.p.backend.faults.delete_wall_step = -policy.delete;
+    to_teardown(&mut lab);
+    lab.advance(policy.poll_interval);
+    assert_eq!(
+        lab.node().sections.teardown_disk,
+        DiskState::PendingDelete,
+        "two roots spent the budget; the third was abandoned although the wall clock says it is early"
     );
 }
 
@@ -1027,7 +1070,7 @@ fn expires_at_is_pinned_for_the_incarnation_and_a_recomputed_one_turns_spent_int
     // The same id sent again with a recomputed expiry is not a retry: it is the general error.
     let mut changed: ExportRequest = first.clone();
     changed.expires_at += 3600;
-    let auth = lab.p.backend.channel.requests[0].1;
+    let auth = lab.p.backend.channel.requests[0].1.clone();
     let outcome = lab
         .p
         .backend
@@ -1657,4 +1700,28 @@ fn a_warning_that_could_not_be_written_is_tried_again() {
     lab.advance(warn_in);
     assert_eq!(lab.count(&Action::Warned), 0);
     assert!(!lab.node().warned);
+}
+
+#[test]
+fn a_bundle_build_that_cannot_finish_is_abandoned_and_the_half_built_file_is_not_trusted() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    dirty(&lab, 1);
+    lab.p.backend.faults.bundle_takes = policy.quiesce + policy.export;
+    to_teardown(&mut lab);
+    lab.advance(policy.poll_interval);
+    let attempt = lab.node().sections.export.attempts[0].clone();
+    assert_eq!(attempt.answer, AttemptAnswer::NotCalled);
+    assert_eq!(attempt.reason.unwrap().kind, "step-timeout");
+    assert_eq!(lab.host().abandoned(), 1);
+    assert_eq!(lab.p.backend.channel.calls, 0);
+    lab.p.backend.faults.bundle_takes = 0;
+    lab.advance(2 * policy.poll_interval);
+    assert_eq!(lab.node().sections.export.state, ExportState::Exported);
+    assert_eq!(
+        lab.node().sections.export.rescue,
+        Some(RescueState::Present)
+    );
 }

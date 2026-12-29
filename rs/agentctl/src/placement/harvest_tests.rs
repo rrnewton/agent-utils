@@ -191,6 +191,7 @@ fn an_expired_harvest_credential_fails_the_harvest_with_credential_expired_and_r
     let mut stale = HarvestCredential {
         incarnation: INC.to_owned(),
         expires: 0,
+        destination: "bucket-0".to_owned(),
         prefix: scope.clone(),
     };
     save(&mut store, HARVEST_CREDENTIAL, &stale).unwrap();
@@ -228,6 +229,7 @@ fn the_harvest_credential_is_create_only_and_scoped_to_its_own_incarnation_prefi
     let mut sink = lab.p.backend.journal.clone();
     let auth = HarvestAuth {
         expires: lab.p.backend.node_clock.now() + HOUR,
+        destination: "bucket-0".to_owned(),
         prefix: scope.clone(),
     };
     let inside = format!("{scope}7.json");
@@ -302,4 +304,68 @@ fn an_unknown_assignment_after_seeding_is_harvested_as_a_node_error() {
         detail.contains("assignment"),
         "the first line of the channel's text: {detail}"
     );
+}
+
+#[test]
+fn a_listing_that_ate_the_harvest_budget_makes_no_put() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    // The listing itself takes longer than the whole harvest budget: the put is never made.
+    lab.p.backend.channel.listing_takes = policy.harvest + 1;
+    lab.advance(policy.lane_lease + HOUR);
+    let export = lab.node().sections.export;
+    assert_eq!(export.harvest.error.as_deref(), Some("harvest-timeout"));
+    assert_eq!(
+        lab.p.backend.journal.puts(),
+        0,
+        "no put after a spent budget"
+    );
+    assert_eq!(export.harvest.acked, None);
+    lab.p.backend.channel.listing_takes = 0;
+    lab.advance(2 * policy.poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.harvest.acked, export.harvest.covers);
+    assert_eq!(lab.p.backend.journal.puts(), 1);
+}
+
+#[test]
+fn the_harvest_credential_is_scoped_to_its_destination_as_well_as_its_prefix() {
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    let scope = prefix(&lab);
+    let mut sink = lab.p.backend.journal.clone();
+    let elsewhere = HarvestAuth {
+        expires: lab.p.backend.node_clock.now() + HOUR,
+        destination: "another-bucket".to_owned(),
+        prefix: scope.clone(),
+    };
+    assert_eq!(
+        sink.put_if_absent(&elsewhere, &format!("{scope}1.json"), "{}"),
+        Err("outside-credential-scope".to_owned())
+    );
+    assert!(lab.p.backend.journal.read_prefix(&scope).is_empty());
+}
+
+#[test]
+fn the_listing_is_read_with_the_node_credential_and_a_missing_one_fails_the_listing_not_the_put() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    let mut store = lab.p.backend.store();
+    store
+        .write(super::super::nodefiles::NODE_CREDENTIAL, "{broken")
+        .unwrap();
+    lab.advance(policy.lane_lease + HOUR);
+    // The harvest credential is fine, so the node still writes what it could not list: an error
+    // object, which reads as a node error rather than as an empty listing.
+    let found = copies(&lab);
+    assert!(!found.is_empty());
+    let JournalResult::Error { error, detail } = &found[0].1.result else {
+        panic!("an error object was expected, got {:?}", found[0].1.result);
+    };
+    assert_eq!(error, "other");
+    assert!(detail.contains("credential-expired"), "{detail}");
 }

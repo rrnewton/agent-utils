@@ -306,10 +306,20 @@ pub(crate) fn is_unknown_assignment(text: &str, id: &str) -> bool {
 }
 
 /// The identity the channel runs under: the node credential, as far as the door cares.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Auth {
     /// When the credential stops working, in the node clock.
     pub(crate) expires: Secs,
+    /// The incarnation it is scoped to: it frames and lists only that incarnation's operations,
+    /// and the quotas it spends are that incarnation's own.
+    pub(crate) incarnation: String,
+}
+
+impl Auth {
+    /// The prefix every operation this credential may frame or list starts with.
+    fn scope(&self) -> String {
+        format!("export:{}:", self.incarnation)
+    }
 }
 
 /// The channel.
@@ -326,6 +336,7 @@ pub(crate) trait OutputsChannel {
     /// Every framed operation of an assignment under a prefix.
     fn export_operations(
         &self,
+        auth: &Auth,
         assignment_id: &str,
         op_prefix: &str,
     ) -> Result<OperationsReport, ChannelError>;
@@ -449,7 +460,7 @@ pub(crate) struct FakeChannel {
     assignments: BTreeMap<String, Assignment>,
     ops: Vec<(String, OpRecord)>,
     held: BTreeMap<(String, String), Held>,
-    charged: BTreeMap<OutputKind, u64>,
+    charged: BTreeMap<(String, OutputKind), u64>,
     /// Destinations that read back as unavailable: a transient Manifold failure.
     pub(crate) unreadable: BTreeSet<String>,
     /// The bucket cannot be reached: objects headed there are refused by name.
@@ -467,6 +478,8 @@ pub(crate) struct FakeChannel {
     pub(crate) stall_before_call: Secs,
     /// How long one call takes on those clocks.
     pub(crate) export_takes: Secs,
+    /// How long listing the operations takes on those clocks.
+    pub(crate) listing_takes: Secs,
     /// Calls that got past the clock bound.
     pub(crate) calls: u32,
     /// Objects that landed for the first time.
@@ -511,6 +524,7 @@ impl FakeChannel {
             clocks_back: Vec::new(),
             stall_before_call: 0,
             export_takes: 0,
+            listing_takes: 0,
             calls: 0,
             puts: 0,
             quota_override: None,
@@ -743,7 +757,7 @@ impl OutputsChannel for FakeChannel {
             return Err(ChannelError::AtOutsideClockBound);
         }
         self.calls += 1;
-        self.requests.push((request.clone(), *auth));
+        self.requests.push((request.clone(), auth.clone()));
         for clock in &self.clocks {
             clock.advance(self.export_takes);
         }
@@ -752,6 +766,9 @@ impl OutputsChannel for FakeChannel {
         }
         if self.clock.now() >= auth.expires {
             return Err(ChannelError::Other("credential-expired".to_owned()));
+        }
+        if !request.op.starts_with(&auth.scope()) {
+            return Err(ChannelError::Other("credential-out-of-scope".to_owned()));
         }
         let Some((_, lanes)) = &self.seeded else {
             return Err(ChannelError::UnknownAssignment(unknown_assignment_text(
@@ -806,7 +823,7 @@ impl OutputsChannel for FakeChannel {
                 }],
             ));
         }
-        let receipt = self.collect(assignment_id, request, &declared);
+        let receipt = self.collect(auth, assignment_id, request, &declared);
         self.ops.push((
             request.op.clone(),
             OpRecord {
@@ -839,9 +856,19 @@ impl OutputsChannel for FakeChannel {
 
     fn export_operations(
         &self,
+        auth: &Auth,
         assignment_id: &str,
         op_prefix: &str,
     ) -> Result<OperationsReport, ChannelError> {
+        for clock in &self.clocks {
+            clock.advance(self.listing_takes);
+        }
+        if self.clock.now() >= auth.expires {
+            return Err(ChannelError::Other("credential-expired".to_owned()));
+        }
+        if !op_prefix.starts_with(&auth.scope()) {
+            return Err(ChannelError::Other("credential-out-of-scope".to_owned()));
+        }
         if self.seeded.is_none() || !self.assignments.contains_key(assignment_id) {
             return Err(ChannelError::UnknownAssignment(unknown_assignment_text(
                 assignment_id,
@@ -866,6 +893,7 @@ impl OutputsChannel for FakeChannel {
 impl FakeChannel {
     fn collect(
         &mut self,
+        auth: &Auth,
         assignment_id: &str,
         request: &ExportRequest,
         declared: &[DeclaredOutput],
@@ -970,12 +998,13 @@ impl FakeChannel {
                     );
                     continue;
                 }
-                let spent = self.charged.get(&output.kind).copied().unwrap_or(0);
+                let account = (auth.incarnation.clone(), output.kind);
+                let spent = self.charged.get(&account).copied().unwrap_or(0);
                 if spent + facts.bytes > self.quota_for(output.kind) {
                     entry_refusal("quota-exceeded", format!("{:?}", output.kind));
                     continue;
                 }
-                *self.charged.entry(output.kind).or_insert(0) += facts.bytes;
+                *self.charged.entry(account).or_insert(0) += facts.bytes;
                 self.held.insert(
                     key,
                     Held {

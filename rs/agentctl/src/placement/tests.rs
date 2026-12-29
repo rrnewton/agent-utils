@@ -76,6 +76,9 @@ fn request() -> PlacementRequest {
         state_bytes: GIB,
         cache_bytes: 4 * GIB,
         outputs_bytes: GIB,
+        eden_bytes: 0,
+        path_overrides: Vec::new(),
+        extra_paths: Vec::new(),
         outputs: vec![
             DeclaredOutput {
                 output_id: "handoff".to_owned(),

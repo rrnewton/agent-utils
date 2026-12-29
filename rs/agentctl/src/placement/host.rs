@@ -4,7 +4,17 @@
 //! fake keeps its process table in a file, so it too is rebuilt from disk.
 
 use super::channel::{DeclaredOutput, FileFacts};
+use super::types::Secs;
 use std::collections::BTreeSet;
+
+/// What a host step answers when it was abandoned at its limit: a real node kills the child it
+/// ran, and the caller treats the step as not done.
+pub(crate) const ABANDONED: &str = "abandoned at its limit";
+
+/// Whether a host error is an abandonment at the limit rather than a failure of the step.
+pub(crate) fn is_abandoned(error: &str) -> bool {
+    error == ABANDONED
+}
 
 /// What `git` reads about the checkout after a quiesce.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -91,4 +101,46 @@ pub(crate) trait NodeHost {
         incarnation_root: &str,
         outputs: &[DeclaredOutput],
     ) -> Vec<(String, Option<FileFacts>)>;
+
+    // The bounded forms. The reaper calls these with what is left of the step's budget on the
+    // monotonic clock; a host that cannot finish inside `limit` abandons the step at the limit
+    // (a real node kills the child), records that it did, and answers [`ABANDONED`]. A host
+    // with no notion of duration may keep the defaults.
+
+    /// [`NodeHost::freeze_lane`] within `limit` seconds.
+    fn freeze_lane_within(&mut self, limit: Secs) -> Result<(), String> {
+        let _ = limit;
+        self.freeze_lane()
+    }
+    /// [`NodeHost::remove_tree`] within `limit` seconds.
+    fn remove_tree_within(&mut self, path: &str, limit: Secs) -> Result<(), String> {
+        let _ = limit;
+        self.remove_tree(path)
+    }
+    /// [`NodeHost::measure`] within `limit` seconds.
+    fn measure_within(&self, path: &str, limit: Secs) -> Result<u64, String> {
+        let _ = limit;
+        self.measure(path)
+    }
+    /// [`NodeHost::build_bundle`] within `limit` seconds.
+    fn build_bundle_within(
+        &mut self,
+        checkout: &str,
+        bundle_abs: &str,
+        evidence: &str,
+        limit: Secs,
+    ) -> Result<(), String> {
+        let _ = limit;
+        self.build_bundle(checkout, bundle_abs, evidence)
+    }
+    /// [`NodeHost::read_outputs`] within `limit` seconds; `Err` when it was abandoned.
+    fn read_outputs_within(
+        &self,
+        incarnation_root: &str,
+        outputs: &[DeclaredOutput],
+        limit: Secs,
+    ) -> Result<Vec<(String, Option<FileFacts>)>, String> {
+        let _ = limit;
+        Ok(self.read_outputs(incarnation_root, outputs))
+    }
 }

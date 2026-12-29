@@ -5,8 +5,8 @@
 
 use super::super::census::{ChannelHolds, ReconSource};
 use super::super::channel::{
-    Destination, EmptyRescue, ExportStatusReport, ExportedEntry, OperationsReport, ReceiptStatus,
-    RefusedEntry,
+    ChannelConfig, ColdHome, Destination, EmptyRescue, ExportStatusReport, ExportedEntry,
+    OperationsReport, ReceiptStatus, RefusedEntry,
 };
 use super::super::export::{
     ExportSection, Journal, JournalObject, JournalResult, ReceiptRef, Remaining,
@@ -689,6 +689,7 @@ fn plant(lab: &Lab, revision: u64, result: JournalResult) {
     let mut sink = lab.p.backend.journal.clone();
     let auth = HarvestAuth {
         expires: i64::MAX,
+        destination: "bucket-0".to_owned(),
         prefix: "journal/".to_owned(),
     };
     let key = key.replace(PREFIX, &lab.node().sections.export.journal.prefix);
@@ -796,4 +797,44 @@ fn an_unreachable_destination_reaches_a_final_reading_after_the_grace() {
     assert!(reading.finished, "it does not retry forever");
     assert_eq!(reading.channel_holds, ChannelHolds::Unread);
     assert_eq!(reading.source, Some(ReconSource::DestinationUnreadable));
+}
+
+#[test]
+fn the_read_uses_the_recorded_destination_and_prefix_not_the_current_configuration() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    lab.advance(policy.lane_lease + HOUR);
+    let pinned = lab.row().export.journal.clone();
+    assert_eq!(pinned.destination, "bucket-0");
+    // The configuration now names another bucket, and the policy another prefix.
+    lab.p.backend.config = ChannelConfig {
+        cold_home: ColdHome::Manifold {
+            bucket: "bucket-9".to_owned(),
+            prefix: "cold".to_owned(),
+        },
+        manifold_client: true,
+    };
+    lab.p.policy.journal_prefix = "moved/".to_owned();
+    lab.p.backend.platform_expires();
+    let reading = lab
+        .p
+        .census_pass(INC)
+        .expect("row")
+        .export_reconciliation
+        .expect("a reading");
+    assert_eq!(reading.channel_holds, ChannelHolds::All);
+    assert_eq!(reading.source, Some(ReconSource::Harvested));
+    // The backend answers for the destination it is asked about, and only that one.
+    assert!(lab
+        .p
+        .backend
+        .journal_copies("bucket-0", &pinned.prefix)
+        .is_ok_and(|copies| !copies.is_empty()));
+    assert!(lab
+        .p
+        .backend
+        .journal_copies("bucket-9", &pinned.prefix)
+        .is_err());
 }
