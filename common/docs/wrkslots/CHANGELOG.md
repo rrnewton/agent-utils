@@ -5,6 +5,15 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.30.0] - 2026-12-29
+
+### Added
+
+- `finish SLOT --dry-run` reports one slot's observed loss and use blockers
+  without recording a handoff. The check includes unpublished commits,
+  changed and ignored files, active processes, mounts and stopped Podman
+  containers. Run it on the host. An incomplete check reports NO.
+
 ## [0.29.0] - 2026-12-28
 
 ### Added
