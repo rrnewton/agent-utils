@@ -60,6 +60,8 @@ pub(crate) trait NodeHost {
     fn file_exists(&self, node_path: &str) -> bool;
     /// Write a text file at a node path, replacing it.
     fn write_text(&mut self, node_path: &str, text: &str) -> Result<(), String>;
+    /// Remove a file at a node path; a file that is not there is already removed.
+    fn remove_file(&mut self, node_path: &str) -> Result<(), String>;
     /// The commit the lane produced, read once per window after quiesce.
     fn lane_commit(&self, checkout: &str) -> String;
     /// What `git` says about the checkout; `None` when there is no checkout to read.

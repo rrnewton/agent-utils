@@ -340,6 +340,8 @@ pub(crate) struct FileFacts {
     pub(crate) sha256: String,
     /// A rescue bundle that does not verify.
     pub(crate) malformed: bool,
+    /// The path leaves the slot root, or a link stands on the way: the door follows no links.
+    pub(crate) escapes: bool,
 }
 
 /// The node's files, as the door reads them.
@@ -460,6 +462,9 @@ pub(crate) struct FakeChannel {
     pub(crate) clocks: Vec<ManualClock>,
     /// Clocks that step BACK by `export_takes` on every call (a wall clock that was corrected).
     pub(crate) clocks_back: Vec<ManualClock>,
+    /// The caller stalls this long between reading `at` and the door running: every clock moves
+    /// before the bound is judged, with no step in any of them.
+    pub(crate) stall_before_call: Secs,
     /// How long one call takes on those clocks.
     pub(crate) export_takes: Secs,
     /// Calls that got past the clock bound.
@@ -504,6 +509,7 @@ impl FakeChannel {
             fail_after_framing: None,
             clocks: Vec::new(),
             clocks_back: Vec::new(),
+            stall_before_call: 0,
             export_takes: 0,
             calls: 0,
             puts: 0,
@@ -562,6 +568,8 @@ impl FakeChannel {
     pub(crate) fn lose_store(&mut self) {
         self.seeded = None;
         self.assignments.clear();
+        // The operation frames lived in the same store; the objects, in the cold home, did not.
+        self.ops.clear();
     }
 
     /// Remove a destination from the cold store, as a prune does.
@@ -727,6 +735,9 @@ impl OutputsChannel for FakeChannel {
         assignment_id: &str,
         request: &ExportRequest,
     ) -> Result<ExportReceipt, ChannelError> {
+        for clock in &self.clocks {
+            clock.advance(self.stall_before_call);
+        }
         // The CLI's own bound comes first, before the store is touched.
         if (request.at - (self.clock.now() + self.skew)).abs() > AT_BOUND {
             return Err(ChannelError::AtOutsideClockBound);
@@ -888,6 +899,14 @@ impl FakeChannel {
         let mut bundle_seen = false;
         for output in declared {
             let facts = self.files.facts(&request.slot_root, &output.path);
+            if facts.as_ref().is_some_and(|facts| facts.escapes) {
+                refused.push(RefusedEntry {
+                    output_id: Some(output.output_id.clone()),
+                    name: "output-escapes-slot".to_owned(),
+                    detail: output.path.clone(),
+                });
+                continue;
+            }
             let Some(facts) = facts else {
                 if output.kind == OutputKind::RescueBundle {
                     continue; // judged below, with the proof

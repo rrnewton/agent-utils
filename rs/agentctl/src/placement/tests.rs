@@ -2545,3 +2545,6 @@ mod reconcile_tests;
 
 #[path = "adapter_tests.rs"]
 mod adapter_tests;
+
+#[path = "trace_tests.rs"]
+mod trace_tests;

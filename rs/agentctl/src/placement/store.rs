@@ -30,16 +30,49 @@ pub(crate) trait NodeStore {
     fn release_dead(&mut self);
 }
 
+/// Write `content` to `path`, and force it to disk before returning when `sync` is on.
+fn write_file(path: &std::path::Path, content: &str, sync: bool) -> Result<(), String> {
+    let mut file = fs::File::create(path).map_err(|error| error.to_string())?;
+    std::io::Write::write_all(&mut file, content.as_bytes()).map_err(|error| error.to_string())?;
+    if sync {
+        file.sync_all().map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Force the directory entry of `path` to disk: a rename or a link is not durable until its
+/// directory is.
+fn sync_parent(path: &std::path::Path) -> Result<(), String> {
+    match path.parent() {
+        Some(parent) => fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| error.to_string()),
+        None => Ok(()),
+    }
+}
+
 /// A store rooted at a real directory. The fake node uses one under a test root.
 #[derive(Clone, Debug)]
 pub(crate) struct FsStore {
     root: PathBuf,
+    /// Force every write and every new name to disk before returning. A node's store always
+    /// does; a test that runs thousands of writes turns it off with [`FsStore::without_sync`].
+    sync: bool,
 }
 
 impl FsStore {
     /// A store over `root`, which need not exist yet.
     pub(crate) fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            sync: true,
+        }
+    }
+
+    /// The same store with durability off: for the fake, whose files never face a power cut.
+    pub(crate) fn without_sync(mut self) -> Self {
+        self.sync = false;
+        self
     }
 
     fn path(&self, rel: &str) -> PathBuf {
@@ -58,8 +91,12 @@ impl NodeStore for FsStore {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
         let temp = path.with_extension("tmp");
-        fs::write(&temp, content).map_err(|error| error.to_string())?;
-        fs::rename(&temp, &path).map_err(|error| error.to_string())
+        write_file(&temp, content, self.sync)?;
+        fs::rename(&temp, &path).map_err(|error| error.to_string())?;
+        if self.sync {
+            sync_parent(&path)?;
+        }
+        Ok(())
     }
 
     fn create_new(&mut self, rel: &str, content: &str) -> Result<bool, String> {
@@ -67,14 +104,19 @@ impl NodeStore for FsStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut file) => std::io::Write::write_all(&mut file, content.as_bytes())
-                .map(|()| true)
-                .map_err(|error| error.to_string()),
+        // Written whole under another name and then linked in, so a reader sees the file
+        // complete or not at all, and `link` fails when the name is taken.
+        let temp = path.with_extension("tmp");
+        write_file(&temp, content, self.sync)?;
+        let linked = fs::hard_link(&temp, &path);
+        let _ = fs::remove_file(&temp);
+        match linked {
+            Ok(()) => {
+                if self.sync {
+                    sync_parent(&path)?;
+                }
+                Ok(true)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
             Err(error) => Err(error.to_string()),
         }
@@ -165,5 +207,29 @@ impl<S: NodeStore> NodeStore for FlakyStore<S> {
     }
     fn release_dead(&mut self) {
         self.inner.release_dead();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_durable_store_writes_whole_files_and_never_shows_a_half_written_one() {
+        let dir = std::env::temp_dir().join(format!("plc-store-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = FsStore::new(&dir);
+        store.write("a/b.json", "one").unwrap();
+        store.write("a/b.json", "two").unwrap();
+        assert_eq!(store.read("a/b.json").as_deref(), Some("two"));
+        assert_eq!(store.create_new("inbox/1-x.json", "whole"), Ok(true));
+        assert_eq!(store.create_new("inbox/1-x.json", "other"), Ok(false));
+        assert_eq!(store.read("inbox/1-x.json").as_deref(), Some("whole"));
+        assert_eq!(
+            store.list("inbox"),
+            vec!["1-x.json".to_owned()],
+            "no temporary name is ever listed"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

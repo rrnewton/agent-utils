@@ -133,18 +133,22 @@ fn reject(
     request: InboxRequest,
     reason: &str,
     report: &mut TickReport,
-) {
-    let _ = save(
+) -> bool {
+    let saved = save(
         store,
         &format!("{REJECTED}/{name}"),
         &Rejection {
             request,
             reason: reason.to_owned(),
         },
-    );
-    report
-        .actions
-        .push(Action::Rejected(name.to_owned(), reason.to_owned()));
+    )
+    .is_ok();
+    if saved {
+        report
+            .actions
+            .push(Action::Rejected(name.to_owned(), reason.to_owned()));
+    }
+    saved
 }
 
 /// The holder name a tick takes the incarnation lock under.
@@ -170,9 +174,10 @@ fn tick_locked(ctx: &mut TickCtx<'_>) -> TickReport {
     let mut report = TickReport::default();
     let now = ctx.now;
     let policy = ctx.policy;
-    let (Some(mut row), Some(declaration)) = (
+    let (Some(mut row), Some(declaration), Some(manifest)) = (
         load::<NodeRow>(ctx.store, ROW),
         load::<Declaration>(ctx.store, DECLARATION),
+        load::<Manifest>(ctx.store, MANIFEST),
     ) else {
         // Fail closed: a contract the reaper cannot read is never acted on. If the row is there,
         // record what the files hash to, so the coordinator's anchor shows the difference.
@@ -202,7 +207,6 @@ fn tick_locked(ctx: &mut TickCtx<'_>) -> TickReport {
         report.idle_until = report.next_fire;
         return report;
     }
-    let manifest = load::<Manifest>(ctx.store, MANIFEST).unwrap_or_default();
     let before = serde_json::to_string(&(&row, &lease)).expect("a row serializes");
 
     row.reaper.armed = true;
@@ -222,7 +226,17 @@ fn tick_locked(ctx: &mut TickCtx<'_>) -> TickReport {
     if export::w0(ctx, &mut row, &mut report).is_err() {
         return write_failed(ctx, report);
     }
-    apply_inbox(ctx, &mut row, &mut lease, &mut report);
+    let consumed = apply_inbox(ctx, &mut row, &mut lease, &mut report);
+    if !consumed.is_empty() {
+        // What the requests did is durable before the requests go: a write that fails here
+        // leaves every one of them in the inbox for the next fire.
+        if export::commit(ctx, &mut row).is_err() || save(ctx.store, LEASE, &lease).is_err() {
+            return write_failed(ctx, report);
+        }
+        for path in consumed {
+            ctx.store.remove(&path);
+        }
+    }
     read_allocations(ctx, &mut row);
     if drive(ctx, &mut row, &declaration, &manifest, &lease, &mut report).is_err() {
         return write_failed(ctx, report);
@@ -251,15 +265,23 @@ fn tick_locked(ctx: &mut TickCtx<'_>) -> TickReport {
         row.sections.observation.node_revision += 1;
         row.sections.observation.node_reported_at = now;
     }
-    let _ = save(ctx.store, LEASE, &lease);
-    let _ = save(ctx.store, ROW, &row);
+    // The last writes of the tick are checked like every other: the lease, then the row that
+    // refers to it. A tick that could not write them says so instead of reporting success.
+    if save(ctx.store, LEASE, &lease).is_err() || save(ctx.store, ROW, &row).is_err() {
+        report.blocked = Some(Blocked::RowWriteFailed);
+        report.idle_until = report.next_fire; // a tick that could not write is not idle
+    }
     report
 }
 
 /// A durable write failed: no later step runs, step (6) included, and nothing the tick held in
 /// memory is persisted. The lock is released by the caller.
-fn write_failed(_ctx: &mut TickCtx<'_>, mut report: TickReport) -> TickReport {
+fn write_failed(ctx: &mut TickCtx<'_>, mut report: TickReport) -> TickReport {
     report.blocked = Some(Blocked::RowWriteFailed);
+    // Fire again after one poll: a tick that could not write must not leave the scheduler
+    // with a default of zero.
+    report.next_fire = ctx.now + ctx.policy.poll_interval;
+    report.idle_until = report.next_fire;
     report
 }
 
@@ -268,7 +290,8 @@ fn apply_inbox(
     row: &mut NodeRow,
     lease: &mut Lease,
     report: &mut TickReport,
-) {
+) -> Vec<String> {
+    let mut consumed: Vec<String> = Vec::new();
     let mut names = ctx.store.list(INBOX);
     // Requests apply in the order of the sequence their file name carries, not directory order.
     names.sort_by_key(|name| {
@@ -282,7 +305,18 @@ fn apply_inbox(
     for name in names {
         let path = format!("{INBOX}/{name}");
         let Some(request) = load::<InboxRequest>(ctx.store, &path) else {
-            ctx.store.remove(&path);
+            // Never silently dropped: what could not be read is kept beside the rejections.
+            let raw = ctx.store.read(&path).unwrap_or_default();
+            if ctx
+                .store
+                .write(&format!("{REJECTED}/{name}.unreadable"), &raw)
+                .is_ok()
+            {
+                report
+                    .actions
+                    .push(Action::Rejected(name.clone(), "unreadable".to_owned()));
+                consumed.push(path);
+            }
             continue;
         };
         let now = ctx.now;
@@ -333,11 +367,27 @@ fn apply_inbox(
                 .map_err(|reason| reason.to_string()),
         };
         match outcome {
-            Ok(()) => report.actions.push(Action::Applied(name.clone())),
-            Err(reason) => reject(ctx.store, &name, request, &reason, report),
+            Ok(()) => {
+                // A lease that moved the expiry out past the warning window needs its warning
+                // again at the new expiry.
+                if matches!(
+                    request,
+                    InboxRequest::Renew { .. } | InboxRequest::Revise { .. }
+                ) && now < lease.effective - ctx.policy.warn_lead
+                {
+                    row.warned = false;
+                }
+                report.actions.push(Action::Applied(name.clone()));
+            }
+            Err(reason) => {
+                if !reject(ctx.store, &name, request, &reason, report) {
+                    continue; // the rejection is not durable: keep the request for the next fire
+                }
+            }
         }
-        ctx.store.remove(&path);
+        consumed.push(path);
     }
+    consumed
 }
 
 fn read_allocations(ctx: &mut TickCtx<'_>, row: &mut NodeRow) {
@@ -378,7 +428,7 @@ fn drive(
     if row.begun_at.is_none() {
         if now >= row.contract_written_at + ctx.policy.sweep_after {
             row.swept = true; // terminal, and recorded before anything is deleted
-            let _ = save(ctx.store, ROW, row);
+            export::commit(ctx, row)?;
             report.actions.push(Action::Swept);
             clean_up(ctx, row, manifest, report);
         }
@@ -391,9 +441,12 @@ fn drive(
         let warn_at = lease.effective - ctx.policy.warn_lead;
         if !row.warned && now >= warn_at {
             let handoff = declaration.output_abs(&declaration.handoff);
-            let _ = ctx.host.write_text(&handoff, "EXPIRING");
-            row.warned = true;
-            report.actions.push(Action::Warned);
+            // The warning is recorded only once it was written: a write that failed is tried
+            // again at the next fire.
+            if ctx.host.write_text(&handoff, "EXPIRING").is_ok() {
+                row.warned = true;
+                report.actions.push(Action::Warned);
+            }
         }
         return Ok(());
     }

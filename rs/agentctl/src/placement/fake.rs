@@ -99,6 +99,8 @@ pub(crate) struct Faults {
     /// Reading the declared outputs moves the node's wall clock by this much (negative: back),
     /// and nothing else's.
     pub(crate) capture_wall_step: Secs,
+    /// How long reading the declared outputs takes on every clock.
+    pub(crate) capture_takes: Secs,
     /// The node-local store is seeded without the last declared output.
     pub(crate) store_drops_output: bool,
     /// The store's own `init` refuses what it is given.
@@ -149,6 +151,7 @@ impl Faults {
             quiesce_takes: 0,
             delete_takes: 0,
             capture_wall_step: 0,
+            capture_takes: 0,
             store_drops_output: false,
             store_init_refused: false,
             store_writes_before_failure: None,
@@ -308,7 +311,7 @@ impl FakeBackend {
 
     /// The node's contract files, rebuilt from the directory.
     pub(crate) fn store(&self) -> FsStore {
-        FsStore::new(self.host().contract_dir())
+        FsStore::new(self.host().contract_dir()).without_sync()
     }
 
     /// Crash the coordinator at `point` inside `verb`, once.
@@ -432,6 +435,7 @@ impl FakeBackend {
             ],
             freeze_takes: self.faults.quiesce_takes,
             delete_takes: self.faults.delete_takes,
+            capture_takes: self.faults.capture_takes,
         };
         let now = self.node_clock.now();
         let report = {
@@ -470,6 +474,32 @@ impl FakeBackend {
                 store.write(name, text)
             }
         }
+    }
+
+    /// The lane handle: a write the lane makes, allowed only under the lane roots (every
+    /// allocation but the contract), with no `.` or `..` segment on the way.
+    pub(crate) fn lane_writes(&self, node_path: &str, bytes: usize) -> Result<(), String> {
+        let declaration: Declaration =
+            load(&self.store(), DECLARATION).ok_or_else(|| "no contract on the node".to_owned())?;
+        let lexical = node_path.starts_with('/')
+            && !node_path
+                .split('/')
+                .skip(1)
+                .any(|part| part.is_empty() || part == "." || part == "..");
+        let under = |root: &str| {
+            node_path == root || node_path.starts_with(&format!("{}/", root.trim_end_matches('/')))
+        };
+        let allowed = lexical
+            && declaration
+                .allocations
+                .iter()
+                .filter(|allocation| allocation.category != Category::Contract)
+                .filter_map(|allocation| allocation.path.as_deref())
+                .any(under);
+        if !allowed {
+            return Err(format!("{node_path}: outside the lane roots"));
+        }
+        self.host().try_write_file(node_path, bytes)
     }
 
     /// The reaper's own row, read from the node's files.
@@ -1066,6 +1096,7 @@ struct TimedHost {
     clocks: Vec<ManualClock>,
     freeze_takes: Secs,
     delete_takes: Secs,
+    capture_takes: Secs,
 }
 
 impl TimedHost {
@@ -1109,6 +1140,9 @@ impl NodeHost for TimedHost {
     fn write_text(&mut self, node_path: &str, text: &str) -> Result<(), String> {
         self.inner.write_text(node_path, text)
     }
+    fn remove_file(&mut self, node_path: &str) -> Result<(), String> {
+        self.inner.remove_file(node_path)
+    }
     fn lane_commit(&self, checkout: &str) -> String {
         self.inner.lane_commit(checkout)
     }
@@ -1139,6 +1173,7 @@ impl NodeHost for TimedHost {
         outputs: &[super::channel::DeclaredOutput],
     ) -> Vec<(String, Option<super::channel::FileFacts>)> {
         self.wall.advance(self.capture_wall_step);
+        self.spend(self.capture_takes);
         self.inner.read_outputs(incarnation_root, outputs)
     }
 }

@@ -70,6 +70,9 @@ struct HostFile {
     /// Building the rescue bundle fails.
     #[serde(default)]
     bundle_fails: bool,
+    /// Freezing the lane cgroup is refused.
+    #[serde(default)]
+    freeze_fails: bool,
 }
 
 /// The fake node.
@@ -194,6 +197,11 @@ impl FakeHost {
         self.load().rescue_made
     }
 
+    /// Make freezing the lane cgroup fail.
+    pub(crate) fn make_freeze_fail(&self, fails: bool) {
+        self.edit(|file| file.freeze_fails = fails);
+    }
+
     /// How many times the lane was frozen.
     pub(crate) fn freezes(&self) -> u32 {
         self.load().freezes
@@ -214,6 +222,26 @@ impl FakeHost {
         self.edit(|file| file.bundle_fails = fails);
     }
 
+    /// What the door sees of `rel` under `root`. A link anywhere on the way is a link out: the
+    /// door does not follow links, and says so by name rather than reading through it.
+    fn facts_under(&self, root: &Path, rel: &str) -> Option<FileFacts> {
+        let mut walk = root.to_path_buf();
+        for part in rel.split('/') {
+            walk.push(part);
+            let linked =
+                fs::symlink_metadata(&walk).is_ok_and(|meta| meta.file_type().is_symlink());
+            if linked || part == ".." {
+                return Some(FileFacts {
+                    bytes: 0,
+                    sha256: String::new(),
+                    malformed: false,
+                    escapes: true,
+                });
+            }
+        }
+        self.facts_of(&root.join(rel))
+    }
+
     fn facts_of(&self, path: &Path) -> Option<FileFacts> {
         let bytes = fs::read(path).ok()?;
         let marker = format!("{}.malformed", path.display());
@@ -221,6 +249,7 @@ impl FakeHost {
             bytes: bytes.len() as u64,
             sha256: hex(&Sha256::digest(&bytes)),
             malformed: Path::new(&marker).exists(),
+            escapes: false,
         })
     }
 }
@@ -259,6 +288,9 @@ impl NodeHost for FakeHost {
     }
 
     fn freeze_lane(&mut self) -> Result<(), String> {
+        if self.load().freeze_fails {
+            return Err("cgroup.freeze was refused".to_owned());
+        }
         self.edit(|file| {
             file.frozen = true;
             file.freezes += 1;
@@ -301,6 +333,14 @@ impl NodeHost for FakeHost {
 
     fn file_exists(&self, node_path: &str) -> bool {
         self.disk(node_path).exists()
+    }
+
+    fn remove_file(&mut self, node_path: &str) -> Result<(), String> {
+        match fs::remove_file(self.disk(node_path)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     fn write_text(&mut self, node_path: &str, text: &str) -> Result<(), String> {
@@ -410,8 +450,11 @@ impl NodeHost for FakeHost {
         outputs
             .iter()
             .map(|output| {
-                let path = self.disk(incarnation_root).join(&output.path);
-                (output.output_id.clone(), self.facts_of(&path))
+                let root = self.disk(incarnation_root);
+                (
+                    output.output_id.clone(),
+                    self.facts_under(&root, &output.path),
+                )
             })
             .collect()
     }
@@ -423,6 +466,6 @@ impl OutputFiles for FakeHost {
     }
 
     fn facts(&self, slot_root: &str, rel: &str) -> Option<FileFacts> {
-        self.facts_of(&self.disk(slot_root).join(rel))
+        self.facts_under(&self.disk(slot_root), rel)
     }
 }

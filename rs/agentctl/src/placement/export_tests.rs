@@ -924,7 +924,14 @@ fn rescue_missing_leaves_the_slot_standing_and_is_reported() {
     to_just_before_expiry(&mut lab);
     lab.advance(policy.poll_interval);
     let export = lab.node().sections.export;
-    assert_eq!(export.rescue, Some(RescueState::Missing));
+    assert_eq!(
+        export.rescue, None,
+        "a partial answer leaves the rescue alone: `missing` is the refused row's"
+    );
+    assert!(export
+        .remaining
+        .iter()
+        .any(|r| r.name == "rescue-missing" && r.output_id.is_none()));
     assert_ne!(export.state, ExportState::Exported);
     assert!(
         lab.lane_bytes() > 0,

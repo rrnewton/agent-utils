@@ -17,6 +17,8 @@ pub(crate) const NODE_CREDENTIAL: &str = "node.credential";
 pub(crate) const HARVEST_CREDENTIAL: &str = "harvest.credential";
 pub(crate) const INBOX: &str = "inbox";
 pub(crate) const REJECTED: &str = "inbox/rejected";
+/// The last request number issued, so a number is never reused after the inbox drains.
+pub(crate) const INBOX_SEQ: &str = "inbox.seq";
 
 /// What a lane may write and what each allocation is.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -290,12 +292,21 @@ pub(crate) fn push_request(
     store: &mut dyn NodeStore,
     request: &InboxRequest,
 ) -> Result<(), String> {
-    let mut next = store
-        .list(INBOX)
-        .iter()
-        .filter_map(|name| name.split('-').next()?.parse::<u64>().ok())
-        .max()
-        .map_or(1, |last| last + 1);
+    // Numbers are never reused: the highest of what is queued, what was rejected and what was
+    // last issued, so a drained inbox does not start again at one and overwrite a rejection.
+    let highest = |dir: &str| {
+        store
+            .list(dir)
+            .iter()
+            .filter_map(|name| name.split('-').next()?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0)
+    };
+    let issued = store
+        .read(INBOX_SEQ)
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let mut next = highest(INBOX).max(highest(REJECTED)).max(issued) + 1;
     let kind = match request {
         InboxRequest::Stop => "stop",
         InboxRequest::Renew { .. } => "renew",
@@ -306,6 +317,7 @@ pub(crate) fn push_request(
     let text = serde_json::to_string_pretty(request).expect("a node file serializes");
     loop {
         if store.create_new(&format!("{INBOX}/{next:08}-{kind}.json"), &text)? {
+            let _ = store.write(INBOX_SEQ, &next.to_string());
             return Ok(());
         }
         next += 1;

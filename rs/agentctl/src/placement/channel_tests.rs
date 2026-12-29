@@ -22,6 +22,7 @@ impl MemFiles {
                 bytes,
                 sha256: sha.to_owned(),
                 malformed: false,
+                escapes: false,
             },
         );
     }

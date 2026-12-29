@@ -722,6 +722,22 @@ fn close_not_called(
     commit(ctx, row)
 }
 
+/// What a staged bundle is remembered by: the evidence it was built from and its own hash.
+fn staged_key(evidence: &str, sha256: &str) -> String {
+    format!("{evidence}:{sha256}")
+}
+
+/// The hash of the file now at the rescue path, when there is one.
+fn bundle_sha(ctx: &TickCtx<'_>, declaration: &Declaration) -> Option<String> {
+    let bundle = declaration.bundle();
+    ctx.host
+        .read_outputs(&declaration.incarnation_root, &declaration.outputs)
+        .into_iter()
+        .find(|(id, _)| *id == bundle.output_id)
+        .and_then(|(_, facts)| facts)
+        .map(|facts| facts.sha256)
+}
+
 fn deadline_left(ctx: &TickCtx<'_>, deadline: Secs) -> Secs {
     deadline - ctx.clock.now()
 }
@@ -860,6 +876,18 @@ pub(crate) fn run_window(
     let mut empty: Option<EmptyRescue> = None;
     match &git {
         Some(facts) if facts.clean() => {
+            // A clean lane presents no bundle: whatever stands at the rescue path is not ours,
+            // and the door prefers a bundle that arrives over the record.
+            row.staged_rescue = None;
+            if ctx.host.remove_file(&bundle_abs).is_err() {
+                return close_not_called(
+                    ctx,
+                    row,
+                    n,
+                    AttemptReason::named("rescue-clear-failed"),
+                    report,
+                );
+            }
             empty = Some(EmptyRescue {
                 head: facts.head.clone(),
                 upstream: facts.upstream.clone(),
@@ -873,16 +901,35 @@ pub(crate) fn run_window(
             });
         }
         Some(_) => {
-            let reusable = row.staged_rescue.as_deref() == Some(evidence.as_str())
-                && ctx.host.file_exists(&bundle_abs);
+            // A staged bundle is presented again only if it is the file we built from this very
+            // evidence: its hash must still be the one we recorded when we built it, so a file the
+            // lane planted or a stale one never passes for it.
+            let sha_now = bundle_sha(ctx, declaration);
+            let reusable = ctx.host.file_exists(&bundle_abs)
+                && sha_now.as_ref().is_some_and(|sha| {
+                    row.staged_rescue.as_deref() == Some(staged_key(&evidence, sha).as_str())
+                });
             if !reusable {
                 row.staged_rescue = None;
+                // Whatever stands there now is not trusted: clear it, then build. A failed build
+                // leaves no file, and the door says `rescue-missing`.
+                if ctx.host.remove_file(&bundle_abs).is_err() {
+                    return close_not_called(
+                        ctx,
+                        row,
+                        n,
+                        AttemptReason::named("rescue-clear-failed"),
+                        report,
+                    );
+                }
                 if ctx
                     .host
                     .build_bundle(&checkout, &bundle_abs, &evidence)
                     .is_ok()
                 {
-                    row.staged_rescue = Some(evidence.clone());
+                    if let Some(sha) = bundle_sha(ctx, declaration) {
+                        row.staged_rescue = Some(staged_key(&evidence, &sha));
+                    }
                 }
             }
         }
@@ -955,6 +1002,10 @@ pub(crate) fn run_window(
             .channel
             .export(&auth, &declaration.assignment_id, &request);
         let timed_out = ctx.mono.now() - before > limit;
+        if timed_out {
+            // The client gave up: nothing it started may keep writing the store.
+            ctx.host.kill_call_scope();
+        }
         // (7) W2: record what came back.
         let spent = record_answer(
             ctx,
@@ -1101,23 +1152,15 @@ fn record_answer(
                     export.undeclared = Some(receipt.undeclared.clone());
                     row.sections.teardown_phase = super::census::TeardownPhase::Deleting;
                 }
-                ExportState::Partial
-                    if answer == AttemptAnswer::Partial
-                        && receipt.status == ReceiptStatus::Exported =>
-                {
-                    export.remaining = verdict.remaining.into_iter().collect();
+                ExportState::Partial => {
+                    // Both partial rows of the answer table (an exported answer with a failed
+                    // check, and a partial one) set the rescue the same way: present only if
+                    // the bundle itself passed, empty if the receipt carries the proof of an
+                    // empty rescue, and otherwise unchanged. `missing` is the refused row's.
                     if verdict.bundle_passed {
                         export.rescue = Some(RescueState::Present);
                     } else if receipt.empty_rescue.is_some() {
                         export.rescue = Some(RescueState::Empty);
-                    } else if rescue_missing {
-                        export.rescue = Some(RescueState::Missing);
-                    }
-                    export.undeclared = Some(receipt.undeclared.clone());
-                }
-                ExportState::Partial => {
-                    if rescue_missing {
-                        export.rescue = Some(RescueState::Missing);
                     }
                     export.remaining = verdict.remaining.into_iter().collect();
                     export.undeclared = Some(receipt.undeclared.clone());
