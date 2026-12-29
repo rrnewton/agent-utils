@@ -213,6 +213,9 @@ export function createRepliesWalk(deps: RepliesWalkDependencies): RepliesWalk {
           }
           walk.cursorRead = walk.cursorRead || owed;
           deps.render();
+          // `#3469`: held again after the render and before the read it
+          // starts, as the other searches ask their ticket there.
+          if (!holds(walk) || walk.stopping) break;
           const held = owed ? deps.heldNow() : null;
           const cursor = walk.cursor;
           let page: RepliesPage | null = null;

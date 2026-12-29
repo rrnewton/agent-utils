@@ -96,6 +96,11 @@ export function createGathering(deps: GatheringDependencies): Gathering {
       }
       const going = state.walking || (state.queue_position !== null && state.queue_position !== undefined) ||
         (typeof state.held_until_ms === "number");
+      // `#3469`: `grew` and the render above can forget the run nested
+      // inside themselves; a poll re-armed behind that was inert, since
+      // its callback compares the run, but it wrote its timer onto the
+      // forgotten record.
+      if (searchFurther.run !== run) return;
       if (!state.complete && going) pollSearchFurther(channel, run);
       else searchFurther.timer = null;
     }), SEARCH_FURTHER_POLL_MS);
@@ -108,6 +113,12 @@ export function createGathering(deps: GatheringDependencies): Gathering {
       const run = searchFurtherRuns;
       searchFurther = { channel, run, state: null, timer: null, failed: "" };
       deps.render();
+      // `#3469`: the run again after the render, for the server search's
+      // reason — drawing it can notice a replacement and forget the
+      // gathering nested inside the render, and the prioritize below
+      // would then ask under the replacement for a channel chosen under
+      // the old credential.
+      if (searchFurther.run !== run) return;
       try {
         const state = await deps.prioritize(channel);
         if (searchFurther.run !== run) return;
@@ -120,7 +131,7 @@ export function createGathering(deps: GatheringDependencies): Gathering {
           : refusalWords(error);
       }
       deps.render();
-      if (!searchFurther.failed) pollSearchFurther(channel, run);
+      if (searchFurther.run === run && !searchFurther.failed) pollSearchFurther(channel, run);
     },
     stop() {
       if (searchFurther.timer !== null) deps.clock.clearTimeout(searchFurther.timer);

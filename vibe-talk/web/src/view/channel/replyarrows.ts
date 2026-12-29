@@ -78,6 +78,11 @@ export interface ReplyArrowsDependencies {
   jumpAround?(target: string, place?: (box: HTMLElement) => void): Promise<boolean>;
   /** The one target landing (`#2617`, `createTargetLanding`): places the row and arms its stay-put hold. Optional in doubles. */
   landOnTarget?(row: HTMLElement, id: string, place: (row: HTMLElement) => void): boolean;
+  /**
+   * `#3469`: the credential a seek belongs to, captured as it starts, as a closure answering
+   * whether it still stands. Optional in doubles, where it always stands.
+   */
+  captureCredential?(): () => boolean;
   walkCursorOwed(): boolean;
   hidingRead(): boolean;
   timelineMessages(): readonly { id: unknown }[];
@@ -647,6 +652,16 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
   }
 
   async function seekMessage(target: string, arrive: () => unknown, openAll: () => unknown): Promise<void> {
+    // `#3469`: whose seek this is, taken before it ends the other walks or arrives
+    // anywhere. The reads below guard themselves, but a stale island answer reads
+    // here as an ordinary miss and a forgotten step as one that landed, so the
+    // walk itself has to know its credential went, or it walks on wherever the
+    // replacement's own reads repopulated the cursor. A capture that doesn't
+    // stand at once means this tap noticed the replacement and ran the forget
+    // nested inside itself, so the tap drops rather than becoming the
+    // replacement's first act.
+    const stands = deps.captureCredential ? deps.captureCredential() : () => true;
+    if (!stands()) return;
     // `#229 desktop-two-column`. The column the walk is in, which its work after every wait is done in,
     // given back before the walk's promise settles, whichever way it ends.
     const steps = deps.columnSteps();
@@ -658,6 +673,17 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
       replyJumpTicket.bump();
       const ticket = replyJumpTicket.current();
       const channel = String(deps.selectedChannelId());
+      // `#3469`: whether this walk is still the reader's — its ticket, its
+      // channel and the credential it captured, asked as one wherever the
+      // ticket was asked alone, and where nothing asked at all: leaving a
+      // wait, before each read it starts, and before its final line. The
+      // forget replaces the older record whole and often reopens the very
+      // context a walk captured, so neither the ticket nor the context can
+      // tell a replacement from an ordinary miss.
+      const mine = () => stands() && ticket === replyJumpTicket.current() &&
+        String(deps.selectedChannelId()) === channel;
+      const mineIn = (context: string) => mine() && context === deps.channelContextKey();
+      if (!mine()) return;
       if (arrive()) return;
       // The reader's own filter, said plainly rather than walked past: the message is loaded, read,
       // and Hide read is the reason it is not drawn. No walk would find it. Asked again wherever the
@@ -692,12 +718,19 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
         // first; the timer wait is for a read still on the wire.
         for (let yields = 0; yields < 50 && deps.olderPages().inFlight; yields += 1) await Promise.resolve();
         while (deps.olderPages().inFlight) {
-          if (ticket !== replyJumpTicket.current() || String(deps.selectedChannelId()) !== channel) return "gone";
+          if (!mine()) return "gone";
           steps.pause();
           await new Promise((resolve) => setTimeout(resolve, PULL_WAIT_MS));
           steps.resume();
+          if (!mine()) return "gone";
           if (arrive() || hiddenAsRead()) return "landed";
         }
+        // `#3469`: on leaving the wait, and before the read it starts. A
+        // forget during the wait replaces the older record whole, so the
+        // fresh one isn't in flight and the loop simply exits, with the
+        // context below captured afterwards — nothing else here would
+        // notice, and the island read would go out under the replacement.
+        if (!mine()) return "gone";
         const context = deps.channelContextKey();
         deps.setStatus("Loading the message…");
         let placed = false;
@@ -710,7 +743,7 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
           steps.resume();
           throw error;
         }
-        if (ticket !== replyJumpTicket.current() || context !== deps.channelContextKey()) return "gone";
+        if (!mineIn(context)) return "gone";
         return placed && (arrive() || hiddenAsRead()) ? "landed" : "miss";
       };
       // The island read in the view on screen comes before All is opened for it (`#2867`): an unheld
@@ -724,10 +757,15 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
       // Never in two columns, whose left column is Main by the layout, and whose right column is a thread
       // a reply's arrow or a gathering does not leave. `#229 desktop-two-column`.
       if (!deps.layoutColumns() && openAll()) {
+        // `#3469`: before the read the view change starts, as before every
+        // other. `stillAll` below asks the same currency after the change
+        // and its queued wait, since the forget often reopens All itself
+        // and the view alone can't tell whose All it is.
+        if (!mine()) return;
         deps.setStatus("Not in this view — opening All…");
         // The reader went somewhere else while All was being read: the tap is over.
         const stillAll = () =>
-          ticket === replyJumpTicket.current() && String(deps.selectedChannelId()) === channel && deps.selection().view === "flat";
+          mine() && deps.selection().view === "flat";
         try {
           const opening = deps.changeChannelView("flat");
           steps.pause();
@@ -767,6 +805,10 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
       const seenCursors = new Set<string>();
       // Main drawn from All takes its first step from its own read (`walkCursorOwed`, `#220`).
       while (deps.olderPages().moreAbove === true && (deps.olderPages().cursor || deps.walkCursorOwed())) {
+        // `#3469`: at the head of every step. A step the forget overtook
+        // returns quietly, so without this the walk counts the
+        // replacement's rows against the old walk's budget and reads on.
+        if (!mine()) return;
         // `#2851`: the budget is rows, not steps — a step the copy answers in
         // part (its proven suffix, a few rows) moves the cursor without
         // bringing a page, and counting it as one spent the whole budget on
@@ -790,11 +832,11 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
           steps.resume();
           // The failure itself is reported where every failed read is; this only stops the status
           // line from going on saying a walk is under way.
-          if (ticket === replyJumpTicket.current()) deps.setStatus("Could not look further back.");
+          if (mine()) deps.setStatus("Could not look further back.");
           throw error;
         }
         // Another tap, another channel or another view: this walk is nobody's any more.
-        if (ticket !== replyJumpTicket.current() || context !== deps.channelContextKey()) return;
+        if (!mineIn(context)) return;
         if (arrive() || hiddenAsRead()) return;
         // `#2851`: a step that ended `older_pending` at this cursor is a walk
         // under way, not a stall — its answer returned at once while the walk
@@ -810,7 +852,7 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
           steps.pause();
           await new Promise((resolve) => setTimeout(resolve, PULL_WAIT_MS));
           steps.resume();
-          if (ticket !== replyJumpTicket.current() || context !== deps.channelContextKey()) return;
+          if (!mineIn(context)) return;
           if (arrive() || hiddenAsRead()) return;
         }
         // `#1911`: only a step that moved the cursor is one of the walk's
@@ -835,9 +877,12 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
           // Step again at once: the step just taken was itself a full read,
           // whose own wait on the provider is what paces the retry — no
           // clock of this page's is waited on here.
-          if (ticket !== replyJumpTicket.current() || context !== deps.channelContextKey()) return;
+          if (!mineIn(context)) return;
         }
       }
+      // `#3469`: and before the final line, which would otherwise say
+      // "Older than what is loaded" over a list the forget emptied.
+      if (!mine()) return;
       if (deps.readHiding() && !deps.threading()) {
         deps.setStatus("Not in this list — Hide read is on.");
       } else if (historyReadToStart()) {

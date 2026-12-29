@@ -1485,6 +1485,7 @@ function markedOutbox(options = {}) {
     api: async (path, request) => {
       calls.push({ path, body: request.body });
       if (path.includes("/reply/outcome")) return options.outcome(request.body);
+      if (options.post) return options.post(request.body);
       return { parts: [{ id: "p9", content: request.body.text, channel_id: "c", author_id: "me" }] };
     },
     token: () => "tok-b", identity: () => "b", online: () => true, serverBoot: () => "boot-1",
@@ -1653,4 +1654,124 @@ test("`#3469` fold: a load doesn't restore a marked entry to the queue, and dism
     [["outgoing-y", false], ["outgoing-x", true]]);
   assert.ok(saved.get("vibe-talk.dismissed-sends").includes('"askOnly":true'),
     "the device's copy didn't keep the mark");
+});
+
+test("`#3469`: an owed ask-only settle asks about the marked send and leaves the replacement's new work alone", async () => {
+  let releaseFirst;
+  const heldFirst = new Promise((resolve) => { releaseFirst = resolve; });
+  const answer = (text) => ({ parts: [{ id: `p-${text}`, content: text, channel_id: "c", author_id: "me" }] });
+  const outbox = markedOutbox({
+    outcome: partlyPosted,
+    post: (body) => (body.text === "first new" ? heldFirst : answer(body.text)),
+  });
+  // The old unconfirmed send stands in a second channel, so it blocks
+  // nothing the reader writes next. The forget marks it and owes an ask,
+  // and that ask can land arbitrarily late: a transient client-config
+  // failure leaves the main screen up while recovery asks again, and
+  // sending doesn't wait for the config.
+  const old = outbox.add({ id: "outgoing-old", channel: "d" });
+  outbox.dispatch.stop();
+  const unconfirmed = OUTBOX.createUnconfirmedSends({
+    ids: () => outbox.store.ids(),
+    settle: (id, askOnly) => outbox.loads.settleFromServer(id, askOnly),
+  });
+  unconfirmed.forget();
+  // Two messages to one destination during that recovery, under the
+  // replacement: the first is held on the wire, the second queues behind it.
+  const firstDone = outbox.dispatch.queue({ channel: "c", threadId: null, replyTo: null, text: "first new", marksRead: null });
+  const secondDone = outbox.dispatch.queue({ channel: "c", threadId: null, replyTo: null, text: "second new", marksRead: null });
+  const [first, second] = [...outbox.store.values()].filter((held) => held !== old);
+  assert.deepStrictEqual([first.phase, second.phase], ["posting", "queued"],
+    "fixture: the second message isn't queued behind a held first, so this test proves nothing");
+  unconfirmed.settleOnce();
+  await outbox.settle();
+  assert.deepStrictEqual(
+    outbox.calls.filter((call) => call.path.includes("/reply/outcome")).map((call) => call.body.idempotency_key),
+    [old.id], "the owed settle didn't ask about the marked send exactly once, and only it");
+  // The mark is the forget's, taken when the credential went. An entry
+  // without one at proof time is work the replacement wrote, so the settle
+  // has nothing to say about either new message.
+  assert.deepStrictEqual([first.askOnly ?? false, second.askOnly ?? false], [false, false],
+    "the owed settle marked sends written under the replacement");
+  assert.deepStrictEqual([first.phase, second.phase], ["posting", "queued"],
+    "the owed settle disturbed the replacement's queue");
+  releaseFirst(answer("first new"));
+  await Promise.all([firstDone, secondDone]);
+  await outbox.settle();
+  // Where the settle marked them, the pump failed the second with the
+  // sign-in sentence the moment its turn came, and new work shouldn't need
+  // a Retry to recover words nobody took away.
+  assert.deepStrictEqual(outbox.posts().map((call) => call.body.text), ["first new", "second new"],
+    "the second message didn't go on its own, in the order written");
+  assert.deepStrictEqual([first.state, second.state], ["sent", "sent"]);
+  assert.deepStrictEqual([first.detail, second.detail], ["", ""],
+    "a sign-in sentence landed on work the replacement wrote");
+});
+
+test("`#3469`: a stopped placing job gives its entry back, and its stale read can't overwrite the fresh Retry", async () => {
+  const reads = [];
+  const outbox = markedOutbox({
+    outcome: partlyPosted,
+    place: () => new Promise((resolve, reject) => reads.push({ resolve, reject })),
+  });
+  void outbox.dispatch.queue({ channel: "c", threadId: null, replyTo: "m0", text: "a reply", marksRead: null, placement: "unknown" });
+  const [entry] = [...outbox.store.values()];
+  assert.deepStrictEqual([entry.state, entry.phase, reads.length], ["sending", "placing", 1],
+    "fixture: the reply isn't being placed, so this test proves nothing");
+  // The credential goes while the placing read stands. That read posts
+  // nothing and has no cancel to end it early, so stopping has to give the
+  // entry back itself; otherwise the dead job owns it until the read
+  // answers, however long that takes.
+  outbox.dispatch.stop();
+  assert.deepStrictEqual([entry.state, entry.phase], ["failed", ""]);
+  const retried = outbox.dispatch.retry(entry.id);
+  assert.ok(retried, "the reader's Retry started nothing");
+  let waiterResolved = false;
+  void retried.then(() => { waiterResolved = true; });
+  // Both reads stay held. Holding the second is what makes this
+  // discriminate: a fresh attempt that finished first would leave the old
+  // continuation nothing to overwrite, and the bug would pass unnoticed.
+  assert.equal(reads.length, 2, "the stopped placing job still owns the entry, so the Retry never started");
+  assert.deepStrictEqual([entry.state, entry.phase], ["sending", "placing"]);
+  reads[0].reject(Object.assign(new Error("the credential changed"), { credentialStale: true }));
+  await outbox.settle();
+  // A stopped job touches nothing. Its `finally` used to clear the fresh
+  // attempt's phase, and the closure that ends the job then failed an entry
+  // that was sending and still unplaced, resolving Retry's waiter by id.
+  assert.deepStrictEqual([entry.state, entry.phase, entry.detail], ["sending", "placing", ""],
+    "the stale placing read overwrote the fresh attempt");
+  assert.equal(waiterResolved, false, "the stopped job settled the fresh Retry's waiter");
+  assert.deepStrictEqual(outbox.calls, [], "the stale read sent something");
+  reads[1].resolve("t1");
+  await retried;
+  await outbox.settle();
+  assert.deepStrictEqual(outbox.posts().map((call) => [call.body.text, call.body.thread_id]),
+    [["a reply", "t1"]], "the fresh attempt didn't send exactly once, where its own read placed it");
+  assert.equal(entry.state, "sent");
+  assert.equal(waiterResolved, true);
+});
+
+test("`#3469`: a stopped posting job touches nothing either, and ending it still pumps the Retry queued behind it", async () => {
+  const outbox = markedOutbox({ outcome: () => new Promise(() => {}) });
+  const entry = outbox.add();
+  outbox.loads.settleFromServer(entry.id);
+  assert.deepStrictEqual([entry.state, entry.phase, entry.confirming], ["sending", "posting", true],
+    "fixture: the outcome ask isn't standing, so this test proves nothing");
+  // One rule for both kinds of job, because two rules are harder to review
+  // than one. A posting job stays in the map — its cancel aborts the wire —
+  // so a caller that stops and retries in one stack queues the fresh
+  // attempt behind it. Stopping clears the old attempt's flags and ask
+  // marker itself, so the dead continuation needn't touch the queued
+  // entry to tidy up after itself. Ending the job still pumps,
+  // though, since nothing else would ever start the Retry.
+  outbox.dispatch.stop();
+  const retried = outbox.dispatch.retry(entry.id);
+  assert.ok(retried, "the reader's Retry started nothing");
+  await outbox.settle();
+  assert.deepStrictEqual(outbox.posts().map((call) => call.body.text), ["whole"],
+    "the Retry queued behind the stopped posting job never went, or went as another ask");
+  assert.equal(outbox.calls.filter((call) => call.path.includes("/reply/outcome")).length, 1,
+    "the stopped attempt's ask marker turned the reader's Retry into a second ask");
+  assert.deepStrictEqual([entry.state, entry.confirming, entry.resolveOnly], ["sent", false, null]);
+  await retried;
 });

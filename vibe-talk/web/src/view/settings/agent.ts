@@ -47,6 +47,14 @@ export interface AgentSettingsDependencies {
   clearTimeout(timer: ReturnType<typeof setTimeout>): void;
   /** The existing confirmation window, read when Restore is armed. */
   clearArmedMs(): number;
+  /**
+   * Capture the credential one act belongs to (`#3469`); absent in
+   * doubles. Disarming Restore in the forget was never the whole of
+   * it: a swap behind the client's last check let a save's
+   * continuation apply the old prompt and say Saved, and a stale error
+   * was worded over the cleared page.
+   */
+  captureCredential?(): () => boolean;
 }
 
 /** The editors' named commands and the call's read surface. */
@@ -148,6 +156,8 @@ export function mountAgentSettings(deps: AgentSettingsDependencies): AgentSettin
 
   /** Send the box's new position, then draw what the server STORED; on failure, put it back. */
   async function saveVoiceSendSetting(): Promise<void> {
+    const stands = deps.captureCredential ? deps.captureCredential() : () => true;
+    if (!stands()) { renderVoiceSendSetting(); return; }
     const wanted = el("voice-ask-before-send").checked;
     voiceSendSaving = true;
     renderVoiceSendSettingWhileSaving(wanted);
@@ -161,10 +171,12 @@ export function mountAgentSettings(deps: AgentSettingsDependencies): AgentSettin
       voiceSendSaving = false;
       // Back to what the server holds: the click did not change the agent, so the box must not say so.
       renderVoiceSendSetting();
+      if (!stands()) return;
       deps.showError(`The voice send setting was not changed: ${(error as RequestFailure).detail || (error as RequestFailure).message}`);
       return;
     }
     voiceSendSaving = false;
+    if (!stands()) { renderVoiceSendSetting(); return; }
     applyVoiceSendSetting(stored);
     // The server obeys the new setting at once. The agent's instructions follow only where something
     // hands them over, which the clause says.
@@ -296,6 +308,8 @@ export function mountAgentSettings(deps: AgentSettingsDependencies): AgentSettin
 
   /** Save one box, then draw what the server STORED; on failure, keep the typed text and say so. */
   async function saveVoicePrompt(field: AgentPromptField, text: string): Promise<void> {
+    const stands = deps.captureCredential ? deps.captureCredential() : () => true;
+    if (!stands()) return;
     voicePromptSaving = true;
     renderVoicePrompt();
     let stored = null;
@@ -307,11 +321,15 @@ export function mountAgentSettings(deps: AgentSettingsDependencies): AgentSettin
     } catch (error) {
       voicePromptSaving = false;
       renderVoicePrompt();
+      if (!stands()) return;
       const what = field === "instructions" ? "The instructions were" : "The system prompt was";
       deps.showError(`${what} not saved: ${(error as RequestFailure).detail || (error as RequestFailure).message}`);
       return;
     }
     voicePromptSaving = false;
+    // The typed words stay where the reader left them (`#3469`); the
+    // old credential's stored copy doesn't refill the boxes over them.
+    if (!stands()) { renderVoicePrompt(); return; }
     applyVoicePrompt(stored, [field === "instructions" ? "system_prompt" : "instructions"]);
     if (field === "instructions") {
       deps.setStatus(
@@ -343,6 +361,10 @@ export function mountAgentSettings(deps: AgentSettingsDependencies): AgentSettin
   /** Back to the shipped prompt: a save of an empty box, or just the box put back when nothing was saved. */
   async function restoreVoiceSystemPrompt(): Promise<void> {
     if (voicePromptSettings === null) return;
+    // A press that's the first to notice a replacement arms nothing
+    // (`#3469`): the forget it ran has just disarmed this confirmation,
+    // and the second press here deletes the owner's copy of the prompt.
+    if (deps.captureCredential && !deps.captureCredential()()) return;
     if (restoreArmedTimer === null) {
       restoreArmedTimer = deps.setTimeout(disarmRestore, deps.clearArmedMs());
       renderVoicePrompt();

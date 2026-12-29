@@ -371,10 +371,18 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     const next = !threadIsPinned(choice);
     pinRecords.set(choice.id, next);
     renderThreadSelect();
+    // The directory generation covers the write as it covers the load
+    // above (`#3469`): a write a forget overtook mustn't invalidate the
+    // standing picker, and its catch mustn't delete a record from
+    // whichever map stands by then — over a recovery, that record is
+    // the replacement's own.
+    const generation = directoryGeneration;
     void writeThreadPin(channel, choice.id, next).then(() => {
+      if (generation !== directoryGeneration) return;
       // `#2919`: the server's pinned set moved; the filtered pages refetch.
       invalidatePinnedPages();
     }).catch(() => {
+      if (generation !== directoryGeneration) return;
       pinRecords.delete(choice.id);
       invalidatePinnedPages();
       renderThreadSelect();
@@ -423,6 +431,19 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
       pickerStates.set(channel, state);
     }
     return state;
+  }
+
+  /**
+   * Whether `state` is still the picker the reader stands in (`#3469`).
+   * The channel can't say: both forgets can leave the reader on the
+   * same channel, the credential's by clearing the map and the toggle's by
+   * putting a fresh object in the old one's place, so identity is the
+   * whole of the question and no generation is needed beside it.
+   * Looked up rather than asked of `pickerState`, which would make a
+   * state for a channel a forget had just emptied — or for `""`.
+   */
+  function pickerStands(state: PickerState): boolean {
+    return pickerStates.get(String(deps.selectedChannelId())) === state;
   }
 
   function pickerFiltered(state: PickerState): boolean {
@@ -491,7 +512,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
 
   /** Fetch pinned pages up to `target`, walking the route's keyset cursors. */
   async function loadPinnedPage(state: PickerState, target: number, refresh = false): Promise<void> {
-    if (!deps.readPinnedThreads) return;
+    if (!deps.readPinnedThreads || !pickerStands(state)) return;
     const channel = String(deps.selectedChannelId());
     state.loading = "pinned";
     state.failure = "";
@@ -502,7 +523,12 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
         const before = page === 1 ? null : state.pinnedPages.get(page - 1)?.nextBefore ?? null;
         if (page > 1 && !before) break;
         const payload = await deps.readPinnedThreads(channel, before, THREAD_SELECT_LIMIT);
-        if (String(deps.selectedChannelId()) !== channel) return;
+        // `#3469`: a forget inside the wait leaves the channel standing
+        // and this state held by nobody, so the channel test that stood
+        // here let the loop walk its remaining pages under the
+        // replacement. Identity covers the channel too — this state is
+        // filed under it alone.
+        if (!pickerStands(state)) return;
         if (refresh) {
           for (const held of [...state.pinnedPages.keys()]) {
             if (held > page) state.pinnedPages.delete(held);
@@ -526,14 +552,20 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
         state.pagePinned -= 1;
       }
     } catch (error) {
-      const detail = ((error as { detail?: string; message?: string })?.detail
-        || (error as { message?: string })?.message) || "the server did not answer";
-      state.failure = `Could not load pinned threads: ${detail.replace(/[.\s]+$/, "")}.`;
-    } finally {
-      if (String(deps.selectedChannelId()) === channel) {
-        state.loading = "";
-        renderThreadSelect();
+      // A failure for a picker a forget replaced isn't the standing
+      // picker's to wear (`#3469`), and neither is its redraw below.
+      if (pickerStands(state)) {
+        const detail = ((error as { detail?: string; message?: string })?.detail
+          || (error as { message?: string })?.message) || "the server did not answer";
+        state.failure = `Could not load pinned threads: ${detail.replace(/[.\s]+$/, "")}.`;
       }
+    } finally {
+      // The loading mark goes either way, since it's this state's alone
+      // and clearing it can't unlock a replacement. Leaving it standing
+      // would strand a channel the reader merely left mid-load, whose
+      // state the map still holds, saying it loads for good.
+      state.loading = "";
+      if (pickerStands(state)) renderThreadSelect();
     }
   }
 
@@ -564,6 +596,11 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     if (pickerFiltered(state)) {
       const next = state.pagePinned + 1;
       if (!state.pinnedPages.has(next)) await loadPinnedPage(state, next);
+      // `#3469`: the load standing down isn't the act standing down. A
+      // page another load of this state held before the forget would
+      // still turn a picker nobody holds, and leave its scroll intent
+      // standing for the replacement's next draw.
+      if (!pickerStands(state)) return;
       if (state.pinnedPages.get(next)?.choices.length) {
         state.pagePinned = next;
         pickerScrollIntent = "bottom";
@@ -588,6 +625,18 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     for (;;) {
       const heldBefore = threadChoices().length;
       await loadOlderThreads();
+      // `#3469`: the walk a forget overtook lands nothing of its own, so
+      // this loop then read the replacement's store as though the walk
+      // had filled it — went on reading older pages for the old page
+      // where the recovery left it short, or turned it and left the
+      // scroll intent behind where the recovery filled it. The pending
+      // and failure tests below are the standing walk's, not this one's.
+      // The mark goes as `loadPinnedPage`'s does, for a channel left
+      // mid-load rather than forgotten.
+      if (!pickerStands(state)) {
+        state.loading = "";
+        return;
+      }
       // `#3207`: pending stops without turning or claiming failure; the retake's
       // render fills a short page in place (a full page will not auto-turn).
       if (olderThreadsPending()) {

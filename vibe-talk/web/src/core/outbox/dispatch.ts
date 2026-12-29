@@ -259,6 +259,8 @@ export interface OutboxDispatch {
 interface DispatchJob {
   credential: string;
   stopped: boolean;
+  /** Finding out where a reply goes, rather than posting it (`#3469`: stopping treats the two differently). */
+  placing: boolean;
   cancel: (() => void) | null;
   attemptOver: boolean;
 }
@@ -621,18 +623,26 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     }
     // Under the credential it was queued under: a send made by one person is not made by another.
     const credential = outgoingQueuedUnder.has(entry.id) ? outgoingQueuedUnder.get(entry.id)! : currentCredential();
-    const job: DispatchJob = { credential, stopped: false, cancel: null, attemptOver: false };
-    outgoingJobs.set(entry.id, job);
     const placing = needsPlacing(entry);
+    const job: DispatchJob = { credential, stopped: false, placing, cancel: null, attemptOver: false };
+    outgoingJobs.set(entry.id, job);
     const over = () => {
       if (outgoingJobs.get(entry.id) === job) outgoingJobs.delete(entry.id);
-      // An attempt that ended with no outcome is not started again, and again: only a reply it placed
-      // is still to be sent, behind whatever is ahead of it where it goes.
-      if (entry.state === "sending" && !(placing && !needsPlacing(entry))) {
-        Object.assign(entry, { state: "failed", phase: "", detail: entry.detail || "This message was not sent." });
-        persistOutgoingMessages();
+      // `#3469`. A stopped job touches nothing: stopping already decided
+      // the entry, cleared the attempt's flags and settled its waiters, and the
+      // entry may belong to a fresh Retry by now, whose waiter this would
+      // otherwise resolve by id while failing an attempt that's genuinely
+      // running. The pump runs either way, since a Retry queued behind a
+      // stopped posting job is started by that pump and by nothing else.
+      if (!job.stopped) {
+        // An attempt that ended with no outcome is not started again, and again: only a reply it placed
+        // is still to be sent, behind whatever is ahead of it where it goes.
+        if (entry.state === "sending" && !(placing && !needsPlacing(entry))) {
+          Object.assign(entry, { state: "failed", phase: "", detail: entry.detail || "This message was not sent." });
+          persistOutgoingMessages();
+        }
+        if (entry.state !== "sending" || outbox.get(entry.id) !== entry) settleOutgoing(entry.id);
       }
-      if (entry.state !== "sending" || outbox.get(entry.id) !== entry) settleOutgoing(entry.id);
       pumpOutgoing();
     };
     void (placing ? placeOutgoingMessage(entry, job) : dispatchOutgoingMessage(entry, job)).then(over, over);
@@ -711,10 +721,14 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       if (thread) entry.marksReadThread = thread;
       entry.placement = null;
     } finally {
-      if (entry.state === "sending" && !job.stopped) entry.phase = "queued";
-      else entry.phase = "";
-      persistOutgoingMessages();
-      deps.renderRows();
+      // `#3469`. Stopped, this `finally` is a no-op: the stop already
+      // persisted and rendered, and clearing the phase here would clear
+      // the fresh attempt's, which is placing again by now.
+      if (!job.stopped) {
+        entry.phase = entry.state === "sending" ? "queued" : "";
+        persistOutgoingMessages();
+        deps.renderRows();
+      }
     }
   }
 
@@ -1126,41 +1140,47 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       if (timer !== null) deps.clock.clearTimeout(timer);
       job.cancel = null;
       job.attemptOver = true;
-      entry.phase = "";
-      entry.progress = null;
-      entry.confirming = false;
-      entry.resolveOnly = null;
-      if (confirmAgain && !job.stopped) {
-        if (planConfirmRetry(entry, startedAt, confirmOffline)) {
-          entry.retryingSince = entry.retryingSince || startedAt;
-          entry.outcomeUnknown = false;
-        } else {
-          // `#3507 uncertain-send-blocks-later`. The confirmation budget is spent, so this is now
-          // the reader's row, in the words a lost answer would have left it in: may-have-posted,
-          // where a post already confirmed in part keeps its own delivery-unconfirmed words for
-          // the rest. The pump that follows this attempt drains what was queued behind it.
-          entry.retryingSince = undefined;
-          if (!(entry.postedCount > 0)) entry.outcomeUnknown = true;
+      // `#3469`. The job's own timer and cancel end here either way, and
+      // nothing of the entry's does where the job stopped: stopping cleared
+      // this attempt's flags itself, so a stopped continuation has no tidying
+      // left that could justify clearing the queued Retry behind it.
+      if (!job.stopped) {
+        entry.phase = "";
+        entry.progress = null;
+        entry.confirming = false;
+        entry.resolveOnly = null;
+        if (confirmAgain) {
+          if (planConfirmRetry(entry, startedAt, confirmOffline)) {
+            entry.retryingSince = entry.retryingSince || startedAt;
+            entry.outcomeUnknown = false;
+          } else {
+            // `#3507 uncertain-send-blocks-later`. The confirmation budget is spent, so this is now
+            // the reader's row, in the words a lost answer would have left it in: may-have-posted,
+            // where a post already confirmed in part keeps its own delivery-unconfirmed words for
+            // the rest. The pump that follows this attempt drains what was queued behind it.
+            entry.retryingSince = undefined;
+            if (!(entry.postedCount > 0)) entry.outcomeUnknown = true;
+          }
+        } else if (transient) {
+          const armed = planOutgoingRetry(entry, startedAt, proof, retryAfterMs, networkFailure);
+          if (armed) {
+            entry.retryingSince = entry.retryingSince || startedAt;
+            entry.outcomeUnknown = false;
+          } else if (proof === "unknown" && !fromPartial && !(entry.postedCount > 0)) {
+            // `#2614`. Unknown never re-posts on its own. It doesn't hold its thread either
+            // (`#3507 uncertain-send-blocks-later`): the pump that follows this attempt drains
+            // what was queued behind it. A post already confirmed in part keeps its own words
+            // for the rest.
+            entry.outcomeUnknown = true;
+            entry.retryingSince = undefined;
+          }
         }
-      } else if (transient && !job.stopped) {
-        const armed = planOutgoingRetry(entry, startedAt, proof, retryAfterMs, networkFailure);
-        if (armed) {
-          entry.retryingSince = entry.retryingSince || startedAt;
-          entry.outcomeUnknown = false;
-        } else if (proof === "unknown" && !fromPartial && !(entry.postedCount > 0)) {
-          // `#2614`. Unknown never re-posts on its own. It doesn't hold its thread either
-          // (`#3507 uncertain-send-blocks-later`): the pump that follows this attempt drains
-          // what was queued behind it. A post already confirmed in part keeps its own words
-          // for the rest.
-          entry.outcomeUnknown = true;
-          entry.retryingSince = undefined;
-        }
+        persistOutgoingMessages();
+        deps.renderRows();
+        // `#277 reply-in-column`. After the rows, the outbox's among them: what is said points at one. Not
+        // for a send that signing out stopped, which is the sign-in screen's to explain.
+        if (columnReplies.has(entry.id) && !unchanged) deps.reportColumnReply(entry);
       }
-      persistOutgoingMessages();
-      deps.renderRows();
-      // `#277 reply-in-column`. After the rows, the outbox's among them: what is said points at one. Not
-      // for a send that signing out stopped, which is the sign-in screen's to explain.
-      if (columnReplies.has(entry.id) && !job.stopped && !unchanged) deps.reportColumnReply(entry);
     }
   }
 
@@ -1250,7 +1270,8 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       }
       return { found: null, unknown: false, neverLeft: false };
     } finally {
-      entry.confirming = false;
+      // `#3469`: a stopped job touches nothing here either, the flag included.
+      if (!job.stopped) entry.confirming = false;
     }
   }
 
@@ -1467,13 +1488,31 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     for (const entry of outbox.values()) {
       if (entry.state !== "sending") continue;
       const job = outgoingJobs.get(entry.id);
-      if (job) job.stopped = true;
+      if (job) {
+        job.stopped = true;
+        // `#3469`. A placing job gives its entry back here. Its read posts
+        // nothing and has no cancel to end it early, so a job left in the
+        // map would own the entry until that read answered — the pump
+        // skipping the reader's Retry, and other work waiting behind a
+        // dead attempt meanwhile. A posting job stays, because its cancel
+        // really does abort the wire, and dropping it early would let a
+        // second POST start beside one the server may still be holding.
+        if (job.placing) outgoingJobs.delete(entry.id);
+      }
       const attempted = entry.phase === "posting";
       entry.state = attempted ? "unconfirmed" : "failed";
       if (attempted) entry.mayHavePosted = true;
       outgoingObservations.delete(entry.id);
       entry.detail = attempted ? "Sign-in changed before delivery was confirmed."
         : "Sign-in changed before this message was sent.";
+      // `#3469`. The attempt's own flags go with it here, rather than in a
+      // continuation that may land after a fresh Retry has taken the
+      // entry: that's what lets a stopped job touch nothing at all, and it
+      // keeps a standing or queued ask's marker from turning the reader's
+      // Retry into another ask.
+      entry.progress = null;
+      entry.confirming = false;
+      entry.resolveOnly = null;
       if (job && job.cancel) job.cancel();
       entry.phase = "";
       settleOutgoing(entry.id);

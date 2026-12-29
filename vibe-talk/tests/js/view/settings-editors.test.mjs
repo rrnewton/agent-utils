@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 
 import { moduleForTests } from "../../../web/build.mjs";
 
-const { mountAgentSettings, mountAgentPrefix, mountChannelHistory, mountChannelSettings, mountOwnReadApply, mountServerCache, mountUpstreamClear } = await moduleForTests("src/view/settings/index.ts");
+const { mountAgentSettings, mountAgentPrefix, mountChannelHistory, mountChannelSettings, mountNoiseRules, mountOwnReadApply, mountServerCache, mountUpstreamClear } = await moduleForTests("src/view/settings/index.ts");
 const { OWN_READ_APPLY_ARM_MS } = await moduleForTests("src/view/settings/ownread.ts");
 
 /** A request whose completion the test orders against another request or an edit. */
@@ -51,6 +51,7 @@ function editorPage() {
   const reloads = [];
   let nextTimer = 0;
   let lookupCount = 0;
+  let generation = 0;
   let answer = async () => { throw new Error("unexpected request"); };
   const deps = {
     lookup(id) {
@@ -80,10 +81,16 @@ function editorPage() {
     selectedChannel: () => "one",
     reloadChannel: async (options) => { reloads.push(options); },
     guard: (run) => () => { void run(); },
+    // The credential one act belongs to (`#3469`); `moveCredential` is
+    // the forget a capture inside it would have run.
+    captureCredential: () => { const mine = generation; return () => mine === generation; },
+    tally: () => ({ matched: 0, total: 0 }),
+    status: (text) => statuses.push(text),
   };
   return {
     deps, nodes, timers, requests, statuses, reloads,
     lookups: () => lookupCount,
+    moveCredential: () => { generation += 1; },
     answer: (run) => { answer = run; },
     expire() {
       const pending = [...timers.values()];
@@ -761,4 +768,95 @@ test("`#3469` surfaces follow-up: the cache box's erase question goes with the c
   // Nothing asked, nothing to take down.
   owner.forget();
   assert.equal(page.nodes.get("message-cache-confirm").hidden, true);
+});
+
+test("`#3469`: the noise, agent, prefix and cache boxes apply nothing and word nothing for a credential that went", async () => {
+  const stale = () => Object.assign(new Error("stale credential"), { credentialStale: true });
+  // Noise. A swap behind the client's last check let the continuation
+  // apply the old list, say Added and re-read the channel; a stale
+  // error reached the guard instead of ending here.
+  {
+    const page = editorPage();
+    const owner = mountNoiseRules(page.deps);
+    owner.apply({ rules: [], matching: "exactly" });
+    page.deps.lookup("noise-rule-new").value = "Working…";
+    const held = delayed();
+    page.answer(() => held.promise);
+    const adding = owner.add();
+    page.moveCredential();
+    held.resolve({ rules: ["Working…"], matching: "exactly" });
+    await adding;
+    assert.deepStrictEqual([page.nodes.get("noise-rule-new").value, page.statuses, page.reloads,
+      page.nodes.get("noise-rule-list").children.length], ["Working…", [], [], 0],
+      "the old rules landed, or the typed rule went with them");
+    const failed = delayed();
+    page.answer(() => failed.promise);
+    const again = owner.add();
+    page.moveCredential();
+    failed.reject(stale());
+    await again;
+    assert.equal(page.nodes.get("noise-rule-new").value, "Working…");
+  }
+  // The prefix and the prompt keep the reader's typed words, say no
+  // Saved, and give their saving flags back.
+  {
+    const page = editorPage();
+    const prefix = mountAgentPrefix(page.deps);
+    prefix.apply(prefixView("[a] "));
+    page.nodes.get("voice-post-prefix").value = "[typed] ";
+    const held = delayed();
+    page.answer(() => held.promise);
+    const saving = prefix.save(false);
+    page.moveCredential();
+    held.resolve(prefixView("[stored] "));
+    await saving;
+    assert.deepStrictEqual([page.nodes.get("voice-post-prefix").value, page.statuses],
+      ["[typed] ", []], "the old prefix landed over the clear");
+    assert.equal(page.nodes.get("save-voice-post-prefix").disabled, false,
+      "the replacement's box stood disabled behind a dead save");
+
+    const agent = mountAgentSettings(page.deps);
+    agent.applyPrompt(promptView());
+    page.nodes.get("voice-instructions").value = "Typed instructions";
+    const prompt = delayed();
+    page.answer(() => prompt.promise);
+    const savingPrompt = agent.savePrompt("instructions", "Typed instructions");
+    page.moveCredential();
+    prompt.resolve(promptView({ instructions: "The old stored copy" }));
+    await savingPrompt;
+    assert.deepStrictEqual([page.nodes.get("voice-instructions").value, page.statuses],
+      ["Typed instructions", []], "the old prompt refilled the boxes");
+
+    // And a stale error is nobody's failure to word.
+    agent.applySendSetting({ ask_before_send: true, changeable: true });
+    page.nodes.get("voice-ask-before-send").checked = false;
+    const failed = delayed();
+    page.answer(() => failed.promise);
+    const switching = agent.saveSendSetting();
+    page.moveCredential();
+    failed.reject(stale());
+    await switching;
+    assert.deepStrictEqual(page.statuses, [], "a stale error was worded over the cleared page");
+    assert.equal(page.nodes.get("voice-ask-before-send").checked, true);
+  }
+  // The cache box: an erase that lost its credential says neither
+  // Erased nor unconfirmed, and the status it already held stays the
+  // named residual it was.
+  {
+    const page = editorPage();
+    const owner = mountServerCache({ ...page.deps, renderFolds() {}, renderHistory() {} });
+    const status = (fields = {}) => ({ available: true, bytes: 3 * 1024 * 1024, messages: 1200,
+      channels: 3, oldest_covered: "2026-08-10T12:00:00Z", max_days: 14, max_megabytes: 256, ...fields });
+    owner.apply(status());
+    owner.ask("erase");
+    const held = delayed();
+    page.answer(() => held.promise);
+    const erasing = owner.answer(true);
+    page.moveCredential();
+    held.resolve(status({ messages: 0, channels: 0, bytes: 0 }));
+    await erasing;
+    assert.match(page.nodes.get("message-cache-state").textContent, /1,?200/);
+    assert.doesNotMatch(page.nodes.get("message-cache-state").textContent, /Erased/);
+    assert.equal(page.nodes.get("message-cache-erase").disabled, false);
+  }
 });

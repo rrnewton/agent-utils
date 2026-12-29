@@ -350,6 +350,15 @@ export interface TimelineViewDependencies {
   searchTyped(query: string): boolean;
   stillToDo(message: Message, done?: ReadonlySet<string>): boolean;
   screenBelongsToToken(): boolean;
+  /**
+   * Capture the credential one read belongs to (`#3469`); absent in
+   * doubles, where no credential can go. The toggle's epoch can't
+   * answer this: a forget moves the load generation instead, so a
+   * threaded read that lost its credential swallowed the stale error
+   * and answered true, and its caller read the side column under an
+   * unproved replacement and re-armed the poll the forget stopped.
+   */
+  captureCredential?(): () => boolean;
   readModes: { hiding(): boolean; mode(): string };
   readLedger: { epoch(): number; noteSent(payload: unknown, sent: number): void };
   api(path: string, options?: { signal?: CancelSignal; asking?: () => void }): Promise<TimelineResponse>;
@@ -478,7 +487,12 @@ export interface TimelineView {
    * nothing. Hidden, the store takes it and nothing paints. True where it applied.
    */
   applyLiveMutation(edit: Message | null, removedId: string | null, channel: string, fromTail: boolean, hidden: boolean): boolean;
-  /** False only where the screen wasn't the token's and the read stood down (`#3469` fold). */
+  /**
+   * False where the screen wasn't the token's, or the credential went during
+   * the read — a failure that lost it in its own catch included (`#3469`).
+   * Throws are ordinary failures while it stands, plus the invalid refusal
+   * that ended it, whose words the reader is owed.
+   */
   loadDiscord(options?: TimelineReadOptions): Promise<boolean>;
   placeReplyTarget(entry: { replyTo?: unknown; channel?: string }): Promise<string | null>;
   loadOlder(signal?: CancelSignal): Promise<void> | null;
@@ -1541,6 +1555,12 @@ function mutationAwaitsRead(): boolean {
 
 async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
   if (disposed) return;
+  // Whose read this is (`#3469`), before anything is claimed: a capture
+  // that stands down here — a replacement it just noticed, a refusal —
+  // is a read the transport wouldn't send, and the forget it ran owns
+  // what happens next.
+  const stands = deps.captureCredential ? deps.captureCredential() : () => true;
+  if (!stands()) return;
   // `remote-ops-audit` W7. No poll while a read of this view the page gave up on may still be running at
   // the server. Every other read goes.
   if (abandonedReads.held(abandonedReads.holdKey(), options)) return;
@@ -1864,10 +1884,18 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
       const cover = canon.views.get(viewKey(view, thread));
       if (cover) cover.landedHidden = true;
     }
-    // `#3469`: a chain the toggle overtook settles the same way, and for the same reason.
-    settleReplays(read, hold.preempted || overtaken() ? null : timelineReader.landedAnswer(landed));
+    // A chain whose credential went settles nothing at all (`#3469`).
+    // Waiting replay events were the old stream's, and settling them
+    // here queued a Main read that `finishDiscordLoad` then released
+    // under the unproved replacement; the forget clears the ledger,
+    // and this check keeps a chain the forget overtook from refilling
+    // the queue behind it. The lock still goes back below either way.
+    if (stands()) {
+      // `#3469`: a chain the toggle overtook settles the same way, and for the same reason.
+      settleReplays(read, hold.preempted || overtaken() ? null : timelineReader.landedAnswer(landed));
+    }
     // A read that brought nothing back answers for nothing.
-    if ((!landed.length || hold.preempted || overtaken()) && columnReadsSent.get(steps.column) === record) columnReadsSent.delete(steps.column);
+    if ((!landed.length || hold.preempted || overtaken() || !stands()) && columnReadsSent.get(steps.column) === record) columnReadsSent.delete(steps.column);
     steps.pause();
     await finishDiscordLoad(steps.column);
   }
@@ -3212,19 +3240,55 @@ async function loadDiscord(options?: TimelineReadOptions): Promise<boolean> {
   // safe where every caller stood: one reading the side column in the same
   // continuation read the cleared side under the unproven replacement before
   // recovery's zero timer fired, the screen having been claimed for that
-  // token by the clear itself. Every other way out answers true, a queued or
-  // held read included, since the credential stands and the side is its to read.
+  // token by the clear itself.
+  //
+  // A credential that goes DURING the read answers false too (`#3469`),
+  // which this comment used to promise without the code doing it. The
+  // threaded chain swallows its stale error wherever the generation
+  // moved, and a swap during the walk back doesn't even raise one, so
+  // no error can carry the news: the capture taken here is asked again
+  // on every way out. Every other way out still answers true, a queued
+  // or held read included, since the credential stands and the side is
+  // its to read.
+  //
+  // The boolean is the whole contract, throws included (`#3469`). The
+  // client's last check can pass, another tab can write the replacement
+  // while the catch words an ordinary failure, and the `finally`'s own
+  // capture then notices it and forgets — after which the error that
+  // reached the poll carried neither a refusal nor `credentialStale`,
+  // so the poll read it as the network and armed itself behind the
+  // clear. The wrapper below asks the capture once the chain's own
+  // `finally` has finished, which is the first moment that can tell,
+  // and a read that lost its credential answers false whatever ordinary
+  // failure it was about to throw. Ordinary failures still throw while
+  // the credential stands, so the poll and the pull keep the failure
+  // they word. The refusal that ended the credential is the one
+  // exception, and the page tests caught it: the capture doesn't stand
+  // precisely because that 401 ran the forget, but the reader is still
+  // owed its words on the error panel, and every caller already reads
+  // `refusal: "invalid"` as standing down without re-arming.
   if (!screenBelongsToToken()) return false;
-  if (providerFacts.threading()) { await loadTimeline(options); return true; }
+  const stands = deps.captureCredential ? deps.captureCredential() : () => true;
+  if (!stands()) return false;
+  try {
+    return await loadDiscordHeld(options, stands);
+  } catch (error) {
+    if (!stands() && (error as { refusal?: unknown } | null)?.refusal !== "invalid") return false;
+    throw error;
+  }
+}
+
+async function loadDiscordHeld(options: TimelineReadOptions | undefined, stands: () => boolean): Promise<boolean> {
+  if (providerFacts.threading()) { await loadTimeline(options); return stands(); }
   // `remote-ops-audit` W7. As for a timeline read (`loadTimeline`).
   const holdKey = abandonedReads.holdKey();
-  if (abandonedReads.held(holdKey, options)) return true;
+  if (abandonedReads.held(holdKey, options)) return stands();
   const generation = ++loadState().generation;
   const keepPosition = Boolean(options && options.keepPosition);
   const channel = selectedChannelId();
   if (!channel) {
     setStatus(deps.noChannelWords);
-    return true;
+    return stands();
   }
   // Not a timeline read: no view's read is out (`channelReads.readContext`). `#3205`: its
   // holder's identity is the channel, so switching channel preempts it and a poll does not.
@@ -3236,7 +3300,7 @@ async function loadDiscord(options?: TimelineReadOptions): Promise<boolean> {
   };
   if (!channelReads.claim(null, hold)) {
     if (!channelReads.preempt?.(column, String(channel), options)) queueDiscordLoad(options);
-    return true;
+    return stands();
   }
   const area = el("scroll-area");
   const position = channelReadPosition(area);
@@ -3266,18 +3330,18 @@ async function loadDiscord(options?: TimelineReadOptions): Promise<boolean> {
         if (late && typeof late === "object") readLedger.noteSent(late, sent);
         drawChannelPage(late, area, landedReadPosition(area, true, false));
       }), hold.cancellation);
-    if (hold.preempted) return true;
+    if (hold.preempted) return stands();
     // When it was sent, for `noteBookmark`: a bookmark write settled since speaks over it.
     if (payload && typeof payload === "object") readLedger.noteSent(payload, sent);
     if (!currentDiscordLoad(generation, channel, false)) {
-      return true;
+      return stands();
     }
     renderChannelLoading(false);
     // Where the reader is now, not where they were when the read went out. `#280 scroll-stability`.
     drawChannelPage(payload, area, landedReadPosition(area, keepPosition, position.wasAtNewest));
   } catch (error) {
-    if (hold.preempted) return true;
-    if (currentDiscordLoad(generation, channel, false)) {
+    if (hold.preempted) return stands();
+    if (stands() && currentDiscordLoad(generation, channel, false)) {
       noteChannelReadFailure(error);
       // `#3505`: the reading settled, though it brought nothing — an offline reopen still
       // cues its reader from the rows it left up, as a timeline failure already did.
@@ -3287,7 +3351,7 @@ async function loadDiscord(options?: TimelineReadOptions): Promise<boolean> {
   } finally {
     await finishDiscordLoad(column);
   }
-  return true;
+  return stands();
 }
 
 /**
@@ -3852,10 +3916,15 @@ function readRunsSuspended() {
     refuseRemoved();
     const held = current() ? deps.heldMessage(id) : null;
     if (held && !deps.channelStore.current().unplaced.has(id)) return answeredThread(held);
-    const payload = await timelineReader.readTimeline(
-      `/api/v1/channels/${encodeURIComponent(String(entry.channel))}/timeline?view=flat&limit=${DISCORD_PAGE_LIMIT}` +
-        "&reason=reply-place"
-    );
+    // Bounded like every other timeline read here (`#3469`): this read
+    // owns a placing send until it ends, and an unbounded one left a
+    // stopped job holding its entry for as long as the server took.
+    // The timeout carries `timedOut`, which the outbox already reads
+    // as a transient hold and retries on its own, so nothing here has
+    // to word it as an answer about the message.
+    const path = `/api/v1/channels/${encodeURIComponent(String(entry.channel))}/timeline?view=flat&limit=${DISCORD_PAGE_LIMIT}` +
+      "&reason=reply-place";
+    const payload = await readWithin(path, (signal) => timelineReader.readTimeline(path, { signal }));
     const messages = payload.messages || [];
     if (current()) {
       const number = deps.sentNumberOf(payload);

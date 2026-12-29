@@ -203,7 +203,7 @@ test("`#624 voice-page-modularity`: a pull past the top arms after PULL_ARM_PX a
   const pull = createPullToRefresh({
     byId: () => affordance, scrollArea: () => area, onChannelList: () => true, inChannelView: () => true,
     atBottom: () => false, fetchInFlight: () => false, olderInFlight: () => false, takeDeferredOlder: () => read.push("older"),
-    undeferOlder: () => {}, loadDiscord: async (options) => { read.push(options.reason); }, newestId: () => null,
+    undeferOlder: () => {}, loadDiscord: async (options) => { read.push(options.reason); return true; }, newestId: () => null,
     setStatus: (text) => read.push(text), channelContextKey: () => "C", freshness: () => ({ freshness: "fresh", freshAt: 0 }),
     renderFreshness: () => {},
   });
@@ -8503,4 +8503,422 @@ test("`#3469` surfaces follow-up: Quoting's openers keep one record behind the b
     other.quoting.openSentenceReply(row, "m1", "the message's words", null);
     assert.equal(other.element("quick-reply-text").value, "words for the message");
   });
+});
+
+test("`#3469`: a seek whose credential goes mid-walk reads nothing more and says nothing final", async () => {
+  const { createReplyArrows, freshReplyArrows } = CHANNEL_VIEW;
+  const make = (state) => {
+    const active = freshReplyArrows();
+    const area = { hidden: false, children: [], scrollTop: 0, clientHeight: 100, getBoundingClientRect: () => ({ top: 0, bottom: 100, height: 100 }) };
+    return createReplyArrows({
+      el: (id) => (id === "discord-log" ? { children: [] } : id === "scroll-area" ? area : { hidden: true, children: [] }),
+      leftEl: () => ({ hidden: true, getBoundingClientRect: () => ({ top: 0, bottom: 0, height: 0 }) }),
+      inThisColumn: (fn) => fn, guardQuietly: (fn) => fn, gatherFromReply: () => {},
+      filterState: () => ({ hold: null }),
+      endFilterWalk: () => state.calls.push("endFilter"), endSearchWalks: () => state.calls.push("endSearch"),
+      selectLanded: () => {}, setSearchOpen: () => {}, openReadRun: () => {},
+      renderScrollTools: () => {}, nudge: () => {},
+      setStatus: (text) => state.status.push(text),
+      channelContextKey: () => "ctx", heldMessage: () => null, inView: () => true,
+      selection: () => ({ view: state.view, threadId: null }), threading: () => true,
+      olderPages: () => ({ moreAbove: state.moreAbove, cursor: state.moreAbove ? "c1" : null, inFlight: state.inFlight }),
+      viewKey: () => state.view,
+      channelCanon: () => ({ views: new Map([["flat", {}]]) }),
+      selectedChannelId: () => "C1",
+      changeChannelView: async () => { state.calls.push("changeView"); state.view = "flat"; if (state.flipOnChange) state.stands = false; },
+      channelReadsBusy: () => false,
+      loadOlder: async () => { state.calls.push("loadOlder"); },
+      jumpAround: async () => { state.calls.push("jumpAround"); if (state.flipOnJump) state.stands = false; return false; },
+      captureCredential: () => () => state.stands,
+      walkCursorOwed: () => false, hidingRead: () => false,
+      timelineMessages: () => [], hiddenEmpty: () => false, readHiding: () => false,
+      layoutColumns: () => false,
+      columnSteps: () => ({ pause: () => {}, resume: () => {} }),
+      activeArrows: () => active,
+      replyJumpTicket: () => { let n = 0; return { current: () => n, bump: () => { n += 1; } }; },
+    });
+  };
+  const fresh = (over = {}) => ({ stands: true, view: "main", moreAbove: true, inFlight: false, calls: [], status: [], ...over });
+
+  // A capture that doesn't stand at once: the tap noticed the replacement
+  // itself, so it ends no walk, arrives nowhere and says nothing.
+  const atOnce = fresh({ stands: false });
+  let arrived = 0;
+  await make(atOnce).seekMessage("p1", () => { arrived += 1; return false; }, () => false);
+  assert.deepStrictEqual([atOnce.calls, atOnce.status, arrived], [[], [], 0]);
+
+  // Waiting on a step back when the forget replaces the older record: the
+  // fresh record isn't in flight, so the wait simply exits. Nothing else
+  // would notice, and the island read must not go out under the replacement.
+  const waiting = fresh({ inFlight: true });
+  const seek = make(waiting).seekMessage("p1", () => false, () => false);
+  setTimeout(() => { waiting.stands = false; waiting.inFlight = false; }, 10);
+  await seek;
+  assert.deepStrictEqual(waiting.calls, ["endFilter", "endSearch"],
+    "a seek waiting on a forgotten step read around its target anyway");
+  assert.deepStrictEqual(waiting.status, [], "a forgotten seek said something on the status line");
+
+  // The island read itself goes stale, which reads here as an ordinary
+  // miss, with the replacement's cursor already standing. The walk doesn't
+  // read older pages for the old target, and its only line is the one it
+  // said before the credential went.
+  const island = fresh({ flipOnJump: true });
+  await make(island).seekMessage("p1", () => false, () => false);
+  assert.deepStrictEqual(island.calls, ["endFilter", "endSearch", "jumpAround"],
+    "a stale island miss walked older pages under the replacement");
+  assert.deepStrictEqual(island.status, ["Loading the message…"]);
+
+  // Opening All, where the forget reopens All itself: the view alone can't
+  // tell whose All it is, so no second island attempt follows the change.
+  const opening = fresh({ flipOnChange: true });
+  await make(opening).seekMessage("p1", () => false, () => true);
+  assert.deepStrictEqual(opening.calls, ["endFilter", "endSearch", "jumpAround", "changeView"],
+    "a seek whose All was the replacement's read on after the change");
+  assert.deepStrictEqual(opening.status, ["Loading the message…", "Not in this view — opening All…"]);
+});
+
+test("`#3469`: a standing query isn't asked until the config applies, and then exactly once", async () => {
+  const { mountOlderWalks } = CHANNEL_VIEW;
+  const { createServerSearch } = await moduleForTests("src/core/search/index.ts");
+  // The real search owner, so "the gate didn't poison the key" is the
+  // owner's own same-key rule answering, not a double's.
+  const timers = new Map();
+  let next = 1;
+  const clock = {
+    setTimeout: (run, ms) => { timers.set(next, { run, ms }); return next++; },
+    clearTimeout: (handle) => { timers.delete(handle); },
+    fire: () => { const due = [...timers.values()]; timers.clear(); for (const { run } of due) run(); },
+  };
+  let asked = 0;
+  const owner = createServerSearch({
+    clock, pathFor: () => "/search",
+    fetchAnswer: async () => { asked += 1; return { hits: [], scopes: [], resume_below_ms: null }; },
+    render: () => {}, guard: (fn) => { fn(); },
+  });
+  const elements = new Map();
+  const element = (id) => {
+    if (!elements.has(id)) {
+      const attrs = new Map();
+      elements.set(id, {
+        id, children: [], hidden: true, disabled: false, textContent: "", className: "", checked: false,
+        scrollTop: 0, clientHeight: 100, clientWidth: 300, style: {},
+        getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        removeAttribute: (k) => attrs.delete(k),
+        hasAttribute: (k) => attrs.has(k),
+        toggleAttribute: (k, on) => { if (on) attrs.set(k, ""); else attrs.delete(k); },
+        replaceChildren() { this.children = []; },
+        getBoundingClientRect: () => ({ top: 0, bottom: 100, height: 100, left: 0, right: 300 }),
+      });
+    }
+    return elements.get(id);
+  };
+  let applied = false;
+  const gathers = [];
+  const column = { searchWalk: null, searchNote: null, searched: null };
+  const walks = mountOlderWalks({
+    el: element, leftEl: element,
+    selection: () => ({ view: "main", threadId: null }), selectedChannelId: () => "C1",
+    channelContextKey: () => "ctx", viewKey: (view = "main") => view,
+    olderPages: () => ({ moreAbove: false, cursor: null, inFlight: false, step: null }),
+    channelStore: { current: () => ({ channel: "C1", scope: null, views: new Map(), messages: [], threads: [] }) },
+    providerFacts: { threading: () => true }, readModes: { hiding: () => false, mode: () => "show" },
+    searchField: { open: () => true, query: () => "kestrel", links: () => false },
+    searchIdentity: (q) => q, searchTyped: () => true, filterKey: () => "filter",
+    linkKindsHidden: () => [], authorChoosing: () => "everyone", pinsOnly: () => false,
+    readRunsSuspended: () => false, screensView: () => "discord", screensScreen: () => "main",
+    columnWork: { active: () => column, side: () => false },
+    columns: { main: column, side: { ...column, mode: "list" } },
+    sideShowing: () => false, inColumn: (_c, fn) => fn(),
+    columnSteps: () => ({ pause: () => {}, resume: () => {} }),
+    filterChanges: { walking: () => false }, replyJumpCurrent: () => 0,
+    endFilterWalk: () => {}, readerActed: () => {}, guardQuietly: (fn) => fn,
+    renderJumpNewest: () => {}, applySearch: () => {},
+    preservingScroll: (mutate) => mutate(), toPosition: () => {}, setStatus: () => {},
+    walkCursorOwed: () => false, loadOlder: async () => {}, pullFingerDown: () => false,
+    idsOf: () => [], rowMessages: () => [], rowDay: () => 0,
+    plainReach: { saved: () => false, gapFrom: () => null },
+    replyTally: () => ({ threads: new Map() }), threadPresenceAny: () => false,
+    chatServiceOf: () => "vibe-talk", serverSearchOwner: owner,
+    // An older server says no scope at all: the gate is the config, so this
+    // search still asks once the config applies and reads the refusal.
+    serverFactsTokenScope: () => "", serverCopyOpen: () => true,
+    historyReadToStart: () => false, keepingCardPlace: (change) => change(),
+    api: async () => ({}), channelName: () => "chan", channelDirectoryChannels: () => [],
+    jumpToMessageLink: () => {}, messageBody: () => ({}), heldMessagesById: () => new Map(),
+    markSearchHits: () => {}, searchParsed: () => ({ terms: [] }),
+    gathering: { stop: () => {}, start: async (c) => { gathers.push(c); }, state: () => ({ channel: "", failed: "", state: null }) },
+    searchFurtherRunning: () => false,
+    repliesWalks: { current: () => null, search: () => {}, end: () => {}, holds: () => false, noteFor: () => "", forgetNote: () => {} },
+    sideCardsShown: () => true, layoutColumnsShown: () => false, sidePaneValue: null,
+    lastPaneCurrent: () => null, configApplied: () => applied,
+  });
+  // Whatever render asks before the proof — the deferred full pass, the
+  // mark timer — registers no key and arms nothing. The cards don't offer
+  // their walk either, and a stale gathering press sends nothing.
+  walks.scheduleServerSearch();
+  walks.scheduleServerSearch();
+  walks.renderServerSearch();
+  assert.equal(owner.state().key, "", "the gate registered the query it stood down");
+  assert.equal(timers.size, 0);
+  assert.equal(walks.repliesSearchOffered(), false, "the cards offered a walk before the proof");
+  await walks.searchFurtherPressed();
+  assert.deepStrictEqual(gathers, [], "a gathering was asked for before the proof");
+  // The proof's channel read redraws the tools: the same query asks once,
+  // and later renders see its own key and ask nothing more.
+  applied = true;
+  assert.equal(walks.repliesSearchOffered(), true);
+  walks.scheduleServerSearch();
+  walks.scheduleServerSearch();
+  assert.notEqual(owner.state().key, "");
+  clock.fire();
+  await new Promise((done) => setImmediate(done));
+  walks.scheduleServerSearch();
+  clock.fire();
+  await new Promise((done) => setImmediate(done));
+  assert.equal(asked, 1, "the standing query wasn't asked exactly once after the proof");
+  await walks.searchFurtherPressed();
+  assert.deepStrictEqual(gathers, ["C1"]);
+});
+
+
+test("`#3469`: a pull whose read lost the credential reports no refresh at either end", async () => {
+  const { createPullToRefresh, PULL_ARM_PX } = CHANNEL_VIEW;
+  const affordance = { hidden: true, attrs: {}, style: { setProperty() {} }, textContent: "",
+    setAttribute(name, value) { this.attrs[name] = value; }, getAttribute(name) { return this.attrs[name] ?? null; } };
+  // What the clear and a recovery after it leave behind, staged at its
+  // worst: the rows gone at the top, and at the foot a freshness current
+  // since the release with a different newest row. Either one read as a
+  // result for this pull before the answer was looked at.
+  let atEnd = false;
+  let answer = false;
+  let newest = "m1";
+  let freshAt = 0;
+  const said = [];
+  const pull = createPullToRefresh({
+    byId: () => affordance, scrollArea: () => ({ scrollTop: 0 }), onChannelList: () => true,
+    inChannelView: () => true, atBottom: () => atEnd, fetchInFlight: () => false,
+    olderInFlight: () => false, takeDeferredOlder: () => {}, undeferOlder: () => {},
+    loadDiscord: async () => answer, newestId: () => newest,
+    setStatus: (text) => said.push(text), channelContextKey: () => "C",
+    freshness: () => ({ freshness: "fresh", freshAt }), renderFreshness: () => {},
+  });
+  const touch = (y) => ({ touches: [{ clientX: 10, clientY: y }], target: null });
+  pull.pullStart(touch(100));
+  pull.pullMove(touch(100 + PULL_ARM_PX));
+  newest = null;
+  await pull.pullEnd();
+  assert.deepStrictEqual(said, [], "a cleared page was told nothing new had arrived");
+  assert.deepStrictEqual([affordance.hidden, affordance.attrs["data-state"]], [true, "idle"]);
+
+  atEnd = true;
+  newest = "m2";
+  pull.pullStart(touch(100));
+  pull.pullMove(touch(100 - PULL_ARM_PX));
+  freshAt = Date.now() + 1000;
+  await pull.pullEnd();
+  assert.deepStrictEqual([affordance.hidden, affordance.attrs["data-state"], affordance.textContent],
+    [true, "idle", ""], "Updated was stamped for a read this pull never made");
+
+  // The credential standing, the same freshness is still a result.
+  answer = true;
+  pull.pullStart(touch(100));
+  pull.pullMove(touch(100 - PULL_ARM_PX));
+  await pull.pullEnd();
+  assert.equal(affordance.attrs["data-state"], "done");
+  assert.match(affordance.textContent, /^Updated /);
+  pull.renderPull(null);
+});
+
+test("`#3469`: thread hues forget the server's colours and its offer, keeping what the device drew", async () => {
+  const { createThreadHues, THREAD_HUES_KEY, THREAD_HUES_SEEDED_KEY } = CHANNEL_VIEW;
+  const make = () => {
+    const store = new Map();
+    const posts = [];
+    const hues = createThreadHues({
+      storage: { getItem: (key) => store.get(key) ?? null, setItem: (key, value) => store.set(key, value),
+        removeItem: (key) => store.delete(key) },
+      now: () => 1000, channelRecord: () => ({ provider: "slack" }), selected: () => "C1",
+      writeToken: () => true, held: () => ({ channel: "C1", threads: [], messages: [] }),
+      timeOf: () => NaN, threadOf: () => null,
+      post: (where, offered) => new Promise((resolve) => posts.push({ where, offered, resolve })),
+    });
+    return { hues, store, posts };
+  };
+  const turn = () => new Promise((resolve) => setImmediate(resolve));
+  const scope = JSON.stringify(["slack", "C1"]);
+
+  // The server's map is the sharp edge: its first colour stands, so the
+  // replacement's different one has to be taken after the forget. What
+  // the device drew stands beside it as a fallback, server colours it
+  // stored as drawn included.
+  const drawn = make();
+  const fallback = drawn.hues.hue("T1");
+  drawn.hues.hue("T2");
+  await turn();
+  drawn.hues.noteServerIn([{ thread: { id: "T2", hue: 33 } }], [], "C1");
+  drawn.hues.noteServerIn([{ thread: { id: "T2", hue: 99 } }], [], "C1");
+  assert.equal(drawn.hues.hue("T2"), 33, "fixture: the first server colour didn't stand");
+  const seeding = drawn.hues.seed("C1");
+  drawn.posts[0].resolve({ hues: { T2: 33 } });
+  await seeding;
+  assert.ok(JSON.parse(drawn.store.get(THREAD_HUES_SEEDED_KEY)).scopes[scope] !== undefined);
+  await drawn.hues.seed("C1");
+  assert.equal(drawn.posts.length, 1, "fixture: a seeded scope was offered again in one load");
+  drawn.hues.forget();
+  assert.equal(drawn.store.has(THREAD_HUES_SEEDED_KEY), false, "the seeded record stood in storage");
+  assert.equal(JSON.parse(drawn.store.get(THREAD_HUES_KEY)).channels[scope].T1[0], fallback,
+    "what the device drew went with the credential");
+  drawn.hues.noteServerIn([{ thread: { id: "T2", hue: 99 } }], [], "C1");
+  assert.equal(drawn.hues.hue("T2"), 99, "the old server colour refused the replacement's");
+  assert.equal(drawn.hues.hue("T1"), fallback, "an uncoloured thread lost its remembered colour");
+  // And the replacement can offer, which the seeded record in storage
+  // would have stopped on its own. (The draw above owes a save; the
+  // offer reads storage, so nothing here waits on it.)
+  const reoffer = drawn.hues.seed("C1");
+  assert.equal(drawn.posts.length, 2, "the replacement never offered its colours");
+  drawn.posts[1].resolve({ hues: {} });
+  await reoffer;
+
+  // An offer already on the wire when the forget runs: its answer puts
+  // no colours back, marks nothing seeded, and takes down no entry but
+  // its own, so the replacement's offer still holds its readers.
+  const late = make();
+  late.hues.hue("T1");
+  await turn();
+  const first = late.hues.seed("C1");
+  assert.equal(late.posts.length, 1);
+  late.hues.forget();
+  const second = late.hues.seed("C1");
+  assert.equal(late.posts.length, 2, "the tried record blocked the replacement's offer");
+  late.posts[0].resolve({ hues: { T1: 17 } });
+  await first;
+  assert.equal(late.store.has(THREAD_HUES_SEEDED_KEY), false,
+    "a forgotten offer marked its scope seeded behind the replacement");
+  assert.notEqual(late.hues.hue("T1"), 17, "a forgotten offer adopted the old server's colour");
+  const shared = late.hues.seed("C1");
+  assert.equal(late.posts.length, 2,
+    "the forgotten offer took down the replacement's entry, and a third offer went out");
+  late.posts[1].resolve({ hues: { T1: 99 } });
+  await Promise.all([second, shared]);
+  assert.equal(late.hues.hue("T1"), 99);
+  assert.ok(JSON.parse(late.store.get(THREAD_HUES_SEEDED_KEY)).scopes[scope] !== undefined);
+
+  // A save the draw owed goes with the forget rather than writing the
+  // old credential's last thread into the device's memory.
+  const owed = make();
+  owed.hues.hue("T9");
+  owed.hues.forget();
+  await turn();
+  assert.equal(owed.store.has(THREAD_HUES_KEY), false, "the owed save ran behind the clear");
+});
+
+test("`#3469`: a picker read a forget overtook reads no older or pinned page for the page it left", async () => {
+  const { createThreadList } = CHANNEL_VIEW;
+  const summaries = (count, from = 0) => Array.from({ length: count }, (_, at) => ({
+    id: `t${from + at}`, reply_count: 1,
+    updated_at: new Date(1700000000000 - (from + at) * 1000).toISOString(),
+  }));
+  const canonOf = (threads, more) => ({ scope: null, channel: "C1", threads, messages: [],
+    views: new Map([["threads", { more, cursor: null, floor: null }]]) });
+  const harness = (threads, more) => {
+    const page = forgetPage();
+    const fetches = [];
+    const pinned = [];
+    const state = { canon: canonOf(threads, more) };
+    const known = {
+      byId: page.byId, leftById: page.byId, inThisColumn: (fn) => fn, side: () => false,
+      threading: () => true, currentCanon: () => state.canon, selectedChannelId: () => "C1",
+      selection: () => ({ view: "main", threadId: null, thread: null, origin: "main" }),
+      pendingThreadTimes: () => new Map(), messageText: () => "", timeOf: () => 0,
+      sideColumnUp: () => false, renderSideColumn: () => {}, threadListOffered: () => true,
+      layoutFit: () => false, layoutColumns: () => false, layoutThreadList: () => false,
+      threadsViewKey: () => "threads", pageLimit: 50, replyTally: () => ({}),
+      sideCardUnread: () => "", threadIsRead: () => false, threadHue: () => "210",
+      rootOverflowsCard: () => false, setTextIfChanged: (el, text) => { el.textContent = text; },
+      fetchTimeline: (path) => new Promise((resolve, reject) => fetches.push({ path, resolve, reject })),
+      foldTimelinePage: () => {}, refreshFailed: () => false,
+      readThreadPins: async () => ({ records: [] }),
+      readPinnedThreads: (channel, before) => new Promise((resolve, reject) => pinned.push({ channel, before, resolve, reject })),
+      clock: { setTimeout: () => 1, clearTimeout: () => {} }, streamAttached: () => false,
+      guardQuietly: (run) => run,
+      // Optional owners stay absent, so no proxy answer offers a surface.
+      openTranscripts: undefined, transcriptsOpen: undefined, closeTranscripts: undefined,
+      holdingPendingReply: undefined, renderSearchScope: undefined, renderChannelRows: undefined,
+      drawThreadsPage: undefined,
+    };
+    const deps = new Proxy(known, { get: (target, name) => (name in target ? target[name] : () => undefined) });
+    const owner = createThreadList(deps);
+    const popup = () => page.document.documentElement.children[0];
+    const find = (wanted) => popup().all().find((one) => one.getAttribute && wanted(one));
+    return { page, fetches, pinned, state, owner, popup,
+      back: () => find((one) => one.getAttribute("aria-label") === "Older threads"),
+      toggle: () => find((one) => one.className === "thread-picker-pinned-toggle"),
+      label: () => find((one) => one.className === "thread-picker-pagelabel")?.textContent };
+  };
+  const was = { document: globalThis.document, window: globalThis.window };
+  try {
+    // A short unfiltered page, which is the case that reads on: the walk
+    // itself lands nothing, and the recovery beside it leaves the store
+    // fuller than the loop counted but still short, so an unguarded loop
+    // takes that for its own progress and reads another older page for a
+    // picker nobody holds.
+    const older = harness(summaries(4), true);
+    globalThis.document = older.page.document;
+    globalThis.window = { document: older.page.document, scrollY: 0, scrollX: 0 };
+    older.owner.renderThreadSelect();
+    older.page.byId("thread-select").fire("pointerdown");
+    await forgetSettle();
+    assert.equal(older.label(), "Page 1", "fixture: the picker didn't open on its first page");
+    older.back().fire("click");
+    await forgetSettle();
+    assert.equal(older.fetches.length, 1, "fixture: Back read no older page");
+    older.owner.forgetReadState("credential");
+    older.state.canon = canonOf(summaries(6, 20), true);
+    older.owner.renderThreadSelect();
+    older.fetches[0].resolve({ has_more: true, next_before: "gone", messages: [], threads: [] });
+    await forgetSettle();
+    assert.equal(older.fetches.length, 1,
+      "the forgotten loop read another older page under the replacement");
+    older.page.byId("thread-select").fire("pointerdown");
+    await forgetSettle();
+    assert.equal(older.label(), "Page 1", "the standing picker wasn't left on its own first page");
+
+    // The pinned filter, reopened on its second page, so the refresh
+    // walks two pages and a forget inside the first leaves a second
+    // still to ask for. Same channel throughout, which is why the
+    // channel test that stood here couldn't see it.
+    const held = harness(summaries(2), false);
+    globalThis.document = held.page.document;
+    globalThis.window = { document: held.page.document, scrollY: 0, scrollX: 0 };
+    held.owner.renderThreadSelect();
+    held.page.byId("thread-select").fire("pointerdown");
+    await forgetSettle();
+    held.toggle().fire("click");
+    await forgetSettle();
+    assert.equal(held.pinned.length, 1, "fixture: the filter read no pinned page");
+    held.pinned[0].resolve({ threads: summaries(2), has_more: true, next_before: "c1", total: 16, revision: 1 });
+    await forgetSettle();
+    held.back().fire("click");
+    await forgetSettle();
+    held.pinned[1].resolve({ threads: summaries(1, 9), has_more: false, next_before: null, total: 16, revision: 1 });
+    await forgetSettle();
+    assert.equal(held.label(), "Page 2 of 2", "fixture: Back didn't turn to the pinned second page");
+    held.page.byId("thread-select").fire("pointerdown");
+    held.page.byId("thread-select").fire("pointerdown");
+    await forgetSettle();
+    assert.equal(held.pinned.length, 3, "fixture: reopening didn't refresh the kept page");
+    assert.equal(held.pinned[2].before, null);
+    held.owner.forgetReadState("credential");
+    held.state.canon = canonOf(summaries(2, 20), false);
+    held.owner.renderThreadSelect();
+    held.pinned[2].resolve({ threads: summaries(2), has_more: true, next_before: "gone", total: 16, revision: 1 });
+    await forgetSettle();
+    assert.equal(held.pinned.length, 3,
+      "the forgotten refresh walked its second pinned page under the replacement");
+    assert.equal(held.popup().children[1].children.length, 0,
+      "the forgotten refresh drew its pages back into the cleared pane");
+  } finally {
+    Object.assign(globalThis, was);
+  }
 });

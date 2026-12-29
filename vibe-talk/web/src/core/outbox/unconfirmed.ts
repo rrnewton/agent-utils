@@ -12,14 +12,18 @@
 // fresh under the replacement, and a limit carried by one settle wasn't
 // enough either, since a stream echo asks plainly afterwards. The forget
 // marks the entries themselves (`dispatch.ts`); this owner only says an ask
-// is owed, and passes the mark along for an entry that arrived since. A
+// is owed, and the settle pays it only for entries already carrying the
+// mark (`#3469`). Nothing here remembers which entries those were, and it
+// doesn't need to: the proof can land long after the reader resumed
+// sending under the replacement, and the mark, taken when the credential
+// went, is what tells the forget's own work from the new. A
 // marked entry read back after a reload is ask-only at the load's settle
 // too, because the credential changed whether this page saw it or not.
 
 /** What asking needs: the outbox's ids, and the ask for one of them. */
 export interface UnconfirmedSendsDependencies {
   ids(): Iterable<string>;
-  /** Ask about `id`; `askOnly` where the ask must learn and never post. */
+  /** Ask about `id`; `askOnly` where a forget owes the ask, paid only for a marked entry. */
   settle(id: string, askOnly: boolean): void;
 }
 

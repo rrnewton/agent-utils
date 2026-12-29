@@ -17,7 +17,8 @@ export interface SignInDependencies {
   token(): string;
   signedOutByRename(): boolean;
   config(): Promise<ClientConfigLike>;
-  applyClientConfig(config: ClientConfigLike): void;
+  /** Answers whether the config finished: false where its credential went inside it (`#3469`). */
+  applyClientConfig(config: ClientConfigLike, stands?: () => boolean): boolean;
   /** The page's one credential forget, every surface (`#3469` review). */
   forgetMessages(): void;
   /**
@@ -70,6 +71,13 @@ export interface SignInDependencies {
   setState(state: string): void;
   voiceTranscript(): { loadStoredConversation(): void };
   startSettingsSync(): void;
+  /**
+   * The token is proven, so words typed while recovery was proving it go
+   * now (`#3469`). Their idle timer already fired against a transport
+   * that wasn't available yet and deleted itself on the way, so without
+   * this they waited for an online or visibility flush.
+   */
+  flushDraftSync?(): void;
   settleUnconfirmedSends(): void;
   credentialStore(): { keep(value: string): void; forget(): void };
   stopOutgoingSends(): void;
@@ -216,20 +224,48 @@ export function createSignIn(deps: SignInDependencies): SignIn {
       // a transient failure in Documents or Voice was the last attempt anyone
       // made. `#3207`: with no saved shell nothing was owed and no read armed
       // that poll, so arm it here all the same, for the channel's own sake.
+      if (stands && !stands()) return false;
       deps.retrySignInLater?.();
-      if (!deps.payReopenRead()) deps.schedulePoll();
+      const paid = deps.payReopenRead();
+      // The reopen read's own capture can be what notices a replacement
+      // (`#3469`), and arming the poll behind that clear would undo the
+      // stop the forget just made.
+      if (stands && !stands()) return false;
+      if (!paid) deps.schedulePoll();
       return true;
     }
     if (stands && !stands()) return false;
     const drawn = { key: deps.channelContextKey(), threading: deps.threading() };
-    deps.applyClientConfig(config as ClientConfigLike);
+    // The capture travels into the apply (`#3469`), because checking
+    // only in front of it left the whole synchronous stretch unjudged:
+    // a capture inside noticed another tab's replacement and ran the
+    // forget, and the apply then marked this config applied for it.
+    // Recovery owns the proof where this answers false — and where
+    // this was recovery's own attempt, `again` already stands.
+    if (!deps.applyClientConfig(config as ClientConfigLike, stands)) return false;
+    if (stands && !stands()) return false;
     deps.reconcileChannelSnapshot(drawn);
+    // The apply isn't the end of the synchronous stretch (`#3469`). The
+    // reconcile's draft offer captures, and a swap it noticed ran the
+    // whole forget nested here, so every act below that reads, proves
+    // or asks is checked in front of it: carrying on would read the
+    // entered channel under an unproved replacement on a screen the
+    // clear had just claimed for it, set the settings sync proven over
+    // the forget's false, spend the standing panes' flag on reads for
+    // that token, and answer true to a poll that would then re-arm
+    // itself. Nothing marks the config applied again, so recovery
+    // still proves the replacement; this is about not leaking its
+    // reads first. Each act can also be the one that notices, which is
+    // why the checks sit between them rather than once in front.
+    if (stands && !stands()) return false;
     deps.clearError();
     deps.showScreen("main");
     // With no saved shell there was no channel to reopen on until now; with one, the channel went up
     // at load and has waited for this to be read. `#189 restore-ui-state`.
     deps.reopenSavedView();
+    if (stands && !stands()) return false;
     deps.payReopenRead();
+    if (stands && !stands()) return false;
     // Short, because the invitation itself now lives in the empty transcript — the largest thing on
     // an idle screen — rather than competing for the one strip where a phone shows text worst.
     deps.setStatus("Ready.");
@@ -237,17 +273,25 @@ export function createSignIn(deps: SignInDependencies): SignIn {
     // After the screen is up, never before: restoring is a convenience, and a store that is slow or
     // absent must not hold the interface hostage. Not awaited for the same reason.
     deps.voiceTranscript().loadStoredConversation();
+    if (stands && !stands()) return false;
     // `#457 settings-server-side`. The token is proven, so the settings sync may read with it:
     // it could not start at load, where a saved token is only a claim `/client-config` tests.
     deps.startSettingsSync();
+    if (stands && !stands()) return false;
+    // Draft words typed while this proof was on its way (`#3469`): the
+    // flush judges each entry against the credential it was typed
+    // under, so only this token's words can go.
+    deps.flushDraftSync?.();
+    if (stands && !stands()) return false;
     // The panes the forget emptied where they stood. Sign-in shows the main
     // screen and reads the channel, but Documents restarts only on a showing
     // and Transcripts kept its flag with no rows, so both sat empty until the
     // reader left and came back.
     deps.recoverStandingPanes?.();
+    if (stands && !stands()) return false;
     // `#468 send-dedupe`. What this page left unconfirmed, asked of the server once per load.
     deps.settleUnconfirmedSends();
-    return true;
+    return !stands || stands();
   }
 
   async function saveToken(): Promise<void> {
@@ -268,16 +312,38 @@ export function createSignIn(deps: SignInDependencies): SignIn {
       // Another credential may not be able to read what this one did.
       deps.forgetMessages();
     }
-    deps.credentialStore().keep(value);
+    try {
+      deps.credentialStore().keep(value);
+    } catch (_error) {
+      // Judged by the readback below, like a keep that silently does
+      // nothing (`#3469`): a throw beside a token storage still holds
+      // is a save that stands, and one that left the old token there
+      // isn't an exception for the guard to word over an emptied page.
+    }
     // Read it back rather than assuming: private browsing and a full quota both make setItem throw
     // or silently do nothing, and "saved" would then be a lie the owner only discovers later.
-    if (deps.token() !== value) {
+    let held = "";
+    try {
+      held = deps.token();
+    } catch (_error) {
+      // Storage that won't even read holds no token this page can prove.
+    }
+    if (held !== value) {
       deps.markSave(SAVE_LABEL, "", false);
-      setTokenState(NO_TOKEN_YET);
+      setTokenState(held ? "the earlier token is still saved in this browser" : NO_TOKEN_YET);
       deps.showError(
         "This browser refused to store the token. Private browsing and a full storage quota both " +
           "do this; the token was NOT saved."
       );
+      deps.setStatus("token not saved");
+      // The sign-in screen, honestly (`#3469`): the forget above already
+      // emptied the page and stopped its poll, so returning where this
+      // stood left the old token in storage over nothing, with no adopt
+      // and no recovery owed. Proving that token again on the reader's
+      // behalf would clear this error on its way to the main screen,
+      // which is the one thing they need to see; the box still holds
+      // what they pasted, and clearing it and saving retries the old one.
+      deps.showScreen("signin");
       return;
     }
     // Adopted and claimed together, once the readback proved storage holds it.

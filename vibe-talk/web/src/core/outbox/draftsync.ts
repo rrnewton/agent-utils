@@ -109,7 +109,14 @@ export interface DraftSync {
   clear(key: SyncedDraftKey): Promise<void>;
   /** Every live draft the server holds for a channel. */
   fetchChannel(channel: string): Promise<SyncedDraft[]>;
-  /** Retry what a failed sync kept, latest words per scope only. */
+  /**
+   * Retry what a failed sync kept, latest words per scope only. Sign-in
+   * calls this where a proof lands (`#3469`), beside the online and
+   * visibility flushes: words typed during recovery kept their pending
+   * entry, but their idle timer had already fired against a transport
+   * that wasn't available yet and deleted itself on the way, so no
+   * timer was left to send them when the token stood proved.
+   */
   flushPending(): Promise<void>;
   /**
    * The credential went (`#3469` fold): every debounce cancelled and pending

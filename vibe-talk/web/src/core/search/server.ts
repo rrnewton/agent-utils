@@ -99,6 +99,13 @@ export function createServerSearch(deps: ServerSearchDependencies): ServerSearch
     const path = deps.pathFor(more, state.resume);
     state.loading = true;
     deps.render();
+    // `#3469`: the ticket again after the render, not only after the answer.
+    // Drawing the search measures its far seams, and a measure's capture can
+    // notice a replacement and run the forget nested inside that render; the
+    // fetch below would then go out with a path chosen under the old
+    // credential, travelling under the replacement. The answer already
+    // landed nothing, but the ask itself shouldn't be sent.
+    if (serverSearch.ticket !== ticket) return;
     try {
       const answer = await deps.fetchAnswer(path);
       if (serverSearch.ticket !== ticket) return;

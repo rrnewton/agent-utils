@@ -13,6 +13,13 @@ export interface AgentPrefixDependencies {
   writable(): boolean;
   showError(text: string): void;
   setStatus(text: string): void;
+  /**
+   * Capture the credential one act belongs to (`#3469`); absent in
+   * doubles. The read count alone couldn't judge a swap behind the
+   * client's last check, so a continuation applied the old answer or
+   * worded its stale error over the cleared page.
+   */
+  captureCredential?(): () => boolean;
 }
 
 /** The prefix editor's named commands. */
@@ -100,6 +107,8 @@ export function mountAgentPrefix(deps: AgentPrefixDependencies): AgentPrefix {
    */
   async function saveVoicePostPrefix(reset: boolean): Promise<void> {
     if (voicePostPrefix === null) return;
+    const stands = deps.captureCredential ? deps.captureCredential() : () => true;
+    if (!stands()) return;
     if (reset && !voicePostPrefix.custom) {
       // Nothing of his is saved: put the default back in the box and write nothing.
       el("voice-post-prefix").value = voicePostPrefix.default_prefix;
@@ -119,11 +128,16 @@ export function mountAgentPrefix(deps: AgentPrefixDependencies): AgentPrefix {
       );
     } catch (error) {
       voicePostPrefixSaving = false;
+      // The flag still goes back (`#3469`), or the replacement's box
+      // stands disabled; the words don't, since they're the old
+      // credential's failure.
+      if (!stands()) { renderVoicePostPrefix(); return; }
       renderVoicePostPrefix();
       deps.showError(`The prefix was not ${reset ? "reset" : "saved"}: ${(error as RequestFailure).detail || (error as RequestFailure).message}`);
       return;
     }
     voicePostPrefixSaving = false;
+    if (!stands()) { renderVoicePostPrefix(); return; }
     applyVoicePostPrefix(stored);
     deps.setStatus(
       !stored.custom
@@ -143,6 +157,8 @@ export function mountAgentPrefix(deps: AgentPrefixDependencies): AgentPrefix {
    */
   async function refreshVoicePostPrefix(): Promise<void> {
     if (voicePostPrefix === null || voicePostPrefixSaving) return;
+    const stands = deps.captureCredential ? deps.captureCredential() : () => true;
+    if (!stands()) return;
     const read = ++voicePostPrefixReads;
     let view;
     try {
@@ -150,7 +166,7 @@ export function mountAgentPrefix(deps: AgentPrefixDependencies): AgentPrefix {
     } catch (_error) {
       return;
     }
-    if (read !== voicePostPrefixReads || voicePostPrefixSaving) return;
+    if (!stands() || read !== voicePostPrefixReads || voicePostPrefixSaving) return;
     const typed = voicePostPrefixDirty() ? el("voice-post-prefix").value : null;
     applyVoicePostPrefix(view);
     if (typed !== null && voicePostPrefix !== null) {

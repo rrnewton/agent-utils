@@ -17,7 +17,8 @@ import { CHANNEL, CSS_CODE, HTML_CODE, OWN, atBottomOf, atTheHead, cardRow, cycl
   changeChannelTo, inTwoColumns, jumpSaysArrived, jumpShown, scrollToGap, sideIds, threadsHistory,
   bookmarkAt, bookmarkRow, delayedReply, pinChip, pinItem, readChannel, replyButton, rowMoreButton,
   serveByChannel, SCRIPT, chooseMode, nameTranscriptDay, offline, openTranscriptDay, savedUiState,
-  storedPin, untilDeepLink, brokenModule, threadData, wordsIn, TOKEN_STORAGE_KEY, storageChanged, recoverCredential as recover, requestsUnder, wireFrom, browsingPage, openBrowser } from "./fixture.mjs";
+  storedPin, untilDeepLink, brokenModule, threadData, wordsIn, TOKEN_STORAGE_KEY, storageChanged, recoverCredential as recover, requestsUnder, wireFrom, browsingPage, openBrowser,
+  gate, pagedTimeline, tapArrow, MESSAGE_CACHE_KEY } from "./fixture.mjs";
 
 // --- `#3469 system-messages-page` ----------------------------------------------------------------
 //
@@ -3739,4 +3740,361 @@ test("`#3469` surfaces review: a player the forget paused can't stop the replace
   assert.equal(current.paused, false, "the replacement's player was paused by the old read");
   assert.doesNotMatch(page.el("status").textContent, /could not be played/,
     "the old read worded its failure over the replacement's");
+});
+
+// --- `#3469` cold review: the automatic continuations -------------------------------------------
+//
+// The cold review of this slice found the sweep had missed what acts on its own after a
+// wait: a poll behind a threaded read that lost its credential, the toggle as the first
+// thing to notice a swap, a search pass already armed when the forget ran, a seek whose
+// island read hung through a recovery, and a forget nested inside client-config's apply.
+// Unit tests judge each owner; the journeys below judge the page, because what went wrong
+// in every one of them is only visible as a request somebody sent — or, in the last case,
+// as the proof nobody ever asked for. Each negative carries a twin or a control that sends
+// the request, so an empty wire can't pass for a staging that never armed anything.
+
+test("`#3469` cold review: a threaded poll read held through a swap reads no side directory, releases no queued Main read, and doesn't re-arm the poll (control: the read answering true anyway)", async () => {
+  // Two columns, so the poll owes the side column its directory behind Main, and a
+  // replayed message the held read lacks, so its landing would queue Main again. Both
+  // continuations are staged before the swap; the twin below shows them firing.
+  const run = async (script, swap) => {
+    const { page } = await systemPage(weeklyData(), new Map(), null, script);
+    await twoColumns(page);
+    await page.settle();
+    assert.ok(page.timelineCalls.some((path) => /view=threads.*reason=side/.test(path)),
+      "fixture: the side column never read its directory, so its silence would prove nothing");
+    // Past the directory's own refresh window, or the poll would rightly skip a
+    // fresh directory and the side half below would pass for the wrong reason.
+    page.setClock(page.clock() + sourceConstant("THREAD_DIRECTORY_REFRESH_MS") + 1000);
+    const held = gate(page.timeline);
+    page.timeline = held.respond;
+    const from = page.requests.length;
+    await pollOnce(page);
+    assert.equal(wireFrom(page, from).length, 1,
+      `fixture: the poll sent more than its held read: ${wireFrom(page, from)}`);
+    assert.match(wireFrom(page, from)[0], /view=main.*reason=poll/,
+      "fixture: the held read isn't the poll's threaded Main read");
+    await deliver(page, page.stream(),
+      sseMessage(message({ id: "9199", content: "replayed while the poll hung" }), { replayed: true }));
+    await page.settle();
+    assert.ok(shownIds(page).includes("9199"), "fixture: the replayed message never arrived");
+    assert.equal(wireFrom(page, from).length, 1,
+      "fixture: the replay read for itself instead of waiting on the held read");
+    if (swap) {
+      page.messages = [message({ id: "9201", content: "readable by the replacement" })];
+      page.threads = [];
+      page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+      await storageChanged(page);
+      assert.deepStrictEqual(shownIds(page), [], "fixture: the storage event didn't clear the page");
+    }
+    const fromRelease = page.requests.length;
+    held.open();
+    for (let i = 0; i < 6; i += 1) await page.settle();
+    return { page, fromRelease, after: wireFrom(page, fromRelease) };
+  };
+  const pollTimers = (page) => [...page.timers.values()]
+    .filter((timer) => timer.ms === sourceConstant("DISCORD_POLL_MS")).length;
+
+  // THE TWIN first, because it's what makes the empty wire below a fact: the same
+  // held read, released with its credential standing, queues Main for the replay it
+  // lacked, reads the side directory behind it, and arms the next poll.
+  const twin = await run(SCRIPT, false);
+  assert.ok(twin.after.some((request) => /view=main.*reason=replay/.test(request)),
+    `the twin queued no Main read for the replay, so this can't see one released: ${twin.after}`);
+  assert.ok(twin.after.some((request) => /view=threads.*reason=side/.test(request)),
+    `the twin read no side directory, so this can't see one read: ${twin.after}`);
+  assert.equal(pollTimers(twin.page), 1, "the twin didn't re-arm its poll either");
+
+  const { page, fromRelease, after } = await run(SCRIPT, true);
+  // Recovery's zero timer hasn't fired, so nothing here is the replacement's own work:
+  // the whole wire since the release is what the stale chain and its poll did.
+  assert.deepStrictEqual(after, [],
+    "a threaded read that lost its credential sent its continuations under the unproved replacement");
+  assert.equal(pollTimers(page), 0, "the poll re-armed itself behind the clear");
+  assert.deepStrictEqual(shownIds(page), [], "the held read drew over the clear");
+  await recover(page);
+  assert.deepStrictEqual(shownIds(page), ["9201"], "recovery didn't read the replacement's channel");
+  assert.ok(requestsUnder(page, TOKEN_B, fromRelease)
+      .some((request) => /view=threads.*reason=side/.test(request)),
+    "recovery read no side directory, so the column was simply dead rather than stood down");
+
+  // THE CONTROL: the threaded chain answering true whatever happened to its
+  // credential, as it did before. The poll then reads the cleared side under the
+  // replacement and arms itself again.
+  const control = await run(await brokenModule([{ file: "src/view/channel/readcore.ts",
+    find: "  if (providerFacts.threading()) { await loadTimeline(options); return stands(); }\n",
+    replace: "  if (providerFacts.threading()) { await loadTimeline(options); return true; }\n" }]), true);
+  assert.ok(control.after.some((request) => /view=threads.*reason=side/.test(request) &&
+      request.includes(`Bearer ${TOKEN_B}`)),
+    `the control read no side directory under the replacement either: ${control.after}`);
+  assert.equal(pollTimers(control.page), 1, "the control didn't re-arm its poll either");
+});
+
+test("`#3469` cold review: the switch moved over a swap nothing had noticed stands down whole, and the proof reads under the switch as kept (control: the toggle carrying on)", async () => {
+  // No storage event and nothing in flight: the toggle is the first thing to notice
+  // the replacement. Noticing used to leave it working through the cleared page,
+  // taking a fresh capture for its pins that succeeded because the replacement was
+  // what the session saw by then, and starting its stream and reset read under a
+  // token nobody had proved, all before recovery's zero timer could fire.
+  const run = async (script) => {
+    const { page } = await systemPage(weeklyData(), new Map(), null, script);
+    await page.settle();
+    assert.deepStrictEqual(shownIds(page), ["9101", "9105"], "fixture: the channel isn't up, hidden");
+    page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+    const from = page.requests.length;
+    const opens = page.streamOpens.length;
+    await moveToggle(page, true);
+    return { page, from, opens, wire: wireFrom(page, from) };
+  };
+
+  const { page, from, opens, wire } = await run(SCRIPT);
+  assert.deepStrictEqual(wire, [],
+    "the toggle sent pins, a stream or a read under a token nobody had proved");
+  assert.equal(page.streamOpens.length, opens, "a stream attached before the proof");
+  assert.deepStrictEqual(shownIds(page), [], "the old credential's rows stood");
+  // The switch itself is the reader's, and it was kept before the toggle stood down.
+  assert.equal(page.storage.get(KEY), "1", "standing down took the reader's switch with it");
+  assert.equal(page.el("show-system-messages").checked, true);
+  await recover(page);
+  const under = requestsUnder(page, TOKEN_B, from);
+  assert.equal(under.filter((request) => request.includes("/api/v1/client-config")).length, 1,
+    `recovery didn't prove the replacement exactly once: ${under}`);
+  assert.ok(under.findIndex((request) => request.includes("/api/v1/client-config")) <
+      under.findIndex((request) => request.includes("/timeline?")),
+    `the channel was read before its proof: ${under}`);
+  assert.ok(under.some((request) => /\/timeline\?.*include_system=true/.test(request)),
+    `the proof read the channel unflagged, so the kept switch didn't reach it: ${under}`);
+  assert.match(page.streamOpens.at(-1).path, /\/stream\?include_system=true$/);
+  assert.deepStrictEqual(shownIds(page), ["9101", "9102", "9103", "9104", "9105"],
+    "the replacement's own read didn't bring the thread the reader asked to see");
+
+  // THE CONTROL: noticing the replacement and carrying on regardless. The pins,
+  // stream or read it sends under the unproved token are what the empty wire above
+  // is claimed to rule out.
+  const control = await run(await brokenModule([{ file: "src/app/main.js",
+    find: "  if (credential().recheck()) return;\n",
+    replace: "  credential().recheck();\n" }]));
+  assert.ok(control.wire.some((request) => /\/pins|\/stream|\/timeline\?/.test(request) &&
+      request.includes(`Bearer ${TOKEN_B}`)),
+    `the control sent nothing under the replacement either: ${control.wire}`);
+});
+
+test("`#3469` cold review: a deferred search pass armed before a swap sends no search at all, and recovery asks the standing query exactly once (control: the pass and the schedule unguarded)", async () => {
+  // The words are the reader's and survive, while the forgotten owner holds no key,
+  // so the settled pass already armed here used to count the same query as a new
+  // search and send it under a token nothing had proved. The input event goes in
+  // directly, as the typing test stages it, because a helper that waits for the
+  // pass to settle would leave nothing pending for the forget to cancel.
+  const run = async (script) => {
+    const { page } = await systemPage(weeklyData(), new Map(), (p) => {
+      p.messageCache = messageCacheStatus();
+    }, script);
+    await page.settle();
+    await page.el("search-toggle").click();
+    const field = page.el("search-field");
+    assert.equal(field.hidden, false, "fixture: the search field didn't open");
+    const standing = new Set(page.timers.keys());
+    field.value = "kestrel";
+    await field.dispatch("input");
+    const pending = [...page.timers].filter(([id, timer]) =>
+      !standing.has(id) && timer.ms >= 150 && timer.ms <= 1000);
+    assert.equal(pending.length, 1,
+      `fixture: typing left ${pending.length} settled passes pending, not one`);
+    assert.equal(page.el("search-count").textContent, "",
+      "fixture: the full pass ran inside the input event, so nothing was deferred");
+    page.messages = [message({ id: "9201", content: "the replacement's kestrel" })];
+    page.threads = [];
+    page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+    const from = page.requests.length;
+    await storageChanged(page);
+    const armed = page.timers.has(pending[0][0]);
+    // Both waits the search could still be sitting in: the settled pass, and the
+    // delay behind it that the server ask itself waits out.
+    page.expireTimers(pending[0][1].ms);
+    await page.settle();
+    page.expireTimers(sourceConstant("SERVER_SEARCH_DELAY_MS"));
+    await page.settle();
+    await page.settle();
+    return { page, from, armed,
+      searches: wireFrom(page, from).filter((request) => request.includes("/search?")) };
+  };
+
+  const { page, from, armed, searches } = await run(SCRIPT);
+  assert.equal(armed, false, "the settled pass typing armed stood after the forget");
+  assert.deepStrictEqual(searches, [], "a deferred search went out under some credential");
+  assert.equal(page.el("search-field").value, "kestrel",
+    "the forget took the reader's words with the pending pass");
+  // Exactly once afterwards, and not none: a gate that registered the key with
+  // nothing asked would poison the owner, and the pass after the proof would see
+  // its own key and never ask.
+  await recover(page);
+  assert.deepStrictEqual(shownIds(page), ["9201"], "fixture: recovery didn't read the channel");
+  assert.ok(page.expireTimers(sourceConstant("SERVER_SEARCH_DELAY_MS")) >= 1,
+    "the proof's channel read didn't schedule the standing query");
+  await page.settle();
+  await page.settle();
+  const asked = wireFrom(page, from).filter((request) => request.includes("/search?"));
+  assert.equal(asked.length, 1, `the standing query was asked ${asked.length} times: ${asked}`);
+  assert.match(asked[0], /\/search\?q=kestrel/);
+  assert.ok(asked[0].includes(`Bearer ${TOKEN_B}`), "the one search didn't carry the replacement");
+
+  // THE CONTROL, with both halves of the old behaviour back: the forget leaving
+  // the armed pass where it stood, and the schedule asking whatever credential it
+  // found. Either half alone is stopped by the other, which is exactly why the
+  // test above also says the timer itself is gone.
+  const control = await run(await brokenModule([
+    { file: "src/app/main.js",
+      find: "  cancelFullSearch();\n  linkJumps.nextTicket();\n",
+      replace: "  linkJumps.nextTicket();\n" },
+    { file: "src/view/channel/olderwalks.ts",
+      find: "  if (key !== \"\" && !configApplied()) return;\n",
+      replace: "" }]));
+  assert.equal(control.armed, true, "the control's settled pass went too, so it stages nothing");
+  assert.ok(control.searches.some((request) => request.includes(`Bearer ${TOKEN_B}`)),
+    `the control sent no search under the unproved replacement either: ${control.searches}`);
+});
+
+test("`#3469` cold review: a seek whose island read hung through a recovery walks no older page and lands nothing (control: the walk judging only its ticket and context)", async () => {
+  // The paged timeline, because the replacement's channel has to come back with a
+  // cursor and more above it: a channel with nothing older couldn't be walked even
+  // by a seek that meant to. Its server also carries no around answer, so the held
+  // island read releases as the ordinary miss a stale answer used to read as.
+  const run = async (script) => {
+    const page = newPage(new Map(), script);
+    const all = pagedTimeline(page, { steps: 3, size: 4 });
+    all[all.length - 1].reply_to = all[0].id;
+    await signIn(page);
+    await showDiscord(page, []);
+    await page.settle();
+    assert.deepStrictEqual(shownIds(page), all.slice(8).map((one) => one.id),
+      "fixture: only the newest page should be up");
+    assert.equal(rowWithId(page, all[0].id), undefined, "fixture: the target was loaded already");
+    const serve = page.timeline;
+    let release = null;
+    let holding = true;
+    page.timeline = async (path, options) => {
+      if (holding && /[?&]around=/.test(String(path))) {
+        holding = false;
+        await new Promise((resolve) => { release = resolve; });
+      }
+      return serve(path, options);
+    };
+    const from = page.requests.length;
+    const tapping = tapArrow(page, rowWithId(page, all[all.length - 1].id));
+    await page.settle();
+    assert.ok(release, "fixture: the seek never sent its island read");
+    assert.equal(wireFrom(page, from).filter((request) => /[?&]around=/.test(request)).length, 1,
+      `fixture: the seek's island read isn't the one held: ${wireFrom(page, from)}`);
+    // The whole replacement, while the read hangs: the forget, the proof, and a
+    // channel read that repopulates the very cursor and context the walk captured.
+    page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+    await storageChanged(page);
+    await recover(page);
+    assert.deepStrictEqual(shownIds(page), all.slice(8).map((one) => one.id),
+      "fixture: recovery didn't read the channel back where the seek stood");
+    const fromRelease = page.requests.length;
+    release();
+    await tapping.catch(() => {});
+    for (let i = 0; i < 8; i += 1) await page.settle();
+    return { page, all, after: wireFrom(page, fromRelease) };
+  };
+
+  const { page, all, after } = await run(SCRIPT);
+  assert.deepStrictEqual(after.filter((request) => /[?&]before=/.test(request)), [],
+    "the stale island miss sent the seek walking older pages under the replacement");
+  assert.deepStrictEqual(after, [], `the forgotten seek sent something after all: ${after}`);
+  assert.deepStrictEqual(shownIds(page), all.slice(8).map((one) => one.id),
+    "the forgotten seek drew older rows over the replacement's channel");
+  assert.ok(page.el("discord-log").children.every((li) => li.getAttribute("data-landed") !== "true"),
+    "the forgotten seek lit a row as its landing");
+  assert.equal(page.el("status").textContent, "Ready.",
+    "the forgotten seek worded its ending over the recovery's");
+
+  // THE CONTROL, both defences off, since each covers the other here: the walk
+  // not asking whose it is, and the forget not moving its ticket. The miss then
+  // walks the replacement's cursor exactly as the cold review described.
+  const control = await run(await brokenModule([
+    { file: "src/view/channel/replyarrows.ts",
+      find: "      const mine = () => stands() && ticket === replyJumpTicket.current() &&\n",
+      replace: "      const mine = () => ticket === replyJumpTicket.current() &&\n" },
+    { file: "src/app/main.js",
+      find: "  linkJumps.nextTicket();\n  replyJumpTicket.bump();\n",
+      replace: "  linkJumps.nextTicket();\n" }]));
+  assert.ok(control.after.some((request) => /[?&]before=/.test(request) &&
+      request.includes(`Bearer ${TOKEN_B}`)),
+    `the control walked no older page under the replacement either: ${control.after}`);
+});
+
+test("`#3469` cold review: a forget nested inside client-config's apply leaves the replacement its proof, config and channel read both (control: the apply unjudged)", async () => {
+  // Colours a first session remembered, so the reload's apply really offers them:
+  // the seed POST is the synchronous stretch another tab writes in. The handler
+  // writes the replacement before it answers, and the capture behind the offer is
+  // what notices, running the whole forget nested inside the apply. Nothing later
+  // heals this one, because an apply that carries on marks the old config applied
+  // for the replacement and recovery then owes no proof at all.
+  const run = async (script) => {
+    const data = threadData();
+    const first = newPage();
+    first.threadingSupported = true;
+    first.threads = data.threads;
+    await signIn(first);
+    await showDiscord(first, data.messages);
+    await first.settle();
+    assert.ok(first.storage.get("vibe-talk.thread-hues"),
+      "fixture: the first session remembered no colours, so no seed would go out");
+    assert.equal(first.hueSeedOffers.length, 0, "fixture: the colours were offered already");
+    first.storage.delete(MESSAGE_CACHE_KEY);
+    let seeds = 0;
+    const page = newPage(first.storage, script, (p) => {
+      p.threadingSupported = true;
+      p.threads = data.threads;
+      p.messages = data.messages;
+      p.threadHueSeed = () => {
+        seeds += 1;
+        if (seeds === 1) {
+          p.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+          p.messages = [message({ id: "9201", content: "readable by the replacement" })];
+          p.threads = [];
+        }
+        return json(200, { channel: p.channels[0], seeded: 1, hues: {} });
+      };
+    });
+    await page.settle();
+    await page.settle();
+    assert.equal(seeds, 1, "fixture: the apply never offered the remembered colours");
+    return { page, seeds: () => seeds, atLoad: wireFrom(page, 0) };
+  };
+
+  const { page, seeds, atLoad } = await run(SCRIPT);
+  // Where the apply stood down: the old config and its seed, and nothing the rest
+  // of sign-in would have sent — no stream, no channel read, under either token.
+  assert.deepStrictEqual(atLoad.filter((request) => /\/stream|\/timeline\?/.test(request)), [],
+    "sign-in carried on past a forget nested inside its own apply");
+  assert.deepStrictEqual(shownIds(page), [], "the partial apply drew the old channel");
+  await recover(page);
+  const under = requestsUnder(page, TOKEN_B, 0);
+  assert.equal(under.filter((request) => request.includes("/api/v1/client-config")).length, 1,
+    `recovery didn't prove the replacement, so the old config stood applied for it: ${wireFrom(page, 0)}`);
+  assert.ok(under.findIndex((request) => request.includes("/api/v1/client-config")) <
+      under.findIndex((request) => request.includes("/timeline?")),
+    `the channel was read before its proof: ${under}`);
+  assert.equal(under.filter((request) => request.includes("/timeline?")).length, 1,
+    `the proof didn't read the channel exactly once: ${under}`);
+  assert.equal(page.streamOpens.at(-1).authorization, `Bearer ${TOKEN_B}`,
+    "the proved token didn't attach its stream");
+  assert.deepStrictEqual(shownIds(page), ["9201"], "the replacement's channel never came up");
+  assert.equal(seeds(), 2, "the replacement's own apply didn't offer the colours again");
+
+  // THE CONTROL: sign-in checking its capture only in front of the apply, as it
+  // did before. The apply marks the old config applied under the replacement, and
+  // recovery, asked the same way, finds no proof owed and sends no config at all.
+  const control = await run(await brokenModule([{ file: "src/view/settings/signin.ts",
+    find: "    if (!deps.applyClientConfig(config as ClientConfigLike, stands)) return false;\n",
+    replace: "    if (!deps.applyClientConfig(config as ClientConfigLike)) return false;\n" }]));
+  await recover(control.page);
+  assert.deepStrictEqual(requestsUnder(control.page, TOKEN_B, 0)
+      .filter((request) => request.includes("/api/v1/client-config")), [],
+    "the control proved the replacement anyway, so this test cannot see the nested forget");
+  assert.deepStrictEqual(shownIds(control.page), [],
+    "the control read the replacement's channel anyway");
 });

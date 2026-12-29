@@ -12,6 +12,14 @@ export interface NoiseRulesDependencies {
   selectedChannel(): string | null;
   /** The existing mutation read, keeping the reader's place. Its guard is applied by the editor. */
   reloadChannel(): Promise<boolean>;
+  /**
+   * Capture the credential one act belongs to (`#3469`); absent in
+   * doubles. The central client throws stale where the credential moves
+   * on the wire, but a swap behind its last check let the continuation
+   * apply the old answer and say Saved, and a stale error was worded
+   * over the cleared page.
+   */
+  captureCredential?(): () => boolean;
 }
 
 /** The editor's named commands; its rules are private. */
@@ -19,7 +27,8 @@ export interface NoiseRulesEditor {
   apply(view: unknown): void;
   render(): void;
   renderCount(): void;
-  save(rules: string[], said: string): Promise<void>;
+  /** Whether the list landed: false where its credential went (`#3469`). */
+  save(rules: string[], said: string): Promise<boolean>;
   add(): Promise<void>;
 }
 
@@ -113,14 +122,27 @@ export function mountNoiseRules(deps: NoiseRulesDependencies): NoiseRulesEditor 
    * The re-read is the point of the third step. Every loaded message was judged under the old list,
    * and the page has no matcher of its own to re-judge them with — so the server is asked again.
    */
-  async function saveNoiseRules(rules: string[], said: string): Promise<void> {
-    const payload = await deps.request("/api/v1/noise-rules", { method: "PUT", body: { rules } });
+  async function saveNoiseRules(rules: string[], said: string): Promise<boolean> {
+    // At entry (`#3469`), since taking the capture is what can notice
+    // the replacement: this press then sends nothing under it, rather
+    // than letting the client capture it fresh at the wire.
+    const stands = deps.captureCredential ? deps.captureCredential() : () => true;
+    if (!stands()) return false;
+    let payload: unknown;
+    try {
+      payload = await deps.request("/api/v1/noise-rules", { method: "PUT", body: { rules } });
+    } catch (error) {
+      if (!stands()) return false;
+      throw error;
+    }
+    if (!stands()) return false;
     applyNoiseRules(payload);
     deps.lookup("noise-state").textContent = said;
     deps.status(said);
     if (deps.selectedChannel()) {
       deps.guard(() => deps.reloadChannel())();
     }
+    return true;
   }
 
   /** Add what is in the field as a rule. The server trims it and drops a duplicate. */
@@ -130,11 +152,13 @@ export function mountNoiseRules(deps: NoiseRulesDependencies): NoiseRulesEditor 
       deps.lookup("noise-state").textContent = "Type the message to read automatically, then Add.";
       return;
     }
-    await saveNoiseRules(
+    const saved = await saveNoiseRules(
       [...(noiseRules || []), typed],
       `Added. A message reading "${typed}" counts as read from now on.`
     );
-    (deps.lookup("noise-rule-new") as HTMLInputElement).value = "";
+    // Only where it landed (`#3469`): a save the credential overtook
+    // leaves the typed rule in its box.
+    if (saved) (deps.lookup("noise-rule-new") as HTMLInputElement).value = "";
   }
 
   return { apply: applyNoiseRules, render: renderNoiseRules, renderCount: renderNoiseCount,

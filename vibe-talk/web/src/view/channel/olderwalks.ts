@@ -201,6 +201,11 @@ export interface OlderWalksDependencies {
   channelName(channel: string): string;
   /** Whether system messages are shown (`#3469`); part of every search's key. */
   systemShown?(): boolean;
+  /**
+   * `#3469`: whether client-config has applied for the credential now held, so a
+   * token nothing has proved yet isn't asked with. Optional in doubles, where it has.
+   */
+  configApplied?(): boolean;
 }
 
 /** The older walks' commands: the legacy names, unchanged. */
@@ -401,6 +406,7 @@ export function mountOlderWalks(deps: OlderWalksDependencies): OlderWalks {
 // search on screen under the other, and the server is asked again rather than standing
 // on an answer that examined a different set of messages.
 const systemShown = () => (deps.systemShown ? deps.systemShown() : false);
+const configApplied = () => (deps.configApplied ? deps.configApplied() : true);
 const searchKey = () => JSON.stringify([filterKey(), searchField.open() ? searchIdentity(searchField.query()) : null, searchField.open() && searchField.links(),
   searchField.linksUrlsOnly?.() || false, searchField.linksIncludeText?.() || false,
   [...linkKinds.hidden()], authorChoosing(), Boolean(deps.unreadOnly?.()), readModes.mode(), systemShown()]);
@@ -825,11 +831,18 @@ function searchOlder() {
       if (column.searchWalk === walk) {
         // A page that landed as Stop was pressed is counted with the rest. A walk another list or
         // another search has taken over from says nothing there.
-        const holds = searchWalkHolds(walk, column);
+        let holds = searchWalkHolds(walk, column);
         if (holds) countSearchWalk(walk);
         // `#2503`: and after a last step that Stop cut short before the loop placed for it.
         if (holds && column === columns.main) inColumn(columns.main, placeHitsForWalk);
-        column.searchWalk = null;
+        // `#3469`: asked again after the placement, never cached across it.
+        // Measuring the far seams starts reads whose capture can notice
+        // another tab's replacement and run the whole forget nested inside
+        // the placement, and the cached answer then wrote this walk's note
+        // back over the clear. The record goes only while it's still this
+        // walk, for the same reason.
+        holds = holds && column.searchWalk === walk && searchWalkHolds(walk, column);
+        if (column.searchWalk === walk) column.searchWalk = null;
         const text = holds ? searchWalkNote(walk, reason, failure) : "";
         column.searchNote = text ? { key: walk.key, text } : null;
         const write = () => {
@@ -1187,6 +1200,21 @@ function answerCompletesThreadSearch(): boolean {
 
 function scheduleServerSearch() {
   const key = serverSearchKeyNow();
+  // `#3469`: a standing query isn't asked until client-config applies for
+  // the credential now held. The words are the reader's and survive a
+  // replacement, while the forgotten owner holds no key, so any render
+  // before the proof — the deferred full pass, the mark timer — used to
+  // count the same query as a new search and send it under a token nothing
+  // had proved. The gate returns before registering a non-empty key, and
+  // before the scope and thread-start notes beside it, rather than merely
+  // calling the copy closed: an owner holding the key with nothing asked is
+  // the poisoned state itself, since the pass after the proof would see its
+  // own key and never ask. That pass comes from the channel read sign-in
+  // pays afterwards, so the query still gets asked exactly once. Gating on
+  // the config rather than a known scope keeps an older server working,
+  // because it says no scope at all and the page is meant to ask and read
+  // the refusal. Closing the search (no key) still clears as it always has.
+  if (key !== "" && !configApplied()) return;
   noteThreadSearchStart(key);
   // A gathering asked for elsewhere, or with the search closed, is no longer watched here; the
   // server's own bump clears itself once the walk reaches the channel's beginning.
@@ -1805,6 +1833,13 @@ function islandable(hit: Message): boolean {
  */
 type FarMeasure = { count: number; exact: boolean; heightPx: number | null; capped: boolean; basePx: number };
 const farMeasures = new Map<string, FarMeasure | null | "asking">();
+/**
+ * `#3469`: which forget the measures belong to, moved by `forgetSearchState`
+ * beside the clear. The island fills beside these carry a generation and
+ * these didn't, so a measure answered after a forget refilled the cache
+ * with counts from mixed edges that the replacement was later served.
+ */
+let farMeasureGeneration = 0;
 /** `#2867`: the stretch each far seam stands for, by seam key (`id|side`, passive seams suffixed). */
 const farEdges = new Map<string, { olderId: string; newerId: string }>();
 /**
@@ -1904,7 +1939,12 @@ function measureFarSeams(): void {
   const top = box.top - GAP_FILL_MARGIN_PX;
   const bottom = box.top + (area.clientHeight || 0) + GAP_FILL_MARGIN_PX;
   let medium: number | null = null;
+  const generation = farMeasureGeneration;
   for (const seam of standing) {
+    // `#3469`: an ask below can notice a replacement and run the forget
+    // nested inside this loop, and the seams and edges cached above are
+    // the old credential's from there on, so nothing more is asked.
+    if (generation !== farMeasureGeneration) return;
     const key = `${seam.getAttribute(HIT_SEAM)}|${seam.getAttribute("data-hit-side") || ""}${classWords(seam).includes("island-gap-passive") ? "|passive" : ""}`;
     const edges = farEdges.get(key);
     if (!edges) continue;
@@ -1918,12 +1958,13 @@ function measureFarSeams(): void {
     const basePx = medium;
     farMeasures.set(asked, "asking");
     deps.measureBetween(edges.olderId, edges.newerId, basePx, basePx).then((answer) => {
+      if (generation !== farMeasureGeneration) return;
       const measured: FarMeasure | null = answer ? { ...answer, basePx } : null;
       farMeasures.set(asked, measured);
       if (!measured || !seam.isConnected) return;
       preservingScroll(() => dressFarSeam(seam, edges.olderId, edges.newerId, farMediumPx()));
       if (deps.seamsChanged) deps.seamsChanged();
-    }, () => farMeasures.set(asked, null));
+    }, () => { if (generation === farMeasureGeneration) farMeasures.set(asked, null); });
   }
 }
 
@@ -2336,7 +2377,7 @@ function toggleServerHits(): void {
   const serverSearch = serverSearchNow();
   // Nothing asked yet (the typing never settled, or the copy is closed): ask now.
   if (!serverSearch.loading && serverSearch.hits.length === 0 && !serverSearch.failed &&
-    serverSearch.key !== "" && serverCopyOpen()) {
+    serverSearch.key !== "" && configApplied() && serverCopyOpen()) {
     void guardQuietly(() => serverSearchOwner.run(false))();
   }
   renderServerSearch();
@@ -2404,6 +2445,12 @@ function renderServerSearch() {
   else if (bucketView() !== bucketsView) { resetBuckets(identity, false); reset = true; }
   if (reset && ([...bucketOn.entries()].join() !== togglesBefore.join() ||
     togglesBefore.length === 0)) deps.applySearch();
+  // `#3469`: the owner replaces its record whole on a forget or a new
+  // search, so identity is the generation here. A pass or a placement
+  // below can notice a replacement and run the forget nested inside this
+  // render, and everything cached above — the grouped hits, the counts,
+  // the expanded line — describes a search nobody holds from there on.
+  if (serverSearchNow() !== serverSearch) return;
   const all = serverSearchOwner.allChannels();
   // `#1786`: the bottom separator is retired — the hits stand in the
   // timeline, and the bucket row under the search bar speaks for them.
@@ -2502,11 +2549,13 @@ function renderServerSearch() {
   // was opened under (or the reader started in it), with nothing scrolled, touched or pressed since,
   // is part of that landing, followed and parked below the chip panel (`#2200`, `#2258`), as before.
   preservingScroll(() => placeServerHits(grouped), answerCompletesThreadSearch() ? "reader-act" : "other");
+  if (serverSearchNow() !== serverSearch) return;
   // `#2354`: the search's full pass over what the answer placed (which rows stand, the None-match
   // line's words of `#2269`, the count), now, for every reader. It used to run only as a side
   // effect of the newest line being followed here (`scrollToNewest` redrawing the tools), so a
   // reader up the list, or one held at the foot, kept what the list said before the answer.
   applySearch();
+  if (serverSearchNow() !== serverSearch) return;
   for (const row of el("discord-log").children) {
     if (row.getAttribute(SERVER_HIT_MARK) === "card") markSearchHits(row, searchParsed(searchField.query()).terms);
   }
@@ -2568,10 +2617,17 @@ function renderSearchFurther() {
 /** The press: ask the server to gather this channel's older history next, or take that back. */
 
 async function searchFurtherPressed() {
+  // `#3469`: the button hides with the forgotten key, but the press itself
+  // never asked whether it was offered, so a stale surface could still
+  // send the prioritize (or its DELETE) under a replacement nothing has
+  // proved. The gathering's own poll and `grew` pass need no gate here:
+  // the forget stops the run, and the schedule above stands the re-ask down.
+  if (!configApplied()) return;
   const channel = String(selectedChannelId() || "");
   if (!channel) return;
   if (searchFurtherRunning()) {
     stopSearchFurther();
+    if (!configApplied()) return;
     await api(`/api/v1/channels/${encodeURIComponent(channel)}/history/prioritize`, { method: "DELETE" })
       .catch(() => null);
     return;
@@ -2651,7 +2707,10 @@ const allLoaded = () => {
 /** Whether the right column's cards are on screen: two columns with no thread on the right, or the thread list. */
 
 function repliesSearchOffered() {
-  return providerFacts.threading() && sideCardsShown() && searchField.open() && searchTyped(searchField.query()) &&
+  // `#3469`: not before the proof. The forget clears the views but leaves
+  // the store naming this channel, so the cards went on offering the walk
+  // and a tap or Enter read All's newest page under the replacement.
+  return configApplied() && providerFacts.threading() && sideCardsShown() && searchField.open() && searchTyped(searchField.query()) &&
     channelStore.current().channel === String(selectedChannelId()) && !channelStore.current().scope && !allLoaded();
 }
 
@@ -2881,7 +2940,10 @@ function renderOlderControl() {
     placedNow = [];
     placedScopeKey = "";
     seamNodes.clear();
+    farMeasureGeneration += 1;
     farMeasures.clear();
+    farEdges.clear();
+    farBlanks.clear();
     foldCache = null;
     identityCache = null;
     // Retention rather than reuse (`#3469` fold): its key carries the search

@@ -467,13 +467,25 @@ test("`#624 voice-page-modularity`: the channel box's listeners are mounted in t
   assert.ok(Object.values(nodes).every((one) => one.listeners.length === 0), "a listener outlived unmount");
 });
 
-test("`#624 voice-page-modularity`: client-config puts its facts and settings into force in the page's order", () => {
+/**
+ * Client-config over Proxy owners that log every act. `flipAt` makes
+ * the act of that name move the credential generation as it runs, which
+ * is a capture inside the apply noticing another tab's replacement and
+ * forgetting nested there (`#3469`); `stands` is the capture the page
+ * would hand in.
+ */
+function clientConfigHarness(flipAt = null) {
   const { createClientConfig } = VIEW_SETTINGS;
   const log = [];
-  const act = (name) => (...args) => { log.push(`${name}:${args.map(String).join(",")}`); };
+  let generation = 0;
+  const act = (name) => (...args) => {
+    log.push(`${name}:${args.map(String).join(",")}`);
+    if (name === flipAt) generation += 1;
+  };
   const owner = (name, extra = {}) => new Proxy(extra, { get: (t, k) => (k in t ? t[k] : act(`${name}.${String(k)}`)), set: (t, k, v) => { log.push(`${name}.${String(k)}=${String(v && v.playback || v)}`); return true; } });
   const readAloud = owner("read", { storedWitVoice: () => "wit-1", storedReadAudioSource: () => "", readSpeed: 1 });
   const clientConfig = createClientConfig({
+    noteSystemMessagesSupported: act("noteSystem"),
     el: (id) => ({ set textContent(v) { log.push(`el ${id}=${v}`); } }),
     holdingReader: (mutate) => mutate(),
     windowStorage: () => ({ getItem: () => null, setItem: () => {}, removeItem: () => {} }),
@@ -500,10 +512,49 @@ test("`#624 voice-page-modularity`: client-config puts its facts and settings in
     uiState: { chosenViewsNow: () => [], forgetChosen: act("forgetChosen") },
     saveUiState: act("saveUi"), keyHints: owner("hints"),
   });
+  return { clientConfig, log, stands: () => generation === 0 };
+}
+
+test("`#624 voice-page-modularity`: client-config puts its facts and settings into force in the page's order", () => {
+  const { clientConfig, log } = clientConfigHarness();
   clientConfig.apply({ threading_supported: true, channels: [{ id: "C1" }], client_settings_supported: true });
   assert.ok(log.indexOf("facts.setThreading:true") < log.indexOf("directory.setChannels:[object Object]"), "threading settled after channels");
   assert.ok(log.indexOf("fill:discord-channel") < log.indexOf("channelSettings.renderChannelBox:undefined") || log.includes("channelSettings.renderChannelBox:"), "pickers filled before the box");
   assert.ok(log.indexOf("stream:C1") < log.indexOf("server.markConfigApplied:") && log.indexOf("server.markConfigApplied:") < log.indexOf("messageCache.saveCacheShell:[object Object]"), "config not marked applied after the stream, before the cache shell");
+});
+
+test("`#3469`: a forget inside the client-config apply stops it before the mark and the shell", () => {
+  const config = { threading_supported: true, channels: [{ id: "C1" }], client_settings_supported: true };
+  // Whole, first, so the negatives below can't pass against a harness
+  // where nothing captured.
+  const whole = clientConfigHarness();
+  assert.equal(whole.clientConfig.apply(config, whole.stands), true);
+  for (const act of ["read.loadWitVoices:", "noteSystem:false", "scrollTools:", "hues:C1", "stream:C1",
+    "server.markConfigApplied:", "messageCache.saveCacheShell:[object Object]"]) {
+    assert.ok(whole.log.includes(act), `fixture: ${act} never ran`);
+  }
+  // Each capture in the synchronous stretch, moved in turn. Marking the
+  // config applied is what told recovery no proof was owed, and the
+  // shell is fingerprinted with the token held by then, so neither may
+  // follow a forget that ran inside the apply — the stream's own flip
+  // included, where the stream is already started and only those two
+  // acts are left to stop.
+  for (const flipAt of ["read.loadWitVoices", "noteSystem", "scrollTools", "hues", "stream"]) {
+    const h = clientConfigHarness(flipAt);
+    assert.equal(h.clientConfig.apply(config, h.stands), false, `${flipAt}: the apply said it finished`);
+    assert.ok(h.log.some((one) => one.startsWith(`${flipAt}:`)), `fixture: ${flipAt} never ran`);
+    assert.deepStrictEqual(h.log.filter((one) =>
+      one.startsWith("server.markConfigApplied") || one.startsWith("messageCache.saveCacheShell")), [],
+      `${flipAt}: the old config was marked applied, or its shell saved, for the replacement`);
+    if (flipAt !== "stream" && flipAt !== "hues") {
+      assert.deepStrictEqual(h.log.filter((one) => one.startsWith("stream:") || one.startsWith("hues:")), [],
+        `${flipAt}: the apply read on for a credential that went`);
+    }
+    if (flipAt === "hues") {
+      assert.deepStrictEqual(h.log.filter((one) => one.startsWith("stream:")), [],
+        "the stream went out fresh under an unproved token");
+    }
+  }
 });
 
 test("`#2722 vibe-talk-summaries-health-live-push`: one warning applier raises and clears the banner", () => {
@@ -745,43 +796,52 @@ test("`#624 voice-page-modularity`: sign-in shows the main screen on a network f
   assert.ok(down.log.includes("screen:main") && down.log.includes("reopen-read"), "a network failure bounced to sign-in");
 });
 
-/** Sign-in over a held client-config wire and a generation the test can move. */
-function heldSignIn() {
+/**
+ * Sign-in over a held client-config wire and a generation the test can
+ * move. `hooks` stand in for single acts of the tail (`#3469`), each
+ * handed the harness so it can move the generation as a capture inside
+ * it would; `keep` is the store's own.
+ */
+function heldSignIn(hooks = {}) {
   const { createSignIn } = VIEW_SETTINGS;
   const log = [];
   const wire = [];
   const field = { value: "" };
   let token = "A";
   let generation = 0;
+  const h = { log, wire, field, move: () => { generation += 1; } };
+  const act = (name, run) => (...args) => (hooks[name] ? hooks[name](h, ...args) : run(...args));
   const sign = createSignIn({
     el: () => ({ set textContent(v) { log.push(`state:${v}`); } }),
     field: () => field, token: () => token, signedOutByRename: () => false,
     config: () => new Promise((resolve, reject) => wire.push({ token, resolve, reject })),
-    applyClientConfig: () => log.push("config"),
+    applyClientConfig: act("config", () => { log.push("config"); return true; }),
     forgetMessages: () => { generation += 1; log.push("forget"); },
     adoptCredential: (expected) => log.push(`adopt:${expected}`),
     claimScreen: () => log.push("claim"),
     captureCredential: () => { const mine = generation; return () => mine === generation; },
-    recoverStandingPanes: () => log.push("panes"),
+    recoverStandingPanes: act("panes", () => log.push("panes")),
     retrySignInLater: () => log.push("retry"),
     showError: (t) => log.push(`error:${t}`),
     setStatus: (t) => log.push(`status:${t}`), refusalSentence: (e) => `refused:${e.message}`,
     showScreen: (n) => log.push(`screen:${n}`), loadFreshAt: () => null,
     setChannelFreshness: (s) => log.push(`fresh:${s}`),
-    payReopenRead: () => { log.push("reopen-read"); return false; },
+    payReopenRead: act("reopenRead", () => { log.push("reopen-read"); return false; }),
     schedulePoll: () => log.push("poll"),
     channelContextKey: () => "k", threading: () => false,
-    reconcileChannelSnapshot: () => log.push("reconcile"), clearError: () => {},
-    reopenSavedView: () => log.push("reopen"), setState: (s) => log.push(`set:${s}`),
+    reconcileChannelSnapshot: act("reconcile", () => log.push("reconcile")), clearError: () => {},
+    reopenSavedView: act("reopen", () => log.push("reopen")), setState: (s) => log.push(`set:${s}`),
     voiceTranscript: () => ({ loadStoredConversation: () => log.push("stored") }),
-    startSettingsSync: () => log.push("sync"), settleUnconfirmedSends: () => log.push("settle"),
-    credentialStore: () => ({ keep: (value) => { token = value; }, forget: () => { token = ""; } }),
+    startSettingsSync: act("sync", () => log.push("sync")),
+    flushDraftSync: act("drafts", () => log.push("drafts")),
+    settleUnconfirmedSends: act("settle", () => log.push("settle")),
+    credentialStore: () => ({ keep: hooks.keep || ((value) => { token = value; }), forget: () => { token = ""; } }),
     stopOutgoingSends: () => {}, markSave: () => {}, revertSaveLater: () => {},
     settingsSync: () => ({ forget() {} }),
     deepLinks: { signOut() {}, noteWritten() {} }, clearLinkedMark() {}, forgetLinkJumps() {},
     backHistory: () => null, location: () => null, stopChannelStream: () => {},
   });
-  return { sign, log, wire, field, move: () => { generation += 1; } };
+  return Object.assign(h, { sign });
 }
 
 test("`#3469` core review: sign-in's catch rechecks its credential, an invalid refusal keeps its words, and one proof runs at a time", async () => {
@@ -852,6 +912,84 @@ test("`#3469` core review: sign-in's catch rechecks its credential, an invalid r
     assert.equal(h.field.value, "", "Save kept a token the server took");
     assert.deepStrictEqual(h.log.filter((one) => one === "config" || one.startsWith("adopt:")),
       ["adopt:B", "config"], "the old config applied, or the new one didn't");
+  }
+});
+
+test("`#3469`: sign-in's tail stands down wherever its credential goes, and a Save that doesn't stick says so", async () => {
+  const tail = ["config", "reconcile", "screen:main", "reopen", "reopen-read",
+    "status:Ready.", "set:idle", "stored", "sync", "drafts", "panes", "settle"];
+  // Whole, first: a proof that stands reads, proves the settings sync,
+  // flushes the drafts typed while it was on its way, and settles.
+  {
+    const h = heldSignIn();
+    const proof = h.sign.signIn();
+    h.wire[0].resolve({});
+    assert.equal(await proof, true);
+    assert.deepStrictEqual(h.log, tail);
+  }
+  // An apply that didn't finish is recovery's, whole: no reconcile, and
+  // nothing behind it.
+  {
+    const h = heldSignIn({ config: (held) => { held.log.push("config"); held.move(); return false; } });
+    const proof = h.sign.signIn();
+    h.wire[0].resolve({});
+    assert.equal(await proof, false);
+    assert.deepStrictEqual(h.log, ["config"], "sign-in read on behind an apply that stood down");
+  }
+  // Each act of the tail can be the one whose capture notices the
+  // replacement — the reconcile's draft offer first of all, which is
+  // where the original bug survived the apply's own checks. Whatever
+  // stands behind that act doesn't run, and the answer is false, so a
+  // poll that signed in neither reads the side column nor re-arms the
+  // poll the forget stopped.
+  for (const [name, upTo] of [["reconcile", 2], ["reopen", 4], ["reopenRead", 5],
+    ["sync", 9], ["drafts", 10], ["panes", 11], ["settle", 12]]) {
+    const h = heldSignIn({ [name]: (held) => {
+      held.log.push(tail[upTo - 1]);
+      held.move();
+      return false;
+    } });
+    const proof = h.sign.signIn();
+    h.wire[0].resolve({});
+    assert.equal(await proof, false, `${name}: sign-in answered true for a credential that went`);
+    assert.deepStrictEqual(h.log, tail.slice(0, upTo),
+      `${name}: sign-in carried on reading or proving for the replacement`);
+  }
+  // The transient failure's reopen read can notice it too, and the poll
+  // behind it would undo the forget's stop.
+  {
+    const h = heldSignIn({ reopenRead: (held) => { held.log.push("reopen-read"); held.move(); return false; } });
+    const proof = h.sign.signIn();
+    h.wire[0].reject(Object.assign(new Error("down"), { network: true }));
+    assert.equal(await proof, false);
+    assert.ok(!h.log.includes("poll"), "a stale failure armed the poll behind the clear");
+  }
+  // A Save whose keep doesn't stick, however it fails. The forget has
+  // already emptied the page, so the sign-in screen and the error are
+  // what's owed — not an exception, and not a silent return over
+  // nothing with the old token still in storage.
+  for (const keep of [() => { throw new Error("QuotaExceededError"); }, () => {}]) {
+    const h = heldSignIn({ keep });
+    h.field.value = "B";
+    await h.sign.saveToken();
+    assert.deepStrictEqual(h.wire, [], "a token that wasn't saved was proved");
+    assert.equal(h.log.at(-1), "screen:signin");
+    assert.ok(h.log.includes("forget") &&
+      h.log.includes("state:the earlier token is still saved in this browser") &&
+      h.log.some((one) => one.includes("the token was NOT saved")) &&
+      !h.log.some((one) => one.startsWith("adopt:")),
+    `a failed Save didn't say where it stood: ${h.log}`);
+    assert.equal(h.field.value, "B", "the reader's pasted token went with the failure");
+  }
+  // A keep that throws beside the token storage still holds is a save
+  // that stands, which only the readback can tell.
+  {
+    const h = heldSignIn({ keep: () => { throw new Error("QuotaExceededError"); } });
+    const saving = h.sign.saveToken();
+    assert.deepStrictEqual(h.wire.map((one) => one.token), ["A"]);
+    h.wire[0].resolve({});
+    await saving;
+    assert.ok(h.log.includes("adopt:A") && h.log.includes("screen:main"));
   }
 });
 

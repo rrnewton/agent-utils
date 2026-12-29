@@ -161,15 +161,17 @@ function noteOutgoingEcho(id: string): void {
 function settleFromServer(id: string, askOnly = false): void {
   const entry = outbox.get(id);
   if (!entry) return;
-  // `#3469` fold. The limit is the entry's, not this call's: the forget
-  // marked it, so the stream echoes and holds that ask plainly later meet
-  // the same entry and get the same answer. A forget's settle also marks
-  // whatever it meets, settleable or not, since an entry that reached the
-  // outbox after the forget stopped the sends wasn't there to mark then.
-  if (askOnly && entry.state !== "sent" && !entry.askOnly) {
-    entry.askOnly = true;
-    persistOutgoingMessages();
-  }
+  // `#3469`. The limit is the entry's, not this call's: the forget marked
+  // it, so the stream echoes and holds that ask plainly later meet the
+  // same entry and get the same answer. This settle marks nothing of its
+  // own. The forget marked every entry it found when the credential went,
+  // the dismissed copies among them, and putting one of those back carries
+  // its mark with it (`dismissed.ts`, `saved.ts`); the reader pressing
+  // Retry during the recovery clears it, which is their fresh decision.
+  // So an entry without the mark at proof time is work the replacement
+  // wrote while the proof was still owed, and a forget's owed ask leaves
+  // it entirely alone, where marking it would fail its turn at the pump.
+  if (askOnly && !entry.askOnly) return;
   if (entry.state !== "unconfirmed" || !IDEMPOTENCY_KEY.test(entry.id) || outgoingRetries.has(id) ||
       !currentCredential()) return;
   entry.resolveOnly = { detail: entry.detail };

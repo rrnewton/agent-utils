@@ -77,6 +77,12 @@ export interface ThreadHues {
     channel?: string, provisional?: boolean): void;
   /** Offer this browser's remembered colours for `channel` to the server, once a load. Never fails. */
   seed(channel: unknown): Promise<void>;
+  /**
+   * The credential went (`#3469`): forget what the server decided and
+   * what it was offered, in memory and in the seeded record, keeping
+   * only what this device remembers drawing.
+   */
+  forget(): void;
 }
 
 /** No channel's colours put back yet. */
@@ -109,6 +115,8 @@ export function createThreadHues(deps: ThreadHuesDependencies): ThreadHues {
    * would colour those threads itself, and the offer would arrive to find them decided.
    */
   const threadHuesSeeding = new Map<string, Promise<void>>();
+  /** Moved by `forget`, so an offer a forget overtook adopts no colours and marks nothing seeded (`#3469`). */
+  let huesGeneration = 0;
 
   /** Where a channel's colours are kept: by provider as well, since two services may share an id. */
   function threadHueScope(channel: unknown): string {
@@ -262,6 +270,7 @@ export function createThreadHues(deps: ThreadHuesDependencies): ThreadHues {
 
   /** The offer itself: one POST, its colours adopted. `seed` shares it. */
   async function offerThreadHues(wanted: string, scope: string, remembered: Record<string, [number, number]>): Promise<void> {
+    const generation = huesGeneration;
     const roots = new Map<string, unknown>();
     const held = deps.held();
     for (const summary of (held.channel === wanted ? held.threads : []) as readonly (HueSummary | null)[]) {
@@ -280,6 +289,12 @@ export function createThreadHues(deps: ThreadHuesDependencies): ThreadHues {
     } catch (_error) {
       return;
     }
+    // `#3469`: clearing the tried and seeding records isn't enough while
+    // this POST is out. Its answer would put the old credential's server
+    // colours back — first taken, so the replacement's different colour
+    // for a thread was refused again — and mark the scope seeded, which
+    // is the very record the forget dropped so the replacement can offer.
+    if (generation !== huesGeneration) return;
     markSeededScope(scope);
     if (answer && answer.hues && typeof answer.hues === "object") {
       for (const [id, hue] of Object.entries(answer.hues as Record<string, unknown>)) {
@@ -405,8 +420,66 @@ export function createThreadHues(deps: ThreadHuesDependencies): ThreadHues {
       try {
         await offering;
       } finally {
-        threadHuesSeeding.delete(scope);
+        // Only its own entry (`#3469`): a forgotten offer finishing late
+        // mustn't take down the replacement's, whose second column would
+        // then read past it instead of waiting for it.
+        if (threadHuesSeeding.get(scope) === offering) threadHuesSeeding.delete(scope);
       }
+    },
+    forget() {
+      // The generation first (`#3469`), since it's what an offer already
+      // on the wire is judged by when its answer comes back.
+      huesGeneration += 1;
+      // The server's colours whole, provisional ones included. They were
+      // the sharp edge here: the first colour taken stands, so a channel
+      // kept in memory refused the replacement's different colour for
+      // the same thread for the rest of the load, and nothing later
+      // healed it. The channel goes with them, or a read of that same
+      // channel would count as already holding its colours.
+      serverThreadHues.clear();
+      serverHuesProvisional.clear();
+      serverHuesChannel = null;
+      // What's drawn of the channel, and the save it owed. The save is
+      // dropped rather than taken: the forget is no time to write the
+      // old credential's last draw into the device's memory. Clearing the
+      // channel is what makes the next draw put colours back afresh,
+      // server's over remembered, instead of keeping these.
+      threadColors.clear();
+      threadColorsChannel = null;
+      threadHuesSeen.clear();
+      threadHuesGiven.length = 0;
+      threadHuesSaveOwed = false;
+      // The offer's records, both of them. `threadHuesSeedTried` alone
+      // wouldn't free the replacement, because a scope an offer
+      // succeeded for is also standing in storage, and `seed` reads that
+      // record before it asks anything. What it records is that a server
+      // took these colours under the credential that just went, which
+      // says nothing about the one that replaces it — a purged or
+      // replaced deployment behind the same origin included. Offering
+      // again costs a POST at sign-in and changes nothing already
+      // decided, since the server keeps the first writer's colour.
+      threadHuesSeedTried.clear();
+      threadHuesSeeding.clear();
+      try {
+        deps.storage.removeItem(THREAD_HUES_SEEDED_KEY);
+      } catch (_error) {
+        // Storage refused, as it may at any call here. The scopes stand
+        // in it, so the replacement may not offer where this device
+        // offered before; the server's colours still win on the first
+        // read, which is the half that recolours nothing wrongly.
+      }
+      // `THREAD_HUES_KEY` stays, and that's a decision rather than an
+      // omission. It's what this device remembers drawing, bounded and
+      // kept like the reader's bookmarks and folds, so a rotated token
+      // doesn't recolour every thread the server hasn't coloured. Said
+      // plainly, some of those entries are server colours: a colour the
+      // server sent is mirrored into what's drawn and stored from there,
+      // and this owner can't tell them apart afterwards, for the open
+      // channel or any other. What they can't do now is refuse anything.
+      // A remembered colour stands only as the fallback until a server
+      // speaks, and the replacement's first read writes over it in
+      // memory and, once drawn, in storage too. Thread ids and hues are
+      // the whole of what's kept.
     },
   };
 }

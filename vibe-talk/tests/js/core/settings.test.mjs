@@ -174,13 +174,30 @@ test("`#3469` fold: a preference changed while the token was refused stands, and
  * turn stages the probe's gap exactly: the client's last check has passed,
  * and the forget runs before the sync's continuation.
  */
-function heldSettingsSync(entries = []) {
+function heldSettingsSync(entries = [], hooks = {}) {
   const kept = new Map(entries);
   const wire = [];
   const applied = [];
   const statuses = [];
+  const landed = [];
   let token = "A";
   let scope = "write";
+  // The session in miniature, where a test asks for one (`#3469`): a
+  // capture that notices another tab's token runs the forget before it
+  // answers, and `stands` does the same where its generation hasn't
+  // moved. Opt-in, because the older tests move the token and call
+  // `sync.forget()` by hand, which is the forget without the session's
+  // invalidation beside it.
+  let seen = "A";
+  let generation = 0;
+  const notice = () => {
+    if (seen === token) return false;
+    seen = token;
+    generation += 1;
+    sync.forget();
+    return true;
+  };
+  const h = { kept, wire, applied, statuses, landed };
   const sync = SETTINGS.createSettingsSync({
     storage: { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) },
     clock: { setTimeout: () => 1, clearTimeout: () => {} },
@@ -188,10 +205,20 @@ function heldSettingsSync(entries = []) {
       wire.push({ type, path, method: options?.method ?? "GET", token, body: options?.body, resolve, reject });
     }),
     token: () => token, tokenScope: () => scope,
-    apply: (key) => applied.push([key, kept.get(key) ?? null]),
-    status: (text) => statuses.push(text), landed: () => {},
+    apply: (key) => { applied.push([key, kept.get(key) ?? null]); hooks.apply?.(key, h); },
+    ...(hooks.credential ? {
+      captureCredential: () => {
+        if (notice() || !token) return () => false;
+        const mine = { generation, token };
+        return () => mine.generation === generation && !notice() && mine.token === seen;
+      },
+    } : {}),
+    status: (text) => statuses.push(text), landed: () => landed.push("landed"),
   });
-  return { kept, wire, applied, statuses, sync, setToken: (next) => { token = next; }, setScope: (next) => { scope = next; } };
+  return Object.assign(h, { sync, setToken: (next) => { token = next; }, setScope: (next) => { scope = next; },
+    // Another tab's token, noticed by a capture inside the act the test
+    // stages: the session moves first, then the page's forget runs.
+    noticeReplacement: (next = "B") => { token = next; notice(); } });
 }
 
 /** The whole wire, token and body included: one token's share can't see an old one travelling. */
@@ -447,6 +474,124 @@ test("`#3469` core review: a change still pending when the credential goes stand
   assert.equal(flying.kept.get(KEY), "hide",
     "a change made during the first read became its own snapshot");
   assert.deepStrictEqual(settingsWire(flying), [["GET", "A", ROUTE], ["GET", "B", ROUTE]]);
+});
+
+test("`#3469`: a forget inside a settings landing stops it where it stands, and the key in flight isn't the reader's change", async () => {
+  const KEY = "vibe-talk.voice.read-mode";
+  const COMBINE = "vibe-talk.voice.combine";
+  const ROUTE = "/api/v1/client-settings";
+  const frame = (settings) => ({ data: JSON.stringify({ settings }) });
+  // Recovery, whose first read `start` makes: B's document, then no
+  // push behind it, which is how a test can tell a value wasn't left
+  // pending over the replacement.
+  const recover = async (h, settings) => {
+    h.sync.setSupported(true);
+    assert.equal(h.sync.start(), false);
+    assert.deepStrictEqual(settingsWire(h).at(-1), ["GET", "B", ROUTE],
+      "recovery didn't read again, so something marked the sync ready");
+    h.wire.at(-1).resolve({ settings });
+    await flushSettings();
+    await h.sync.syncOnce();
+  };
+
+  // A frame, where the system-messages key's own apply reaches the
+  // toggle and its pins notice the replacement. The landing used to
+  // keep applying the old document into the cleared archive and
+  // persist it scoped to B.
+  {
+    let armed = false;
+    const h = heldSettingsSync([[KEY, "show"], [COMBINE, "1"]], { credential: true,
+      apply: (key, held) => { if (armed && key === KEY) { armed = false; held.noticeReplacement(); } } });
+    await landSettings(h, [{ key: KEY, value: "show", updated_ms: 7 }, { key: COMBINE, value: "1", updated_ms: 7 }]);
+    armed = true;
+    h.sync.onFrame(frame([{ key: KEY, value: "hide", updated_ms: 9 }, { key: COMBINE, value: "0", updated_ms: 9 }]));
+    assert.deepStrictEqual([h.applied, h.sync.agreed(KEY), h.sync.agreed(COMBINE),
+      h.kept.get(COMBINE), h.kept.has(SETTINGS.SETTINGS_RECORD_KEY), h.landed],
+      [[[KEY, "hide"]], undefined, undefined, "1", false, ["landed"]],
+      "the frame landed past the forget it ran inside");
+    await recover(h, [{ key: KEY, value: "show", updated_ms: 3 }, { key: COMBINE, value: "0", updated_ms: 3 }]);
+    assert.deepStrictEqual([h.kept.get(KEY), h.kept.get(COMBINE), settingsWire(h)],
+      ["show", "0", [["GET", "A", ROUTE], ["GET", "B", ROUTE]]]);
+  }
+
+  // The whole-absent loop, with the apply writing its default back over
+  // the forgotten key. That default is the sharpest half: the forget
+  // took its line from the archive's null, so storage's "show" read to
+  // B's first read as a change in flight and won over B's own value.
+  {
+    let armed = false;
+    const h = heldSettingsSync([[KEY, "hide"]], { credential: true,
+      apply: (key, held) => {
+        if (!armed || key !== KEY) return;
+        armed = false;
+        held.kept.set(KEY, "show");
+        held.noticeReplacement();
+      } });
+    await landSettings(h, [{ key: KEY, value: "hide", updated_ms: 7 }]);
+    armed = true;
+    const refresh = h.sync.refresh();
+    h.wire.at(-1).resolve({ settings: [] });
+    await refresh;
+    assert.deepStrictEqual([h.applied, h.kept.has(KEY), h.sync.agreed(KEY),
+      h.kept.has(SETTINGS.SETTINGS_RECORD_KEY), h.landed],
+      [[[KEY, null]], false, undefined, false, ["landed"]],
+      "a default written back survived as the reader's pending change");
+    await recover(h, [{ key: KEY, value: "from-B", updated_ms: 3 }]);
+    assert.deepStrictEqual([h.kept.get(KEY), settingsWire(h)],
+      ["from-B", [["GET", "A", ROUTE], ["GET", "A", ROUTE], ["GET", "B", ROUTE]]],
+      "the interrupted landing overwrote the replacement's setting");
+  }
+
+  // A value the apply canonicalized, which is this page's reading and
+  // not a new choice: the archive held the server's form when the line
+  // was taken, and storage held the canonical one.
+  {
+    let armed = false;
+    const h = heldSettingsSync([[KEY, "show"]], { credential: true,
+      apply: (key, held) => {
+        if (!armed || key !== KEY) return;
+        armed = false;
+        held.kept.set(KEY, "hide");
+        held.noticeReplacement();
+      } });
+    await landSettings(h, [{ key: KEY, value: "show", updated_ms: 7 }]);
+    armed = true;
+    h.sync.onFrame(frame([{ key: KEY, value: " hide ", updated_ms: 9 }]));
+    assert.equal(h.kept.get(KEY), "hide");
+    await recover(h, [{ key: KEY, value: "show", updated_ms: 3 }]);
+    assert.deepStrictEqual([h.kept.get(KEY), settingsWire(h)],
+      ["show", [["GET", "A", ROUTE], ["GET", "B", ROUTE]]],
+      "a canonicalized value pushed itself over the replacement");
+  }
+
+  // A swap nothing in the landing captured. An epoch doesn't notice
+  // anything, so this is the case the epoch alone left open: the apply
+  // only moves the token, and asking the capture behind it is what
+  // runs the forget. A timer pass that meets the swap first asks
+  // nothing at all for the replacement.
+  {
+    let armed = false;
+    const h = heldSettingsSync([[KEY, "show"], [COMBINE, "1"]], { credential: true,
+      apply: (key, held) => { if (armed && key === KEY) { armed = false; held.setToken("B"); } } });
+    await landSettings(h, [{ key: KEY, value: "show", updated_ms: 7 }, { key: COMBINE, value: "1", updated_ms: 7 }]);
+    armed = true;
+    h.sync.onFrame(frame([{ key: KEY, value: "hide", updated_ms: 9 }, { key: COMBINE, value: "0", updated_ms: 9 }]));
+    assert.deepStrictEqual([h.applied, h.sync.agreed(KEY), h.kept.get(COMBINE),
+      h.kept.has(SETTINGS.SETTINGS_RECORD_KEY), h.landed],
+      [[[KEY, "hide"]], undefined, "1", false, ["landed"]],
+      "a swap nothing captured still applied the old document");
+    await recover(h, [{ key: KEY, value: "show", updated_ms: 3 }, { key: COMBINE, value: "0", updated_ms: 3 }]);
+    assert.deepStrictEqual([h.kept.get(KEY), h.kept.get(COMBINE)], ["show", "0"]);
+
+    const timer = heldSettingsSync([[KEY, "show"]], { credential: true });
+    await landSettings(timer, [{ key: KEY, value: "show", updated_ms: 7 }]);
+    timer.setToken("B");
+    timer.kept.set(KEY, "hide");
+    await timer.sync.syncOnce();
+    assert.deepStrictEqual([settingsWire(timer), timer.sync.agreed(KEY)],
+      [[["GET", "A", ROUTE]], undefined],
+      "a pass that met the swap first pushed the old archive under B");
+  }
 });
 
 test("`#624 voice-page-modularity`: each device setting reads, keeps and refuses as its own reader and writer always did", () => {

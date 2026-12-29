@@ -2812,6 +2812,7 @@ const replyArrowsOwner = createReplyArrows({
   columnSteps: () => columnSteps(),
   activeArrows: () => columnWork.active().arrows,
   replyJumpTicket: () => createStreamGeneration(),
+  captureCredential: () => captureCredential(),
 });
 const { replyJumpTicket, replyArrows, dropReplyArrowTap, replyArrow, rowHolding, listPlaceTop, floatingClearance, drawnTop, rowOnScreen, revealRow, putOutLanding, endLanding, replyReturnRow, backToReply, landOnAnswered, answeredElsewhere, historyReadToStart, jumpToAnswered, seekMessage, measureReplyArrows, holdingReplyArrows, rootFontPx } = replyArrowsOwner;
 
@@ -7020,6 +7021,32 @@ function systemShown() {
  * @param {boolean} read whether this act owes the reads itself
  */
 function applySystemToggle(read) {
+  // A swap this toggle is the first to notice stands it down whole
+  // (`#3469`). The entry capture alone couldn't say so, because the
+  // session answers null for a replacement it just noticed, for no
+  // token and for a refused one alike — and reading that null as "no
+  // credential" let the toggle work through the cleared page, take a
+  // fresh capture for the pins that succeeded because the replacement
+  // is what's seen now, and start its stream, reset read and side
+  // column (or owe its reopen) under a token nobody had proved, all
+  // before recovery's zero timer could fire. `recheck` answers the one
+  // question the capture can't, and runs the forget where the answer
+  // is yes. The switch itself is already kept, so the replacement's
+  // own proof reads under it; a sign-out noticed here puts the sign-in
+  // screen up instead, and this act owes that nothing either.
+  if (credential().recheck()) return;
+  // Whose toggle this is, for a forget nested inside it below. Only a
+  // capture that stood can stand it down: where the reader moved their
+  // own switch with no token held, or with one the server already
+  // refused, the local behaviour is legitimate and keeps what it had.
+  // A replacement seen and not yet proved isn't either of those: it
+  // captures perfectly well, so a switch moved during recovery still
+  // reads under it before its proof lands. `loadDiscord` has no proof
+  // gate for any pressed read, and this toggle isn't the place that
+  // settles that; what the checks below stop is work for a credential
+  // that went while the toggle was running.
+  const stands = captureCredential();
+  const heldCredential = stands();
   // The epoch first, before anything is dropped: a read already on the wire is then answering
   // for a state nobody holds, and the central client discards it and asks again.
   systemEpoch += 1;
@@ -7078,6 +7105,12 @@ function applySystemToggle(read) {
     threadPresence.forget();
   }
   forgetReadSurfaces("toggle", shown, gone);
+  // Re-reading an open transcript day, or scheduling an open search,
+  // can be what notices the replacement (`#3469`) — well before the
+  // pins. The credential's own forget has already cleared and redrawn
+  // these surfaces by then, so nothing below is this toggle's to draw,
+  // save or read for it.
+  if (heldCredential && !stands()) return;
   if (leftInSystem) {
     // Back to the list the thread was opened from, where that's a list this column can show,
     // and otherwise to the channel's default. The rows go with it: they were that thread's.
@@ -7115,9 +7148,17 @@ function applySystemToggle(read) {
     scheduleBackSync();
   }
   saveUiState();
+  // And in front of the pins themselves (`#3469`), since a redraw above
+  // can capture too and the pins would then take a fresh one that
+  // succeeds for the replacement.
+  if (heldCredential && !stands()) return;
   // Pins either way: the read below may carry no revision to ask from, and a pins read
   // for a channel client-config then replaces is dropped on return by its own check.
   if (channel) ensurePins();
+  // The forget ran inside the pins read (`#3469`): this toggle owes
+  // no reopen read, stream or reset for the replacement, whose own
+  // proof reads the channel under its own switch.
+  if (heldCredential && !stands()) return;
   if (!read || !channel) {
     // A late capability owes the channel its read itself (`#3469` review).
     // Sign-in owes one unconditionally now (`#3469` fold), but this can also
@@ -7299,8 +7340,23 @@ function forgetCredential(why) {
   hiddenStream.takeResume();
   hiddenStream.takeArrivals(() => false);
   channelReads.forgetQueued();
+  // The replay events that stream delivered go with it (`#3469`), or a
+  // read the forget overtook settles them into a Main read for the
+  // replacement.
+  replayLedger.forget();
   readHolds.forget();
   mutationRefresh.forget();
+  // The deferred full-search pass and the jumps under way (`#3469`).
+  // Clearing the search owner below didn't cancel a settled pass
+  // already armed here, so it ran over the clear and re-scheduled
+  // itself; and neither ticket moved, so a stale island read read as
+  // an ordinary miss and the seek walked on under the replacement.
+  // Both tickets go, since they judge different walks: the link
+  // jumps' (`nextTicket`) and the reply arrows' own, which
+  // `seekMessage` captures.
+  cancelFullSearch();
+  linkJumps.nextTicket();
+  replyJumpTicket.bump();
   // Before the lists go: stopping sends redraws outgoing rows as it works.
   // It also marks every entry not sent ask-only, and the dismissed sends
   // take the same mark in the same act, since they weren't in the outbox
@@ -7353,6 +7409,21 @@ function forgetCredential(why) {
   settingsSync().forget();
   serverFacts.forgetCredential();
   forgetReadSurfaces("credential");
+  // The mention census (`#3469`): everyone the server's cache knew in
+  // each channel, which stood for a minute as the replacement's people
+  // and then as the fallback behind its next read. The thread hues go
+  // beside it, through their own owner: the server's colours for the
+  // channel, the provisional ones saved rows carried, what's drawn in
+  // memory, and the record of which scopes a server already took an
+  // offer for, in storage as well as in the load. The first colour
+  // taken stands, so keeping the server's map refused a same-channel
+  // replacement's different colour for the rest of the load, and the
+  // seeded record kept the replacement from offering at all. What the
+  // device remembers drawing stays, as bookmarks do — thread ids and
+  // hues, some of them server colours as drawn, and only ever a
+  // fallback the next read writes over. `ThreadHues.forget` says why.
+  mentionPeopleHeld.clear();
+  threadHues.forget();
   glossaryView.forget();
   folding.forgetSummaries();
   cardLinesOwner.forgetSummaryWatch();
@@ -7951,6 +8022,7 @@ const pullToRefresh = createPullToRefresh({
     olderPages().deferred = false;
   },
   loadDiscord: (options) => timelineView.loadDiscord(options),
+  captureCredential: () => captureCredential(),
   newestId: () => listState().newestId,
   setStatus: (text) => setStatus(text),
   channelContextKey: () => channelContextKey(),
@@ -8290,6 +8362,7 @@ const noiseSettings = mountNoiseRules({
   tally: () => noiseTally(),
   selectedChannel: () => selectedChannelId(),
   reloadChannel: () => timelineView.loadDiscord({ keepPosition: true, readAs: "mutation" }),
+  captureCredential: () => captureCredential(),
 });
 
 /** What the server calls noise, tallied and rescued: web/src/view/channel's now (`createNoiseActs`, `#624`). */
@@ -8319,6 +8392,7 @@ const agentSettings = mountAgentSettings({
   setTimeout: (run, ms) => setTimeout(run, ms),
   clearTimeout: (timer) => clearTimeout(timer),
   clearArmedMs: () => voiceTranscript().CLEAR_ARMED_MS,
+  captureCredential: () => captureCredential(),
 });
 const agentPrefix = mountAgentPrefix({
   lookup: (id) => el(id),
@@ -8326,6 +8400,7 @@ const agentPrefix = mountAgentPrefix({
   writable: () => serverFacts.tokenScope() === "write",
   showError: (text) => showError(text),
   setStatus: (text) => setStatus(text),
+  captureCredential: () => captureCredential(),
 });
 
 // --- saved messages on this server -----------------------------------------------------------------
@@ -8360,6 +8435,7 @@ const serverCacheBox = mountServerCache({
   writable: () => serverFacts.tokenScope() === "write",
   renderFolds: () => settingsFolds.renderAll(),
   renderHistory: () => channelHistoryBox.render(),
+  captureCredential: () => captureCredential(),
 });
 
 // --- replying to a channel message -------------------------------------------------------------
@@ -9535,7 +9611,7 @@ const timelineView = createTimelineView({
   ownConfirmed: (id) => ownPosts.confirmedHere(String(id)),
   foldReadState, noteReplyGaps, noteServerPageBuild, renderColumns,
   threadPresenceNote: (hasThreads, inThread) => threadPresence.note(hasThreads, inThread),
-  screenBelongsToToken, readModes, readLedger, api: /** @type {any} */ (api), currentDiscordLoad: (generation, channel, readingTodo) => currentDiscordLoad(generation, channel, readingTodo),
+  screenBelongsToToken, captureCredential: () => captureCredential(), readModes, readLedger, api: /** @type {any} */ (api), currentDiscordLoad: (generation, channel, readingTodo) => currentDiscordLoad(generation, channel, readingTodo),
   get noChannelWords() { return NO_CHANNEL_TO_READ; }, notePinsRevision, plainReach,
   // `#2279`: every landed read also says where the menu labels are, as it says where the bookmark is.
   noteBookmark: (payload) => { noteBookmark(payload); postFactoLabelsRef?.noteRead(payload); },
@@ -9624,6 +9700,7 @@ const olderWalks = mountOlderWalks({
   columnWork, columns, sideShowing, inColumn, columnSteps: () => /** @type {any} */ (columnSteps()), filterChanges,
   replyJumpCurrent: () => replyJumpTicket.current(), idsOf, rowMessages, plainReach, replyTally, chatServiceOf: (channel) => chatServiceOf(channel),
   systemShown: () => systemShown(),
+  configApplied: () => serverFacts.configApplied(),
 });
 const { renderOlderControl, olderControlPressed, searchOlder, searchOlderFromField, searchReplies, searchOffered, searchKey, endSearchWalks, endSearchWalk, stopSearchWalk, renderSearchOlderNote, historyReach, searchFurtherPressed, chooseSearchAllChannels, renderRepliesSearch, renderServerSearch, scheduleServerSearch, retireStaleBuckets, channelViewWords, oldestLoadedMs, toggleServerHits, toggleBucket, serviceWords, repliesFloor, repliesSearchOffered, allCover, allLoaded, repliesKey, endRepliesWalk, bucketOnFor, foldCounts, serverAskBelowMs, serverAnsweredWholeHistory } = olderWalks;
 // `#1608`: the Transcripts view's own search and way back to its index.
@@ -10614,7 +10691,8 @@ const welcome = createWelcome({
     try {
       const config = await readClientConfig();
       if (!stands()) return false;
-      applyClientConfig(config);
+      // Into the apply too (`#3469`), for sign-in's reason.
+      if (!applyClientConfig(config, stands)) return false;
       return channelDirectory.channels().length > 0;
     } catch (_error) {
       return false;
@@ -10637,7 +10715,11 @@ const { signIn, saveToken, forgetToken, setTokenState, noTokenSentence } = creat
   token: () => token(),
   signedOutByRename: () => signedOutByRename(),
   config: () => readClientConfig(),
-  applyClientConfig: (config) => { applyClientConfig(config); discussView.sync(); readAloudOwner().tryRestoreReader(); },
+  applyClientConfig: (config, stands) => {
+    const applied = applyClientConfig(config, stands);
+    if (applied && (!stands || stands())) { discussView.sync(); readAloudOwner().tryRestoreReader(); }
+    return applied;
+  },
   forgetMessages: () => forgetCredential(),
   adoptCredential: (expected) => credential().adopt(expected),
   claimScreen: () => screenIdentity.claim(tokenFingerprint(token())),
@@ -10669,6 +10751,7 @@ const { signIn, saveToken, forgetToken, setTokenState, noTokenSentence } = creat
   setState: (state) => setState(state),
   voiceTranscript: () => voiceTranscript(),
   startSettingsSync: () => startSettingsSync(),
+  flushDraftSync: () => { void draftSync.flushPending(); },
   settleUnconfirmedSends: () => unconfirmedSends.settleOnce(),
   credentialStore: () => credentialStore(),
   stopOutgoingSends: () => stopOutgoingSends(),
@@ -10731,6 +10814,7 @@ const settingsSyncGlue = createSettingsSyncGlue({
     tokenScope: () => serverFacts.tokenScope(),
     apply,
     status,
+    captureCredential: () => captureCredential(),
     landed: summariesSettingLanded,
   }),
   mountView: (sync) => mountSettingsSyncView({
@@ -12044,10 +12128,15 @@ function mentionPeopleFor(channel) {
   const key = String(channel);
   const held = mentionPeopleHeld.get(key);
   if (!held || Date.now() - held.at >= 60_000) {
+    // Whose census this is (`#3469`), before the placeholder goes in: a
+    // capture that notices a replacement clears the map in the forget,
+    // and writing the old people back behind it would undo that.
+    const stands = captureCredential();
+    if (!stands()) return mentionPeopleHeld.get(key)?.people || [];
     mentionPeopleHeld.set(key, { at: Date.now(), people: held?.people || [] });
     apiDecoded("MentionPeopleResponse", `/api/v1/channels/${encodeURIComponent(key)}/mention-people`)
       .then((answer) => {
-        if (answer?.available) {
+        if (stands() && answer?.available) {
           mentionPeopleHeld.set(key, { at: Date.now(), people: answer.people || [] });
           for (const [box, popup] of mentionPopups) {
             if (document.activeElement === box) popup.refresh();
