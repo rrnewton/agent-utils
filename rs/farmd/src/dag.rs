@@ -532,6 +532,17 @@ pub fn render_dagman(
     manifest: &GraphManifest,
     submit_files: &BTreeMap<String, PathBuf>,
 ) -> Result<String, String> {
+    render_dagman_with_pre(manifest, submit_files, &BTreeMap::new())
+}
+
+/// Render an HTCondor DAGMan `.dag` file with optional `SCRIPT PRE` commands
+/// keyed by node name (used for fail-closed CAS artifact handoff between parent
+/// and child nodes).
+pub fn render_dagman_with_pre(
+    manifest: &GraphManifest,
+    submit_files: &BTreeMap<String, PathBuf>,
+    pre_scripts: &BTreeMap<String, String>,
+) -> Result<String, String> {
     let order = validate_graph(manifest)?;
     let by_name: BTreeMap<&str, &GraphNode> = manifest
         .nodes
@@ -554,6 +565,9 @@ pub fn render_dagman(
             sub.display(),
             dir.display()
         ));
+        if let Some(script) = pre_scripts.get(name) {
+            out.push_str(&format!("SCRIPT PRE {name} {script}\n"));
+        }
     }
     for name in &order {
         let node = by_name[name.as_str()];

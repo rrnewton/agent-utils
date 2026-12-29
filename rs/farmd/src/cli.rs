@@ -160,7 +160,7 @@ const COMMANDS: &[Command] = &[
     row("governor", Audience::Operators, "probe|status for a governed worker config", None, &["probe", "status"], Tier::Adv, JsonClass::Answers),
     row("storage", Audience::Operators, "audit: bounded read-only present bytes by tier (no mount)", None, &["audit"], Tier::Adv, JsonClass::Answers),
     row("accept-cache", Audience::Operators, "prove a custody journal against its slot and destination", None, &[], Tier::Adv, JsonClass::Answers),
-    with_protocol(row("htcondor", Audience::Operators, "attrs|pool-templates|pool-check; the rest is protocol, see help", None, &["wrapper", "attrs", "pool-templates", "capacity-ad", "launcher", "launch", "pool-check"], Tier::Adv, JsonClass::Refuses("its surface is class advertisements, pool templates, and a wrapper and launcher that other programs start, and pool-check already prints JSON without the flag")), &["wrapper", "capacity-ad", "launcher", "launch"]),
+    with_protocol(row("htcondor", Audience::Operators, "attrs|pool-templates|pool-check; the rest is protocol, see help", None, &["wrapper", "attrs", "pool-templates", "capacity-ad", "launcher", "launch", "dag-stage", "pool-check"], Tier::Adv, JsonClass::Refuses("its surface is class advertisements, pool templates, and a wrapper and launcher that other programs start, and pool-check already prints JSON without the flag")), &["wrapper", "capacity-ad", "launcher", "launch", "dag-stage"]),
     row("unit-templates", Audience::Operators, "print-only systemd user units (server, tunnel, worker)", None, &[], Tier::Adv, JsonClass::Refuses("it prints systemd units, which are another system's documents")),
     row("adv", Audience::Learn, "server and worker daemons, tokens, governor, HTCondor, storage; shortest unambiguous prefix works", Some("tray and ping; the farm's operator commands aren't in this client"), &[], Tier::Top, JsonClass::Refuses("it's a listing, and prose is the answer; the commands under it answer --json as they always did")),
     row("--version", Audience::Learn, "version, and the source commit when the build named one", Some("version, and the source commit when the build named one"), &[], Tier::Top, JsonClass::Answers),
@@ -7066,6 +7066,14 @@ fn htcondor_cli(rest: &[String]) -> Result<i32, String> {
             let o = parse_opts(&rest[1..], &["socket"], &[])?;
             pool::launch(Path::new(o.req("socket")?))
         }
+        Some("dag-stage") => {
+            let o = parse_opts(&rest[1..], &["backend-config", "graph-id", "node"], &[])?;
+            let cfg = htcondor::load_config(Path::new(o.req("backend-config")?))?;
+            let out = htcondor::HtCondorScheduler::new(cfg)
+                .dag_stage(o.req("graph-id")?, o.req("node")?)?;
+            println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            Ok(0)
+        }
         Some("pool-check") => {
             let o = parse_opts(&rest[1..], &["backend-config"], &[])?;
             let cfg = htcondor::load_config(Path::new(o.req("backend-config")?))?;
@@ -7692,6 +7700,7 @@ mod tests {
                 "capacity-ad",
                 "launcher",
                 "launch",
+                "dag-stage",
                 "pool-check"
             ][..]
         );
@@ -7769,7 +7778,7 @@ mod tests {
         }
         assert_eq!(
             command("htcondor").unwrap().protocol_subcommands,
-            &["wrapper", "capacity-ad", "launcher", "launch"][..]
+            &["wrapper", "capacity-ad", "launcher", "launch", "dag-stage"][..]
         );
         assert_eq!(
             command("mode").unwrap().subcommand_aliases,

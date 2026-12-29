@@ -504,15 +504,34 @@ fn maybe_refresh_cuda_probe(ctx: &Ctx, running: &[RunningJob]) {
     }
 }
 
+/// Effective generic OCI runner config for a worker: explicit `oci_runner` if
+/// set, otherwise `OciRunnerConfig::farm_default` when `farm_containers` is on
+/// (defaulting to true when `profiles` is empty).
+pub(crate) fn effective_oci_runner(cfg: &WorkerConfig) -> Option<shared::OciRunnerConfig> {
+    if let Some(oci) = cfg.oci_runner.as_ref() {
+        return Some(oci.clone());
+    }
+    if cfg.farm_containers.unwrap_or(cfg.profiles.is_empty()) {
+        return Some(shared::OciRunnerConfig::farm_default(
+            cfg.gpu_memory_bytes.unwrap_or(0) > 0,
+        ));
+    }
+    None
+}
+
 /// Synthesize a hardened rootless-Podman `Profile` for a job routed to the
 /// generic signed-OCI runner (`profile == "podman-oci"`).
-fn synthesize_oci_profile(cfg: &WorkerConfig, job: &Job) -> Result<Option<Profile>, String> {
+pub(crate) fn synthesize_oci_profile(
+    cfg: &WorkerConfig,
+    job: &Job,
+) -> Result<Option<Profile>, String> {
     if job.spec.profile != shared::GENERIC_OCI_PROFILE {
         return Ok(None);
     }
-    let Some(oci) = cfg.oci_runner.as_ref() else {
+    let Some(oci) = effective_oci_runner(cfg) else {
         return Err("podman-oci runner not configured on this worker".into());
     };
+    let oci = &oci;
     let placement = if job.spec.background() {
         "background"
     } else {

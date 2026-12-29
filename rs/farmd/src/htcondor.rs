@@ -103,7 +103,7 @@ const MANIFEST_CLAIMS_WORK_CAP: usize = 64;
 /// What `condor_status` is asked for. One list, so a field the
 /// parser reads can't quietly fall out of the fetch and read as
 /// absent on every node.
-const STATUS_ATTRS: &str = "Name,FarmNode,FarmPlacement,FarmSoakMemoryCapBytes,FarmGovernorSchema,FarmPreset,FarmBand,FarmBandSource,FarmBandCpuMillicores,FarmBandMemoryBytes,FarmBandMaxCpuMillicores,FarmBandMaxMemoryBytes,FarmBandObservedAt,FarmCpuPercent,FarmMemoryPercent,FarmForegroundCpuMilli,FarmForegroundMemoryMilli,FarmBackgroundMemoryMilli,FarmBaseCpuMillicores,FarmBaseMemoryBytes,FarmBackgroundConcurrency,FarmDeclaredCpuMillicores,FarmDeclaredMemoryBytes,FarmDeclaredBackgroundBytes,FarmDeclaredDiskBytes,FarmEnvelopeDiskBytes,FarmSlots,FarmMemoryShedding,FarmExternalCpuPercent,FarmDiskQuota,FarmProfiles,FarmReadyProfiles,FarmUnreadyProfiles,FarmReadyObserved,FarmLabels,FarmDataTier,FarmGoverned,FarmBudgetPercent,FarmBudgetReason,FarmGpuMemoryBytes,FarmFreeGpuMemoryBytes,FarmEnvelopeCpus,FarmEnvelopeMemoryMiB,FarmManifests,FarmManifestsObserved,FarmManifestsConfigDigest,FarmManifestsProfiles,FarmManifestsLabels,FarmManifestsDataTier,FarmManifestsGoverned,MyAddress,PartitionableSlot,SlotTypeId,FarmCapacityObserved,FarmVetoed,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom";
+const STATUS_ATTRS: &str = "Name,FarmNode,FarmPlacement,FarmSoakMemoryCapBytes,FarmGovernorSchema,FarmPreset,FarmBand,FarmBandSource,FarmBandCpuMillicores,FarmBandMemoryBytes,FarmBandMaxCpuMillicores,FarmBandMaxMemoryBytes,FarmBandObservedAt,FarmCpuPercent,FarmMemoryPercent,FarmForegroundCpuMilli,FarmForegroundMemoryMilli,FarmBackgroundMemoryMilli,FarmBaseCpuMillicores,FarmBaseMemoryBytes,FarmBackgroundConcurrency,FarmDeclaredCpuMillicores,FarmDeclaredMemoryBytes,FarmDeclaredBackgroundBytes,FarmDeclaredDiskBytes,FarmEnvelopeDiskBytes,FarmSlots,FarmMemoryShedding,FarmExternalCpuPercent,FarmDiskQuota,FarmProfiles,FarmReadyProfiles,FarmUnreadyProfiles,FarmReadyObserved,FarmOciAllowGpu,FarmOciPrefixes,FarmOciDigests,FarmLabels,FarmDataTier,FarmGoverned,FarmBudgetPercent,FarmBudgetReason,FarmGpuMemoryBytes,FarmFreeGpuMemoryBytes,FarmEnvelopeCpus,FarmEnvelopeMemoryMiB,FarmManifests,FarmManifestsObserved,FarmManifestsConfigDigest,FarmManifestsProfiles,FarmManifestsLabels,FarmManifestsDataTier,FarmManifestsGoverned,MyAddress,PartitionableSlot,SlotTypeId,FarmCapacityObserved,FarmVetoed,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom";
 
 pub(crate) fn manifest_fresh(observed: u64, now: u64) -> bool {
     observed <= now.saturating_add(MANIFEST_FUTURE_SECS)
@@ -1734,6 +1734,7 @@ impl HtCondorScheduler {
             if !reasons.is_empty() {
                 not_ready.push((node.clone(), reasons));
             }
+            let oci_runner = parse_oci_runner_ad(fg, &profiles);
             let rec = WorkerRecord {
                 id: node.clone(),
                 last_seen_ms: ad_u64(fg, &["LastHeardFrom"]).saturating_mul(1000).max(1),
@@ -1767,7 +1768,7 @@ impl HtCondorScheduler {
                     net_zone: None,
                     cas_peer_url: None,
                     cuda_probe_status: None,
-                    oci_runner: None,
+                    oci_runner,
                     cached_oci_digests: vec![],
                     self_report: None,
                     utilization: None,
@@ -1965,12 +1966,14 @@ impl HtCondorScheduler {
         // work and setup a doomed job would have displaced. Image
         // presence is liveness, not a boundary, and it can't move
         // work onto the wrong box.
-        reqs.push(format!(
-            "(FarmReadyProfiles is undefined || (member(\"{}\", split(FarmReadyProfiles ?: \"\", \",\")) && (time() - FarmReadyObserved) >= -{} && (time() - FarmReadyObserved) <= {}))",
-            s.profile,
-            crate::pool::READINESS_FUTURE_SECS,
-            crate::pool::READINESS_STALE_SECS
-        ));
+        if s.profile != shared::GENERIC_OCI_PROFILE {
+            reqs.push(format!(
+                "(FarmReadyProfiles is undefined || (member(\"{}\", split(FarmReadyProfiles ?: \"\", \",\")) && (time() - FarmReadyObserved) >= -{} && (time() - FarmReadyObserved) <= {}))",
+                s.profile,
+                crate::pool::READINESS_FUTURE_SECS,
+                crate::pool::READINESS_STALE_SECS
+            ));
+        }
         for l in &s.requirements {
             reqs.push(format!("member(\"{l}\", split(FarmLabels ?: \"\", \",\"))"));
         }
@@ -2039,12 +2042,19 @@ impl HtCondorScheduler {
             ),
             None => String::new(),
         };
+        let mut extra_inputs = String::new();
+        if input_bytes > 0 {
+            extra_inputs.push_str(",farmd-input.bundle");
+        }
+        for i in 0..job.resolved_artifact_inputs.len() {
+            extra_inputs.push_str(&format!(",farmd-art-{i}.bin"));
+        }
         format!(
             "universe = vanilla\n\
              executable = farmd-placeholder\n\
              should_transfer_files = YES\n\
              when_to_transfer_output = ON_EXIT_OR_EVICT\n\
-             transfer_input_files = farmd-job.json{}\n\
+             transfer_input_files = farmd-job.json{extra_inputs}\n\
              transfer_output_files = farmd-result.json,farmd-upload.bin,farmd-job.log\n\
              +FailureFiles = \"farmd-result.json,farmd-job.log\"\n\
              output = condor.out\nerror = condor.err\nlog = condor.log\n\
@@ -2063,11 +2073,6 @@ impl HtCondorScheduler {
              +FarmCpuMillicores = {}\n+FarmMemoryBytes = {}\n+FarmDiskBytes = {}\n\
              +FarmClassification = \"{}\"\n{}\
              queue 1\n",
-            if input_bytes > 0 {
-                ",farmd-input.bundle"
-            } else {
-                ""
-            },
             // Partitionable slots are whole CPUs; the container still
             // gets the exact fractional quota from the record.
             if s.background() {
@@ -2504,7 +2509,8 @@ pub(crate) fn startd_attrs_from(cfg: &worker::WorkerConfig, node: &str) -> Resul
 /// because the capacity cron repeats these beside its manifest
 /// claims and the parser compares spellings, not meanings.
 fn profile_tokens(cfg: &worker::WorkerConfig) -> String {
-    cfg.profiles
+    let mut tokens: Vec<String> = cfg
+        .profiles
         .iter()
         .flat_map(|(name, p)| {
             p.classes.iter().flat_map(move |c| {
@@ -2519,8 +2525,74 @@ fn profile_tokens(cfg: &worker::WorkerConfig) -> String {
                 v
             })
         })
-        .collect::<Vec<_>>()
-        .join(",")
+        .collect();
+    if let Some(oci) = worker::effective_oci_runner(cfg) {
+        let name = shared::GENERIC_OCI_PROFILE;
+        for c in &oci.classes {
+            for net in &oci.networks {
+                for pl in &oci.placements {
+                    tokens.push(profile_token(name, c, pl, net));
+                }
+                if oci.placements.iter().any(|x| x == "foreground") {
+                    tokens.push(format!("{name}:{c}:{net}"));
+                }
+            }
+        }
+    }
+    tokens.join(",")
+}
+
+/// Reconstruct [`OciRunnerAd`] from startd ClassAd attributes when the node
+/// advertises `podman-oci` profile tokens.
+fn parse_oci_runner_ad(fg: &Value, profiles: &[ProfileAd]) -> Option<OciRunnerAd> {
+    let oci_profiles: Vec<&ProfileAd> = profiles
+        .iter()
+        .filter(|p| p.name == shared::GENERIC_OCI_PROFILE)
+        .collect();
+    if oci_profiles.is_empty() {
+        return None;
+    }
+    let mut classes = std::collections::BTreeSet::new();
+    let mut placements = std::collections::BTreeSet::new();
+    let mut networks = std::collections::BTreeSet::new();
+    for p in oci_profiles {
+        for c in &p.classes {
+            classes.insert(c.clone());
+        }
+        for pl in &p.placements {
+            placements.insert(pl.clone());
+        }
+        networks.insert(p.network.clone());
+    }
+    let prefixes: Vec<String> = fg["FarmOciPrefixes"]
+        .as_str()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let digests: Vec<String> = fg["FarmOciDigests"]
+        .as_str()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|d| sha256_id(d))
+        .map(String::from)
+        .collect();
+    if prefixes.is_empty() && digests.is_empty() {
+        return None;
+    }
+    Some(OciRunnerAd {
+        runtime: shared::GENERIC_OCI_PROFILE.into(),
+        classes: classes.into_iter().collect(),
+        placements: placements.into_iter().collect(),
+        networks: networks.into_iter().collect(),
+        limits: "cgroup".into(),
+        allowed_image_prefixes: prefixes,
+        allowed_digests: digests,
+        allow_gpu: fg["FarmOciAllowGpu"].as_bool() == Some(true),
+    })
 }
 
 /// The installed-ad identity a manifest claim has to join: what
@@ -2559,10 +2631,20 @@ pub(crate) fn manifest_static(cfg: &worker::WorkerConfig) -> Option<ManifestStat
 /// rendering stays separate so governed template text can be tested
 /// while governed execution remains refused.
 pub(crate) fn node_attrs(cfg: &worker::WorkerConfig, node: &str, tier: &str) -> String {
+    let oci_extra = if let Some(oci) = worker::effective_oci_runner(cfg) {
+        format!(
+            "FarmOciAllowGpu = {}\nFarmOciPrefixes = \"{}\"\nFarmOciDigests = \"{}\"\n",
+            if oci.allow_gpu { "True" } else { "False" },
+            oci.allowed_image_prefixes.join(","),
+            oci.allowed_digests.join(","),
+        )
+    } else {
+        String::new()
+    };
     // Governed identity is static, never a cron attribute that can
     // vanish: a governed node whose fact doesn't resolve must read
     // not-ready, not as an ordinary ungoverned box.
-    format!("FarmNode = \"{node}\"\nFarmDataTier = \"{tier}\"\nFarmProfiles = \"{}\"\nFarmLabels = \"{}\"\nFarmGoverned = {}\nSTARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmGoverned FarmPlacement FarmCachedOciDigests FarmManifests FarmManifestsObserved FarmManifestsConfigDigest FarmManifestsProfiles FarmManifestsLabels FarmManifestsDataTier FarmManifestsGoverned\n",
+    format!("FarmNode = \"{node}\"\nFarmDataTier = \"{tier}\"\nFarmProfiles = \"{}\"\nFarmLabels = \"{}\"\nFarmGoverned = {}\n{oci_extra}STARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmGoverned FarmPlacement FarmOciAllowGpu FarmOciPrefixes FarmOciDigests FarmCachedOciDigests FarmManifests FarmManifestsObserved FarmManifestsConfigDigest FarmManifestsProfiles FarmManifestsLabels FarmManifestsDataTier FarmManifestsGoverned\n",
         profile_tokens(cfg), cfg.labels.join(","), if cfg.governor.is_some() { "True" } else { "False" })
 }
 
@@ -4775,8 +4857,32 @@ impl Scheduler for HtCondorScheduler {
 
         let dag_dir = self.cfg.state_dir.join("graphs").join(&graph_id);
         std::fs::create_dir_all(&dag_dir).map_err(|e| format!("graph dir: {e}"))?;
+        let mut pre_scripts: BTreeMap<String, String> = BTreeMap::new();
+        let needs_stage = manifest.nodes.iter().any(|n| !n.artifact_inputs.is_empty());
+        if needs_stage {
+            let stage_cfg = dag_dir.join("backend.json");
+            atomic_write(
+                &stage_cfg,
+                serde_json::to_string_pretty(&self.cfg).unwrap().as_bytes(),
+            )?;
+            let farmd_bin = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "farmd".into());
+            for node in &manifest.nodes {
+                if !node.artifact_inputs.is_empty() {
+                    pre_scripts.insert(
+                        node.node.clone(),
+                        format!(
+                            "{farmd_bin} htcondor dag-stage --backend-config {} --graph-id {graph_id} --node {}",
+                            stage_cfg.display(),
+                            node.node
+                        ),
+                    );
+                }
+            }
+        }
         let dag_file = dag_dir.join("graph.dag");
-        let dag_text = crate::dag::render_dagman(manifest, &submit_files)?;
+        let dag_text = crate::dag::render_dagman_with_pre(manifest, &submit_files, &pre_scripts)?;
         atomic_write(&dag_file, dag_text.as_bytes())?;
 
         let mut graph_rec = GraphRecord {
@@ -5257,6 +5363,153 @@ pub(crate) fn manifest_unavailable(transfer: &Transfer, why: &str) -> Option<(Gi
     )
 }
 
+impl HtCondorScheduler {
+    /// Resolve and stage CAS `artifact_inputs` for one DAGMan child node before
+    /// its job submits (`SCRIPT PRE`). Reconciles parent jobs first, verifies
+    /// every required artifact's SHA-256 against `cas/objects/<sha256>`, copies
+    /// the verified bytes into the child spool (`farmd-art-<i>.bin`), persists
+    /// `resolved_artifact_inputs`, and rewrites `farmd-job.json` + `job.sub`.
+    /// Fails closed (non-zero exit -> DAGMan blocks the child) if any required
+    /// parent output is missing or mismatched.
+    pub fn dag_stage(&self, graph_id: &str, node_name: &str) -> Result<Value, String> {
+        let graphs = self.graph_records()?;
+        let g = graphs
+            .into_iter()
+            .find(|g| g.id == graph_id && g.submitter == self.cfg.submitter)
+            .ok_or_else(|| format!("unknown-graph: {graph_id}"))?;
+        let link = g
+            .nodes
+            .iter()
+            .find(|n| n.node == node_name)
+            .ok_or_else(|| format!("unknown-graph-node: {graph_id}/{node_name}"))?;
+        if link.artifact_inputs.is_empty() {
+            return Ok(json!({"graph_id": graph_id, "node": node_name, "staged": 0}));
+        }
+        let parent_job_ids: BTreeMap<&str, &str> = g
+            .nodes
+            .iter()
+            .map(|n| (n.node.as_str(), n.job_id.as_str()))
+            .collect();
+        // Reconcile any non-terminal parent jobs so their outputs promote into CAS.
+        let snapshot = self.records()?;
+        let parent_set: std::collections::BTreeSet<&str> = link
+            .parents
+            .iter()
+            .filter_map(|p| parent_job_ids.get(p.as_str()).copied())
+            .collect();
+        let active_parents: Vec<&Record> = snapshot
+            .iter()
+            .filter(|r| parent_set.contains(r.job.id.as_str()) && !r.job.terminal())
+            .collect();
+        let fetched = if active_parents.is_empty() {
+            ScheddAds::default()
+        } else {
+            self.fetch_ads(&active_parents)?
+        };
+        let _lock = self.lock()?;
+        let mut records = self.records()?;
+        for rec in &mut records {
+            if parent_set.contains(rec.job.id.as_str()) && !rec.job.terminal() {
+                let _ = self.reconcile(rec, &fetched)?;
+            }
+        }
+        let by_id: BTreeMap<String, Job> = records
+            .iter()
+            .map(|r| (r.job.id.clone(), r.job.clone()))
+            .collect();
+        let mut resolved = Vec::with_capacity(link.artifact_inputs.len());
+        let spool = self.spool(&link.job_id);
+        std::fs::create_dir_all(&spool).map_err(|e| format!("dag-stage spool: {e}"))?;
+        for art in &link.artifact_inputs {
+            let (sha, bytes_len, from_job_id) = match (&art.from_node, &art.output) {
+                (Some(pnode), Some(out_name)) => {
+                    let pid = parent_job_ids
+                        .get(pnode.as_str())
+                        .ok_or_else(|| format!("missing-parent-node: {pnode}"))?;
+                    let pjob = by_id
+                        .get(*pid)
+                        .ok_or_else(|| format!("missing-parent-job: {pid}"))?;
+                    if pjob.state != "succeeded" {
+                        return Err(format!(
+                            "parent-not-succeeded: {pnode} ({pid}) is {}",
+                            pjob.state
+                        ));
+                    }
+                    let found = pjob.artifacts.iter().find(|a| a.path == *out_name);
+                    match found {
+                        Some(a) => {
+                            if let Some(pinned) = &art.sha256 {
+                                if pinned != &a.sha256 {
+                                    return Err(format!(
+                                        "artifact-digest-mismatch: {pnode}/{out_name} expected {pinned}, got {}",
+                                        a.sha256
+                                    ));
+                                }
+                            }
+                            (a.sha256.clone(), Some(a.bytes), Some((*pid).to_string()))
+                        }
+                        None if !art.required => continue,
+                        None => {
+                            return Err(format!(
+                                "missing-parent-artifact: {pnode} ({pid}) did not produce {out_name:?}"
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    let Some(pinned) = &art.sha256 else {
+                        if !art.required {
+                            continue;
+                        }
+                        return Err(format!(
+                            "missing-artifact-source: {} has neither from_node/output nor sha256",
+                            art.mount_as
+                        ));
+                    };
+                    (pinned.clone(), None, None)
+                }
+            };
+            let blob_key = crate::dag::opaque_blob_key(&sha)?;
+            let cas_path = self.cfg.state_dir.join("cas/objects").join(&sha);
+            let raw = std::fs::read(&cas_path)
+                .map_err(|e| format!("cas-object-missing: {sha} ({}): {e}", art.mount_as))?;
+            if sha256_hex(&raw) != sha {
+                return Err(format!(
+                    "cas-object-corrupt: {sha} hashed to {}",
+                    sha256_hex(&raw)
+                ));
+            }
+            let idx = resolved.len();
+            atomic_write(&spool.join(format!("farmd-art-{idx}.bin")), &raw)?;
+            resolved.push(ResolvedArtifactInput {
+                from_node: art.from_node.clone(),
+                from_job_id,
+                output: art.output.clone(),
+                mount_as: art.mount_as.clone(),
+                sha256: sha,
+                blob_key,
+                bytes: bytes_len.or(Some(raw.len() as u64)),
+                peer_worker_id: None,
+                peer_net_zone: None,
+                peer_url: None,
+                peer_token: None,
+                peer_token_expires_unix_secs: None,
+                presigned_url: art.presigned_url.clone(),
+            });
+        }
+        let mut child_rec = self.find(records, &link.job_id)?;
+        child_rec.job.resolved_artifact_inputs = resolved;
+        self.save(&child_rec)?;
+        let _ = self.write_spool(&child_rec, &[])?;
+        Ok(json!({
+            "graph_id": graph_id,
+            "node": node_name,
+            "job_id": link.job_id,
+            "staged": child_rec.job.resolved_artifact_inputs.len(),
+        }))
+    }
+}
+
 /// This box's own config, judged before anything is displaced. The
 /// launcher holds the same fresh config the wrapper will, so a tier,
 /// veto, profile, label, or executor refusal shouldn't wait until
@@ -5264,7 +5517,7 @@ pub(crate) fn manifest_unavailable(transfer: &Transfer, why: &str) -> Option<(Gi
 pub(crate) fn wrapper_admission<'a>(
     cfg: &'a worker::WorkerConfig,
     job: &Job,
-) -> Result<&'a worker::Profile, String> {
+) -> Result<std::borrow::Cow<'a, worker::Profile>, String> {
     if !tier_admits(&job.spec.classification, cfg.data_tier.as_deref())
         || job.spec.classification == "undecided"
     {
@@ -5287,13 +5540,20 @@ pub(crate) fn wrapper_admission<'a>(
     }
     // Ads are claims and config changes after matching: every term is
     // rechecked here, against this box's own config.
-    let profile = cfg.profiles.get(&job.spec.profile).ok_or_else(|| {
-        format!(
-            "profile-absent: {} is not configured here",
-            job.spec.profile
-        )
-    })?;
-    if !profile.executor.devices.is_empty() {
+    let is_generic_oci = job.spec.profile == shared::GENERIC_OCI_PROFILE;
+    let profile: std::borrow::Cow<'a, worker::Profile> = if is_generic_oci {
+        let p = worker::synthesize_oci_profile(cfg, job)?
+            .ok_or_else(|| "podman-oci runner not configured on this worker".to_string())?;
+        std::borrow::Cow::Owned(p)
+    } else {
+        std::borrow::Cow::Borrowed(cfg.profiles.get(&job.spec.profile).ok_or_else(|| {
+            format!(
+                "profile-absent: {} is not configured here",
+                job.spec.profile
+            )
+        })?)
+    };
+    if !is_generic_oci && !profile.executor.devices.is_empty() {
         return Err(format!(
             "device-scheduler-unproven: profile {} grants a device; cooperation is assumed, but no device grant is proven there",
             job.spec.profile
@@ -5764,18 +6024,52 @@ fn wrapper_run(
             generation: job_generation(scratch),
             exe: std::env::current_exe().unwrap_or_default(),
         });
-    let plan = executor::plan(
-        &profile.executor,
-        &profile.argv,
-        job,
-        &executor::AttemptDirs {
-            attempt: &attempt,
-            work: &work,
-            checkout: &checkout,
-        },
-        &profile.network,
-        None,
-        governed.as_ref(),
+    // Verify any CAS DAG artifacts transferred into the scratch and prepare RO
+    // bind mounts for `executor::plan_check_with_cas_mounts`.
+    let mut cas_mounts: Vec<(PathBuf, String)> =
+        Vec::with_capacity(job.resolved_artifact_inputs.len());
+    if !job.resolved_artifact_inputs.is_empty() {
+        let arts_dir = attempt.join("artifacts");
+        std::fs::create_dir_all(&arts_dir).map_err(|e| format!("artifacts dir: {e}"))?;
+        for (idx, art) in job.resolved_artifact_inputs.iter().enumerate() {
+            let src = scratch.join(format!("farmd-art-{idx}.bin"));
+            let bytes = std::fs::read(&src)
+                .map_err(|e| format!("artifact-missing: {} ({}): {e}", art.mount_as, art.sha256))?;
+            let got = sha256_hex(&bytes);
+            if got != art.sha256 {
+                return Err(format!(
+                    "artifact-hash-mismatch: {} expected {}, transferred {got}",
+                    art.mount_as, art.sha256
+                ));
+            }
+            let dst = arts_dir.join(format!("art-{idx}.bin"));
+            atomic_write(&dst, &bytes)?;
+            cas_mounts.push((dst, art.mount_as.clone()));
+        }
+    }
+    let plan = executor::plan_with(
+        executor::plan_preflight(
+            executor::plan_check_with_cas_mounts(
+                &profile.executor,
+                &profile.argv,
+                job,
+                &executor::AttemptDirs {
+                    attempt: &attempt,
+                    work: &work,
+                    checkout: &checkout,
+                },
+                &profile.network,
+                None,
+                governed.as_ref(),
+                &cas_mounts,
+            )
+            .inspect_err(|_| {
+                log_stop.store(true, Ordering::SeqCst);
+            })?,
+        )
+        .inspect_err(|_| {
+            log_stop.store(true, Ordering::SeqCst);
+        })?,
     )
     .inspect_err(|_| {
         log_stop.store(true, Ordering::SeqCst);
@@ -7050,6 +7344,171 @@ mod tests {
         job.spec.profile = "p".into();
         let plain = backend.submit_text(&job, 0, 1, 1, None, &[]);
         assert!(!plain.contains("FarmCachedOciDigests"), "{plain}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generic_oci_runner_advertises_admits_and_dag_stage_resolves_cas_artifacts() {
+        let dir = std::env::temp_dir().join(format!("farmd-condor-oci-dag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cas/objects")).unwrap();
+        std::fs::create_dir_all(dir.join("records")).unwrap();
+        std::fs::create_dir_all(dir.join("graphs")).unwrap();
+
+        // 1. Generic worker config (zero static profiles, farm_containers: true) advertises podman-oci.
+        let wpath = dir.join("worker.json");
+        std::fs::write(
+            &wpath,
+            json!({
+                "state_dir": dir.join("wstate"),
+                "data_tier": "internal",
+                "slots": 2,
+                "cpus": 4,
+                "memory_bytes": 8u64 << 30,
+                "disk_bytes": 10u64 << 30,
+                "gpu_memory_bytes": 16u64 << 30,
+                "farm_containers": true,
+                "profiles": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let wcfg = worker::load_config(&wpath).unwrap();
+        let attrs = node_attrs(&wcfg, "ep1", "internal");
+        assert!(attrs.contains("podman-oci:ci:foreground:none"), "{attrs}");
+        assert!(attrs.contains("FarmOciAllowGpu = True\n"), "{attrs}");
+        assert!(
+            attrs.contains("FarmOciPrefixes = \"localhost/farm-image\""),
+            "{attrs}"
+        );
+
+        let img_digest = "a".repeat(64);
+        let oci_job: Job = serde_json::from_value(json!({
+            "schema":"farmd/job/v1","id":"job-000020","sequence":20,"submitter":"alice","body_sha256":"0".repeat(64),
+            "state":"queued","submitted_ms":0,"updated_ms":0,"attempts":[],"cancel_requested":false,
+            "log_bytes":0,"log_truncated":false,"artifacts":[],"missing_outputs":[],"stale_rejections":[],
+            "result_reason":null,"exit_code":null,"progress":null,
+            "spec":{
+                "idempotency_key":"oci-1","label":"oci-1","class":"ci","profile":"podman-oci",
+                "oci_image": format!("localhost/farm-image@sha256:{img_digest}"),
+                "input":{"kind":"none"},
+                "resources":{"cpus":1,"memory_bytes":1073741824,"disk_bytes":1073741824},
+                "network":"none","classification":"internal-only","timeout_secs":60,"max_attempts":1
+            }
+        }))
+        .unwrap();
+        let admitted = wrapper_admission(&wcfg, &oci_job).expect("podman-oci must be admitted");
+        assert_eq!(admitted.executor.kind, "podman");
+        assert_eq!(
+            admitted.executor.image.as_deref(),
+            Some(format!("localhost/farm-image@sha256:{img_digest}").as_str())
+        );
+
+        // 2. dag_stage resolves parent CAS output, writes farmd-art-0.bin, and updates job.sub.
+        let backend = HtCondorScheduler::new(CondorConfig {
+            backend: "htcondor".into(),
+            state_dir: dir.clone(),
+            submitter: "alice".into(),
+            condor_config: dir.join("condor_config"),
+            condor_bin_dir: None,
+            schedd: None,
+            inventory: vec!["ep1".into()],
+            upload_quota_bytes: 1 << 20,
+            upload_quota_files: 64,
+            log_cap_bytes: 1 << 20,
+            command_timeout_secs: 15,
+            capacity_staleness_secs: Some(120),
+        });
+        let payload = b"compiled-engine-tarball";
+        let payload_sha = sha256_hex(payload);
+        atomic_write(&dir.join("cas/objects").join(&payload_sha), payload).unwrap();
+        let mut parent_job = oci_job.clone();
+        parent_job.id = "job-000001".into();
+        parent_job.sequence = 1;
+        parent_job.state = "succeeded".into();
+        parent_job.artifacts = vec![Artifact {
+            path: "bins.tar.zst".into(),
+            sha256: payload_sha.clone(),
+            bytes: payload.len() as u64,
+        }];
+        let mut child_job = oci_job.clone();
+        child_job.id = "job-000002".into();
+        child_job.sequence = 2;
+        child_job.state = "waiting".into();
+        for j in [parent_job, child_job] {
+            backend
+                .save(&Record {
+                    priority: None,
+                    job: j,
+                    cluster: None,
+                    proc_id: 0,
+                    submit_error: None,
+                    upload: None,
+                    cancel_tombstone: false,
+                    epoch: 0,
+                    epoch_generation_base: 0,
+                    resubmit: None,
+                    giveback_holds: vec![],
+                    expected_manifest_claim: None,
+                })
+                .unwrap();
+        }
+        backend
+            .save_graph(&GraphRecord {
+                schema: "farmd/graph-record/v1".into(),
+                id: "graph-000001".into(),
+                sequence: 1,
+                submitter: "alice".into(),
+                idempotency_key: "g1".into(),
+                body_sha256: "b".repeat(64),
+                submitted_ms: 0,
+                dag_cluster: None,
+                dag_file: dir
+                    .join("graphs/graph-000001/graph.dag")
+                    .display()
+                    .to_string(),
+                submit_error: None,
+                nodes: vec![
+                    crate::dag::GraphNodeLink {
+                        node: "build".into(),
+                        job_id: "job-000001".into(),
+                        parents: vec![],
+                        input_refs: vec![],
+                        artifact_inputs: vec![],
+                    },
+                    crate::dag::GraphNodeLink {
+                        node: "eval".into(),
+                        job_id: "job-000002".into(),
+                        parents: vec!["build".into()],
+                        input_refs: vec![],
+                        artifact_inputs: vec![crate::dag::ArtifactInput {
+                            from_node: Some("build".into()),
+                            output: Some("bins.tar.zst".into()),
+                            sha256: None,
+                            mount_as: "/inputs/bins.tar.zst".into(),
+                            required: true,
+                            presigned_url: None,
+                        }],
+                    },
+                ],
+            })
+            .unwrap();
+        let staged = backend.dag_stage("graph-000001", "eval").unwrap();
+        assert_eq!(staged["staged"], 1);
+        let spool = backend.spool("job-000002");
+        assert_eq!(
+            std::fs::read(spool.join("farmd-art-0.bin")).unwrap(),
+            payload
+        );
+        let sub = std::fs::read_to_string(spool.join("job.sub")).unwrap();
+        assert!(
+            sub.contains("transfer_input_files = farmd-job.json,farmd-art-0.bin\n"),
+            "{sub}"
+        );
+        assert!(
+            !sub.contains("FarmReadyProfiles"),
+            "podman-oci jobs must not require static FarmReadyProfiles:\n{sub}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
