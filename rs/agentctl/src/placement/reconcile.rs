@@ -251,8 +251,10 @@ fn judge_listing(operations: &[ExportStatusReport], declared: &[DeclaredOutput])
         }
         best.map(|(index, _)| index)
     });
-    // One object per output: operations run in journal order, so the latest one that holds an
-    // output off the node is the one named, and two partial windows never list it twice.
+    // Every off-node entry, keyed by (output id, hash, destination): operations run in journal
+    // order, so the latest operation that holds the same object is the one that names it, two
+    // partial windows never list one object twice, and an output held as two different objects
+    // (a changed bundle, another destination) is listed as both.
     let mut objects: Vec<ReconObject> = Vec::new();
     for op in operations {
         for entry in &op.exported {
@@ -267,7 +269,11 @@ fn judge_listing(operations: &[ExportStatusReport], declared: &[DeclaredOutput])
                 operation_id: op.operation_id.clone(),
                 confirmed: true,
             };
-            match objects.iter_mut().find(|o| o.output_id == entry.output_id) {
+            match objects.iter_mut().find(|o| {
+                o.output_id == entry.output_id
+                    && o.sha256 == entry.sha256
+                    && o.destination == entry.destination
+            }) {
                 Some(held) => *held = object,
                 None => objects.push(object),
             }

@@ -887,20 +887,26 @@ fn the_read_uses_the_recorded_destination_and_prefix_not_the_current_configurati
 // ---------- one object per output, a settled ask that does not vanish, a state that is kept ----------
 
 #[test]
-fn two_partial_windows_list_an_output_once_and_the_later_window_names_it() {
+fn two_windows_name_one_object_once_and_an_output_held_as_two_objects_twice() {
     let first = op(
         "export:inc-1:1",
         ReceiptStatus::Partial,
-        vec![entry("handoff", "aa", manifold("m/handoff-1"))],
-        vec![refused("rescue", "rescue-missing")],
+        vec![
+            entry("handoff", "aa", manifold("m/handoff-1")),
+            entry("rescue", "dd", manifold("m/rescue")),
+        ],
+        vec![refused("evidence", "quota-exceeded")],
         None,
     );
     let second = op(
         "export:inc-1:2",
         ReceiptStatus::Partial,
         vec![
+            // The same output, a different object (a changed file, another destination).
             entry("handoff", "bb", manifold("m/handoff-2")),
             entry("evidence", "cc", manifold("m/evidence")),
+            // The very same object again: named by the later window, listed once.
+            entry("rescue", "dd", manifold("m/rescue")),
         ],
         vec![refused("rescue", "rescue-missing")],
         None,
@@ -921,10 +927,12 @@ fn two_partial_windows_list_an_output_once_and_the_later_window_names_it() {
     assert_eq!(
         ids,
         vec![
+            ("handoff", "aa", "export:inc-1:1"),
+            ("rescue", "dd", "export:inc-1:2"),
             ("handoff", "bb", "export:inc-1:2"),
-            ("evidence", "cc", "export:inc-1:2")
+            ("evidence", "cc", "export:inc-1:2"),
         ],
-        "each output once, from the latest window that held it"
+        "every object once (keyed by output, hash and destination), the later window naming a repeat"
     );
 }
 
