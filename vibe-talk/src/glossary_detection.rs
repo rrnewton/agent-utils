@@ -28,6 +28,15 @@
 //! meaning at all, so the eligible set — replayed terms the glossary
 //! already defines in that channel — is the denominator that matters,
 //! never the whole log.
+//!
+//! A proposal always belongs to the channel whose presses produced the
+//! evidence, even where the standing gloss is a legacy unchannelled
+//! one. One channel's usage doesn't redefine a term for every other
+//! channel, and acceptance says exactly that much: it files a scoped
+//! meaning that takes the term whole there, while the rest keep
+//! reading the legacy gloss. The scorer counts in the same units, one
+//! judgement per channel and term, so a proposal can't be a false
+//! positive in a channel that never pressed anything.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -342,7 +351,13 @@ pub fn detect(
             id: String::new(),
             term: term.term.clone(),
             norm: norm.clone(),
-            channel: term.channel.clone(),
+            // The evidence's channel, never the standing gloss's
+            // scope: a legacy term judged in two channels is two
+            // judgements, and accepting one redefines that channel
+            // alone. `supersedes` still names the legacy meaning it
+            // was judged against, which the decision checks in the
+            // same channel view.
+            channel: Some(channel.clone()),
             definition,
             site,
             author: "detection".to_owned(),
@@ -350,6 +365,7 @@ pub fn detect(
             effective_ms,
             effective_date: None,
             start_known,
+            verified_on: None,
             supersedes: Some(standing.event.id.clone()),
             dependencies: Vec::new(),
             case_sensitive: standing.event.case_sensitive,
@@ -366,41 +382,67 @@ pub fn detect(
 /// Measure one detection against a person's labels. Labels for terms
 /// detection couldn't judge are ignored rather than counted, and an
 /// unlabelled proposal joins no rate.
+///
+/// Everything counts per channel and term, and the unlabelled count
+/// comes from the proposals themselves rather than from subtracting
+/// rates off a total. A legacy-scoped proposal used to match every
+/// channel here, so one proposal judged in two channels made that
+/// subtraction go negative — a panic in a debug build and an enormous
+/// unlabelled count in a release one, from the tool standing between
+/// detection and anybody turning it on. Such a proposal now matches
+/// no channel's label and counts once, unlabelled, which is what it
+/// is; detection doesn't make one any more either.
 #[must_use]
 pub fn evaluate(detection: &Detection, labels: &[Label]) -> DetectionScore {
-    let label_of = |channel: &str, term: &str| {
+    let label_of = |channel: &str, norm: &str| {
         labels
             .iter()
-            .find(|label| label.channel == channel && normalize(&label.term) == normalize(term))
+            .find(|label| label.channel == channel && normalize(&label.term) == norm)
             .map(|label| label.redefinition)
     };
+    // One judgement per channel and term, however the detection was
+    // assembled.
+    let mut eligible: Vec<(String, String)> = Vec::new();
+    for held in &detection.eligible {
+        let key = (held.channel.clone(), normalize(&held.term));
+        if !eligible.contains(&key) {
+            eligible.push(key);
+        }
+    }
+    let proposed = |channel: &str, norm: &str| {
+        detection
+            .proposals
+            .iter()
+            .any(|proposal| proposal.channel.as_deref() == Some(channel) && proposal.norm == norm)
+    };
     let mut score = DetectionScore {
-        eligible: detection.eligible.len(),
+        eligible: eligible.len(),
         proposals: detection.proposals.len(),
         ..DetectionScore::default()
     };
-    for eligible in &detection.eligible {
-        let Some(real) = label_of(&eligible.channel, &eligible.term) else {
+    let mut labelled: Vec<&(String, String)> = Vec::new();
+    for key in &eligible {
+        let Some(real) = label_of(&key.0, &key.1) else {
             continue;
         };
+        labelled.push(key);
         score.labelled += 1;
-        let proposed = detection.proposals.iter().any(|proposal| {
-            // A legacy meaning's proposal keeps the legacy scope, so
-            // it supersedes the meaning it was judged against.
-            proposal
-                .channel
-                .as_deref()
-                .is_none_or(|channel| channel == eligible.channel)
-                && proposal.norm == normalize(&eligible.term)
-        });
-        match (proposed, real) {
+        match (proposed(&key.0, &key.1), real) {
             (true, true) => score.true_positives += 1,
             (true, false) => score.false_positives += 1,
             (false, true) => score.false_negatives += 1,
             (false, false) => {}
         }
     }
-    score.unlabelled_proposals = score.proposals - score.true_positives - score.false_positives;
+    score.unlabelled_proposals = detection
+        .proposals
+        .iter()
+        .filter(|proposal| {
+            !labelled.iter().any(|(channel, norm)| {
+                proposal.channel.as_deref() == Some(channel.as_str()) && &proposal.norm == norm
+            })
+        })
+        .count();
     let labelled_proposals = score.true_positives + score.false_positives;
     score.precision =
         (labelled_proposals > 0).then(|| score.true_positives as f64 / labelled_proposals as f64);
@@ -435,6 +477,7 @@ mod tests {
             channel: Some("c1".to_owned()),
             dependencies: Vec::new(),
             defined_on: None,
+            verified_on: None,
         };
         append_definition(
             &path,
@@ -665,5 +708,112 @@ mod tests {
         assert_eq!(score.unlabelled_proposals, 1);
         assert_eq!(score.precision, Some(1.0));
         assert_eq!(score.recall, Some(0.5));
+    }
+    #[test]
+    fn a_legacy_term_judged_in_two_channels_counts_once_in_each() {
+        // The scorer used to treat a legacy-scoped proposal as matching
+        // every channel, so one proposal became a false positive twice
+        // and the unlabelled count went negative. Detection also let
+        // one channel's presses propose a redefinition every channel
+        // would read.
+        let (dir, _) = store();
+        let legacy = DynamicEntry {
+            v: 1,
+            term: "harbor".to_owned(),
+            norm: normalize("harbor"),
+            definition: "the queue a lane waits in".to_owned(),
+            source: Some(GlossarySource::Message {
+                channel: "c1".to_owned(),
+                message: "5".to_owned(),
+                href: "?m=5".to_owned(),
+                label: "message 5".to_owned(),
+            }),
+            model: "coding-agent".to_owned(),
+            created: "2026-01-01T00:00:00Z".to_owned(),
+            deleted: false,
+            case_sensitive: false,
+            channel: None,
+            dependencies: Vec::new(),
+            defined_on: None,
+            verified_on: None,
+        };
+        append_definition(
+            &glossary_path(dir.path()),
+            &legacy,
+            Some(ms("2026-01-01T00:00:00Z")),
+            None,
+        )
+        .unwrap();
+        let history = load_history(dir.path());
+        let mut later = lookup("harbor", "found", Some("the crew that staffs the queue"));
+        later.source = Some(message_source("30", "2026-02-20T00:00:00Z"));
+        // Judged in c2 too, where nothing disagreed.
+        let mut quiet = lookup("harbor", "learned_hit", Some("the queue a lane waits in"));
+        quiet.channel = "c2".to_owned();
+        let labels = vec![
+            Label {
+                channel: "c1".to_owned(),
+                term: "harbor".to_owned(),
+                redefinition: false,
+            },
+            Label {
+                channel: "c2".to_owned(),
+                term: "harbor".to_owned(),
+                redefinition: false,
+            },
+        ];
+        let detection = detect(
+            &history,
+            &[later.clone(), quiet],
+            "2026-03-02T00:00:00Z",
+            &BTreeSet::new(),
+        );
+        assert_eq!(detection.eligible.len(), 2);
+        assert_eq!(detection.proposals.len(), 1);
+        assert_eq!(
+            detection.proposals[0].channel.as_deref(),
+            Some("c1"),
+            "the evidence's channel, not the legacy scope"
+        );
+        let score = evaluate(&detection, &labels);
+        assert_eq!(
+            (score.false_positives, score.unlabelled_proposals),
+            (1, 0),
+            "{score:?}"
+        );
+        assert_eq!(score.precision, Some(0.0));
+
+        // Evidence in both channels is two judgements, each with its
+        // own proposal to decide.
+        let mut elsewhere = later;
+        elsewhere.channel = "c2".to_owned();
+        elsewhere.source = Some(LoggedSource {
+            channel: "c2".to_owned(),
+            ..message_source("31", "2026-02-21T00:00:00Z")
+        });
+        let mut first = lookup("harbor", "found", Some("the crew that staffs the queue"));
+        first.source = Some(message_source("30", "2026-02-20T00:00:00Z"));
+        let detection = detect(
+            &history,
+            &[first, elsewhere],
+            "2026-03-02T00:00:00Z",
+            &BTreeSet::new(),
+        );
+        assert_eq!(detection.proposals.len(), 2);
+        assert_ne!(detection.proposals[0].id, detection.proposals[1].id);
+        let score = evaluate(&detection, &labels);
+        assert_eq!((score.false_positives, score.unlabelled_proposals), (2, 0));
+
+        // A legacy-scoped proposal an older detection left in a report
+        // matches no channel's label and still can't underflow.
+        let mut old = detection.clone();
+        old.proposals.truncate(1);
+        old.proposals[0].channel = None;
+        let score = evaluate(&old, &labels);
+        assert_eq!(
+            (score.false_positives, score.unlabelled_proposals),
+            (0, 1),
+            "{score:?}"
+        );
     }
 }

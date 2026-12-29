@@ -1211,6 +1211,7 @@ mod tests {
                 channel: Some("c1".to_owned()),
                 dependencies: Vec::new(),
                 defined_on: None,
+                verified_on: None,
             },
             instant_ms("2026-01-10T00:00:00Z"),
             None,

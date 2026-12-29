@@ -1342,7 +1342,8 @@ async fn the_recorded_answers_close_the_loop_on_the_next_daily_pass() {
         })
     );
     assert_eq!(moonbase.dependencies, ["gate"]);
-    assert_eq!(moonbase.defined_on.as_deref(), Some("2026-09-21"));
+    assert_eq!(moonbase.defined_on, None);
+    assert_eq!(moonbase.verified_on.as_deref(), Some("2026-09-21"));
 
     // Gate lease rests on the code checks, not on the script's say-so:
     // `explicit_definition` read the reply the client converted, with

@@ -2443,6 +2443,10 @@ pub struct GlossaryMeaningView {
     pub until_ms: Option<i64>,
     /// The next meaning's named date, where its interval starts there.
     pub until_date: Option<String>,
+    /// Whether `until_ms` is the next meaning's definition date rather
+    /// than the instant a clamped replacement was recorded, so the
+    /// page doesn't call a recording a redefinition.
+    pub until_known: bool,
     /// Terms this meaning's own text depends on.
     pub dependencies: Vec<String>,
     /// Observed uses inside this interval. Endpoints per Daily run,

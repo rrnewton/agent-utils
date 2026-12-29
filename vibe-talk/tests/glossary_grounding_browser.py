@@ -148,7 +148,7 @@ class Server:
                   now - 3 * DAY, dependencies=SWEEPS),
             event("splice", "the assembly output", now - 3 * DAY, moved=True),
         ]
-        (glossary / "dynamic-glossary.jsonl").write_text(
+        (glossary / "definition-events.jsonl").write_text(
             "".join(json.dumps(held) + "\n" for held in events))
         (work / "vibe-talk.toml").write_text(
             f'[server]\nbind = "127.0.0.1:{port}"\n'

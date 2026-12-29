@@ -28559,7 +28559,7 @@ return errors === 0;
 }
 validate236.evaluated = {"props":{"at_ms":true,"source":true},"dynamicProps":false,"dynamicItems":false};
 
-const schema258 = {"properties":{"definition":{"type":"string"},"dependencies":{"items":{"type":"string"},"type":"array"},"from_date":{"type":["string","null"]},"from_ms":{"format":"int64","type":["integer","null"]},"origin":{"type":"string"},"source":{"anyOf":[{"$ref":"#/$defs/GlossarySourceView"},{"type":"null"}]},"start_known":{"type":"boolean"},"until_date":{"type":["string","null"]},"until_ms":{"format":"int64","type":["integer","null"]},"uses":{"format":"uint","minimum":0,"type":"integer"}},"required":["definition","source","origin","from_ms","from_date","start_known","until_ms","until_date","dependencies","uses"],"type":"object"};
+const schema258 = {"properties":{"definition":{"type":"string"},"dependencies":{"items":{"type":"string"},"type":"array"},"from_date":{"type":["string","null"]},"from_ms":{"format":"int64","type":["integer","null"]},"origin":{"type":"string"},"source":{"anyOf":[{"$ref":"#/$defs/GlossarySourceView"},{"type":"null"}]},"start_known":{"type":"boolean"},"until_date":{"type":["string","null"]},"until_known":{"type":"boolean"},"until_ms":{"format":"int64","type":["integer","null"]},"uses":{"format":"uint","minimum":0,"type":"integer"}},"required":["definition","source","origin","from_ms","from_date","start_known","until_ms","until_date","until_known","dependencies","uses"],"type":"object"};
 
 function validate240(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -28574,7 +28574,7 @@ evaluated0.items = undefined;
 if(errors === 0){
 if(data && typeof data == "object" && !Array.isArray(data)){
 let missing0;
-if(((((((((((data.definition === undefined) && (missing0 = "definition")) || ((data.source === undefined) && (missing0 = "source"))) || ((data.origin === undefined) && (missing0 = "origin"))) || ((data.from_ms === undefined) && (missing0 = "from_ms"))) || ((data.from_date === undefined) && (missing0 = "from_date"))) || ((data.start_known === undefined) && (missing0 = "start_known"))) || ((data.until_ms === undefined) && (missing0 = "until_ms"))) || ((data.until_date === undefined) && (missing0 = "until_date"))) || ((data.dependencies === undefined) && (missing0 = "dependencies"))) || ((data.uses === undefined) && (missing0 = "uses"))){
+if((((((((((((data.definition === undefined) && (missing0 = "definition")) || ((data.source === undefined) && (missing0 = "source"))) || ((data.origin === undefined) && (missing0 = "origin"))) || ((data.from_ms === undefined) && (missing0 = "from_ms"))) || ((data.from_date === undefined) && (missing0 = "from_date"))) || ((data.start_known === undefined) && (missing0 = "start_known"))) || ((data.until_ms === undefined) && (missing0 = "until_ms"))) || ((data.until_date === undefined) && (missing0 = "until_date"))) || ((data.until_known === undefined) && (missing0 = "until_known"))) || ((data.dependencies === undefined) && (missing0 = "dependencies"))) || ((data.uses === undefined) && (missing0 = "uses"))){
 validate240.errors = [{instancePath,schemaPath:"#/required",keyword:"required",params:{missingProperty: missing0},message:"must have required property '"+missing0+"'"}];
 return false;
 }
@@ -28823,11 +28823,10 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.until_ms !== undefined){
-let data12 = data.until_ms;
+if(data.until_known !== undefined){
 const _errs30 = errors;
-if((!(((typeof data12 == "number") && (!(data12 % 1) && !isNaN(data12))) && (isFinite(data12)))) && (data12 !== null)){
-validate240.errors = [{instancePath:instancePath+"/until_ms",schemaPath:"#/properties/until_ms/type",keyword:"type",params:{type: schema258.properties.until_ms.type},message:"must be integer,null"}];
+if(typeof data.until_known !== "boolean"){
+validate240.errors = [{instancePath:instancePath+"/until_known",schemaPath:"#/properties/until_known/type",keyword:"type",params:{type: "boolean"},message:"must be boolean"}];
 return false;
 }
 var valid0 = _errs30 === errors;
@@ -28836,25 +28835,39 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.uses !== undefined){
-let data13 = data.uses;
+if(data.until_ms !== undefined){
+let data13 = data.until_ms;
 const _errs32 = errors;
-if(!(((typeof data13 == "number") && (!(data13 % 1) && !isNaN(data13))) && (isFinite(data13)))){
-validate240.errors = [{instancePath:instancePath+"/uses",schemaPath:"#/properties/uses/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
+if((!(((typeof data13 == "number") && (!(data13 % 1) && !isNaN(data13))) && (isFinite(data13)))) && (data13 !== null)){
+validate240.errors = [{instancePath:instancePath+"/until_ms",schemaPath:"#/properties/until_ms/type",keyword:"type",params:{type: schema258.properties.until_ms.type},message:"must be integer,null"}];
 return false;
-}
-if(errors === _errs32){
-if((typeof data13 == "number") && (isFinite(data13))){
-if(data13 < 0 || isNaN(data13)){
-validate240.errors = [{instancePath:instancePath+"/uses",schemaPath:"#/properties/uses/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
-return false;
-}
-}
 }
 var valid0 = _errs32 === errors;
 }
 else {
 var valid0 = true;
+}
+if(valid0){
+if(data.uses !== undefined){
+let data14 = data.uses;
+const _errs34 = errors;
+if(!(((typeof data14 == "number") && (!(data14 % 1) && !isNaN(data14))) && (isFinite(data14)))){
+validate240.errors = [{instancePath:instancePath+"/uses",schemaPath:"#/properties/uses/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
+return false;
+}
+if(errors === _errs34){
+if((typeof data14 == "number") && (isFinite(data14))){
+if(data14 < 0 || isNaN(data14)){
+validate240.errors = [{instancePath:instancePath+"/uses",schemaPath:"#/properties/uses/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
+return false;
+}
+}
+}
+var valid0 = _errs34 === errors;
+}
+else {
+var valid0 = true;
+}
 }
 }
 }
@@ -28875,7 +28888,7 @@ return false;
 validate240.errors = vErrors;
 return errors === 0;
 }
-validate240.evaluated = {"props":{"definition":true,"dependencies":true,"from_date":true,"from_ms":true,"origin":true,"source":true,"start_known":true,"until_date":true,"until_ms":true,"uses":true},"dynamicProps":false,"dynamicItems":false};
+validate240.evaluated = {"props":{"definition":true,"dependencies":true,"from_date":true,"from_ms":true,"origin":true,"source":true,"start_known":true,"until_date":true,"until_known":true,"until_ms":true,"uses":true},"dynamicProps":false,"dynamicItems":false};
 
 const schema260 = {"properties":{"definition":{"type":["string","null"]},"requires_person":{"type":"boolean"},"signals":{"items":{"type":"string"},"type":"array"},"source":{"anyOf":[{"$ref":"#/$defs/GlossarySourceView"},{"type":"null"}]}},"required":["definition","source","signals","requires_person"],"type":"object"};
 

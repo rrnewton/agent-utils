@@ -17,6 +17,12 @@ again.
 
 ## [Unreleased]
 
+## [0.61.3] - 2026-12-29
+
+### Fixed
+
+- The definition-request prompt asks for two dates by name instead of one that could mean either (#3456 dated-glossary-definitions). It used to ask when the definition was established or last verified, and vibe-talk read the answer as a known start, so an agent that honestly wrote today made old messages look as though nobody had defined the term before today. The fence shape now carries `verified_on`, and the prompt adds `established_on` only where the evidence shows when the meaning itself began, with the reason said out loud. An answer to the earlier prompt still files on the other side, where its one date counts as a verification; neither crate depends on the other, so an older bridge beside a newer vibe-talk and the reverse both stay honest.
+
 ## [0.61.2] - 2026-12-29
 
 ### Fixed

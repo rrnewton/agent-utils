@@ -830,8 +830,8 @@ async fn a_probe_needs_the_switch_skips_learned_entries_and_never_saves() {
     );
     assert_eq!(body["saved"], json!(false), "a probe never saves: {body}");
     assert_eq!(summarizer.prompt_calls().len(), 2);
-    let rows = std::fs::read_to_string(vibe_talk::glossary_dynamic::glossary_path(dir.path()))
-        .expect("learned file");
+    let rows = std::fs::read_to_string(vibe_talk::glossary_history::events_path(dir.path()))
+        .expect("events file");
     assert_eq!(
         rows.lines().count(),
         1,
@@ -1155,6 +1155,7 @@ fn learned_row(
         channel: channel.map(str::to_owned),
         dependencies: Vec::new(),
         defined_on: None,
+        verified_on: None,
     }
 }
 
@@ -1587,7 +1588,7 @@ async fn a_moved_source_doesnt_enter_the_discuss_warmup() {
 /// by the reviewed gloss rather than the learned one under it.
 #[tokio::test]
 async fn dated_meanings_and_reviewed_proposals_reach_the_page() {
-    use vibe_talk::glossary_dynamic::{glossary_path, GlossarySource};
+    use vibe_talk::glossary_dynamic::{glossary_path, row_line, GlossarySource};
     use vibe_talk::glossary_history::{
         append_definition, append_event, instant_ms, record_uses, HistoryEvent, ProposalEvent,
         TermUse,
@@ -1633,17 +1634,15 @@ async fn dated_meanings_and_reviewed_proposals_reach_the_page() {
         Some(first_event.id),
     )
     .expect("redefinition");
-    // A learned gloss under the reviewed term, plus the agent's
-    // different answer as a proposal a person decides.
-    let mut learned_gate = learned_row("gate", "the old runner queue", Some(WRITE_CHANNEL));
+    // A legacy learned gloss under the reviewed term, in the file an
+    // older build wrote rows to, plus the agent's different answer as
+    // a scoped proposal a person decides. That shape used to reach
+    // this route as two histories for one norm, and the route removed
+    // only the first, so the page linked the legacy gloss beside the
+    // reviewed one; a scoped learned meaning wouldn't have shown it.
+    let mut learned_gate = learned_row("gate", "the old runner queue", None);
     learned_gate.created = "2026-01-01T00:00:00Z".to_owned();
-    append_definition(
-        &path,
-        &learned_gate,
-        instant_ms("2026-01-01T12:00:00Z"),
-        None,
-    )
-    .expect("learned gate");
+    std::fs::write(&path, format!("{}\n", row_line(&learned_gate))).expect("legacy gate");
     let mut answer = learned_row(
         "gate",
         "the queue in front of the runner",
@@ -1735,6 +1734,7 @@ async fn dated_meanings_and_reviewed_proposals_reach_the_page() {
     assert_eq!(moonbase["meanings"][0]["until_date"], json!("2026-03-15"));
     assert_eq!(moonbase["meanings"][1]["from_date"], json!("2026-03-15"));
     assert_eq!(moonbase["meanings"][1]["start_known"], json!(true));
+    assert_eq!(moonbase["meanings"][0]["until_known"], json!(true));
     assert_eq!(
         moonbase["first_seen"]["at_ms"],
         json!(instant_ms("2026-01-05T12:00:00Z").unwrap())

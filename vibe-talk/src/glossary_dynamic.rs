@@ -23,7 +23,9 @@ use serde::{Deserialize, Serialize};
 
 /// Subdirectory under the state directory holding the dynamic glossary.
 pub const GLOSSARY_SUBDIR: &str = "glossary";
-/// Live file name inside [`GLOSSARY_SUBDIR`].
+/// The legacy row file inside [`GLOSSARY_SUBDIR`]. This build only
+/// reads it; events go in [`crate::glossary_history::EVENTS_FILE`],
+/// whose name a row-only build doesn't know.
 pub const GLOSSARY_FILE: &str = "dynamic-glossary.jsonl";
 /// The backup older rotation left beside the live file. Load still reads
 /// it, before the live file, and nothing removes it: a backup that
@@ -150,11 +152,21 @@ pub struct DynamicEntry {
     /// yet has to keep the term dangling rather than vanish.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<String>,
-    /// The date the definition was established or last verified,
-    /// `YYYY-MM-DD`, where the answer said one. `#3456` makes it the
-    /// definition event's known start.
+    /// The date the meaning was established, `YYYY-MM-DD`, where the
+    /// answer's evidence showed when it began. `#3456` makes it the
+    /// definition event's known start, unless it's after the recording
+    /// (a typo, not a start) or a definition site already proves the
+    /// meaning stood earlier. A row an older build wrote doesn't get
+    /// this reading on migration: its prompt let one date mean
+    /// established or last verified, so the store can only keep it as
+    /// [`Self::verified_on`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defined_on: Option<String>,
+    /// The date the answer last checked the meaning, `YYYY-MM-DD`,
+    /// where it said one. Verification bounds a start from above and
+    /// never names one, so no interval begins here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_on: Option<String>,
 }
 
 /// Normalize a term to its identity: trimmed, whitespace-collapsed, case-folded.
@@ -172,7 +184,9 @@ pub fn glossary_dir(state_dir: &Path) -> PathBuf {
     state_dir.join(GLOSSARY_SUBDIR)
 }
 
-/// Live dynamic-glossary path for a state directory.
+/// Legacy dynamic-glossary path for a state directory. It also names
+/// the store for the history functions, which derive the events file
+/// beside it.
 #[must_use]
 pub fn glossary_path(state_dir: &Path) -> PathBuf {
     glossary_dir(state_dir).join(GLOSSARY_FILE)
@@ -185,9 +199,11 @@ pub fn state_dir_of(storage_path: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Parse every legacy row in `text`, skipping lines that do not parse
-/// and the `v: 2` events an event-sourced store interleaves with them.
+/// and any `v: 2` event an intermediate build interleaved with them.
 /// A definition event carries enough row fields to parse as one, so the
-/// tag decides rather than the shape.
+/// tag decides rather than the shape. An older build has no tag check,
+/// which is why this build never writes events into this file:
+/// [`crate::glossary_history::EVENTS_FILE`] is theirs alone.
 #[must_use]
 pub fn parse_rows(text: &str) -> Vec<DynamicEntry> {
     text.lines()
@@ -229,7 +245,9 @@ pub fn row_line(row: &DynamicEntry) -> String {
 }
 
 /// Append one filed row as a definition event, or a tombstone row as
-/// a retraction. `max_bytes` is the old compaction cap and does
+/// a retraction. `path` names the legacy file beside the events file
+/// the event really lands in, so a rollback to a build that only knows
+/// rows can't misread or compact it. `max_bytes` is the old compaction cap and does
 /// nothing: rotation and compaction both deleted definition history,
 /// which is the defect `#3456` exists to close, so no size rewrites
 /// the store now. A caller that knows when the definition site itself
@@ -285,6 +303,7 @@ mod tests {
             channel: None,
             dependencies: Vec::new(),
             defined_on: None,
+            verified_on: None,
         }
     }
 

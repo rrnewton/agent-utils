@@ -3381,6 +3381,7 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
             channel: Some(channel_id.to_owned()),
             dependencies: Vec::new(),
             defined_on: None,
+            verified_on: None,
         };
         if let Some(state_dir) = dyn_gloss::state_dir_of(state.config.storage.path.as_deref()) {
             let path = dyn_gloss::glossary_path(&state_dir);
@@ -3853,6 +3854,7 @@ pub async fn extract_reply(
         channel: Some(channel_id.to_owned()),
         dependencies: Vec::new(),
         defined_on: None,
+        verified_on: None,
     };
     let dir = crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref());
     if let Some(entry) = held
@@ -4883,6 +4885,7 @@ mod tests {
                 channel: Some("c1".into()),
                 dependencies: Vec::new(),
                 defined_on: None,
+                verified_on: None,
             },
             source_still_links: true,
         };

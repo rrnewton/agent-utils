@@ -8,23 +8,37 @@
 //! size cap deleted the rest outright — so an old message read today
 //! got today's meaning with nothing to say it had ever differed.
 //!
-//! Events live in the same file the rows lived in
-//! ([`crate::glossary_dynamic::GLOSSARY_FILE`]), tagged `v: 2` with an
-//! `event` kind, while the backup older rotation left is still read
-//! first. Nothing compacts, rotates or rewrites either file, so no size
-//! can delete history; the price is a file that grows with definitions,
-//! which are one line apiece and learned a few a day. A rollback to an
-//! older build therefore reads the legacy rows it left and misses every
-//! event written since, which the changelog says out loud.
+//! Events live in their own file ([`EVENTS_FILE`]), beside the file the
+//! rows lived in ([`crate::glossary_dynamic::GLOSSARY_FILE`]) and tagged
+//! `v: 2` with an `event` kind, while the backup older rotation left is
+//! still read first. The separation is what makes a rollback safe. An
+//! older build runs `serde_json::from_str::<DynamicEntry>` on each line
+//! of the file it knows, serde ignores the fields a row hasn't got, and
+//! a definition or proposal event carries enough of a row to parse as
+//! one — so events interleaved there wouldn't be missed on a rollback,
+//! they'd be served as rows, a rejected proposal included, and the old
+//! build's next compaction would rewrite the file to the latest such
+//! row per term and delete the history outright. It doesn't know this
+//! filename, so it can neither misread nor compact what's in it.
+//! Nothing here compacts, rotates or rewrites any of the files either,
+//! so no size can delete history; the price is files that grow with
+//! definitions, which are one line apiece and learned a few a day. A
+//! rollback therefore reads only the rows it left, plus whatever it
+//! learns while it's back, and returning to this build finds the events
+//! still standing beside them.
 //!
 //! Today's rows migrate on load, deterministically and without writing
-//! anything. A row that named the date its definition was established
-//! keeps that date as a known start; a row that didn't gets the instant
-//! it was recorded, marked as a start nobody knows, because compaction
-//! may have taken earlier rows and the recording instant is the only
-//! honest boundary left. Duplicate rows a failed compaction left in
-//! both files collapse by their deterministic id, and a legacy
-//! tombstone becomes a retraction of everything before it.
+//! anything. No migrated row gets a known start: the prompt an older
+//! build asked with let one date mean established or last verified, so
+//! a named date survives only as a verification, and the instant the
+//! row was recorded bounds the interval either way, because compaction
+//! may have taken earlier rows and that instant is the only honest
+//! boundary left. Duplicate rows a failed compaction left in both
+//! files collapse by their deterministic id, as duplicate event lines
+//! do, and a legacy tombstone becomes a retraction of everything
+//! before it. An event an intermediate build did interleave into the
+//! legacy file is still read where it stands rather than dropped,
+//! although nothing writes one there any more.
 //!
 //! Use is its own record, in its own file, since a definition's dates
 //! and a term's dates aren't the same thing. Daily records the earliest
@@ -60,6 +74,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::glossary_dynamic::{normalize, DynamicEntry, GlossarySource};
 
+/// The definition events, in a file no row-only build knows the name
+/// of. That name is the rollback boundary: an older reader parses an
+/// event line as a row happily enough, so the only safe place for one
+/// is a file it never opens.
+pub const EVENTS_FILE: &str = "definition-events.jsonl";
 /// The term-use file, beside the definition events.
 pub const USES_FILE: &str = "term-uses.jsonl";
 
@@ -160,6 +179,13 @@ pub struct DefinitionEvent {
     /// instant recording started.
     #[serde(default)]
     pub start_known: bool,
+    /// The date the answer last checked the meaning, where it said
+    /// one. A verification bounds a start from above and names none,
+    /// so it never moves `effective_ms`; a migrated row's one
+    /// ambiguous date lands here, because that prompt let it mean
+    /// either thing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_on: Option<String>,
     /// Whether this event was derived from a row an older build wrote.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub migrated: bool,
@@ -218,6 +244,10 @@ pub struct ProposalEvent {
     /// Whether `effective_ms` is a definition date.
     #[serde(default)]
     pub start_known: bool,
+    /// The date the answer last checked the meaning, as on a
+    /// definition: an upper bound, never a start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_on: Option<String>,
     /// The standing meaning this proposal was judged against. A
     /// decision refuses a proposal whose standing meaning has moved,
     /// since accepting it would judge a disagreement nobody saw.
@@ -324,6 +354,17 @@ impl HistoryEvent {
             Self::Retraction(event) => &event.id,
         }
     }
+
+    /// When the event was recorded, RFC 3339, whichever kind it is.
+    #[must_use]
+    pub fn recorded(&self) -> &str {
+        match self {
+            Self::Definition(event) => &event.recorded,
+            Self::Proposal(event) => &event.recorded,
+            Self::Decision(event) => &event.recorded,
+            Self::Retraction(event) => &event.recorded,
+        }
+    }
 }
 
 /// One observed use of a term in one message.
@@ -408,21 +449,48 @@ pub fn date_ms(value: &str) -> Option<i64> {
         .map(|zoned| zoned.timestamp().as_millisecond())
 }
 
-/// What a definition's dates are, from the date an answer named, the
-/// site's own instant and the recording instant, in that order.
+/// What a definition's dates are, from the date an answer said the
+/// meaning was established, the site's own instant and the recording
+/// instant.
+///
+/// Only an established date may start an interval, and only where it
+/// can be one. A date after the recording is a typo (2030 for 2026),
+/// not a meaning that hasn't started, so it drops rather than leaving
+/// the standing gloss in the future while the warm-up teaches it now;
+/// the definition itself still files, bounded by its site or its
+/// recording. Where a site and an established date disagree, the
+/// earlier stands: a message that already defines the term proves the
+/// meaning stood then whatever the answer claimed, while code history
+/// may honestly put the start before the message that spelled it out.
+/// A verified date never appears here at all, since checking a meaning
+/// today says nothing about when it began.
 fn effective(row: &DynamicEntry, site_ms: Option<i64>) -> (Option<i64>, Option<String>, bool) {
-    if let Some(date) = &row.defined_on {
-        if let Some(ms) = date_ms(date) {
-            return (Some(ms), Some(date.clone()), true);
-        }
+    let recorded = instant_ms(&row.created);
+    let established = row
+        .defined_on
+        .as_ref()
+        .and_then(|date| date_ms(date).map(|ms| (ms, date.clone())))
+        .filter(|(ms, _)| recorded.is_none_or(|recorded| *ms <= recorded));
+    match (established, site_ms) {
+        (Some((ms, _)), Some(site)) if site < ms => (Some(site), None, true),
+        (Some((ms, date)), _) => (Some(ms), Some(date), true),
+        (None, Some(site)) => (Some(site), None, true),
+        // No date anybody knows: a document with no date in the index,
+        // an answer that only verified the meaning, or a row from
+        // before answers carried one. The recording instant bounds
+        // the interval and says plainly that it isn't a definition
+        // date.
+        (None, None) => (recorded, None, false),
     }
-    if let Some(ms) = site_ms {
-        return (Some(ms), None, true);
-    }
-    // No date anybody knows: a document with no date in the index, or a
-    // row from before answers carried one. The recording instant bounds
-    // the interval and says plainly that it isn't a definition date.
-    (instant_ms(&row.created), None, false)
+}
+
+/// A verified date the store may keep: one that exists and isn't after
+/// the recording. A future check is the same typo a future start is.
+fn verified(row: &DynamicEntry) -> Option<String> {
+    let recorded = instant_ms(&row.created);
+    row.verified_on
+        .clone()
+        .filter(|date| date_ms(date).is_some_and(|ms| recorded.is_none_or(|at| ms <= at)))
 }
 
 impl DefinitionEvent {
@@ -446,6 +514,7 @@ impl DefinitionEvent {
             effective_ms,
             effective_date,
             start_known,
+            verified_on: verified(row),
             migrated: false,
             supersedes,
             dependencies: row.dependencies.clone(),
@@ -474,6 +543,7 @@ impl DefinitionEvent {
             channel: self.channel.clone(),
             dependencies: self.dependencies.clone(),
             defined_on: self.effective_date.clone(),
+            verified_on: self.verified_on.clone(),
         }
     }
 }
@@ -516,6 +586,7 @@ impl ProposalEvent {
             effective_ms,
             effective_date,
             start_known,
+            verified_on: verified(row),
             supersedes: standing,
             dependencies: row.dependencies.clone(),
             case_sensitive: row.case_sensitive,
@@ -581,7 +652,17 @@ fn migrated(row: &DynamicEntry) -> HistoryEvent {
             migrated: true,
         });
     }
-    let mut event = DefinitionEvent::from_row(row, None, None);
+    // The one date an older answer gave won't say which thing it was,
+    // because its prompt asked for established or last verified in one
+    // breath. Keeping it as a verification is the only reading that's
+    // true either way, and the recording instant bounds the interval.
+    let mut honest = row.clone();
+    if honest.verified_on.is_none() {
+        honest.verified_on = honest.defined_on.take();
+    } else {
+        honest.defined_on = None;
+    }
+    let mut event = DefinitionEvent::from_row(&honest, None, None);
     event.id = id;
     event.migrated = true;
     HistoryEvent::Definition(event)
@@ -592,6 +673,20 @@ struct Stored {
     v: u32,
     #[serde(flatten)]
     event: HistoryEvent,
+}
+
+/// The events file for a state directory.
+#[must_use]
+pub fn events_path(state_dir: &Path) -> PathBuf {
+    crate::glossary_dynamic::glossary_dir(state_dir).join(EVENTS_FILE)
+}
+
+/// The events file beside the legacy file `path` names. Callers hand
+/// around `glossary_path(state_dir)`, as they always have; deriving
+/// the sibling here keeps one spelling of where the store lives and
+/// leaves no caller able to aim an event at the legacy file.
+fn events_beside(path: &Path) -> PathBuf {
+    path.with_file_name(EVENTS_FILE)
 }
 
 /// The use file for a state directory.
@@ -620,23 +715,36 @@ fn parse_events(text: &str) -> Vec<HistoryEvent> {
     out
 }
 
-/// Every event the store holds, oldest file first: the backup older
-/// rotation left, then the live file. A migrated event the backup and
-/// the live file both hold stands once, where the backup put it.
+/// Every event the store holds. The backup older rotation left reads
+/// first, then the live legacy file, then the events file, and a
+/// stable sort by recording instant puts the three back into the
+/// order things were learned in. That order matters across a
+/// rollback: rows an older build learns while it's back are newer
+/// than the events beside them, and reading the legacy file whole
+/// first would let an earlier event stand over them. Events sharing
+/// an instant keep file order, so a proposal still stands before the
+/// decision about it, and an undated row sorts before everything
+/// dated, which is all anybody can say about it.
+///
+/// Every event stands once by id, wherever its line turns up. A failed
+/// compaction left rows in both legacy files, and two processes racing
+/// an append can leave the same event line twice; neither is two
+/// meanings.
 fn stored_events(path: &Path) -> Vec<HistoryEvent> {
     let mut events = Vec::new();
-    let mut migrated_ids: BTreeSet<String> = BTreeSet::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     for candidate in [
         path.with_file_name(crate::glossary_dynamic::GLOSSARY_BACKUP),
         path.to_path_buf(),
+        events_beside(path),
     ] {
         for event in parse_events(&std::fs::read_to_string(&candidate).unwrap_or_default()) {
-            if event.id().starts_with("legacy-") && !migrated_ids.insert(event.id().to_owned()) {
-                continue;
+            if seen.insert(event.id().to_owned()) {
+                events.push(event);
             }
-            events.push(event);
         }
     }
+    events.sort_by_key(|event| instant_ms(event.recorded()));
     events
 }
 
@@ -694,12 +802,18 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
         .create(true)
         .append(true)
         .open(path)?;
-    file.write_all(line.as_bytes())?;
-    file.write_all(b"\n")
+    // One write for the line and its newline, so another process
+    // appending at the same moment can't land between them.
+    let mut held = line.to_owned();
+    held.push('\n');
+    file.write_all(held.as_bytes())
 }
 
-/// Append one event to the live file, unless an event with its id
-/// already stands. Returns whether it was written.
+/// Append one event to the events file beside the legacy file `path`
+/// names, unless an event with its id already stands anywhere in the
+/// store. Returns whether it was written. The legacy file itself is
+/// only ever read, because a build that knows rows alone would parse
+/// an event line there as a row and compact the history away.
 ///
 /// There is no cap and no compaction (`#3456`, replacing `#3465`'s
 /// compaction, which kept the standing view by deleting the history
@@ -725,7 +839,7 @@ pub fn append_event(path: &Path, event: &HistoryEvent) -> std::io::Result<bool> 
             event: event.clone(),
         })
         .unwrap_or_else(|_| "{}".to_owned());
-        append_line(path, &line)?;
+        append_line(&events_beside(path), &line)?;
         Ok(true)
     })
 }
@@ -791,6 +905,11 @@ pub struct Meaning {
     pub until_ms: Option<i64>,
     /// The next meaning's named date, where its interval starts there.
     pub until_date: Option<String>,
+    /// Whether `until_ms` is the next meaning's definition date rather
+    /// than the instant a clamped replacement was recorded. Without
+    /// it a display says "redefined Apr 1" where Apr 1 is only when
+    /// somebody filed the newer gloss.
+    pub until_known: bool,
     /// Observed uses inside this interval, oldest first.
     pub uses: Vec<TermUse>,
 }
@@ -892,6 +1011,7 @@ impl TermHistory {
             effective_ms: None,
             effective_date: None,
             start_known: false,
+            verified_on: None,
             migrated: false,
             supersedes: None,
             dependencies: Vec::new(),
@@ -912,6 +1032,7 @@ impl TermHistory {
                 start_known: false,
                 until_ms: None,
                 until_date: None,
+                until_known: false,
                 uses: uses.clone(),
             }],
             proposals,
@@ -1045,16 +1166,18 @@ impl History {
                 start_known,
                 until_ms: None,
                 until_date: None,
+                until_known: false,
                 uses: Vec::new(),
             });
         }
         for at in 0..meanings.len() {
             let next = meanings
                 .get(at + 1)
-                .map(|next| (next.from_ms, next.from_date.clone()));
-            if let Some((until_ms, until_date)) = next {
+                .map(|next| (next.from_ms, next.from_date.clone(), next.start_known));
+            if let Some((until_ms, until_date, until_known)) = next {
                 meanings[at].until_ms = until_ms;
                 meanings[at].until_date = until_date;
+                meanings[at].until_known = until_known;
             }
             let (from, until) = (meanings[at].from_ms, meanings[at].until_ms);
             meanings[at].uses = uses
@@ -1096,39 +1219,79 @@ impl History {
             .collect()
     }
 
-    /// One channel's terms: its own scopes first, then the legacy terms
-    /// it hasn't defined for itself, with this channel's uses beside
-    /// either. Page linking is the one surface that still reads legacy
-    /// rows, and a scoped meaning takes the term whole rather than
-    /// mixing two scopes' intervals.
+    /// One channel's terms, one history per normalized term, with this
+    /// channel's uses beside each. Page linking is the one surface that
+    /// still reads legacy rows, and the store owns the invariant here
+    /// because the terms route, grounding, detection and the CLI all
+    /// read this view: two histories for one norm would let whichever
+    /// a caller found first decide the gloss, and a reviewed term was
+    /// exactly where that bit.
+    ///
+    /// The rule for a term both scopes hold. A scoped meaning takes the
+    /// term whole, legacy proposals included, rather than mixing two
+    /// scopes' intervals. A scope holding only proposals hasn't defined
+    /// anything, though — that's the shape a coding agent's different
+    /// answer makes for a term with a legacy learned row and no scoped
+    /// one — so its proposals sit beside the legacy meanings, which
+    /// keep the term's channel label, and beside any legacy proposals.
+    /// Accepting such a proposal files a scoped meaning, and from then
+    /// on the first rule applies in this channel while every other
+    /// channel keeps reading the legacy one. Scoped terms come first,
+    /// in first-learned order, then the legacy terms this channel holds
+    /// nothing of.
     #[must_use]
     pub fn for_channel(&self, channel: &str) -> Vec<TermHistory> {
         let (order, mut held) = self.replay();
-        let scoped: BTreeSet<String> = order
-            .iter()
-            .filter(|(scope, norm)| {
-                scope.as_deref() == Some(channel)
-                    && held
-                        .get(&(scope.clone(), norm.clone()))
-                        .is_some_and(|slot| !slot.accepted.is_empty())
-            })
-            .map(|(_, norm)| norm.clone())
-            .collect();
-        let mut out = Vec::new();
+        let mut norms: Vec<String> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
         for want_legacy in [false, true] {
             for (scope, norm) in &order {
-                let legacy = scope.is_none();
-                if legacy != want_legacy
-                    || (!legacy && scope.as_deref() != Some(channel))
-                    || (legacy && scoped.contains(norm))
-                {
-                    continue;
+                let wanted = if want_legacy {
+                    scope.is_none()
+                } else {
+                    scope.as_deref() == Some(channel)
+                };
+                if wanted && seen.insert(norm.clone()) {
+                    norms.push(norm.clone());
                 }
-                if let Some(slot) = held.remove(&(scope.clone(), norm.clone())) {
-                    if let Some(term) = self.term(scope.clone(), norm, slot, Some(channel)) {
-                        out.push(term);
+            }
+        }
+        let mut out = Vec::new();
+        for norm in norms {
+            let take = |held: &mut std::collections::HashMap<Scope, Held>,
+                        scope: Option<String>| {
+                held.remove(&(scope, norm.clone()))
+                    .filter(|slot| !slot.accepted.is_empty() || !slot.proposals.is_empty())
+            };
+            let scoped = take(&mut held, Some(channel.to_owned()));
+            let legacy = take(&mut held, None);
+            let (scope, slot) = match (scoped, legacy) {
+                (Some(scoped), _) if !scoped.accepted.is_empty() => {
+                    (Some(channel.to_owned()), scoped)
+                }
+                (Some(scoped), Some(legacy)) => {
+                    let scope = legacy.accepted.is_empty().then(|| channel.to_owned());
+                    let mut proposals = legacy.proposals;
+                    for proposal in scoped.proposals {
+                        if !proposals.iter().any(|one| one.id == proposal.id) {
+                            proposals.push(proposal);
+                        }
                     }
+                    proposals.sort_by_key(|proposal| instant_ms(&proposal.recorded));
+                    (
+                        scope,
+                        Held {
+                            accepted: legacy.accepted,
+                            proposals,
+                        },
+                    )
                 }
+                (Some(scoped), None) => (Some(channel.to_owned()), scoped),
+                (None, Some(legacy)) => (None, legacy),
+                (None, None) => continue,
+            };
+            if let Some(term) = self.term(scope, &norm, slot, Some(channel)) {
+                out.push(term);
             }
         }
         out
@@ -1144,12 +1307,25 @@ impl History {
             .collect()
     }
 
-    /// The standing meaning's event id for one scope, where one stands.
+    /// The standing meaning's event id as one scope sees it, where one
+    /// stands. A channel sees the meaning [`Self::for_channel`] serves
+    /// it, so a proposal judged against a legacy gloss names that gloss
+    /// rather than nothing, and the decision's moved-standing check
+    /// reads the same view the proposal was made in. `None` asks the
+    /// legacy scope alone.
     #[must_use]
     pub fn standing_id(&self, channel: Option<&str>, norm: &str) -> Option<String> {
-        self.term_histories()
+        let terms = match channel {
+            Some(channel) => self.for_channel(channel),
+            None => self
+                .term_histories()
+                .into_iter()
+                .filter(|term| term.channel.is_none())
+                .collect(),
+        };
+        terms
             .iter()
-            .find(|term| term.channel.as_deref() == channel && term.norm == norm)
+            .find(|term| term.norm == norm)
             .and_then(|term| term.current().map(|one| one.event.id.clone()))
     }
 
@@ -1196,6 +1372,7 @@ fn accepted(proposal: &ProposalEvent, decision: &DecisionEvent) -> Option<Defini
         effective_ms: proposal.effective_ms,
         effective_date: proposal.effective_date.clone(),
         start_known: proposal.start_known,
+        verified_on: proposal.verified_on.clone(),
         migrated: false,
         supersedes: proposal.supersedes.clone(),
         dependencies: proposal.dependencies.clone(),
@@ -1442,21 +1619,23 @@ pub fn run_history_cli(args: Vec<String>) -> anyhow::Result<String> {
                     "uses": history.uses,
                 }))?);
             }
-            let day = |ms: Option<i64>, date: Option<&String>, known: bool| match (date, ms) {
-                (Some(date), _) => date.clone(),
-                (None, Some(ms)) => jiff::Timestamp::from_millisecond(ms).map_or_else(
-                    |_| ms.to_string(),
-                    |at| {
-                        let text = at.to_zoned(jiff::tz::TimeZone::UTC).strftime("%Y-%m-%d");
-                        if known {
-                            text.to_string()
-                        } else {
-                            format!("{text} (recording started; earlier history wasn't kept)")
-                        }
-                    },
-                ),
-                (None, None) => "undated".to_owned(),
-            };
+            // The caveat rides with the bound it belongs to: an unknown
+            // start and an unknown takeover aren't the same admission.
+            let day =
+                |ms: Option<i64>, date: Option<&String>, caveat: Option<&str>| match (date, ms) {
+                    (Some(date), _) => date.clone(),
+                    (None, Some(ms)) => jiff::Timestamp::from_millisecond(ms).map_or_else(
+                        |_| ms.to_string(),
+                        |at| {
+                            let text = at.to_zoned(jiff::tz::TimeZone::UTC).strftime("%Y-%m-%d");
+                            caveat.map_or_else(
+                                || text.to_string(),
+                                |caveat| format!("{text} ({caveat})"),
+                            )
+                        },
+                    ),
+                    (None, None) => "undated".to_owned(),
+                };
             let mut out = String::new();
             for term in &terms {
                 out.push_str(&format!(
@@ -1470,11 +1649,20 @@ pub fn run_history_cli(args: Vec<String>) -> anyhow::Result<String> {
                         day(
                             meaning.from_ms,
                             meaning.from_date.as_ref(),
-                            meaning.start_known
+                            (!meaning.start_known)
+                                .then_some("recording started; earlier history wasn't kept")
                         ),
                         meaning
                             .until_ms
-                            .map(|ms| day(Some(ms), meaning.until_date.as_ref(), true))
+                            .map(|ms| {
+                                day(
+                                    Some(ms),
+                                    meaning.until_date.as_ref(),
+                                    (!meaning.until_known).then_some(
+                                        "newer meaning recorded; when it took over wasn't kept",
+                                    ),
+                                )
+                            })
                             .unwrap_or_else(|| "now".to_owned()),
                         meaning.event.definition,
                         meaning.uses.len()
@@ -1483,8 +1671,8 @@ pub fn run_history_cli(args: Vec<String>) -> anyhow::Result<String> {
                 if let (Some(first), Some(latest)) = (term.first_seen(), term.latest_seen()) {
                     out.push_str(&format!(
                         "    first seen {}, latest {}\n",
-                        day(Some(first.at_ms), None, true),
-                        day(Some(latest.at_ms), None, true)
+                        day(Some(first.at_ms), None, None),
+                        day(Some(latest.at_ms), None, None)
                     ));
                 }
                 for proposal in &term.proposals {
@@ -1537,6 +1725,7 @@ mod tests {
             channel: Some("c1".to_owned()),
             dependencies: Vec::new(),
             defined_on: None,
+            verified_on: None,
         }
     }
 
@@ -1956,11 +2145,22 @@ mod tests {
                 .definition,
             "the old sweep"
         );
-        // An answer that named its date keeps a known start, its site
-        // and its edges.
+        // An answer that named its one date keeps its site and its
+        // edges, but not a known start: that prompt let the date mean
+        // established or last verified, so migration can't tell which
+        // it was and keeps the only reading true either way.
         let zephyr = terms.iter().find(|term| term.norm == "zephyr").unwrap();
-        assert!(zephyr.meanings[0].start_known);
-        assert_eq!(zephyr.meanings[0].from_date.as_deref(), Some("2026-02-10"));
+        assert!(!zephyr.meanings[0].start_known);
+        assert_eq!(zephyr.meanings[0].from_date, None);
+        assert_eq!(
+            zephyr.meanings[0].from_ms,
+            Some(ms("2026-03-01T00:00:00Z")),
+            "the recording instant bounds it"
+        );
+        assert_eq!(
+            zephyr.meanings[0].event.verified_on.as_deref(),
+            Some("2026-02-10")
+        );
         assert_eq!(zephyr.meanings[0].event.dependencies, ["runner"]);
         assert!(
             !terms.iter().any(|term| term.norm == "quiesce"),
@@ -1973,7 +2173,8 @@ mod tests {
             crate::glossary_dynamic::parse_rows(&std::fs::read_to_string(&path).unwrap()).len(),
             4
         );
-        // A new event stands beside the rows without touching them.
+        // A new event lands in the events file and doesn't touch the
+        // legacy one, which is the rollback boundary.
         append_row(
             &path,
             &row("extra", "one more gloss", "2026-05-01T00:00:00Z", "50"),
@@ -1983,8 +2184,9 @@ mod tests {
         assert_eq!(
             crate::glossary_dynamic::parse_rows(&std::fs::read_to_string(&path).unwrap()).len(),
             4,
-            "an event is never read back as a legacy row"
+            "an event is never written where a row reader would find it"
         );
+        assert!(events_path(dir.path()).exists());
         assert_eq!(load_history(dir.path()).events.len(), 6);
     }
 
@@ -2033,6 +2235,21 @@ mod tests {
         );
         assert!(!term.current().unwrap().start_known);
         assert_eq!(term.meanings[0].until_ms, Some(ms("2026-04-01T00:00:00Z")));
+        assert!(
+            !term.meanings[0].until_known,
+            "Apr 1 is when the replacement was filed, not when it took over"
+        );
+        let shown = run_history_cli(vec![
+            "show".to_owned(),
+            dir.path().display().to_string(),
+            "--channel".to_owned(),
+            "c1".to_owned(),
+        ])
+        .unwrap();
+        assert!(
+            shown.contains("newer meaning recorded; when it took over wasn't kept"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -2083,6 +2300,312 @@ mod tests {
         assert_eq!(
             terms[0].current().unwrap().event.definition,
             "this channel's job"
+        );
+    }
+
+    /// A rollback, staged with the parent build's own rules rather than
+    /// this build's reading of them. Its `parse_rows` ran
+    /// `serde_json::from_str::<DynamicEntry>` on every line, and its
+    /// compaction rewrote the live file to the latest such row per
+    /// channel and term before removing the backup. Events interleaved
+    /// into that file parsed as rows — the latest one here was a
+    /// proposal a person rejected — and one ordinary compaction then
+    /// deleted the history outright.
+    #[test]
+    fn a_rollback_reads_only_its_rows_and_its_compaction_deletes_no_history() {
+        let dir = crate::testing::TempDir::new("history-rollback");
+        let path = glossary_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut harbor = row(
+            "harbor",
+            "the queue a lane waits in",
+            "2026-01-01T00:00:00Z",
+            "5",
+        );
+        harbor.channel = None;
+        std::fs::write(
+            path.with_file_name(GLOSSARY_BACKUP),
+            format!("{}\n", row_line(&harbor)),
+        )
+        .unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                row_line(&row(
+                    "gate",
+                    "the validation runner",
+                    "2026-01-02T00:00:00Z",
+                    "6"
+                ))
+            ),
+        )
+        .unwrap();
+        let legacy_before = (
+            std::fs::read_to_string(path.with_file_name(GLOSSARY_BACKUP)).unwrap(),
+            std::fs::read_to_string(&path).unwrap(),
+        );
+
+        // This build learns, proposes, and a person rejects.
+        let first = append_definition(
+            &path,
+            &row(
+                "moonbase",
+                "the nightly sweep",
+                "2026-01-12T00:00:00Z",
+                "10",
+            ),
+            Some(ms("2026-01-10T09:00:00Z")),
+            None,
+        )
+        .unwrap();
+        let proposal = ProposalEvent::coding_agent(
+            &row(
+                "moonbase",
+                "UNACCEPTED proposal",
+                "2026-02-01T00:00:00Z",
+                "20",
+            ),
+            Some(ms("2026-01-25T09:00:00Z")),
+            Some(first.id.clone()),
+            false,
+        );
+        append_event(&path, &HistoryEvent::Proposal(proposal.clone())).unwrap();
+        decide(
+            dir.path(),
+            &proposal.id,
+            false,
+            "the owner",
+            DecisionRole::Person,
+            "not what it means",
+            "2026-02-15T00:00:00Z",
+        )
+        .unwrap();
+        let mut second = row(
+            "moonbase",
+            "the crew that runs the sweep",
+            "2026-03-20T00:00:00Z",
+            "30",
+        );
+        second.defined_on = Some("2026-03-15".to_owned());
+        append_definition(&path, &second, None, Some(first.id)).unwrap();
+        assert_eq!(
+            legacy_before,
+            (
+                std::fs::read_to_string(path.with_file_name(GLOSSARY_BACKUP)).unwrap(),
+                std::fs::read_to_string(&path).unwrap()
+            ),
+            "no event touched a file the old build opens"
+        );
+
+        // The parent's reader, verbatim: every line as a row, backup
+        // first, lines that don't parse skipped.
+        let old_rows = |path: &Path| -> Vec<DynamicEntry> {
+            [path.with_file_name(GLOSSARY_BACKUP), path.to_path_buf()]
+                .iter()
+                .flat_map(|candidate| {
+                    std::fs::read_to_string(candidate)
+                        .unwrap_or_default()
+                        .lines()
+                        .filter_map(|line| serde_json::from_str::<DynamicEntry>(line).ok())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let held = old_rows(&path);
+        assert_eq!(
+            held.iter()
+                .map(|one| one.definition.as_str())
+                .collect::<Vec<_>>(),
+            ["the queue a lane waits in", "the validation runner"],
+            "a rollback serves no event as a row, rejected proposal included"
+        );
+
+        // The parent's compaction, triggered by an append past its cap:
+        // the latest row per channel and term from both files plus the
+        // new one, written over the live file, backup removed. The new
+        // row is what the rollback learns while it's back.
+        let learned = row(
+            "moonbase",
+            "what the rollback learned",
+            "2026-04-01T00:00:00Z",
+            "40",
+        );
+        let mut rows = old_rows(&path);
+        rows.push(learned);
+        let mut order: Vec<(Option<String>, String)> = Vec::new();
+        let mut latest: std::collections::HashMap<(Option<String>, String), DynamicEntry> =
+            std::collections::HashMap::new();
+        for one in rows {
+            let key = (one.channel.clone(), one.norm.clone());
+            if !latest.contains_key(&key) {
+                order.push(key.clone());
+            }
+            latest.insert(key, one);
+        }
+        let mut text = String::new();
+        for key in &order {
+            text.push_str(&row_line(&latest[key]));
+            text.push('\n');
+        }
+        std::fs::write(&path, text).unwrap();
+        std::fs::remove_file(path.with_file_name(GLOSSARY_BACKUP)).unwrap();
+
+        // Back on this build, the events still stand whole and the
+        // rollback's row lands where it was learned rather than under
+        // an event that predates it.
+        let history = load_history(dir.path());
+        let terms = history.for_channel("c1");
+        let moonbase = terms.iter().find(|term| term.norm == "moonbase").unwrap();
+        assert_eq!(
+            moonbase
+                .meanings
+                .iter()
+                .map(|one| one.event.definition.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "the nightly sweep",
+                "the crew that runs the sweep",
+                "what the rollback learned"
+            ]
+        );
+        assert_eq!(
+            moonbase.meanings[1].from_date.as_deref(),
+            Some("2026-03-15")
+        );
+        assert!(moonbase.proposals.is_empty(), "the rejection survived");
+        assert!(
+            history.events.iter().any(|event| matches!(
+                event,
+                HistoryEvent::Decision(decision)
+                    if !decision.accepted && decision.citations == proposal.citations
+            )),
+            "the decision and its citations survived the compaction"
+        );
+        for norm in ["gate", "harbor"] {
+            assert!(terms.iter().any(|term| term.norm == norm), "{norm}");
+        }
+    }
+
+    #[test]
+    fn a_scoped_proposal_beside_a_legacy_meaning_is_one_history() {
+        // What the coding-agent path makes for a reviewed term with a
+        // legacy learned row and no scoped one. Two histories here let
+        // the terms route link the legacy gloss beside the reviewed
+        // one, so reviewed didn't win the surface readers tap.
+        let dir = crate::testing::TempDir::new("history-scoped-proposal");
+        let path = glossary_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut legacy = row(
+            "gate",
+            "the legacy runner queue",
+            "2026-01-01T00:00:00Z",
+            "10",
+        );
+        legacy.channel = None;
+        std::fs::write(&path, format!("{}\n", row_line(&legacy))).unwrap();
+        let standing = load_history(dir.path()).standing_id(Some("c1"), "gate");
+        assert!(
+            standing.is_some(),
+            "the proposal names the legacy gloss it was judged against"
+        );
+        let proposal = ProposalEvent::coding_agent(
+            &row(
+                "gate",
+                "the queue in front of the runner",
+                "2026-03-01T00:00:00Z",
+                "30",
+            ),
+            Some(ms("2026-02-20T00:00:00Z")),
+            standing,
+            true,
+        );
+        append_event(&path, &HistoryEvent::Proposal(proposal.clone())).unwrap();
+
+        let history = load_history(dir.path());
+        let terms = history.for_channel("c1");
+        assert_eq!(terms.len(), 1, "one norm, one history: {terms:?}");
+        assert_eq!(terms[0].channel, None, "the meanings are the legacy ones");
+        assert_eq!(
+            terms[0].current().unwrap().event.definition,
+            "the legacy runner queue"
+        );
+        assert_eq!(terms[0].proposals.len(), 1);
+        assert_eq!(terms[0].proposals[0].channel.as_deref(), Some("c1"));
+        // Another channel reads the legacy gloss without this
+        // channel's proposal.
+        let other = history.for_channel("c2");
+        assert_eq!(other.len(), 1);
+        assert!(other[0].proposals.is_empty());
+
+        // A person's acceptance files a scoped meaning, which then
+        // takes the term whole here and nowhere else.
+        decide(
+            dir.path(),
+            &proposal.id,
+            true,
+            "the owner",
+            DecisionRole::Person,
+            "",
+            "2026-03-02T00:00:00Z",
+        )
+        .unwrap();
+        let history = load_history(dir.path());
+        let terms = history.for_channel("c1");
+        assert_eq!(terms.len(), 1);
+        assert_eq!(terms[0].channel.as_deref(), Some("c1"));
+        assert_eq!(
+            terms[0].current().unwrap().event.definition,
+            "the queue in front of the runner"
+        );
+        assert_eq!(
+            history.for_channel("c2")[0]
+                .current()
+                .unwrap()
+                .event
+                .definition,
+            "the legacy runner queue",
+            "one channel's decision doesn't redefine another's term"
+        );
+    }
+
+    #[test]
+    fn only_an_established_date_that_can_be_one_starts_an_interval() {
+        // Verified today, established whenever: the recording bounds
+        // the interval and says so, rather than claiming the meaning
+        // began on the day somebody checked it.
+        let mut held = row("moonbase", "the sweep", "2026-03-20T12:00:00Z", "30");
+        held.verified_on = Some("2026-03-20".to_owned());
+        let event = DefinitionEvent::from_row(&held, None, None);
+        assert!(!event.start_known);
+        assert_eq!(event.effective_ms, Some(ms("2026-03-20T12:00:00Z")));
+        assert_eq!(event.effective_date, None);
+        assert_eq!(event.verified_on.as_deref(), Some("2026-03-20"));
+
+        // A typo'd future date drops instead of leaving the standing
+        // meaning one that hasn't started, with or without a site.
+        held.defined_on = Some("2030-03-15".to_owned());
+        let event = DefinitionEvent::from_row(&held, None, None);
+        assert!(!event.start_known);
+        assert_eq!(event.effective_ms, Some(ms("2026-03-20T12:00:00Z")));
+        let event = DefinitionEvent::from_row(&held, Some(ms("2026-03-18T09:00:00Z")), None);
+        assert!(event.start_known);
+        assert_eq!(event.effective_ms, Some(ms("2026-03-18T09:00:00Z")));
+
+        // A site that already defines the term beats a later claimed
+        // start, while an established date before the site stands.
+        held.defined_on = Some("2026-03-15".to_owned());
+        let event = DefinitionEvent::from_row(&held, Some(ms("2026-01-10T09:00:00Z")), None);
+        assert_eq!(event.effective_ms, Some(ms("2026-01-10T09:00:00Z")));
+        assert_eq!(event.effective_date, None);
+        let event = DefinitionEvent::from_row(&held, Some(ms("2026-03-18T09:00:00Z")), None);
+        assert_eq!(event.effective_date.as_deref(), Some("2026-03-15"));
+        assert!(event.start_known);
+        // A future verification is the same typo.
+        held.verified_on = Some("2030-01-01".to_owned());
+        assert_eq!(
+            DefinitionEvent::from_row(&held, None, None).verified_on,
+            None
         );
     }
 }

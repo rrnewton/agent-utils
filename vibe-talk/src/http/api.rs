@@ -4378,6 +4378,7 @@ pub async fn glossary_delete(
                 channel: scope,
                 dependencies: Vec::new(),
                 defined_on: None,
+                verified_on: None,
             };
             let _ = crate::glossary_dynamic::append_row(
                 &crate::glossary_dynamic::glossary_path(&dir),
@@ -4486,6 +4487,7 @@ fn glossary_term_view(
                 start_known: one.start_known,
                 until_ms: one.until_ms,
                 until_date: one.until_date.clone(),
+                until_known: one.until_known,
                 dependencies: one.event.dependencies.clone(),
                 uses: one.uses.len(),
             })
@@ -4577,10 +4579,19 @@ pub async fn glossary_terms(
         // The learned history of a reviewed term contributes its
         // pending proposals and nothing else; uses come from the
         // channel's own observations either way.
-        let learned = dynamic
-            .iter()
-            .position(|term| term.norm == norm)
-            .map(|at| dynamic.remove(at));
+        // Every match, not the first. `for_channel` returns one
+        // history per norm, and this route shouldn't depend on that
+        // alone for reviewed winning: a second history left behind
+        // would link the learned gloss beside the reviewed one.
+        let mut learned_proposals = Vec::new();
+        dynamic.retain(|term| {
+            if term.norm == norm {
+                learned_proposals.extend(term.proposals.iter().cloned());
+                false
+            } else {
+                true
+            }
+        });
         let term = crate::glossary_history::TermHistory::reviewed(
             entry,
             channel.map(str::to_owned),
@@ -4588,7 +4599,7 @@ pub async fn glossary_terms(
                 (Some(history), Some(channel)) => history.uses_of(channel, &norm),
                 _ => Vec::new(),
             },
-            learned.map_or_else(Vec::new, |term| term.proposals),
+            learned_proposals,
         );
         if let Some(held) = grounding.get(&norm) {
             terms.push(glossary_term_view(&term, "reviewed", held.clone()));

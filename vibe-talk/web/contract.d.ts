@@ -1724,6 +1724,12 @@ declare namespace VibeTalk {
      */
     until_date: string | null;
     /**
+     * Whether `until_ms` is the next meaning's definition date rather
+     * than the instant a clamped replacement was recorded, so the
+     * page doesn't call a recording a redefinition.
+     */
+    until_known: boolean;
+    /**
      * Where the next meaning takes over, where one does.
      */
     until_ms: number | null;

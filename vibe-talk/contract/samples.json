@@ -1237,6 +1237,7 @@
               "source": null,
               "start_known": false,
               "until_date": "2026-03-15",
+              "until_known": true,
               "until_ms": 1773532800000,
               "uses": 2
             },
@@ -1251,6 +1252,7 @@
               "source": null,
               "start_known": true,
               "until_date": null,
+              "until_known": false,
               "until_ms": null,
               "uses": 1
             }

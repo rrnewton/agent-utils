@@ -283,7 +283,8 @@ split at the provider's cap (#3455). The prompt asks for one reply
 per term — prose a person can read, with a
 `vibe-talk-definition-response/v1` fence beside it naming the
 verdict, the definition, a definition site that links, its
-dependencies, the scope and the date — and vibe-talk reads that
+dependencies, the scope, when the agent checked it and, only where
+the evidence shows it, when the meaning itself began — and vibe-talk reads that
 fence back out of the thread on a later daily run. Both directions
 travel escaped for transport, since Slack auto-links
 bare domains and dates even inside a code block and turns bullet

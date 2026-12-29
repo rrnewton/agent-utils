@@ -1059,10 +1059,15 @@ pub(crate) fn render_prompt(request: &DefinitionRequest) -> String {
          \"href\":\"<https permalink>\",\"label\":\"<short label>\"}},\
          \"dependencies\":[\"<terms the definition leans on>\"],\
          \"scope\":{{\"channel_id\":\"<copied from the term's scope>\"}},\
-         \"date\":\"<YYYY-MM-DD the definition was established or last verified>\"}}\n\
+         \"verified_on\":\"<YYYY-MM-DD you checked this>\"}}\n\
          The verdict is `defined`, `ambiguous`, `unknown`, or `not_a_term`, and the \
          last three need only the schema, correlation_id, term, verdict, scope and \
-         date. A definition needs a definition_site a reader can still open: an \
+         verified_on. Add \"established_on\":\"<YYYY-MM-DD>\" only where your \
+         evidence shows when the meaning itself began, such as the commit or \
+         message that introduced it, and leave it out otherwise: vibe-talk \
+         dates old messages by that field, so copying the day you checked into \
+         it would claim a meaning nobody had defined before today. A definition \
+         needs a definition_site a reader can still open: an \
          https permalink to the code, document or message that defines it, or \
          {{\"kind\":\"message\",\"channel_id\":\"...\",\"message_id\":\"...\"}} \
          with ids copied from a source below, or {{\"kind\":\"document\",\

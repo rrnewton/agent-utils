@@ -65,6 +65,20 @@ test("`#3456`: reviewed wins at every date and recording never reads as a defini
   assert.match(glossaryMeaningNote(migrated, at("2026-01-01T12:00:00Z")), /may not be what it meant here/);
   // A named date is shown as written, whatever zone the reader is in.
   assert.equal(glossaryDateLabel(at("2026-03-15T00:00:00Z"), "2026-03-15"), "Mar 15, 2026");
+  // A clamped replacement is bounded by when somebody filed it, so the earlier
+  // meaning doesn't call that day a redefinition.
+  const clamped = { term: "moonbase", definition: "the crew", source: null, origin: "dynamic",
+    meanings: [
+      { definition: "the sweep", source: null, origin: "dynamic",
+        from_ms: at("2026-03-01T12:00:00Z"), from_date: null, start_known: false,
+        until_ms: at("2026-04-01T12:00:00Z"), until_date: null, until_known: false },
+      { definition: "the crew", source: null, origin: "dynamic",
+        from_ms: at("2026-04-01T12:00:00Z"), from_date: null, start_known: false,
+        until_ms: null, until_date: null, until_known: false },
+    ] };
+  assert.match(glossaryMeaningNote(clamped, at("2026-03-15T12:00:00Z")),
+    /A newer meaning was recorded Apr 1, 2026; when it took over wasn't kept\./);
+  assert.doesNotMatch(glossaryMeaningNote(clamped, at("2026-03-15T12:00:00Z")), /Redefined/);
   // An older server's term has no meanings; the popover keeps its definition.
   assert.equal(glossaryMeaningAt({ term: "x", definition: "y", source: null, origin: "dynamic" }, at("2026-01-01T12:00:00Z")), null);
 });

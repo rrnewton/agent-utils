@@ -1790,8 +1790,36 @@ struct ResponseFence {
     dependencies: Vec<String>,
     #[serde(default)]
     scope: Option<Value>,
+    /// When the meaning began, where the agent's evidence showed it.
+    #[serde(default)]
+    established_on: Option<String>,
+    /// When the agent checked the meaning.
+    #[serde(default)]
+    verified_on: Option<String>,
+    /// The one date the earlier prompt asked for, which let it mean
+    /// established or last verified. It can only be read as the
+    /// second, so an answer to a prompt an older bridge wrote doesn't
+    /// acquire a start date nobody claimed.
     #[serde(default)]
     date: Option<String>,
+}
+
+impl ResponseFence {
+    /// The established and verified dates, or `None` where a date the
+    /// fence named isn't a date that exists. Whether either may bound
+    /// an interval is the store's call, since only it knows when the
+    /// definition is being recorded.
+    fn dates(&self) -> Option<(Option<String>, Option<String>)> {
+        for held in [&self.established_on, &self.verified_on, &self.date] {
+            if held.as_deref().is_some_and(|date| !valid_date(date)) {
+                return None;
+            }
+        }
+        Some((
+            self.established_on.clone(),
+            self.verified_on.clone().or_else(|| self.date.clone()),
+        ))
+    }
 }
 
 /// An answer this server accepted.
@@ -2418,6 +2446,7 @@ pub async fn extract_prose(
             clean_dependencies(&dependencies, &term.normalized),
             None,
             None,
+            None,
             reply.created_ms().unwrap_or(0),
             &model,
         )
@@ -2459,10 +2488,9 @@ async fn accept_fence(
             return Ok(None);
         }
     }
-    let date = fence.date.clone().filter(|held| valid_date(held));
-    if fence.date.is_some() && date.is_none() {
+    let Some((established_on, verified_on)) = fence.dates() else {
         return Ok(None);
-    }
+    };
     if fence.verdict != AnswerVerdict::Defined {
         return Ok(Some(AcceptedAnswer {
             verdict: fence.verdict,
@@ -2496,7 +2524,8 @@ async fn accept_fence(
         definition,
         source,
         clean_dependencies(&fence.dependencies, &term.normalized),
-        date,
+        established_on,
+        verified_on,
         site_ms,
         message.created_ms().unwrap_or(0),
         "coding-agent",
@@ -2514,6 +2543,7 @@ async fn file_definition(
     source: GlossarySource,
     dependencies: Vec<String>,
     defined_on: Option<String>,
+    verified_on: Option<String>,
     site_ms: Option<i64>,
     answered_ms: i64,
     model: &str,
@@ -2532,6 +2562,7 @@ async fn file_definition(
         channel: Some(channel.id.as_str().to_owned()),
         dependencies,
         defined_on,
+        verified_on,
     };
     let dir = crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref());
     // Reviewed wins, checked again where the definition would land: a
@@ -2752,6 +2783,36 @@ mod tests {
         assert!(valid_date("2026-12-21"));
         assert!(!valid_date("2026-02-30"));
         assert!(!valid_date("21-12-2026"));
+    }
+
+    #[test]
+    fn a_fences_dates_say_which_thing_each_one_is() {
+        let fence = |extra: &str| {
+            serde_json::from_str::<ResponseFence>(&format!(
+                r#"{{"schema":"vibe-talk-definition-response/v1","correlation_id":"c","verdict":"defined"{extra}}}"#
+            ))
+            .unwrap()
+        };
+        // Both named, and the established date is the only one that may
+        // start an interval.
+        assert_eq!(
+            fence(r#","established_on":"2026-03-15","verified_on":"2026-03-20""#).dates(),
+            Some((Some("2026-03-15".to_owned()), Some("2026-03-20".to_owned())))
+        );
+        // Checked today with no evidence of a beginning.
+        assert_eq!(
+            fence(r#","verified_on":"2026-03-20""#).dates(),
+            Some((None, Some("2026-03-20".to_owned())))
+        );
+        // An answer to the earlier prompt, whose one date could mean
+        // either: a verification, since that's true both ways.
+        assert_eq!(
+            fence(r#","date":"2026-03-20""#).dates(),
+            Some((None, Some("2026-03-20".to_owned())))
+        );
+        // A date that doesn't exist refuses the fence whole.
+        assert_eq!(fence(r#","established_on":"2026-02-30""#).dates(), None);
+        assert_eq!(fence(r#","date":"soon""#).dates(), None);
     }
 
     #[test]

@@ -47,6 +47,8 @@ export interface GlossaryMeaning {
   start_known: boolean;
   until_ms: number | null;
   until_date: string | null;
+  /** Whether until_ms is a definition date, not a recording; absent from an older server. */
+  until_known?: boolean;
   dependencies?: string[];
   uses?: number;
 }
@@ -231,7 +233,17 @@ export function glossaryMeaningNote(entry: GlossaryTerm, atMs: number | null): s
       : `Recorded ${from}; earlier history wasn't kept, so this may not be what it meant here.`;
   }
   if (meaning.until_ms !== null && meaning.until_ms !== undefined) {
-    return `What it meant when this message was written. Redefined ${glossaryDateLabel(meaning.until_ms, meaning.until_date)}.`;
+    // A clamped replacement is bounded by when somebody filed it, and
+    // calling that a redefinition date would spend the honesty the
+    // store kept. An older server sends no flag, so the next meaning's
+    // own start answers where the list holds it.
+    const meanings = entry.meanings ?? [];
+    const next = meanings[meanings.indexOf(meaning) + 1];
+    const known = meaning.until_known ?? next?.start_known ?? false;
+    const until = glossaryDateLabel(meaning.until_ms, meaning.until_date);
+    return known
+      ? `What it meant when this message was written. Redefined ${until}.`
+      : `What it meant when this message was written. A newer meaning was recorded ${until}; when it took over wasn't kept.`;
   }
   const meanings = entry.meanings ?? [];
   if (meanings.length > 1 && from) {
@@ -526,8 +538,9 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
       row.append(element("p", "glossary-entry-history",
         `Recorded ${glossaryDateLabel(currentMeaning.from_ms, currentMeaning.from_date)}; earlier history wasn't kept.`));
     }
-    for (const meaning of meanings.slice(0, -1)) {
-      const span = `${glossaryDateLabel(meaning.from_ms, meaning.from_date)}${meaning.start_known ? "" : " (recording started)"} – ${glossaryDateLabel(meaning.until_ms, meaning.until_date)}`;
+    for (const [at, meaning] of meanings.slice(0, -1).entries()) {
+      const untilKnown = meaning.until_known ?? meanings[at + 1]?.start_known ?? false;
+      const span = `${glossaryDateLabel(meaning.from_ms, meaning.from_date)}${meaning.start_known ? "" : " (recording started)"} – ${glossaryDateLabel(meaning.until_ms, meaning.until_date)}${untilKnown ? "" : " (newer meaning recorded)"}`;
       row.append(element("p", "glossary-entry-history", `Earlier, ${span}: ${meaning.definition}`));
       const earlier = sourceLine(meaning.source);
       if (earlier) row.append(earlier);

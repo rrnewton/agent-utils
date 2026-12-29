@@ -2214,6 +2214,10 @@
             "null"
           ]
         },
+        "until_known": {
+          "description": "Whether `until_ms` is the next meaning's definition date rather\nthan the instant a clamped replacement was recorded, so the\npage doesn't call a recording a redefinition.",
+          "type": "boolean"
+        },
         "until_ms": {
           "description": "Where the next meaning takes over, where one does.",
           "format": "int64",
@@ -2238,6 +2242,7 @@
         "start_known",
         "until_ms",
         "until_date",
+        "until_known",
         "dependencies",
         "uses"
       ],

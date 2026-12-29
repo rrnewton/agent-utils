@@ -797,7 +797,10 @@ async fn a_day_separates_product_from_churn_and_learns_its_terms() {
         .find(|entry| entry.term == "Moonbase")
         .expect("the learned row");
     assert_eq!(row.dependencies, vec!["quiesce".to_owned()]);
-    assert_eq!(row.defined_on.as_deref(), Some("2026-09-18"));
+    // The fence named the earlier prompt's one date, so it files as a
+    // verification and not as when the meaning began.
+    assert_eq!(row.defined_on, None);
+    assert_eq!(row.verified_on.as_deref(), Some("2026-09-18"));
     assert!(
         matches!(
             row.source,
@@ -1440,6 +1443,7 @@ async fn a_crash_around_the_model_or_the_post_keeps_the_receipt_so_far() {
             channel: Some(WRITE_CHANNEL.to_owned()),
             dependencies: Vec::new(),
             defined_on: None,
+            verified_on: None,
         },
         vibe_talk::glossary_dynamic::DEFAULT_MAX_BYTES,
     )
@@ -4416,8 +4420,10 @@ async fn a_filing_failure_retries_inside_a_season_and_ends_at_the_absolute_bound
         ),
     )]);
     fill_view(&state, TimelineView::Thread, Some(&weekly)).await;
-    // The learned glossary can't be appended to, deterministically.
-    let learned = vibe_talk::glossary_dynamic::glossary_path(dir.path());
+    // The events file can't be appended to, deterministically. The
+    // legacy row file is only read now, so blocking that one would
+    // stop nothing.
+    let learned = vibe_talk::glossary_history::events_path(dir.path());
     if let Some(parent) = learned.parent() {
         std::fs::create_dir_all(parent).expect("glossary directory");
     }
