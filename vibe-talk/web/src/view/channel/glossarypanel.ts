@@ -170,6 +170,141 @@ export function glossaryGroundingBadge(grounding: GlossaryGrounding | null): str
   return grounding.status === "unattempted" ? "Not fully checked" : "Not grounded";
 }
 
+/** One term a Daily run couldn't call understood (`#3457`). */
+export interface GlossaryUnderstandingTerm {
+  term: string;
+  occurrences: number;
+  unknown: boolean;
+  origin: string | null;
+  status: string;
+  reason: string | null;
+  in_warmup: boolean | null;
+}
+
+/** One Daily run in the authenticated drill-down (`#3457`). */
+export interface GlossaryUnderstandingRun {
+  day: string;
+  period_start_ms: number;
+  period_end_ms: number;
+  outcome: string;
+  truncated: boolean;
+  measurement: string;
+  unknowns_source: string;
+  extractor: string;
+  model: string;
+  shown_messages: number;
+  unknown_terms: number;
+  candidates: number;
+  terms: GlossaryUnderstandingTerm[];
+  terms_omitted: number;
+}
+
+/** What this channel's recent Daily runs couldn't understand. */
+export interface GlossaryUnderstanding {
+  days: number;
+  runs: GlossaryUnderstandingRun[];
+  torn_lines: number;
+}
+
+function understandingCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value) : null;
+}
+
+/**
+ * A drill-down the page may show, or null where the server sent none it can trust the shape of
+ * (`#3457`). An older server has no route at all, and a half-read answer mustn't draw as a week
+ * with fewer unknown words than the records hold, so one malformed run refuses the whole section
+ * rather than quietly leaving itself out.
+ */
+export function glossaryUnderstandingOf(value: unknown): GlossaryUnderstanding | null {
+  if (!value || typeof value !== "object") return null;
+  const held = value as Record<string, unknown>;
+  const days = understandingCount(held.days);
+  const torn = understandingCount(held.torn_lines);
+  if (days === null || days < 1 || torn === null || !Array.isArray(held.runs)) return null;
+  const runs: GlossaryUnderstandingRun[] = [];
+  for (const one of held.runs) {
+    if (!one || typeof one !== "object") return null;
+    const run = one as Record<string, unknown>;
+    const strings = ["day", "outcome", "measurement", "unknowns_source", "extractor", "model"];
+    if (strings.some((key) => typeof run[key] !== "string")
+      || typeof run.truncated !== "boolean" || !Array.isArray(run.terms)) return null;
+    const counts = ["shown_messages", "unknown_terms", "candidates", "terms_omitted"]
+      .map((key) => understandingCount(run[key]));
+    if (counts.some((count) => count === null)
+      || typeof run.period_start_ms !== "number" || !Number.isFinite(run.period_start_ms)
+      || typeof run.period_end_ms !== "number" || !Number.isFinite(run.period_end_ms)) return null;
+    const terms: GlossaryUnderstandingTerm[] = [];
+    for (const item of run.terms) {
+      if (!item || typeof item !== "object") return null;
+      const term = item as Record<string, unknown>;
+      const occurrences = understandingCount(term.occurrences);
+      if (typeof term.term !== "string" || !term.term || occurrences === null
+        || typeof term.unknown !== "boolean" || typeof term.status !== "string"
+        || !(term.origin === null || typeof term.origin === "string")
+        || !(term.reason === null || typeof term.reason === "string")
+        || !(term.in_warmup === null || typeof term.in_warmup === "boolean")) return null;
+      terms.push({
+        term: term.term,
+        occurrences,
+        unknown: term.unknown,
+        origin: term.origin as string | null,
+        status: term.status,
+        reason: term.reason as string | null,
+        in_warmup: term.in_warmup as boolean | null,
+      });
+    }
+    runs.push({
+      day: run.day as string,
+      period_start_ms: run.period_start_ms,
+      period_end_ms: run.period_end_ms,
+      outcome: run.outcome as string,
+      truncated: run.truncated,
+      measurement: run.measurement as string,
+      unknowns_source: run.unknowns_source as string,
+      extractor: run.extractor as string,
+      model: run.model as string,
+      shown_messages: counts[0]!,
+      unknown_terms: counts[1]!,
+      candidates: counts[2]!,
+      terms,
+      terms_omitted: counts[3]!,
+    });
+  }
+  return { days, runs, torn_lines: torn };
+}
+
+/** A run's outcome in the reader's words (`#3457`). */
+export function glossaryUnderstandingRunLabel(run: GlossaryUnderstandingRun): string {
+  if (run.outcome === "empty") return "Empty, nothing substantive held";
+  if (run.outcome === "quiet_unproven") return "Quiet, unproven";
+  if (run.outcome !== "summarised") return run.outcome;
+  const measurement = run.measurement === "capped" ? "unknown list capped, no rate"
+    : run.measurement === "unreported" ? "no unknown heading, no rate"
+      : "unknowns reported";
+  return `Summarised${run.truncated ? ", truncated" : ""}, ${measurement}`
+    + (run.unknowns_source ? ` (${run.unknowns_source})` : "");
+}
+
+/** Why one term needs attention, in words (`#3457`). */
+export function glossaryUnderstandingTermNote(term: GlossaryUnderstandingTerm): string {
+  const status = ({
+
+    reported_unknown_defined: "defined, but the model still reported it unknown",
+    dangling: "not grounded",
+    capped: "learning ran out of budget",
+    ineligible: "too long to look up",
+    unmeasured_no_unknown_heading: "unmeasured, the summary carried no unknown heading",
+  } as Record<string, string>)[term.status] ?? term.status.replaceAll("_", " ");
+  const parts = [status];
+  if (term.reason) parts.push(term.reason.replaceAll("_", " "));
+  parts.push(`${term.occurrences} shown ${term.occurrences === 1 ? "occurrence" : "occurrences"}`);
+  if (term.in_warmup === true) parts.push("reached the warm-up");
+  if (term.in_warmup === false) parts.push("missed the warm-up");
+  return parts.join(" · ");
+}
+
 /** One known term as `GET /api/v1/glossary/terms` serves it. */
 export interface GlossaryTerm {
   term: string;
@@ -288,6 +423,11 @@ export interface GlossaryPanelDependencies {
   byId<K extends keyof ElementById>(id: K): ElementById[K];
   /** The known terms, fresh from the server; rejects when they could not be read. */
   loadTerms(): Promise<GlossaryTerm[]>;
+  /**
+   * What this channel's recent Daily runs couldn't understand (`#3457`), or null where the
+   * server sent none it can trust. Absent where no drill-down is wired at all.
+   */
+  loadUnderstanding?(): Promise<GlossaryUnderstanding | null>;
   /** Open a fetched document by key in the Documents view. */
   openDocument(key: string): void;
   /** Jump to a message through the page's link-jump path (Discuss's citations take the same one). */
@@ -461,6 +601,9 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
   const list = () => deps.byId("glossary-panel-list");
 
   let terms: GlossaryTerm[] = [];
+  let understanding: GlossaryUnderstanding | null = null;
+  let understandingState: "none" | "loading" | "ready" | "failed" =
+    deps.loadUnderstanding ? "loading" : "none";
   let state: "loading" | "ready" | "failed" = "loading";
   let current: string | null = null;
   let returnFocus: HTMLElement | null = null;
@@ -598,6 +741,88 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
     deps.byId("glossary-panel-retry").hidden = !retry;
   }
 
+  /**
+   * The authenticated drill-down (`#3457`): what this channel's recent Daily runs couldn't
+   * understand, named here because the daily page's aggregate carries no term names at all. Text
+   * only throughout, since every term is channel text or model output. A missing route or a failed
+   * read says so where it stands and never takes the glossary down with it.
+   */
+  function understandingSection(): HTMLElement[] {
+    if (understandingState === "none") return [];
+    // Folded by default: the reader opened a glossary, often at a
+    // term, and a week of runs shouldn't push that term off the
+    // screen. One press opens the ledger where it stands.
+    const section = element("details", "glossary-understanding");
+    section.append(element("summary", "glossary-understanding-summary",
+      "What Daily didn't understand"));
+    if (understandingState === "loading") {
+      section.append(element("p", "glossary-understanding-note", "Loading recent Daily runs…"));
+      return [section];
+    }
+    if (understandingState === "failed" || !understanding) {
+      section.append(element("p", "glossary-understanding-note",
+        "Recent Daily runs couldn't be read here. The glossary below still stands."));
+      return [section];
+    }
+    section.append(element("p", "glossary-understanding-note",
+      `The last ${understanding.days} ET days in this channel, newest first. `
+      + "These names stay behind your sign-in; the daily measurements page carries counts alone."
+      + (understanding.torn_lines ? ` ${understanding.torn_lines} record lines didn't parse.` : "")));
+    if (!understanding.runs.length) {
+      section.append(element("p", "glossary-understanding-note",
+        "No data: no Daily run ended in this window. That isn't a week everything was understood."));
+      return [section];
+    }
+    for (const run of understanding.runs) {
+      const box = element("div", "glossary-understanding-run");
+      box.setAttribute("data-day", run.day);
+      box.setAttribute("data-outcome", run.outcome);
+      const head = element("p", "glossary-understanding-head");
+      head.append(element("span", "glossary-entry-term", run.day));
+      head.append(document.createTextNode(` ${glossaryUnderstandingRunLabel(run)}`));
+      box.append(head);
+      box.append(element("p", "glossary-understanding-note",
+        `${run.shown_messages} shown messages, ${run.candidates} candidates, `
+        + `${run.unknown_terms} unknown terms kept`
+        + (run.model ? ` · ${run.model}` : "")
+        + ` · ${run.extractor}`));
+      if (!run.terms.length) {
+        box.append(element("p", "glossary-understanding-note",
+          run.outcome === "summarised"
+            ? "No term needs attention in this run."
+            : "No model answered, so this run judged no terms."));
+      } else {
+        const rows = element("ul", "glossary-entries glossary-understanding-terms");
+        for (const term of run.terms) {
+          const row = element("li", "glossary-entry glossary-understanding-term");
+          row.setAttribute("data-status", term.status);
+          const termHead = element("p", "glossary-entry-head");
+          termHead.append(element("span", "glossary-entry-term", term.term));
+          if (term.unknown) {
+            const badge = element("span", "glossary-entry-badge", "Reported unknown");
+            termHead.append(document.createTextNode(" "), badge);
+          }
+          if (term.origin) {
+            const badge = element("span", "glossary-entry-badge",
+              term.origin === "reviewed" ? "Reviewed" : "Learned");
+            badge.setAttribute("data-origin", term.origin === "reviewed" ? "reviewed" : "dynamic");
+            termHead.append(document.createTextNode(" "), badge);
+          }
+          row.append(termHead);
+          row.append(element("p", "glossary-entry-history", glossaryUnderstandingTermNote(term)));
+          rows.append(row);
+        }
+        box.append(rows);
+        if (run.terms_omitted) {
+          box.append(element("p", "glossary-understanding-note",
+            `${run.terms_omitted} more terms need attention past the ones shown.`));
+        }
+      }
+      section.append(box);
+    }
+    return [section];
+  }
+
   function render(): void {
     const box = list();
     const count = deps.byId("glossary-panel-count");
@@ -615,7 +840,7 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
     }
     const total = terms.length;
     if (total === 0) {
-      box.replaceChildren();
+      box.replaceChildren(...understandingSection());
       count.textContent = "No terms";
       say("No glossary entries yet. Select words in a message and press WTF? to learn one.");
       return;
@@ -631,7 +856,9 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
       return;
     }
     say("");
-    const parts: HTMLElement[] = [];
+    // A search is a search of the glossary, so the drill-down stands
+    // only where the reader hasn't typed one.
+    const parts: HTMLElement[] = normalizeGlossaryTerm(query) ? [] : understandingSection();
     if (normalizeGlossaryTerm(query)) {
       if (termMatches.length) {
         const rows = element("ul", "glossary-entries");
@@ -673,7 +900,18 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
     if (!stands()) return;
     const mine = ++generation;
     state = "loading";
+    understanding = null;
+    understandingState = deps.loadUnderstanding ? "loading" : "none";
     render();
+    // Beside the terms, never in front of them: an older server has
+    // no drill-down route, and its refusal mustn't cost the reader
+    // the glossary they opened.
+    const drilldown = deps.loadUnderstanding
+      ? deps.loadUnderstanding().then(
+        (held) => held,
+        () => null,
+      )
+      : Promise.resolve(null);
     try {
       const fresh = await deps.loadTerms();
       if (mine !== generation || !stands()) return;
@@ -683,6 +921,12 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
       if (mine !== generation || !stands()) return;
       state = "failed";
     }
+    render();
+    showCurrent();
+    const held = await drilldown;
+    if (mine !== generation || !stands()) return;
+    understanding = held;
+    understandingState = deps.loadUnderstanding ? (held ? "ready" : "failed") : "none";
     render();
     showCurrent();
   }
@@ -814,6 +1058,8 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
     // blanking below is the whole of it.
     close(false);
     terms = [];
+    understanding = null;
+    understandingState = deps.loadUnderstanding ? "loading" : "none";
     state = "loading";
     current = null;
     returnFocus = null;

@@ -2413,6 +2413,181 @@
       ],
       "type": "object"
     },
+    "GlossaryUnderstandingResponse": {
+      "description": "The answer of `GET\n/api/v1/channels/{channel_id}/glossary/understanding`: what this\nchannel's recent Daily runs couldn't understand, newest first\n(`#3457`). Write scope, like the Discuss record itself, because\nthese are the channel's own unknown words rather than definitions\nalready served at read scope.",
+      "properties": {
+        "days": {
+          "description": "ET days the window covers.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "runs": {
+          "description": "Runs in the window, newest first. Empty is no Daily run, not\na week everything was understood.",
+          "items": {
+            "$ref": "#/$defs/GlossaryUnderstandingRunView"
+          },
+          "type": "array"
+        },
+        "torn_lines": {
+          "description": "Record lines that didn't parse.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "days",
+        "runs",
+        "torn_lines"
+      ],
+      "type": "object"
+    },
+    "GlossaryUnderstandingRunView": {
+      "description": "One Daily run in the drill-down.",
+      "properties": {
+        "candidates": {
+          "description": "Candidates the run judged, grounded ones included.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "day": {
+          "description": "ET day the period ended on, `YYYY-MM-DD`.",
+          "type": "string"
+        },
+        "extractor": {
+          "description": "Extractor the run was counted under.",
+          "type": "string"
+        },
+        "measurement": {
+          "description": "`reported`, `capped`, `unreported` or `not_applicable`.",
+          "type": "string"
+        },
+        "model": {
+          "description": "Model that answered; empty where none ran.",
+          "type": "string"
+        },
+        "outcome": {
+          "description": "`summarised`, `empty`, `quiet_unproven` or `other`.",
+          "type": "string"
+        },
+        "period_end_ms": {
+          "description": "Period end, Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "period_start_ms": {
+          "description": "Period start, Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "shown_messages": {
+          "description": "Bodies the model was shown.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "terms": {
+          "description": "Terms that need attention, bounded. Grounded terms aren't\nhere; the glossary list beside this section carries them.",
+          "items": {
+            "$ref": "#/$defs/GlossaryUnderstandingTermView"
+          },
+          "type": "array"
+        },
+        "terms_omitted": {
+          "description": "Attention terms past the bound, counted rather than dropped\nin silence.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "description": "A fetch or chunk bound cut the period.",
+          "type": "boolean"
+        },
+        "unknown_terms": {
+          "description": "Unknown terms the run kept, meaningful only where it reported.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unknowns_source": {
+          "description": "`summary` or `merge`, where a summary stood.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "day",
+        "period_start_ms",
+        "period_end_ms",
+        "outcome",
+        "truncated",
+        "measurement",
+        "unknowns_source",
+        "extractor",
+        "model",
+        "shown_messages",
+        "unknown_terms",
+        "candidates",
+        "terms",
+        "terms_omitted"
+      ],
+      "type": "object"
+    },
+    "GlossaryUnderstandingTermView": {
+      "description": "One term a Daily run couldn't call understood (`#3457\nunderstanding-metric-report`), as the authenticated drill-down\nnames it. The daily page's export carries none of this: a rate\nsays there's a problem, and these names are for the person who\nhas to fix it, behind the page's own credential.",
+      "properties": {
+        "in_warmup": {
+          "description": "Whether the warm-up the model saw carried it. Absent from a\nrecord an older build wrote, which didn't say.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "occurrences": {
+          "description": "Occurrences in the bodies the model was shown.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "origin": {
+          "description": "`reviewed` or `learned`, where a definition stands.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "Why it dangles, where it does.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "The metric's exact status: `reported_unknown_defined`,\n`dangling`, `capped`, `ineligible` or\n`unmeasured_no_unknown_heading`.",
+          "type": "string"
+        },
+        "term": {
+          "description": "The term as the run met it.",
+          "type": "string"
+        },
+        "unknown": {
+          "description": "Whether the model itself reported it unknown.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "term",
+        "occurrences",
+        "unknown",
+        "origin",
+        "status",
+        "reason",
+        "in_warmup"
+      ],
+      "type": "object"
+    },
     "GlossaryUseView": {
       "description": "One observed use of a term, as the page shows it.",
       "properties": {
@@ -7242,6 +7417,9 @@
     },
     {
       "$ref": "#/$defs/GlossaryGroundingResponse"
+    },
+    {
+      "$ref": "#/$defs/GlossaryUnderstandingResponse"
     }
   ],
   "description": "Generated from vibe-talk/src/contract.rs by `make -C vibe-talk contract`. Do not edit.",

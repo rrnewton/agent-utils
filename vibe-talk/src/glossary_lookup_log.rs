@@ -43,8 +43,12 @@ pub const KEEP_DAYS: i64 = 30;
 /// define a term, so a definition another channel carries reads as
 /// `miss_cross_channel_definition` rather than a hit.
 pub const ENGINE: &str = "wtf-engine-4";
-/// Record shape version.
-pub const RECORD_VERSION: u32 = 1;
+/// Record shape version. Version 2 (`#3457
+/// understanding-metric-report`) says who asked, because Daily files
+/// its unattended lookups in this same log through the same resolver
+/// and a counter-measure built on the old shape would have read the
+/// server's own homework as the reader pressing WTF?.
+pub const RECORD_VERSION: u32 = 2;
 /// The longest selection, context, term or definition kept, in characters.
 pub const MAX_TEXT_CHARS: usize = 500;
 /// The most searches one record lists.
@@ -184,6 +188,11 @@ pub struct LookupRecord {
     /// `retrieval` or `full` for an operator probe; absent for a reader's press.
     #[serde(default)]
     pub probe: Option<String>,
+    /// Who asked: `reader` for a WTF? press or a probe of one,
+    /// `daily` for the unattended cycle (`#3457`). Absent from a
+    /// version 1 line, which therefore can't be counted as either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
     /// `reviewed_hit`, `learned_hit`, `found`, `evidence`, `miss_no_evidence`,
     /// `miss_model_declined`, `miss_unlinked_source`, `miss_usage_only`,
     /// `miss_cross_channel_definition`, `miss_term_not_in_seed`,
@@ -417,6 +426,13 @@ pub fn day_files(dir: &Path) -> Vec<PathBuf> {
 /// holding it, oldest first. Malformed lines are skipped, never an error.
 #[must_use]
 pub fn read_records(path: &Path) -> Vec<LookupRecord> {
+    read_records_counted(path).0
+}
+
+/// The same read with its malformed lines counted (`#3457`), because
+/// a report that quietly drops them can't say what its log is missing.
+#[must_use]
+pub fn read_records_counted(path: &Path) -> (Vec<LookupRecord>, usize) {
     let files = if path.is_file() {
         vec![path.to_path_buf()]
     } else if path.join(LOG_SUBDIR).is_dir() {
@@ -424,18 +440,20 @@ pub fn read_records(path: &Path) -> Vec<LookupRecord> {
     } else {
         day_files(path)
     };
-    let mut out = Vec::new();
+    let (mut out, mut torn) = (Vec::new(), 0);
     for file in files {
         let Ok(text) = std::fs::read_to_string(&file) else {
+            torn += 1;
             continue;
         };
-        out.extend(
-            text.lines()
-                .filter(|line| !line.trim().is_empty())
-                .filter_map(|line| serde_json::from_str::<LookupRecord>(line).ok()),
-        );
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            match serde_json::from_str::<LookupRecord>(line) {
+                Ok(record) => out.push(record),
+                Err(_) => torn += 1,
+            }
+        }
     }
-    out
+    (out, torn)
 }
 
 /// File one glossary lookup in the private WTF log, redacted. The page and

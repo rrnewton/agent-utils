@@ -1846,6 +1846,135 @@ export interface GlossaryTermsResponse {
 }
 
 /**
+ * The answer of `GET
+ * /api/v1/channels/{channel_id}/glossary/understanding`: what this
+ * channel's recent Daily runs couldn't understand, newest first
+ * (`#3457`). Write scope, like the Discuss record itself, because
+ * these are the channel's own unknown words rather than definitions
+ * already served at read scope.
+ */
+export interface GlossaryUnderstandingResponse {
+  /**
+   * ET days the window covers.
+   */
+  days: number;
+  /**
+   * Runs in the window, newest first. Empty is no Daily run, not
+   * a week everything was understood.
+   */
+  runs: GlossaryUnderstandingRunView[];
+  /**
+   * Record lines that didn't parse.
+   */
+  torn_lines: number;
+}
+
+/**
+ * One Daily run in the drill-down.
+ */
+export interface GlossaryUnderstandingRunView {
+  /**
+   * Candidates the run judged, grounded ones included.
+   */
+  candidates: number;
+  /**
+   * ET day the period ended on, `YYYY-MM-DD`.
+   */
+  day: string;
+  /**
+   * Extractor the run was counted under.
+   */
+  extractor: string;
+  /**
+   * `reported`, `capped`, `unreported` or `not_applicable`.
+   */
+  measurement: string;
+  /**
+   * Model that answered; empty where none ran.
+   */
+  model: string;
+  /**
+   * `summarised`, `empty`, `quiet_unproven` or `other`.
+   */
+  outcome: string;
+  /**
+   * Period end, Unix milliseconds.
+   */
+  period_end_ms: number;
+  /**
+   * Period start, Unix milliseconds.
+   */
+  period_start_ms: number;
+  /**
+   * Bodies the model was shown.
+   */
+  shown_messages: number;
+  /**
+   * Terms that need attention, bounded. Grounded terms aren't
+   * here; the glossary list beside this section carries them.
+   */
+  terms: GlossaryUnderstandingTermView[];
+  /**
+   * Attention terms past the bound, counted rather than dropped
+   * in silence.
+   */
+  terms_omitted: number;
+  /**
+   * A fetch or chunk bound cut the period.
+   */
+  truncated: boolean;
+  /**
+   * Unknown terms the run kept, meaningful only where it reported.
+   */
+  unknown_terms: number;
+  /**
+   * `summary` or `merge`, where a summary stood.
+   */
+  unknowns_source: string;
+}
+
+/**
+ * One term a Daily run couldn't call understood (`#3457
+ * understanding-metric-report`), as the authenticated drill-down
+ * names it. The daily page's export carries none of this: a rate
+ * says there's a problem, and these names are for the person who
+ * has to fix it, behind the page's own credential.
+ */
+export interface GlossaryUnderstandingTermView {
+  /**
+   * Whether the warm-up the model saw carried it. Absent from a
+   * record an older build wrote, which didn't say.
+   */
+  in_warmup: boolean | null;
+  /**
+   * Occurrences in the bodies the model was shown.
+   */
+  occurrences: number;
+  /**
+   * `reviewed` or `learned`, where a definition stands.
+   */
+  origin: string | null;
+  /**
+   * Why it dangles, where it does.
+   */
+  reason: string | null;
+  /**
+   * The metric's exact status: `reported_unknown_defined`,
+   * `dangling`, `capped`, `ineligible` or
+   * `unmeasured_no_unknown_heading`.
+   */
+  status: string;
+  /**
+   * The term as the run met it.
+   */
+  term: string;
+  /**
+   * Whether the model itself reported it unknown.
+   */
+  unknown: boolean;
+}
+
+/**
  * One observed use of a term, as the page shows it.
  */
 export interface GlossaryUseView {
@@ -5455,6 +5584,7 @@ export interface Contract {
   GlossaryLookupResponse: GlossaryLookupResponse;
   GlossaryTermsResponse: GlossaryTermsResponse;
   GlossaryGroundingResponse: GlossaryGroundingResponse;
+  GlossaryUnderstandingResponse: GlossaryUnderstandingResponse;
 }
 
 /** A contract type a peer may extend with new `type` tags. */

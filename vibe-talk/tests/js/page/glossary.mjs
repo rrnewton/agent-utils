@@ -795,3 +795,98 @@ test("`#3462 wtf-grounding-page`: a slow dated check doesn't land under the next
   assert.equal(page.el("glossary-popover-grounding").hidden, true, "a definition nobody found got a verdict");
   assert.equal(page.el("glossary-popover-ask").hidden, false);
 });
+
+/** `#3457`: two runs and a quiet day, as the authenticated route serves them. */
+const UNDERSTANDING = {
+  days: 7,
+  torn_lines: 1,
+  runs: [
+    {
+      day: "2026-12-29", period_start_ms: 1798477200000, period_end_ms: 1798563600000,
+      outcome: "summarised", truncated: true, measurement: "reported", unknowns_source: "merge",
+      extractor: "shown-glossary-terms-plus-reported-unknowns/v8", model: "small",
+      shown_messages: 400, unknown_terms: 3, candidates: 9, terms_omitted: 2,
+      terms: [
+        { term: "wave three", occurrences: 4, unknown: true, origin: null,
+          status: "dangling", reason: "no_definition", in_warmup: false },
+        { term: "quiesce", occurrences: 1, unknown: true, origin: "reviewed",
+          status: "reported_unknown_defined", reason: null, in_warmup: true },
+        { term: "<img src=x onerror=boom>", occurrences: 1, unknown: true, origin: null,
+          status: "capped", reason: null, in_warmup: null },
+      ],
+    },
+    {
+      day: "2026-12-28", period_start_ms: 1798390800000, period_end_ms: 1798477200000,
+      outcome: "quiet_unproven", truncated: false, measurement: "not_applicable",
+      unknowns_source: "", extractor: "shown-glossary-terms-plus-reported-unknowns/v8",
+      model: "", shown_messages: 0, unknown_terms: 0, candidates: 0, terms: [], terms_omitted: 0,
+    },
+  ],
+};
+
+const understandingBox = (page) => page.el("glossary-panel-list").descendants()
+  .find((node) => String(node.className).split(/\s+/).includes("glossary-understanding"));
+
+for (const size of [PHONE, DESK]) {
+  test(`\`#3457 understanding-metric-report\`: the glossary carries what Daily didn't understand, folded, with the terms as text (${size.name})`, async () => {
+    const page = await glossaryPage(size, {
+      arrange: (p) => { p.glossaryUnderstanding = UNDERSTANDING; },
+    });
+    await pressWtf(page);
+    await openGlossary(page);
+    assert.equal(page.glossaryUnderstandingReads.length, 1, "the panel didn't read the drill-down");
+    assert.match(page.glossaryUnderstandingReads[0], /glossary\/understanding\?days=7$/);
+    const box = understandingBox(page);
+    assert.ok(box, "no drill-down stands in the glossary");
+    assert.equal(box.tagName, "details");
+    assert.ok(!box.open, "a week of runs pushed the glossary off the screen by default");
+    const words = box.text();
+    assert.match(words, /What Daily didn't understand/);
+    assert.match(words, /2026-12-29 Summarised, truncated, unknowns reported \(merge\)/);
+    assert.match(words, /400 shown messages, 9 candidates, 3 unknown terms kept/);
+    assert.match(words, /wave three/);
+    assert.match(words, /not grounded · no definition · 4 shown occurrences · missed the warm-up/);
+    assert.match(words, /quiesce/);
+    assert.match(words, /defined, but the model still reported it unknown · 1 shown occurrence · reached the warm-up/);
+    assert.match(words, /2 more terms need attention/);
+    assert.match(words, /2026-12-28 Quiet, unproven/);
+    assert.match(words, /No model answered, so this run judged no terms/);
+    assert.match(words, /1 record lines didn't parse/);
+    assert.ok(!box.descendants().some((node) => node.tagName === "img"),
+      "channel text became markup in the drill-down");
+    assert.deepStrictEqual(shownTerms(page).filter((term) => ALPHABETICAL.includes(term)),
+      ALPHABETICAL, "the drill-down moved the glossary under it");
+    // A search is a search of the glossary.
+    const search = page.el("glossary-panel-search");
+    search.value = "runner";
+    await search.dispatch("input", tap(search));
+    await page.settle();
+    assert.ok(!understandingBox(page), "the drill-down stood over a search");
+  });
+}
+
+test("`#3457 understanding-metric-report`: no Daily run, an older server and a malformed run each say so, and none costs the glossary", async () => {
+  const empty = await glossaryPage(DESK);
+  await pressWtf(empty);
+  await openGlossary(empty);
+  assert.match(understandingBox(empty).text(), /No data: no Daily run ended in this window/);
+  assert.deepStrictEqual(shownTerms(empty), ALPHABETICAL);
+
+  const older = await glossaryPage(DESK, { arrange: (p) => { p.glossaryUnderstanding = null; } });
+  await pressWtf(older);
+  await openGlossary(older);
+  assert.match(understandingBox(older).text(), /couldn't be read here\. The glossary below still stands/);
+  assert.deepStrictEqual(shownTerms(older), ALPHABETICAL);
+
+  const broken = await glossaryPage(DESK, {
+    arrange: (p) => {
+      p.glossaryUnderstanding = { days: 7, torn_lines: 0,
+        runs: [{ ...UNDERSTANDING.runs[0], terms: [{ term: "x" }] }] };
+    },
+  });
+  await pressWtf(broken);
+  await openGlossary(broken);
+  assert.match(understandingBox(broken).text(), /couldn't be read here/,
+    "a half-read run drew as a week with fewer unknown words");
+  assert.deepStrictEqual(shownTerms(broken), ALPHABETICAL);
+});

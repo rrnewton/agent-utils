@@ -36,7 +36,7 @@ use crate::glossary_resolver::{occurrences, Status};
 pub use crate::glossary_resolver::{Definition, Origin};
 
 /// Shape version.
-pub const RECORD_VERSION: u32 = 5;
+pub const RECORD_VERSION: u32 = 6;
 /// The series a record belongs to: candidate extractor plus the
 /// grounding rules its snapshot was taken under.
 ///
@@ -121,7 +121,26 @@ pub const RECORD_VERSION: u32 = 5;
 /// about, which moves learning outcomes on its own. The record shape
 /// moved with it ([`RECORD_VERSION`] 5): `reference_extractor` and
 /// the counts, both absent from an older record.
-pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v7";
+///
+/// `v8` (`#3457 understanding-metric-report`) adds the counter-measures
+/// a daily page needs beside the language rates: citations the draft
+/// attempted and the shown unread messages its standing citations
+/// reach, the definition requests still unanswered when the run
+/// finished, the fetch bound, and whether each candidate reached the
+/// warm-up. None of that changes a candidate or a grounded verdict,
+/// and the series still splits, because an older record's absent
+/// counter-measures are no data and pooling them as zeros would
+/// invent a week where nothing was cited and nobody was waiting.
+/// The record shape moved with it ([`RECORD_VERSION`] 6), every new
+/// field optional so an older record keeps saying it didn't measure
+/// them.
+pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v8";
+/// The aggregate export's own schema name (`#3457`). A report
+/// generator refuses a schema it doesn't know rather than formatting
+/// counts whose meaning moved under it.
+pub const EXPORT_SCHEMA: &str = "understanding-export/v1";
+/// The zone a report day belongs to, the daily page's own.
+pub const REPORT_TIMEZONE: &str = "America/New_York";
 /// The longest standing summary whose terms the record scans: the
 /// repair's draft bound, its definition packet and its slack, with a
 /// little room for the headings around them (`#3464
@@ -228,6 +247,24 @@ pub struct TermOutcomeFact {
     pub outcome: TermOutcome,
 }
 
+/// Definition requests still waiting when a run finished (`#3457`),
+/// counted rather than named. This is a snapshot of standing work,
+/// never a flow: a roll-up takes each channel's latest run, because
+/// summing seven snapshots would count one waiting term seven times
+/// and read patience as a growing backlog. A legacy prose question
+/// an older build left standing counts as one batch beside the
+/// envelope batches, since the coding agent owes it an answer too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnansweredDefinitionRequests {
+    /// Batches standing, a legacy prose question included.
+    pub batches: usize,
+    /// Terms still unanswered across those batches.
+    pub terms: usize,
+    /// Terms whose request hadn't reached the channel yet, which is
+    /// this server's backlog rather than the coding agent's silence.
+    pub terms_not_posted: usize,
+}
+
 /// Facts one run holds.
 #[derive(Clone, Debug, Default)]
 pub struct RunFacts {
@@ -281,8 +318,24 @@ pub struct RunFacts {
     /// The summary prose that stands, repaired where one was accepted.
     /// Candidates and the unknown list beside it still describe the draft.
     pub summary: String,
-    /// Cited messages.
+    /// The configured fetch bound (`daily_max_messages`), where the
+    /// caller knows it. A bound change moves what a truncated day
+    /// can show, so the series identity carries it (`#3457`).
+    pub daily_max_messages: Option<usize>,
+    /// Cited messages standing in the summary.
     pub cited_messages: usize,
+    /// Their ids, so the metric itself can say how many reach a
+    /// shown unread message. Ids stay in this call; the record
+    /// keeps counts alone.
+    pub cited_ids: Vec<String>,
+    /// Distinct citation ids the draft wrote, before the packet
+    /// dropped invented, outside and owner citations. The draft's
+    /// count, never the repair's, because a repair only ever sees
+    /// the cleaned draft and would flatter every day it touched.
+    /// Absent where no summary stood.
+    pub citations_attempted: Option<usize>,
+    /// Definition requests standing when the run finished.
+    pub unanswered_definition_requests: Option<UnansweredDefinitionRequests>,
     /// Reported unknowns kept.
     pub unknown_terms: Vec<String>,
     /// Channel definitions before model answered.
@@ -391,10 +444,23 @@ pub struct Views {
     pub learned_from_pending: usize,
     /// Recurring.
     pub recurring: Recurring,
-    /// Summary terms with sourced definition on file. Panel draws no link.
+    /// Summary terms with sourced definition on file.
     pub summary_terms_with_sourced_definition: usize,
-    /// Cited messages.
+    /// Cited messages standing in the summary, read ones included:
+    /// Daily covers a period whole, so this alone can't say whether
+    /// the summary still indexes what the reader hasn't read.
     pub cited_messages: usize,
+    /// Distinct citation ids the draft wrote (`#3457`). Absent from
+    /// an older record, and absent stays absent in a roll-up that
+    /// holds one, because a partial sum would read as a whole week.
+    #[serde(default)]
+    pub citations_attempted: Option<usize>,
+    /// Standing citations that reach a shown unread message. Shown
+    /// matters: Daily may cite a period message a discarded chunk
+    /// held, and counting that against the shown unread denominator
+    /// could put the share past one.
+    #[serde(default)]
+    pub cited_shown_unread_messages: Option<usize>,
 }
 
 impl Views {
@@ -418,8 +484,25 @@ pub struct Rates {
     pub dangling_of_candidates: Option<f64>,
     /// Recurring/defined seen.
     pub recurring_of_defined_seen: Option<f64>,
-    /// Sourced summary terms/summary terms.
+    /// Sourced summary terms/summary terms, where every summary in
+    /// the population was measured. A capped unknown list doesn't
+    /// unmeasure the summary's own terms, so this stands where the
+    /// language rates can't.
     pub sourced_of_summary_terms: Option<f64>,
+    /// Reviewed grounded/grounded (`#3457`): the reviewed share, so
+    /// a week that grounds more by trusting more learned rows says
+    /// so beside the grounded rate.
+    #[serde(default)]
+    pub reviewed_of_grounded: Option<f64>,
+    /// Cited shown unread/shown unread. The counter-measure for a
+    /// summary that stops indexing the reader's unread news.
+    #[serde(default)]
+    pub cited_shown_unread_of_shown_unread: Option<f64>,
+    /// Citations standing/citations the draft attempted. The packet
+    /// drops invented, outside and owner citations alike, so the
+    /// remainder didn't stand rather than all of it being invented.
+    #[serde(default)]
+    pub citations_standing_of_attempted: Option<f64>,
 }
 
 /// Candidate drill-down.
@@ -439,6 +522,12 @@ pub struct CandidateRecord {
     pub reason: Option<String>,
     /// Glossary outcome where reported.
     pub glossary_outcome: Option<TermOutcome>,
+    /// Whether the warm-up the model saw carried this term (`#3457`),
+    /// so the drill-down can tell a term the warm-up never reached
+    /// from one it reached and couldn't save. Absent from an older
+    /// record, which didn't say.
+    #[serde(default)]
+    pub in_warmup: Option<bool>,
 }
 
 /// One record.
@@ -498,6 +587,15 @@ pub struct UnderstandingRecord {
     /// [`crate::glossary_references`] for what each shape doesn't claim.
     #[serde(default)]
     pub references: crate::glossary_references::ReferenceCounts,
+    /// The fetch bound this run was configured with (`#3457`), absent
+    /// from an older record.
+    #[serde(default)]
+    pub daily_max_messages: Option<usize>,
+    /// Definition requests standing when the run finished. Absent
+    /// from an older record, which is no data rather than nobody
+    /// waiting.
+    #[serde(default)]
+    pub unanswered_definition_requests: Option<UnansweredDefinitionRequests>,
     /// Denominators.
     pub denominators: Denominators,
     /// Views.
@@ -529,11 +627,15 @@ fn rate(numerator: usize, denominator: usize, scale: f64) -> Option<f64> {
     }
 }
 
-fn rates(d: &Denominators, v: &Views, reported: bool) -> Rates {
-    rates_capped(d, v, reported, false)
-}
-fn rates_capped(d: &Denominators, v: &Views, reported: bool, capped: bool) -> Rates {
-    let reported = reported && !capped;
+/// Every rate a record or one population carries, from summed counts
+/// alone. `reported` gates the language rates, because a capped or
+/// missing unknown list can't say what the model understood, while
+/// the summary's own terms and its citations were measured either
+/// way and keep their rates (`#3457`). A summary past the repair
+/// bound wasn't scanned at all, so `summary_measured` takes the
+/// sourced share away rather than letting a partial denominator
+/// stand for the population.
+fn rates(d: &Denominators, v: &Views, reported: bool, summary_measured: bool) -> Rates {
     Rates {
         unknown_per_100_shown_messages: reported
             .then(|| rate(v.unknown_terms, d.shown_messages, 100.0))
@@ -550,7 +652,7 @@ fn rates_capped(d: &Denominators, v: &Views, reported: bool, capped: bool) -> Ra
         recurring_of_defined_seen: reported
             .then(|| rate(v.recurring.terms, d.defined_candidates_seen, 1.0))
             .flatten(),
-        sourced_of_summary_terms: reported
+        sourced_of_summary_terms: summary_measured
             .then(|| {
                 rate(
                     v.summary_terms_with_sourced_definition,
@@ -559,6 +661,15 @@ fn rates_capped(d: &Denominators, v: &Views, reported: bool, capped: bool) -> Ra
                 )
             })
             .flatten(),
+        reviewed_of_grounded: reported
+            .then(|| rate(v.grounded_reviewed, v.grounded, 1.0))
+            .flatten(),
+        cited_shown_unread_of_shown_unread: v
+            .cited_shown_unread_messages
+            .and_then(|cited| rate(cited, d.shown_unread, 1.0)),
+        citations_standing_of_attempted: v
+            .citations_attempted
+            .and_then(|attempted| rate(v.cited_messages, attempted, 1.0)),
     }
 }
 
@@ -601,6 +712,26 @@ pub fn record(facts: &RunFacts) -> UnderstandingRecord {
         newly_learned: facts.newly_learned.len(),
         learned_from_pending: facts.learned_from_pending.len(),
         cited_messages: facts.cited_messages,
+        citations_attempted: facts.citations_attempted,
+        // Distinct standing citations reaching a body the model was
+        // shown and the reader hadn't settled (`#3457`). The shown
+        // entries decide it, because only they know which bodies
+        // survived the chunks and what their read state was.
+        cited_shown_unread_messages: facts.citations_attempted.map(|_| {
+            let unread: BTreeSet<&str> = facts
+                .shown
+                .iter()
+                .filter(|entry| !entry.configured_owner && !entry.settled)
+                .map(|entry| entry.id.as_str())
+                .collect();
+            facts
+                .cited_ids
+                .iter()
+                .map(String::as_str)
+                .filter(|id| unread.contains(id))
+                .collect::<BTreeSet<_>>()
+                .len()
+        }),
         ..Views::default()
     };
     let mut candidates = Vec::new();
@@ -708,6 +839,7 @@ pub fn record(facts: &RunFacts) -> UnderstandingRecord {
             status: status.into(),
             reason,
             glossary_outcome: outcome,
+            in_warmup: Some(in_warmup.contains(norm)),
         });
     }
     // The standing summary's terms read the definitions held after
@@ -829,7 +961,14 @@ pub fn record(facts: &RunFacts) -> UnderstandingRecord {
         repair: facts.repair,
         reference_extractor: crate::glossary_references::REFERENCE_EXTRACTOR.into(),
         references,
-        rates: rates_capped(&denominators, &views, reported, facts.unknowns_capped),
+        daily_max_messages: facts.daily_max_messages,
+        unanswered_definition_requests: facts.unanswered_definition_requests,
+        rates: rates(
+            &denominators,
+            &views,
+            reported && !facts.unknowns_capped,
+            !summary_past_bound,
+        ),
         denominators,
         views,
         // What the shapes don't claim, named one remainder at a time
@@ -863,55 +1002,158 @@ pub fn record(facts: &RunFacts) -> UnderstandingRecord {
     }
 }
 
-/// Aggregate for one extractor only.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Aggregate {
-    /// Extractor; empty when no records.
+/// What makes two runs comparable at all (`#3457
+/// understanding-metric-report`).
+///
+/// The extractor alone wasn't enough, and pooling on it was the trap
+/// this phase exists to close: a model change, a prompt change, a
+/// new reference extractor or a moved cap all changed what a rate
+/// meant while the extractor name stood still, and the old aggregate
+/// listed the models it had pooled as though naming them made the
+/// sum honest. Every field here therefore splits the series. The
+/// warm-up fingerprint deliberately doesn't, because the warm-up's
+/// content is supposed to move as the glossary learns — that's the
+/// improvement the metric is watching for, not a change in the
+/// ruler. Channel composition doesn't split it either: the export
+/// carries a channel count, and a deployment that enables a channel
+/// mid-window changes what the aggregate covers, which the caveats
+/// say out loud rather than a hash of private ids pretending to
+/// solve it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SeriesIdentity {
+    /// Candidate extractor and grounding rules.
     pub extractor: String,
+    /// Record shape version, beside the extractor because a shape
+    /// can move where a name doesn't.
+    pub record_version: u32,
+    /// Model the run named; empty where no model ran.
+    pub model: String,
+    /// System-prompt fingerprint; zero where no model ran.
+    pub prompt_fingerprint: u64,
+    /// Reference-shape extractor; empty where shapes went unmeasured.
+    pub reference_extractor: String,
+    /// Configured learning cap. It decides how much of a busy day
+    /// reads capped rather than dangling.
+    pub glossary_cap: usize,
+    /// Configured fetch bound, absent from an older record.
+    pub daily_max_messages: Option<usize>,
+}
+
+/// Which runs inside one series may share a denominator (`#3457`).
+///
+/// Quiet and busy days stay apart, and so do the ways a summarised
+/// day can fail to measure itself. A truncated day showed the newest
+/// messages of a longer period, a merge reported unknowns for chunks
+/// it never read whole, and a capped or missing unknown list can't
+/// say what the model understood at all — pooling any of those with
+/// a whole, reported day would let the shape of the week masquerade
+/// as the language getting better. There is no pooled headline
+/// anywhere in the export for the same reason.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Population {
+    /// `summarised`, `empty`, `quiet_unproven`, or `other` for a
+    /// record this build doesn't know the outcome of.
+    pub outcome: String,
+    /// A fetch or chunk bound cut the period.
+    pub truncated: bool,
+    /// `reported`, `capped` or `unreported` for a summary;
+    /// `not_applicable` where no model answered.
+    pub measurement: String,
+    /// `summary` or `merge` where a summary stood, else empty.
+    pub unknowns_source: String,
+}
+
+/// One population's summed counts and the rates this module computed
+/// from them. A report generator formats these and recomputes
+/// nothing, which the shared fixtures pin in both languages.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PopulationAggregate {
+    /// Which runs these are.
+    pub population: Population,
     /// Records.
     pub records: usize,
-    /// Rate-eligible reported records (capped excluded).
-    pub reported_records: usize,
-    /// Summarised records missing heading.
-    pub unreported_records: usize,
-    /// Records whose unknown list was capped.
-    pub capped_records: usize,
-    /// Truncated records.
-    pub truncated_records: usize,
-    /// Empty records.
-    pub empty_records: usize,
-    /// Quiet but unproven records.
-    pub quiet_unproven_records: usize,
+    /// Distinct channels, counted and never named.
+    pub channels: usize,
+    /// Earliest period end in the population.
+    pub first_period_end_ms: i64,
+    /// Latest period end.
+    pub last_period_end_ms: i64,
     /// Records whose standing summary came from the repair pass.
-    #[serde(default)]
     pub repaired_records: usize,
-    /// The draft checks, summed. Counts alone, as every aggregate here.
-    #[serde(default)]
+    /// Records whose summary past the repair bound went unscanned,
+    /// which is why a sourced share may be absent beside counts.
+    pub summary_terms_unmeasured_records: usize,
+    /// The draft checks, summed.
     pub repair: RepairCounts,
-    /// Reference extractors seen; empty where no record measured the
-    /// shapes, which is how an aggregate says no data.
-    #[serde(default)]
-    pub reference_extractors: Vec<String>,
-    /// Reference shapes, summed. Distinct counts stay record-distinct,
-    /// as candidates do, since an aggregate holds no names.
-    #[serde(default)]
+    /// Reference shapes, summed where an extractor counted them.
+    /// Distinct counts stay record-distinct, as candidates do, since
+    /// an aggregate holds no names.
     pub references: crate::glossary_references::ReferenceCounts,
-    /// Models seen.
-    pub models: Vec<String>,
-    /// Unmeasured views union.
+    /// Unmeasured views, unioned.
     pub not_measured: Vec<String>,
-    /// Lost gap total ms.
+    /// Lost gap total, in milliseconds.
     pub gap_ms: i64,
-    /// Denominators all records.
+    /// Denominators, summed. Never an average of daily percentages.
     pub denominators: Denominators,
-    /// Denominators rate-eligible reported records only.
-    pub reported_denominators: Denominators,
-    /// Views all records.
+    /// Views, summed over exactly the same records.
     pub views: Views,
-    /// Views reported only is derivable? Rates use reported subsets below.
-    pub reported_views: Views,
-    /// Rates from appropriate sums.
+    /// Rates from the sums above.
     pub rates: Rates,
+}
+
+/// One comparable series: an identity and its populations, kept
+/// apart inside it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Series {
+    /// What these runs share.
+    pub identity: SeriesIdentity,
+    /// Earliest period end across its populations.
+    pub first_period_end_ms: i64,
+    /// Latest period end.
+    pub last_period_end_ms: i64,
+    /// Populations in reading order.
+    pub populations: Vec<PopulationAggregate>,
+}
+
+fn identity_of(record: &UnderstandingRecord) -> SeriesIdentity {
+    SeriesIdentity {
+        extractor: record.extractor.clone(),
+        record_version: record.v,
+        model: record.model.clone(),
+        prompt_fingerprint: record.prompt_fingerprint,
+        reference_extractor: record.reference_extractor.clone(),
+        glossary_cap: record.views.glossary_cap,
+        daily_max_messages: record.daily_max_messages,
+    }
+}
+
+pub(crate) fn population_of(record: &UnderstandingRecord) -> Population {
+    let outcome = match record.outcome.as_str() {
+        "summarised" | "empty" | "quiet_unproven" => record.outcome.clone(),
+        _ => "other".to_owned(),
+    };
+    let summarised = outcome == "summarised";
+    Population {
+        measurement: if !summarised {
+            "not_applicable".to_owned()
+        } else if record.unknowns_capped {
+            "capped".to_owned()
+        } else if record.unknowns_reported {
+            "reported".to_owned()
+        } else {
+            "unreported".to_owned()
+        },
+        unknowns_source: if !summarised {
+            String::new()
+        } else {
+            match record.unknowns_source.as_str() {
+                "summary" | "merge" => record.unknowns_source.clone(),
+                _ => "other".to_owned(),
+            }
+        },
+        outcome,
+        truncated: record.truncated,
+    }
 }
 
 fn add_denominators(into: &mut Denominators, d: &Denominators) {
@@ -931,6 +1173,18 @@ fn add_denominators(into: &mut Denominators, d: &Denominators) {
     into.summary_terms += d.summary_terms;
     into.defined_candidates_seen += d.defined_candidates_seen;
 }
+
+/// Sum a count every record must have measured. One absent record
+/// makes the population's count absent, because a partial sum
+/// wearing a whole population's name is worse than no number.
+fn add_measured(into: &mut Option<usize>, value: Option<usize>, first: bool) {
+    *into = match (*into, value, first) {
+        (_, held, true) => held,
+        (Some(total), Some(held), false) => Some(total + held),
+        _ => None,
+    };
+}
+
 fn add_views(into: &mut Views, v: &Views, first: bool) {
     into.unknown_terms += v.unknown_terms;
     into.grounded += v.grounded;
@@ -956,107 +1210,529 @@ fn add_views(into: &mut Views, v: &Views, first: bool) {
     into.recurring.occurrences += v.recurring.occurrences;
     into.recurring.not_in_warmup += v.recurring.not_in_warmup;
     into.recurring.in_warmup_still_unknown += v.recurring.in_warmup_still_unknown;
-    into.recurring.redefined_or_ambiguous = match (
-        into.recurring.redefined_or_ambiguous,
+    add_measured(
+        &mut into.recurring.redefined_or_ambiguous,
         v.recurring.redefined_or_ambiguous,
         first,
-    ) {
-        (_, Some(b), true) => Some(b),
-        (Some(a), Some(b), false) => Some(a + b),
-        _ => None,
-    };
+    );
     into.summary_terms_with_sourced_definition += v.summary_terms_with_sourced_definition;
     into.cited_messages += v.cited_messages;
+    add_measured(&mut into.citations_attempted, v.citations_attempted, first);
+    add_measured(
+        &mut into.cited_shown_unread_messages,
+        v.cited_shown_unread_messages,
+        first,
+    );
 }
 
-/// Aggregate same-extractor records; callers split first.
-#[must_use]
-fn aggregate(records: &[UnderstandingRecord]) -> Aggregate {
-    let Some(first) = records.first() else {
-        return Aggregate::default();
+fn aggregate_population(
+    population: Population,
+    records: &[UnderstandingRecord],
+) -> PopulationAggregate {
+    let mut out = PopulationAggregate {
+        population,
+        first_period_end_ms: i64::MAX,
+        last_period_end_ms: i64::MIN,
+        ..PopulationAggregate::default()
     };
-    let extractor = first.extractor.clone();
-    let mut out = Aggregate {
-        extractor: extractor.clone(),
-        ..Aggregate::default()
-    };
-    let (mut models, mut not_measured, mut reference_extractors) =
-        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    for (i, r) in records
-        .iter()
-        .filter(|r| r.extractor == extractor)
-        .enumerate()
-    {
+    let (mut channels, mut not_measured) = (BTreeSet::new(), BTreeSet::new());
+    for (index, record) in records.iter().enumerate() {
         out.records += 1;
-        out.gap_ms += r.gap_ms;
-        if r.truncated {
-            out.truncated_records += 1;
-        }
-        if r.unknowns_capped {
-            out.capped_records += 1;
-        }
-        if r.outcome == "empty" {
-            out.empty_records += 1;
-        }
-        if r.outcome == "quiet_unproven" {
-            out.quiet_unproven_records += 1;
-        }
-        if r.summary_pass == "repaired" {
+        channels.insert(record.channel.clone());
+        out.first_period_end_ms = out.first_period_end_ms.min(record.period.1);
+        out.last_period_end_ms = out.last_period_end_ms.max(record.period.1);
+        out.gap_ms += record.gap_ms;
+        if record.summary_pass == "repaired" {
             out.repaired_records += 1;
         }
-        out.repair.checked += r.repair.checked;
-        out.repair.grounded += r.repair.grounded;
-        out.repair.repaired += r.repair.repaired;
-        out.repair.dangling += r.repair.dangling;
-        out.repair.unattempted += r.repair.unattempted;
-        out.repair.ineligible += r.repair.ineligible;
-        out.repair.unglossed += r.repair.unglossed;
-        out.repair.unknown_terms_cut_by_parser += r.repair.unknown_terms_cut_by_parser;
-        out.repair.logical_model_calls += r.repair.logical_model_calls;
-        if !r.model.is_empty() {
-            models.insert(r.model.clone());
+        if record
+            .not_measured
+            .iter()
+            .any(|held| held == "summary_terms_past_the_repair_bound")
+        {
+            out.summary_terms_unmeasured_records += 1;
         }
-        not_measured.extend(r.not_measured.clone());
-        if !r.reference_extractor.is_empty() {
-            reference_extractors.insert(r.reference_extractor.clone());
-            out.references.add(r.references);
+        out.repair.checked += record.repair.checked;
+        out.repair.grounded += record.repair.grounded;
+        out.repair.repaired += record.repair.repaired;
+        out.repair.dangling += record.repair.dangling;
+        out.repair.unattempted += record.repair.unattempted;
+        out.repair.ineligible += record.repair.ineligible;
+        out.repair.unglossed += record.repair.unglossed;
+        out.repair.unknown_terms_cut_by_parser += record.repair.unknown_terms_cut_by_parser;
+        out.repair.logical_model_calls += record.repair.logical_model_calls;
+        not_measured.extend(record.not_measured.clone());
+        if !record.reference_extractor.is_empty() {
+            out.references.add(record.references);
         }
-        add_denominators(&mut out.denominators, &r.denominators);
-        add_views(&mut out.views, &r.views, i == 0);
-        if r.unknowns_reported && !r.unknowns_capped {
-            out.reported_records += 1;
-            let first_rep = out.reported_records == 1;
-            add_denominators(&mut out.reported_denominators, &r.denominators);
-            add_views(&mut out.reported_views, &r.views, first_rep);
-        } else if r.outcome == "summarised" && !r.unknowns_reported {
-            out.unreported_records += 1;
-        }
+        add_denominators(&mut out.denominators, &record.denominators);
+        add_views(&mut out.views, &record.views, index == 0);
     }
-    out.models = models.into_iter().collect();
+    if records.is_empty() {
+        out.first_period_end_ms = 0;
+        out.last_period_end_ms = 0;
+    }
+    out.channels = channels.len();
     out.not_measured = not_measured.into_iter().collect();
-    out.reference_extractors = reference_extractors.into_iter().collect();
     out.rates = rates(
-        &out.reported_denominators,
-        &out.reported_views,
-        out.reported_records > 0,
+        &out.denominators,
+        &out.views,
+        out.population.measurement == "reported",
+        out.summary_terms_unmeasured_records == 0,
     );
     out
 }
 
-/// Split by extractor, never pool.
+fn population_order(population: &Population) -> (u8, bool, u8, String) {
+    let outcome = match population.outcome.as_str() {
+        "summarised" => 0,
+        "empty" => 1,
+        "quiet_unproven" => 2,
+        _ => 3,
+    };
+    let measurement = match population.measurement.as_str() {
+        "reported" => 0,
+        "capped" => 1,
+        "unreported" => 2,
+        _ => 3,
+    };
+    (
+        outcome,
+        population.truncated,
+        measurement,
+        population.unknowns_source.clone(),
+    )
+}
+
+/// Group records into comparable series and, inside each, the
+/// populations that may share a denominator (`#3457`). Series read
+/// in the order they first appear, so a version or model change
+/// stands where it happened rather than where its name sorts.
 #[must_use]
-pub fn aggregate_by_extractor(records: &[UnderstandingRecord]) -> BTreeMap<String, Aggregate> {
-    let mut groups: BTreeMap<String, Vec<UnderstandingRecord>> = BTreeMap::new();
-    for r in records {
+pub fn series_of(records: &[UnderstandingRecord]) -> Vec<Series> {
+    let mut groups: BTreeMap<SeriesIdentity, BTreeMap<Population, Vec<UnderstandingRecord>>> =
+        BTreeMap::new();
+    for record in records {
         groups
-            .entry(r.extractor.clone())
+            .entry(identity_of(record))
             .or_default()
-            .push(r.clone());
+            .entry(population_of(record))
+            .or_default()
+            .push(record.clone());
     }
-    groups
+    let mut series: Vec<Series> = groups
+        .into_iter()
+        .map(|(identity, populations)| {
+            let mut populations: Vec<PopulationAggregate> = populations
+                .into_iter()
+                .map(|(population, held)| aggregate_population(population, &held))
+                .collect();
+            populations.sort_by_key(|held| population_order(&held.population));
+            Series {
+                first_period_end_ms: populations
+                    .iter()
+                    .map(|held| held.first_period_end_ms)
+                    .min()
+                    .unwrap_or(0),
+                last_period_end_ms: populations
+                    .iter()
+                    .map(|held| held.last_period_end_ms)
+                    .max()
+                    .unwrap_or(0),
+                identity,
+                populations,
+            }
+        })
+        .collect();
+    series.sort_by(|a, b| {
+        a.first_period_end_ms
+            .cmp(&b.first_period_end_ms)
+            .then_with(|| a.identity.cmp(&b.identity))
+    });
+    series
+}
+
+/// One report day. A day no run ended on is `no_data` with no
+/// series at all, because a zero there would read as a quiet day
+/// somebody measured.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DayExport {
+    /// ET calendar day, `YYYY-MM-DD`, by period end.
+    pub day: String,
+    /// `data` or `no_data`.
+    pub status: String,
+    /// Records ending that day.
+    pub records: usize,
+    /// That day's series, unpooled.
+    pub series: Vec<Series>,
+}
+
+/// Logged reader WTF? presses under one engine and model (`#3457`).
+///
+/// A cache hit calls no model, so it stands in a row of its own
+/// rather than being assigned to whichever model a neighbouring
+/// press used. That makes each row's miss share honest about the
+/// presses in it and useless as a whole-week hit rate, which is
+/// exactly why the export offers no pooled one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WtfSeries {
+    /// Lookup engine tag.
+    pub engine: String,
+    /// Model called, absent where none was.
+    pub model: Option<String>,
+    /// Logged reader presses.
+    pub presses: usize,
+    /// Presses a definition answered.
+    pub hits: usize,
+    /// Presses that came back a named miss.
+    pub misses: usize,
+    /// Presses infrastructure failed.
+    pub errors: usize,
+    /// Presses a budget kept from running, which aren't misses.
+    pub unattempted: usize,
+    /// Outcomes this build doesn't classify.
+    pub other: usize,
+    /// Every outcome, counted exactly.
+    pub outcomes: BTreeMap<String, usize>,
+    /// Misses/presses in this row alone.
+    pub misses_of_presses: Option<f64>,
+}
+
+/// What the lookup log can say about WTF? in the window.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WtfExport {
+    /// `logged_only` where reader presses stand, else `no_data`.
+    /// Never a measured zero: logging can be off, a day file can
+    /// reach its cap, and this export reads files alone.
+    pub status: String,
+    /// Reader presses by engine and model.
+    pub series: Vec<WtfSeries>,
+    /// Log lines from before the log said who asked, which can't be
+    /// told from Daily's own lookups and so count as neither.
+    pub unclassified_records: usize,
+    /// Daily's unattended lookups, excluded from the presses.
+    pub daily_lookup_records: usize,
+    /// Operator probes, excluded the same way.
+    pub probe_records: usize,
+    /// Lines that didn't parse, plus instants that didn't.
+    pub torn_lines: usize,
+}
+
+/// Definition requests standing at the window's end, as far as the
+/// records can say.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UnansweredExport {
+    /// `measured`, `partial` where some channel's latest run
+    /// predates the snapshot, or `no_data`.
+    pub status: String,
+    /// Channels whose latest run carried a snapshot.
+    pub channels_measured: usize,
+    /// Channels whose latest run didn't.
+    pub channels_unmeasured: usize,
+    /// Batches standing across the measured channels.
+    pub batches: usize,
+    /// Terms still unanswered.
+    pub terms: usize,
+    /// Terms whose request hadn't reached the channel yet.
+    pub terms_not_posted: usize,
+    /// Latest period end among the snapshots used.
+    pub latest_period_end_ms: Option<i64>,
+}
+
+/// The aggregate that may leave the deployment (`#3457`): counts,
+/// rates, denominators, reasons and versions, with no channel id,
+/// term or message text anywhere in it. `scripts/gate_stats.py`
+/// formats this and learns nothing about what dangling means.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UnderstandingExport {
+    /// [`EXPORT_SCHEMA`].
+    pub schema: String,
+    /// Zone the days belong to.
+    pub timezone: String,
+    /// First ET day in the window.
+    pub first_day: String,
+    /// Last ET day, which the daily page checks against its own.
+    pub last_day: String,
+    /// Days in the window.
+    pub days: u32,
+    /// `data` where a Daily record stands in the window, else
+    /// `no_data`.
+    pub status: String,
+    /// Understanding record lines that didn't parse.
+    pub torn_lines: usize,
+    /// Every day, missing ones included.
+    pub daily: Vec<DayExport>,
+    /// The window's roll-up, denominators summed inside each
+    /// population and nothing pooled across them.
+    pub series: Vec<Series>,
+    /// Logged WTF? presses and misses.
+    pub wtf: WtfExport,
+    /// Definition requests still unanswered.
+    pub unanswered_definition_requests: UnansweredExport,
+    /// What a reader mustn't claim from these numbers, written
+    /// here so a formatter doesn't invent its own version.
+    pub caveats: Vec<String>,
+}
+
+fn eastern() -> jiff::tz::TimeZone {
+    jiff::tz::TimeZone::get(REPORT_TIMEZONE).unwrap_or(jiff::tz::TimeZone::UTC)
+}
+
+/// The ET calendar day an instant belongs to.
+#[must_use]
+pub fn report_day(at_ms: i64) -> Option<String> {
+    jiff::Timestamp::from_millisecond(at_ms)
+        .ok()
+        .map(|instant| instant.to_zoned(eastern()).strftime("%Y-%m-%d").to_string())
+}
+
+fn window_days(days: u32, last_day: &str) -> Result<Vec<String>, String> {
+    if days == 0 || days > 366 {
+        return Err("understanding-report: --days must be between 1 and 366".to_owned());
+    }
+    let last: jiff::civil::Date = last_day
+        .parse()
+        .map_err(|_| format!("understanding-report: --day {last_day:?} isn't a YYYY-MM-DD day"))?;
+    if last.to_string() != last_day {
+        return Err(format!(
+            "understanding-report: --day {last_day:?} isn't a YYYY-MM-DD day"
+        ));
+    }
+    let mut out = Vec::new();
+    for back in (0..i64::from(days)).rev() {
+        let day = last
+            .checked_sub(jiff::Span::new().days(back))
+            .map_err(|_| "understanding-report: that window leaves the calendar".to_owned())?;
+        out.push(day.to_string());
+    }
+    Ok(out)
+}
+
+fn records_in(records: &[UnderstandingRecord], days: &[String]) -> Vec<UnderstandingRecord> {
+    let wanted: BTreeSet<&str> = days.iter().map(String::as_str).collect();
+    records
         .iter()
-        .map(|(k, v)| (k.clone(), aggregate(v)))
+        .filter(|record| {
+            report_day(record.period.1).is_some_and(|day| wanted.contains(day.as_str()))
+        })
+        .cloned()
         .collect()
+}
+
+fn wtf_export(
+    lookups: &[crate::glossary_lookup_log::LookupRecord],
+    torn: usize,
+    days: &[String],
+) -> WtfExport {
+    let wanted: BTreeSet<&str> = days.iter().map(String::as_str).collect();
+    let mut out = WtfExport {
+        torn_lines: torn,
+        ..WtfExport::default()
+    };
+    let mut series: BTreeMap<(String, Option<String>), WtfSeries> = BTreeMap::new();
+    for record in lookups {
+        let Ok(instant) = record.ts.parse::<jiff::Timestamp>() else {
+            out.torn_lines += 1;
+            continue;
+        };
+        if !report_day(instant.as_millisecond()).is_some_and(|day| wanted.contains(day.as_str())) {
+            continue;
+        }
+        // Who asked decides everything here. Daily files its
+        // unattended lookups in this same log through the same
+        // resolver, so a line that doesn't say is unclassified
+        // rather than a reader's press by default.
+        if record.probe.is_some() {
+            out.probe_records += 1;
+            continue;
+        }
+        match record.caller.as_deref() {
+            Some("daily") => {
+                out.daily_lookup_records += 1;
+                continue;
+            }
+            Some("reader") => {}
+            _ => {
+                out.unclassified_records += 1;
+                continue;
+            }
+        }
+        let engine = if record.engine.is_empty() {
+            "unknown".to_owned()
+        } else {
+            record.engine.clone()
+        };
+        let model = record.model.clone().filter(|held| !held.is_empty());
+        let row = series
+            .entry((engine.clone(), model.clone()))
+            .or_insert_with(|| WtfSeries {
+                engine,
+                model,
+                ..WtfSeries::default()
+            });
+        row.presses += 1;
+        *row.outcomes.entry(record.outcome.clone()).or_default() += 1;
+        if record.is_hit() {
+            row.hits += 1;
+        } else if record.outcome.starts_with("miss_") {
+            row.misses += 1;
+        } else if record.outcome == "error" {
+            row.errors += 1;
+        } else if record.outcome.starts_with("unattempted") {
+            row.unattempted += 1;
+        } else {
+            row.other += 1;
+        }
+    }
+    out.series = series
+        .into_values()
+        .map(|mut row| {
+            row.misses_of_presses = rate(row.misses, row.presses, 1.0);
+            row
+        })
+        .collect();
+    out.status = if out.series.is_empty() {
+        "no_data".to_owned()
+    } else {
+        "logged_only".to_owned()
+    };
+    out
+}
+
+fn unanswered_export(records: &[UnderstandingRecord]) -> UnansweredExport {
+    // Each channel's latest run in the window, ties going to the
+    // later line. An earlier snapshot never substitutes for a
+    // latest run that didn't carry one, since what's standing now
+    // is the question.
+    let mut latest: BTreeMap<&str, (i64, usize, &UnderstandingRecord)> = BTreeMap::new();
+    for (index, record) in records.iter().enumerate() {
+        let held =
+            latest
+                .entry(record.channel.as_str())
+                .or_insert((record.period.1, index, record));
+        if (record.period.1, index) >= (held.0, held.1) {
+            *held = (record.period.1, index, record);
+        }
+    }
+    let mut out = UnansweredExport::default();
+    for (_, _, record) in latest.into_values() {
+        match record.unanswered_definition_requests {
+            Some(standing) => {
+                out.channels_measured += 1;
+                out.batches += standing.batches;
+                out.terms += standing.terms;
+                out.terms_not_posted += standing.terms_not_posted;
+                out.latest_period_end_ms = Some(
+                    out.latest_period_end_ms
+                        .map_or(record.period.1, |held| held.max(record.period.1)),
+                );
+            }
+            None => out.channels_unmeasured += 1,
+        }
+    }
+    out.status = if out.channels_measured == 0 {
+        "no_data".to_owned()
+    } else if out.channels_unmeasured > 0 {
+        "partial".to_owned()
+    } else {
+        "measured".to_owned()
+    };
+    out
+}
+
+/// Build the aggregate export for the ET days ending on `last_day`
+/// (`#3457`).
+///
+/// # Errors
+///
+/// A sentence where the day isn't a real `YYYY-MM-DD` day or the
+/// window is empty or absurd.
+pub fn export_window(
+    records: &[UnderstandingRecord],
+    lookups: &[crate::glossary_lookup_log::LookupRecord],
+    torn: usize,
+    lookup_torn: usize,
+    days: u32,
+    last_day: &str,
+) -> Result<UnderstandingExport, String> {
+    let window = window_days(days, last_day)?;
+    let kept = records_in(records, &window);
+    let daily = window
+        .iter()
+        .map(|day| {
+            let held: Vec<UnderstandingRecord> = kept
+                .iter()
+                .filter(|record| report_day(record.period.1).as_deref() == Some(day.as_str()))
+                .cloned()
+                .collect();
+            DayExport {
+                day: day.clone(),
+                status: if held.is_empty() {
+                    "no_data".to_owned()
+                } else {
+                    "data".to_owned()
+                },
+                records: held.len(),
+                series: series_of(&held),
+            }
+        })
+        .collect();
+    Ok(UnderstandingExport {
+        schema: EXPORT_SCHEMA.to_owned(),
+        timezone: REPORT_TIMEZONE.to_owned(),
+        first_day: window.first().cloned().unwrap_or_default(),
+        last_day: last_day.to_owned(),
+        days,
+        status: if kept.is_empty() {
+            "no_data".to_owned()
+        } else {
+            "data".to_owned()
+        },
+        torn_lines: torn,
+        daily,
+        series: series_of(&kept),
+        wtf: wtf_export(lookups, lookup_torn, &window),
+        unanswered_definition_requests: unanswered_export(&kept),
+        caveats: [
+            "A day no Daily run ended on is no data, never a zero, and a failed run writes no record at all.",
+            "Series that differ in extractor, record shape, model, prompt, reference extractor or caps aren't pooled, and neither are quiet, truncated, capped, unreported or merged days inside one series. There's no headline rate across them.",
+            "Roll-ups sum denominators inside one population; they never average daily percentages.",
+            "Read the counter-measures beside the rates. A week where unknowns fall while citations collapse isn't progress.",
+            "WTF? counts are logged reader presses alone. Logging can be off, a day file can reach its cap, and older log lines don't say who asked, so absence is no data rather than nobody pressing.",
+            "Unanswered definition requests are each measured channel's latest snapshot in the window, summed across channels and never across days.",
+            "Channel composition isn't part of a series identity. A channel enabled mid-window changes what an aggregate covers, and the channel count is what says so.",
+            "No target and no alert stand on these numbers yet. A few weeks of quiet and busy days kept apart come first.",
+            "Term names stay in the authenticated glossary panel and the local text report. Whether they may also appear in a private report is still the owner's decision, so this export doesn't carry them.",
+            "Candidates are glossary terms in the shown bodies plus what the model reported unknown, so pidgin nobody registered or reported still isn't counted.",
+        ]
+        .iter()
+        .map(|held| (*held).to_owned())
+        .collect(),
+    })
+}
+
+/// One channel's records in a window, newest first, for the
+/// authenticated drill-down. Term names live here and in the local
+/// text report, never in the export.
+#[must_use]
+pub fn drilldown_records(
+    records: &[UnderstandingRecord],
+    channel: &str,
+    days: u32,
+    now_ms: i64,
+) -> Vec<UnderstandingRecord> {
+    let Some(last_day) = report_day(now_ms) else {
+        return Vec::new();
+    };
+    let Ok(window) = window_days(days.clamp(1, 31), &last_day) else {
+        return Vec::new();
+    };
+    let mut held: Vec<UnderstandingRecord> = records_in(records, &window)
+        .into_iter()
+        .filter(|record| record.channel == channel && record.period.1 <= now_ms)
+        .collect();
+    held.sort_by_key(|record| std::cmp::Reverse(record.period.1));
+    held
 }
 
 /// Record path.
@@ -1110,25 +1786,35 @@ pub fn read_records(state_dir: &Path) -> Vec<UnderstandingRecord> {
 /// What `vibe-talk understanding-report` was asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReportOptions {
-    /// Days of records to include, by period end.
+    /// ET days in the window, by period end.
     pub days: u32,
-    /// Structured output for a report generator.
+    /// Structured aggregate for a report generator.
     pub json: bool,
+    /// Last ET day of the window, where the caller named one.
+    pub day: Option<String>,
+    /// Name the terms too, in text alone. This is the local
+    /// drill-down; the JSON export never carries a term.
+    pub terms: bool,
     /// The deployment's state directory.
     pub state_dir: PathBuf,
 }
 
-/// Parse `understanding-report [--days N] [--json] STATE_DIR`.
+/// Parse `understanding-report [--days N] [--day YYYY-MM-DD] [--terms]
+/// [--json] STATE_DIR`.
 ///
 /// # Errors
 ///
-/// A usage sentence where the arguments don't say a state directory and,
-/// optionally, a positive day count.
+/// A usage sentence where the arguments don't say a state directory
+/// and, optionally, a sane day count, a real ET day, or terms in
+/// text. `--terms --json` refuses outright, because the export's
+/// whole contract is that term names don't leave the deployment.
 pub fn parse_report_args(
     args: impl Iterator<Item = String>,
 ) -> Result<Option<ReportOptions>, String> {
     let mut days = 7;
     let mut json = false;
+    let mut day = None;
+    let mut terms = false;
     let mut state_dir = None;
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
@@ -1138,13 +1824,19 @@ pub fn parse_report_args(
                 return Ok(None);
             }
             "--json" => json = true,
+            "--terms" => terms = true,
             "--days" => {
                 let value = args.next().ok_or("--days needs a number")?;
                 days = value
                     .parse::<u32>()
                     .ok()
-                    .filter(|days| *days > 0)
-                    .ok_or("--days needs a positive number")?;
+                    .filter(|held| (1..=366).contains(held))
+                    .ok_or("--days must be between 1 and 366")?;
+            }
+            "--day" => {
+                let value = args.next().ok_or("--day needs a YYYY-MM-DD day")?;
+                window_days(1, &value)?;
+                day = Some(value);
             }
             other if !other.starts_with('-') && state_dir.is_none() => {
                 state_dir = Some(PathBuf::from(other));
@@ -1152,26 +1844,130 @@ pub fn parse_report_args(
             other => return Err(format!("understanding-report: unexpected {other:?}")),
         }
     }
+    if terms && json {
+        return Err(
+            "understanding-report: --terms is text alone; the JSON export carries no channel, term or message text"
+                .to_owned(),
+        );
+    }
     state_dir
         .map(|state_dir| ReportOptions {
             days,
             json,
+            day,
+            terms,
             state_dir,
         })
         .map(Some)
         .ok_or_else(|| {
-            "usage: vibe-talk understanding-report [--days N] [--json] STATE_DIR".to_owned()
+            "usage: vibe-talk understanding-report [--days N] [--day YYYY-MM-DD] [--terms] [--json] STATE_DIR"
+                .to_owned()
         })
 }
 
 /// Help.
-pub const REPORT_USAGE: &str = "vibe-talk understanding-report — what Discuss understood, per channel\n\nUSAGE:\n    vibe-talk understanding-report [--days N] [--json] STATE_DIR\n\nReads daily records under STATE_DIR. Text keys channels locally and prints\nextractor, unmeasured views, truncated/unreported/capped days beside counts.\nJSON contains only aggregates by extractor, with no channel, term, or text.\nLocal files only.\n";
+pub const REPORT_USAGE: &str = "vibe-talk understanding-report — what Discuss understood, per channel\n\nUSAGE:\n    vibe-talk understanding-report [--days N] [--day YYYY-MM-DD] [--terms] [--json] STATE_DIR\n\nReads daily records and the WTF? lookup log under STATE_DIR, over the N\nAmerica/New_York days ending on --day (default today, default N 7), by\nperiod end. A day no run ended on is no data. Series that differ in\nextractor, record shape, model, prompt, reference extractor or caps\naren't pooled, and quiet, truncated, capped, unreported and merged days\nstay apart inside one series; roll-ups sum denominators. Text keys\nchannels locally, and --terms adds the terms themselves. JSON is the\naggregate export a report generator formats: counts, rates,\ndenominators, reasons and versions, with no channel, term or message\ntext, which is why --terms --json refuses. Local files only.\n\nEXAMPLE:\n    vibe-talk understanding-report --days 7 --day 2026-12-29 --json STATE_DIR > understanding-export.json\n";
 
-/// Report records ending in (now-days, now].
+fn population_line(name: &str, series: &Series, a: &PopulationAggregate) -> String {
+    let (d, v, identity, p) = (&a.denominators, &a.views, &series.identity, &a.population);
+    let dangling = v
+        .dangling
+        .iter()
+        .map(|(k, n)| format!("{k} {n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // A population no reference extractor counted says so, because
+    // its zeros are an older record's silence.
+    let references = if identity.reference_extractor.is_empty() {
+        "reference shapes unmeasured".to_owned()
+    } else {
+        format!(
+            "reference shapes [{}] {} labels ({} occurrences), {} linked ({}), {} bare ({}), {} deictic phrases ({})",
+            identity.reference_extractor,
+            a.references.labels,
+            a.references.label_occurrences,
+            a.references.linked_references,
+            a.references.linked_occurrences,
+            a.references.bare_references,
+            a.references.bare_occurrences,
+            a.references.deictic_phrases,
+            a.references.deictic_occurrences,
+        )
+    };
+    let cited_unread = v.cited_shown_unread_messages.map_or_else(
+        || "cited shown unread unmeasured".to_owned(),
+        |held| format!("cited shown unread {held}/{}", d.shown_unread),
+    );
+    let attempted = v.citations_attempted.map_or_else(
+        || "citations attempted unmeasured".to_owned(),
+        |held| format!("citations {}/{held} standing", v.cited_messages),
+    );
+    format!(
+        "{name} [{} v{} model {} prompt {}] {} {} {} {}: {} records in {} channels, {} shown messages ({} unread), {} shown words, {} system messages excluded; {} unknown terms; grounded {}/{} candidates ({} reviewed, {} learned), reported-unknown-defined {}, dangling {} ({}), capped {}, ineligible {}, unmeasured {}, recurring {}/{} ({} missed the warm-up, {} reached it and still failed), sourced summary terms {}/{} in {} summary words, {} cited, {cited_unread}, {attempted}; draft check {} terms, {} repaired in {} records, {} unglossed, {} dangling, {} unattempted, {} parser-cut, {} logical repair calls; {references}; not measured: {}\n",
+        identity.extractor,
+        identity.record_version,
+        if identity.model.is_empty() {
+            "none"
+        } else {
+            &identity.model
+        },
+        identity.prompt_fingerprint,
+        p.outcome,
+        if p.truncated { "truncated" } else { "whole" },
+        p.measurement,
+        if p.unknowns_source.is_empty() {
+            "-"
+        } else {
+            &p.unknowns_source
+        },
+        a.records,
+        a.channels,
+        d.shown_messages,
+        d.shown_unread,
+        d.shown_words,
+        d.system_hidden,
+        v.unknown_terms,
+        v.grounded,
+        d.candidates,
+        v.grounded_reviewed,
+        v.grounded_learned,
+        v.reported_unknown_defined,
+        v.dangling_total(),
+        if dangling.is_empty() {
+            "none".into()
+        } else {
+            dangling
+        },
+        v.capped,
+        v.ineligible,
+        v.unmeasured_candidates,
+        v.recurring.terms,
+        d.defined_candidates_seen,
+        v.recurring.not_in_warmup,
+        v.recurring.in_warmup_still_unknown,
+        v.summary_terms_with_sourced_definition,
+        d.summary_terms,
+        d.summary_words,
+        v.cited_messages,
+        a.repair.checked,
+        a.repair.repaired,
+        a.repaired_records,
+        a.repair.unglossed,
+        a.repair.dangling,
+        a.repair.unattempted,
+        a.repair.unknown_terms_cut_by_parser,
+        a.repair.logical_model_calls,
+        a.not_measured.join(", ")
+    )
+}
+
+/// Report a window without the lookup log, as the unit tests and
+/// older callers ask for it.
 #[must_use]
 pub fn run_report(records: &[UnderstandingRecord], days: u32, json: bool, now_ms: i64) -> String {
     run_report_counted(records, 0, days, json, now_ms)
 }
+
 /// Report with torn lines.
 #[must_use]
 pub fn run_report_counted(
@@ -1181,106 +1977,188 @@ pub fn run_report_counted(
     json: bool,
     now_ms: i64,
 ) -> String {
-    let cutoff = now_ms.saturating_sub(i64::from(days) * 86_400_000);
-    let kept: Vec<UnderstandingRecord> = records
-        .iter()
-        .filter(|r| r.period.1 > cutoff && r.period.1 <= now_ms)
-        .cloned()
-        .collect();
-    if json {
-        return serde_json::to_string_pretty(&serde_json::json!({"days":days,"torn_lines":torn,"by_extractor":aggregate_by_extractor(&kept)})).unwrap_or_else(|_|"{}".into());
-    }
-    if kept.is_empty() {
-        return format!(
-            "No understanding records in last {days} days; that's no data, not a good week. Torn lines: {torn}.\n"
-        );
-    }
-    let line = |name: &str, a: &Aggregate| {
-        let (d, v) = (&a.denominators, &a.views);
-        let dangling = v
-            .dangling
-            .iter()
-            .map(|(k, n)| format!("{k} {n}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        // An aggregate no reference extractor ever counted says so,
-        // because its zeros are an older record's silence.
-        let references = if a.reference_extractors.is_empty() {
-            "reference shapes unmeasured".to_owned()
-        } else {
-            format!(
-                "reference shapes [{}] {} labels ({} occurrences), {} linked ({}), {} bare ({}), {} deictic phrases ({})",
-                a.reference_extractors.join(", "),
-                a.references.labels,
-                a.references.label_occurrences,
-                a.references.linked_references,
-                a.references.linked_occurrences,
-                a.references.bare_references,
-                a.references.bare_occurrences,
-                a.references.deictic_phrases,
-                a.references.deictic_occurrences,
-            )
-        };
-        format!(
-            "{name} [{}]: {} records ({} reported, {} unreported, {} capped, {} truncated, {} empty, {} quiet-unproven), {} shown messages, {} shown words, {} system messages excluded; {} unknown terms on reported days; grounded {}/{} reported candidates, reported-unknown-defined {}, dangling {} ({}), capped {}, ineligible {}, unmeasured {}, recurring {}/{}, sourced summary terms {}/{} (panel links unmeasured), {} cited; draft check {} terms, {} repaired in {} records, {} unglossed, {} dangling, {} unattempted, {} parser-cut, {} logical repair calls; {}; not measured: {}\n",
-            a.extractor,
-            a.records,
-            a.reported_records,
-            a.unreported_records,
-            a.capped_records,
-            a.truncated_records,
-            a.empty_records,
-            a.quiet_unproven_records,
-            d.shown_messages,
-            d.shown_words,
-            d.system_hidden,
-            a.reported_views.unknown_terms,
-            a.reported_views.grounded,
-            a.reported_denominators.candidates,
-            v.reported_unknown_defined,
-            v.dangling_total(),
-            if dangling.is_empty() {
-                "none".into()
-            } else {
-                dangling
-            },
-            v.capped,
-            v.ineligible,
-            v.unmeasured_candidates,
-            a.reported_views.recurring.terms,
-            a.reported_denominators.defined_candidates_seen,
-            a.reported_views.summary_terms_with_sourced_definition,
-            a.reported_denominators.summary_terms,
-            v.cited_messages,
-            a.repair.checked,
-            a.repair.repaired,
-            a.repaired_records,
-            a.repair.unglossed,
-            a.repair.dangling,
-            a.repair.unattempted,
-            a.repair.unknown_terms_cut_by_parser,
-            a.repair.logical_model_calls,
-            references,
-            a.not_measured.join(", ")
+    run_report_full(records, &[], torn, 0, days, None, json, false, now_ms)
+        .unwrap_or_else(|why| format!("{why}\n"))
+}
+
+/// The whole report: the JSON export, or text that keys channels
+/// locally and names terms where the caller asked.
+///
+/// Without `--day` the window ends today in ET and holds nothing
+/// from later today, since a record from the future is a clock
+/// problem rather than data. With one, the named day stands whole,
+/// which is what a daily page regenerated for last week needs.
+///
+/// # Errors
+///
+/// A sentence where the day or the window doesn't make sense.
+#[allow(clippy::too_many_arguments)]
+pub fn run_report_full(
+    records: &[UnderstandingRecord],
+    lookups: &[crate::glossary_lookup_log::LookupRecord],
+    torn: usize,
+    lookup_torn: usize,
+    days: u32,
+    day: Option<&str>,
+    json: bool,
+    terms: bool,
+    now_ms: i64,
+) -> Result<String, String> {
+    let last_day = match day {
+        Some(held) => held.to_owned(),
+        None => report_day(now_ms)
+            .ok_or_else(|| "understanding-report: the clock isn't a real instant".to_owned())?,
+    };
+    let (records, lookups): (Vec<_>, Vec<_>) = if day.is_some() {
+        (records.to_vec(), lookups.to_vec())
+    } else {
+        (
+            records
+                .iter()
+                .filter(|record| record.period.1 <= now_ms)
+                .cloned()
+                .collect(),
+            lookups
+                .iter()
+                .filter(|record| {
+                    record
+                        .ts
+                        .parse::<jiff::Timestamp>()
+                        .is_ok_and(|instant| instant.as_millisecond() <= now_ms)
+                })
+                .cloned()
+                .collect(),
         )
     };
-    let mut out = format!("Understanding, last {days} days (torn lines {torn})\n");
-    let mut channels: BTreeMap<String, Vec<UnderstandingRecord>> = BTreeMap::new();
-    for r in &kept {
-        channels
-            .entry(r.channel.clone())
-            .or_default()
-            .push(r.clone());
+    let export = export_window(&records, &lookups, torn, lookup_torn, days, &last_day)?;
+    if json {
+        return serde_json::to_string_pretty(&export)
+            .map_err(|why| format!("understanding-report: the export didn't serialize: {why}"));
     }
-    for (channel, records) in &channels {
-        for a in aggregate_by_extractor(records).values() {
-            out.push_str(&line(channel, a));
+    let window = window_days(days, &last_day)?;
+    let kept = records_in(&records, &window);
+    if kept.is_empty() {
+        return Ok(format!(
+            "No understanding records from {} to {last_day} ET; that's no data, not a good week. Torn lines: {torn}.\n",
+            export.first_day
+        ));
+    }
+    let mut out = format!(
+        "Understanding, {} to {last_day} ET (torn lines {torn})\n",
+        export.first_day
+    );
+    for held in &export.daily {
+        if held.status == "no_data" {
+            out.push_str(&format!(
+                "{}: no data, no Daily run ended that day\n",
+                held.day
+            ));
         }
     }
-    for a in aggregate_by_extractor(&kept).values() {
-        out.push_str(&line("all channels", a));
+    let mut channels: BTreeMap<String, Vec<UnderstandingRecord>> = BTreeMap::new();
+    for record in &kept {
+        channels
+            .entry(record.channel.clone())
+            .or_default()
+            .push(record.clone());
     }
-    out
+    for (channel, held) in &channels {
+        for series in series_of(held) {
+            for population in &series.populations {
+                out.push_str(&population_line(channel, &series, population));
+            }
+        }
+    }
+    for series in &export.series {
+        for population in &series.populations {
+            out.push_str(&population_line("all channels", series, population));
+        }
+    }
+    let standing = &export.unanswered_definition_requests;
+    out.push_str(&match standing.status.as_str() {
+        "no_data" => "Unanswered definition requests: no data.\n".to_owned(),
+        _ => format!(
+            "Unanswered definition requests: {} terms in {} batches across {} measured channels ({} unmeasured, {} terms not posted yet), each channel's latest snapshot.\n",
+            standing.terms,
+            standing.batches,
+            standing.channels_measured,
+            standing.channels_unmeasured,
+            standing.terms_not_posted
+        ),
+    });
+    if export.wtf.status == "no_data" {
+        out.push_str(&format!(
+            "WTF? presses: no data ({} unclassified log lines, {} Daily lookups, {} probes, {} torn).\n",
+            export.wtf.unclassified_records,
+            export.wtf.daily_lookup_records,
+            export.wtf.probe_records,
+            export.wtf.torn_lines
+        ));
+    } else {
+        for row in &export.wtf.series {
+            out.push_str(&format!(
+                "WTF? logged reader presses [{} model {}]: {} presses, {} hits, {} misses, {} errors, {} unattempted.\n",
+                row.engine,
+                row.model.as_deref().unwrap_or("none called"),
+                row.presses,
+                row.hits,
+                row.misses,
+                row.errors,
+                row.unattempted
+            ));
+        }
+    }
+    if terms {
+        // The local drill-down. Every candidate of every run, in
+        // the run's own order, because the person fixing the
+        // glossary before lunch needs the names a rate can't give.
+        let mut held = kept.clone();
+        held.sort_by(|a, b| {
+            a.channel
+                .cmp(&b.channel)
+                .then_with(|| a.period.1.cmp(&b.period.1))
+        });
+        for record in &held {
+            out.push_str(&format!(
+                "Terms {} {} [{} model {}] {}:\n",
+                record.channel,
+                report_day(record.period.1).unwrap_or_default(),
+                record.extractor,
+                if record.model.is_empty() {
+                    "none"
+                } else {
+                    &record.model
+                },
+                record.outcome
+            ));
+            if record.candidates.is_empty() {
+                out.push_str("  no candidates\n");
+            }
+            for candidate in &record.candidates {
+                out.push_str(&format!(
+                    "  {} — {}, {} shown occurrences{}{}{}\n",
+                    candidate.term,
+                    candidate.status,
+                    candidate.occurrences,
+                    candidate
+                        .reason
+                        .as_deref()
+                        .map_or_else(String::new, |why| format!(", {why}")),
+                    if candidate.unknown {
+                        ", reported unknown"
+                    } else {
+                        ""
+                    },
+                    match candidate.in_warmup {
+                        Some(true) => ", in the warm-up",
+                        Some(false) => ", not in the warm-up",
+                        None => ", warm-up unmeasured",
+                    }
+                ));
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1356,6 +2234,12 @@ mod tests {
             ..RunFacts::default()
         }
     }
+    fn only_population(records: &[UnderstandingRecord]) -> PopulationAggregate {
+        let series = series_of(records);
+        assert_eq!(series.len(), 1, "{series:?}");
+        assert_eq!(series[0].populations.len(), 1, "{series:?}");
+        series[0].populations[0].clone()
+    }
     #[test]
     fn candidates_land_exactly_and_unknown_defined_never_grounds() {
         let r = record(&busy());
@@ -1390,8 +2274,9 @@ mod tests {
         assert_eq!(r.views.unmeasured_candidates, 2);
         assert_eq!(r.rates.unknown_per_100_shown_messages, None);
         assert_eq!(r.rates.grounded_of_candidates, None);
-        let a = aggregate(&[r]);
-        assert_eq!((a.unreported_records, a.reported_records), (1, 0));
+        let a = only_population(&[r]);
+        assert_eq!(a.population.measurement, "unreported");
+        assert_eq!(a.rates.grounded_of_candidates, None);
     }
     #[test]
     fn outcomes_stay_exact() {
@@ -1444,7 +2329,9 @@ mod tests {
             .any(|n| n == "one_click_discuss_panel"));
         let text = run_report(std::slice::from_ref(&r), 7, false, 86_400_000);
         assert!(
-            text.contains(EXTRACTOR) && text.contains("not measured") && text.contains("truncated"),
+            text.contains(EXTRACTOR)
+                && text.contains("not measured")
+                && text.contains("summarised whole reported"),
             "{text}"
         );
         let json = run_report(std::slice::from_ref(&r), 7, true, 86_400_000);
@@ -1459,8 +2346,8 @@ mod tests {
         let a = record(&busy());
         let mut b = a.clone();
         b.extractor = "old/v1".into();
-        assert_eq!(aggregate_by_extractor(&[a.clone(), b]).len(), 2);
-        let week = aggregate(&[a.clone(), a]);
+        assert_eq!(series_of(&[a.clone(), b]).len(), 2);
+        let week = only_population(&[a.clone(), a]);
         assert_eq!(week.denominators.candidates, 8);
         assert_eq!(week.rates.grounded_of_candidates, rate(2, 8, 1.0));
     }
@@ -1495,9 +2382,8 @@ mod tests {
         f.unknowns_listed = 90;
         let r = record(&f);
         assert_eq!(r.rates.grounded_of_candidates, None);
-        let a = aggregate_by_extractor(&[r]).into_values().next().unwrap();
-        assert_eq!(a.capped_records, 1);
-        assert_eq!(a.reported_records, 0);
+        let a = only_population(&[r]);
+        assert_eq!(a.population.measurement, "capped");
         assert_eq!(a.rates.grounded_of_candidates, None);
         assert_eq!(a.rates.unknown_per_100_shown_messages, None);
     }
@@ -1541,7 +2427,7 @@ mod tests {
             ..RepairCounts::default()
         };
         let r = record(&f);
-        assert_eq!(r.v, 5);
+        assert_eq!(r.v, 6);
         assert_eq!(r.summary_pass, "repaired");
         assert_eq!(r.denominators.candidates, draft.denominators.candidates);
         assert_eq!(r.views.grounded, draft.views.grounded);
@@ -1560,7 +2446,7 @@ mod tests {
             "the standing text's terms read the definitions held after learning"
         );
         assert_eq!(draft.views.summary_terms_with_sourced_definition, 2);
-        let a = aggregate(&[r.clone(), draft]);
+        let a = only_population(&[r.clone(), draft]);
         assert_eq!(a.repaired_records, 1);
         assert_eq!(a.repair.checked, 3);
         assert_eq!(a.repair.unattempted, 1);
@@ -1681,5 +2567,470 @@ mod tests {
         let text = run_report(std::slice::from_ref(&older), 7, false, 86_400_000);
         assert!(text.contains("reference shapes unmeasured"), "{text}");
         assert!(!text.contains("0 labels"), "{text}");
+    }
+    fn at_day(day: &str) -> i64 {
+        format!("{day}T17:00:00Z")
+            .parse::<jiff::Timestamp>()
+            .expect("a December noon in ET")
+            .as_millisecond()
+    }
+
+    fn shown_id(id: &str, body: &str, settled: bool) -> ShownEntry {
+        ShownEntry {
+            id: crate::model::MessageId(id.into()),
+            body: body.into(),
+            settled,
+            configured_owner: false,
+            cut: false,
+        }
+    }
+
+    /// One summarised day of the shared fixture (`#3457`): a
+    /// recurring term the warm-up never reached beside one it
+    /// reached and couldn't save, citations that don't all stand,
+    /// and a summary term with no sourced definition.
+    fn fixture_day(day: &str, channel: &str) -> RunFacts {
+        let mut facts = busy();
+        facts.channel = channel.into();
+        facts.period = (at_day(day) - 86_400_000, at_day(day));
+        facts.model = "model-a".into();
+        facts.prompt_fingerprint = 111;
+        facts.daily_max_messages = Some(400);
+        facts.glossary_cap = 8;
+        facts.glossary_budget_remaining = 8;
+        facts.period_messages_held = 5;
+        facts.period_words_held = 40;
+        facts.shown = vec![
+            shown_id("m1", "the gate passed and the splice landed", false),
+            shown_id(
+                "m2",
+                "another splice, then wave three started during quiesce",
+                false,
+            ),
+            shown_id("m3", "the assembly lane owns the splice", false),
+            shown_id(
+                "m4",
+                "Row 7 needs #3457, and the above is at https://example.com/plan",
+                true,
+            ),
+        ];
+        facts.summary =
+            "The splice landed after the gate. Wave three started during quiesce.".into();
+        facts.cited_messages = 2;
+        // One shown unread message and one settled one stand, of
+        // four the draft attempted. The links don't all resolve,
+        // and the settled citation can't flatter the unread share.
+        facts.cited_ids = vec!["m1".into(), "m4".into()];
+        facts.citations_attempted = Some(4);
+        facts.unknown_terms = vec![
+            "wave three".into(),
+            "assembly lane".into(),
+            "splice".into(),
+            "quiesce".into(),
+        ];
+        facts.unknowns_listed = 4;
+        facts.definitions.push(defined(
+            "quiesce",
+            "waiting for in-flight work to drain",
+            Origin::Reviewed,
+        ));
+        facts
+            .term_outcomes
+            .push(outcome_of("quiesce", TermOutcome::AlreadyDefined));
+        facts.warmup_terms = vec!["gate".into(), "quiesce".into()];
+        facts.unanswered_definition_requests = Some(UnansweredDefinitionRequests {
+            batches: 1,
+            terms: 2,
+            terms_not_posted: 0,
+        });
+        facts
+    }
+
+    fn fixture_records() -> Vec<UnderstandingRecord> {
+        // 2026-12-23 has no run at all. The 24th ran under the old
+        // extractor, the 25th to 27th under model-a with a busy
+        // truncated merge, a capped day, an unreported day and a
+        // quiet-unproven one, and the model changes on the 28th.
+        let mut old = record(&fixture_day("2026-12-24", "channel-secret-alpha"));
+        old.v = 5;
+        old.extractor = "shown-glossary-terms-plus-reported-unknowns/v7".into();
+        old.daily_max_messages = None;
+        old.unanswered_definition_requests = None;
+        old.views.citations_attempted = None;
+        old.views.cited_shown_unread_messages = None;
+        for candidate in &mut old.candidates {
+            candidate.in_warmup = None;
+        }
+        let reported = record(&fixture_day("2026-12-25", "channel-secret-alpha"));
+        let mut truncated = fixture_day("2026-12-26", "channel-secret-alpha");
+        truncated.truncated = true;
+        truncated.chunks = 4;
+        truncated.unknowns_source = "merge".into();
+        truncated.period_messages_held = 500;
+        truncated.period_words_held = 9_000;
+        let mut capped = fixture_day("2026-12-26", "channel-secret-beta");
+        capped.unknowns_capped = true;
+        capped.unknowns_listed = 90;
+        let mut unreported = fixture_day("2026-12-27", "channel-secret-alpha");
+        unreported.unknowns_reported = false;
+        unreported.unknown_terms.clear();
+        unreported.term_outcomes.clear();
+        unreported.unknowns_listed = 0;
+        let quiet = |day: &str, outcome: &str, terms: usize| {
+            record(&RunFacts {
+                channel: "channel-secret-beta".into(),
+                period: (at_day(day) - 86_400_000, at_day(day)),
+                outcome: outcome.into(),
+                glossary_cap: 8,
+                glossary_budget_remaining: 8,
+                daily_max_messages: Some(400),
+                unanswered_definition_requests: Some(UnansweredDefinitionRequests {
+                    batches: 1,
+                    terms,
+                    terms_not_posted: 0,
+                }),
+                ..RunFacts::default()
+            })
+        };
+        let mut model_b = fixture_day("2026-12-28", "channel-secret-alpha");
+        model_b.model = "model-b".into();
+        let mut latest = fixture_day("2026-12-29", "channel-secret-alpha");
+        latest.model = "model-b".into();
+        latest.unanswered_definition_requests = Some(UnansweredDefinitionRequests {
+            batches: 2,
+            terms: 3,
+            terms_not_posted: 1,
+        });
+        vec![
+            old,
+            reported,
+            record(&truncated),
+            record(&capped),
+            record(&unreported),
+            quiet("2026-12-27", "quiet_unproven", 2),
+            record(&model_b),
+            record(&latest),
+            quiet("2026-12-29", "empty", 1),
+        ]
+    }
+
+    fn fixture_lookups() -> Vec<crate::glossary_lookup_log::LookupRecord> {
+        let lookup = |day: &str,
+                      caller: Option<&str>,
+                      probe: Option<&str>,
+                      outcome: &str,
+                      model: Option<&str>| {
+            crate::glossary_lookup_log::LookupRecord {
+                v: 2,
+                ts: format!("{day}T17:00:00Z"),
+                engine: "wtf-engine-4".into(),
+                channel: "channel-secret-alpha".into(),
+                selected: "secret selected words".into(),
+                context: "secret message text".into(),
+                probe: probe.map(str::to_owned),
+                caller: caller.map(str::to_owned),
+                outcome: outcome.into(),
+                model: model.map(str::to_owned),
+                ..crate::glossary_lookup_log::LookupRecord::default()
+            }
+        };
+        vec![
+            lookup(
+                "2026-12-25",
+                Some("reader"),
+                None,
+                "miss_no_evidence",
+                Some("model-a"),
+            ),
+            lookup("2026-12-25", Some("reader"), None, "found", Some("model-a")),
+            lookup("2026-12-26", Some("reader"), None, "reviewed_hit", None),
+            lookup(
+                "2026-12-28",
+                Some("reader"),
+                None,
+                "miss_usage_only",
+                Some("model-b"),
+            ),
+            lookup(
+                "2026-12-28",
+                Some("daily"),
+                None,
+                "miss_no_evidence",
+                Some("model-b"),
+            ),
+            lookup(
+                "2026-12-28",
+                Some("reader"),
+                Some("full"),
+                "miss_no_evidence",
+                Some("model-b"),
+            ),
+            // A version 1 line: it doesn't say who asked.
+            lookup("2026-12-28", None, None, "found", Some("model-b")),
+        ]
+    }
+
+    fn check_fixture(name: &str, export: &UnderstandingExport, checked_in: &str) {
+        if std::env::var_os("UPDATE_UNDERSTANDING_FIXTURE").is_some() {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../cross/understanding_report")
+                .join(name);
+            std::fs::create_dir_all(path.parent().expect("a directory")).expect("fixture home");
+            let mut text = serde_json::to_string_pretty(export).expect("the export serializes");
+            text.push('\n');
+            std::fs::write(&path, text).expect("the fixture writes");
+            return;
+        }
+        let want: serde_json::Value =
+            serde_json::from_str(checked_in).expect("the shared fixture parses");
+        assert_eq!(
+            serde_json::to_value(export).expect("the export serializes"),
+            want,
+            "{name} moved; regenerate it with UPDATE_UNDERSTANDING_FIXTURE=1 and read the diff"
+        );
+    }
+
+    #[test]
+    fn the_shared_fixture_week_keeps_every_series_apart() {
+        // `#3457 understanding-metric-report`: the same JSON
+        // `py/tests/test_gate_stats.py` formats. Rust owns every
+        // rate and grouping in it; Python only draws it.
+        let export = export_window(
+            &fixture_records(),
+            &fixture_lookups(),
+            1,
+            1,
+            7,
+            "2026-12-29",
+        )
+        .expect("a real window");
+        assert_eq!(export.daily[0].day, "2026-12-23");
+        assert_eq!(export.daily[0].status, "no_data");
+        assert!(
+            export.daily[0].series.is_empty(),
+            "a missing run isn't a zero"
+        );
+        assert_eq!(
+            export
+                .series
+                .iter()
+                .map(|held| (
+                    held.identity.extractor.as_str(),
+                    held.identity.model.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("shown-glossary-terms-plus-reported-unknowns/v7", "model-a"),
+                (EXTRACTOR, "model-a"),
+                (EXTRACTOR, ""),
+                (EXTRACTOR, "model-b"),
+            ],
+            "an extractor change and a model change each break the series"
+        );
+        let current = &export.series[1];
+        assert_eq!(
+            current
+                .populations
+                .iter()
+                .map(|held| (
+                    held.population.truncated,
+                    held.population.measurement.as_str(),
+                    held.population.unknowns_source.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (false, "reported", "summary"),
+                (false, "capped", "summary"),
+                (false, "unreported", "summary"),
+                (true, "reported", "merge"),
+            ],
+            "busy, capped and unreported days don't pool with a whole reported one"
+        );
+        let reported = &current.populations[0];
+        assert_eq!(
+            reported.views.recurring.not_in_warmup, 1,
+            "splice missed it"
+        );
+        assert_eq!(
+            reported.views.recurring.in_warmup_still_unknown, 1,
+            "quiesce reached it and still failed"
+        );
+        assert_eq!(reported.views.citations_attempted, Some(4));
+        assert_eq!(reported.views.cited_messages, 2);
+        assert_eq!(reported.views.cited_shown_unread_messages, Some(1));
+        assert_eq!(reported.denominators.summary_terms, 4);
+        assert_eq!(reported.views.summary_terms_with_sourced_definition, 3);
+        assert_eq!(reported.rates.citations_standing_of_attempted, Some(0.5));
+        // The old series measured none of the counter-measures, and
+        // absence doesn't become a zero on the way out.
+        let old = &export.series[0].populations[0];
+        assert_eq!(old.views.citations_attempted, None);
+        assert_eq!(old.rates.cited_shown_unread_of_shown_unread, None);
+        // Two model-b days sum their denominators.
+        let model_b = &export.series[3].populations[0];
+        assert_eq!(model_b.records, 2);
+        assert_eq!(model_b.denominators.shown_messages, 8);
+        // Standing work is each channel's latest snapshot: alpha's
+        // three terms plus beta's one, never seven days of them.
+        let standing = &export.unanswered_definition_requests;
+        assert_eq!(
+            (standing.terms, standing.batches, standing.terms_not_posted),
+            (4, 3, 1)
+        );
+        assert_eq!(standing.channels_measured, 2);
+        // Reader presses alone, by engine and model. Daily's own
+        // lookup, the probe and the line that doesn't say who asked
+        // count as themselves.
+        assert_eq!(export.wtf.status, "logged_only");
+        assert_eq!(export.wtf.series.len(), 3);
+        assert_eq!(
+            (
+                export.wtf.unclassified_records,
+                export.wtf.daily_lookup_records,
+                export.wtf.probe_records,
+                export.wtf.torn_lines
+            ),
+            (1, 1, 1, 1)
+        );
+        let text = serde_json::to_string(&export).expect("the export serializes");
+        for private in [
+            "channel-secret",
+            "splice",
+            "quiesce",
+            "wave three",
+            "secret selected",
+            "secret message",
+            "example.com",
+        ] {
+            assert!(
+                !text.contains(private),
+                "{private} left the deployment: {text}"
+            );
+        }
+        check_fixture(
+            "export.json",
+            &export,
+            include_str!("../../cross/understanding_report/export.json"),
+        );
+        let empty = export_window(&[], &[], 0, 0, 7, "2026-12-29").expect("a real window");
+        assert_eq!(empty.status, "no_data");
+        assert!(empty.daily.iter().all(|day| day.status == "no_data"));
+        assert_eq!(empty.wtf.status, "no_data");
+        check_fixture(
+            "no-data.json",
+            &empty,
+            include_str!("../../cross/understanding_report/no-data.json"),
+        );
+    }
+
+    #[test]
+    fn nothing_that_moves_a_rates_meaning_pools() {
+        // Each identity field on its own, because the extractor
+        // alone was the old rule and a model change pooled under it.
+        let base = record(&fixture_day("2026-12-29", "alpha"));
+        let mut moved: Vec<(&str, UnderstandingRecord)> = Vec::new();
+        let mut held = base.clone();
+        held.model = "model-b".into();
+        moved.push(("model", held));
+        let mut held = base.clone();
+        held.prompt_fingerprint = 222;
+        moved.push(("prompt", held));
+        let mut held = base.clone();
+        held.reference_extractor = "shown-reference-shapes/v2".into();
+        moved.push(("reference extractor", held));
+        let mut held = base.clone();
+        held.v = 7;
+        moved.push(("record shape", held));
+        let mut held = base.clone();
+        held.views.glossary_cap = 16;
+        moved.push(("learning cap", held));
+        let mut held = base.clone();
+        held.daily_max_messages = Some(800);
+        moved.push(("fetch bound", held));
+        let mut held = base.clone();
+        held.extractor = "other/v1".into();
+        moved.push(("extractor", held));
+        for (name, other) in moved {
+            assert_eq!(
+                series_of(&[base.clone(), other]).len(),
+                2,
+                "a {name} change pooled"
+            );
+        }
+        // The warm-up's content is supposed to move as the glossary
+        // learns, so it alone doesn't split a series.
+        let mut learned = base.clone();
+        learned.warmup_fingerprint = 999;
+        assert_eq!(series_of(&[base.clone(), learned]).len(), 1);
+        // Populations inside one series.
+        let mut populations = Vec::new();
+        let mut held = base.clone();
+        held.truncated = true;
+        populations.push(("truncated", held));
+        let mut held = base.clone();
+        held.unknowns_source = "merge".into();
+        populations.push(("merge", held));
+        let mut held = base.clone();
+        held.unknowns_capped = true;
+        populations.push(("capped", held));
+        let mut held = base.clone();
+        held.unknowns_reported = false;
+        populations.push(("unreported", held));
+        for (name, other) in populations {
+            let series = series_of(&[base.clone(), other]);
+            assert_eq!(series.len(), 1, "{name}");
+            assert_eq!(series[0].populations.len(), 2, "a {name} day pooled");
+        }
+        // A count one record didn't measure takes the population's
+        // count away rather than summing what's left.
+        let mut partial = base.clone();
+        partial.views.citations_attempted = None;
+        partial.views.cited_shown_unread_messages = None;
+        let held = only_population(&[base.clone(), partial]);
+        assert_eq!(held.views.citations_attempted, None);
+        assert_eq!(held.rates.citations_standing_of_attempted, None);
+        // A summary past the repair bound takes the sourced share
+        // away from its population, counts beside it.
+        let mut unscanned = base.clone();
+        unscanned
+            .not_measured
+            .push("summary_terms_past_the_repair_bound".into());
+        let held = only_population(&[base, unscanned]);
+        assert_eq!(held.summary_terms_unmeasured_records, 1);
+        assert_eq!(held.rates.sourced_of_summary_terms, None);
+    }
+
+    #[test]
+    fn the_drilldown_names_terms_and_the_export_doesnt() {
+        let records = fixture_records();
+        let text = run_report_full(
+            &records,
+            &fixture_lookups(),
+            0,
+            0,
+            7,
+            Some("2026-12-29"),
+            false,
+            true,
+            0,
+        )
+        .expect("text");
+        assert!(text.contains("splice — reported_unknown_defined"), "{text}");
+        assert!(text.contains("not in the warm-up"), "{text}");
+        assert!(text.contains("quiesce"), "{text}");
+        assert!(text.contains("2026-12-23: no data"), "{text}");
+        assert!(
+            parse_report_args(
+                ["--terms", "--json", "/state"]
+                    .iter()
+                    .map(|held| (*held).to_owned())
+            )
+            .is_err(),
+            "terms don't ride in the export"
+        );
+        let held = drilldown_records(&records, "channel-secret-alpha", 7, at_day("2026-12-29"));
+        assert_eq!(held.len(), 6);
+        assert_eq!(held[0].period.1, at_day("2026-12-29"), "newest first");
+        assert!(held.iter().all(|record| record.channel.ends_with("alpha")));
     }
 }

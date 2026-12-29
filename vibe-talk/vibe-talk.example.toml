@@ -742,6 +742,15 @@ enabled = true
 # Discuss panel draws glossary links. There's no switch, because the
 # record only exists where daily_channels already named a channel, and a failed run writes
 # none, so a missing day stays no data rather than a zero.
+# `vibe-talk understanding-report --days 7 --day YYYY-MM-DD --json <state>`
+# exports the aggregate a daily measurements page formats (#3457): counts,
+# rates, denominators, reasons and versions, with series that aren't
+# comparable kept apart and no channel, term or message text. The
+# counter-measures ride beside the language rates — cited shown unread
+# messages, summary terms, the reviewed share, logged WTF? presses and
+# definition requests still unanswered. Term names stay in the glossary
+# panel's folded ledger behind the sign-in, and in the local text report
+# under --terms.
 # daily_channels = []
 # daily_max_messages = 500    # 1 to 2000 messages read from the cache for one summary
 # daily_glossary_terms sizes two budgets, not one. Learning looks up at

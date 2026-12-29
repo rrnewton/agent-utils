@@ -37,7 +37,8 @@ use vibe_talk::contract::{ChannelHistoryState, HistoryModeChoice, HistoryModeReq
 use vibe_talk::contract::{
     GlossaryDependencyView, GlossaryGroundingResponse, GlossaryGroundingView,
     GlossaryLookupRequest, GlossaryLookupResponse, GlossaryMeaningView, GlossaryProposalView,
-    GlossarySourceView, GlossaryTermView, GlossaryTermsResponse, GlossaryUseView,
+    GlossarySourceView, GlossaryTermView, GlossaryTermsResponse, GlossaryUnderstandingResponse,
+    GlossaryUnderstandingRunView, GlossaryUnderstandingTermView, GlossaryUseView,
 };
 use vibe_talk::contract::{PromptDelivery, PromptTransport, SessionPrompt};
 use vibe_talk::contract::{PutComposerDraftRequest, PutComposerDraftResponse};
@@ -2446,6 +2447,48 @@ fn samples() -> Value {
                     at_ms: None,
                 },
             }),
+        ],
+        "GlossaryUnderstandingResponse": [
+            to(&GlossaryUnderstandingResponse {
+                days: 7,
+                runs: vec![GlossaryUnderstandingRunView {
+                    day: "2026-12-29".into(),
+                    period_start_ms: 1_798_477_200_000,
+                    period_end_ms: 1_798_563_600_000,
+                    outcome: "summarised".into(),
+                    truncated: true,
+                    measurement: "reported".into(),
+                    unknowns_source: "merge".into(),
+                    extractor: "shown-glossary-terms-plus-reported-unknowns/v8".into(),
+                    model: "small".into(),
+                    shown_messages: 400,
+                    unknown_terms: 2,
+                    candidates: 9,
+                    terms: vec![
+                        GlossaryUnderstandingTermView {
+                            term: "wave three".into(),
+                            occurrences: 4,
+                            unknown: true,
+                            origin: None,
+                            status: "dangling".into(),
+                            reason: Some("no_definition".into()),
+                            in_warmup: Some(false),
+                        },
+                        GlossaryUnderstandingTermView {
+                            term: "quiesce".into(),
+                            occurrences: 1,
+                            unknown: true,
+                            origin: Some("reviewed".into()),
+                            status: "reported_unknown_defined".into(),
+                            reason: None,
+                            in_warmup: None,
+                        },
+                    ],
+                    terms_omitted: 3,
+                }],
+                torn_lines: 1,
+            }),
+            to(&GlossaryUnderstandingResponse { days: 7, runs: Vec::new(), torn_lines: 0 }),
         ],
         "VibeTalkV1ClientFrame": [
             to(&VibeTalkV1ClientFrame::AudioStart),

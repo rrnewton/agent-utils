@@ -1,0 +1,83 @@
+{
+  "schema": "understanding-export/v1",
+  "timezone": "America/New_York",
+  "first_day": "2026-12-23",
+  "last_day": "2026-12-29",
+  "days": 7,
+  "status": "no_data",
+  "torn_lines": 0,
+  "daily": [
+    {
+      "day": "2026-12-23",
+      "status": "no_data",
+      "records": 0,
+      "series": []
+    },
+    {
+      "day": "2026-12-24",
+      "status": "no_data",
+      "records": 0,
+      "series": []
+    },
+    {
+      "day": "2026-12-25",
+      "status": "no_data",
+      "records": 0,
+      "series": []
+    },
+    {
+      "day": "2026-12-26",
+      "status": "no_data",
+      "records": 0,
+      "series": []
+    },
+    {
+      "day": "2026-12-27",
+      "status": "no_data",
+      "records": 0,
+      "series": []
+    },
+    {
+      "day": "2026-12-28",
+      "status": "no_data",
+      "records": 0,
+      "series": []
+    },
+    {
+      "day": "2026-12-29",
+      "status": "no_data",
+      "records": 0,
+      "series": []
+    }
+  ],
+  "series": [],
+  "wtf": {
+    "status": "no_data",
+    "series": [],
+    "unclassified_records": 0,
+    "daily_lookup_records": 0,
+    "probe_records": 0,
+    "torn_lines": 0
+  },
+  "unanswered_definition_requests": {
+    "status": "no_data",
+    "channels_measured": 0,
+    "channels_unmeasured": 0,
+    "batches": 0,
+    "terms": 0,
+    "terms_not_posted": 0,
+    "latest_period_end_ms": null
+  },
+  "caveats": [
+    "A day no Daily run ended on is no data, never a zero, and a failed run writes no record at all.",
+    "Series that differ in extractor, record shape, model, prompt, reference extractor or caps aren't pooled, and neither are quiet, truncated, capped, unreported or merged days inside one series. There's no headline rate across them.",
+    "Roll-ups sum denominators inside one population; they never average daily percentages.",
+    "Read the counter-measures beside the rates. A week where unknowns fall while citations collapse isn't progress.",
+    "WTF? counts are logged reader presses alone. Logging can be off, a day file can reach its cap, and older log lines don't say who asked, so absence is no data rather than nobody pressing.",
+    "Unanswered definition requests are each measured channel's latest snapshot in the window, summed across channels and never across days.",
+    "Channel composition isn't part of a series identity. A channel enabled mid-window changes what an aggregate covers, and the channel count is what says so.",
+    "No target and no alert stand on these numbers yet. A few weeks of quiet and busy days kept apart come first.",
+    "Term names stay in the authenticated glossary panel and the local text report. Whether they may also appear in a private report is still the owner's decision, so this export doesn't carry them.",
+    "Candidates are glossary terms in the shown bodies plus what the model reported unknown, so pidgin nobody registered or reported still isn't counted."
+  ]
+}

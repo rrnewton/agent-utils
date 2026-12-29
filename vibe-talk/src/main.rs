@@ -58,7 +58,7 @@ USAGE:
                                           --help` shows its arguments
     vibe-talk cache-stats PATH
     vibe-talk unknown-terms-report [--days N] [--json] PATH
-    vibe-talk understanding-report [--days N] [--json] STATE_DIR
+    vibe-talk understanding-report [--days N] [--day YYYY-MM-DD] [--terms] [--json] STATE_DIR
     vibe-talk wtf-replay run|compare|detect ...
     vibe-talk glossary-history proposals|decide|show|migrate STATE_DIR ...
 
@@ -114,12 +114,14 @@ COMMANDS:
                           (default 7) from the debug log at PATH (the .jsonl file, its
                           directory, or the state directory). See
                           `vibe-talk unknown-terms-report --help`
-    understanding-report  what Daily Discuss understood over the last N days (default 7),
-                          per channel, from the records under STATE_DIR: unknown terms with
-                          their messages and words, grounded, dangling by reason,
-                          capped/ineligible, recurring and what the draft's own check
-                          repaired or left unattempted, plus the reference shapes the shown
-                          bodies held; panel links are unmeasured. Local files only
+    understanding-report  what Daily Discuss understood over N ET days ending on --day
+                          (default 7, today), per channel, from the records and lookup log
+                          under STATE_DIR: unknown terms with their messages and words,
+                          grounded, dangling by reason, recurring, citations, WTF? presses
+                          and unanswered definition requests, with series that aren't
+                          comparable kept apart and a missing day as no data. --terms names
+                          the terms in text; --json is the aggregate export a daily page
+                          formats, with no channel, term or message text. Local files only
     wtf-replay            re-run logged WTF lookups, misses first, against a LOCAL test
                           server (loopback only, [summaries] wtf_probe = true), compare
                           two runs' hit rate and lookup time, and measure stale-gloss
@@ -1705,15 +1707,22 @@ fn understanding_report(args: impl Iterator<Item = String>) -> anyhow::Result<()
         return Ok(());
     };
     let (records, torn) = vibe_talk::understanding::read_records_counted(&options.state_dir);
+    let (lookups, lookup_torn) =
+        vibe_talk::glossary_lookup_log::read_records_counted(&options.state_dir);
     print!(
         "{}",
-        vibe_talk::understanding::run_report_counted(
+        vibe_talk::understanding::run_report_full(
             &records,
+            &lookups,
             torn,
+            lookup_torn,
             options.days,
+            options.day.as_deref(),
             options.json,
+            options.terms,
             jiff::Timestamp::now().as_millisecond(),
         )
+        .map_err(anyhow::Error::msg)?
     );
     if options.json {
         println!();

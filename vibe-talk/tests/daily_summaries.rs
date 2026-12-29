@@ -849,10 +849,45 @@ async fn a_day_separates_product_from_churn_and_learns_its_terms() {
     assert_eq!(records[1].views.grounded_learned, 2);
     assert_eq!(records[1].denominators.defined_candidates_seen, 2);
     assert_eq!(records[1].views.recurring.terms, 0);
-    let week = vibe_talk::understanding::aggregate_by_extractor(&records)
-        .into_values()
-        .next()
-        .expect("one extractor");
+    // `#3457`: the handler files the counter-measures itself, so the
+    // daily page isn't reading a shape only unit tests produce. Day
+    // one asked and day two's answer cleared it, which the snapshots
+    // say in order.
+    assert!(records.iter().all(|record| {
+        record.views.citations_attempted.is_some()
+            && record.views.cited_shown_unread_messages.is_some()
+            && record.daily_max_messages.is_some()
+            && record
+                .candidates
+                .iter()
+                .all(|candidate| candidate.in_warmup.is_some())
+    }));
+    assert_eq!(
+        records[0]
+            .unanswered_definition_requests
+            .map(|held| held.terms),
+        Some(1),
+        "day one left its question standing: {:?}",
+        records[0].unanswered_definition_requests
+    );
+    assert_eq!(
+        records[1]
+            .unanswered_definition_requests
+            .map(|held| held.terms),
+        Some(0)
+    );
+    let lookups = vibe_talk::glossary_lookup_log::read_records(dir.path());
+    assert!(
+        !lookups.is_empty()
+            && lookups
+                .iter()
+                .all(|held| held.caller.as_deref() == Some("daily")),
+        "Daily's unattended lookups didn't say who asked: {lookups:?}"
+    );
+    let series = vibe_talk::understanding::series_of(&records);
+    assert_eq!(series.len(), 1, "one comparable series: {series:?}");
+    assert_eq!(series[0].populations.len(), 1, "{series:?}");
+    let week = &series[0].populations[0];
     assert_eq!(week.records, 2);
     assert_eq!(
         week.denominators.shown_messages,
@@ -5656,4 +5691,89 @@ async fn a_summary_only_term_can_join_the_definition_requests() {
         "the existing cap, not a second one"
     );
     assert_eq!(learning.outcomes[0].key, "moonbase");
+}
+
+#[tokio::test]
+async fn the_drilldown_names_this_channels_terms_behind_the_write_scope() {
+    // `#3457 understanding-metric-report`, through the real router.
+    // The daily page's export carries no term names, so this route is
+    // where they live: one channel's runs, newest first, grounded
+    // terms left to the glossary list beside the section.
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+    let backend = Arc::new(Backend::default());
+    let (state, _summarizer, dir) = cached_state(backend, "").await;
+    let now = vibe_talk::store::now_ms();
+    let shown = |id: &str, body: &str| vibe_talk::catchup::ShownEntry {
+        id: MessageId(id.to_owned()),
+        body: body.to_owned(),
+        settled: false,
+        configured_owner: false,
+        cut: false,
+    };
+    let facts = |channel: &str, end: i64, term: &str| vibe_talk::understanding::RunFacts {
+        channel: channel.to_owned(),
+        period: (end - DAY, end),
+        outcome: "summarised".to_owned(),
+        model: "fake-model".to_owned(),
+        chunks: 1,
+        unknowns_source: "summary".to_owned(),
+        unknowns_reported: true,
+        unknowns_listed: 1,
+        period_messages_held: 1,
+        shown: vec![shown("1", &format!("the {term} landed"))],
+        summary: format!("The {term} landed."),
+        citations_attempted: Some(0),
+        unknown_terms: vec![term.to_owned()],
+        glossary_cap: 2,
+        ..vibe_talk::understanding::RunFacts::default()
+    };
+    for record in [
+        vibe_talk::understanding::record(&facts(WRITE_CHANNEL, now, "wave three")),
+        vibe_talk::understanding::record(&facts("another-channel", now, "secret other term")),
+        vibe_talk::understanding::record(&facts(WRITE_CHANNEL, now - 30 * DAY, "ancient term")),
+    ] {
+        vibe_talk::understanding::append(dir.path(), &record).expect("a record files");
+    }
+    let app = vibe_talk::http::router(state);
+    let ask = |app: axum::Router, token: Option<&'static str>, query: &'static str| async move {
+        let mut request = Request::builder().method("GET").uri(format!(
+            "/api/v1/channels/{WRITE_CHANNEL}/glossary/understanding{query}"
+        ));
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let response = app
+            .oneshot(request.body(Body::empty()).expect("request"))
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let (status, body) = ask(app.clone(), Some(testing::WRITE_TOKEN), "?days=7").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+    assert_eq!(answer["runs"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(answer["runs"][0]["terms"][0]["term"], "wave three");
+    assert_eq!(answer["runs"][0]["terms"][0]["unknown"], true);
+    assert!(
+        !body.contains("secret other term") && !body.contains("ancient term"),
+        "another channel's words, or last month's, reached this channel: {body}"
+    );
+    // The read token is the least trusted credential here, and these
+    // are the channel's own unknown words.
+    let (status, _) = ask(app.clone(), Some(testing::READ_TOKEN), "?days=7").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = ask(app.clone(), None, "?days=7").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = ask(app, Some(testing::WRITE_TOKEN), "?days=90").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }

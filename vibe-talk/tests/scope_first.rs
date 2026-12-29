@@ -392,6 +392,13 @@ fn inventory() -> Vec<Route> {
             Read,
             Nothing,
         ),
+        // `#3457`: the channel's own unknown words, write scope.
+        route(
+            "GET",
+            "/api/v1/channels/{channel_id}/glossary/understanding",
+            Write,
+            Nothing,
+        ),
         // `#1840`: synced drafts are the owner's unsent words, so write scope,
         // reads included.
         route(

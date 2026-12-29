@@ -4705,6 +4705,113 @@ pub async fn glossary_grounding(
     Ok(Json(crate::contract::GlossaryGroundingResponse { term, grounding }).into_response())
 }
 
+/// Query of `GET …/glossary/understanding`.
+#[derive(Debug, Default, Deserialize)]
+pub struct GlossaryUnderstandingQuery {
+    /// ET days to cover, 1 to 31. Absent is seven, the daily page's
+    /// own window; anything else is refused rather than clamped, so
+    /// a caller can't believe it asked for a month and read a week.
+    pub days: Option<u32>,
+}
+
+/// `GET /api/v1/channels/{channel_id}/glossary/understanding` — what
+/// this channel's recent Daily runs couldn't understand, term by
+/// term (`#3457 understanding-metric-report`).
+///
+/// This is the drill-down behind the daily page's aggregate, and the
+/// boundary between them is the point. The export that leaves the
+/// deployment carries counts and versions alone, because whether
+/// recurring term names may appear in a private report is still the
+/// owner's decision; the names live here instead, behind the write
+/// scope the Discuss record itself takes, for the person who has to
+/// define them. Reading the records is file work over a history kept
+/// whole, so it runs off the async worker, and each run's terms are
+/// bounded with the remainder counted.
+pub async fn glossary_understanding(
+    State(state): State<AppState>,
+    _scope: WriteScope,
+    Path(channel_id): Path<String>,
+    Query(query): Query<GlossaryUnderstandingQuery>,
+) -> Result<Response, ApiError> {
+    let _ = ops::allowed_channel(&state, &channel_id).await?;
+    let days = query.days.unwrap_or(7);
+    if !(1..=31).contains(&days) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "days must be between 1 and 31",
+        ));
+    }
+    let now_ms = crate::store::now_ms();
+    let held_channel = channel_id.clone();
+    let (records, torn_lines) = tokio::task::spawn_blocking(move || {
+        crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref()).map_or_else(
+            || (Vec::new(), 0),
+            |dir| {
+                let (records, torn) = crate::understanding::read_records_counted(&dir);
+                (
+                    crate::understanding::drilldown_records(&records, &held_channel, days, now_ms),
+                    torn,
+                )
+            },
+        )
+    })
+    .await
+    .map_err(glossary_task_error)?;
+    const MAX_TERMS: usize = 100;
+    let runs = records
+        .iter()
+        .map(|record| {
+            let population = crate::understanding::population_of(record);
+            let attention: Vec<_> = record
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.unknown || candidate.status != "grounded")
+                .collect();
+            crate::contract::GlossaryUnderstandingRunView {
+                day: crate::understanding::report_day(record.period.1).unwrap_or_default(),
+                period_start_ms: record.period.0,
+                period_end_ms: record.period.1,
+                outcome: population.outcome,
+                truncated: population.truncated,
+                measurement: population.measurement,
+                unknowns_source: population.unknowns_source,
+                extractor: record.extractor.clone(),
+                model: record.model.clone(),
+                shown_messages: record.denominators.shown_messages,
+                unknown_terms: record.views.unknown_terms,
+                candidates: record.denominators.candidates,
+                terms_omitted: attention.len().saturating_sub(MAX_TERMS),
+                terms: attention
+                    .into_iter()
+                    .take(MAX_TERMS)
+                    .map(|candidate| crate::contract::GlossaryUnderstandingTermView {
+                        term: candidate.term.clone(),
+                        occurrences: candidate.occurrences,
+                        unknown: candidate.unknown,
+                        origin: candidate.origin.map(|origin| {
+                            match origin {
+                                crate::understanding::Origin::Reviewed => "reviewed",
+                                crate::understanding::Origin::Learned => "learned",
+                            }
+                            .to_owned()
+                        }),
+                        status: candidate.status.clone(),
+                        reason: candidate.reason.clone(),
+                        in_warmup: candidate.in_warmup,
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    Ok(Json(crate::contract::GlossaryUnderstandingResponse {
+        days,
+        runs,
+        torn_lines,
+    })
+    .into_response())
+}
+
 /// Query of `POST …/glossary/lookup`: the operator probe (`#2232`).
 #[derive(Debug, Default, Deserialize)]
 pub struct GlossaryLookupQuery {

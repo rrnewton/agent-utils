@@ -251,6 +251,10 @@ pub struct Policy {
     pub probe: Option<Probe>,
     /// Whether a verified definition joins the learned glossary.
     pub persist: bool,
+    /// Who the lookup log says asked (`#3457`): `reader` or
+    /// `daily`. The scope beside it happens to agree today, and a
+    /// report shouldn't have to infer a person from a permission.
+    pub asked_by: &'static str,
 }
 
 impl Policy {
@@ -262,6 +266,7 @@ impl Policy {
             caller: Scope::Write,
             probe,
             persist: probe.is_none(),
+            asked_by: "reader",
         }
     }
 
@@ -273,6 +278,7 @@ impl Policy {
             caller: Scope::Read,
             probe: None,
             persist: true,
+            asked_by: "daily",
         }
     }
 }
@@ -4019,6 +4025,7 @@ fn seed_trace(
             .take(crate::glossary_dynamic::MAX_CONTEXT_CHARS)
             .collect(),
         probe: policy.probe.map(|probe| probe.as_str().to_owned()),
+        caller: Some(policy.asked_by.to_owned()),
         ..crate::glossary_lookup_log::LookupRecord::default()
     }
 }

@@ -1281,6 +1281,54 @@
       "terms": []
     }
   ],
+  "GlossaryUnderstandingResponse": [
+    {
+      "days": 7,
+      "runs": [
+        {
+          "candidates": 9,
+          "day": "2026-12-29",
+          "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+          "measurement": "reported",
+          "model": "small",
+          "outcome": "summarised",
+          "period_end_ms": 1798563600000,
+          "period_start_ms": 1798477200000,
+          "shown_messages": 400,
+          "terms": [
+            {
+              "in_warmup": false,
+              "occurrences": 4,
+              "origin": null,
+              "reason": "no_definition",
+              "status": "dangling",
+              "term": "wave three",
+              "unknown": true
+            },
+            {
+              "in_warmup": null,
+              "occurrences": 1,
+              "origin": "reviewed",
+              "reason": null,
+              "status": "reported_unknown_defined",
+              "term": "quiesce",
+              "unknown": true
+            }
+          ],
+          "terms_omitted": 3,
+          "truncated": true,
+          "unknown_terms": 2,
+          "unknowns_source": "merge"
+        }
+      ],
+      "torn_lines": 1
+    },
+    {
+      "days": 7,
+      "runs": [],
+      "torn_lines": 0
+    }
+  ],
   "HistoryModeRequest": [
     {
       "mode": "recent"

@@ -413,6 +413,7 @@
         "common/bin/",
         "common/gh_resolve/",
         "cross/differential.py",
+        "cross/understanding_report/",
         "py/dagrun/gh_resolve.py",
         "py/gitconfig_guard.py",
         "py/load_quarantine.py",

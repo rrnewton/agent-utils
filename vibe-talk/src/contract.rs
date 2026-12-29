@@ -2611,6 +2611,84 @@ pub struct GlossaryGroundingResponse {
     pub grounding: GlossaryGroundingView,
 }
 
+/// One term a Daily run couldn't call understood (`#3457
+/// understanding-metric-report`), as the authenticated drill-down
+/// names it. The daily page's export carries none of this: a rate
+/// says there's a problem, and these names are for the person who
+/// has to fix it, behind the page's own credential.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct GlossaryUnderstandingTermView {
+    /// The term as the run met it.
+    pub term: String,
+    /// Occurrences in the bodies the model was shown.
+    pub occurrences: usize,
+    /// Whether the model itself reported it unknown.
+    pub unknown: bool,
+    /// `reviewed` or `learned`, where a definition stands.
+    pub origin: Option<String>,
+    /// The metric's exact status: `reported_unknown_defined`,
+    /// `dangling`, `capped`, `ineligible` or
+    /// `unmeasured_no_unknown_heading`.
+    pub status: String,
+    /// Why it dangles, where it does.
+    pub reason: Option<String>,
+    /// Whether the warm-up the model saw carried it. Absent from a
+    /// record an older build wrote, which didn't say.
+    pub in_warmup: Option<bool>,
+}
+
+/// One Daily run in the drill-down.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct GlossaryUnderstandingRunView {
+    /// ET day the period ended on, `YYYY-MM-DD`.
+    pub day: String,
+    /// Period start, Unix milliseconds.
+    pub period_start_ms: i64,
+    /// Period end, Unix milliseconds.
+    pub period_end_ms: i64,
+    /// `summarised`, `empty`, `quiet_unproven` or `other`.
+    pub outcome: String,
+    /// A fetch or chunk bound cut the period.
+    pub truncated: bool,
+    /// `reported`, `capped`, `unreported` or `not_applicable`.
+    pub measurement: String,
+    /// `summary` or `merge`, where a summary stood.
+    pub unknowns_source: String,
+    /// Extractor the run was counted under.
+    pub extractor: String,
+    /// Model that answered; empty where none ran.
+    pub model: String,
+    /// Bodies the model was shown.
+    pub shown_messages: usize,
+    /// Unknown terms the run kept, meaningful only where it reported.
+    pub unknown_terms: usize,
+    /// Candidates the run judged, grounded ones included.
+    pub candidates: usize,
+    /// Terms that need attention, bounded. Grounded terms aren't
+    /// here; the glossary list beside this section carries them.
+    pub terms: Vec<GlossaryUnderstandingTermView>,
+    /// Attention terms past the bound, counted rather than dropped
+    /// in silence.
+    pub terms_omitted: usize,
+}
+
+/// The answer of `GET
+/// /api/v1/channels/{channel_id}/glossary/understanding`: what this
+/// channel's recent Daily runs couldn't understand, newest first
+/// (`#3457`). Write scope, like the Discuss record itself, because
+/// these are the channel's own unknown words rather than definitions
+/// already served at read scope.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct GlossaryUnderstandingResponse {
+    /// ET days the window covers.
+    pub days: u32,
+    /// Runs in the window, newest first. Empty is no Daily run, not
+    /// a week everything was understood.
+    pub runs: Vec<GlossaryUnderstandingRunView>,
+    /// Record lines that didn't parse.
+    pub torn_lines: usize,
+}
+
 /// The answer of `GET /api/v1/glossary/terms`: every term the page links.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct GlossaryTermsResponse {
@@ -3141,6 +3219,9 @@ fn roots(generator: &mut schemars::SchemaGenerator) -> Vec<schemars::Schema> {
         generator.subschema_for::<GlossaryLookupResponse>(),
         generator.subschema_for::<GlossaryTermsResponse>(),
         generator.subschema_for::<GlossaryGroundingResponse>(),
+        // `#3457 understanding-metric-report`: the authenticated
+        // drill-down behind the daily page's aggregate.
+        generator.subschema_for::<GlossaryUnderstandingResponse>(),
     ]
 }
 

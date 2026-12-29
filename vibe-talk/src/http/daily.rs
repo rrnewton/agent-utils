@@ -656,6 +656,11 @@ async fn run_channel(
                 // Learning keeps the whole cap; pending's prose has
                 // a budget of its own, so nothing subtracts here.
                 glossary_budget_remaining: state.config.summaries.daily_glossary_terms,
+                daily_max_messages: Some(state.config.summaries.daily_max_messages),
+                unanswered_definition_requests: Some(unanswered_requests(
+                    daily,
+                    channel.id.as_str(),
+                )),
                 ..crate::understanding::RunFacts::default()
             },
         );
@@ -702,6 +707,11 @@ async fn run_channel(
                 // Learning keeps the whole cap; pending's prose has
                 // a budget of its own, so nothing subtracts here.
                 glossary_budget_remaining: state.config.summaries.daily_glossary_terms,
+                daily_max_messages: Some(state.config.summaries.daily_max_messages),
+                unanswered_definition_requests: Some(unanswered_requests(
+                    daily,
+                    channel.id.as_str(),
+                )),
                 ..crate::understanding::RunFacts::default()
             },
         );
@@ -883,6 +893,13 @@ async fn run_channel(
         .unwrap_or_else(|| agent.backend())
         .to_owned();
     let cited_messages = cited_ids.len();
+    // The draft's citations, attempted and standing (`#3457`). The
+    // repair only ever sees the cleaned draft, so counting attempts
+    // there would flatter every day it touched, and its accepted
+    // rewrite keeps the same citation sequence either way.
+    let citations_attempted = crate::catchup::cited_ids_in(&raw).len();
+    let standing_cited_ids: Vec<String> =
+        cited_ids.iter().map(|id| id.as_str().to_owned()).collect();
     let summary = crate::contract::DiscussSummary {
         view: "daily".to_owned(),
         since_ms: Some(from_ms),
@@ -1146,7 +1163,11 @@ async fn run_channel(
             shown,
             summary_pass: summary_pass.to_owned(),
             summary: raw,
+            daily_max_messages: Some(state.config.summaries.daily_max_messages),
             cited_messages,
+            cited_ids: standing_cited_ids,
+            citations_attempted: Some(citations_attempted),
+            unanswered_definition_requests: Some(unanswered_requests(daily, channel.id.as_str())),
             unknown_terms,
             definitions,
             term_outcomes: cycle,
@@ -1375,6 +1396,50 @@ async fn run_repair(
         "daily Discuss summary repaired once"
     );
     Some((raw, summary))
+}
+
+/// Definition requests standing for one channel right now (`#3457
+/// understanding-metric-report`), counted from the state this run
+/// just filed. A term counts as not posted where no posted envelope
+/// carries its correlation id, which covers a batch still waiting
+/// for its weekly thread beside a post the provider refused; a
+/// legacy prose question is one batch of its own.
+fn unanswered_requests(
+    daily: &DailyState,
+    channel_id: &str,
+) -> crate::understanding::UnansweredDefinitionRequests {
+    let Some(held) = daily.channels.get(channel_id) else {
+        return crate::understanding::UnansweredDefinitionRequests::default();
+    };
+    let mut out = crate::understanding::UnansweredDefinitionRequests::default();
+    for batch in &held.pending_requests {
+        if batch.terms.is_empty() {
+            continue;
+        }
+        out.batches += 1;
+        out.terms += batch.terms.len();
+        out.terms_not_posted += batch
+            .terms
+            .iter()
+            .filter(|term| {
+                !batch
+                    .post_for(&term.correlation_id)
+                    .is_some_and(|post| post.posted)
+            })
+            .count();
+    }
+    if let Some(question) = held
+        .pending_question
+        .as_ref()
+        .filter(|question| !question.terms.is_empty())
+    {
+        out.batches += 1;
+        out.terms += question.terms.len();
+        if !question.posted {
+            out.terms_not_posted += question.terms.len();
+        }
+    }
+    out
 }
 
 /// Write one run's understanding record, warning rather than failing. The

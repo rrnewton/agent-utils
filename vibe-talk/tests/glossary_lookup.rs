@@ -619,6 +619,10 @@ async fn a_long_selection_finds_its_head_phrase_in_the_channels_earlier_status()
         Some(WRITE_CHANNEL)
     );
     assert_eq!(record.message_id.as_deref(), Some(use_site_id.as_str()));
+    // `#3457`: the log says who asked, because Daily files its
+    // unattended lookups here too and the daily page mustn't read
+    // them as the reader pressing WTF?.
+    assert_eq!(record.caller.as_deref(), Some("reader"));
 }
 
 fn lookup_log_mode(path: &std::path::Path) -> u32 {

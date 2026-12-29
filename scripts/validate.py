@@ -324,6 +324,10 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("common/docs/farmd/", frozenset({DOCS, RUST})),
     ("common/docs/dirsize/", frozenset({DOCS, RUST})),
     ("common/docs/merge-queue/", frozenset({DOCS, RUST})),
+    # The understanding export's shared fixtures (#3457): Rust writes
+    # them and the Python daily page formats them, so a fixture change
+    # owes both suites and no paired differential.
+    ("cross/understanding_report/", frozenset({VIBE_TALK, PYTHON})),
     ("cross/", frozenset({CROSS})),
     ("common/docs/", frozenset({DOCS})),
     ("common/README.md", frozenset()),

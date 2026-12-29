@@ -2696,6 +2696,10 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       const known = this.glossaryTerms.find((entry) => String(entry.term).toLowerCase() === String(term).toLowerCase());
       return known?.grounding ? { term: known.term, grounding: { ...known.grounding, at_ms: atMs } } : null;
     },
+    /** `#3457`. The drill-down answer, empty runs by default; null plays an older server. */
+    glossaryUnderstanding: { days: 7, runs: [], torn_lines: 0 },
+    /** `#3457`. Every drill-down read's path, in order. */
+    glossaryUnderstandingReads: [],
     /** The scope the server reports for the saved token; `undefined` plays a malformed answer. */
     tokenScope: "write",
     /** The server process's boot identity (`#2869` leg A); `undefined` plays an older server naming none. */
@@ -5536,6 +5540,12 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         const answer = page.glossaryGrounding(term, atMs);
         return answer ? json(200, answer)
           : json(404, { error: "glossary_term_not_found", detail: "no such term" });
+      }
+      if (/^\/api\/v1\/channels\/[^/]+\/glossary\/understanding\?/.test(String(path))) {
+        page.glossaryUnderstandingReads.push(String(path));
+        return page.glossaryUnderstanding
+          ? json(200, page.glossaryUnderstanding)
+          : json(404, { error: "not_found", detail: "no such route" });
       }
       if (/\/glossary\/candidate$/.test(String(path))) {
         const body = options && options.body ? JSON.parse(options.body) : {};

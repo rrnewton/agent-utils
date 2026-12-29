@@ -18,10 +18,13 @@ import { setHiddenIfChanged } from "../dom/index.ts";
 import type { ElementById } from "../dom/index.ts";
 import {
   createGlossaryPanel, glossaryDependencyNote, glossaryGroundingNote, glossaryGroundingOf, glossaryMatchAt,
+  glossaryUnderstandingOf,
   glossaryMeaningAt, glossaryMeaningNote, glossaryOriginLabel, glossarySourceTarget,
 } from "./glossarypanel.ts";
 import { rowMessages } from "./rows.ts";
-import type { GlossaryDependency, GlossaryGrounding, GlossaryTerm } from "./glossarypanel.ts";
+import type {
+  GlossaryDependency, GlossaryGrounding, GlossaryTerm, GlossaryUnderstanding,
+} from "./glossarypanel.ts";
 
 export type { GlossaryTerm } from "./glossarypanel.ts";
 
@@ -757,11 +760,32 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     placePopover();
   }
 
+
+  /**
+   * This channel's recent Daily runs (`#3457`), read fresh at every panel open. The channel and
+   * the credential are both captured first, as the term list captures them, because unknown words
+   * from another channel would be worse than none at all.
+   */
+  async function fetchUnderstanding(): Promise<GlossaryUnderstanding | null> {
+    const stands = capture();
+    if (!stands()) return null;
+    const mine = generation;
+    const channel = deps.selectedChannelId();
+    if (!channel) return null;
+    const answer = await deps.api(
+      `/api/v1/channels/${encodeURIComponent(channel)}/glossary/understanding?days=7`,
+      { method: "GET" },
+    );
+    if ((mine !== generation || !stands()) || channel !== deps.selectedChannelId()) return null;
+    return glossaryUnderstandingOf(answer);
+  }
+
   // `#2233 vibe-talk-glossary-popup`. The full-screen glossary; it reads the same term list, fresh at
   // every open, and links the lists with it as a lookup does.
   const panel = createGlossaryPanel({
     byId: deps.byId,
     loadTerms: () => fetchTerms(),
+    loadUnderstanding: () => fetchUnderstanding(),
     openDocument: (key) => deps.openDocument(key),
     jumpToMessage: (ref) => deps.jumpToMessage(ref),
     scheduleBackSync: () => deps.scheduleBackSync?.(),

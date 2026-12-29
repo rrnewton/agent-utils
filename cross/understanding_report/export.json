@@ -1,0 +1,2138 @@
+{
+  "schema": "understanding-export/v1",
+  "timezone": "America/New_York",
+  "first_day": "2026-12-23",
+  "last_day": "2026-12-29",
+  "days": 7,
+  "status": "data",
+  "torn_lines": 1,
+  "daily": [
+    {
+      "day": "2026-12-23",
+      "status": "no_data",
+      "records": 0,
+      "series": []
+    },
+    {
+      "day": "2026-12-24",
+      "status": "data",
+      "records": 1,
+      "series": [
+        {
+          "identity": {
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v7",
+            "record_version": 5,
+            "model": "model-a",
+            "prompt_fingerprint": 111,
+            "reference_extractor": "shown-reference-shapes/v1",
+            "glossary_cap": 8,
+            "daily_max_messages": null
+          },
+          "first_period_end_ms": 1798131600000,
+          "last_period_end_ms": 1798131600000,
+          "populations": [
+            {
+              "population": {
+                "outcome": "summarised",
+                "truncated": false,
+                "measurement": "reported",
+                "unknowns_source": "summary"
+              },
+              "records": 1,
+              "channels": 1,
+              "first_period_end_ms": 1798131600000,
+              "last_period_end_ms": 1798131600000,
+              "repaired_records": 0,
+              "summary_terms_unmeasured_records": 0,
+              "repair": {
+                "checked": 0,
+                "grounded": 0,
+                "unglossed": 0,
+                "repaired": 0,
+                "dangling": 0,
+                "unattempted": 0,
+                "ineligible": 0,
+                "unknown_terms_cut_by_parser": 0,
+                "logical_model_calls": 0
+              },
+              "references": {
+                "labels": 1,
+                "label_occurrences": 1,
+                "linked_references": 1,
+                "linked_occurrences": 1,
+                "bare_references": 1,
+                "bare_occurrences": 1,
+                "deictic_phrases": 1,
+                "deictic_occurrences": 1
+              },
+              "not_measured": [
+                "ambiguous_scope",
+                "configured_reference_ids",
+                "definitions_the_glossary_does_not_hold",
+                "deictic_antecedent_resolution",
+                "direct_reference_targets",
+                "label_shape_meanings",
+                "model_proposed_dependencies",
+                "one_click_discuss_panel",
+                "ordinary_pronouns_and_demonstratives",
+                "redefined_or_ambiguous",
+                "reference_shape_live_precision",
+                "thread_replies_cache_never_held",
+                "unregistered_pidgin_beyond_label_shapes",
+                "unregistered_pidgin_inside_definitions"
+              ],
+              "gap_ms": 0,
+              "denominators": {
+                "period_messages_held": 5,
+                "noise_hidden": 0,
+                "system_hidden": 0,
+                "shown_messages": 4,
+                "shown_unread": 3,
+                "shown_settled": 1,
+                "shown_configured_owner": 0,
+                "shown_bodies_cut": 0,
+                "period_words_held": 40,
+                "shown_words": 31,
+                "candidates": 5,
+                "candidate_occurrences": 7,
+                "summary_words": 11,
+                "summary_terms": 4,
+                "defined_candidates_seen": 3
+              },
+              "views": {
+                "unknown_terms": 4,
+                "grounded": 1,
+                "grounded_reviewed": 1,
+                "grounded_learned": 0,
+                "reported_unknown_defined": 2,
+                "dangling": {
+                  "no_definition": 1
+                },
+                "capped": 1,
+                "ineligible": 0,
+                "unmeasured_candidates": 0,
+                "glossary_cap": 8,
+                "glossary_budget_remaining": 8,
+                "newly_learned": 0,
+                "learned_from_pending": 0,
+                "recurring": {
+                  "terms": 2,
+                  "occurrences": 4,
+                  "not_in_warmup": 1,
+                  "in_warmup_still_unknown": 1,
+                  "redefined_or_ambiguous": null
+                },
+                "summary_terms_with_sourced_definition": 3,
+                "cited_messages": 2,
+                "citations_attempted": null,
+                "cited_shown_unread_messages": null
+              },
+              "rates": {
+                "unknown_per_100_shown_messages": 100.0,
+                "unknown_per_10000_shown_words": 1290.3225806451612,
+                "grounded_of_candidates": 0.2,
+                "dangling_of_candidates": 0.2,
+                "recurring_of_defined_seen": 0.6666666666666666,
+                "sourced_of_summary_terms": 0.75,
+                "reviewed_of_grounded": 1.0,
+                "cited_shown_unread_of_shown_unread": null,
+                "citations_standing_of_attempted": null
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "day": "2026-12-25",
+      "status": "data",
+      "records": 1,
+      "series": [
+        {
+          "identity": {
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+            "record_version": 6,
+            "model": "model-a",
+            "prompt_fingerprint": 111,
+            "reference_extractor": "shown-reference-shapes/v1",
+            "glossary_cap": 8,
+            "daily_max_messages": 400
+          },
+          "first_period_end_ms": 1798218000000,
+          "last_period_end_ms": 1798218000000,
+          "populations": [
+            {
+              "population": {
+                "outcome": "summarised",
+                "truncated": false,
+                "measurement": "reported",
+                "unknowns_source": "summary"
+              },
+              "records": 1,
+              "channels": 1,
+              "first_period_end_ms": 1798218000000,
+              "last_period_end_ms": 1798218000000,
+              "repaired_records": 0,
+              "summary_terms_unmeasured_records": 0,
+              "repair": {
+                "checked": 0,
+                "grounded": 0,
+                "unglossed": 0,
+                "repaired": 0,
+                "dangling": 0,
+                "unattempted": 0,
+                "ineligible": 0,
+                "unknown_terms_cut_by_parser": 0,
+                "logical_model_calls": 0
+              },
+              "references": {
+                "labels": 1,
+                "label_occurrences": 1,
+                "linked_references": 1,
+                "linked_occurrences": 1,
+                "bare_references": 1,
+                "bare_occurrences": 1,
+                "deictic_phrases": 1,
+                "deictic_occurrences": 1
+              },
+              "not_measured": [
+                "ambiguous_scope",
+                "configured_reference_ids",
+                "definitions_the_glossary_does_not_hold",
+                "deictic_antecedent_resolution",
+                "direct_reference_targets",
+                "label_shape_meanings",
+                "model_proposed_dependencies",
+                "one_click_discuss_panel",
+                "ordinary_pronouns_and_demonstratives",
+                "redefined_or_ambiguous",
+                "reference_shape_live_precision",
+                "thread_replies_cache_never_held",
+                "unregistered_pidgin_beyond_label_shapes",
+                "unregistered_pidgin_inside_definitions"
+              ],
+              "gap_ms": 0,
+              "denominators": {
+                "period_messages_held": 5,
+                "noise_hidden": 0,
+                "system_hidden": 0,
+                "shown_messages": 4,
+                "shown_unread": 3,
+                "shown_settled": 1,
+                "shown_configured_owner": 0,
+                "shown_bodies_cut": 0,
+                "period_words_held": 40,
+                "shown_words": 31,
+                "candidates": 5,
+                "candidate_occurrences": 7,
+                "summary_words": 11,
+                "summary_terms": 4,
+                "defined_candidates_seen": 3
+              },
+              "views": {
+                "unknown_terms": 4,
+                "grounded": 1,
+                "grounded_reviewed": 1,
+                "grounded_learned": 0,
+                "reported_unknown_defined": 2,
+                "dangling": {
+                  "no_definition": 1
+                },
+                "capped": 1,
+                "ineligible": 0,
+                "unmeasured_candidates": 0,
+                "glossary_cap": 8,
+                "glossary_budget_remaining": 8,
+                "newly_learned": 0,
+                "learned_from_pending": 0,
+                "recurring": {
+                  "terms": 2,
+                  "occurrences": 4,
+                  "not_in_warmup": 1,
+                  "in_warmup_still_unknown": 1,
+                  "redefined_or_ambiguous": null
+                },
+                "summary_terms_with_sourced_definition": 3,
+                "cited_messages": 2,
+                "citations_attempted": 4,
+                "cited_shown_unread_messages": 1
+              },
+              "rates": {
+                "unknown_per_100_shown_messages": 100.0,
+                "unknown_per_10000_shown_words": 1290.3225806451612,
+                "grounded_of_candidates": 0.2,
+                "dangling_of_candidates": 0.2,
+                "recurring_of_defined_seen": 0.6666666666666666,
+                "sourced_of_summary_terms": 0.75,
+                "reviewed_of_grounded": 1.0,
+                "cited_shown_unread_of_shown_unread": 0.3333333333333333,
+                "citations_standing_of_attempted": 0.5
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "day": "2026-12-26",
+      "status": "data",
+      "records": 2,
+      "series": [
+        {
+          "identity": {
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+            "record_version": 6,
+            "model": "model-a",
+            "prompt_fingerprint": 111,
+            "reference_extractor": "shown-reference-shapes/v1",
+            "glossary_cap": 8,
+            "daily_max_messages": 400
+          },
+          "first_period_end_ms": 1798304400000,
+          "last_period_end_ms": 1798304400000,
+          "populations": [
+            {
+              "population": {
+                "outcome": "summarised",
+                "truncated": false,
+                "measurement": "capped",
+                "unknowns_source": "summary"
+              },
+              "records": 1,
+              "channels": 1,
+              "first_period_end_ms": 1798304400000,
+              "last_period_end_ms": 1798304400000,
+              "repaired_records": 0,
+              "summary_terms_unmeasured_records": 0,
+              "repair": {
+                "checked": 0,
+                "grounded": 0,
+                "unglossed": 0,
+                "repaired": 0,
+                "dangling": 0,
+                "unattempted": 0,
+                "ineligible": 0,
+                "unknown_terms_cut_by_parser": 0,
+                "logical_model_calls": 0
+              },
+              "references": {
+                "labels": 1,
+                "label_occurrences": 1,
+                "linked_references": 1,
+                "linked_occurrences": 1,
+                "bare_references": 1,
+                "bare_occurrences": 1,
+                "deictic_phrases": 1,
+                "deictic_occurrences": 1
+              },
+              "not_measured": [
+                "ambiguous_scope",
+                "configured_reference_ids",
+                "definitions_the_glossary_does_not_hold",
+                "deictic_antecedent_resolution",
+                "direct_reference_targets",
+                "label_shape_meanings",
+                "model_proposed_dependencies",
+                "one_click_discuss_panel",
+                "ordinary_pronouns_and_demonstratives",
+                "redefined_or_ambiguous",
+                "reference_shape_live_precision",
+                "thread_replies_cache_never_held",
+                "unregistered_pidgin_beyond_label_shapes",
+                "unregistered_pidgin_inside_definitions"
+              ],
+              "gap_ms": 0,
+              "denominators": {
+                "period_messages_held": 5,
+                "noise_hidden": 0,
+                "system_hidden": 0,
+                "shown_messages": 4,
+                "shown_unread": 3,
+                "shown_settled": 1,
+                "shown_configured_owner": 0,
+                "shown_bodies_cut": 0,
+                "period_words_held": 40,
+                "shown_words": 31,
+                "candidates": 5,
+                "candidate_occurrences": 7,
+                "summary_words": 11,
+                "summary_terms": 4,
+                "defined_candidates_seen": 3
+              },
+              "views": {
+                "unknown_terms": 4,
+                "grounded": 1,
+                "grounded_reviewed": 1,
+                "grounded_learned": 0,
+                "reported_unknown_defined": 2,
+                "dangling": {
+                  "no_definition": 1
+                },
+                "capped": 1,
+                "ineligible": 0,
+                "unmeasured_candidates": 0,
+                "glossary_cap": 8,
+                "glossary_budget_remaining": 8,
+                "newly_learned": 0,
+                "learned_from_pending": 0,
+                "recurring": {
+                  "terms": 2,
+                  "occurrences": 4,
+                  "not_in_warmup": 1,
+                  "in_warmup_still_unknown": 1,
+                  "redefined_or_ambiguous": null
+                },
+                "summary_terms_with_sourced_definition": 3,
+                "cited_messages": 2,
+                "citations_attempted": 4,
+                "cited_shown_unread_messages": 1
+              },
+              "rates": {
+                "unknown_per_100_shown_messages": null,
+                "unknown_per_10000_shown_words": null,
+                "grounded_of_candidates": null,
+                "dangling_of_candidates": null,
+                "recurring_of_defined_seen": null,
+                "sourced_of_summary_terms": 0.75,
+                "reviewed_of_grounded": null,
+                "cited_shown_unread_of_shown_unread": 0.3333333333333333,
+                "citations_standing_of_attempted": 0.5
+              }
+            },
+            {
+              "population": {
+                "outcome": "summarised",
+                "truncated": true,
+                "measurement": "reported",
+                "unknowns_source": "merge"
+              },
+              "records": 1,
+              "channels": 1,
+              "first_period_end_ms": 1798304400000,
+              "last_period_end_ms": 1798304400000,
+              "repaired_records": 0,
+              "summary_terms_unmeasured_records": 0,
+              "repair": {
+                "checked": 0,
+                "grounded": 0,
+                "unglossed": 0,
+                "repaired": 0,
+                "dangling": 0,
+                "unattempted": 0,
+                "ineligible": 0,
+                "unknown_terms_cut_by_parser": 0,
+                "logical_model_calls": 0
+              },
+              "references": {
+                "labels": 1,
+                "label_occurrences": 1,
+                "linked_references": 1,
+                "linked_occurrences": 1,
+                "bare_references": 1,
+                "bare_occurrences": 1,
+                "deictic_phrases": 1,
+                "deictic_occurrences": 1
+              },
+              "not_measured": [
+                "ambiguous_scope",
+                "configured_reference_ids",
+                "definitions_the_glossary_does_not_hold",
+                "deictic_antecedent_resolution",
+                "direct_reference_targets",
+                "label_shape_meanings",
+                "model_proposed_dependencies",
+                "one_click_discuss_panel",
+                "ordinary_pronouns_and_demonstratives",
+                "redefined_or_ambiguous",
+                "reference_shape_live_precision",
+                "thread_replies_cache_never_held",
+                "unregistered_pidgin_beyond_label_shapes",
+                "unregistered_pidgin_inside_definitions"
+              ],
+              "gap_ms": 0,
+              "denominators": {
+                "period_messages_held": 500,
+                "noise_hidden": 0,
+                "system_hidden": 0,
+                "shown_messages": 4,
+                "shown_unread": 3,
+                "shown_settled": 1,
+                "shown_configured_owner": 0,
+                "shown_bodies_cut": 0,
+                "period_words_held": 9000,
+                "shown_words": 31,
+                "candidates": 5,
+                "candidate_occurrences": 7,
+                "summary_words": 11,
+                "summary_terms": 4,
+                "defined_candidates_seen": 3
+              },
+              "views": {
+                "unknown_terms": 4,
+                "grounded": 1,
+                "grounded_reviewed": 1,
+                "grounded_learned": 0,
+                "reported_unknown_defined": 2,
+                "dangling": {
+                  "no_definition": 1
+                },
+                "capped": 1,
+                "ineligible": 0,
+                "unmeasured_candidates": 0,
+                "glossary_cap": 8,
+                "glossary_budget_remaining": 8,
+                "newly_learned": 0,
+                "learned_from_pending": 0,
+                "recurring": {
+                  "terms": 2,
+                  "occurrences": 4,
+                  "not_in_warmup": 1,
+                  "in_warmup_still_unknown": 1,
+                  "redefined_or_ambiguous": null
+                },
+                "summary_terms_with_sourced_definition": 3,
+                "cited_messages": 2,
+                "citations_attempted": 4,
+                "cited_shown_unread_messages": 1
+              },
+              "rates": {
+                "unknown_per_100_shown_messages": 100.0,
+                "unknown_per_10000_shown_words": 1290.3225806451612,
+                "grounded_of_candidates": 0.2,
+                "dangling_of_candidates": 0.2,
+                "recurring_of_defined_seen": 0.6666666666666666,
+                "sourced_of_summary_terms": 0.75,
+                "reviewed_of_grounded": 1.0,
+                "cited_shown_unread_of_shown_unread": 0.3333333333333333,
+                "citations_standing_of_attempted": 0.5
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "day": "2026-12-27",
+      "status": "data",
+      "records": 2,
+      "series": [
+        {
+          "identity": {
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+            "record_version": 6,
+            "model": "",
+            "prompt_fingerprint": 0,
+            "reference_extractor": "shown-reference-shapes/v1",
+            "glossary_cap": 8,
+            "daily_max_messages": 400
+          },
+          "first_period_end_ms": 1798390800000,
+          "last_period_end_ms": 1798390800000,
+          "populations": [
+            {
+              "population": {
+                "outcome": "quiet_unproven",
+                "truncated": false,
+                "measurement": "not_applicable",
+                "unknowns_source": ""
+              },
+              "records": 1,
+              "channels": 1,
+              "first_period_end_ms": 1798390800000,
+              "last_period_end_ms": 1798390800000,
+              "repaired_records": 0,
+              "summary_terms_unmeasured_records": 0,
+              "repair": {
+                "checked": 0,
+                "grounded": 0,
+                "unglossed": 0,
+                "repaired": 0,
+                "dangling": 0,
+                "unattempted": 0,
+                "ineligible": 0,
+                "unknown_terms_cut_by_parser": 0,
+                "logical_model_calls": 0
+              },
+              "references": {
+                "labels": 0,
+                "label_occurrences": 0,
+                "linked_references": 0,
+                "linked_occurrences": 0,
+                "bare_references": 0,
+                "bare_occurrences": 0,
+                "deictic_phrases": 0,
+                "deictic_occurrences": 0
+              },
+              "not_measured": [
+                "ambiguous_scope",
+                "configured_reference_ids",
+                "definitions_the_glossary_does_not_hold",
+                "deictic_antecedent_resolution",
+                "direct_reference_targets",
+                "label_shape_meanings",
+                "model_proposed_dependencies",
+                "one_click_discuss_panel",
+                "ordinary_pronouns_and_demonstratives",
+                "redefined_or_ambiguous",
+                "reference_shape_live_precision",
+                "thread_replies_cache_never_held",
+                "unregistered_pidgin_beyond_label_shapes",
+                "unregistered_pidgin_inside_definitions"
+              ],
+              "gap_ms": 0,
+              "denominators": {
+                "period_messages_held": 0,
+                "noise_hidden": 0,
+                "system_hidden": 0,
+                "shown_messages": 0,
+                "shown_unread": 0,
+                "shown_settled": 0,
+                "shown_configured_owner": 0,
+                "shown_bodies_cut": 0,
+                "period_words_held": 0,
+                "shown_words": 0,
+                "candidates": 0,
+                "candidate_occurrences": 0,
+                "summary_words": 0,
+                "summary_terms": 0,
+                "defined_candidates_seen": 0
+              },
+              "views": {
+                "unknown_terms": 0,
+                "grounded": 0,
+                "grounded_reviewed": 0,
+                "grounded_learned": 0,
+                "reported_unknown_defined": 0,
+                "dangling": {},
+                "capped": 0,
+                "ineligible": 0,
+                "unmeasured_candidates": 0,
+                "glossary_cap": 8,
+                "glossary_budget_remaining": 8,
+                "newly_learned": 0,
+                "learned_from_pending": 0,
+                "recurring": {
+                  "terms": 0,
+                  "occurrences": 0,
+                  "not_in_warmup": 0,
+                  "in_warmup_still_unknown": 0,
+                  "redefined_or_ambiguous": null
+                },
+                "summary_terms_with_sourced_definition": 0,
+                "cited_messages": 0,
+                "citations_attempted": null,
+                "cited_shown_unread_messages": null
+              },
+              "rates": {
+                "unknown_per_100_shown_messages": null,
+                "unknown_per_10000_shown_words": null,
+                "grounded_of_candidates": null,
+                "dangling_of_candidates": null,
+                "recurring_of_defined_seen": null,
+                "sourced_of_summary_terms": null,
+                "reviewed_of_grounded": null,
+                "cited_shown_unread_of_shown_unread": null,
+                "citations_standing_of_attempted": null
+              }
+            }
+          ]
+        },
+        {
+          "identity": {
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+            "record_version": 6,
+            "model": "model-a",
+            "prompt_fingerprint": 111,
+            "reference_extractor": "shown-reference-shapes/v1",
+            "glossary_cap": 8,
+            "daily_max_messages": 400
+          },
+          "first_period_end_ms": 1798390800000,
+          "last_period_end_ms": 1798390800000,
+          "populations": [
+            {
+              "population": {
+                "outcome": "summarised",
+                "truncated": false,
+                "measurement": "unreported",
+                "unknowns_source": "summary"
+              },
+              "records": 1,
+              "channels": 1,
+              "first_period_end_ms": 1798390800000,
+              "last_period_end_ms": 1798390800000,
+              "repaired_records": 0,
+              "summary_terms_unmeasured_records": 0,
+              "repair": {
+                "checked": 0,
+                "grounded": 0,
+                "unglossed": 0,
+                "repaired": 0,
+                "dangling": 0,
+                "unattempted": 0,
+                "ineligible": 0,
+                "unknown_terms_cut_by_parser": 0,
+                "logical_model_calls": 0
+              },
+              "references": {
+                "labels": 1,
+                "label_occurrences": 1,
+                "linked_references": 1,
+                "linked_occurrences": 1,
+                "bare_references": 1,
+                "bare_occurrences": 1,
+                "deictic_phrases": 1,
+                "deictic_occurrences": 1
+              },
+              "not_measured": [
+                "ambiguous_scope",
+                "configured_reference_ids",
+                "definitions_the_glossary_does_not_hold",
+                "deictic_antecedent_resolution",
+                "direct_reference_targets",
+                "label_shape_meanings",
+                "model_proposed_dependencies",
+                "one_click_discuss_panel",
+                "ordinary_pronouns_and_demonstratives",
+                "redefined_or_ambiguous",
+                "reference_shape_live_precision",
+                "thread_replies_cache_never_held",
+                "unregistered_pidgin_beyond_label_shapes",
+                "unregistered_pidgin_inside_definitions"
+              ],
+              "gap_ms": 0,
+              "denominators": {
+                "period_messages_held": 5,
+                "noise_hidden": 0,
+                "system_hidden": 0,
+                "shown_messages": 4,
+                "shown_unread": 3,
+                "shown_settled": 1,
+                "shown_configured_owner": 0,
+                "shown_bodies_cut": 0,
+                "period_words_held": 40,
+                "shown_words": 31,
+                "candidates": 3,
+                "candidate_occurrences": 5,
+                "summary_words": 11,
+                "summary_terms": 3,
+                "defined_candidates_seen": 3
+              },
+              "views": {
+                "unknown_terms": 0,
+                "grounded": 0,
+                "grounded_reviewed": 0,
+                "grounded_learned": 0,
+                "reported_unknown_defined": 0,
+                "dangling": {},
+                "capped": 0,
+                "ineligible": 0,
+                "unmeasured_candidates": 3,
+                "glossary_cap": 8,
+                "glossary_budget_remaining": 8,
+                "newly_learned": 0,
+                "learned_from_pending": 0,
+                "recurring": {
+                  "terms": 0,
+                  "occurrences": 0,
+                  "not_in_warmup": 0,
+                  "in_warmup_still_unknown": 0,
+                  "redefined_or_ambiguous": null
+                },
+                "summary_terms_with_sourced_definition": 3,
+                "cited_messages": 2,
+                "citations_attempted": 4,
+                "cited_shown_unread_messages": 1
+              },
+              "rates": {
+                "unknown_per_100_shown_messages": null,
+                "unknown_per_10000_shown_words": null,
+                "grounded_of_candidates": null,
+                "dangling_of_candidates": null,
+                "recurring_of_defined_seen": null,
+                "sourced_of_summary_terms": 1.0,
+                "reviewed_of_grounded": null,
+                "cited_shown_unread_of_shown_unread": 0.3333333333333333,
+                "citations_standing_of_attempted": 0.5
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "day": "2026-12-28",
+      "status": "data",
+      "records": 1,
+      "series": [
+        {
+          "identity": {
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+            "record_version": 6,
+            "model": "model-b",
+            "prompt_fingerprint": 111,
+            "reference_extractor": "shown-reference-shapes/v1",
+            "glossary_cap": 8,
+            "daily_max_messages": 400
+          },
+          "first_period_end_ms": 1798477200000,
+          "last_period_end_ms": 1798477200000,
+          "populations": [
+            {
+              "population": {
+                "outcome": "summarised",
+                "truncated": false,
+                "measurement": "reported",
+                "unknowns_source": "summary"
+              },
+              "records": 1,
+              "channels": 1,
+              "first_period_end_ms": 1798477200000,
+              "last_period_end_ms": 1798477200000,
+              "repaired_records": 0,
+              "summary_terms_unmeasured_records": 0,
+              "repair": {
+                "checked": 0,
+                "grounded": 0,
+                "unglossed": 0,
+                "repaired": 0,
+                "dangling": 0,
+                "unattempted": 0,
+                "ineligible": 0,
+                "unknown_terms_cut_by_parser": 0,
+                "logical_model_calls": 0
+              },
+              "references": {
+                "labels": 1,
+                "label_occurrences": 1,
+                "linked_references": 1,
+                "linked_occurrences": 1,
+                "bare_references": 1,
+                "bare_occurrences": 1,
+                "deictic_phrases": 1,
+                "deictic_occurrences": 1
+              },
+              "not_measured": [
+                "ambiguous_scope",
+                "configured_reference_ids",
+                "definitions_the_glossary_does_not_hold",
+                "deictic_antecedent_resolution",
+                "direct_reference_targets",
+                "label_shape_meanings",
+                "model_proposed_dependencies",
+                "one_click_discuss_panel",
+                "ordinary_pronouns_and_demonstratives",
+                "redefined_or_ambiguous",
+                "reference_shape_live_precision",
+                "thread_replies_cache_never_held",
+                "unregistered_pidgin_beyond_label_shapes",
+                "unregistered_pidgin_inside_definitions"
+              ],
+              "gap_ms": 0,
+              "denominators": {
+                "period_messages_held": 5,
+                "noise_hidden": 0,
+                "system_hidden": 0,
+                "shown_messages": 4,
+                "shown_unread": 3,
+                "shown_settled": 1,
+                "shown_configured_owner": 0,
+                "shown_bodies_cut": 0,
+                "period_words_held": 40,
+                "shown_words": 31,
+                "candidates": 5,
+                "candidate_occurrences": 7,
+                "summary_words": 11,
+                "summary_terms": 4,
+                "defined_candidates_seen": 3
+              },
+              "views": {
+                "unknown_terms": 4,
+                "grounded": 1,
+                "grounded_reviewed": 1,
+                "grounded_learned": 0,
+                "reported_unknown_defined": 2,
+                "dangling": {
+                  "no_definition": 1
+                },
+                "capped": 1,
+                "ineligible": 0,
+                "unmeasured_candidates": 0,
+                "glossary_cap": 8,
+                "glossary_budget_remaining": 8,
+                "newly_learned": 0,
+                "learned_from_pending": 0,
+                "recurring": {
+                  "terms": 2,
+                  "occurrences": 4,
+                  "not_in_warmup": 1,
+                  "in_warmup_still_unknown": 1,
+                  "redefined_or_ambiguous": null
+                },
+                "summary_terms_with_sourced_definition": 3,
+                "cited_messages": 2,
+                "citations_attempted": 4,
+                "cited_shown_unread_messages": 1
+              },
+              "rates": {
+                "unknown_per_100_shown_messages": 100.0,
+                "unknown_per_10000_shown_words": 1290.3225806451612,
+                "grounded_of_candidates": 0.2,
+                "dangling_of_candidates": 0.2,
+                "recurring_of_defined_seen": 0.6666666666666666,
+                "sourced_of_summary_terms": 0.75,
+                "reviewed_of_grounded": 1.0,
+                "cited_shown_unread_of_shown_unread": 0.3333333333333333,
+                "citations_standing_of_attempted": 0.5
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "day": "2026-12-29",
+      "status": "data",
+      "records": 2,
+      "series": [
+        {
+          "identity": {
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+            "record_version": 6,
+            "model": "",
+            "prompt_fingerprint": 0,
+            "reference_extractor": "shown-reference-shapes/v1",
+            "glossary_cap": 8,
+            "daily_max_messages": 400
+          },
+          "first_period_end_ms": 1798563600000,
+          "last_period_end_ms": 1798563600000,
+          "populations": [
+            {
+              "population": {
+                "outcome": "empty",
+                "truncated": false,
+                "measurement": "not_applicable",
+                "unknowns_source": ""
+              },
+              "records": 1,
+              "channels": 1,
+              "first_period_end_ms": 1798563600000,
+              "last_period_end_ms": 1798563600000,
+              "repaired_records": 0,
+              "summary_terms_unmeasured_records": 0,
+              "repair": {
+                "checked": 0,
+                "grounded": 0,
+                "unglossed": 0,
+                "repaired": 0,
+                "dangling": 0,
+                "unattempted": 0,
+                "ineligible": 0,
+                "unknown_terms_cut_by_parser": 0,
+                "logical_model_calls": 0
+              },
+              "references": {
+                "labels": 0,
+                "label_occurrences": 0,
+                "linked_references": 0,
+                "linked_occurrences": 0,
+                "bare_references": 0,
+                "bare_occurrences": 0,
+                "deictic_phrases": 0,
+                "deictic_occurrences": 0
+              },
+              "not_measured": [
+                "ambiguous_scope",
+                "configured_reference_ids",
+                "definitions_the_glossary_does_not_hold",
+                "deictic_antecedent_resolution",
+                "direct_reference_targets",
+                "label_shape_meanings",
+                "model_proposed_dependencies",
+                "one_click_discuss_panel",
+                "ordinary_pronouns_and_demonstratives",
+                "redefined_or_ambiguous",
+                "reference_shape_live_precision",
+                "thread_replies_cache_never_held",
+                "unregistered_pidgin_beyond_label_shapes",
+                "unregistered_pidgin_inside_definitions"
+              ],
+              "gap_ms": 0,
+              "denominators": {
+                "period_messages_held": 0,
+                "noise_hidden": 0,
+                "system_hidden": 0,
+                "shown_messages": 0,
+                "shown_unread": 0,
+                "shown_settled": 0,
+                "shown_configured_owner": 0,
+                "shown_bodies_cut": 0,
+                "period_words_held": 0,
+                "shown_words": 0,
+                "candidates": 0,
+                "candidate_occurrences": 0,
+                "summary_words": 0,
+                "summary_terms": 0,
+                "defined_candidates_seen": 0
+              },
+              "views": {
+                "unknown_terms": 0,
+                "grounded": 0,
+                "grounded_reviewed": 0,
+                "grounded_learned": 0,
+                "reported_unknown_defined": 0,
+                "dangling": {},
+                "capped": 0,
+                "ineligible": 0,
+                "unmeasured_candidates": 0,
+                "glossary_cap": 8,
+                "glossary_budget_remaining": 8,
+                "newly_learned": 0,
+                "learned_from_pending": 0,
+                "recurring": {
+                  "terms": 0,
+                  "occurrences": 0,
+                  "not_in_warmup": 0,
+                  "in_warmup_still_unknown": 0,
+                  "redefined_or_ambiguous": null
+                },
+                "summary_terms_with_sourced_definition": 0,
+                "cited_messages": 0,
+                "citations_attempted": null,
+                "cited_shown_unread_messages": null
+              },
+              "rates": {
+                "unknown_per_100_shown_messages": null,
+                "unknown_per_10000_shown_words": null,
+                "grounded_of_candidates": null,
+                "dangling_of_candidates": null,
+                "recurring_of_defined_seen": null,
+                "sourced_of_summary_terms": null,
+                "reviewed_of_grounded": null,
+                "cited_shown_unread_of_shown_unread": null,
+                "citations_standing_of_attempted": null
+              }
+            }
+          ]
+        },
+        {
+          "identity": {
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+            "record_version": 6,
+            "model": "model-b",
+            "prompt_fingerprint": 111,
+            "reference_extractor": "shown-reference-shapes/v1",
+            "glossary_cap": 8,
+            "daily_max_messages": 400
+          },
+          "first_period_end_ms": 1798563600000,
+          "last_period_end_ms": 1798563600000,
+          "populations": [
+            {
+              "population": {
+                "outcome": "summarised",
+                "truncated": false,
+                "measurement": "reported",
+                "unknowns_source": "summary"
+              },
+              "records": 1,
+              "channels": 1,
+              "first_period_end_ms": 1798563600000,
+              "last_period_end_ms": 1798563600000,
+              "repaired_records": 0,
+              "summary_terms_unmeasured_records": 0,
+              "repair": {
+                "checked": 0,
+                "grounded": 0,
+                "unglossed": 0,
+                "repaired": 0,
+                "dangling": 0,
+                "unattempted": 0,
+                "ineligible": 0,
+                "unknown_terms_cut_by_parser": 0,
+                "logical_model_calls": 0
+              },
+              "references": {
+                "labels": 1,
+                "label_occurrences": 1,
+                "linked_references": 1,
+                "linked_occurrences": 1,
+                "bare_references": 1,
+                "bare_occurrences": 1,
+                "deictic_phrases": 1,
+                "deictic_occurrences": 1
+              },
+              "not_measured": [
+                "ambiguous_scope",
+                "configured_reference_ids",
+                "definitions_the_glossary_does_not_hold",
+                "deictic_antecedent_resolution",
+                "direct_reference_targets",
+                "label_shape_meanings",
+                "model_proposed_dependencies",
+                "one_click_discuss_panel",
+                "ordinary_pronouns_and_demonstratives",
+                "redefined_or_ambiguous",
+                "reference_shape_live_precision",
+                "thread_replies_cache_never_held",
+                "unregistered_pidgin_beyond_label_shapes",
+                "unregistered_pidgin_inside_definitions"
+              ],
+              "gap_ms": 0,
+              "denominators": {
+                "period_messages_held": 5,
+                "noise_hidden": 0,
+                "system_hidden": 0,
+                "shown_messages": 4,
+                "shown_unread": 3,
+                "shown_settled": 1,
+                "shown_configured_owner": 0,
+                "shown_bodies_cut": 0,
+                "period_words_held": 40,
+                "shown_words": 31,
+                "candidates": 5,
+                "candidate_occurrences": 7,
+                "summary_words": 11,
+                "summary_terms": 4,
+                "defined_candidates_seen": 3
+              },
+              "views": {
+                "unknown_terms": 4,
+                "grounded": 1,
+                "grounded_reviewed": 1,
+                "grounded_learned": 0,
+                "reported_unknown_defined": 2,
+                "dangling": {
+                  "no_definition": 1
+                },
+                "capped": 1,
+                "ineligible": 0,
+                "unmeasured_candidates": 0,
+                "glossary_cap": 8,
+                "glossary_budget_remaining": 8,
+                "newly_learned": 0,
+                "learned_from_pending": 0,
+                "recurring": {
+                  "terms": 2,
+                  "occurrences": 4,
+                  "not_in_warmup": 1,
+                  "in_warmup_still_unknown": 1,
+                  "redefined_or_ambiguous": null
+                },
+                "summary_terms_with_sourced_definition": 3,
+                "cited_messages": 2,
+                "citations_attempted": 4,
+                "cited_shown_unread_messages": 1
+              },
+              "rates": {
+                "unknown_per_100_shown_messages": 100.0,
+                "unknown_per_10000_shown_words": 1290.3225806451612,
+                "grounded_of_candidates": 0.2,
+                "dangling_of_candidates": 0.2,
+                "recurring_of_defined_seen": 0.6666666666666666,
+                "sourced_of_summary_terms": 0.75,
+                "reviewed_of_grounded": 1.0,
+                "cited_shown_unread_of_shown_unread": 0.3333333333333333,
+                "citations_standing_of_attempted": 0.5
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "series": [
+    {
+      "identity": {
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v7",
+        "record_version": 5,
+        "model": "model-a",
+        "prompt_fingerprint": 111,
+        "reference_extractor": "shown-reference-shapes/v1",
+        "glossary_cap": 8,
+        "daily_max_messages": null
+      },
+      "first_period_end_ms": 1798131600000,
+      "last_period_end_ms": 1798131600000,
+      "populations": [
+        {
+          "population": {
+            "outcome": "summarised",
+            "truncated": false,
+            "measurement": "reported",
+            "unknowns_source": "summary"
+          },
+          "records": 1,
+          "channels": 1,
+          "first_period_end_ms": 1798131600000,
+          "last_period_end_ms": 1798131600000,
+          "repaired_records": 0,
+          "summary_terms_unmeasured_records": 0,
+          "repair": {
+            "checked": 0,
+            "grounded": 0,
+            "unglossed": 0,
+            "repaired": 0,
+            "dangling": 0,
+            "unattempted": 0,
+            "ineligible": 0,
+            "unknown_terms_cut_by_parser": 0,
+            "logical_model_calls": 0
+          },
+          "references": {
+            "labels": 1,
+            "label_occurrences": 1,
+            "linked_references": 1,
+            "linked_occurrences": 1,
+            "bare_references": 1,
+            "bare_occurrences": 1,
+            "deictic_phrases": 1,
+            "deictic_occurrences": 1
+          },
+          "not_measured": [
+            "ambiguous_scope",
+            "configured_reference_ids",
+            "definitions_the_glossary_does_not_hold",
+            "deictic_antecedent_resolution",
+            "direct_reference_targets",
+            "label_shape_meanings",
+            "model_proposed_dependencies",
+            "one_click_discuss_panel",
+            "ordinary_pronouns_and_demonstratives",
+            "redefined_or_ambiguous",
+            "reference_shape_live_precision",
+            "thread_replies_cache_never_held",
+            "unregistered_pidgin_beyond_label_shapes",
+            "unregistered_pidgin_inside_definitions"
+          ],
+          "gap_ms": 0,
+          "denominators": {
+            "period_messages_held": 5,
+            "noise_hidden": 0,
+            "system_hidden": 0,
+            "shown_messages": 4,
+            "shown_unread": 3,
+            "shown_settled": 1,
+            "shown_configured_owner": 0,
+            "shown_bodies_cut": 0,
+            "period_words_held": 40,
+            "shown_words": 31,
+            "candidates": 5,
+            "candidate_occurrences": 7,
+            "summary_words": 11,
+            "summary_terms": 4,
+            "defined_candidates_seen": 3
+          },
+          "views": {
+            "unknown_terms": 4,
+            "grounded": 1,
+            "grounded_reviewed": 1,
+            "grounded_learned": 0,
+            "reported_unknown_defined": 2,
+            "dangling": {
+              "no_definition": 1
+            },
+            "capped": 1,
+            "ineligible": 0,
+            "unmeasured_candidates": 0,
+            "glossary_cap": 8,
+            "glossary_budget_remaining": 8,
+            "newly_learned": 0,
+            "learned_from_pending": 0,
+            "recurring": {
+              "terms": 2,
+              "occurrences": 4,
+              "not_in_warmup": 1,
+              "in_warmup_still_unknown": 1,
+              "redefined_or_ambiguous": null
+            },
+            "summary_terms_with_sourced_definition": 3,
+            "cited_messages": 2,
+            "citations_attempted": null,
+            "cited_shown_unread_messages": null
+          },
+          "rates": {
+            "unknown_per_100_shown_messages": 100.0,
+            "unknown_per_10000_shown_words": 1290.3225806451612,
+            "grounded_of_candidates": 0.2,
+            "dangling_of_candidates": 0.2,
+            "recurring_of_defined_seen": 0.6666666666666666,
+            "sourced_of_summary_terms": 0.75,
+            "reviewed_of_grounded": 1.0,
+            "cited_shown_unread_of_shown_unread": null,
+            "citations_standing_of_attempted": null
+          }
+        }
+      ]
+    },
+    {
+      "identity": {
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+        "record_version": 6,
+        "model": "model-a",
+        "prompt_fingerprint": 111,
+        "reference_extractor": "shown-reference-shapes/v1",
+        "glossary_cap": 8,
+        "daily_max_messages": 400
+      },
+      "first_period_end_ms": 1798218000000,
+      "last_period_end_ms": 1798390800000,
+      "populations": [
+        {
+          "population": {
+            "outcome": "summarised",
+            "truncated": false,
+            "measurement": "reported",
+            "unknowns_source": "summary"
+          },
+          "records": 1,
+          "channels": 1,
+          "first_period_end_ms": 1798218000000,
+          "last_period_end_ms": 1798218000000,
+          "repaired_records": 0,
+          "summary_terms_unmeasured_records": 0,
+          "repair": {
+            "checked": 0,
+            "grounded": 0,
+            "unglossed": 0,
+            "repaired": 0,
+            "dangling": 0,
+            "unattempted": 0,
+            "ineligible": 0,
+            "unknown_terms_cut_by_parser": 0,
+            "logical_model_calls": 0
+          },
+          "references": {
+            "labels": 1,
+            "label_occurrences": 1,
+            "linked_references": 1,
+            "linked_occurrences": 1,
+            "bare_references": 1,
+            "bare_occurrences": 1,
+            "deictic_phrases": 1,
+            "deictic_occurrences": 1
+          },
+          "not_measured": [
+            "ambiguous_scope",
+            "configured_reference_ids",
+            "definitions_the_glossary_does_not_hold",
+            "deictic_antecedent_resolution",
+            "direct_reference_targets",
+            "label_shape_meanings",
+            "model_proposed_dependencies",
+            "one_click_discuss_panel",
+            "ordinary_pronouns_and_demonstratives",
+            "redefined_or_ambiguous",
+            "reference_shape_live_precision",
+            "thread_replies_cache_never_held",
+            "unregistered_pidgin_beyond_label_shapes",
+            "unregistered_pidgin_inside_definitions"
+          ],
+          "gap_ms": 0,
+          "denominators": {
+            "period_messages_held": 5,
+            "noise_hidden": 0,
+            "system_hidden": 0,
+            "shown_messages": 4,
+            "shown_unread": 3,
+            "shown_settled": 1,
+            "shown_configured_owner": 0,
+            "shown_bodies_cut": 0,
+            "period_words_held": 40,
+            "shown_words": 31,
+            "candidates": 5,
+            "candidate_occurrences": 7,
+            "summary_words": 11,
+            "summary_terms": 4,
+            "defined_candidates_seen": 3
+          },
+          "views": {
+            "unknown_terms": 4,
+            "grounded": 1,
+            "grounded_reviewed": 1,
+            "grounded_learned": 0,
+            "reported_unknown_defined": 2,
+            "dangling": {
+              "no_definition": 1
+            },
+            "capped": 1,
+            "ineligible": 0,
+            "unmeasured_candidates": 0,
+            "glossary_cap": 8,
+            "glossary_budget_remaining": 8,
+            "newly_learned": 0,
+            "learned_from_pending": 0,
+            "recurring": {
+              "terms": 2,
+              "occurrences": 4,
+              "not_in_warmup": 1,
+              "in_warmup_still_unknown": 1,
+              "redefined_or_ambiguous": null
+            },
+            "summary_terms_with_sourced_definition": 3,
+            "cited_messages": 2,
+            "citations_attempted": 4,
+            "cited_shown_unread_messages": 1
+          },
+          "rates": {
+            "unknown_per_100_shown_messages": 100.0,
+            "unknown_per_10000_shown_words": 1290.3225806451612,
+            "grounded_of_candidates": 0.2,
+            "dangling_of_candidates": 0.2,
+            "recurring_of_defined_seen": 0.6666666666666666,
+            "sourced_of_summary_terms": 0.75,
+            "reviewed_of_grounded": 1.0,
+            "cited_shown_unread_of_shown_unread": 0.3333333333333333,
+            "citations_standing_of_attempted": 0.5
+          }
+        },
+        {
+          "population": {
+            "outcome": "summarised",
+            "truncated": false,
+            "measurement": "capped",
+            "unknowns_source": "summary"
+          },
+          "records": 1,
+          "channels": 1,
+          "first_period_end_ms": 1798304400000,
+          "last_period_end_ms": 1798304400000,
+          "repaired_records": 0,
+          "summary_terms_unmeasured_records": 0,
+          "repair": {
+            "checked": 0,
+            "grounded": 0,
+            "unglossed": 0,
+            "repaired": 0,
+            "dangling": 0,
+            "unattempted": 0,
+            "ineligible": 0,
+            "unknown_terms_cut_by_parser": 0,
+            "logical_model_calls": 0
+          },
+          "references": {
+            "labels": 1,
+            "label_occurrences": 1,
+            "linked_references": 1,
+            "linked_occurrences": 1,
+            "bare_references": 1,
+            "bare_occurrences": 1,
+            "deictic_phrases": 1,
+            "deictic_occurrences": 1
+          },
+          "not_measured": [
+            "ambiguous_scope",
+            "configured_reference_ids",
+            "definitions_the_glossary_does_not_hold",
+            "deictic_antecedent_resolution",
+            "direct_reference_targets",
+            "label_shape_meanings",
+            "model_proposed_dependencies",
+            "one_click_discuss_panel",
+            "ordinary_pronouns_and_demonstratives",
+            "redefined_or_ambiguous",
+            "reference_shape_live_precision",
+            "thread_replies_cache_never_held",
+            "unregistered_pidgin_beyond_label_shapes",
+            "unregistered_pidgin_inside_definitions"
+          ],
+          "gap_ms": 0,
+          "denominators": {
+            "period_messages_held": 5,
+            "noise_hidden": 0,
+            "system_hidden": 0,
+            "shown_messages": 4,
+            "shown_unread": 3,
+            "shown_settled": 1,
+            "shown_configured_owner": 0,
+            "shown_bodies_cut": 0,
+            "period_words_held": 40,
+            "shown_words": 31,
+            "candidates": 5,
+            "candidate_occurrences": 7,
+            "summary_words": 11,
+            "summary_terms": 4,
+            "defined_candidates_seen": 3
+          },
+          "views": {
+            "unknown_terms": 4,
+            "grounded": 1,
+            "grounded_reviewed": 1,
+            "grounded_learned": 0,
+            "reported_unknown_defined": 2,
+            "dangling": {
+              "no_definition": 1
+            },
+            "capped": 1,
+            "ineligible": 0,
+            "unmeasured_candidates": 0,
+            "glossary_cap": 8,
+            "glossary_budget_remaining": 8,
+            "newly_learned": 0,
+            "learned_from_pending": 0,
+            "recurring": {
+              "terms": 2,
+              "occurrences": 4,
+              "not_in_warmup": 1,
+              "in_warmup_still_unknown": 1,
+              "redefined_or_ambiguous": null
+            },
+            "summary_terms_with_sourced_definition": 3,
+            "cited_messages": 2,
+            "citations_attempted": 4,
+            "cited_shown_unread_messages": 1
+          },
+          "rates": {
+            "unknown_per_100_shown_messages": null,
+            "unknown_per_10000_shown_words": null,
+            "grounded_of_candidates": null,
+            "dangling_of_candidates": null,
+            "recurring_of_defined_seen": null,
+            "sourced_of_summary_terms": 0.75,
+            "reviewed_of_grounded": null,
+            "cited_shown_unread_of_shown_unread": 0.3333333333333333,
+            "citations_standing_of_attempted": 0.5
+          }
+        },
+        {
+          "population": {
+            "outcome": "summarised",
+            "truncated": false,
+            "measurement": "unreported",
+            "unknowns_source": "summary"
+          },
+          "records": 1,
+          "channels": 1,
+          "first_period_end_ms": 1798390800000,
+          "last_period_end_ms": 1798390800000,
+          "repaired_records": 0,
+          "summary_terms_unmeasured_records": 0,
+          "repair": {
+            "checked": 0,
+            "grounded": 0,
+            "unglossed": 0,
+            "repaired": 0,
+            "dangling": 0,
+            "unattempted": 0,
+            "ineligible": 0,
+            "unknown_terms_cut_by_parser": 0,
+            "logical_model_calls": 0
+          },
+          "references": {
+            "labels": 1,
+            "label_occurrences": 1,
+            "linked_references": 1,
+            "linked_occurrences": 1,
+            "bare_references": 1,
+            "bare_occurrences": 1,
+            "deictic_phrases": 1,
+            "deictic_occurrences": 1
+          },
+          "not_measured": [
+            "ambiguous_scope",
+            "configured_reference_ids",
+            "definitions_the_glossary_does_not_hold",
+            "deictic_antecedent_resolution",
+            "direct_reference_targets",
+            "label_shape_meanings",
+            "model_proposed_dependencies",
+            "one_click_discuss_panel",
+            "ordinary_pronouns_and_demonstratives",
+            "redefined_or_ambiguous",
+            "reference_shape_live_precision",
+            "thread_replies_cache_never_held",
+            "unregistered_pidgin_beyond_label_shapes",
+            "unregistered_pidgin_inside_definitions"
+          ],
+          "gap_ms": 0,
+          "denominators": {
+            "period_messages_held": 5,
+            "noise_hidden": 0,
+            "system_hidden": 0,
+            "shown_messages": 4,
+            "shown_unread": 3,
+            "shown_settled": 1,
+            "shown_configured_owner": 0,
+            "shown_bodies_cut": 0,
+            "period_words_held": 40,
+            "shown_words": 31,
+            "candidates": 3,
+            "candidate_occurrences": 5,
+            "summary_words": 11,
+            "summary_terms": 3,
+            "defined_candidates_seen": 3
+          },
+          "views": {
+            "unknown_terms": 0,
+            "grounded": 0,
+            "grounded_reviewed": 0,
+            "grounded_learned": 0,
+            "reported_unknown_defined": 0,
+            "dangling": {},
+            "capped": 0,
+            "ineligible": 0,
+            "unmeasured_candidates": 3,
+            "glossary_cap": 8,
+            "glossary_budget_remaining": 8,
+            "newly_learned": 0,
+            "learned_from_pending": 0,
+            "recurring": {
+              "terms": 0,
+              "occurrences": 0,
+              "not_in_warmup": 0,
+              "in_warmup_still_unknown": 0,
+              "redefined_or_ambiguous": null
+            },
+            "summary_terms_with_sourced_definition": 3,
+            "cited_messages": 2,
+            "citations_attempted": 4,
+            "cited_shown_unread_messages": 1
+          },
+          "rates": {
+            "unknown_per_100_shown_messages": null,
+            "unknown_per_10000_shown_words": null,
+            "grounded_of_candidates": null,
+            "dangling_of_candidates": null,
+            "recurring_of_defined_seen": null,
+            "sourced_of_summary_terms": 1.0,
+            "reviewed_of_grounded": null,
+            "cited_shown_unread_of_shown_unread": 0.3333333333333333,
+            "citations_standing_of_attempted": 0.5
+          }
+        },
+        {
+          "population": {
+            "outcome": "summarised",
+            "truncated": true,
+            "measurement": "reported",
+            "unknowns_source": "merge"
+          },
+          "records": 1,
+          "channels": 1,
+          "first_period_end_ms": 1798304400000,
+          "last_period_end_ms": 1798304400000,
+          "repaired_records": 0,
+          "summary_terms_unmeasured_records": 0,
+          "repair": {
+            "checked": 0,
+            "grounded": 0,
+            "unglossed": 0,
+            "repaired": 0,
+            "dangling": 0,
+            "unattempted": 0,
+            "ineligible": 0,
+            "unknown_terms_cut_by_parser": 0,
+            "logical_model_calls": 0
+          },
+          "references": {
+            "labels": 1,
+            "label_occurrences": 1,
+            "linked_references": 1,
+            "linked_occurrences": 1,
+            "bare_references": 1,
+            "bare_occurrences": 1,
+            "deictic_phrases": 1,
+            "deictic_occurrences": 1
+          },
+          "not_measured": [
+            "ambiguous_scope",
+            "configured_reference_ids",
+            "definitions_the_glossary_does_not_hold",
+            "deictic_antecedent_resolution",
+            "direct_reference_targets",
+            "label_shape_meanings",
+            "model_proposed_dependencies",
+            "one_click_discuss_panel",
+            "ordinary_pronouns_and_demonstratives",
+            "redefined_or_ambiguous",
+            "reference_shape_live_precision",
+            "thread_replies_cache_never_held",
+            "unregistered_pidgin_beyond_label_shapes",
+            "unregistered_pidgin_inside_definitions"
+          ],
+          "gap_ms": 0,
+          "denominators": {
+            "period_messages_held": 500,
+            "noise_hidden": 0,
+            "system_hidden": 0,
+            "shown_messages": 4,
+            "shown_unread": 3,
+            "shown_settled": 1,
+            "shown_configured_owner": 0,
+            "shown_bodies_cut": 0,
+            "period_words_held": 9000,
+            "shown_words": 31,
+            "candidates": 5,
+            "candidate_occurrences": 7,
+            "summary_words": 11,
+            "summary_terms": 4,
+            "defined_candidates_seen": 3
+          },
+          "views": {
+            "unknown_terms": 4,
+            "grounded": 1,
+            "grounded_reviewed": 1,
+            "grounded_learned": 0,
+            "reported_unknown_defined": 2,
+            "dangling": {
+              "no_definition": 1
+            },
+            "capped": 1,
+            "ineligible": 0,
+            "unmeasured_candidates": 0,
+            "glossary_cap": 8,
+            "glossary_budget_remaining": 8,
+            "newly_learned": 0,
+            "learned_from_pending": 0,
+            "recurring": {
+              "terms": 2,
+              "occurrences": 4,
+              "not_in_warmup": 1,
+              "in_warmup_still_unknown": 1,
+              "redefined_or_ambiguous": null
+            },
+            "summary_terms_with_sourced_definition": 3,
+            "cited_messages": 2,
+            "citations_attempted": 4,
+            "cited_shown_unread_messages": 1
+          },
+          "rates": {
+            "unknown_per_100_shown_messages": 100.0,
+            "unknown_per_10000_shown_words": 1290.3225806451612,
+            "grounded_of_candidates": 0.2,
+            "dangling_of_candidates": 0.2,
+            "recurring_of_defined_seen": 0.6666666666666666,
+            "sourced_of_summary_terms": 0.75,
+            "reviewed_of_grounded": 1.0,
+            "cited_shown_unread_of_shown_unread": 0.3333333333333333,
+            "citations_standing_of_attempted": 0.5
+          }
+        }
+      ]
+    },
+    {
+      "identity": {
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+        "record_version": 6,
+        "model": "",
+        "prompt_fingerprint": 0,
+        "reference_extractor": "shown-reference-shapes/v1",
+        "glossary_cap": 8,
+        "daily_max_messages": 400
+      },
+      "first_period_end_ms": 1798390800000,
+      "last_period_end_ms": 1798563600000,
+      "populations": [
+        {
+          "population": {
+            "outcome": "empty",
+            "truncated": false,
+            "measurement": "not_applicable",
+            "unknowns_source": ""
+          },
+          "records": 1,
+          "channels": 1,
+          "first_period_end_ms": 1798563600000,
+          "last_period_end_ms": 1798563600000,
+          "repaired_records": 0,
+          "summary_terms_unmeasured_records": 0,
+          "repair": {
+            "checked": 0,
+            "grounded": 0,
+            "unglossed": 0,
+            "repaired": 0,
+            "dangling": 0,
+            "unattempted": 0,
+            "ineligible": 0,
+            "unknown_terms_cut_by_parser": 0,
+            "logical_model_calls": 0
+          },
+          "references": {
+            "labels": 0,
+            "label_occurrences": 0,
+            "linked_references": 0,
+            "linked_occurrences": 0,
+            "bare_references": 0,
+            "bare_occurrences": 0,
+            "deictic_phrases": 0,
+            "deictic_occurrences": 0
+          },
+          "not_measured": [
+            "ambiguous_scope",
+            "configured_reference_ids",
+            "definitions_the_glossary_does_not_hold",
+            "deictic_antecedent_resolution",
+            "direct_reference_targets",
+            "label_shape_meanings",
+            "model_proposed_dependencies",
+            "one_click_discuss_panel",
+            "ordinary_pronouns_and_demonstratives",
+            "redefined_or_ambiguous",
+            "reference_shape_live_precision",
+            "thread_replies_cache_never_held",
+            "unregistered_pidgin_beyond_label_shapes",
+            "unregistered_pidgin_inside_definitions"
+          ],
+          "gap_ms": 0,
+          "denominators": {
+            "period_messages_held": 0,
+            "noise_hidden": 0,
+            "system_hidden": 0,
+            "shown_messages": 0,
+            "shown_unread": 0,
+            "shown_settled": 0,
+            "shown_configured_owner": 0,
+            "shown_bodies_cut": 0,
+            "period_words_held": 0,
+            "shown_words": 0,
+            "candidates": 0,
+            "candidate_occurrences": 0,
+            "summary_words": 0,
+            "summary_terms": 0,
+            "defined_candidates_seen": 0
+          },
+          "views": {
+            "unknown_terms": 0,
+            "grounded": 0,
+            "grounded_reviewed": 0,
+            "grounded_learned": 0,
+            "reported_unknown_defined": 0,
+            "dangling": {},
+            "capped": 0,
+            "ineligible": 0,
+            "unmeasured_candidates": 0,
+            "glossary_cap": 8,
+            "glossary_budget_remaining": 8,
+            "newly_learned": 0,
+            "learned_from_pending": 0,
+            "recurring": {
+              "terms": 0,
+              "occurrences": 0,
+              "not_in_warmup": 0,
+              "in_warmup_still_unknown": 0,
+              "redefined_or_ambiguous": null
+            },
+            "summary_terms_with_sourced_definition": 0,
+            "cited_messages": 0,
+            "citations_attempted": null,
+            "cited_shown_unread_messages": null
+          },
+          "rates": {
+            "unknown_per_100_shown_messages": null,
+            "unknown_per_10000_shown_words": null,
+            "grounded_of_candidates": null,
+            "dangling_of_candidates": null,
+            "recurring_of_defined_seen": null,
+            "sourced_of_summary_terms": null,
+            "reviewed_of_grounded": null,
+            "cited_shown_unread_of_shown_unread": null,
+            "citations_standing_of_attempted": null
+          }
+        },
+        {
+          "population": {
+            "outcome": "quiet_unproven",
+            "truncated": false,
+            "measurement": "not_applicable",
+            "unknowns_source": ""
+          },
+          "records": 1,
+          "channels": 1,
+          "first_period_end_ms": 1798390800000,
+          "last_period_end_ms": 1798390800000,
+          "repaired_records": 0,
+          "summary_terms_unmeasured_records": 0,
+          "repair": {
+            "checked": 0,
+            "grounded": 0,
+            "unglossed": 0,
+            "repaired": 0,
+            "dangling": 0,
+            "unattempted": 0,
+            "ineligible": 0,
+            "unknown_terms_cut_by_parser": 0,
+            "logical_model_calls": 0
+          },
+          "references": {
+            "labels": 0,
+            "label_occurrences": 0,
+            "linked_references": 0,
+            "linked_occurrences": 0,
+            "bare_references": 0,
+            "bare_occurrences": 0,
+            "deictic_phrases": 0,
+            "deictic_occurrences": 0
+          },
+          "not_measured": [
+            "ambiguous_scope",
+            "configured_reference_ids",
+            "definitions_the_glossary_does_not_hold",
+            "deictic_antecedent_resolution",
+            "direct_reference_targets",
+            "label_shape_meanings",
+            "model_proposed_dependencies",
+            "one_click_discuss_panel",
+            "ordinary_pronouns_and_demonstratives",
+            "redefined_or_ambiguous",
+            "reference_shape_live_precision",
+            "thread_replies_cache_never_held",
+            "unregistered_pidgin_beyond_label_shapes",
+            "unregistered_pidgin_inside_definitions"
+          ],
+          "gap_ms": 0,
+          "denominators": {
+            "period_messages_held": 0,
+            "noise_hidden": 0,
+            "system_hidden": 0,
+            "shown_messages": 0,
+            "shown_unread": 0,
+            "shown_settled": 0,
+            "shown_configured_owner": 0,
+            "shown_bodies_cut": 0,
+            "period_words_held": 0,
+            "shown_words": 0,
+            "candidates": 0,
+            "candidate_occurrences": 0,
+            "summary_words": 0,
+            "summary_terms": 0,
+            "defined_candidates_seen": 0
+          },
+          "views": {
+            "unknown_terms": 0,
+            "grounded": 0,
+            "grounded_reviewed": 0,
+            "grounded_learned": 0,
+            "reported_unknown_defined": 0,
+            "dangling": {},
+            "capped": 0,
+            "ineligible": 0,
+            "unmeasured_candidates": 0,
+            "glossary_cap": 8,
+            "glossary_budget_remaining": 8,
+            "newly_learned": 0,
+            "learned_from_pending": 0,
+            "recurring": {
+              "terms": 0,
+              "occurrences": 0,
+              "not_in_warmup": 0,
+              "in_warmup_still_unknown": 0,
+              "redefined_or_ambiguous": null
+            },
+            "summary_terms_with_sourced_definition": 0,
+            "cited_messages": 0,
+            "citations_attempted": null,
+            "cited_shown_unread_messages": null
+          },
+          "rates": {
+            "unknown_per_100_shown_messages": null,
+            "unknown_per_10000_shown_words": null,
+            "grounded_of_candidates": null,
+            "dangling_of_candidates": null,
+            "recurring_of_defined_seen": null,
+            "sourced_of_summary_terms": null,
+            "reviewed_of_grounded": null,
+            "cited_shown_unread_of_shown_unread": null,
+            "citations_standing_of_attempted": null
+          }
+        }
+      ]
+    },
+    {
+      "identity": {
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+        "record_version": 6,
+        "model": "model-b",
+        "prompt_fingerprint": 111,
+        "reference_extractor": "shown-reference-shapes/v1",
+        "glossary_cap": 8,
+        "daily_max_messages": 400
+      },
+      "first_period_end_ms": 1798477200000,
+      "last_period_end_ms": 1798563600000,
+      "populations": [
+        {
+          "population": {
+            "outcome": "summarised",
+            "truncated": false,
+            "measurement": "reported",
+            "unknowns_source": "summary"
+          },
+          "records": 2,
+          "channels": 1,
+          "first_period_end_ms": 1798477200000,
+          "last_period_end_ms": 1798563600000,
+          "repaired_records": 0,
+          "summary_terms_unmeasured_records": 0,
+          "repair": {
+            "checked": 0,
+            "grounded": 0,
+            "unglossed": 0,
+            "repaired": 0,
+            "dangling": 0,
+            "unattempted": 0,
+            "ineligible": 0,
+            "unknown_terms_cut_by_parser": 0,
+            "logical_model_calls": 0
+          },
+          "references": {
+            "labels": 2,
+            "label_occurrences": 2,
+            "linked_references": 2,
+            "linked_occurrences": 2,
+            "bare_references": 2,
+            "bare_occurrences": 2,
+            "deictic_phrases": 2,
+            "deictic_occurrences": 2
+          },
+          "not_measured": [
+            "ambiguous_scope",
+            "configured_reference_ids",
+            "definitions_the_glossary_does_not_hold",
+            "deictic_antecedent_resolution",
+            "direct_reference_targets",
+            "label_shape_meanings",
+            "model_proposed_dependencies",
+            "one_click_discuss_panel",
+            "ordinary_pronouns_and_demonstratives",
+            "redefined_or_ambiguous",
+            "reference_shape_live_precision",
+            "thread_replies_cache_never_held",
+            "unregistered_pidgin_beyond_label_shapes",
+            "unregistered_pidgin_inside_definitions"
+          ],
+          "gap_ms": 0,
+          "denominators": {
+            "period_messages_held": 10,
+            "noise_hidden": 0,
+            "system_hidden": 0,
+            "shown_messages": 8,
+            "shown_unread": 6,
+            "shown_settled": 2,
+            "shown_configured_owner": 0,
+            "shown_bodies_cut": 0,
+            "period_words_held": 80,
+            "shown_words": 62,
+            "candidates": 10,
+            "candidate_occurrences": 14,
+            "summary_words": 22,
+            "summary_terms": 8,
+            "defined_candidates_seen": 6
+          },
+          "views": {
+            "unknown_terms": 8,
+            "grounded": 2,
+            "grounded_reviewed": 2,
+            "grounded_learned": 0,
+            "reported_unknown_defined": 4,
+            "dangling": {
+              "no_definition": 2
+            },
+            "capped": 2,
+            "ineligible": 0,
+            "unmeasured_candidates": 0,
+            "glossary_cap": 8,
+            "glossary_budget_remaining": 8,
+            "newly_learned": 0,
+            "learned_from_pending": 0,
+            "recurring": {
+              "terms": 4,
+              "occurrences": 8,
+              "not_in_warmup": 2,
+              "in_warmup_still_unknown": 2,
+              "redefined_or_ambiguous": null
+            },
+            "summary_terms_with_sourced_definition": 6,
+            "cited_messages": 4,
+            "citations_attempted": 8,
+            "cited_shown_unread_messages": 2
+          },
+          "rates": {
+            "unknown_per_100_shown_messages": 100.0,
+            "unknown_per_10000_shown_words": 1290.3225806451612,
+            "grounded_of_candidates": 0.2,
+            "dangling_of_candidates": 0.2,
+            "recurring_of_defined_seen": 0.6666666666666666,
+            "sourced_of_summary_terms": 0.75,
+            "reviewed_of_grounded": 1.0,
+            "cited_shown_unread_of_shown_unread": 0.3333333333333333,
+            "citations_standing_of_attempted": 0.5
+          }
+        }
+      ]
+    }
+  ],
+  "wtf": {
+    "status": "logged_only",
+    "series": [
+      {
+        "engine": "wtf-engine-4",
+        "model": null,
+        "presses": 1,
+        "hits": 1,
+        "misses": 0,
+        "errors": 0,
+        "unattempted": 0,
+        "other": 0,
+        "outcomes": {
+          "reviewed_hit": 1
+        },
+        "misses_of_presses": 0.0
+      },
+      {
+        "engine": "wtf-engine-4",
+        "model": "model-a",
+        "presses": 2,
+        "hits": 1,
+        "misses": 1,
+        "errors": 0,
+        "unattempted": 0,
+        "other": 0,
+        "outcomes": {
+          "found": 1,
+          "miss_no_evidence": 1
+        },
+        "misses_of_presses": 0.5
+      },
+      {
+        "engine": "wtf-engine-4",
+        "model": "model-b",
+        "presses": 1,
+        "hits": 0,
+        "misses": 1,
+        "errors": 0,
+        "unattempted": 0,
+        "other": 0,
+        "outcomes": {
+          "miss_usage_only": 1
+        },
+        "misses_of_presses": 1.0
+      }
+    ],
+    "unclassified_records": 1,
+    "daily_lookup_records": 1,
+    "probe_records": 1,
+    "torn_lines": 1
+  },
+  "unanswered_definition_requests": {
+    "status": "measured",
+    "channels_measured": 2,
+    "channels_unmeasured": 0,
+    "batches": 3,
+    "terms": 4,
+    "terms_not_posted": 1,
+    "latest_period_end_ms": 1798563600000
+  },
+  "caveats": [
+    "A day no Daily run ended on is no data, never a zero, and a failed run writes no record at all.",
+    "Series that differ in extractor, record shape, model, prompt, reference extractor or caps aren't pooled, and neither are quiet, truncated, capped, unreported or merged days inside one series. There's no headline rate across them.",
+    "Roll-ups sum denominators inside one population; they never average daily percentages.",
+    "Read the counter-measures beside the rates. A week where unknowns fall while citations collapse isn't progress.",
+    "WTF? counts are logged reader presses alone. Logging can be off, a day file can reach its cap, and older log lines don't say who asked, so absence is no data rather than nobody pressing.",
+    "Unanswered definition requests are each measured channel's latest snapshot in the window, summed across channels and never across days.",
+    "Channel composition isn't part of a series identity. A channel enabled mid-window changes what an aggregate covers, and the channel count is what says so.",
+    "No target and no alert stand on these numbers yet. A few weeks of quiet and busy days kept apart come first.",
+    "Term names stay in the authenticated glossary panel and the local text report. Whether they may also appear in a private report is still the owner's decision, so this export doesn't carry them.",
+    "Candidates are glossary terms in the shown bodies plus what the model reported unknown, so pidgin nobody registered or reported still isn't counted."
+  ]
+}
