@@ -1244,35 +1244,40 @@ fn ensure_attempts(glossary: &mut ChannelGlossary) {
     evict_attempts(glossary);
 }
 
-/// Non-terminal attempt records one channel keeps. Terminal ones —
-/// `not_a_term`, or a term that's had its asks — grow with terms the
-/// deployment has genuinely finished with, because evicting one
-/// would make "nothing nags forever" a lie five hundred terms later.
-const MAX_NON_TERMINAL_ATTEMPTS: usize = 500;
+/// Empty attempt records one channel keeps, meaning records that
+/// carry neither a spent attempt nor a verdict. Everything else
+/// grows with the terms a deployment has genuinely asked about, the
+/// way terminal records and the flat list already did, because a
+/// bound on those made "nothing nags forever" a lie at a slower pace
+/// rather than a bound: sparing only terminal records still evicted
+/// an `unknown` at one attempt, and a term that recurs rarely got
+/// evicted between its first and second ask every time, returned
+/// with no record, and was asked as attempt one indefinitely. Five
+/// hundred fill in well under a year at the default cap, so that
+/// wasn't a corner anybody had to work to reach, and the cap bought
+/// no size protection worth the hole. A refunded ask is the one
+/// record nothing rests on, since the agent never saw it.
+const MAX_EMPTY_ATTEMPT_RECORDS: usize = 500;
 
-fn terminal_attempt(held: &crate::definition_requests::TermAttempt) -> bool {
-    held.verdict == Some(crate::definition_requests::AnswerVerdict::NotATerm)
-        || held.attempts >= crate::definition_requests::MAX_ATTEMPTS
+fn empty_attempt(held: &crate::definition_requests::TermAttempt) -> bool {
+    held.attempts == 0 && held.verdict.is_none()
 }
 
-/// Bound the non-terminal records, evicting each term from the flat
-/// list and the attempt records together. The two lists used to
-/// evict independently, so `ensure_attempts` could reseed a term
-/// whose record had gone while its flat entry stayed — verdict-free
-/// at one attempt, ready to nag again.
+/// Bound the empty records, evicting each term from the flat list and
+/// the attempt records together. The two lists used to evict
+/// independently, so `ensure_attempts` could reseed a term whose
+/// record had gone while its flat entry stayed — verdict-free at one
+/// attempt, which would now be an attempt nobody spent standing
+/// forever.
 fn evict_attempts(glossary: &mut ChannelGlossary) {
     while glossary
         .definition_attempts
         .iter()
-        .filter(|held| !terminal_attempt(held))
+        .filter(|held| empty_attempt(held))
         .count()
-        > MAX_NON_TERMINAL_ATTEMPTS
+        > MAX_EMPTY_ATTEMPT_RECORDS
     {
-        let Some(at) = glossary
-            .definition_attempts
-            .iter()
-            .position(|held| !terminal_attempt(held))
-        else {
+        let Some(at) = glossary.definition_attempts.iter().position(empty_attempt) else {
             return;
         };
         let gone = glossary.definition_attempts.remove(at);
@@ -1421,6 +1426,29 @@ fn batch_base(
     }
 }
 
+/// A thread id shaped like the one this provider will answer with,
+/// for the probe split before a root exists.
+///
+/// Length on the wire is the whole question, and nineteen zeros
+/// answered it for neither provider. A Slack thread is its root's
+/// timestamp, whose dot travels as a six-character escape, so the
+/// real id renders longer than nineteen zeros and a borderline term
+/// could slip past the probe to a root the exact split then left
+/// empty. Counting characters instead of wire bytes makes the same
+/// placeholder look conservative, which is how the comment came to
+/// claim both directions at once. These shapes render exactly as long
+/// as an id minted today does. They won't forever — a Discord
+/// snowflake gains its twentieth digit around 2090 and a Slack
+/// timestamp its eleventh second digit much later — and from then a
+/// term within a byte of the cap slips to a root again, while the
+/// exact split after it still decides what posts.
+fn probe_thread_id(kind: crate::definition_requests::BridgeKind) -> &'static str {
+    match kind {
+        crate::definition_requests::BridgeKind::Slack => "0000000000.000000",
+        crate::definition_requests::BridgeKind::Discord => "0000000000000000000",
+    }
+}
+
 /// Take one standing batch as far as it can go: its weekly thread
 /// ensured and recorded, its terms split at the provider's cap, the
 /// split filed, and only then its envelopes posted, each saved as it
@@ -1453,17 +1481,23 @@ async fn drive_request(
         );
         return driven;
     }
-    if glossary.pending_requests[index].posts.is_empty()
-        && glossary.pending_requests[index].thread_id.is_none()
-    {
+    let probe = (glossary.pending_requests[index].posts.is_empty()
+        && glossary.pending_requests[index].thread_id.is_none())
+    .then(|| crate::definition_requests::bridge_kind(state, channel))
+    .flatten();
+    if let Some(kind) = probe {
         // A probe split before the root. The envelope names its
-        // thread, so the split can't be exact yet, but a conservatively
-        // long placeholder settles whether anything can post at all.
-        // A term borderline within a few bytes of the cap can still
-        // slip through to a root and then prove too large; the common
-        // lone-too-large week posts nothing at all.
+        // thread, so the split can't be exact yet, but a placeholder
+        // shaped like this provider's own id settles whether anything
+        // can post at all, and the common lone-too-large week posts
+        // nothing. A week whose thread already stands in the store
+        // reaches this too, since the request doesn't know the id
+        // until `ensure_thread` reads it, so a placeholder longer
+        // than the real id wouldn't just save a root: it would drop
+        // and refund a term that would have fit the thread that's
+        // already there.
         let request = &glossary.pending_requests[index];
-        let base = batch_base(channel, request, &"0".repeat(19));
+        let base = batch_base(channel, request, probe_thread_id(kind));
         let limit = state.chat.post_limit(&channel.id);
         let (posts, _) = crate::definition_requests::split_batch(&base, &request.terms, &limit);
         if posts.is_empty() {
@@ -1784,11 +1818,12 @@ fn record_answer(
         verdict: answer.verdict,
     });
     let record = attempt_mut(glossary, &term.term);
-    // Eviction may have dropped this term's non-terminal record
-    // while its batch stood, and `attempt_mut` recreates it at zero.
-    // The envelope knows which ask this was, so the record gets at
-    // least that number back; otherwise an `unknown` would earn two
-    // fresh asks beyond the one it just spent.
+    // Eviction can't drop a spent attempt any more, but a state an
+    // older build wrote may still hold a standing batch whose record
+    // it did drop, and `attempt_mut` recreates that one at zero. The
+    // envelope knows which ask this was, so the record gets at least
+    // that number back; otherwise an `unknown` would earn two fresh
+    // asks beyond the one it just spent.
     record.attempts = record.attempts.max(term.attempt);
     record.term.clone_from(&term.term);
     record.verdict = Some(answer.verdict);
@@ -3682,54 +3717,123 @@ mod tests {
     }
 
     #[test]
-    fn eviction_skips_terminal_records_and_moves_a_touched_term_back() {
-        // Five hundred newer terms used to push a `not_a_term` verdict
-        // out, and the flat list lagging behind let `ensure_attempts`
-        // reseed it verdict-free. Terminal records don't count against
-        // the bound now, and both lists lose the same term together.
-        let mut glossary = ChannelGlossary::default();
-        {
-            let record = attempt_mut(&mut glossary, "zephyr");
-            record.attempts = 1;
-            record.verdict = Some(crate::definition_requests::AnswerVerdict::NotATerm);
-        }
-        {
-            let record = attempt_mut(&mut glossary, "splice");
-            record.attempts = crate::definition_requests::MAX_ATTEMPTS;
-        }
-        attempt_mut(&mut glossary, "early").attempts = 1;
-        for at in 0..MAX_NON_TERMINAL_ATTEMPTS - 1 {
-            attempt_mut(&mut glossary, &format!("term-{at}")).attempts = 1;
-        }
-        // Touching `early` moves it behind everything, so the next
-        // eviction takes `term-0` instead.
-        attempt_mut(&mut glossary, "early");
-        attempt_mut(&mut glossary, "newest").attempts = 1;
-        ensure_attempts(&mut glossary);
-        let held = |norm: &str| {
+    fn the_probe_thread_id_renders_as_long_as_a_real_one() {
+        // Wire length, not character count. A Slack timestamp is
+        // seventeen characters and nineteen zeros looked conservative
+        // beside it, while its dot travels as a six-character escape
+        // and the real id renders three longer, so a borderline term
+        // slipped past the probe to a root the exact split left empty.
+        use crate::definition_requests::{bridge_thread, fence_json, BridgeKind};
+        let wire = |thread: &str| {
+            fence_json(
+                &serde_json::json!({"thread_id": bridge_thread("C0000MAIN1", thread)}).to_string(),
+            )
+            .len()
+        };
+        assert_eq!(
+            wire(probe_thread_id(BridgeKind::Slack)),
+            wire("1789992420.000000")
+        );
+        assert_eq!(
+            wire(probe_thread_id(BridgeKind::Discord)),
+            wire("1450000000000000000")
+        );
+        assert!(
+            wire("1789992420.000000") > wire(&"0".repeat(19)),
+            "nineteen zeros weren't conservative for Slack"
+        );
+    }
+
+    #[test]
+    fn eviction_takes_only_records_nothing_rests_on() {
+        // Sparing terminal records wasn't enough, and this test used
+        // to prove only that half: an `unknown` at one attempt is
+        // non-terminal, so a term that recurs rarely got evicted
+        // between its first and second ask every time and returned as
+        // attempt one indefinitely. The rare term therefore goes
+        // through both asks here, with more than the old bound of
+        // newer terms standing between them each time.
+        use crate::definition_requests::AnswerVerdict;
+        fn held<'a>(
+            glossary: &'a ChannelGlossary,
+            norm: &str,
+        ) -> Option<&'a crate::definition_requests::TermAttempt> {
             glossary
                 .definition_attempts
                 .iter()
                 .find(|held| held.normalized == norm)
-        };
+        }
+        let mut glossary = ChannelGlossary::default();
+        for (term, attempts, verdict) in [
+            ("rare", 1, Some(AnswerVerdict::Unknown)),
+            ("defined", 1, Some(AnswerVerdict::Defined)),
+            ("zephyr", 1, Some(AnswerVerdict::NotATerm)),
+            ("splice", crate::definition_requests::MAX_ATTEMPTS, None),
+            // A legacy reply can file a verdict on a record nobody
+            // counted an ask for, and that verdict is still a fact.
+            ("legacy", 0, Some(AnswerVerdict::Defined)),
+            ("unanswered", 1, None),
+        ] {
+            let record = attempt_mut(&mut glossary, term);
+            record.attempts = attempts;
+            record.verdict = verdict;
+            record.last_answered_ms = verdict.map(|_| 42);
+        }
+        for round in 0..2u32 {
+            for at in 0..MAX_EMPTY_ATTEMPT_RECORDS + 100 {
+                let record = attempt_mut(&mut glossary, &format!("term-{round}-{at}"));
+                record.attempts = 1;
+                record.verdict = Some(AnswerVerdict::Unknown);
+            }
+            ensure_attempts(&mut glossary);
+            let rare = held(&glossary, "rare").expect("the rare term's record stands");
+            assert_eq!(rare.attempts, round + 1, "round {round}");
+            assert_eq!(rare.verdict, Some(AnswerVerdict::Unknown));
+            assert!(glossary.asked_terms.iter().any(|norm| norm == "rare"));
+            if round == 0 {
+                // It recurs at last, and learning spends its second
+                // ask on the record it already had rather than on a
+                // fresh one. That's the whole claim.
+                let record = attempt_mut(&mut glossary, "rare");
+                record.attempts += 1;
+                record.verdict = Some(AnswerVerdict::Unknown);
+            }
+        }
         assert_eq!(
-            held("zephyr").expect("the verdict stands").verdict,
-            Some(crate::definition_requests::AnswerVerdict::NotATerm)
+            held(&glossary, "rare").expect("rare").attempts,
+            crate::definition_requests::MAX_ATTEMPTS,
+            "two asks, however many terms stood between them"
         );
-        assert!(held("splice").is_some(), "a spent term stays spent");
-        assert!(held("early").is_some(), "the touched term moved back");
-        assert!(held("term-0").is_none());
+        for term in ["defined", "zephyr", "splice", "legacy", "unanswered"] {
+            assert!(held(&glossary, term).is_some(), "{term} went");
+        }
+        // Refunded asks still have a bound, since the agent never saw
+        // one and nothing rests on its record. Touching `early` moves
+        // it behind everything, so the eviction takes `empty-0`, and
+        // both lists lose that term together.
+        attempt_mut(&mut glossary, "early");
+        for at in 0..MAX_EMPTY_ATTEMPT_RECORDS - 1 {
+            attempt_mut(&mut glossary, &format!("empty-{at}"));
+        }
+        attempt_mut(&mut glossary, "early");
+        attempt_mut(&mut glossary, "newest");
+        ensure_attempts(&mut glossary);
         assert!(
-            !glossary.asked_terms.iter().any(|norm| norm == "term-0"),
+            held(&glossary, "early").is_some(),
+            "the touched term moved back"
+        );
+        assert!(held(&glossary, "empty-0").is_none());
+        assert!(
+            !glossary.asked_terms.iter().any(|norm| norm == "empty-0"),
             "both lists lose the same term, so nothing reseeds it"
         );
         assert_eq!(
             glossary
                 .definition_attempts
                 .iter()
-                .filter(|held| !terminal_attempt(held))
+                .filter(|held| empty_attempt(held))
                 .count(),
-            MAX_NON_TERMINAL_ATTEMPTS
+            MAX_EMPTY_ATTEMPT_RECORDS
         );
     }
 
@@ -3777,23 +3881,19 @@ mod tests {
     }
 
     #[test]
-    fn a_verdict_for_an_evicted_record_restores_the_envelopes_attempt() {
-        // Eviction drops a standing term's non-terminal record while
-        // its batch waits, and a late answer used to recreate it at
-        // zero attempts with a verdict. An `unknown` then earned two
-        // fresh asks beyond the one it just spent.
+    fn a_verdict_for_a_missing_record_restores_the_envelopes_attempt() {
+        // Eviction can't drop a spent attempt any more, but a state an
+        // older build wrote may hold a standing batch whose record it
+        // did drop while the batch waited. A late answer used to
+        // recreate that one at zero attempts with a verdict, and an
+        // `unknown` then earned two fresh asks beyond the one it just
+        // spent.
         let mut glossary = ChannelGlossary::default();
         attempt_mut(&mut glossary, "moonbase").attempts = 1;
-        for at in 0..MAX_NON_TERMINAL_ATTEMPTS {
-            attempt_mut(&mut glossary, &format!("term-{at}")).attempts = 1;
-        }
-        assert!(
-            glossary
-                .definition_attempts
-                .iter()
-                .all(|held| held.normalized != "moonbase"),
-            "the record really went"
-        );
+        glossary
+            .definition_attempts
+            .retain(|held| held.normalized != "moonbase");
+        glossary.asked_terms.retain(|norm| norm != "moonbase");
         let term: crate::definition_requests::DefinitionTerm =
             serde_json::from_value(serde_json::json!({
                 "term": "moonbase",
@@ -3827,7 +3927,7 @@ mod tests {
             held.verdict,
             Some(crate::definition_requests::AnswerVerdict::Unknown)
         );
-        // A second ask's answer makes it terminal rather than new.
+        // A second ask's answer spends it rather than making it new.
         let mut second = term;
         second.attempt = 2;
         glossary
@@ -3848,8 +3948,8 @@ mod tests {
             .iter()
             .find(|held| held.normalized == "moonbase")
             .expect("the record");
-        assert_eq!(held.attempts, 2);
-        assert!(terminal_attempt(held));
+        assert_eq!(held.attempts, crate::definition_requests::MAX_ATTEMPTS);
+        assert!(!empty_attempt(held));
     }
 
     #[test]

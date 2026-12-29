@@ -7,9 +7,11 @@ drift apart on canonical JSON, the hash, or the fence escaping that
 keeps a provider from auto-linking inside a code block. That escaping
 is the relay's, dates and bullet glyphs included, so the valid excerpt
 carries both beside a bare domain. Its dates wear the punctuation a
-person writes — `landed 2026-12-22, then noted (2026-12-23).` — since
-the escaper strips a token's edges before it judges the core, and a
-bare date alone wouldn't pin that rule in both crates. The ids are the
+person writes — `2026-12-21: landed 2026-12-22, then noted
+(2026-12-23) and **2026-12-24**.` — since the escaper scans a token
+for linkable cores rather than stripping a named set of marks from its
+ends, which is how a colon and bold used to leave a date bare. A bare
+date alone wouldn't pin that rule in both crates. The ids are the
 producer's own shape too: a `daily-glossary-<fingerprint>-<ms>-<n>`
 stem serving as id and posting key alike, in the charset both sides
 admit. No source crosses channels here, because admission refuses one

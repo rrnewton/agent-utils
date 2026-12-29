@@ -1085,16 +1085,25 @@ fn fence_escaping_covers_dates_phones_and_bullets_without_growing_hashes() {
         "at": "2026-12-22T14:03:00Z",
         "sha256": "f018e1cbb643b679ebdaeba4c1059e102dd5e14186f1f62d7feac679ccb49b61",
         "excerpt": "noted 2026-12-22 \u{2022} moonbase.rs and `gate` @owner",
-        // Punctuation a person actually writes around a date. Each
-        // token's core is linkable once its edges come off, including
-        // one wrapped in the whole edge set and one in JSON quotes.
-        "punctuated": "landed 2026-12-21, then (2026-12-23). call +1-415-555-0101; \
-                       or '2026-12-24' `2026-12-25` [1234567] {2026-12-26}! \
-                       <2026-12-27>? \"2026-12-28\" \
-                       ,.;!?()[]{}<>'`2026-12-29,.;!?()[]{}<>'`",
-        // Punctuation inside the core, or a letter touching it, still
-        // disqualifies the token.
-        "internal": "2026-12,21 12345,67 x2026-12-21 2026-12-21x ++1-415-555-0102",
+        // Punctuation a person actually writes around a date, the
+        // colon first. Stripping a named set from a token's ends left
+        // that one, bold, and a hash bare, so the scan looks for the
+        // linkable core inside the token instead — two dates one
+        // semicolon joins, and a date written with slashes, included.
+        "punctuated": "2026-12-21: landed 2026-12-30, then (2026-12-23). \
+                       call +1-415-555-0101; or '2026-12-24' `2026-12-25` \
+                       [1234567] {2026-12-26}! <2026-12-27>? \"2026-12-28\" \
+                       **2027-01-01** _2027-01-02_ #2027-01-03 \
+                       ~2027-01-04~ =2027-01-05 2027/01/06 \
+                       2027-01-07;2027-01-08 415-555-0103: now \
+                       ++1-415-555-0102 \
+                       ,.:;!?()[]{}<>'`*_#~=2026-12-29,.:;!?()[]{}<>'`*_#~=",
+        // A letter touching the run keeps an id plain, a Slack
+        // timestamp inside a namespaced message id included, and a
+        // comma inside a number leaves runs too short to link.
+        "internal": "2026-12,21 12345,67 x2026-12-21 2026-12-21x \
+                     weekly-2026-12-31 m-1234567 p1766400000 \
+                     C0000MAIN1/messages/1789992420.000000",
         "glyphs": "\u{2022}\u{2023}\u{2043}\u{25aa}\u{25cf}\u{25e6}",
         "count": 20261220,
     });
@@ -1140,19 +1149,29 @@ fn fence_escaping_covers_dates_phones_and_bullets_without_growing_hashes() {
             })
             .collect::<String>()
     };
-    // Only the stripped core's digits and hyphens go: the comma, the
-    // brackets and the semicolon stand where the person put them,
-    // while `.` and the backtick take their usual escapes.
+    // Only each core's digits and hyphens go: the comma, the brackets,
+    // the bold, and a slash date's slashes stand where the person put
+    // them, while `.`, `:` and the backtick take their usual escapes.
     for kept in [
-        format!("landed {}, then", core("2026-12-21")),
+        format!(
+            "{}\\u003a landed {}, then",
+            core("2026-12-21"),
+            core("2026-12-30")
+        ),
         format!("({})\\u002e", core("2026-12-23")),
         format!("call +{};", core("1-415-555-0101")),
         format!("[{}]", core("1234567")),
+        format!("**{}**", core("2027-01-01")),
+        format!("{};{}", core("2027-01-07"), core("2027-01-08")),
+        format!("{}/{}/{}", core("2027"), core("01"), core("06")),
         "2026-12,21".to_owned(),
         "12345,67".to_owned(),
         "x2026-12-21".to_owned(),
         "2026-12-21x".to_owned(),
-        "++1-415-555-0102".to_owned(),
+        "weekly-2026-12-31".to_owned(),
+        "m-1234567".to_owned(),
+        "p1766400000".to_owned(),
+        "C0000MAIN1/messages/1789992420\\u002e000000".to_owned(),
     ] {
         assert!(escaped.contains(&kept), "{kept:?} missing: {escaped}");
     }
@@ -1163,6 +1182,7 @@ fn fence_escaping_covers_dates_phones_and_bullets_without_growing_hashes() {
         definition_request::fence_json(&json!({"punctuated": value["punctuated"]}).to_string());
     for bare in [
         "2026-12-21",
+        "2026-12-30",
         "2026-12-23",
         "415-555-0101",
         "2026-12-24",
@@ -1172,8 +1192,39 @@ fn fence_escaping_covers_dates_phones_and_bullets_without_growing_hashes() {
         "2026-12-27",
         "2026-12-28",
         "2026-12-29",
+        "2027-01-01",
+        "2027-01-02",
+        "2027-01-03",
+        "2027-01-04",
+        "2027-01-05",
+        "2027/01/06",
+        "2027-01-07",
+        "2027-01-08",
+        "415-555-0103",
+        "415-555-0102",
     ] {
         assert!(!punctuated.contains(bare), "{bare:?} bare: {punctuated}");
+    }
+    // Every ASCII mark, on both ends and inside one token, beside the
+    // quotes and dashes chat also writes. The loop asks the character
+    // class rather than a list copied from the code, because a list
+    // copied from the code is how the colon got past the last version
+    // of vibe-talk's test.
+    let marks = (0u8..=127)
+        .map(char::from)
+        .filter(char::is_ascii_punctuation)
+        .chain(['«', '»', '“', '”', '—', '–', '…', '•']);
+    for mark in marks {
+        for shape in [
+            format!("on {mark}2026-12-21{mark} then"),
+            format!("on 2026-12-21{mark}2026-12-22 then"),
+        ] {
+            let escaped = definition_request::fence_json(&json!({"x": shape}).to_string());
+            assert!(
+                !escaped.contains("2026-12-21") && !escaped.contains("2026-12-22"),
+                "{mark:?}: {escaped}"
+            );
+        }
     }
     // The whole point: the escaped form is the identical JSON, so no
     // reader needs a repair pass.
@@ -1187,8 +1238,11 @@ fn fence_escaping_covers_dates_phones_and_bullets_without_growing_hashes() {
     assert!(!VALID.contains("\"2026-12-21\""), "{VALID}");
     assert!(!VALID.contains("\u{2022}"), "{VALID}");
     assert!(
-        VALID.contains("landed \\u0032") && !VALID.contains("landed 2026-12-22,"),
-        "the shared fixture pins a punctuated date: {VALID}"
+        VALID.contains(&format!("{}\\u003a landed", core("2026-12-21")))
+            && VALID.contains(&format!("**{}**", core("2026-12-24")))
+            && !VALID.contains("2026-12-21:")
+            && !VALID.contains("landed 2026-12-22,"),
+        "the shared fixture pins a date before a colon, and a bold one: {VALID}"
     );
 }
 

@@ -583,13 +583,6 @@ const SLACK_REWRITTEN_GLYPHS: [char; 6] = [
     '\u{2022}', '\u{2023}', '\u{2043}', '\u{25aa}', '\u{25cf}', '\u{25e6}',
 ];
 
-/// Punctuation [`fence_json`] strips from a token's ends before it
-/// judges the core. The set is part of the wire, so vibe-talk's copy
-/// has to hold exactly these characters.
-const TOKEN_EDGE_PUNCTUATION: &[char] = &[
-    ',', '.', ';', '!', '?', '(', ')', '[', ']', '{', '}', '<', '>', '"', '\'', '`',
-];
-
 /// Escape compact JSON so a provider can't rewrite it inside a fence.
 ///
 /// This is the relay's `fence_json`, with the backtick this wire also
@@ -598,17 +591,23 @@ const TOKEN_EDGE_PUNCTUATION: &[char] = &[
 /// and expands mentions even in code blocks, so `.`, `:`, `@`, `<`,
 /// `>`, `&`, `|`, and the backtick travel as JSON `\uXXXX` inside
 /// strings, while structural characters stay put. Digits and `-` are
-/// escaped only in a linkable core. The code takes a
-/// whitespace-delimited token, strips leading and trailing punctuation
-/// in [`TOKEN_EDGE_PUNCTUATION`], and then asks whether what's left
-/// holds only digits and hyphens, with an optional leading `+`, and at
-/// least seven digits. That's what a phone number or a bare date is
-/// made of, and it's also what `landed 2026-12-21, then` leaves once
-/// the comma comes off; a token test that needed digits alone left
-/// that date bare, so a provider rewrite would have failed the
-/// request's hash after the producer had recorded it as posted. Only
-/// the core's digits and hyphens go, because escaping every digit in a
-/// hash or a timestamp would grow a fence for no linkable gain (#919).
+/// escaped only in a linkable core, and the code finds those by
+/// scanning each whitespace-delimited token for runs made only of
+/// digits, hyphens, and slashes. A run counts where its core, with
+/// separators at its ends trimmed, carries at least seven digits and
+/// no alphanumeric character touches the run itself. Punctuation
+/// isn't a list anybody maintains that way, which is the point:
+/// stripping a named set from a token's ends left `2026-12-21:`,
+/// `**2026-12-21**`, and `#2026-12-21` bare, since the colon
+/// escaping on its own does nothing for the date beside it, and a
+/// provider rewrite of that date would have failed the request's hash
+/// after the producer had recorded it as posted. The scan also reaches
+/// two dates one token joins with a semicolon and a date written with
+/// slashes, where the slashes stay put and the digits go. Letters
+/// still keep the rest plain, because a timestamp's `T`, an id like
+/// `m-1234567` or `weekly-2026-12-21`, a Slack timestamp inside a
+/// namespaced message id, and a hash all touch their digit runs, and
+/// escaping every id would grow a fence for no linkable gain (#919).
 /// Bullet glyphs go too, after Slack turned every U+2022 inside a
 /// relay fence into `-` (#2160). The escaped form parses to the
 /// identical JSON, so a request's hash still verifies and an answer
@@ -629,27 +628,48 @@ pub fn fence_json(json: &str) -> String {
         chars: &[char],
         linkable: &mut [bool],
     ) {
-        let Some(mut start) = token_start.take() else {
+        let Some(start) = token_start.take() else {
             return;
         };
-        let mut end = end;
-        while start < end && TOKEN_EDGE_PUNCTUATION.contains(&chars[start]) {
-            start += 1;
-        }
-        while end > start && TOKEN_EDGE_PUNCTUATION.contains(&chars[end - 1]) {
-            end -= 1;
-        }
-        let core = &chars[start..end];
-        let digits = core.iter().filter(|ch| ch.is_ascii_digit()).count();
-        let phone_or_date = digits >= 7
-            && core
+        // Vibe-talk's copy scans exactly this way. A run holds the
+        // separators beside its digits too, so the letter in front of
+        // `weekly-2026-12-21` still touches the run and keeps an id
+        // plain, while a dash a person wrote before a date trims off
+        // the core instead of disqualifying it.
+        let mut at = start;
+        while at < end {
+            if !chars[at].is_ascii_digit() && !matches!(chars[at], '-' | '/') {
+                at += 1;
+                continue;
+            }
+            let run = at;
+            while at < end && (chars[at].is_ascii_digit() || matches!(chars[at], '-' | '/')) {
+                at += 1;
+            }
+            let run_end = at;
+            let before = (run > start).then(|| chars[run - 1]);
+            let after = (run_end < end).then(|| chars[run_end]);
+            if before.is_some_and(char::is_alphanumeric) || after.is_some_and(char::is_alphanumeric)
+            {
+                continue;
+            }
+            let mut core = run;
+            while core < run_end && matches!(chars[core], '-' | '/') {
+                core += 1;
+            }
+            let mut core_end = run_end;
+            while core_end > core && matches!(chars[core_end - 1], '-' | '/') {
+                core_end -= 1;
+            }
+            let digits = chars[core..core_end]
                 .iter()
-                .enumerate()
-                .all(|(index, ch)| ch.is_ascii_digit() || *ch == '-' || (*ch == '+' && index == 0));
-        if phone_or_date {
-            for index in start..end {
-                if chars[index].is_ascii_digit() || chars[index] == '-' {
-                    linkable[index] = true;
+                .filter(|ch| ch.is_ascii_digit())
+                .count();
+            if digits >= 7 {
+                for index in core..core_end {
+                    if chars[index].is_ascii_digit() || chars[index] == '-' {
+                        linkable[index] = true;
+                    }
                 }
             }
         }

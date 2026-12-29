@@ -2548,8 +2548,10 @@ fn dailys_recorded_discord_envelope_reaches_bridge_admission_and_back() {
     });
     // A real bridge, configured from the case: the tight budget of 2
     // is this case's point, unlike the Slack default case.
-    let directory =
-        std::env::temp_dir().join(format!("discord-definition-loop-{}", std::process::id()));
+    // Cargo's own target directory, so the test doesn't rest on a
+    // gate pointing TMPDIR somewhere sensible.
+    let directory = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("discord-definition-loop-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
     let root = directory.join("bridge");

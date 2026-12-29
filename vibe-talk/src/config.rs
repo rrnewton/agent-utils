@@ -870,8 +870,16 @@ pub struct SummariesConfig {
     /// The context builder caps the body text again, so this bounds both the
     /// cache walk and what one model call can carry.
     pub daily_max_messages: usize,
-    /// The most unknown terms one daily run tries to define for one channel.
-    /// Zero keeps the summary and skips the glossary cycle.
+    /// The most unknown terms one daily run looks up for one channel,
+    /// and also the size of the separate budget that run spends reading
+    /// standing terms' prose answers (`#3455`). A run can therefore
+    /// work on twice this many terms: the whole cap for learning, plus
+    /// up to a cap of standing terms at three model calls each for
+    /// prose extraction, so one unanswered batch can't stall the next
+    /// day's learning. Reading an answer fence and checking whether a
+    /// term already settled are free for every standing term, however
+    /// many stand, because neither spends a model call. Zero keeps the
+    /// summary and skips the glossary cycle.
     pub daily_glossary_terms: usize,
     /// Whether terms Discuss couldn't ground cheaply may be put to the
     /// channel's coding agent, in one weekly thread per channel with a
@@ -1322,7 +1330,9 @@ pub const DEFAULT_CATCHUP_WINDOW_MESSAGES: usize = 150;
 pub const DEFAULT_DAILY_MAX_MESSAGES: usize = 500;
 /// The hardest bound on `daily_max_messages`: the recap walk's own ceiling.
 pub const MAX_DAILY_MESSAGES: usize = 2_000;
-/// Unknown terms one daily run tries to define per channel, by default.
+/// Unknown terms one daily run looks up per channel, by default. The
+/// same number sizes the run's separate prose-extraction budget, so
+/// read `daily_glossary_terms` before treating it as the whole cost.
 pub const DEFAULT_DAILY_GLOSSARY_TERMS: usize = 3;
 /// The hardest bound on `daily_glossary_terms`, so one noisy day can't turn
 /// the glossary cycle into the expensive part of the job.

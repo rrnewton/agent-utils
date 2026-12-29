@@ -728,7 +728,14 @@ enabled = true
 # none, so a missing day stays no data rather than a zero.
 # daily_channels = []
 # daily_max_messages = 500    # 1 to 2000 messages read from the cache for one summary
-# daily_glossary_terms = 3    # 0 to 10 unknown terms tried per channel per day
+# daily_glossary_terms sizes two budgets, not one. Learning looks up at
+# most that many unknown terms, and reading standing terms' prose answers
+# spends a separate budget of the same size at up to three model calls a
+# term, so a run can work on twice the number and an unanswered batch
+# can't stall the next day's learning. Answer fences and settled checks
+# are free for every standing term, since neither spends a model call.
+# Zero keeps the summary and skips the glossary cycle.
+# daily_glossary_terms = 3    # 0 to 10, for each of the two budgets above
 # daily_ask_coding_agent = true   # absent: on for fresh Daily state, off where state already exists
 # Asking also needs daily_definition_request_channels (#3454): the daily
 # channels whose chat bridge configures this bot in its system sender

@@ -340,17 +340,23 @@ const SLACK_REWRITTEN_GLYPHS: [char; 6] = [
 /// and expands mentions even in code blocks, so `.`, `:`, `@`, `<`,
 /// `>`, `&`, `|`, and the backtick travel as JSON `\uXXXX` inside
 /// strings, while structural characters stay put. Digits and `-` are
-/// escaped only in a linkable token — a whitespace-delimited token
-/// whose core, with leading and trailing punctuation in
-/// `,.;!?()[]{}<>"'`` stripped off, is made only of digits and
-/// hyphens, with an optional leading `+`, and carries at least seven
-/// digits, which is what a phone number or a date is made of. The
-/// punctuation has to come off first, since chat prose writes
-/// "landed 2026-12-21, then" far more often than a date standing
-/// bare, and a comma that disqualified the token would leave exactly
-/// the linkable part plain; only the core's digits and hyphens
-/// escape, since escaping every digit in a hash or a timestamp would
-/// grow a fence for no linkable gain (#919). Bullet
+/// escaped only in a linkable core, and the code finds those by
+/// scanning each whitespace-delimited token for runs made only of
+/// digits, hyphens, and slashes. A run counts where its core, with
+/// separators at its ends trimmed, carries at least seven digits and
+/// no alphanumeric character touches the run itself. Punctuation
+/// isn't a list anybody maintains that way, which is the point:
+/// stripping a named set from a token's ends left "2026-12-21:",
+/// "**2026-12-21**", and "#2026-12-21" bare, since the colon
+/// escaping on its own does nothing for the date beside it, and the
+/// next mark chat writes would have defeated a longer list just as
+/// well. The scan also reaches two dates one token joins with a
+/// semicolon and a date written with slashes, where the slashes stay
+/// put and the digits go. Letters still keep the rest plain, because
+/// a timestamp's `T`, an id like `m-1234567` or `weekly-2026-12-21`,
+/// a Slack timestamp inside a namespaced message id, and a hash all
+/// touch their digit runs, and escaping every id would grow a fence
+/// for no linkable gain (#919). Bullet
 /// glyphs go too, after Slack turned every U+2022 inside a relay fence
 /// into `-` (#2160). The escaped form parses to the identical JSON, so
 /// a request's hash still verifies and an answer needs no reader-side
@@ -359,7 +365,7 @@ const SLACK_REWRITTEN_GLYPHS: [char; 6] = [
 #[must_use]
 pub fn fence_json(json: &str) -> String {
     let chars: Vec<char> = json.chars().collect();
-    // Whether each digit/`-` sits in a linkable token, computed in
+    // Whether each digit/`-` sits in a linkable core, computed in
     // one pass over each JSON string's raw characters. A backslash
     // escape or the closing quote ends a token.
     let mut linkable = vec![false; chars.len()];
@@ -374,50 +380,45 @@ pub fn fence_json(json: &str) -> String {
         let Some(start) = token_start.take() else {
             return;
         };
-        // Exactly the set the bridge's copy strips. A colon isn't in
-        // it, and neither side needs one: a colon inside a string
-        // escapes on its own below.
-        let punctuation = |ch: char| {
-            matches!(
-                ch,
-                ',' | '.'
-                    | ';'
-                    | '!'
-                    | '?'
-                    | '('
-                    | ')'
-                    | '['
-                    | ']'
-                    | '{'
-                    | '}'
-                    | '<'
-                    | '>'
-                    | '"'
-                    | '\''
-                    | '`'
-            )
-        };
-        let mut core = start;
-        while core < end && punctuation(chars[core]) {
-            core += 1;
-        }
-        let mut core_end = end;
-        while core_end > core && punctuation(chars[core_end - 1]) {
-            core_end -= 1;
-        }
-        let digits = chars[core..core_end]
-            .iter()
-            .filter(|ch| ch.is_ascii_digit())
-            .count();
-        let phone = core < core_end
-            && chars[core..core_end]
+        // The bridge's copy scans exactly this way. A run holds the
+        // separators beside its digits too, so the letter in front of
+        // `weekly-2026-12-21` still touches the run and keeps an id
+        // plain, while a dash a person wrote before a date trims off
+        // the core instead of disqualifying it.
+        let mut at = start;
+        while at < end {
+            if !chars[at].is_ascii_digit() && !matches!(chars[at], '-' | '/') {
+                at += 1;
+                continue;
+            }
+            let run = at;
+            while at < end && (chars[at].is_ascii_digit() || matches!(chars[at], '-' | '/')) {
+                at += 1;
+            }
+            let run_end = at;
+            let before = (run > start).then(|| chars[run - 1]);
+            let after = (run_end < end).then(|| chars[run_end]);
+            if before.is_some_and(char::is_alphanumeric) || after.is_some_and(char::is_alphanumeric)
+            {
+                continue;
+            }
+            let mut core = run;
+            while core < run_end && matches!(chars[core], '-' | '/') {
+                core += 1;
+            }
+            let mut core_end = run_end;
+            while core_end > core && matches!(chars[core_end - 1], '-' | '/') {
+                core_end -= 1;
+            }
+            let digits = chars[core..core_end]
                 .iter()
-                .enumerate()
-                .all(|(at, ch)| ch.is_ascii_digit() || *ch == '-' || (*ch == '+' && at == 0));
-        if phone && digits >= 7 {
-            for index in core..core_end {
-                if chars[index].is_ascii_digit() || chars[index] == '-' {
-                    linkable[index] = true;
+                .filter(|ch| ch.is_ascii_digit())
+                .count();
+            if digits >= 7 {
+                for index in core..core_end {
+                    if chars[index].is_ascii_digit() || chars[index] == '-' {
+                        linkable[index] = true;
+                    }
                 }
             }
         }
@@ -2388,6 +2389,13 @@ pub async fn extract_prose(
             // Malformed JSON isn't a read of this reply. The model
             // may answer properly next run, and marking the candidate
             // examined here discarded it for good on one bad answer.
+            // The price is worth naming: nothing counts these, so
+            // three candidates whose answers are malformed every time
+            // keep their turns on every run, spend three calls a day,
+            // and block a fourth candidate until the ninety-day bound
+            // retires the term. A per-candidate attempt count in the
+            // request's state would close it, and nobody has written
+            // one yet.
             continue;
         };
         // The model answered about this reply in a shape code could
@@ -2659,6 +2667,15 @@ mod tests {
         assert!(VALID.contains("\\u002e"), "a dot travels escaped: {VALID}");
         assert!(!VALID.contains("www.example.com"), "{VALID}");
         assert!(!VALID.contains("@owner"), "{VALID}");
+        // A date before a colon, and a bold one, in the shared bytes
+        // rather than in each crate's own test alone.
+        assert!(
+            VALID.contains(
+                "\\u0032\\u0030\\u0032\\u0036\\u002d\\u0031\\u0032\\u002d\\u0032\\u0031\\u003a landed"
+            ) && !VALID.contains("2026-12-21:"),
+            "{VALID}"
+        );
+        assert!(!VALID.contains("**2026-12-24**"), "{VALID}");
     }
 
     #[test]
@@ -3076,36 +3093,91 @@ mod tests {
 
     #[test]
     fn punctuation_around_a_date_or_a_number_doesnt_leave_it_bare() {
-        // Chat prose writes "landed 2026-12-21, then" far more often
-        // than a date standing bare, and the comma used to disqualify
-        // the token whole. The request side has the worse outcome if
-        // Slack links it: the fence still parses, the hash doesn't
-        // match, and the producer already recorded the post.
-        let excerpt = "it landed 2026-12-21, then (2026-12-22) saw '415-555-0132'; \
-                       call +1-415-555-0132. Not these: 2026-12-21T14:03:00Z, m-1234567, 123-45";
+        // Chat prose writes "2026-12-21: landed" far more often than
+        // a date standing bare. Stripping a named set of marks from a
+        // token's ends missed the colon, bold, and the rest, because
+        // the test iterated that same set and nothing outside it. The
+        // request side has the worse outcome if Slack links one: the
+        // fence still parses, the hash doesn't match, and the
+        // producer already recorded the post, while the rewritten
+        // cache copy no longer proves the envelope stands.
+        let excerpt = "2026-12-21: landed 2026-12-22, then **2026-12-23** \
+                       _2026-12-24_ #2026-12-25 ~2026-12-26~ =2026-12-27 \
+                       2026/12/28 (2027-01-05) 2027-01-01;2027-01-02 \
+                       call 415-555-0132: now, or +1-415-555-0133. Not \
+                       these: 2026-12-29T14:03:00Z m-1234567 \
+                       weekly-2026-12-30 p1766400000 C0000MAIN1/messages/1789992420.000000 \
+                       x2027-01-03 2027-01-04x 2027-01,06 12345,67 123-45";
         let json = serde_json::json!({"excerpt": excerpt}).to_string();
         let escaped = fence_json(&json);
-        for bare in ["2026-12-21,", "2026-12-22", "415-555-0132"] {
+        for bare in [
+            "2026-12-21",
+            "2026-12-22",
+            "2026-12-23",
+            "2026-12-24",
+            "2026-12-25",
+            "2026-12-26",
+            "2026-12-27",
+            "2026/12/28",
+            "2027-01-05",
+            "2027-01-01",
+            "2027-01-02",
+            "415-555-0132",
+            "415-555-0133",
+        ] {
             assert!(!escaped.contains(bare), "{bare} travelled bare: {escaped}");
         }
-        // Only the stripped core's digits and hyphens escape. A
-        // timestamp, an id and a short number aren't linkable, and
-        // escaping them would grow every fence for nothing.
-        assert!(escaped.contains("2026-12-21T14"), "{escaped}");
-        assert!(escaped.contains("m-1234567"), "{escaped}");
-        assert!(escaped.contains("123-45"), "{escaped}");
+        // Letters keep an id plain, a Slack timestamp inside a
+        // namespaced message id included. Escaping those would grow
+        // every fence for nothing, since every source carries them.
+        for kept in [
+            "2026-12-29T14",
+            "m-1234567",
+            "weekly-2026-12-30",
+            "p1766400000",
+            "C0000MAIN1/messages/1789992420\\u002e000000",
+            "x2027-01-03",
+            "2027-01-04x",
+            "2027-01,06",
+            "12345,67",
+            "123-45",
+        ] {
+            assert!(escaped.contains(kept), "{kept} didn't stay put: {escaped}");
+        }
         // The punctuation itself stays where the prose put it, apart
-        // from the characters this wire always escapes.
-        assert!(escaped.contains(", then ("), "{escaped}");
+        // from the characters this wire always escapes, and a slash
+        // date keeps its slashes between escaped digits.
+        assert!(escaped.contains("\\u003a landed"), "{escaped}");
+        assert!(escaped.contains(", then **"), "{escaped}");
+        assert!(escaped.contains("\\u0036/\\u0031"), "{escaped}");
         let read: Value = serde_json::from_str(&escaped).expect("the same JSON");
         assert_eq!(read["excerpt"], excerpt);
-        // Every character in the stripped set, on both ends.
-        for mark in [
-            ',', '.', ';', '!', '?', '(', ')', '[', ']', '{', '}', '<', '>', '\'', '`',
-        ] {
-            let json =
-                serde_json::json!({"x": format!("on {mark}2026-12-21{mark} then")}).to_string();
-            assert!(!fence_json(&json).contains("2026-12-21"), "{mark}: {json}");
+        assert_eq!(
+            fence_json(&escaped),
+            escaped,
+            "escaping twice changes nothing"
+        );
+        // Every ASCII mark, on both ends and inside one token, beside
+        // the quotes and dashes chat also writes. The loop asks the
+        // character class rather than a list copied from the code,
+        // because a list copied from the code is how the colon got
+        // past the last version of this test.
+        let marks = (0u8..=127)
+            .map(char::from)
+            .filter(char::is_ascii_punctuation)
+            .chain(['«', '»', '“', '”', '—', '–', '…', '•']);
+        for mark in marks {
+            for shape in [
+                format!("on {mark}2026-12-21{mark} then"),
+                format!("on 2026-12-21{mark}2026-12-22 then"),
+            ] {
+                let json = serde_json::json!({"x": shape}).to_string();
+                let escaped = fence_json(&json);
+                assert!(
+                    !escaped.contains("2026-12-21") && !escaped.contains("2026-12-22"),
+                    "{mark:?}: {escaped}"
+                );
+            }
         }
     }
 
