@@ -96688,6 +96688,20 @@ def _prepared_finish_accounting_current(
 
 
 def _cmd_finish(args: argparse.Namespace) -> int:
+    if getattr(args, "dry_run", False):
+        from . import finish_dry_run
+
+        if slotimage.box_kind() == "slot":
+            raise Refusal("finish --dry-run needs the host's process and container view; run it outside the slot box")
+        config = _load_config(args.project_root, args.machine)
+        _validate_name(args.slot, "slot")
+        record = _find_record(_load_active(config), args.slot)
+        findings = finish_dry_run.inspect_slot(config, record)
+        for kind, detail in findings:
+            print(f"{kind}: {json.dumps(detail, ensure_ascii=False)}")
+        print(f"{'NO' if findings else 'YES'}: slot {record.slot} " +
+              ("has blockers or incomplete evidence" if findings else "has no detected loss or use blockers"))
+        return int(bool(findings))
     _reset_dead_mount_findings()
     config = _load_config(args.project_root, args.machine)
     _validate_name(args.slot, "slot")
@@ -136061,9 +136075,13 @@ usage or audit gate unknown, 3 fail-closed refusal.
 
     finish = subparsers.add_parser(
         "finish",
-        help="record a clean, published owner handoff",
+        help="inspect one slot or record a clean, published owner handoff",
         description=(
-            "Run while the recorded owner is still alive. Verify every checkout is clean and has "
+            "With --dry-run, run on the host to list observed data loss and use blockers. "
+            "It takes only SLOT, prints YES and exits 0 when checks find no blockers, "
+            "or prints NO and exits 1 when a check finds a blocker or cannot complete. "
+            "This report neither records a handoff nor authorizes removal. Otherwise, "
+            "run while the recorded owner is still alive. Verify every checkout is clean and has "
             "no unfinished Git operation, then account for every commit on the slot's branches "
             "and nested worktrees: landed (exact SHA or same patch-id on the landed ref), open "
             "(published to a remote-tracking ref), or unaccounted. Finish refuses while anything "
@@ -136086,25 +136104,27 @@ usage or audit gate unknown, 3 fail-closed refusal.
         formatter_class=_HelpFormatter,
     )
     finish.add_argument("slot", help="active slot name")
-    finish.add_argument("--agent", required=True, metavar="AGENT", help="recorded agent name")
+    finish.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="read-only check for one slot; omit the owner and handoff arguments",
+    )
+    finish.add_argument("--agent", metavar="AGENT", help="recorded agent name")
     finish.add_argument(
         "--owner-pid",
         type=int,
-        required=True,
         metavar="PID",
         help="recorded live owner PID",
     )
     finish.add_argument(
         "--expected-generation",
         type=int,
-        required=True,
         metavar="N",
         help="current slot generation",
     )
     finish.add_argument(
         "--validation",
         action="append",
-        required=True,
         metavar="TEXT",
         help="command and result evidence (repeatable)",
     )
@@ -137701,6 +137721,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 0
     args = parser.parse_args(values)
+    if args.command == "finish":
+        options = {
+            "--agent": args.agent, "--owner-pid": args.owner_pid,
+            "--expected-generation": args.expected_generation,
+            "--validation": args.validation,
+        }
+        if args.dry_run:
+            if any(value is not None for value in options.values()) or any(
+                (args.limitation, args.discard_unaccounted, args.archive_ignored, args.discard_ignored)
+            ):
+                parser.error("finish --dry-run does not take owner or handoff options")
+        else:
+            missing = [flag for flag, value in options.items() if value is None]
+            if missing:
+                parser.error("the following arguments are required: " + ", ".join(missing))
     if isinstance(getattr(args, "command", None), str) and args.command in _PARENT_DEATH_COMMANDS:
         _install_parent_death_signal()
     _bind_held_config_lock(held_config_lock, args)
@@ -137745,6 +137780,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if (
         isinstance(args.command, str)
         and args.command in _relay.RELAY_VERBS
+        and not (args.command == "finish" and args.dry_run)
         and _slotimage.box_kind() == "slot"
     ):
         return _relay.shim(args)

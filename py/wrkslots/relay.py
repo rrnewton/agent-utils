@@ -459,6 +459,12 @@ def host_entry() -> int:
         args.raw_arguments = raw_arguments
         if args.command != verb:
             raise cli.Refusal("relay frame verb does not match its arguments")
+        if verb == "finish" and (
+            args.dry_run or any(value is None for value in (
+                args.agent, args.owner_pid, args.expected_generation, args.validation
+            ))
+        ):
+            raise cli.Refusal("finish relay requires the owner and handoff arguments")
         if args.wait_lock is None:
             args.wait_lock = 30.0
             args.wait_lock_defaulted = True
