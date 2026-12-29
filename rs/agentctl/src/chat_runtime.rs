@@ -19018,9 +19018,9 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         .then(|| definition_request::escape_response_fences(&linked_body));
         // #2817's candidates, plus the same upgrade hazard for a
         // definition answer (#3455). A reply already in `sending` may
-        // have been attempted by a build that didn't escape, or that
-        // compacted the fence differently, and the Slack helper binds
-        // an operation ID to the body's byte length. Offering only
+        // have been attempted by a build that didn't escape, and
+        // the Slack helper binds an operation ID to the body's
+        // byte length. Offering only
         // the escaped body would earn a permanent
         // `operation_conflict`, which reads as a threaded refusal and
         // posts the answer at the top of the channel, where extraction
@@ -19028,6 +19028,21 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         // candidates under the same ID, late-line lengths included. A
         // `pending` reply was never attempted, so it needs none, and
         // neither does a body escaping didn't move.
+        // One rendering deliberately isn't a candidate, though:
+        // the escaper this stack carried before it learned to scan
+        // a token for linkable cores. That one stripped a named
+        // set of marks from a token's ends and left `2026-12-21:`
+        // bare, so its body can have a third length, and a reply
+        // it had left in `sending` could conflict on every body
+        // offered here and post at the top of the channel. No such
+        // reply can exist, because no trial bridge ever ran that
+        // escaper. The definition class wasn't on main while the
+        // stack carried it, so no deployed bridge admitted these
+        // requests, and live asking stayed off throughout. This
+        // is a waiver resting on deployment history rather than
+        // on anything the code can prove, so it doesn't carry
+        // forward: once a bridge has run an escaper, changing
+        // that escaper means offering its renderings here.
         let mut legacy_bodies = if (bridge_origin.is_some() && reply.origin.is_none())
             || (was_sending
                 && escaped_body
