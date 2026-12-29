@@ -118,7 +118,7 @@ class FinishDryRunTests(unittest.TestCase):
         ):
             findings = finish_dry_run._container_holders(self.slot)
         self.assertEqual(len(findings), 3)
-        for (label, detail), item in zip(findings, ids, strict=False):
+        for (label, detail), item in zip(findings, ids[:3], strict=True):
             self.assertEqual(label, "container mount")
             self.assertIn(item, detail)
         self.assertIn("--all", podman.call_args_list[0].args[0])

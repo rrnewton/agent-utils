@@ -23,7 +23,8 @@ _CONTAINER_ID = re.compile(r"[a-f0-9]{12,64}")
 
 def _git(vcs: cli._GitVcs, path: Path, *args: str, input_text: str | None = None) -> str:
     return vcs._run(
-        path, args, env_overrides=READ_ONLY_GIT, input_text=input_text, timeout_seconds=30,
+        path, args, env_overrides=READ_ONLY_GIT, input_text=input_text,
+        timeout_seconds=30, timeout_refusal=f"Git {args[0]} timed out while inspecting {path}",
     ).stdout
 
 
@@ -68,6 +69,9 @@ def _outbound_link(path: Path, root: Path) -> bool:
 def _checkout_files(vcs: cli._GitVcs, checkout: Path, root: Path) -> list[tuple[str, str]]:
     status = _git(vcs, checkout, "status", "--porcelain=v2", "--untracked-files=all")
     findings = [("changed file", f"{checkout}: {entry}") for entry in status.splitlines()]
+    findings.extend(("unfinished Git operation", str(path)) for path in vcs.operation_paths(checkout))
+    stashes = _git(vcs, checkout, "stash", "list", "--format=%H")
+    findings.extend(("shared stash", f"{checkout}: {commit}") for commit in stashes.splitlines())
     targets: dict[Path, bool] = {}
     ignored = _git(vcs, checkout, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ".")
     for name in filter(None, ignored.split("\0")):
@@ -194,7 +198,7 @@ def inspect_slot(config: cli.Config, record: cli.ActiveRecord) -> list[tuple[str
     def check(label: str, collect: Callable[[], list[tuple[str, str]]]) -> None:
         try:
             findings.extend(collect())
-        except (cli.Refusal, OSError, ValueError, TypeError, subprocess.TimeoutExpired) as exc:
+        except (cli.Refusal, cli.StateError, OSError, ValueError, TypeError, subprocess.TimeoutExpired) as exc:
             findings.append(("inspection incomplete", f"{label}: {exc}"))
 
     try:
@@ -228,16 +232,25 @@ def inspect_slot(config: cli.Config, record: cli.ActiveRecord) -> list[tuple[str
         return sorted(set(findings))
 
     vcs = cli._GitVcs()
-    for checkout in record.checkouts:
-        path = cli._stored_path(config, checkout.path, "checkout path")
+    registered = {
+        cli._stored_path(config, checkout.path, "checkout path"): checkout
+        for checkout in record.checkouts
+    }
+    for path, checkout in registered.items():
         if checkout.vcs != "git":
             findings.append(("inspection incomplete", f"{path}: Git checkout required"))
+            continue
+        try:
+            _, repository = cli._stored_repository_path(config, checkout.repository)
+            vcs.verify_existing_worktree(repository, path)
+        except (cli.Refusal, cli.StateError, OSError) as exc:
+            findings.append(("inspection incomplete", f"{path}: {exc}"))
             continue
         check(str(path), lambda: _checkout_files(vcs, path, root))
         check(f"{path} publication", lambda: _unpublished(vcs, checkout, path))
         check(f"{path} worktree registrations", lambda: [
             ("inspection incomplete", f"nested worktree {other} needs inspection")
-            for other in vcs.listed_worktrees(path)
-            if other != path and other.is_relative_to(path)
+            for other in vcs.listed_worktrees(repository)
+            if other not in registered and other.is_relative_to(root)
         ])
     return sorted(set(findings))
