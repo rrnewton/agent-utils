@@ -571,10 +571,17 @@ subvolume where the checkout would be (#3082 abort-empty-mount). The same
 `recover --slot SLOT --abort-create --coordinator-pid PID` command cleans that state: it
 proves the storage is this project's image at this slot's own empty subvolume, in the bind or
 direct layout and whether or not the bind record was written, with no Git registration and the
-branch absent or still at its start. It then runs the ordinary use census, proves the storage
-again, and removes the branch, mount, subvolume and journal. A foreign or stacked mount,
-content, a registration or a moved branch refuses with the journal and storage preserved; do
-not delete the journal or unmount the slot by hand.
+branch absent, still at its start, or held by another slot as below. It then runs the ordinary
+use census, proves the storage again, and removes the mount, subvolume and journal, and the
+branch where this create made it. A foreign or stacked mount, content, a registration or a
+moved branch nobody holds refuses with the journal and storage preserved; do not delete the
+journal or unmount the slot by hand. A held branch isn't this create's to judge
+(#3503 abort-held-branch): when a later slot was created with the same branch
+name, so another ACTIVE row names this repository and branch and Git reads that branch in that
+row's own registered worktree, the abort keeps the branch, names the holding slot, and removes
+only the failed storage and journal. The holder's commits and uncommitted work stay exactly as
+they were. A row whose checkout is detached, absent or on another branch doesn't count, and a
+moved branch no active slot holds still refuses.
 
 A removal's `finish` journal names the removing process as its owner (#1121), and a `recover`
 that resumes the journal names itself instead. So while `remove` deletes the fenced slot with the

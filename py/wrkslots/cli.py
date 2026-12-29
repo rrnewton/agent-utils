@@ -106584,6 +106584,45 @@ def _abort_must_keep_branch(
     return not proved_created
 
 
+def _active_row_holding_branch(
+    config: Config, vcs: _GitVcs, repository: Path, item: PlannedCheckout, slot: str
+) -> str | None:
+    """The other ACTIVE slot whose live checkout holds this planned branch (#3503).
+
+    A create that died before `git worktree add` finished made no checkout,
+    and Git refuses to check one branch out twice. So when another slot's
+    durable row names this repository and branch, and Git reads that branch in
+    that row's own registered worktree, the branch is that slot's work and its
+    tip says nothing about this create. A row alone proves nothing: one whose
+    checkout is absent, unreadable or on another branch doesn't count, and
+    neither does a checkout of another repository that reuses the name.
+    The holder's tip, dirt and processes are its own business: the abort
+    never deletes or moves the branch, so nothing here judges them.
+    """
+
+    states, _archives = _validate_global_state(config)
+    for state in states:
+        for record in state.slots:
+            if state.machine == config.machine and record.slot == slot:
+                continue
+            for checkout in record.checkouts:
+                if checkout.branch != item.branch:
+                    continue
+                try:
+                    _relative, other = _stored_repository_path(
+                        config, checkout.repository
+                    )
+                    held = _stored_path(config, checkout.path, "checkout path")
+                    if vcs.common_directory(other) != vcs.common_directory(repository):
+                        continue
+                    vcs.verify_existing_worktree(repository, held)
+                    if vcs.branch(held) == item.branch:
+                        return record.slot
+                except (Refusal, StateError):
+                    continue
+    return None
+
+
 def _abort_create(
     config: Config,
     journal_path: Path,
@@ -106675,6 +106714,7 @@ def _abort_create(
             bool,
             bool,
             bool,
+            str | None,
         ]
     ] = []
     for item in plan:
@@ -106763,8 +106803,26 @@ def _abort_create(
             submodule_administration = None
             verified_initialized = False
             forgiven_partial = False
-        keep_branch = _abort_must_keep_branch(vcs, repository, item, journal_created_at)
-        if not item.attach_existing and vcs.branch_exists(repository, item.branch):
+        # Only a standing branch this create could be blamed for needs
+        # a holder: an absent branch has none, and a recorded attach
+        # already keeps its branch and escapes the moved check, so
+        # neither pays for a global-state read (#3503).
+        holder = (
+            _active_row_holding_branch(config, vcs, repository, item, slot)
+            if recorded is None
+            and not present
+            and not item.attach_existing
+            and vcs.branch_exists(repository, item.branch)
+            else None
+        )
+        keep_branch = holder is not None or _abort_must_keep_branch(
+            vcs, repository, item, journal_created_at
+        )
+        if (
+            holder is None
+            and not item.attach_existing
+            and vcs.branch_exists(repository, item.branch)
+        ):
             branch_head = vcs.verify_ref(
                 repository, f"refs/heads/{item.branch}", "created branch"
             )
@@ -106786,6 +106844,7 @@ def _abort_create(
                 verified_initialized,
                 forgiven_partial,
                 keep_branch,
+                holder,
             )
         )
     if empty_image_repository is not None:
@@ -106813,6 +106872,7 @@ def _abort_create(
         verified_initialized,
         forgiven_partial,
         _keep_branch,
+        _holder,
     ) in preflight:
         if present:
             assert checkout is not None
@@ -106879,6 +106939,7 @@ def _abort_create(
             )
             _fsync_directory(slot_path.parent)
     kept_branches: list[str] = []
+    held_branches: list[str] = []
     for (
         item,
         repository,
@@ -106891,6 +106952,7 @@ def _abort_create(
         _verified_initialized,
         _forgiven_partial,
         keep_branch,
+        holder,
     ) in preflight:
         # Either decision keeps the branch.  Removal can take a while,
         # and a concurrent fetch --prune in that window would erase the
@@ -106899,7 +106961,10 @@ def _abort_create(
         # stale preflight either.
         if keep_branch or _abort_must_keep_branch(vcs, repository, item, journal_created_at):
             if vcs.branch_exists(repository, item.branch):
-                kept_branches.append(item.branch)
+                if holder is not None:
+                    held_branches.append(f"{item.branch} (slot {holder})")
+                else:
+                    kept_branches.append(item.branch)
             continue
         vcs.delete_branch_at(repository, item.branch, expected_head)
     if empty_image_repository is not None:
@@ -106922,12 +106987,19 @@ def _abort_create(
         else _as_mapping(_read_json(journal_path, "create journal"), "create journal"),
         journal_path=journal_path,
     )
-    kept = (
-        "; kept branch "
-        + ", ".join(kept_branches)
-        + " because the abort couldn't prove the create made it"
-        if kept_branches
-        else ""
+    kept = "".join(
+        [
+            "; kept branch "
+            + ", ".join(kept_branches)
+            + " because the abort couldn't prove the create made it"
+            if kept_branches
+            else "",
+            "; kept branch "
+            + ", ".join(held_branches)
+            + " because that slot holds it checked out"
+            if held_branches
+            else "",
+        ]
     )
     print(
         f"aborted incomplete create slot={slot}; removed provisional worktrees "

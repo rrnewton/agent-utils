@@ -5,6 +5,25 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.30.1] - 2026-12-29
+
+### Fixed
+
+- `recover --abort-create` finishes a failed create whose planned
+  branch a later slot made (#3503 abort-held-branch). The create died
+  at `git worktree add` with `created: []` and empty image storage,
+  the retry under a second name committed the candidate on that
+  branch, and the abort refused with "created branch ... moved"
+  while the journal blocked ordinary changes to every other slot.
+  When another ACTIVE row names the same repository and branch and
+  Git reads that branch in that row's registered worktree, the abort
+  keeps the branch, names the holding slot, and removes only the
+  proven empty storage and journal, so the holder's tip and
+  uncommitted work don't move and other slots move again. A detached
+  or absent checkout doesn't count, a moved branch nobody holds
+  still refuses, and the use census still runs whole. Create
+  recovery stays Python-owned; Rust refuses the same journal
+  untouched, and a differential pins that.
 ## [0.30.0] - 2026-12-28
 
 ### Added

@@ -372,3 +372,17 @@ def test_recover_refuses_without_fixture_attestation(tmp_path: Path) -> None:
     result = _run(rust_root, [], fixture=False)
     assert result.returncode == 1
     assert "fixture-only" in result.stderr
+
+
+def test_recover_abort_create_stays_python_owned(tmp_path: Path) -> None:
+    # #3503 lives in Python's abort, the only create recovery either
+    # edition has: Rust refuses the exact scoped create journal with
+    # --abort-create and leaves its bytes alone, rather than running a
+    # second, weaker abort.
+    rust_root = _fixture(tmp_path / "rust")
+    path = _seed_scoped(rust_root, "create", [_journal("create", 0)], 0)
+    before = path.read_bytes()
+    result = _run(rust_root, ["--slot", "s1", "--abort-create"])
+    assert result.returncode == 1
+    assert "resuming the recorded create recovery stays with the Python edition" in result.stderr
+    assert path.read_bytes() == before

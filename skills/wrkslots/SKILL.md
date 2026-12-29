@@ -134,6 +134,9 @@ If the journal says a hook was `running` when the process stopped, inspect its e
 If the provisional slot should instead be discarded, use `recover --abort-create` only after
 inspection. It is destructive, but first proves every provisional checkout still has its recorded
 branch and HEAD and has no non-cache source changes; any disagreement preserves all worktrees.
+A planned branch another active slot holds checked out in the same repository isn't a
+disagreement (#3503 abort-held-branch): the abort keeps that branch and its checkout exactly
+as they are, since this create made no checkout for Git to have checked it out in.
 
 ## Inspect, audit, and diagnose
 
