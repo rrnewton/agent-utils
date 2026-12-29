@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# Host CLI wrapper for a running vibe-talk container.
+# Install onto PATH (e.g. symlink ~/.local/bin/vibe-talk -> vibe-talk/scripts/vibe-talk).
+# - Forwards subcommands (including native `vibe-talk status`) to /usr/local/bin/vibe-talk
+#   inside the running container so CLI version always matches the server, attaching a TTY
+#   (-it) only when stdin and stdout are terminals.
+# - Runs `vibe-talk login [codex|claude]` on the host into dedicated credential folders
+#   (~/.config/vibe-talk/creds/{codex,claude}) using headless auth (no browser required on
+#   the server host); the container bind-mounts those folders live so no restart is needed.
+set -euo pipefail
+
+CONTAINER_NAME="${VIBE_TALK_CONTAINER:-vibe-talk}"
+CREDS_ROOT="${VIBE_TALK_CREDS_ROOT:-$HOME/.config/vibe-talk/creds}"
+
+print_main_help() {
+    cat <<'EOF'
+vibe-talk — CLI wrapper for the running vibe-talk server container
+
+USAGE:
+    vibe-talk [COMMAND] [OPTIONS]
+
+COMMANDS:
+    status              Show server version, summary provider sign-ins, and health (exits 1 if any provider is not signed in)
+    login [PROVIDER]    Sign in a summary provider headless (codex or claude) into the server's credential folder
+    doctor              Check server configuration inside the container
+    --version           Print the running server's vibe-talk version
+    -h, --help          Show this help message
+
+Any other command is forwarded to /usr/local/bin/vibe-talk inside the running container.
+Run 'vibe-talk <command> --help' for command-specific help.
+EOF
+}
+
+print_status_help() {
+    cat <<'EOF'
+vibe-talk status — check the running server and summary provider sign-ins
+
+USAGE:
+    vibe-talk status [-h|--help] [--url URL] [--config PATH] [--config-overlay PATH]...
+
+Prints server version, each configured summary provider (signed in [serving]/[standby],
+NOT SIGNED IN with the exact next command, or USED UP), and one-line Discord, voice, and
+live-update summaries. Never prints tokens, account details, or message text.
+Exits 1 when the server is unreachable or any configured summary provider is not signed in.
+EOF
+}
+
+print_login_help() {
+    cat <<'EOF'
+vibe-talk login — sign in a summary provider headless for the Vibe Talk server
+
+USAGE:
+    vibe-talk login [codex|claude] [-h|--help]
+
+PROVIDERS:
+    codex     Headless Codex sign-in (codex login --device-auth) into ~/.config/vibe-talk/creds/codex
+    claude    Headless Claude sign-in (claude auth login --claudeai; prints link + paste-back code prompt) into ~/.config/vibe-talk/creds/claude
+
+With no provider argument, prints current status and asks which provider to sign in.
+Credentials are mounted live into the container; no server restart is needed.
+Run 'vibe-talk login <provider> --help' for provider-specific help.
+EOF
+}
+
+print_login_codex_help() {
+    cat <<'EOF'
+vibe-talk login codex — headless Codex sign-in for Vibe Talk
+
+USAGE:
+    vibe-talk login codex [-h|--help]
+
+Runs 'codex login --device-auth' with CODEX_HOME=~/.config/vibe-talk/creds/codex and browser
+launching disabled. Follow the device code link on any browser; once saved, the running
+server picks up the sign-in without a restart.
+EOF
+}
+
+print_login_claude_help() {
+    cat <<'EOF'
+vibe-talk login claude — headless Claude sign-in for Vibe Talk
+
+USAGE:
+    vibe-talk login claude [-h|--help]
+
+Runs 'claude auth login --claudeai' with CLAUDE_CONFIG_DIR=~/.config/vibe-talk/creds/claude
+and browser launching disabled. Open the printed OAuth URL in any browser and paste the
+code back at the prompt; once saved, the running server picks up the sign-in without a restart.
+EOF
+}
+
+resolve_codex_bin() {
+    if command -v codex >/dev/null 2>&1; then
+        readlink -f "$(command -v codex)"
+    else
+        printf 'codex binary not found on host\n' >&2
+        return 1
+    fi
+}
+
+resolve_claude_bin() {
+    local latest
+    latest="$(ls -1 "$HOME/.local/share/claude/versions/" 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [ -n "$latest" ] && [ -x "$HOME/.local/share/claude/versions/$latest" ]; then
+        printf '%s\n' "$HOME/.local/share/claude/versions/$latest"
+    elif command -v claude >/dev/null 2>&1; then
+        command -v claude
+    else
+        printf 'claude binary not found on host\n' >&2
+        return 1
+    fi
+}
+
+exec_in_container() {
+    if ! podman ps --filter "name=^${CONTAINER_NAME}$" --filter "status=running" --format '{{.Names}}' 2>/dev/null | grep -qx "$CONTAINER_NAME"; then
+        printf 'vibe-talk container %q is not running.\n' "$CONTAINER_NAME" >&2
+        return 1
+    fi
+    local exec_flags=()
+    if [ -t 0 ] && [ -t 1 ]; then
+        exec_flags+=(-it)
+    elif [ ! -t 0 ]; then
+        exec_flags+=(-i)
+    fi
+    podman exec "${exec_flags[@]}" "$CONTAINER_NAME" /usr/local/bin/vibe-talk "$@"
+}
+
+run_login() {
+    local target="${1:-}"
+    case "$target" in
+        -h|--help)
+            print_login_help
+            return 0
+            ;;
+        "")
+            exec_in_container status || true
+            printf '\nWhich provider do you want to sign in to?\n  vibe-talk login codex\n  vibe-talk login claude\n'
+            return 1
+            ;;
+        codex)
+            case "${2:-}" in
+                -h|--help)
+                    print_login_codex_help
+                    return 0
+                    ;;
+                "")
+                    ;;
+                *)
+                    printf 'Unknown option %q for login codex (try '\''vibe-talk login codex --help'\'').\n' "$2" >&2
+                    return 2
+                    ;;
+            esac
+            local cdir="$CREDS_ROOT/codex"
+            install -d -m 0700 "$cdir"
+            local cbin
+            cbin="$(resolve_codex_bin)"
+            printf 'Starting headless Codex sign-in into %s (device auth, no browser on this machine)...\n' "$cdir"
+            env -u DISPLAY -u WAYLAND_DISPLAY BROWSER=false CODEX_HOME="$cdir" "$cbin" login --device-auth
+            if [ -s "$cdir/auth.json" ]; then
+                printf 'Codex sign-in saved. The running server mounts this folder live — no restart needed.\n\n'
+                exec_in_container status || true
+            else
+                printf 'WARNING: Codex sign-in did not create auth.json in %s.\n' "$cdir" >&2
+                return 1
+            fi
+            ;;
+        claude)
+            case "${2:-}" in
+                -h|--help)
+                    print_login_claude_help
+                    return 0
+                    ;;
+                "")
+                    ;;
+                *)
+                    printf 'Unknown option %q for login claude (try '\''vibe-talk login claude --help'\'').\n' "$2" >&2
+                    return 2
+                    ;;
+            esac
+            local cdir="$CREDS_ROOT/claude"
+            install -d -m 0700 "$cdir"
+            local cbin
+            cbin="$(resolve_claude_bin)"
+            printf 'Starting headless Claude sign-in into %s (open the link in any browser, then paste the code)...\n' "$cdir"
+            env -u DISPLAY -u WAYLAND_DISPLAY BROWSER=false CLAUDE_CONFIG_DIR="$cdir" "$cbin" auth login --claudeai
+            if [ -s "$cdir/.credentials.json" ] || [ -s "$cdir/credentials.json" ]; then
+                printf 'Claude sign-in saved. The running server mounts this folder live — no restart needed.\n\n'
+                exec_in_container status || true
+            else
+                printf 'WARNING: Claude sign-in did not create credentials in %s.\n' "$cdir" >&2
+                return 1
+            fi
+            ;;
+        *)
+            printf 'Unknown provider %q. Choose: codex or claude (try '\''vibe-talk login --help'\'').\n' "$target" >&2
+            return 2
+            ;;
+    esac
+}
+
+case "${1:-}" in
+    -h|--help)
+        print_main_help
+        exit 0
+        ;;
+    status)
+        if [ "${2:-}" = "-h" ] || [ "${2:-}" = "--help" ]; then
+            print_status_help
+            exit 0
+        fi
+        exec_in_container "$@"
+        ;;
+    login)
+        shift
+        run_login "$@"
+        exit $?
+        ;;
+esac
+
+exec_in_container "$@"

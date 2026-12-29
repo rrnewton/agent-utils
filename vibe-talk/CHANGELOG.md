@@ -18,6 +18,11 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.36.0 — 2026-12-29
+
+- **Native `vibe-talk status` subcommand:** reports server version, per-provider sign-in and quota reset state (`signed in [serving]/[standby]`, `NOT SIGNED IN` with `vibe-talk login <provider>`, or `USED UP (resets in ...)`), and one-line Discord, voice, and live-update summaries; exits `1` when a configured provider is not signed in or the server is unreachable.
+- **Host CLI wrapper (`vibe-talk/scripts/vibe-talk`):** forwards subcommands into the running container via `podman exec` (`-it` only on TTY), handles headless `vibe-talk login [codex|claude]` on the host, and supports `-h`/`--help` on every command and subcommand.
+
 ## 0.35.0 — 2026-12-29
 
 - **Failover attribution & partial-quota visibility:** summary and Discuss answers now persist and report the exact provider and model that completed each request (even after failover), the Discuss stamp line shows `Provider (model)`, and both `client-config` and live `summaries_health` events surface partial quota exhaustion (`Using <active> (<exhausted> out of tokens; next reset in <wait>)`) while a fallback serves.
