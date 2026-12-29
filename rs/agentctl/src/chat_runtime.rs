@@ -213,23 +213,24 @@ const RETIRED_ROUTE_SLOTS: u64 = 4_096;
 const RETIREMENT_AUDIT_SLOTS: u64 = 4_096;
 const MAX_RETIREMENT_RECORD_BYTES: usize = 256 * 1_024;
 const MAX_RETIREMENT_CHUNK_BYTES: usize = 256 * 1_024;
-const MAX_COMMIT_RECEIPT_BYTES: usize = 64 * 1_024;
-const MAX_GAP_DIAGNOSTIC_BYTES: usize = 64 * 1_024;
+const MAX_COMMIT_RECEIPT_BYTES: usize = 2 * 1_024 * 1_024;
+const MAX_GAP_DIAGNOSTIC_BYTES: usize = 2 * 1_024 * 1_024;
 const MAX_GAP_RETRY_EVIDENCE_BYTES: usize = 64 * 1_024;
-const MAX_GAP_RETRY_BYTES: usize = 512 * 1_024;
+const MAX_GAP_RETRY_BYTES: usize = 2 * 1_024 * 1_024;
 const MAX_GAP_RETRIES: usize = 64;
 /// A gap this old is an outage's, not a live provider's stumble: the bridge may approve its
 /// own retry then (see `BridgeState::auto_resolve_outage_gap`).
 pub(crate) const OUTAGE_GAP_AUTO_RESOLVE_AFTER_MILLIS: u64 = 10 * 60 * 1_000;
 // A provider offered different content at the current inclusive cursor: see `BoundaryMismatch`.
 const BOUNDARY_MISMATCH_FILE: &str = "boundary-mismatch.json";
-const MAX_BOUNDARY_MISMATCH_BYTES: usize = 16 * 1_024;
+const MAX_BOUNDARY_MISMATCH_BYTES: usize = 2 * 1_024 * 1_024;
 // Operator acceptances of a checkpoint-only replacement boundary: see
 // `BoundaryAcceptanceRecord`.
 const BOUNDARY_ACCEPTANCE_DIRECTORY: &str = "boundary-acceptances";
-const MAX_BOUNDARY_ACCEPTANCE_BYTES: usize = 512 * 1_024;
+const MAX_BOUNDARY_ACCEPTANCE_BYTES: usize = 2 * 1_024 * 1_024;
 const MAX_BOUNDARY_ACCEPTANCES: usize = 64;
-const MAX_ADMISSION_INTENT_BYTES: usize = 1_024 * 1_024;
+const MAX_ADMISSION_INTENT_BYTES: usize = 4 * 1_024 * 1_024;
+const MAX_CHECKPOINT_BYTES: usize = 2 * 1_024 * 1_024;
 /// Stable read-only JSON schema emitted by `agentctl chat inspect`.
 pub const REQUEST_INSPECTION_SCHEMA: &str = "agentctl-chat-request-inspection/v1";
 // The schema of `delivery-alarm.json`, the list of stalled requests that `chat run` keeps in the
@@ -1560,7 +1561,7 @@ impl AdmissionIntent {
             || self.delivery_id.is_empty()
             || self.delivery_id.len() > chat_subscription::MAX_TOKEN_BYTES
             || self.target_cursor.is_empty()
-            || self.target_cursor.len() > chat_subscription::MAX_TOKEN_BYTES
+            || self.target_cursor.len() > chat_subscription::MAX_CURSOR_BYTES
             || self.event_count == 0
             || usize::try_from(self.event_count).unwrap_or(usize::MAX)
                 > chat_subscription::MAX_BATCH_EVENTS
@@ -1686,7 +1687,7 @@ impl CommitReceipt {
             || self.delivery_id.is_empty()
             || self.delivery_id.len() > chat_subscription::MAX_TOKEN_BYTES
             || self.cursor.is_empty()
-            || self.cursor.len() > chat_subscription::MAX_TOKEN_BYTES
+            || self.cursor.len() > chat_subscription::MAX_CURSOR_BYTES
             || self.event_count == 0
             || !valid_key(&self.batch_fingerprint)
             || usize::try_from(self.event_count).unwrap_or(usize::MAX)
@@ -1742,7 +1743,7 @@ impl GapDiagnostic {
             || self.delivery_id.is_empty()
             || self.delivery_id.len() > chat_subscription::MAX_TOKEN_BYTES
             || self.proposed_cursor.is_empty()
-            || self.proposed_cursor.len() > chat_subscription::MAX_TOKEN_BYTES
+            || self.proposed_cursor.len() > chat_subscription::MAX_CURSOR_BYTES
             || self.reasons.is_empty()
             || self.reasons.len() > chat_subscription::MAX_BATCH_EVENTS
             || self.reasons.iter().any(|reason| {
@@ -19427,7 +19428,8 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     }
 
     fn read_checkpoint(&self) -> Result<Checkpoint> {
-        let checkpoint: Checkpoint = read_document(&self.root.join("checkpoint.json"), 1 << 20)?;
+        let checkpoint: Checkpoint =
+            read_document(&self.root.join("checkpoint.json"), MAX_CHECKPOINT_BYTES)?;
         validate_checkpoint(&checkpoint)?;
         Ok(checkpoint)
     }

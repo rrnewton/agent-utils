@@ -212,6 +212,9 @@ pub struct DiscordChannel {
     pub last_message_id: Option<Snowflake>,
     /// Whether a thread is archived (`thread_metadata.archived`).
     pub archived: bool,
+    /// Thread inactivity duration in minutes (`thread_metadata.auto_archive_duration`), when
+    /// reported by Discord (e.g. 60, 1440, 4320, 10080).
+    pub auto_archive_duration_minutes: Option<u64>,
 }
 
 impl DiscordChannel {
@@ -250,6 +253,10 @@ pub fn parse_channel(value: &Value) -> Result<DiscordChannel, String> {
             .and_then(|metadata| metadata.get("archived"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        auto_archive_duration_minutes: value
+            .get("thread_metadata")
+            .and_then(|metadata| metadata.get("auto_archive_duration"))
+            .and_then(Value::as_u64),
     })
 }
 
@@ -1079,12 +1086,24 @@ impl FakeRest {
                     .get(&channel)
                     .and_then(|messages| messages.iter().map(|message| message.id).max()),
                 archived: false,
+                auto_archive_duration_minutes: None,
             },
         );
     }
 
     /// Open a native public thread `thread` in `parent`, in the parent's guild.
     pub fn add_thread(&mut self, thread: Snowflake, parent: Snowflake) {
+        self.add_thread_with_auto_archive(thread, parent, None);
+    }
+
+    /// Open a native public thread `thread` in `parent` with an optional
+    /// `auto_archive_duration` in minutes (as Discord reports in `thread_metadata`).
+    pub fn add_thread_with_auto_archive(
+        &mut self,
+        thread: Snowflake,
+        parent: Snowflake,
+        auto_archive_duration_minutes: Option<u64>,
+    ) {
         let guild_id = self
             .channel_info
             .get(&parent)
@@ -1102,6 +1121,7 @@ impl FakeRest {
                     .get(&thread)
                     .and_then(|messages| messages.iter().map(|message| message.id).max()),
                 archived: false,
+                auto_archive_duration_minutes,
             },
         );
     }

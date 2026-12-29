@@ -8,6 +8,7 @@ Older changes are in the git history. If your team went down, start with the
 ## Week of 2026-12-27 (Dec 27 - Jan 2)
 
 **agentctl**
+- agentctl 0.57.2: raise `ProviderCursor` limit to 256 KiB (with matching plugin frame and durable record bounds), prune idle Discord threads beyond `auto_archive_duration` from the cursor while still delivering later messages, and alarm the coordinator + mark `chat health` degraded when a subscription fails before receiving any item (#732).
 - agentctl 0.57.1: recognize running Antigravity CLI (`agy`) turns for `send --urgent` and deliver verified mid-turn follow-ups into `agy`'s framed composer while blocking live modals and preserving solid drafts (#719).
 - agentctl 0.57.0: a `write_sandbox` profile means a confined view or a refusal, because a project configured for cgroup coerces Muse to userns in either mode, refuses a form with no view by name and won't move an Eden lane out of cgroup, and keeps a spelled cgroup as the named exception; the strict-disk checker reads the configured isolation with the same table, so a limits-only lane doesn't count as boxed (#3490 writable-set-confinement).
 - agentctl 0.55.1: an event sink's count lock is free the moment its holder is done, also while another thread starts a program.

@@ -6695,11 +6695,11 @@ where
             "without a saved cursor"
         }
     ));
-    if let Err(error) = state.note_subscription_up() {
-        log(format_args!(
-            "agentctl: chat provider: the provider health record could not be saved: {error}"
-        ));
-    }
+    // Do NOT clear subscription failure merely because subscribe() returned (#732): a plugin
+    // whose first poll fails (e.g. cursor over limit) would otherwise reset failures to 0 on
+    // every reconnect and never reach PROVIDER_DOWN_AFTER_FAILURES. Wait for the first
+    // delivered item (Batch or Heartbeat) before calling note_subscription_up().
+    let mut subscription_proved_up = false;
     // When `provider-alive` was last touched; see `BridgeState::note_provider_alive`.
     let mut alive_noted: Option<Instant> = None;
     loop {
@@ -6783,12 +6783,20 @@ where
             }
         };
         // Only an item the stream delivered counts: a subscription that opens and fails again
-        // proves nothing about the stream.
-        if !matches!(consumed, chat_runtime::ConsumedItem::End)
-            && alive_noted.is_none_or(|at| at.elapsed() >= PROVIDER_ALIVE_INTERVAL)
-        {
-            state.note_provider_alive();
-            alive_noted = Some(Instant::now());
+        // proves nothing about the stream (#732).
+        if !matches!(consumed, chat_runtime::ConsumedItem::End) {
+            if !subscription_proved_up {
+                subscription_proved_up = true;
+                if let Err(error) = state.note_subscription_up() {
+                    log(format_args!(
+                        "agentctl: chat provider: the provider health record could not be saved: {error}"
+                    ));
+                }
+            }
+            if alive_noted.is_none_or(|at| at.elapsed() >= PROVIDER_ALIVE_INTERVAL) {
+                state.note_provider_alive();
+                alive_noted = Some(Instant::now());
+            }
         }
         match consumed {
             chat_runtime::ConsumedItem::Heartbeat => {}
@@ -10726,6 +10734,9 @@ struct DeliveryWatch {
     lookup_failing: bool,
     // The request records as the last scan read them, for the owner alarm.
     entries: Vec<chat_runtime::DeliveryEntry>,
+    // `first_failed_at_millis` of the `subscription_down` episode already sent as an alarm to
+    // the coordinator, so each outage alarms once and clears on recovery (#732).
+    subscription_alarm_sent_for: Option<u64>,
     // Every line logged, so a test can read them.
     #[cfg(test)]
     said: Vec<String>,
@@ -10747,6 +10758,7 @@ impl DeliveryWatch {
             unrouted: BTreeSet::new(),
             failing: false,
             lookup_failing: false,
+            subscription_alarm_sent_for: None,
             #[cfg(test)]
             said: Vec::new(),
         }
@@ -10992,6 +11004,7 @@ impl DeliveryWatch {
         let credentials = crate::credentials::problems(&files, now_millis);
         let refusals =
             chat_runtime::allowed_sender_refusal_alarm(state.allowed_sender_refusals(now_millis));
+        let subscription_down = provider.subscription_down.clone();
         let alarm = (
             alarm,
             lost,
@@ -11018,6 +11031,42 @@ impl DeliveryWatch {
                         format!("delivery-alarm.json could not be written: {error}")
                     });
                 }
+            }
+        }
+        // Alert the coordinator once per subscription_down episode so inbound chat can never
+        // stop silently (e.g. cursor over limit or repeated reconnect failure, #732).
+        match subscription_down {
+            Some(failure) => {
+                if self.subscription_alarm_sent_for != Some(failure.down_since_millis) {
+                    let message_id =
+                        format!("chat-subscription-down-{}", failure.down_since_millis);
+                    let prompt = format!(
+                        "[agentctl chat alarm] Inbound chat subscription is down ({} consecutive failures; class={}): {}. Check `agentctl chat health --bridge-state {}`.",
+                        failure.failures,
+                        failure.last_error_class,
+                        failure.last_error,
+                        state.state_root().display()
+                    );
+                    match delivery.submit(
+                        &state.config().agent_name,
+                        &prompt,
+                        &message_id,
+                        DrainOptions::of_kind(SendKind::BridgeNotice),
+                    ) {
+                        Ok(()) => {
+                            self.subscription_alarm_sent_for = Some(failure.down_since_millis);
+                        }
+                        Err(error) => {
+                            self.say(format_args!(
+                                "agentctl: could not alarm coordinator {} about subscription_down: {error}",
+                                state.config().agent_name
+                            ));
+                        }
+                    }
+                }
+            }
+            None => {
+                self.subscription_alarm_sent_for = None;
             }
         }
         (typed, problem)
@@ -13183,7 +13232,10 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
         let output_wake: SharedWake = Arc::new(Mutex::new(None));
         let overflowed = AtomicBool::new(false);
         let (notices, _receiver) = mpsc::sync_channel(PROVIDER_NOTICE_CAPACITY);
-        let ended = run_provider_generation(
+        // Subscribing and ending with zero items must NOT clear subscription_down (#732),
+        // because a backend whose first poll fails (e.g. cursor over limit) would otherwise
+        // reset consecutive failures on every reconnect.
+        let ended_empty = run_provider_generation(
             &state,
             &stop,
             &cancellation,
@@ -13194,11 +13246,30 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             || Ok((EndingBackend, unused_cancellation())),
             &|_| {},
         );
+        let after_empty = state.provider_down().expect("provider down after empty");
+        assert!(matches!(ended_empty, Ok(())), "{ended_empty:?}");
+        assert!(before.subscription_down.is_some());
+        assert!(
+            after_empty.subscription_down.is_some(),
+            "subscribing without delivering any item must keep subscription_down"
+        );
+
+        // Once a generation delivers an item (heartbeat or batch), subscription_down clears.
+        let ended = run_provider_generation(
+            &state,
+            &stop,
+            &cancellation,
+            &notices,
+            &output_wake,
+            &overflowed,
+            timeouts,
+            || Ok((HeartbeatThenEndingBackend, unused_cancellation())),
+            &|_| {},
+        );
         let after = state.provider_down().expect("provider down");
         let status = state.status().expect("status");
         fs::remove_dir_all(root).expect("cleanup");
         assert!(matches!(ended, Ok(())), "{ended:?}");
-        assert!(before.subscription_down.is_some());
         assert_eq!(after, chat_runtime::ProviderDown::default());
         assert!(status["provider_health"]["subscription"].is_null());
     }
@@ -13231,6 +13302,66 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
         fs::remove_dir_all(root).expect("cleanup");
         assert_eq!(down["subscription_down"]["failures"], 2);
         assert!(recovered.get("subscription_down").is_none());
+    }
+
+    #[test]
+    fn cursor_over_limit_marks_subscription_down_and_alarms_coordinator_once() {
+        let (state, _key, root) = state_with_request();
+        let cursor_err =
+            "subscription backend failed: discord: batch_invalid: provider cursor must contain 1-262144 UTF-8 bytes; found 300000";
+        state
+            .note_subscription_down(cursor_err)
+            .expect("first failure");
+        state
+            .note_subscription_down(cursor_err)
+            .expect("second failure");
+        let delivery = RecordingDelivery::default();
+        let mut watch = DeliveryWatch::new(DeliveryTiming::default());
+        let mut routes = RouteCache::new(Vec::new());
+        watch.scan(&state, &delivery, &mut routes);
+        watch.scan(&state, &delivery, &mut routes);
+        let alarm: Value = serde_json::from_slice(
+            &fs::read(root.join("delivery-alarm.json")).expect("delivery alarm"),
+        )
+        .expect("alarm JSON");
+        assert_eq!(alarm["subscription_down"]["failures"], 2);
+        assert!(
+            alarm["subscription_down"]["last_error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("provider cursor must contain"),
+            "delivery alarm must preserve cursor-limit cause: {alarm}"
+        );
+        let prompts = delivery.prompts.lock().expect("prompts").clone();
+        let alarms: Vec<_> = prompts
+            .iter()
+            .filter(|prompt| prompt.contains("[agentctl chat alarm]"))
+            .collect();
+        assert_eq!(
+            alarms.len(),
+            1,
+            "coordinator must be alarmed exactly once per subscription_down episode: {prompts:?}"
+        );
+        assert!(
+            alarms[0].contains("Inbound chat subscription is down")
+                && alarms[0].contains("provider cursor must contain"),
+            "coordinator alarm must name the cause: {:?}",
+            alarms[0]
+        );
+        let alarm_ids: Vec<_> = delivery
+            .states
+            .lock()
+            .expect("states")
+            .keys()
+            .filter(|id| id.starts_with("chat-subscription-down-"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            alarm_ids.len(),
+            1,
+            "alarm must use one stable episode message ID: {alarm_ids:?}"
+        );
+        fs::remove_dir_all(root).expect("cleanup");
     }
 
     #[test]
@@ -16733,6 +16864,57 @@ arrive after it; chat provider worker panicked"
             _delivery_id: &DeliveryId,
         ) -> std::result::Result<(), BackendFailure> {
             Ok(())
+        }
+    }
+
+    /// A backend that delivers one heartbeat and then ends cleanly.
+    struct HeartbeatThenEndingBackend;
+
+    struct HeartbeatThenEndingDriver {
+        sent_heartbeat: bool,
+    }
+
+    impl ChatSubscriptionDriver for HeartbeatThenEndingDriver {
+        fn cancellation(&self) -> Arc<dyn ChatSubscriptionCancellation> {
+            Arc::new(unused_cancellation())
+        }
+
+        fn next_item(&mut self) -> std::result::Result<Option<SubscriptionItem>, BackendFailure> {
+            if !self.sent_heartbeat {
+                self.sent_heartbeat = true;
+                return Ok(Some(SubscriptionItem::Heartbeat(
+                    chat_subscription::Heartbeat::new(
+                        chat_subscription::EventSequence::new(1).expect("sequence 1"),
+                    ),
+                )));
+            }
+            Ok(None)
+        }
+
+        fn acknowledge(
+            &mut self,
+            _delivery_id: &DeliveryId,
+        ) -> std::result::Result<(), BackendFailure> {
+            Ok(())
+        }
+    }
+
+    impl ChatSubscriptionBackend for HeartbeatThenEndingBackend {
+        fn cancellation(&self) -> Arc<dyn ChatSubscriptionCancellation> {
+            Arc::new(unused_cancellation())
+        }
+
+        fn capabilities(&self) -> BackendCapabilities {
+            EndingBackend.capabilities()
+        }
+
+        fn subscribe(
+            &mut self,
+            _request: &SubscribeRequest,
+        ) -> std::result::Result<Box<dyn ChatSubscriptionDriver>, BackendFailure> {
+            Ok(Box::new(HeartbeatThenEndingDriver {
+                sent_heartbeat: false,
+            }))
         }
     }
 

@@ -2223,3 +2223,184 @@ fn a_listen_channels_native_thread_needs_no_mention_and_fresh_history_is_not_rep
     assert_eq!(thread, format!("{LISTEN}/threads/200"));
     subscription.close().expect("close");
 }
+
+#[test]
+fn active_thread_cursors_scale_to_200_1000_and_5000_threads() {
+    // Issue #732: 200 active threads used to exceed MAX_TOKEN_BYTES (8,192 B) and silently
+    // wedge inbound chat. Verify 200, 1,000, and 5,000 active threads encode cleanly inside
+    // ProviderCursor (MAX_CURSOR_BYTES = 256 KiB), deliver messages, and resume cleanly.
+    for count in [200_u64, 1_000, 5_000] {
+        let shared = Shared::default();
+        let base_thread = 1_580_000_000_000_000_000_u64;
+        shared.with(|fake| {
+            fake.add_channel(
+                Snowflake::from_u64(CHANNEL),
+                Some(Snowflake::from_u64(GUILD)),
+            );
+            fake.push(message(
+                base_thread - 10,
+                OWNER,
+                false,
+                "channel baseline",
+                None,
+            ));
+            for i in 0..count {
+                let tid = base_thread + i * 2;
+                let mid = tid + 1;
+                fake.add_thread(Snowflake::from_u64(tid), Snowflake::from_u64(CHANNEL));
+                fake.push(thread_message(mid, tid, OWNER, false, "thread seed"));
+            }
+        });
+        let mut backend = make_backend(&shared);
+        let mut subscription = ChatSubscription::open(&mut backend, &request(None)).expect("open");
+        let (event, baseline_cursor) = take(&mut subscription);
+        assert_eq!(event, CommittableEvent::Checkpoint);
+        // Push one addressed message in the channel so the full thread cursor is emitted.
+        let post_id = base_thread + count * 2 + 100;
+        shared.with(|fake| {
+            fake.push(message(
+                post_id,
+                OWNER,
+                false,
+                &format!("<@{OURS}> ping with {count} threads"),
+                None,
+            ));
+        });
+        let (event, cursor) = take(&mut subscription);
+        assert_eq!(created(&event).1, format!("ping with {count} threads"));
+        assert!(
+            cursor.len() <= chat_subscription::MAX_CURSOR_BYTES,
+            "cursor for {count} threads must fit MAX_CURSOR_BYTES: {} bytes",
+            cursor.len()
+        );
+        if count >= 1_000 {
+            assert!(
+                cursor.len() > chat_subscription::MAX_TOKEN_BYTES,
+                "cursor for {count} threads ({} B) should exceed legacy 8 KiB token bound",
+                cursor.len()
+            );
+        }
+        assert!(baseline_cursor.starts_with("discord.v1;"));
+        subscription.close().expect("close");
+
+        // Restart from the committed large cursor and verify a follow-up still arrives.
+        let mut backend2 = make_backend(&shared);
+        let mut resumed =
+            ChatSubscription::open(&mut backend2, &request(Some(&cursor))).expect("resume");
+        let followup_id = post_id + 1;
+        shared.with(|fake| {
+            fake.push(message(
+                followup_id,
+                OWNER,
+                false,
+                &format!("<@{OURS}> resumed with {count} threads"),
+                None,
+            ));
+        });
+        let (event, cursor2) = take(&mut resumed);
+        assert_eq!(created(&event).1, format!("resumed with {count} threads"));
+        assert!(cursor2.contains(&format!("{CHANNEL}={followup_id}")));
+        resumed.close().expect("close resumed");
+    }
+}
+
+#[test]
+fn idle_threads_beyond_auto_archive_are_pruned_and_later_messages_still_arrive() {
+    // Issue #732: threads idle beyond their auto_archive_duration are omitted from the durable
+    // cursor (including when restarting with an old cursor that still held them), while a new
+    // message arriving in such a thread later is still delivered without replaying old history.
+    let now_ms: u64 = 1_767_000_000_000;
+    let hour_ms: u64 = 60 * 60 * 1_000;
+    let sf =
+        |ts_ms: u64, inc: u64| Snowflake::from_u64(Snowflake::from_timestamp_ms(ts_ms).get() | inc);
+
+    let channel_base = sf(now_ms - 2 * hour_ms, 1);
+    let idle_thread = sf(now_ms - 72 * hour_ms, 10);
+    let idle_old_msg = sf(now_ms - 48 * hour_ms, 11);
+    let fresh_thread = sf(now_ms - 2 * hour_ms, 20);
+    let fresh_msg = sf(now_ms - hour_ms, 21);
+
+    let shared = Shared::default();
+    shared.with(|fake| {
+        fake.add_channel(
+            Snowflake::from_u64(CHANNEL),
+            Some(Snowflake::from_u64(GUILD)),
+        );
+        fake.push(message(
+            channel_base.get(),
+            OWNER,
+            false,
+            "channel base",
+            None,
+        ));
+        // 24h auto-archive (1440 min): idle_thread last active 48h ago -> beyond auto-archive.
+        fake.add_thread_with_auto_archive(idle_thread, Snowflake::from_u64(CHANNEL), Some(1_440));
+        fake.push(thread_message(
+            idle_old_msg.get(),
+            idle_thread.get(),
+            OWNER,
+            false,
+            &format!("<@{OURS}> ancient message"),
+        ));
+        // 24h auto-archive: fresh_thread last active 1h ago -> stays in cursor.
+        fake.add_thread_with_auto_archive(fresh_thread, Snowflake::from_u64(CHANNEL), Some(1_440));
+        fake.push(thread_message(
+            fresh_msg.get(),
+            fresh_thread.get(),
+            OWNER,
+            false,
+            &format!("<@{OURS}> recent thread message"),
+        ));
+    });
+
+    // Restart with an old cursor that still carries the stale idle thread entry.
+    let old_cursor = format!(
+        "discord.v1;{CHANNEL}={channel_base},{idle_thread}={idle_old_msg},{fresh_thread}={fresh_msg}"
+    );
+    let mut backend = make_backend(&shared).with_clock(Arc::new(move || now_ms));
+    let mut subscription =
+        ChatSubscription::open(&mut backend, &request(Some(&old_cursor))).expect("resume old");
+
+    // Trigger a poll by posting a channel message; the emitted cursor must drop idle_thread
+    // while keeping CHANNEL and fresh_thread.
+    let ch_post = sf(now_ms - 5 * 60 * 1_000, 30);
+    shared.with(|fake| {
+        fake.push(message(
+            ch_post.get(),
+            OWNER,
+            false,
+            &format!("<@{OURS}> after restart"),
+            None,
+        ));
+    });
+    let (event, pruned_cursor) = take(&mut subscription);
+    assert_eq!(created(&event).1, "after restart");
+    assert!(
+        !pruned_cursor.contains(&format!("{idle_thread}=")),
+        "idle thread beyond auto-archive must be pruned from cursor: {pruned_cursor}"
+    );
+    assert!(
+        pruned_cursor.contains(&format!("{fresh_thread}=")),
+        "fresh thread within auto-archive must stay in cursor: {pruned_cursor}"
+    );
+
+    // Later, a new message arrives in the previously pruned idle_thread: it MUST be delivered
+    // (without replaying idle_old_msg) and re-enter the cursor.
+    let later_msg = sf(now_ms, 40);
+    shared.with(|fake| {
+        fake.push(thread_message(
+            later_msg.get(),
+            idle_thread.get(),
+            OWNER,
+            false,
+            &format!("<@{OURS}> woke up idle thread"),
+        ));
+    });
+    let (event, woken_cursor) = take(&mut subscription);
+    assert_eq!(created(&event).1, "woke up idle thread");
+    assert!(
+        woken_cursor.contains(&format!("{idle_thread}={later_msg}")),
+        "woken thread must re-enter cursor at its new message: {woken_cursor}"
+    );
+    subscription.close().expect("close");
+}
