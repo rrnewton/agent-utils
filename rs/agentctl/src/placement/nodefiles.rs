@@ -112,6 +112,12 @@ pub(crate) struct Manifest {
 pub(crate) struct Credential {
     /// The incarnation it is scoped to.
     pub(crate) incarnation: String,
+    /// The assignment it is bound to.
+    pub(crate) assignment_id: String,
+    /// The slot root it collects under.
+    pub(crate) slot_root: String,
+    /// The object prefix it may land under.
+    pub(crate) object_prefix: String,
     /// When it stops working, in the node clock.
     pub(crate) expires: Secs,
 }

@@ -812,10 +812,26 @@ fn bundle_sha(ctx: &TickCtx<'_>, declaration: &Declaration) -> Option<String> {
 /// The node credential the channel runs the reaper's calls under: from its own file, scoped to
 /// the incarnation of the declaration. A credential that cannot be read is an expired one.
 fn node_auth(ctx: &TickCtx<'_>, declaration: &Declaration) -> Auth {
+    match load::<Credential>(ctx.store, NODE_CREDENTIAL) {
+        Some(credential) => auth_from(&credential),
+        None => Auth {
+            expires: i64::MIN,
+            incarnation: declaration.incarnation.clone(),
+            assignment_id: declaration.assignment_id.clone(),
+            slot_root: declaration.incarnation_root.clone(),
+            object_prefix: String::new(),
+        },
+    }
+}
+
+/// The identity a node credential file stands for.
+pub(crate) fn auth_from(credential: &Credential) -> Auth {
     Auth {
-        expires: load::<Credential>(ctx.store, NODE_CREDENTIAL)
-            .map_or(i64::MIN, |credential| credential.expires),
-        incarnation: declaration.incarnation.clone(),
+        expires: credential.expires,
+        incarnation: credential.incarnation.clone(),
+        assignment_id: credential.assignment_id.clone(),
+        slot_root: credential.slot_root.clone(),
+        object_prefix: credential.object_prefix.clone(),
     }
 }
 

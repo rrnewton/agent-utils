@@ -670,13 +670,13 @@ fn an_mb_error_without_a_receipt_maps_as_the_taxonomy_says() {
     // Anything else (an expired credential here): the same name, the first line of its text.
     let (_, attempt) = run(&|lab| {
         let mut store = lab.p.backend.store();
+        let held: super::super::nodefiles::Credential =
+            super::super::nodefiles::load(&store, super::super::nodefiles::NODE_CREDENTIAL)
+                .expect("the node credential");
         super::super::nodefiles::save(
             &mut store,
             super::super::nodefiles::NODE_CREDENTIAL,
-            &super::super::nodefiles::Credential {
-                incarnation: INC.to_owned(),
-                expires: 0,
-            },
+            &super::super::nodefiles::Credential { expires: 0, ..held },
         )
         .unwrap();
     });
@@ -1096,6 +1096,39 @@ fn expires_at_is_pinned_for_the_incarnation_and_a_recomputed_one_turns_spent_int
 }
 
 #[test]
+fn the_node_credential_is_minted_bound_and_every_reaper_call_runs_under_it() {
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    lab.lane_works();
+    let store = lab.p.backend.store();
+    let credential: super::super::nodefiles::Credential =
+        super::super::nodefiles::load(&store, super::super::nodefiles::NODE_CREDENTIAL)
+            .expect("the node credential");
+    let declaration: Declaration =
+        super::super::nodefiles::load(&store, super::super::nodefiles::DECLARATION)
+            .expect("the declaration");
+    assert_eq!(credential.incarnation, INC);
+    assert_eq!(credential.assignment_id, declaration.assignment_id);
+    assert_eq!(credential.slot_root, declaration.incarnation_root);
+    assert_eq!(
+        credential.object_prefix,
+        super::super::channel::object_prefix_of(&lab.p.backend.channel_config().cold_home)
+    );
+    to_teardown(&mut lab);
+    lab.advance(lab.policy().poll_interval);
+    let requests = &lab.p.backend.channel.requests;
+    assert!(!requests.is_empty());
+    let bound = super::super::export::auth_from(&credential);
+    assert!(
+        requests.iter().all(|(_, auth)| *auth == bound),
+        "the reaper presents the minted credential and no other"
+    );
+    assert!(requests
+        .iter()
+        .all(|(request, _)| request.slot_root == credential.slot_root));
+}
+
+#[test]
 fn retry_is_a_fresh_window_that_carries_its_own_rescue() {
     let mut lab = Lab::new();
     let policy = lab.policy();
@@ -1491,14 +1524,31 @@ fn losing_the_channel_store_loses_its_operations_with_it() {
     to_teardown(&mut lab);
     lab.advance(lab.policy().poll_interval);
     let op = operation_id(INC, 1);
+    let auth = super::super::export::auth_from(
+        &super::super::nodefiles::load::<super::super::nodefiles::Credential>(
+            &lab.p.backend.store(),
+            super::super::nodefiles::NODE_CREDENTIAL,
+        )
+        .expect("the node credential"),
+    );
     assert_eq!(
-        lab.p.backend.channel.export_status(&op).status,
+        lab.p
+            .backend
+            .channel
+            .export_status(&auth, &op)
+            .unwrap()
+            .status,
         ReceiptStatus::Exported
     );
     lab.p.backend.channel.lose_store();
     assert!(!lab.p.backend.channel.framed(&op));
     assert_eq!(
-        lab.p.backend.channel.export_status(&op).status,
+        lab.p
+            .backend
+            .channel
+            .export_status(&auth, &op)
+            .unwrap()
+            .status,
         ReceiptStatus::Refused,
         "an id the store never saw reads refused with nothing held"
     );

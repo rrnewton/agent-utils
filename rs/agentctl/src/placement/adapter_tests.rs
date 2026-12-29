@@ -324,10 +324,7 @@ fn the_two_credentials_are_separate_files_delivered_at_write_contract_and_outsid
     super::super::nodefiles::save(
         &mut store,
         NODE_CREDENTIAL,
-        &Credential {
-            incarnation: INC.to_owned(),
-            expires: 1,
-        },
+        &Credential { expires: 1, ..node },
     )
     .unwrap();
     assert_eq!(
@@ -367,10 +364,7 @@ fn both_credentials_outlive_the_horizon_and_the_fake_enforces_their_expiry() {
     super::super::nodefiles::save(
         &mut store,
         NODE_CREDENTIAL,
-        &Credential {
-            incarnation: INC.to_owned(),
-            expires: 0,
-        },
+        &Credential { expires: 0, ..node },
     )
     .unwrap();
     lab.p.backend.channel.refuse_all = None;

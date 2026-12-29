@@ -108,8 +108,19 @@ fn fresh_rig(config: ChannelConfig) -> Rig {
         auth: Auth {
             expires: 1_000_000,
             incarnation: "inc".to_owned(),
+            assignment_id: "a1".to_owned(),
+            slot_root: ROOT.to_owned(),
+            object_prefix: object_prefix_of(&config.cold_home),
         },
         clock,
+    }
+}
+
+/// The same credential, bound to another assignment: the door's own tests that name one.
+fn bound_to(auth: &Auth, assignment: &str) -> Auth {
+    Auth {
+        assignment_id: assignment.to_owned(),
+        ..auth.clone()
     }
 }
 
@@ -272,14 +283,21 @@ fn the_spent_fingerprint_ignores_t0_at_and_deadline_and_covers_commit_owner_expi
     for (what, change) in changed {
         let mut other = request(&rig, 1);
         change(&mut other);
-        let outcome = rig.channel.export(&rig.auth, "a1", &other);
+        // The credential follows the root the request names, which the door checks first.
+        let auth = Auth {
+            slot_root: other.slot_root.clone(),
+            ..rig.auth.clone()
+        };
+        let outcome = rig.channel.export(&auth, "a1", &other);
         assert!(
             matches!(outcome, Err(ChannelError::SpentOperation(_))),
             "{what}: {outcome:?}"
         );
     }
     // The same id under another assignment is a different fingerprint.
-    let other_assignment = rig.channel.export(&rig.auth, "a2", &request(&rig, 1));
+    let other_assignment = rig
+        .channel
+        .export(&bound_to(&rig.auth, "a2"), "a2", &request(&rig, 1));
     assert!(matches!(
         other_assignment,
         Err(ChannelError::SpentOperation(_))
@@ -455,8 +473,92 @@ fn an_export_with_neither_a_bundle_nor_a_proof_is_refused_rescue_missing_and_a_m
 
     let mut elsewhere = request(&rig, 2);
     elsewhere.slot_root = "/nowhere".to_owned();
-    let answer = rig.channel.export(&rig.auth, "a1", &elsewhere).unwrap();
+    let auth = Auth {
+        slot_root: "/nowhere".to_owned(),
+        ..rig.auth.clone()
+    };
+    let answer = rig.channel.export(&auth, "a1", &elsewhere).unwrap();
     assert_eq!(names(&answer), ["slot-root-missing"]);
+}
+
+#[test]
+fn a_credential_is_bound_to_its_assignment_slot_root_and_object_prefix() {
+    let mut rig = fresh_rig(manifold(true));
+    rig.channel.create_assignment("a2", declared()).unwrap();
+    rig.channel
+        .export(&rig.auth, "a1", &request(&rig, 1))
+        .unwrap();
+    let out_of_scope = || ChannelError::Other("credential-out-of-scope".to_owned());
+    // Another assignment of the same store, with the incarnation's own operation id.
+    assert_eq!(
+        rig.channel.export(&rig.auth, "a2", &request(&rig, 2)),
+        Err(out_of_scope())
+    );
+    assert!(!rig.channel.framed("export:inc:2"), "nothing was framed");
+    // Another root, which exists as far as the door can tell.
+    let mut elsewhere = request(&rig, 3);
+    elsewhere.slot_root = "/another/root".to_owned();
+    assert_eq!(
+        rig.channel.export(&rig.auth, "a1", &elsewhere),
+        Err(out_of_scope())
+    );
+    assert!(!rig.channel.framed("export:inc:3"));
+    // A listing and a status read are reads the credential makes.
+    assert!(matches!(
+        rig.channel.export_operations(&rig.auth, "a2", "export:inc:"),
+        Err(ChannelError::Other(text)) if text == "credential-out-of-scope"
+    ));
+    let neighbour = Auth {
+        incarnation: "inc2".to_owned(),
+        ..rig.auth.clone()
+    };
+    let mut theirs = request(&rig, 1);
+    theirs.op = "export:inc2:1".to_owned();
+    rig.channel.export(&neighbour, "a1", &theirs).unwrap();
+    let mut under_a2 = request(&rig, 7);
+    under_a2.op = "export:inc:7".to_owned();
+    rig.channel
+        .export(&bound_to(&rig.auth, "a2"), "a2", &under_a2)
+        .unwrap();
+    assert_eq!(
+        rig.channel
+            .export_status(&rig.auth, "export:inc:1")
+            .unwrap()
+            .status,
+        ReceiptStatus::Exported
+    );
+    assert_eq!(
+        rig.channel.export_status(&rig.auth, "export:inc2:1"),
+        Err(out_of_scope()),
+        "another incarnation's operation"
+    );
+    assert_eq!(
+        rig.channel.export_status(&rig.auth, "export:inc:7"),
+        Err(out_of_scope()),
+        "an operation framed under another assignment"
+    );
+    let expired = Auth {
+        expires: rig.clock.now(),
+        ..rig.auth.clone()
+    };
+    assert_eq!(
+        rig.channel.export_status(&expired, "export:inc:1"),
+        Err(ChannelError::Other("credential-expired".to_owned()))
+    );
+    // A credential minted for another object prefix lands nothing under this one.
+    let mut moved = fresh_rig(manifold(true));
+    moved.auth.object_prefix = "other-bkt/cold/".to_owned();
+    let answer = moved
+        .channel
+        .export(&moved.auth, "a1", &request(&moved, 1))
+        .unwrap();
+    assert_eq!(answer.status, ReceiptStatus::Refused);
+    assert!(answer
+        .refused
+        .iter()
+        .any(|entry| entry.name == "credential-out-of-scope"));
+    assert!(answer.exported.is_empty());
+    assert_eq!(moved.channel.puts, 0, "nothing was landed");
 }
 
 #[test]
@@ -539,7 +641,10 @@ fn the_destination_is_decided_by_kind_and_the_cold_home() {
     rig_c.files.put("outputs/note.md", "sha-note", 5);
     let mut note = request(&rig_c, 1);
     note.rescue = RescueRequirement::NotRequired;
-    let answer = rig_c.channel.export(&rig_c.auth, "text", &note).unwrap();
+    let answer = rig_c
+        .channel
+        .export(&bound_to(&rig_c.auth, "text"), "text", &note)
+        .unwrap();
     assert_eq!(answer.exported[0].destination.store, "tree");
     assert!(!answer.exported[0].destination.off_node());
 }
@@ -658,7 +763,7 @@ fn the_listing_is_one_snapshot_in_journal_order_filtered_by_prefix() {
     assert_eq!(listing.op_prefix, "export:inc:");
     assert!(matches!(
         rig.channel
-            .export_operations(&rig.auth, "nope", "export:inc:"),
+            .export_operations(&bound_to(&rig.auth, "nope"), "nope", "export:inc:"),
         Err(ChannelError::UnknownAssignment(_))
     ));
 }
@@ -670,12 +775,18 @@ fn status_rereads_destinations_and_an_unseen_id_reads_refused_with_nothing_held(
         .channel
         .export(&rig.auth, "a1", &request(&rig, 1))
         .unwrap();
-    let held = rig.channel.export_status("export:inc:1");
+    let held = rig
+        .channel
+        .export_status(&rig.auth, "export:inc:1")
+        .unwrap();
     assert_eq!(held.status, ReceiptStatus::Exported);
     assert!(held.teardown_allowed && held.remaining.is_empty());
     // A prune removes one object: the same operation now reads partial.
     rig.channel.prune(&receipt.exported[0].destination.locator);
-    let after = rig.channel.export_status("export:inc:1");
+    let after = rig
+        .channel
+        .export_status(&rig.auth, "export:inc:1")
+        .unwrap();
     assert_eq!(after.status, ReceiptStatus::Partial);
     assert_eq!(after.exported.len(), 2);
     assert_eq!(
@@ -692,16 +803,26 @@ fn status_rereads_destinations_and_an_unseen_id_reads_refused_with_nothing_held(
         .channel
         .unreadable
         .insert(first.exported[1].destination.locator.clone());
-    let report = flaky.channel.export_status("export:inc:1");
+    let report = flaky
+        .channel
+        .export_status(&flaky.auth, "export:inc:1")
+        .unwrap();
     assert_eq!(report.exported.len(), 2);
     assert_eq!(report.remaining.len(), 1);
     flaky.channel.unreadable.clear();
     assert_eq!(
-        flaky.channel.export_status("export:inc:1").status,
+        flaky
+            .channel
+            .export_status(&flaky.auth, "export:inc:1")
+            .unwrap()
+            .status,
         ReceiptStatus::Exported
     );
 
-    let unseen = rig.channel.export_status("export:inc:99");
+    let unseen = rig
+        .channel
+        .export_status(&rig.auth, "export:inc:99")
+        .unwrap();
     assert_eq!(unseen.status, ReceiptStatus::Refused);
     assert!(
         unseen.exported.is_empty() && unseen.remaining.is_empty() && unseen.assignment_id.is_none()
@@ -715,7 +836,10 @@ fn an_accepted_empty_rescue_counts_in_the_listing_without_a_bundle() {
     let mut proof = request(&rig, 1);
     proof.empty_rescue = Some(clean_proof(&rig));
     rig.channel.export(&rig.auth, "a1", &proof).unwrap();
-    let report = rig.channel.export_status("export:inc:1");
+    let report = rig
+        .channel
+        .export_status(&rig.auth, "export:inc:1")
+        .unwrap();
     assert_eq!(report.status, ReceiptStatus::Exported);
     assert!(report.empty_rescue.is_some() && report.remaining.is_empty());
 }
@@ -733,7 +857,8 @@ fn the_unknown_assignment_text_is_pinned_as_a_template_matched_with_the_assignme
     assert!(!is_unknown_assignment("something else entirely", "lane-7"));
     let mut rig = fresh_rig(manifold(true));
     let Err(ChannelError::UnknownAssignment(message)) =
-        rig.channel.export(&rig.auth, "nope", &request(&rig, 1))
+        rig.channel
+            .export(&bound_to(&rig.auth, "nope"), "nope", &request(&rig, 1))
     else {
         panic!("an unknown assignment is an error, not a receipt");
     };
@@ -751,7 +876,7 @@ fn an_expired_credential_and_an_unauthorized_actor_are_errors_and_frame_nothing(
     let mut rig = fresh_rig(manifold(true));
     let expired = Auth {
         expires: rig.clock.now(),
-        incarnation: "inc".to_owned(),
+        ..rig.auth.clone()
     };
     assert_eq!(
         rig.channel.export(&expired, "a1", &request(&rig, 1)),
@@ -850,7 +975,7 @@ fn a_credential_frames_and_lists_only_its_own_incarnations_operations_and_spends
     ));
     let expired = Auth {
         expires: rig.clock.now(),
-        incarnation: "inc".to_owned(),
+        ..rig.auth.clone()
     };
     assert_eq!(
         rig.channel.export_operations(&expired, "a1", "export:inc:"),

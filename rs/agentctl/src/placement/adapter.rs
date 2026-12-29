@@ -923,8 +923,12 @@ impl<B: Backend> Placement<B> {
         let expires = node_lease
             .not_later_than
             .unwrap_or(node_lease.guaranteed_until + self.policy.doubt_budget);
+        let config = self.backend.channel_config();
         let credential = Credential {
             incarnation: inc.clone(),
+            assignment_id: request.assignment_id.clone(),
+            slot_root: declaration.incarnation_root.clone(),
+            object_prefix: super::channel::object_prefix_of(&config.cold_home),
             expires,
         };
         let harvest_credential = HarvestCredential {
@@ -933,7 +937,6 @@ impl<B: Backend> Placement<B> {
             destination: row.export.journal.destination.clone(),
             prefix: row.export.journal.prefix.clone(),
         };
-        let config = self.backend.channel_config();
         let store = StoreSetup {
             seed: self.policy.store_seed.clone(),
             coordinator_lanes: vec![(request.actor.registry.clone(), request.actor.lane.clone())],

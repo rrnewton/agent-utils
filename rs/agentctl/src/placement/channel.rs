@@ -308,7 +308,9 @@ pub(crate) fn is_unknown_assignment(text: &str, id: &str) -> bool {
     text.starts_with(&format!("{UNKNOWN_BEFORE}{id}{UNKNOWN_AFTER}"))
 }
 
-/// The identity the channel runs under: the node credential, as far as the door cares.
+/// The identity the channel runs under: the node credential, as far as the door cares. It is
+/// minted for one incarnation, one assignment, one slot root and the one object prefix the
+/// channel was configured with, and the door refuses anything outside that set.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Auth {
     /// When the credential stops working, in the node clock.
@@ -316,12 +318,29 @@ pub(crate) struct Auth {
     /// The incarnation it is scoped to: it frames and lists only that incarnation's operations,
     /// and the quotas it spends are that incarnation's own.
     pub(crate) incarnation: String,
+    /// The assignment it is bound to: no other assignment's operations can be framed, listed or
+    /// read with it.
+    pub(crate) assignment_id: String,
+    /// The root it collects under: a request naming another root is refused.
+    pub(crate) slot_root: String,
+    /// Where it may land objects: a destination outside it is refused for that entry. The
+    /// objects themselves are content-addressed under the one configured prefix, shared by
+    /// every incarnation, which is what lets a held object be deduplicated.
+    pub(crate) object_prefix: String,
 }
 
 impl Auth {
     /// The prefix every operation this credential may frame or list starts with.
     fn scope(&self) -> String {
         format!("export:{}:", self.incarnation)
+    }
+}
+
+/// The object prefix a credential is minted for, from the channel's configured cold home.
+pub(crate) fn object_prefix_of(home: &ColdHome) -> String {
+    match home {
+        ColdHome::Local { cold_root } => format!("{cold_root}/"),
+        ColdHome::Manifold { bucket, prefix } => format!("{bucket}/{prefix}/"),
     }
 }
 
@@ -336,8 +355,10 @@ pub(crate) trait OutputsChannel {
         request: &ExportRequest,
         limit: Secs,
     ) -> Result<ExportReceipt, ChannelError>;
-    /// What an operation holds now; an id never seen reads refused with nothing held.
-    fn export_status(&self, op: &str) -> ExportStatusReport;
+    /// What an operation holds now; an id never seen reads refused with nothing held. A read the
+    /// credential makes: an expired one cannot, nor can one read an operation outside its
+    /// incarnation or framed under another assignment.
+    fn export_status(&self, auth: &Auth, op: &str) -> Result<ExportStatusReport, ChannelError>;
     /// Every framed operation of an assignment under a prefix, abandoned after `limit`
     /// monotonic seconds.
     fn export_operations_within(
@@ -818,7 +839,10 @@ impl FakeChannel {
         if self.clock.now() >= auth.expires {
             return Err(ChannelError::Other("credential-expired".to_owned()));
         }
-        if !request.op.starts_with(&auth.scope()) {
+        if !request.op.starts_with(&auth.scope())
+            || assignment_id != auth.assignment_id
+            || request.slot_root != auth.slot_root
+        {
             return Err(ChannelError::Other("credential-out-of-scope".to_owned()));
         }
         let Some((_, lanes)) = &self.seeded else {
@@ -908,8 +932,17 @@ impl OutputsChannel for FakeChannel {
         result
     }
 
-    fn export_status(&self, op: &str) -> ExportStatusReport {
-        match self.ops.iter().find(|(id, _)| id == op) {
+    fn export_status(&self, auth: &Auth, op: &str) -> Result<ExportStatusReport, ChannelError> {
+        if self.clock.now() >= auth.expires {
+            return Err(ChannelError::Other("credential-expired".to_owned()));
+        }
+        if !op.starts_with(&auth.scope()) {
+            return Err(ChannelError::Other("credential-out-of-scope".to_owned()));
+        }
+        Ok(match self.ops.iter().find(|(id, _)| id == op) {
+            Some((_, record)) if record.assignment_id != auth.assignment_id => {
+                return Err(ChannelError::Other("credential-out-of-scope".to_owned()));
+            }
             Some((_, record)) => self.report(record, op),
             None => ExportStatusReport {
                 operation_id: op.to_owned(),
@@ -921,7 +954,7 @@ impl OutputsChannel for FakeChannel {
                 empty_rescue: None,
                 cold_storage: COLD_SENTENCE.to_owned(),
             },
-        }
+        })
     }
 
     fn export_operations_within(
@@ -940,7 +973,7 @@ impl OutputsChannel for FakeChannel {
         if self.clock.now() >= auth.expires {
             return Err(ChannelError::Other("credential-expired".to_owned()));
         }
-        if !op_prefix.starts_with(&auth.scope()) {
+        if !op_prefix.starts_with(&auth.scope()) || assignment_id != auth.assignment_id {
             return Err(ChannelError::Other("credential-out-of-scope".to_owned()));
         }
         if self.seeded.is_none() || !self.assignments.contains_key(assignment_id) {
@@ -1052,6 +1085,13 @@ impl FakeChannel {
                     continue;
                 }
             };
+            if destination.store != "tree" && !destination.locator.starts_with(&auth.object_prefix)
+            {
+                // The credential was minted for another object prefix than the one the channel
+                // lands in now: it writes nothing there.
+                entry_refusal("credential-out-of-scope", destination.locator.clone());
+                continue;
+            }
             let key = (facts.sha256.clone(), destination.locator.clone());
             let expires_at = if let Some(held) = self.held.get(&key) {
                 // Deduplicated: the destination is re-read, and its expiry must cover ours.
