@@ -103,7 +103,7 @@ const MANIFEST_CLAIMS_WORK_CAP: usize = 64;
 /// What `condor_status` is asked for. One list, so a field the
 /// parser reads can't quietly fall out of the fetch and read as
 /// absent on every node.
-const STATUS_ATTRS: &str = "Name,FarmNode,FarmPlacement,FarmSoakMemoryCapBytes,FarmGovernorSchema,FarmPreset,FarmBand,FarmBandSource,FarmBandCpuMillicores,FarmBandMemoryBytes,FarmBandMaxCpuMillicores,FarmBandMaxMemoryBytes,FarmBandObservedAt,FarmCpuPercent,FarmMemoryPercent,FarmForegroundCpuMilli,FarmForegroundMemoryMilli,FarmBackgroundMemoryMilli,FarmBaseCpuMillicores,FarmBaseMemoryBytes,FarmBackgroundConcurrency,FarmDeclaredCpuMillicores,FarmDeclaredMemoryBytes,FarmDeclaredBackgroundBytes,FarmDeclaredDiskBytes,FarmEnvelopeDiskBytes,FarmSlots,FarmMemoryShedding,FarmExternalCpuPercent,FarmDiskQuota,FarmProfiles,FarmReadyProfiles,FarmUnreadyProfiles,FarmReadyObserved,FarmLabels,FarmDataTier,FarmGoverned,FarmBudgetPercent,FarmBudgetReason,FarmGpuMemoryBytes,FarmFreeGpuMemoryBytes,FarmEnvelopeCpus,FarmEnvelopeMemoryMiB,FarmManifests,FarmManifestsObserved,FarmManifestsConfigDigest,FarmManifestsProfiles,FarmManifestsLabels,FarmManifestsDataTier,FarmManifestsGoverned,MyAddress,PartitionableSlot,SlotTypeId,FarmCapacityObserved,FarmVetoed,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom";
+const STATUS_ATTRS: &str = "Name,FarmNode,FarmPlacement,FarmSoakMemoryCapBytes,FarmGovernorSchema,FarmPreset,FarmBand,FarmBandSource,FarmBandCpuMillicores,FarmBandMemoryBytes,FarmBandMaxCpuMillicores,FarmBandMaxMemoryBytes,FarmBandObservedAt,FarmCpuPercent,FarmMemoryPercent,FarmForegroundCpuMilli,FarmForegroundMemoryMilli,FarmBackgroundMemoryMilli,FarmBaseCpuMillicores,FarmBaseMemoryBytes,FarmBackgroundConcurrency,FarmDeclaredCpuMillicores,FarmDeclaredMemoryBytes,FarmDeclaredBackgroundBytes,FarmDeclaredDiskBytes,FarmEnvelopeDiskBytes,FarmSlots,FarmMemoryShedding,FarmExternalCpuPercent,FarmDiskQuota,FarmProfiles,FarmReadyProfiles,FarmUnreadyProfiles,FarmReadyObserved,FarmLabels,FarmAllowedSubmitters,FarmDataTier,FarmGoverned,FarmBudgetPercent,FarmBudgetReason,FarmGpuMemoryBytes,FarmFreeGpuMemoryBytes,FarmEnvelopeCpus,FarmEnvelopeMemoryMiB,FarmManifests,FarmManifestsObserved,FarmManifestsConfigDigest,FarmManifestsProfiles,FarmManifestsLabels,FarmManifestsDataTier,FarmManifestsGoverned,MyAddress,PartitionableSlot,SlotTypeId,FarmCapacityObserved,FarmVetoed,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom";
 
 pub(crate) fn manifest_fresh(observed: u64, now: u64) -> bool {
     observed <= now.saturating_add(MANIFEST_FUTURE_SECS)
@@ -1536,6 +1536,21 @@ impl HtCondorScheduler {
                     labels.push(l.to_string());
                 }
             }
+            server::granted_labels(&self.cfg.state_dir, &node, &mut labels);
+            let mut allowed_submitters = Vec::new();
+            for s in fg["FarmAllowedSubmitters"]
+                .as_str()
+                .unwrap_or("")
+                .split(',')
+            {
+                health::check_deadline(deadline, "parsing ads")?;
+                if allowed_submitters.len() > 64 {
+                    break;
+                }
+                if safe_id(s) && !allowed_submitters.iter().any(|x| x == s) {
+                    allowed_submitters.push(s.to_string());
+                }
+            }
             // A governed ad is judged whole. Refusing a bad band by
             // dropping only the governor would leave a box that fits
             // as ungoverned, which is the open direction.
@@ -1740,7 +1755,7 @@ impl HtCondorScheduler {
                 ad: Advertisement {
                     labels,
                     profiles,
-                    allowed_submitters: vec![],
+                    allowed_submitters,
                     submitter_limits: Default::default(),
                     pause_note: None,
                     slots,
@@ -1975,11 +1990,17 @@ impl HtCondorScheduler {
             reqs.push(format!("member(\"{l}\", split(FarmLabels ?: \"\", \",\"))"));
         }
         // Never trust a node's cache advertisement to authorize private
-        // images. Even an external-approved job needs the server's grant.
+        // images or operator-reserved labels. Even an external-approved job
+        // needs the server's grant for private images and reserved labels.
         let set: Vec<String> = self
             .cfg
             .inventory
             .iter()
+            .filter(|node| {
+                s.requirements
+                    .iter()
+                    .all(|l| server::label_allowed_on_node(&self.cfg.state_dir, node, l))
+            })
             .filter(|node| {
                 s.oci_image.as_deref().is_none_or(|image| {
                     crate::image_store::may_run(&self.cfg.state_dir, node, image)
@@ -2049,6 +2070,8 @@ impl HtCondorScheduler {
              +FailureFiles = \"farmd-result.json,farmd-job.log\"\n\
              output = condor.out\nerror = condor.err\nlog = condor.log\n\
              request_cpus = {}\nrequest_memory = {}\nrequest_disk = {disk_kb}\n\
+             accounting_group = farmd\n\
+             accounting_group_user = {}\n\
              priority = {priority}\n\
              requirements = {}\n\
              {rank_line}\
@@ -2059,6 +2082,7 @@ impl HtCondorScheduler {
              job_machine_attrs = FarmNode\n\
              job_machine_attrs_history_length = 5\n\
              +FarmdJobId = \"{}\"\n+FarmdEpoch = {}\n\
+             +FarmdSubmitter = \"{}\"\n\
              +FarmClass = \"{}\"\n+FarmPlacement = \"{}\"\n\
              +FarmCpuMillicores = {}\n+FarmMemoryBytes = {}\n+FarmDiskBytes = {}\n\
              +FarmClassification = \"{}\"\n{}\
@@ -2085,6 +2109,7 @@ impl HtCondorScheduler {
             } else {
                 r.memory_bytes.div_ceil(1024 * 1024).max(64)
             },
+            job.submitter,
             reqs.join(" && "),
             // The supported spelling, not a hand-written
             // on_exit_remove: the manual (26.1.0 automatic job
@@ -2104,6 +2129,7 @@ impl HtCondorScheduler {
             allowance,
             job.id,
             epoch,
+            job.submitter,
             s.class,
             if s.background() {
                 "background"
@@ -2337,7 +2363,8 @@ pub(crate) fn start_clauses(slot: &str, tier: &str) -> String {
     } else {
         "TARGET.FarmClassification =?= \"external-approved\""
     };
-    format!("{class} && {classification}")
+    let submitter = "(FarmAllowedSubmitters is undefined || FarmAllowedSubmitters == \"\" || member(TARGET.FarmdSubmitter ?: \"\", split(FarmAllowedSubmitters, \",\")))";
+    format!("{class} && {classification} && {submitter}")
 }
 
 /// Startd attributes and slot START clauses for one execute box,
@@ -2559,11 +2586,17 @@ pub(crate) fn manifest_static(cfg: &worker::WorkerConfig) -> Option<ManifestStat
 /// rendering stays separate so governed template text can be tested
 /// while governed execution remains refused.
 pub(crate) fn node_attrs(cfg: &worker::WorkerConfig, node: &str, tier: &str) -> String {
+    let allowed: Vec<&str> = cfg
+        .allowed_submitters
+        .iter()
+        .filter(|s| safe_id(s))
+        .map(String::as_str)
+        .collect();
     // Governed identity is static, never a cron attribute that can
     // vanish: a governed node whose fact doesn't resolve must read
     // not-ready, not as an ordinary ungoverned box.
-    format!("FarmNode = \"{node}\"\nFarmDataTier = \"{tier}\"\nFarmProfiles = \"{}\"\nFarmLabels = \"{}\"\nFarmGoverned = {}\nSTARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmGoverned FarmPlacement FarmCachedOciDigests FarmManifests FarmManifestsObserved FarmManifestsConfigDigest FarmManifestsProfiles FarmManifestsLabels FarmManifestsDataTier FarmManifestsGoverned\n",
-        profile_tokens(cfg), cfg.labels.join(","), if cfg.governor.is_some() { "True" } else { "False" })
+    format!("FarmNode = \"{node}\"\nFarmDataTier = \"{tier}\"\nFarmProfiles = \"{}\"\nFarmLabels = \"{}\"\nFarmAllowedSubmitters = \"{}\"\nFarmGoverned = {}\nSTARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmAllowedSubmitters FarmGoverned FarmPlacement FarmCachedOciDigests FarmManifests FarmManifestsObserved FarmManifestsConfigDigest FarmManifestsProfiles FarmManifestsLabels FarmManifestsDataTier FarmManifestsGoverned\n",
+        profile_tokens(cfg), cfg.labels.join(","), allowed.join(","), if cfg.governor.is_some() { "True" } else { "False" })
 }
 
 pub(crate) fn read_cap(path: &Path, cap: u64) -> Option<Vec<u8>> {
@@ -4051,6 +4084,43 @@ fn unconfirmed_reason(rec: &Record) -> &str {
     })
 }
 
+/// Build an [`HtCondorScheduler`] scoped to the authenticated caller's identity
+/// for gateway verbs (`submit`, `submit-graph`, `queue`, etc.). Admins retain
+/// the configured coordinator submitter for new submissions.
+pub(crate) fn for_submitter(cfg: &CondorConfig, who: &TokenRecord) -> HtCondorScheduler {
+    let mut c = cfg.clone();
+    if who.role != "admin" && safe_id(&who.id) {
+        c.submitter = who.id.clone();
+    }
+    HtCondorScheduler::new(c)
+}
+
+impl HtCondorScheduler {
+    /// Load one job record if `who` is allowed to read it (owner, admin, or
+    /// assigned worker).
+    pub(crate) fn record_for(&self, who: &TokenRecord, job_id: &str) -> Result<Job, String> {
+        let rec = self
+            .records()?
+            .into_iter()
+            .find(|r| r.job.id == job_id)
+            .ok_or_else(|| format!("no-such-job: {job_id}"))?;
+        let assigned_to_worker =
+            who.role == "worker" && rec.job.attempts.last().is_some_and(|a| a.worker == who.id);
+        if who.role != "admin" && rec.job.submitter != who.id && !assigned_to_worker {
+            return Err(format!("not-owner: {job_id}"));
+        }
+        Ok(rec.job)
+    }
+
+    /// Whether `who` owns a recorded job referencing input blob `sha` (or is admin).
+    pub(crate) fn has_own_input_blob(&self, who: &TokenRecord, sha: &str) -> Result<bool, String> {
+        Ok(self.records()?.iter().any(|r| {
+            (who.role == "admin" || r.job.submitter == who.id)
+                && r.job.spec.input.blob_sha256.as_deref() == Some(sha)
+        }))
+    }
+}
+
 pub(crate) fn queue_controller(
     cfg: &CondorConfig,
     who: &TokenRecord,
@@ -5336,8 +5406,10 @@ pub(crate) fn wrapper_admission<'a>(
     {
         return Err("governor-scheduler-unproven: the landed governor admits for the reference worker; startd START-policy integration is a named gap, so a governed box runs no HTCondor job".into());
     }
-    if cfg.submitter_limits.contains_key(&job.submitter) {
-        return Err(format!("submitter-limits-scheduler-unproven: {} has limits here, and this backend can't count one submitter's running jobs", job.submitter));
+    if let Some(limit) = cfg.submitter_limits.get(&job.submitter) {
+        if let Some(why) = limit.refusal(&job.spec) {
+            return Err(format!("submitter-limit-refused: {}: {why}", job.submitter));
+        }
     }
     let r = &job.spec.resources;
     if (!cfg.allowed_submitters.is_empty() && !cfg.allowed_submitters.contains(&job.submitter))
@@ -7050,6 +7122,85 @@ mod tests {
         job.spec.profile = "p".into();
         let plain = backend.submit_text(&job, 0, 1, 1, None, &[]);
         assert!(!plain.contains("FarmCachedOciDigests"), "{plain}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submit_text_enforces_reserved_labels_and_fair_share_accounting_group() {
+        let dir = std::env::temp_dir().join(format!("farmd-condor-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = HtCondorScheduler::new(CondorConfig {
+            backend: "htcondor".into(),
+            state_dir: dir.clone(),
+            submitter: "team-a".into(),
+            condor_config: dir.join("condor_config"),
+            condor_bin_dir: None,
+            schedd: None,
+            inventory: vec!["ep1".into(), "ep2".into()],
+            upload_quota_bytes: 1 << 20,
+            upload_quota_files: 64,
+            log_cap_bytes: 1 << 20,
+            command_timeout_secs: 15,
+            capacity_staleness_secs: Some(120),
+        });
+        // Only ep2 is granted the reserved "build" label.
+        std::fs::write(dir.join("reserved-labels.json"), r#"{"build": ["ep2"]}"#).unwrap();
+
+        let job: Job = serde_json::from_value(json!({
+            "schema":"farmd/job/v1","id":"job-000012","sequence":12,"submitter":"team-a","body_sha256":"0".repeat(64),
+            "state":"queued","submitted_ms":0,"updated_ms":0,"attempts":[],"cancel_requested":false,
+            "log_bytes":0,"log_truncated":false,"artifacts":[],"missing_outputs":[],"stale_rejections":[],
+            "result_reason":null,"exit_code":null,"progress":null,
+            "spec":{
+                "idempotency_key":"parity-1","label":"parity-1","class":"ci","profile":"p",
+                "input":{"kind":"none"},
+                "resources":{"cpus":1,"memory_bytes":1073741824,"disk_bytes":1073741824},
+                "requirements":["build"],
+                "network":"none","classification":"internal-only","timeout_secs":60,"max_attempts":1
+            }
+        }))
+        .unwrap();
+        let text = backend.submit_text(&job, 0, 0, 1, None, &[]);
+        assert!(text.contains("accounting_group = farmd\n"), "{text}");
+        assert!(text.contains("accounting_group_user = team-a\n"), "{text}");
+        assert!(text.contains("+FarmdSubmitter = \"team-a\"\n"), "{text}");
+        let req = text
+            .lines()
+            .find(|l| l.starts_with("requirements = "))
+            .unwrap();
+        assert!(req.contains("member(FarmNode, {\"ep2\"})"), "{req}");
+        assert!(!req.contains("\"ep1\""), "{req}");
+
+        // workers_from_ads strips ungranted reserved labels and parses FarmAllowedSubmitters.
+        let now = 1_700_000_000u64;
+        let ads = vec![json!({
+            "Name": "slot1@ep1.pool.invalid",
+            "FarmNode": "ep1",
+            "FarmDataTier": "internal",
+            "FarmProfiles": "p:ci:foreground:none",
+            "FarmLabels": "linux,build",
+            "FarmAllowedSubmitters": "team-a,team-b",
+            "MyAddress": "<127.0.0.1:19620?CCBID=127.0.0.1:19618#1>",
+            "PartitionableSlot": true,
+            "SlotTypeId": 1,
+            "FarmCapacityObserved": now,
+            "FarmVetoed": false,
+            "Cpus": 4,
+            "TotalCpus": 4,
+            "Memory": 8192,
+            "TotalMemory": 8192,
+            "Disk": 10_000_000,
+            "TotalDisk": 10_000_000,
+            "LastHeardFrom": now,
+        })];
+        let view = backend.workers_from_ads(&ads, None, now).unwrap();
+        assert_eq!(view.workers[0].ad.labels, vec!["linux"]);
+        assert_eq!(
+            view.workers[0].ad.allowed_submitters,
+            vec!["team-a", "team-b"]
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

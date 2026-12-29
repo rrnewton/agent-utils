@@ -1705,7 +1705,9 @@ pub(crate) fn start_expr(slot: &str, tier: &str, staleness: u64, governed: bool)
     } else {
         String::new()
     };
-    format!("{common} && TARGET.RequestCpus <= FarmEnvelopeCpus && TARGET.RequestMemory <= FarmEnvelopeMemoryMiB{band}")
+    format!(
+        "{common} && TARGET.RequestCpus <= FarmEnvelopeCpus && TARGET.RequestMemory <= FarmEnvelopeMemoryMiB && ((FarmDeclaredCpuMillicores ?: 0) + (TARGET.FarmCpuMillicores ?: (TARGET.RequestCpus * 1000))) <= (FarmEnvelopeCpus * 1000) && ((FarmDeclaredMemoryBytes ?: 0) + (TARGET.FarmMemoryBytes ?: (TARGET.RequestMemory * 1048576))) <= (FarmEnvelopeMemoryMiB * 1048576){band}"
+    )
 }
 
 fn collector_requirements(cfg: &PoolConfig) -> String {
@@ -1871,6 +1873,9 @@ fn common(cfg: &PoolConfig, name: &str, address: &str, daemons: &str) -> String 
          NEGOTIATOR_INTERVAL = 20\n\
          NEGOTIATOR_CYCLE_DELAY = 5\n\
          NEGOTIATOR_MIN_INTERVAL = 5\n\
+         GROUP_NAMES = farmd\n\
+         GROUP_QUOTA_DYNAMIC_farmd = 1.0\n\
+         PRIORITY_HALFLIFE = 3600\n\
          CLAIM_PARTITIONABLE_LEFTOVERS = True\n\
          SCHEDD_INTERVAL = 15\n\
          CCB_HEARTBEAT_INTERVAL = 30\n\
@@ -1904,7 +1909,7 @@ fn node_extra(cfg: &PoolConfig, node: &Node, w: &WorkerConfig) -> String {
              SLOT_TYPE_2_BACKFILL = True\n\
              NUM_SLOTS_TYPE_2 = 1\n\
              SLOT_TYPE_2_START = {}\n\
-             SLOT_TYPE_2_PREEMPT = size(ResourceConflict?:\"\") > 0\n",
+             SLOT_TYPE_2_PREEMPT = size(ResourceConflict?:\"\") > 0 || (FarmVetoed =?= True)\n",
             start_expr(
                 "backfill",
                 tier,
@@ -1933,7 +1938,7 @@ fn node_extra(cfg: &PoolConfig, node: &Node, w: &WorkerConfig) -> String {
          SLOT_WEIGHT = max({{Cpus, Memory / 4096}})\n\
          START = False\n\
          SUSPEND = False\n\
-         PREEMPT = False\n\
+         PREEMPT = (FarmVetoed =?= True)\n\
          KILL = False\n\
          CONTINUE = True\n\
          WANT_SUSPEND = False\n\
@@ -1979,7 +1984,7 @@ fn background_extra(cfg: &PoolConfig, node: &Node, w: &WorkerConfig) -> Option<S
     let root = cfg.state_root.join(&node.name);
     let root = root.display();
     let tier = w.data_tier.as_deref().unwrap();
-    Some(format!("{}FarmPlacement = \"background\"\nUSER_JOB_WRAPPER = {root}/shared/launcher-wrapper\nSHARED_PORT_PORT = {}\nCCB_ADDRESS = {}:{}\nPRIVATE_NETWORK_NAME = {}-bg-private\nNUM_CPUS = {conc}\nMEMORY = {}\nDISK = 1073741824\nSLOT_TYPE_1 = cpus={conc}, memory={}, disk=1073741824\nSLOT_TYPE_1_PARTITIONABLE = True\nNUM_SLOTS_TYPE_1 = 1\nMODIFY_REQUEST_EXPR_REQUESTMEMORY = quantize(RequestMemory, {{ 128 }})\nSLOT_WEIGHT = max({{Cpus, Memory / 4096}})\nSLOT_TYPE_1_START = {}\nSTART = False\nSUSPEND = False\nPREEMPT = False\nKILL = False\nCONTINUE = True\nWANT_SUSPEND = False\nWANT_VACATE = True\nSTARTD_CRON_JOBLIST = FARMD_CAPACITY\nSTARTD_CRON_FARMD_CAPACITY_EXECUTABLE = {root}/shared/capacity-cron\nSTARTD_CRON_FARMD_CAPACITY_PERIOD = 30\nSTARTD_CRON_FARMD_CAPACITY_MODE = Periodic\nSTARTD_CRON_AUTOPUBLISH = If_Changed\nSTARTD_CRON_FARMD_CAPACITY_RECONFIG = False\nSTARTD_CRON_FARMD_CAPACITY_KILL = True\n",
+    Some(format!("{}FarmPlacement = \"background\"\nUSER_JOB_WRAPPER = {root}/shared/launcher-wrapper\nSHARED_PORT_PORT = {}\nCCB_ADDRESS = {}:{}\nPRIVATE_NETWORK_NAME = {}-bg-private\nNUM_CPUS = {conc}\nMEMORY = {}\nDISK = 1073741824\nSLOT_TYPE_1 = cpus={conc}, memory={}, disk=1073741824\nSLOT_TYPE_1_PARTITIONABLE = True\nNUM_SLOTS_TYPE_1 = 1\nMODIFY_REQUEST_EXPR_REQUESTMEMORY = quantize(RequestMemory, {{ 128 }})\nSLOT_WEIGHT = max({{Cpus, Memory / 4096}})\nSLOT_TYPE_1_START = {}\nSTART = False\nSUSPEND = False\nPREEMPT = (FarmVetoed =?= True)\nKILL = False\nCONTINUE = True\nWANT_SUSPEND = False\nWANT_VACATE = True\nSTARTD_CRON_JOBLIST = FARMD_CAPACITY\nSTARTD_CRON_FARMD_CAPACITY_EXECUTABLE = {root}/shared/capacity-cron\nSTARTD_CRON_FARMD_CAPACITY_PERIOD = 30\nSTARTD_CRON_FARMD_CAPACITY_MODE = Periodic\nSTARTD_CRON_AUTOPUBLISH = If_Changed\nSTARTD_CRON_FARMD_CAPACITY_RECONFIG = False\nSTARTD_CRON_FARMD_CAPACITY_KILL = True\n",
         node_attrs(w,&node.name,tier),node.port+1000,bracket(cfg.forwarding_host.as_deref().unwrap_or(&cfg.server.address)),cfg.server.port,node.name,conc * 128,conc * 128,
         start_expr("background",tier,cfg.capacity_staleness_secs,true)))
 }
@@ -2371,6 +2376,7 @@ struct Declared {
     memory: u64,
     disk: u64,
     class: String,
+    submitter: String,
     background: bool,
     exclusive: bool,
     reclaim: Arc<std::sync::atomic::AtomicBool>,
@@ -2382,6 +2388,7 @@ impl Default for Declared {
             memory: 0,
             disk: 0,
             class: "ci".into(),
+            submitter: String::new(),
             background: false,
             exclusive: false,
             reclaim: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2888,6 +2895,7 @@ fn declared(t: &crate::htcondor::Transfer, profile: &worker::Profile) -> Result<
         // writes, since an ungoverned container has no hard disk quota.
         disk: crate::htcondor::priced_disk(r.disk_bytes, t.upload_quota_bytes, t.log_cap_bytes),
         class: job.spec.class.clone(),
+        submitter: job.submitter.clone(),
         background: job.spec.background(),
         exclusive: r.exclusive,
         reclaim: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -3382,8 +3390,17 @@ impl Launcher {
                 }
                 let exclusive_block = (want.exclusive && !running.is_empty())
                     || running.values().any(|j| j.exclusive);
+                let submitter_capped = cfg.submitter_limits.get(&want.submitter).is_some_and(|l| {
+                    let in_flight = running
+                        .values()
+                        .filter(|j| j.submitter == want.submitter)
+                        .count() as u64;
+                    in_flight >= l.jobs
+                });
                 let fit = if exclusive_block {
                     Some("exclusive")
+                } else if submitter_capped {
+                    Some("submitter-limit")
                 } else {
                     governor::admission_refusal(
                         &bounds,
@@ -3981,7 +3998,7 @@ mod tests {
             "CCB_ADDRESS = [2001:db8::2]:19618",
             "PRIVATE_NETWORK_NAME = ep1-private",
             "STARTD_CRON_AUTOPUBLISH = If_Changed",
-            "STARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmGoverned FarmPlacement FarmCachedOciDigests FarmManifests FarmManifestsObserved FarmManifestsConfigDigest FarmManifestsProfiles FarmManifestsLabels FarmManifestsDataTier FarmManifestsGoverned\n",
+            "STARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmAllowedSubmitters FarmGoverned FarmPlacement FarmCachedOciDigests FarmManifests FarmManifestsObserved FarmManifestsConfigDigest FarmManifestsProfiles FarmManifestsLabels FarmManifestsDataTier FarmManifestsGoverned\n",
             "WANT_VACATE = True",
             "NumDynamicSlots < FarmSlots",
             ">= -30",
@@ -9131,5 +9148,27 @@ done < "$dir/names"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pool_templates_configure_fair_share_pause_preempt_and_aggregate_limits() {
+        let d = dir("parity-fair-pause");
+        let (p, _) = pool(&d);
+        let t = pool_templates(&p).unwrap();
+        assert!(t.contains("GROUP_NAMES = farmd\n"), "{t}");
+        assert!(t.contains("GROUP_QUOTA_DYNAMIC_farmd = 1.0\n"), "{t}");
+        assert!(t.contains("PRIORITY_HALFLIFE = 3600\n"), "{t}");
+        assert!(t.contains("PREEMPT = (FarmVetoed =?= True)\n"), "{t}");
+        assert!(
+            t.contains(
+                "SLOT_TYPE_2_PREEMPT = size(ResourceConflict?:\"\") > 0 || (FarmVetoed =?= True)\n"
+            ),
+            "{t}"
+        );
+        let s = start_expr("primary", "internal", 120, false);
+        assert!(s.contains("FarmDeclaredCpuMillicores"), "{s}");
+        assert!(s.contains("FarmDeclaredMemoryBytes"), "{s}");
+        assert!(s.contains("FarmAllowedSubmitters"), "{s}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

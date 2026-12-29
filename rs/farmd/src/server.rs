@@ -1451,7 +1451,7 @@ fn announce_registration(id: &str, role: &str) {
 /// label to the ids that carry it. Jobs find their machine by label, so a
 /// computer must not name itself, say, a build machine. A list that can't be
 /// read lets nobody carry any label.
-fn granted_labels(state: &Path, id: &str, labels: &mut Vec<String>) {
+pub(crate) fn granted_labels(state: &Path, id: &str, labels: &mut Vec<String>) {
     let path = state.join("reserved-labels.json");
     let reserved = match std::fs::read(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
@@ -1466,6 +1466,32 @@ fn granted_labels(state: &Path, id: &str, labels: &mut Vec<String>) {
             eprintln!("farmd serve: {}: {e}; no labels accepted", path.display());
             labels.clear();
         }
+    }
+}
+
+/// Whether `id` is permitted to satisfy `label` under `<state>/reserved-labels.json`.
+/// Fails closed if the file exists and cannot be read or parsed.
+pub(crate) fn label_allowed_on_node(state: &Path, id: &str, label: &str) -> bool {
+    let path = state.join("reserved-labels.json");
+    match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            eprintln!(
+                "farmd serve: {}: {e}; refusing reserved label",
+                path.display()
+            );
+            false
+        }
+        Ok(raw) => match serde_json::from_slice::<BTreeMap<String, Vec<String>>>(&raw) {
+            Ok(r) => r.get(label).is_none_or(|ids| ids.iter().any(|i| i == id)),
+            Err(e) => {
+                eprintln!(
+                    "farmd serve: {}: {e}; refusing reserved label",
+                    path.display()
+                );
+                false
+            }
+        },
     }
 }
 
@@ -2746,11 +2772,12 @@ fn handle_htcondor_gateway(
     hc_cfg: &crate::htcondor::CondorConfig,
     state: &Path,
     req: Request,
+    blob: Incoming,
     timeout: Duration,
 ) -> Result<(Value, Outgoing), String> {
     use crate::scheduler::Scheduler as _;
     let who = authenticate_for(state, &req.token, &req.verb)?;
-    let sched = crate::htcondor::HtCondorScheduler::new(hc_cfg.clone());
+    let sched = crate::htcondor::for_submitter(hc_cfg, &who);
     let scoped_queue = req.verb == "queue" && who.role == "client";
     match req.verb.as_str() {
         "ping" => Ok((
@@ -2773,6 +2800,70 @@ fn handle_htcondor_gateway(
             let sections = sched.health_snapshot(deadline, now_ms(), only.as_deref())?;
             Ok((serde_json::to_value(sections).unwrap(), no_blob()))
         }
+        "submit" => {
+            role(&who, "submit", &["submitter", "admin"])?;
+            let spec: SubmitBody = parse(req.body, "submit")?;
+            let input_bytes = match &blob {
+                Incoming::Bytes(b) => b.clone(),
+                Incoming::Staged { path, .. } => {
+                    std::fs::read(path).map_err(|e| format!("read staged blob: {e}"))?
+                }
+            };
+            Ok((sched.submit(&spec, &input_bytes)?, no_blob()))
+        }
+        "have-blob" => {
+            role(&who, "have-blob", &["submitter", "admin"])?;
+            let sha = req.body["sha256"]
+                .as_str()
+                .filter(|s| sha256_id(s))
+                .ok_or("bad-sha256")?;
+            let have = sched.has_own_input_blob(&who, sha)?
+                && hc_cfg.state_dir.join("cas/objects").join(sha).exists();
+            Ok((json!({"sha256": sha, "have": have}), no_blob()))
+        }
+        "get-log" => {
+            role(&who, "get-log", &["client", "submitter", "worker", "admin"])?;
+            let b: GetLogBody = parse(req.body, "get-log")?;
+            let j = sched.record_for(&who, &b.job_id)?;
+            if b.offset > j.log_bytes {
+                return Err(format!(
+                    "wrong-offset: log is {} bytes, asked from {}",
+                    j.log_bytes, b.offset
+                ));
+            }
+            let log_path = hc_cfg
+                .state_dir
+                .join("logs")
+                .join(format!("{}.log", j.id));
+            let out = match std::fs::File::open(&log_path) {
+                Ok(mut f) => {
+                    use std::io::{Seek, SeekFrom};
+                    let _ = f.seek(SeekFrom::Start(b.offset));
+                    Outgoing::Log(f, j.log_bytes - b.offset)
+                }
+                Err(_) => no_blob(),
+            };
+            Ok((
+                json!({"log_bytes": j.log_bytes, "truncated": j.log_truncated}),
+                out,
+            ))
+        }
+        "get-blob" => {
+            role(&who, "get-blob", &["client", "submitter", "worker", "admin"])?;
+            let b: GetBlobBody = parse(req.body, "get-blob")?;
+            if !sha256_id(&b.sha256) {
+                return Err(format!("bad-sha256: {:?}", b.sha256));
+            }
+            let j = sched.record_for(&who, &b.job_id)?;
+            if j.spec.input.blob_sha256.as_deref() != Some(&b.sha256)
+                && !j.artifacts.iter().any(|a| a.sha256 == b.sha256)
+            {
+                return Err("blob-not-yours: job does not reference it".into());
+            }
+            let f = std::fs::File::open(hc_cfg.state_dir.join("cas/objects").join(&b.sha256))
+                .map_err(|e| format!("blob-missing: {}: {e}", b.sha256))?;
+            Ok((json!({"sha256": b.sha256}), Outgoing::Blob(f, b.sha256)))
+        }
         "queue" if !scoped_queue => {
             role(&who, "queue", &["submitter", "admin"])?;
             Ok((sched.queue()?, no_blob()))
@@ -2780,7 +2871,8 @@ fn handle_htcondor_gateway(
         "status" => {
             role(&who, "status", &["client", "submitter", "worker", "admin"])?;
             let id = req.body["job_id"].as_str().ok_or("bad-job-id")?;
-            Ok((sched.status(id)?, no_blob()))
+            let controller = crate::htcondor::queue_controller(hc_cfg, &who, id)?;
+            Ok((controller.status(id)?, no_blob()))
         }
         "hold" | "release" | "reorder" => {
             role(&who, &req.verb, &["submitter", "admin"])?;
@@ -2791,7 +2883,8 @@ fn handle_htcondor_gateway(
         "cancel" => {
             role(&who, "cancel", &["submitter", "admin"])?;
             let id = req.body["job_id"].as_str().ok_or("bad-job-id")?;
-            Ok((sched.cancel(id)?, no_blob()))
+            let controller = crate::htcondor::queue_controller(hc_cfg, &who, id)?;
+            Ok((controller.cancel(id)?, no_blob()))
         }
         "queue-health" => {
             role(
@@ -2964,7 +3057,7 @@ fn handle(
         ));
     }
     if let Some(ref hc_cfg) = cfg.htcondor_backend {
-        return handle_htcondor_gateway(hc_cfg, &cfg.state, req, lock_wait);
+        return handle_htcondor_gateway(hc_cfg, &cfg.state, req, blob, lock_wait);
     }
     let _lock = txn_lock_wait(&cfg.state, lock_wait).map_err(busy)?;
     let _held = LockHeld(req.verb.clone(), Instant::now());
