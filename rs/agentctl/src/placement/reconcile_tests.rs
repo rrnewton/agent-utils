@@ -1148,7 +1148,20 @@ fn a_newer_unreadable_copy_survives_a_settlement_that_ties_on_the_readable_copy(
     );
     // Once the settled reading rests on a copy newer than it, it is no longer "newer".
     let later = read(&row(true), &[copy(12, listing(vec![good_operation()]))]);
-    assert_eq!(settle(Some(with_torn), later).newer_unreadable, None);
+    assert_eq!(
+        settle(Some(with_torn), later.clone()).newer_unreadable,
+        None
+    );
+    // The earlier reading ranks higher: the settled reading rests on it, and an unreadable copy
+    // the later one named that is newer than that is still named.
+    let torn_twenty = ("journal/inc-1/20.json".to_owned(), "{not json".to_owned());
+    let lower_with_torn = read(
+        &row(true),
+        &[copy(5, listing(vec![good_operation()])), torn_twenty],
+    );
+    let settled = settle(Some(later), lower_with_torn);
+    assert_eq!(settled.journal_as_of, Some(12));
+    assert_eq!(settled.newer_unreadable, Some(20));
 }
 
 #[test]

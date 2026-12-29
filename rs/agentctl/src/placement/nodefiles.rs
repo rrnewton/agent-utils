@@ -159,6 +159,16 @@ pub(crate) enum InboxRequest {
     },
 }
 
+/// A chain link staged for a lease that is about to be written: the link, and the digest of the
+/// files it is over.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PendingLink {
+    /// The new head, over the head before it and `files`.
+    pub(crate) link: String,
+    /// The digest of the declaration, manifest and the lease being written.
+    pub(crate) files: String,
+}
+
 /// What the reaper keeps between fires, besides the node-owned sections.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -184,10 +194,12 @@ pub(crate) struct NodeRow {
     /// The digest of the declaration, manifest and lease as the reaper last wrote them.
     #[serde(default)]
     pub(crate) files_digest: String,
-    /// The digest before the last one the reaper wrote. A tick that dies between writing the row
-    /// and writing the lease leaves the disk at either of the two, and both are the reaper's own.
+    /// A link the reaper has staged for a lease it is about to write. It is in the row before the
+    /// lease is written and beside the chain, not in it, so a tick that dies between the two
+    /// leaves the disk at the digest the chain knows or at the one staged, and the next fire can
+    /// tell which: the link lands if the lease did, and is dropped if it did not.
     #[serde(default)]
-    pub(crate) prev_files_digest: String,
+    pub(crate) pending_link: Option<PendingLink>,
     /// Every head of the chain since the contract was written, oldest first. A head is added
     /// only when the reaper itself changed the files; each is the hash of the one before it
     /// and the files' digest.
@@ -240,7 +252,7 @@ impl NodeRow {
             },
             chain_head: String::new(),
             files_digest: String::new(),
-            prev_files_digest: String::new(),
+            pending_link: None,
             chain_links: Vec::new(),
             chain_broken: false,
             contract_digest: String::new(),

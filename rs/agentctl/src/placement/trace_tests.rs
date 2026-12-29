@@ -5025,3 +5025,120 @@ fn a_stall_that_eats_part_of_the_limit_leaves_the_door_the_rest_and_the_killed_c
     assert!(!held.teardown_allowed);
     assert_ne!(export.state, ExportState::Exported);
 }
+
+#[test]
+fn a_second_lease_changing_request_during_the_same_outage_never_reads_as_tamper() {
+    // The lease write keeps failing: the first renewal's tick dies at `writes` durable writes
+    // (for some budgets after the row was written and before the lease was), a second, different
+    // renewal is queued during the outage and its tick dies the same way, and only then does the
+    // disk come back. Whatever the disk was left at, the reaper's own acknowledged work is no
+    // tamper, at the census in the middle and at the clean fires after.
+    for writes in 0..10 {
+        let mut lab = Lab::new();
+        let est = lab.est();
+        lab.lane_works();
+        lab.advance(lab.policy().poll_interval);
+        let ours = lab.lease().ours;
+        for new_ours in [ours - 60, ours - 120] {
+            lab.p
+                .backend
+                .request(&est.node, &InboxRequest::Renew { new_ours })
+                .unwrap();
+            lab.p.backend.faults.store_writes_before_failure = Some(writes);
+            lab.p.backend.tick_now();
+        }
+        assert!(
+            !lab.p.census_pass(INC).unwrap().tamper,
+            "{writes} writes: the census in the middle of the outage"
+        );
+        for _ in 0..2 {
+            lab.p.backend.tick_now();
+            lab.advance(lab.policy().poll_interval);
+        }
+        assert!(
+            !lab.node().chain_broken,
+            "{writes} writes: the reaper's own work broke the chain"
+        );
+        let row = lab.p.census_pass(INC).unwrap();
+        assert!(
+            !row.tamper,
+            "{writes} writes: and the coordinator reads none"
+        );
+        assert_eq!(
+            lab.lease().ours,
+            ours - 120,
+            "{writes} writes: both requests applied, in order"
+        );
+        assert!(lab.p.backend.store().list("inbox").is_empty());
+    }
+}
+
+#[test]
+fn a_revise_that_clamps_to_now_never_reads_as_tamper_through_a_failing_lease_write() {
+    // A revision whose effective clamps to the node's clock is a different lease at every fire,
+    // so the same request in the inbox is a new lease each time the first one fails to land.
+    for writes in 0..10 {
+        let mut lab = Lab::new();
+        let est = lab.est();
+        lab.lane_works();
+        lab.advance(lab.policy().poll_interval);
+        let policy = lab.policy();
+        let lease = lab.lease();
+        let now = lab.p.backend.node_clock.now();
+        let skew = policy.skew() + (lease.effective - now) + 10;
+        lab.p
+            .backend
+            .request(&est.node, &InboxRequest::Revise { skew })
+            .unwrap();
+        for _ in 0..2 {
+            lab.p.backend.faults.store_writes_before_failure = Some(writes);
+            lab.p.backend.tick_now();
+            move_clocks(&mut lab, 7);
+        }
+        assert!(
+            !lab.p.census_pass(INC).unwrap().tamper,
+            "{writes} writes: the census in the middle of the outage"
+        );
+        lab.p.backend.tick_now();
+        assert!(
+            !lab.node().chain_broken,
+            "{writes} writes: the reaper's own revision broke the chain"
+        );
+        assert!(!lab.p.census_pass(INC).unwrap().tamper, "{writes} writes");
+    }
+}
+
+#[test]
+fn a_chain_built_correctly_over_a_forged_lease_reaches_no_anchor_and_is_tamper() {
+    use super::super::nodefiles::{digest, NodeRow, ROW};
+    use super::super::reaper::files_digest;
+    let mut lab = Lab::new();
+    lab.p.backend.caps.contract_boundary = Boundary::AccidentOnly;
+    let _ = lab.est();
+    lab.advance(lab.policy().poll_interval);
+    assert!(!lab.p.census_pass(INC).unwrap().tamper);
+    // A forged lease, and a fresh chain over it that is right by every other check: one link, the
+    // digest of the forged files over the empty string, and the row's digest to match. Only the
+    // coordinator's anchor, a link it saw at establish, is missing from it.
+    let mut forged = lab.lease();
+    forged.effective += 3600;
+    lab.p
+        .backend
+        .lane_writes_contract_file(LEASE, &serde_json::to_string_pretty(&forged).unwrap())
+        .unwrap();
+    let mut node: NodeRow = load(&lab.p.backend.store(), ROW).unwrap();
+    let files = files_digest(&lab.p.backend.store(), &forged);
+    let head = digest(&[Some(String::new()), Some(files.clone())]);
+    node.files_digest = files;
+    node.chain_links = vec![head.clone()];
+    node.chain_head = head;
+    node.pending_link = None;
+    lab.p
+        .backend
+        .lane_writes_contract_file(ROW, &serde_json::to_string_pretty(&node).unwrap())
+        .unwrap();
+    assert!(
+        lab.p.census_pass(INC).unwrap().tamper,
+        "a chain that is whole in itself but does not contain what the coordinator anchored"
+    );
+}

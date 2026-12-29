@@ -12,8 +12,8 @@ use super::export::{self, ClosedAs, JournalSink, WriteFailed};
 use super::host::{is_abandoned, NodeHost};
 use super::lease::Lease;
 use super::nodefiles::{
-    digest, load, save, Credential, Declaration, InboxRequest, Manifest, NodeRow, DECLARATION,
-    INBOX, LEASE, MANIFEST, NODE_CREDENTIAL, REJECTED, ROW,
+    digest, load, save, Credential, Declaration, InboxRequest, Manifest, NodeRow, PendingLink,
+    DECLARATION, INBOX, LEASE, MANIFEST, NODE_CREDENTIAL, REJECTED, ROW,
 };
 use super::policy::PlacementPolicy;
 use super::store::{Found, NodeStore};
@@ -185,46 +185,75 @@ pub(crate) fn start_chain(row: &mut NodeRow, store: &dyn NodeStore, lease: &Leas
     row.chain_head = head;
 }
 
-/// Add a link when the reaper's own writes changed the files: a head over the one before it and
-/// the files' digest. A chain that broke is never extended and the digest is never refreshed, so
-/// a repair is never made quietly.
-fn extend_chain(row: &mut NodeRow, store: &dyn NodeStore, lease: &Lease) {
+/// Stage the link for the lease about to be written, when it changes the files: the row carries
+/// it beside the chain, durably, before the lease is written. Staging again replaces what was
+/// staged, so a second request in the same outage is over the head the disk knows, never over a
+/// link that did not land. A chain that broke stages nothing, so a repair is never made quietly.
+fn stage_chain(row: &mut NodeRow, store: &dyn NodeStore, lease: &Lease) {
+    row.pending_link = None;
     if row.chain_broken {
         return;
     }
     let files = files_digest(store, lease);
     if files != row.files_digest {
-        let head = digest(&[Some(row.chain_head.clone()), Some(files.clone())]);
-        row.chain_links.push(head.clone());
-        row.chain_head = head;
-        row.prev_files_digest = std::mem::replace(&mut row.files_digest, files);
+        let link = digest(&[Some(row.chain_head.clone()), Some(files.clone())]);
+        row.pending_link = Some(PendingLink { link, files });
     }
 }
 
-/// Whether the live files, digested as `live`, are the reaper's own: what it last wrote, or what
-/// it wrote before that (a tick that died between the row and the lease leaves either), and the
-/// chain's head (or the link before it, in the second case) is the digest of exactly that over
-/// the link in front of it. A lane that rewrote the lease and the row's digest to match but left
-/// the links alone is not consistent. This reads the last two transitions; it does not
-/// authenticate the earlier ones, and a lane that put back the previous reaper-written lease is
-/// indistinguishable from the reaper (named in the trace as a limit).
+/// The staged lease is on the disk: the chain takes its link.
+fn land_chain(row: &mut NodeRow) {
+    if let Some(PendingLink { link, files }) = row.pending_link.take() {
+        row.chain_links.push(link.clone());
+        row.chain_head = link;
+        row.files_digest = files;
+    }
+}
+
+/// How the live files stand against the chain the row keeps.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ChainState {
+    /// The files are as the reaper last recorded them, and the head is the digest of exactly
+    /// them over the link in front of it.
+    Whole,
+    /// The files are the ones the reaper staged: its lease write landed and the link did not yet.
+    Staged,
+    /// Neither. A lane that rewrote the lease and the row's digest to match but left the links
+    /// alone is here, as is a chain it planted.
+    Broken,
+}
+
+/// Where the live files, digested as `live`, stand. This reads the last landed link and the one
+/// staged; it does not authenticate earlier transitions, and a lane that put back the previous
+/// reaper-written lease is indistinguishable from the reaper (named in the trace as a limit).
+pub(crate) fn chain_state(row: &NodeRow, live: &str) -> ChainState {
+    // The digest of `files` over the link in front of `after`: what a link must be.
+    let link_over = |before: &[String], files: &str| {
+        digest(&[
+            Some(before.last().cloned().unwrap_or_default()),
+            Some(files.to_owned()),
+        ])
+    };
+    let landed = row
+        .chain_links
+        .split_last()
+        .is_some_and(|(head, rest)| *head == link_over(rest, live));
+    if live == row.files_digest && landed {
+        return ChainState::Whole;
+    }
+    let staged = row.pending_link.as_ref().is_some_and(|pending| {
+        live == pending.files && pending.link == link_over(&row.chain_links, live)
+    });
+    if staged {
+        ChainState::Staged
+    } else {
+        ChainState::Broken
+    }
+}
+
+/// Whether the live files are the reaper's own.
 pub(crate) fn chain_consistent(row: &NodeRow, live: &str) -> bool {
-    let link_matches = |at: usize, files: &str| {
-        let before = at
-            .checked_sub(1)
-            .map_or_else(String::new, |i| row.chain_links[i].clone());
-        row.chain_links
-            .get(at)
-            .is_some_and(|link| *link == digest(&[Some(before), Some(files.to_owned())]))
-    };
-    let Some(last) = row.chain_links.len().checked_sub(1) else {
-        return false;
-    };
-    (live == row.files_digest && link_matches(last, live))
-        || (!row.prev_files_digest.is_empty()
-            && live == row.prev_files_digest
-            && last >= 1
-            && link_matches(last - 1, live))
+    chain_state(row, live) != ChainState::Broken
 }
 
 fn reject(
@@ -413,11 +442,15 @@ fn run_tick(
     // Tamper evidence, not a barrier: files that read other than as this reaper last wrote them
     // break the chain for good. The reaper goes on acting on what the files say (the contract
     // boundary decides what a lane can reach), and the coordinator is told.
-    if !row.files_digest.is_empty()
-        && !row.chain_broken
-        && !chain_consistent(&row, &files_digest(ctx.store, &lease))
-    {
-        row.chain_broken = true;
+    if !row.files_digest.is_empty() && !row.chain_broken {
+        match chain_state(&row, &files_digest(ctx.store, &lease)) {
+            // A link was staged for a lease that never landed: nothing of it stands, and the
+            // requests that wanted it are still in the inbox.
+            ChainState::Whole => row.pending_link = None,
+            // The lease landed and the tick died before the row was told: the link lands now.
+            ChainState::Staged => land_chain(&mut row),
+            ChainState::Broken => row.chain_broken = true,
+        }
     }
     let before = serde_json::to_string(&(&row, &lease)).expect("a row serializes");
 
@@ -445,13 +478,14 @@ fn run_tick(
     };
     if !consumed.is_empty() {
         // What the requests did is durable before the requests go: a write that fails here
-        // leaves every one of them in the inbox for the next fire. The chain takes the new
-        // lease's link in the same row write, before the lease is written, so a tick that dies
-        // after either of the two leaves the disk at a digest the row knows.
-        extend_chain(&mut row, ctx.store, &lease);
+        // leaves every one of them in the inbox for the next fire. The new lease's link is staged
+        // in the same row write, before the lease is written, so a tick that dies after either
+        // of the two leaves the disk at a state the row knows; the link lands once the lease has.
+        stage_chain(&mut row, ctx.store, &lease);
         if export::commit(ctx, &mut row).is_err() || save(ctx.store, LEASE, &lease).is_err() {
             return write_failed(ctx, report);
         }
+        land_chain(&mut row);
         for path in consumed {
             if ctx.store.remove(&path).is_err() {
                 return write_failed(ctx, report);
@@ -472,7 +506,6 @@ fn run_tick(
     export::mark_stranded(&mut row, ctx.clock.now().max(now), &lease, &mut report);
 
     row.sections.lease = Some(lease.clone());
-    extend_chain(&mut row, ctx.store, &lease);
     row.contract_digest = digest(&[ctx.store.read(DECLARATION), ctx.store.read(MANIFEST)]);
     let end = ctx.clock.now().max(now);
     report.next_fire = next_fire(&row, &lease, policy, end);
