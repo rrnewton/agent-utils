@@ -53,9 +53,16 @@ commit, with what result.
   Worktrees live in wrkslots slots, and workers run in those slots. A
   sub-coordinator may run in the harness root, such as `~/work/<harness>`,
   because that's how it loads the coordinator skills.
-- Lane names don't carry a host suffix that then becomes a counter. A name
-  like `seats030` mustn't produce `seats031` and `seats033` for later seats
-  on the same host; name the role or the work instead.
+- An agent name is never a bare word. `reviewer`, `disk` and `protocol` say
+  nothing about what runs the seat or whose work it is, and they collide as
+  soon as a second team wants the same word. The name usually opens with the
+  harness prefix — `mu-…`, `cl-…`, `cx-…`, `agy-…` — so a roster says what
+  each seat runs without a status call, and the rest names the role or the
+  work. A role prefix does the same job where the role matters more than the
+  harness (`coord-…`, `lead-…`), and a name the owner gave a seat stays as the
+  owner gave it. Lane names also don't carry a host suffix that then becomes
+  a counter: a name like `seats030` mustn't produce `seats031` and `seats033`
+  for later seats on the same host.
 
 **Every task starts with an explicit write destination.** A dispatch names the repository, the
 slot, the branch, and whether the agent may write. "No slot" is not permission to write
