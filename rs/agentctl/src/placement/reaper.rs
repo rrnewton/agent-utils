@@ -216,7 +216,7 @@ pub(crate) enum ChainState {
     /// The files are as the reaper last recorded them, and the head is the digest of exactly
     /// them over the link in front of it.
     Whole,
-    /// The files are the ones the reaper staged: its lease write landed and the link did not yet.
+    /// The files are the ones the reaper staged: its lease write landed and the link has not.
     Staged,
     /// Neither. A lane that rewrote the lease and the row's digest to match but left the links
     /// alone is here, as is a chain it planted.

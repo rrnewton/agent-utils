@@ -160,7 +160,8 @@ impl ExportRequest {
 /// Where an exported object went: a store tag and a locator.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub(crate) struct Destination {
-    /// `tree`, `cold` (legacy, never minted), `local-only` or `manifold`.
+    /// `tree`, `cold` (a scheme the channel still spells but never mints), `local-only` or
+    /// `manifold`.
     pub(crate) store: String,
     /// Where in that store.
     pub(crate) locator: String,

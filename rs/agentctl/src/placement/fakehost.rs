@@ -223,7 +223,8 @@ impl FakeHost {
 
     /// Whether a file lies in the checkout that git would call untracked. The fake's tracked
     /// tree is `src/` (what the platform adopted); the file holding the fake's own git state is
-    /// not content. Anything else in the checkout, such as a stub the reaper wrote there, is dirt.
+    /// not content. Anything else in the checkout, such as a stand-in the reaper wrote there, is
+    /// dirt.
     fn checkout_holds_files(&self, checkout: &str) -> bool {
         fn any_file(dir: &Path, skip_top: &[&str], top: bool) -> bool {
             fs::read_dir(dir)

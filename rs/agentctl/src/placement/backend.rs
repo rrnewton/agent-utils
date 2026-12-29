@@ -403,7 +403,7 @@ pub(crate) struct PlacementRequest {
     /// Allocation paths the request fixes itself, replacing the default layout's for that
     /// category; preflight judges whatever they say.
     pub(crate) path_overrides: Vec<(super::census::Category, String)>,
-    /// Further allocations beside the planned ones, each with its path and the bytes asked for
+    /// Further allocations beside the default layout's, each with its path and the bytes asked for
     /// it, so a request can state a geometry the default layout never produces (a second cache,
     /// two slots) and be charged for it.
     pub(crate) extra_paths: Vec<(super::census::Category, String, u64)>,

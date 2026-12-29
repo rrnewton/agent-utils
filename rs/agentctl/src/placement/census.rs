@@ -265,7 +265,7 @@ pub(crate) enum Reachable {
     Yes,
     /// Did not answer.
     No,
-    /// Not yet tried.
+    /// Not tried.
     Unknown,
 }
 
@@ -533,7 +533,7 @@ pub(crate) struct Row {
     /// Coordinator-owned: the delivery plan, as written before any input was sent.
     #[serde(default)]
     pub(crate) deliveries: Vec<PlannedInput>,
-    /// Coordinator-owned: what the establish was planned on (`plans` of the design).
+    /// Coordinator-owned: the facts the establish rested on (`plans` of the design).
     #[serde(default)]
     pub(crate) plans: Plans,
     /// Node-owned: the incarnation was swept (terminal).
@@ -602,7 +602,7 @@ pub(crate) struct BoundFact {
     pub(crate) cgroup: String,
 }
 
-/// What the establish was planned on, as the design's `plans` spells it.
+/// The facts the establish rested on, as the design's `plans` spells it.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Plans {
     /// The egress plan the probe proved.

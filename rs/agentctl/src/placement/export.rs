@@ -29,7 +29,7 @@ use std::rc::Rc;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AttemptAnswer {
-    /// Written before the call and not yet answered.
+    /// Written before the call, with no answer recorded.
     InFlight,
     /// An `exported` receipt that passed the check.
     Exported,

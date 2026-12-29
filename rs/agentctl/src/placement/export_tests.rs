@@ -1,6 +1,6 @@
 //! The export's proof (design section 8): windows and attempts, the durable writes, spent ids and
 //! their continuations, the clock chain, the receipt check, the ask counters, the stranded label,
-//! the stub handoff and the staged bundle. Each test is named for what it proves.
+//! the stand-in handoff and the staged bundle. Each test is named for what it proves.
 
 use super::super::channel::{ChannelConfig, ColdHome, OutputKind};
 use super::super::export::{op_prefix, operation_id, AttemptAnswer, ClosedAs};

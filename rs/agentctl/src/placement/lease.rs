@@ -105,7 +105,7 @@ pub(crate) struct Timeline {
 pub(crate) enum Phase {
     /// Before the warning.
     Live,
-    /// Warned, teardown not yet begun.
+    /// Warned, and teardown has not begun.
     Warned,
     /// Freezing the lane.
     Quiesce,
