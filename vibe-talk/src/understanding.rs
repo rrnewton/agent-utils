@@ -227,7 +227,27 @@ pub const RECORD_VERSION: u32 = 9;
 /// slug that depends on the configuration it ran in — from pooling
 /// with a measured one even where the backend never had a dialect
 /// to lose.
-pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v14";
+///
+/// `v15` (`#3463 glossary-reference-classes`) brings the reference
+/// claim down to the mechanism the shapes actually have, and the
+/// shapes move to `shown-reference-shapes/v4` with it. `v11`'s rules
+/// recognised mainly the neighbours their corpus carried: counts
+/// joined by ordinary conjunctions still invented labels, common
+/// plurals such as `schemas` and `APIs` didn't read as plurals, a
+/// verb lost its cue to a noun subject or an adverb, and a React
+/// declaration leaked its colours while lowercase prose after a
+/// colour could swallow an issue. A plural head now refuses a plain
+/// digit in every position, plurals answer to spelling, verb cues
+/// survive a plural subject, negation and adverbs, partitives take
+/// a counted or spelled whole, a stylesheet value answers to CSS's
+/// own closed vocabulary and arity, and an unlisted app scheme
+/// qualifies by address shape, with a colon in front of an issue
+/// reading as a category. Predicate labels, bare imperatives,
+/// comma-list issues and the rest stay priced in a seam-aimed corpus
+/// rather than closed by a longer list, so the label and bare counts
+/// aren't the `v14` counts and no series pools them. No field
+/// changes, so the record shape and export schema stay put.
+pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v15";
 /// The aggregate export's own schema name (`#3457`). A report
 /// generator refuses a schema it doesn't know rather than formatting
 /// counts whose meaning moved under it. `v2` is the drafts too large
@@ -2134,6 +2154,7 @@ pub fn export_window(
             "No target and no alert stand on these numbers yet. A few weeks of quiet and busy days kept apart come first.",
             "Term names stay in the authenticated glossary panel and the local text report. Whether they may also appear in a private report is still the owner's decision, so this export doesn't carry them.",
             "Candidates are glossary terms in the shown bodies plus what the model reported unknown, so pidgin outside the kept register still isn't a candidate, though its label shapes get counts of their own.",
+            "Reference shapes count spellings, not meanings, and shape can't tell every family apart. A label doing an ordinary thing (Python 3 ships, row 7 blocked lanes), one behind a separator or a lone capital, and Windows 11 read as misses, while a bare imperative, a collective subject and a two-letter initial can invent a label; an issue standing where a stylesheet's next comma layer would is missed, and a wrapped declaration or a Tailwind colour can leak one. The extractor's corpus aims at those seams and prices both sides, so its fixture counts aren't an estimate of live precision.",
         ]
         .iter()
         .map(|held| (*held).to_owned())
@@ -3034,7 +3055,7 @@ mod tests {
         }
         let text = run_report(std::slice::from_ref(&r), 7, false, 86_400_000);
         assert!(
-            text.contains("reference shapes [shown-reference-shapes/v3] 1 labels"),
+            text.contains("reference shapes [shown-reference-shapes/v4] 1 labels"),
             "{text}"
         );
         let json = run_report(std::slice::from_ref(&r), 7, true, 86_400_000);

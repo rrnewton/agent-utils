@@ -25,41 +25,65 @@
 //! labels stays unmeasured until an operator labels real days.
 //!
 //! Ordinary English is what the corpus has to measure in quantity,
-//! and two reviews of `#3463 glossary-reference-classes` each showed
-//! a version of it stopping short. The first counted every
-//! sentence-initial count, so an open capitalised head learned to
-//! earn its capital. The second still invented a label from every
-//! closed head used as a verb (`we test 3 lanes, run 4 checks`),
-//! every person's initial (`Alice B`, `Mary K`), and every count a
-//! comma or a dash separated (`update, Lanes 3 failed, Messages 12
-//! arrived`), against a corpus that priced two verb cases and none
-//! of the rest. Four ordinary lines produced more invented labels
-//! than the corpus reported in total, which is exactly how a
-//! precision number stops meaning what a reader takes it to mean.
+//! and three reviews of `#3463 glossary-reference-classes` each
+//! showed a version of it stopping short. The first counted every
+//! sentence-initial count. The second still invented a label from
+//! every closed head used as a verb, every person's initial and
+//! every count a comma separated. The third was the instructive
+//! one: the exact lines from the second review passed, while an
+//! aimed fifty-case set just outside them invented 38 labels and
+//! missed 12, against a corpus reporting 108 hits, 3 invented and
+//! 26 missed. A list of examples isn't a class. The corpus had
+//! priced the previous review's spellings in quantity without yet
+//! pricing the families they stood for.
 //!
-//! The rules now refuse those shapes and the corpus carries them in
-//! quantity, so the numbers below include their cost. A digit with a
-//! plural noun behind it quantifies that noun where the head hasn't
-//! earned its capital, a subject or a modal settles a lowercase verb
-//! head even where the noun went unsaid, a lone capital behind an
-//! open head doesn't count at all, and every separator chat actually
-//! uses opens a fragment. On the fixtures as they stand, labels read
-//! 108 hits with 3 false positives and 26 misses, linked references
-//! 12 with none of either, bare references 17 with a bus route and a
-//! tilde fence invented, and deictic phrases 20 with a grammar
-//! example invented. The false positives are a shout, a tilde fence
-//! and a hex hash. The misses are the price, stated plainly:
-//! mixed-case names, spelled numbers, plurals, a decimal and a
-//! shouted line's acronym, beside real labels these rules give up —
-//! one behind a comma, a dash, a pipe or a bracket, one with a plural
-//! noun or a plural object behind it, and every open head with a lone
-//! capital. Precision is what this class was asked for, and a label
-//! nobody can tell from a count by shape alone is cheaper missed than
-//! invented. Fixture precision still isn't live precision, because
-//! synthetic lines can't say how often a real channel writes any of
-//! these shapes.
+//! The rules close a family where a class really exists, and the
+//! claim comes down to the mechanism where one doesn't. A plural
+//! open or acronym head with a plain digit is chat's inverted count
+//! in every position, which covers conjunctions, enumerations,
+//! arrows and emoji without treating `and` as a separator and
+//! losing the `Zephyr 2` beside it. Plurals answer to spelling, an
+//! acronym's lowercase `s` included, so `schemas`, `replicas`,
+//! `APIs` and `CPUs` quantify while `Physics 101` and `Atlas 3`
+//! stand. Verb cues anchor on a listed pronoun or modal or on any
+//! plural noun subject, looking back over negation and adverbs,
+//! where an adverb alone isn't an anchor and `the nightly build 5`
+//! keeps its label. Partitives take a counted or spelled whole and
+//! an adjective list keeps its commas. CSS really does own its
+//! vocabulary, so a declaration answers to closed keywords, colours,
+//! units and functions beside its own arity, and an unlisted scheme
+//! qualifies by the address shape behind its colon rather than by
+//! its name, with a colon straight in front of an issue reading as
+//! a category every time.
 //!
-//! Direct references also cover less than the name suggests, and the
+//! What shape can't tell apart stays priced rather than absorbed by
+//! a longer list. `Python 3 ships today` reads exactly like `test 3
+//! ships`, so predicate labels are misses in quantity, `Gate 3
+//! checks failed` at a fragment's start included where the same
+//! label mid-sentence still counts. Bare imperatives, collective
+//! and coordinated subjects, elliptical plurals in front of a real
+//! label, `Windows 11`, `Series 3`, hyphenated counts and
+//! two-letter initials stand beside them. On the bare side a comma
+//! list really does take another layer, so an issue standing where
+//! that layer would is a miss, while a plain wrap, a query string's
+//! `=`, an unknown variable and a Tailwind arbitrary value leak a
+//! colour. `ref:agent-utils#3463` masks as an app link and a
+//! capitalised `Intent:scan#42` doesn't.
+//!
+//! On the fixtures as they stand, labels read 145 hits with 18 false
+//! positives and 55 misses, linked references 12 with none of
+//! either, bare references 35 with 10 invented and 5 missed, and
+//! deictic phrases 20 with a grammar example invented. Those are
+//! fixture counts on a corpus aimed at the seams on purpose, so
+//! they look worse than a friendlier corpus would make them and
+//! they aren't an estimate of live precision either way: synthetic
+//! lines can't say how often a real channel writes any of these
+//! shapes. What they do say is that the families the rules claim
+//! and the families they give up are both in the measurement,
+//! which is the most this count should claim until an operator
+//! labels real days.
+//!
+////! Direct references also cover less than the name suggests, and the
 //! record says so rather than this comment alone: no configured ids,
 //! no file paths, no commit hashes, no user mentions, and neither
 //! the emoji nor the noun form of a short reference. A shouted list
@@ -89,7 +113,7 @@ use crate::glossary_dynamic::normalize;
 /// that changes the counts moves this and the metric's series with
 /// it, since an aggregate sums one series and mustn't pool two ideas
 /// of what a label is.
-pub const REFERENCE_EXTRACTOR: &str = "shown-reference-shapes/v3";
+pub const REFERENCE_EXTRACTOR: &str = "shown-reference-shapes/v4";
 
 /// Every shape one set of shown bodies held, occurrences in the order
 /// they stood. The metric stores counts alone; the names exist so the
@@ -417,9 +441,11 @@ fn prose(chars: &[char], masked: &[bool]) -> String {
 /// to the sentence. The host has to look like one, or `https://x` in
 /// an example would count beside a real link. Only `http`, `https`
 /// and `www.` count, because those are the addresses a reader could
-/// open from the text. A recognised scheme without slashes counts
-/// nothing and masks whole, while an unrecognised word in front of a
-/// colon isn't a scheme here, since `note:#3463` is a reference.
+/// open from the text. A scheme without slashes counts nothing and
+/// masks whole where its name is listed or the run behind its colon
+/// carries an address's shape, while a colon straight in front of
+/// an issue is a category in every case, since `note:#3463` and
+/// `data:#3463` are references.
 /// Every address-shaped run the scanner examines
 /// gets masked either way, refused ones included,
 /// since none of a malformed address's insides are prose the channel
@@ -520,12 +546,15 @@ fn scan_address(chars: &[char], masked: &mut [bool], i: usize, out: &mut Vec<Str
     end.max(i + 1)
 }
 
-/// Schemes whose address carries no `//`. The list is closed on
-/// purpose: any lowercase word in front of a colon can't qualify,
-/// because `note:#3463` and `issue:#3462` are references a reader
-/// made, and `API:JSON` is two acronyms. A scheme with a `+` in it
-/// (`web+demo:`) qualifies without a list entry, since ordinary chat
-/// doesn't write a word that way in front of a colon.
+/// Well-known schemes whose address carries no `//`, recognised
+/// whatever follows the colon. The list can't stand in for the class,
+/// since it was heavy on old schemes while chat pastes modern app
+/// links that nobody registered anywhere this code could read
+/// (`tg:resolve#45`, `chrome-extension:abc#44`,
+/// `com.example.app:open#44`). Those qualify by shape in
+/// `generic_scheme` instead. A scheme with a `+` in it (`web+demo:`)
+/// also qualifies without a list entry, since ordinary chat doesn't
+/// write a word that way in front of a colon.
 const OPAQUE_SCHEMES: &[&str] = &[
     "about",
     "acap",
@@ -579,11 +608,31 @@ const OPAQUE_SCHEMES: &[&str] = &[
 ];
 
 /// The length of a foreign scheme at `i` — a generic `scheme://`, or
-/// a recognised scheme whose address carries no slashes — where the
-/// run doesn't touch a word before it. None of them earns a linked
-/// count, but no fragment of one is a bare reference either:
+/// an opaque scheme whose address carries no slashes — where the run
+/// doesn't touch a word before it. None of them earns a linked count,
+/// but no fragment of one is a bare reference either:
 /// `ftp://example.com/#42`, `mailto:alice@example.com/#42`,
-/// `data:text/plain,CI#42` and `urn:isbn:123#42` all mask whole.
+/// `data:text/plain,CI#42`, `urn:isbn:123#42` and a modern app link
+/// such as `whatsapp:send#43` all mask whole.
+///
+/// An unlisted scheme qualifies by the address shape behind it, not by
+/// its name: a lowercase scheme — hyphens and reverse-DNS dots
+/// included — with an address's own punctuation in the run behind the
+/// colon (a path, a query, an `@`, or a fragment standing behind some
+/// content). That keeps the words chat puts in front of a colon for
+/// other reasons. `status:green` and `owner:alice` carry no address
+/// punctuation, `API:JSON` is two acronyms rather than a lowercase
+/// scheme, and a stylesheet property is the declaration reader's,
+/// parentheses included. The shape can't tell `ref:agent-utils#3463`
+/// from an app link, and a capitalised `Intent:scan#42` isn't the
+/// lowercase scheme apps write, so the corpus prices both.
+///
+/// One spelling is a category in every case: a colon straight in
+/// front of `#` and digits (`note:#3463`, `data:#3463`,
+/// `news:#3462`, `web+demo:#3463`). No opaque address consists of a
+/// bare fragment, while chat writes categories that way all the time,
+/// so a listed scheme word doesn't swallow the issue behind it
+/// either.
 fn generic_scheme(chars: &[char], masked: &[bool], i: usize) -> Option<usize> {
     if i > 0
         && !masked[i - 1]
@@ -609,11 +658,52 @@ fn generic_scheme(chars: &[char], masked: &[bool], i: usize) -> Option<usize> {
     {
         return None;
     }
+    // A category in front of an issue, whatever the word is.
+    if chars[end + 1] == '#' && chars.get(end + 2).is_some_and(|next| next.is_ascii_digit()) {
+        return None;
+    }
     let scheme: String = chars[i..end]
         .iter()
         .collect::<String>()
         .to_ascii_lowercase();
-    (scheme.contains('+') || OPAQUE_SCHEMES.contains(&scheme.as_str())).then_some(end + 1 - i)
+    if scheme.contains('+') || OPAQUE_SCHEMES.contains(&scheme.as_str()) {
+        return Some(end + 1 - i);
+    }
+    // The unlisted class, by shape: a lowercase scheme behind which
+    // the run carries an address's punctuation and no call's
+    // parentheses, and which isn't a stylesheet property.
+    let spelled = &chars[i..end];
+    if spelled.len() < 2
+        || !spelled[0].is_ascii_lowercase()
+        || !spelled[spelled.len() - 1].is_ascii_alphanumeric()
+        || !spelled
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
+        || takes_a_colour(&scheme)
+    {
+        return None;
+    }
+    // The run is judged only so far in, or a body full of refused
+    // colon words with no whitespace between them
+    // (`ab:cd:ef:…(`) would rescan the whole tail from every word.
+    // An app link whose first address punctuation stands further
+    // in than this leaks, which the bound's test names.
+    let mut rest = end + 1;
+    while rest < chars.len()
+        && rest - end <= 1024
+        && !masked[rest]
+        && !chars[rest].is_whitespace()
+        && !matches!(chars[rest], '<' | '>' | '"' | '|' | '`')
+    {
+        rest += 1;
+    }
+    let held = &chars[end + 1..rest];
+    (!held.contains(&'(')
+        && held
+            .iter()
+            .enumerate()
+            .any(|(at, c)| matches!(c, '/' | '?' | '=' | '@') || (at > 0 && *c == '#')))
+    .then_some(end + 1 - i)
 }
 
 /// Whether an authority's host looks like one. A bracketed IPv6 host
@@ -677,19 +767,552 @@ fn word_before(chars: &[char], masked: &[bool], at: usize) -> String {
     chars[start..end].iter().collect::<String>().to_lowercase()
 }
 
+/// The CSS named colours, whole. Unlike English, this vocabulary
+/// really is closed, which is why a list is the class here rather than
+/// a sample of one: `red` in a value is a colour and `tracked` never
+/// is, however the sentence around it runs.
+const CSS_COLOURS: &[&str] = &[
+    "aliceblue",
+    "antiquewhite",
+    "aqua",
+    "aquamarine",
+    "azure",
+    "beige",
+    "bisque",
+    "black",
+    "blanchedalmond",
+    "blue",
+    "blueviolet",
+    "brown",
+    "burlywood",
+    "cadetblue",
+    "chartreuse",
+    "chocolate",
+    "coral",
+    "cornflowerblue",
+    "cornsilk",
+    "crimson",
+    "cyan",
+    "darkblue",
+    "darkcyan",
+    "darkgoldenrod",
+    "darkgray",
+    "darkgreen",
+    "darkgrey",
+    "darkkhaki",
+    "darkmagenta",
+    "darkolivegreen",
+    "darkorange",
+    "darkorchid",
+    "darkred",
+    "darksalmon",
+    "darkseagreen",
+    "darkslateblue",
+    "darkslategray",
+    "darkslategrey",
+    "darkturquoise",
+    "darkviolet",
+    "deeppink",
+    "deepskyblue",
+    "dimgray",
+    "dimgrey",
+    "dodgerblue",
+    "firebrick",
+    "floralwhite",
+    "forestgreen",
+    "fuchsia",
+    "gainsboro",
+    "ghostwhite",
+    "gold",
+    "goldenrod",
+    "gray",
+    "green",
+    "greenyellow",
+    "grey",
+    "honeydew",
+    "hotpink",
+    "indianred",
+    "indigo",
+    "ivory",
+    "khaki",
+    "lavender",
+    "lavenderblush",
+    "lawngreen",
+    "lemonchiffon",
+    "lightblue",
+    "lightcoral",
+    "lightcyan",
+    "lightgoldenrodyellow",
+    "lightgray",
+    "lightgreen",
+    "lightgrey",
+    "lightpink",
+    "lightsalmon",
+    "lightseagreen",
+    "lightskyblue",
+    "lightslategray",
+    "lightslategrey",
+    "lightsteelblue",
+    "lightyellow",
+    "lime",
+    "limegreen",
+    "linen",
+    "magenta",
+    "maroon",
+    "mediumaquamarine",
+    "mediumblue",
+    "mediumorchid",
+    "mediumpurple",
+    "mediumseagreen",
+    "mediumslateblue",
+    "mediumspringgreen",
+    "mediumturquoise",
+    "mediumvioletred",
+    "midnightblue",
+    "mintcream",
+    "mistyrose",
+    "moccasin",
+    "navajowhite",
+    "navy",
+    "oldlace",
+    "olive",
+    "olivedrab",
+    "orange",
+    "orangered",
+    "orchid",
+    "palegoldenrod",
+    "palegreen",
+    "paleturquoise",
+    "palevioletred",
+    "papayawhip",
+    "peachpuff",
+    "peru",
+    "pink",
+    "plum",
+    "powderblue",
+    "purple",
+    "rebeccapurple",
+    "red",
+    "rosybrown",
+    "royalblue",
+    "saddlebrown",
+    "salmon",
+    "sandybrown",
+    "seagreen",
+    "seashell",
+    "sienna",
+    "silver",
+    "skyblue",
+    "slateblue",
+    "slategray",
+    "slategrey",
+    "snow",
+    "springgreen",
+    "steelblue",
+    "tan",
+    "teal",
+    "thistle",
+    "tomato",
+    "turquoise",
+    "violet",
+    "wheat",
+    "white",
+    "whitesmoke",
+    "yellow",
+    "yellowgreen",
+    "transparent",
+    "currentcolor",
+    "canvas",
+    "canvastext",
+    "linktext",
+    "visitedtext",
+    "activetext",
+    "buttonface",
+    "buttontext",
+    "buttonborder",
+    "field",
+    "fieldtext",
+    "highlight",
+    "highlighttext",
+    "selecteditem",
+    "selecteditemtext",
+    "mark",
+    "marktext",
+    "graytext",
+    "accentcolor",
+    "accentcolortext",
+];
+
+/// The keywords a colour-taking declaration's value may carry besides
+/// a colour: border and decoration styles, positions and repeats,
+/// gradient shapes and colour spaces, mask modes, and the words every
+/// property takes. CSS owns this vocabulary, so closing it stops
+/// ordinary prose reading as a value — the permissive check this
+/// replaces accepted any lowercase word, and `color: red see #3463`
+/// swallowed the issue because `see` looked like a keyword to it. A
+/// rarer keyword or function outside these sets leaks its colour
+/// instead, which is the safe side for a reference count and a named
+/// residual rather than a parser.
+const CSS_KEYWORDS: &[&str] = &[
+    "none",
+    "hidden",
+    "dotted",
+    "dashed",
+    "solid",
+    "double",
+    "groove",
+    "ridge",
+    "inset",
+    "outset",
+    "thin",
+    "medium",
+    "thick",
+    "auto",
+    "normal",
+    "inherit",
+    "initial",
+    "unset",
+    "revert",
+    "revert-layer",
+    "important",
+    "top",
+    "bottom",
+    "left",
+    "right",
+    "center",
+    "cover",
+    "contain",
+    "repeat",
+    "no-repeat",
+    "repeat-x",
+    "repeat-y",
+    "space",
+    "round",
+    "fixed",
+    "scroll",
+    "local",
+    "border-box",
+    "padding-box",
+    "content-box",
+    "margin-box",
+    "text",
+    "underline",
+    "overline",
+    "line-through",
+    "blink",
+    "wavy",
+    "straight",
+    "from-font",
+    "under",
+    "over",
+    "inter-word",
+    "filled",
+    "open",
+    "dot",
+    "circle",
+    "ellipse",
+    "closest-side",
+    "farthest-side",
+    "closest-corner",
+    "farthest-corner",
+    "srgb",
+    "srgb-linear",
+    "display-p3",
+    "a98-rgb",
+    "prophoto-rgb",
+    "rec2020",
+    "xyz",
+    "xyz-d50",
+    "xyz-d65",
+    "hsl",
+    "hwb",
+    "lab",
+    "lch",
+    "oklab",
+    "oklch",
+    "longer",
+    "shorter",
+    "increasing",
+    "decreasing",
+    "hue",
+    "alpha",
+    "luminance",
+    "match-source",
+    "no-clip",
+    "add",
+    "subtract",
+    "intersect",
+    "exclude",
+    "nonzero",
+    "evenodd",
+    "stretch",
+    "clone",
+    "slice",
+    "safe-area-inset-top",
+    "safe-area-inset-right",
+    "safe-area-inset-bottom",
+    "safe-area-inset-left",
+];
+
+/// The functions such a value may call. `url`, `src` and `image` are
+/// here with their arguments left unjudged by the caller, since a path
+/// isn't CSS vocabulary; everything else still answers token by token.
+const CSS_FUNCTIONS: &[&str] = &[
+    "var",
+    "env",
+    "attr",
+    "calc",
+    "min",
+    "max",
+    "clamp",
+    "round",
+    "mod",
+    "rem",
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "atan2",
+    "pow",
+    "sqrt",
+    "hypot",
+    "log",
+    "exp",
+    "abs",
+    "sign",
+    "rgb",
+    "rgba",
+    "hsl",
+    "hsla",
+    "hwb",
+    "lab",
+    "lch",
+    "oklab",
+    "oklch",
+    "color",
+    "color-mix",
+    "light-dark",
+    "linear-gradient",
+    "radial-gradient",
+    "conic-gradient",
+    "repeating-linear-gradient",
+    "repeating-radial-gradient",
+    "repeating-conic-gradient",
+    "image",
+    "image-set",
+    "cross-fade",
+    "url",
+    "src",
+    "element",
+    "paint",
+];
+
+/// Whether a property takes a colour, in any of the spellings a page
+/// team pastes: kebab-case, React's camelCase, or a quoted JSON key
+/// whose quotes the caller has already stepped over. Folding case and
+/// dropping the joins turns all three into one name, so `border-top`,
+/// `borderTop` and `"borderTop"` answer together, and `mask-image`
+/// stands beside `background-image` where it belongs.
+fn folded_property(property: &str) -> String {
+    let folded: String = property
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_'))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    // A vendor prefix isn't a different property: `-webkit-mask-image`
+    // is the spelling a page team still pastes for a mask.
+    // Only where the prefix was written as one, or `outline` would
+    // lose its first letter to Opera.
+    let lower = property.to_ascii_lowercase();
+    for vendor in ["-webkit-", "-moz-", "-ms-", "-o-", "webkit", "moz"] {
+        if lower.starts_with(vendor) {
+            let name: String = vendor.chars().filter(char::is_ascii_alphabetic).collect();
+            if let Some(rest) = folded.strip_prefix(&name) {
+                if !rest.is_empty() {
+                    return rest.to_owned();
+                }
+            }
+        }
+    }
+    folded
+}
+
+fn takes_a_colour(property: &str) -> bool {
+    let folded = folded_property(property);
+    // The properties are named rather than prefixed, or
+    // `border-width: 1px #3463` and `background-repeat: repeat
+    // #3463` would swallow an issue into a property that never
+    // took a colour, and `background-color` would borrow the
+    // shorthand's comma list.
+    property.starts_with("--")
+        || folded.ends_with("color")
+        || folded.ends_with("colour")
+        || folded.contains("shadow")
+        || matches!(
+            folded.as_str(),
+            "border"
+                | "bordertop"
+                | "borderbottom"
+                | "borderleft"
+                | "borderright"
+                | "borderblock"
+                | "borderinline"
+                | "borderblockstart"
+                | "borderblockend"
+                | "borderinlinestart"
+                | "borderinlineend"
+                | "borderimage"
+                | "borderimagesource"
+                | "background"
+                | "backgroundimage"
+                | "mask"
+                | "maskimage"
+                | "outline"
+                | "columnrule"
+                | "fill"
+                | "stroke"
+                | "hex"
+                | "textdecoration"
+                | "textemphasis"
+                | "textstroke"
+                | "scrollbar"
+                | "caret"
+        )
+}
+
+/// A hex colour's digits: three, four, six or eight, and nothing else.
+/// `#42` and `#12345` aren't colours in any declaration, so whatever
+/// stands in front of them they're references.
+fn hex_colour(body: &str) -> bool {
+    matches!(body.len(), 3 | 4 | 6 | 8) && body.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// A number, length, angle or percentage (`1px`, `-2px`, `.5`,
+/// `90deg`, `50%`, `2PX` folded). The unit has to come from CSS's own
+/// closed set, or `3lanes` would read as a length.
+fn css_number(token: &str) -> bool {
+    let body = token.strip_prefix(['-', '+']).unwrap_or(token);
+    let digits = body
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .count();
+    digits > 0
+        && body[..digits].chars().any(|c| c.is_ascii_digit())
+        && body[..digits].matches('.').count() <= 1
+        && matches!(
+            &body[digits..],
+            "" | "%"
+                | "px"
+                | "em"
+                | "rem"
+                | "ex"
+                | "ch"
+                | "cap"
+                | "ic"
+                | "lh"
+                | "rlh"
+                | "vw"
+                | "vh"
+                | "vmin"
+                | "vmax"
+                | "vi"
+                | "vb"
+                | "svw"
+                | "svh"
+                | "lvw"
+                | "lvh"
+                | "dvw"
+                | "dvh"
+                | "cqw"
+                | "cqh"
+                | "cqi"
+                | "cqb"
+                | "cqmin"
+                | "cqmax"
+                | "cm"
+                | "mm"
+                | "q"
+                | "in"
+                | "pt"
+                | "pc"
+                | "deg"
+                | "grad"
+                | "rad"
+                | "turn"
+                | "s"
+                | "ms"
+                | "fr"
+                | "dpi"
+                | "dpcm"
+                | "dppx"
+                | "x"
+                | "hz"
+                | "khz"
+        )
+}
+
 /// Whether the `#` at `at` stands in a stylesheet declaration that
 /// takes a colour. A colour word right in front of the hex only
 /// settles `color: #123456`; a real declaration puts a whole value
 /// between them (`border: 1px solid #123456`, `box-shadow: 0 0 4px
 /// #123456`, a gradient's second stop), so this reads the current
-/// declaration instead. The property has to take a colour, and
-/// everything between its colon and the hash has to read as a value —
-/// lengths, keywords, functions and earlier hex stops, with no
-/// article or conjunction — which is what keeps `border: 1px solid
-/// #123456, and #3463 landed` counting the issue beside the colour.
+/// declaration instead.
+///
+/// The property has to take a colour, and everything between its colon
+/// and the hash has to be CSS: lengths, the closed keyword and colour
+/// vocabularies, functions, custom properties and earlier hex stops,
+/// case-insensitively, since `border: 1px SOLID #123456` is still a
+/// declaration. The words a gradient borrows from English (`to`, `at`,
+/// `from`, `in`) count only where a gradient or a colour mix stands
+/// inside its call, as a relative colour's `from` and channel
+/// letters do, and arithmetic signs only inside a calculation.
+/// Arity matters beside vocabulary. Most properties take one colour
+/// and no comma outside parentheses, so `border: 1px solid #123456,
+/// #3463 landed` and `border: 1px solid red #3463` keep the issue,
+/// while `border-color` still takes its four. A background, a mask, a
+/// shadow or a custom property really does take a comma list, so a
+/// four-digit issue standing where the next layer would is a priced
+/// miss there rather than a rule this code pretends to have.
+///
+/// The lookback crosses a line only where the declaration visibly
+/// continues — an open parenthesis, a comma, the colon itself — which
+/// covers a formatted gradient without letting yesterday's declaration
+/// claim the next line's issue. A plain wrap with no punctuation
+/// leaks, and so does a declaration longer than the bounded lookback;
+/// a twenty-stop gradient fits inside it, and the corpus prices the
+/// wrap beside a query string whose `=` misnames the property, an
+/// unknown variable (`$brand:`, `theme:`) and a Tailwind arbitrary
+/// value (`bg-[#123456]`), none of which is a declaration this
+/// reader can see.
 fn stylesheet_colour(chars: &[char], masked: &[bool], at: usize) -> bool {
+    // The hash itself has to be a colour's shape first.
+    let digits: String = chars[at + 1..]
+        .iter()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if !hex_colour(&digits) {
+        return false;
+    }
     let mut start = at;
-    while start > 0 && at - start < 240 && !matches!(chars[start - 1], '\n' | ';' | '{' | '}') {
+    while start > 0 && at - start < 1024 {
+        let held = chars[start - 1];
+        if matches!(held, ';' | '{' | '}') {
+            break;
+        }
+        if held == '\n' {
+            // Cross the line only where punctuation says the
+            // declaration continues: `linear-gradient(`, a stop's
+            // comma, or `border:` with its value on the next line.
+            let mut before = start - 1;
+            while before > 0 && matches!(chars[before - 1], ' ' | '\t' | '\r') {
+                before -= 1;
+            }
+            if before == 0 || !matches!(chars[before - 1], '(' | ',' | ':' | '=' | '/') {
+                break;
+            }
+        }
         start -= 1;
     }
     let Some(separator) = (start..at)
@@ -699,7 +1322,8 @@ fn stylesheet_colour(chars: &[char], masked: &[bool], at: usize) -> bool {
         return false;
     };
     let mut end = separator;
-    while end > start && matches!(chars[end - 1], ' ' | '\t') {
+    // A quoted key keeps its closing quote in front of the colon.
+    while end > start && matches!(chars[end - 1], ' ' | '\t' | '\n' | '"' | '\'') {
         end -= 1;
     }
     let mut begin = end;
@@ -709,82 +1333,158 @@ fn stylesheet_colour(chars: &[char], masked: &[bool], at: usize) -> bool {
     {
         begin -= 1;
     }
-    let property: String = chars[begin..end]
-        .iter()
-        .collect::<String>()
-        .to_ascii_lowercase();
-    let takes_a_colour = property.starts_with("--")
-        || property.ends_with("color")
-        || property.ends_with("colour")
-        || property.contains("shadow")
-        || ["border", "background", "outline", "column-rule"]
-            .iter()
-            .any(|head| property == *head || property.starts_with(&format!("{head}-")))
-        || matches!(
-            property.as_str(),
-            "fill" | "stroke" | "hex" | "text-decoration" | "scrollbar" | "caret"
-        );
-    if !takes_a_colour {
+    let property: String = chars[begin..end].iter().collect();
+    if !takes_a_colour(&property) {
         return false;
     }
-    let value: String = (separator + 1..at)
+    let folded = folded_property(&property);
+    // Properties that really take a comma list of colours, and the
+    // few that take several colours with no commas at all.
+    let list = property.starts_with("--")
+        || folded.contains("shadow")
+        || matches!(
+            folded.as_str(),
+            "background" | "backgroundimage" | "mask" | "maskimage"
+        );
+    // How many colours stand outside parentheses before one more
+    // hash stops being part of the declaration. `border-color`
+    // takes four and its block and inline kin two, so a fifth hash
+    // is somebody's next thought the way a second one is elsewhere.
+    let arity = match folded.as_str() {
+        "bordercolor" => 4,
+        "borderblockcolor" | "borderinlinecolor" | "scrollbarcolor" => 2,
+        _ => 1,
+    };
+    let value: Vec<char> = (separator + 1..at)
         .filter(|&held| !masked[held])
         .map(|held| chars[held])
         .collect();
-    value
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '/' | '"' | '\''))
-        .filter(|token| !token.is_empty())
-        .all(|token| {
-            if let Some(hex) = token.strip_prefix('#') {
-                return !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit());
+    // Tokens with the parenthesis depth they stood at, so a comma or a
+    // colour inside `color-mix(…)` isn't the declaration's own, and
+    // a `url(…)` path doesn't answer to CSS vocabulary.
+    let mut tokens: Vec<(String, usize, bool)> = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut top_comma = false;
+    let mut held = String::new();
+    let flush = |held: &mut String, stack: &[String], tokens: &mut Vec<(String, usize, bool)>| {
+        if !held.is_empty() {
+            tokens.push((
+                std::mem::take(held).to_ascii_lowercase(),
+                stack.len(),
+                stack
+                    .iter()
+                    .any(|name| matches!(name.as_str(), "url" | "src")),
+            ));
+        }
+    };
+    for c in value {
+        if c.is_whitespace() || matches!(c, ',' | '(' | ')' | '/' | '"' | '\'' | '`') {
+            flush(&mut held, &stack, &mut tokens);
+            match c {
+                ',' if stack.is_empty() => top_comma = true,
+                '(' => stack.push(
+                    tokens
+                        .last()
+                        .map(|(token, _, _)| token.clone())
+                        .unwrap_or_default(),
+                ),
+                ')' => {
+                    stack.pop();
+                }
+                _ => {}
             }
-            if token.chars().any(|c| c.is_ascii_uppercase())
-                || matches!(
-                    token,
-                    "and"
-                        | "or"
-                        | "but"
-                        | "is"
-                        | "was"
-                        | "are"
-                        | "were"
-                        | "the"
-                        | "a"
-                        | "an"
-                        | "that"
-                        | "this"
-                        | "it"
-                        | "we"
-                        | "they"
-                        | "you"
-                        | "its"
-                        | "their"
-                        | "our"
-                        | "your"
-                        | "my"
-                )
-            {
-                return false;
-            }
-            // A length or a percentage (`1px`, `-2px`, `.5`, `90deg`,
-            // `50%`), or a keyword, function or custom property
-            // (`solid`, `linear-gradient`, `--brand`).
-            let body = token.strip_prefix(['-', '+']).unwrap_or(token);
-            let digits = body
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '.')
-                .count();
-            (digits > 0
-                && body[digits..]
+        } else {
+            held.push(c);
+        }
+    }
+    flush(&mut held, &stack, &mut tokens);
+    // A hash inside parentheses belongs to its function, so the
+    // declaration's own arity doesn't judge `color-mix(…)`'s stops.
+    let inside_a_call = !stack.is_empty();
+    if top_comma && !list && !inside_a_call {
+        return false;
+    }
+    let gradient = tokens
+        .iter()
+        .any(|(token, _, _)| token.contains("gradient") || token == "color-mix");
+    let calculation = tokens
+        .iter()
+        .any(|(token, _, _)| matches!(token.as_str(), "calc" | "min" | "max" | "clamp"));
+    // A relative colour borrows `from` and its channel letters
+    // (`rgb(from #123456 r g b)`), inside the call alone.
+    let relative = tokens.iter().any(|(token, _, _)| {
+        matches!(
+            token.as_str(),
+            "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "lab" | "lch" | "oklab" | "oklch" | "color"
+        )
+    });
+    let mut colours_stood = 0;
+    for (token, depth, in_url) in &tokens {
+        if *in_url {
+            continue;
+        }
+        let token = token.strip_prefix('!').unwrap_or(token);
+        // A hash that isn't a colour's shape ends the declaration
+        // outright, rather than merely not being a colour.
+        if token.strip_prefix('#').is_some_and(|hex| !hex_colour(hex)) {
+            return false;
+        }
+        let colour = if token.starts_with('#')
+            || CSS_COLOURS.contains(&token)
+            || matches!(
+                token,
+                "rgb"
+                    | "rgba"
+                    | "hsl"
+                    | "hsla"
+                    | "hwb"
+                    | "lab"
+                    | "lch"
+                    | "oklab"
+                    | "oklch"
+                    | "color"
+                    | "color-mix"
+                    | "light-dark"
+            ) {
+            true
+        } else if CSS_KEYWORDS.contains(&token)
+            || CSS_FUNCTIONS.contains(&token)
+            || css_number(token)
+            || (token.starts_with("--")
+                && token.len() > 2
+                && token[2..]
                     .chars()
-                    .all(|c| c.is_ascii_lowercase() || c == '%'))
-                || (!body.is_empty()
-                    && body
-                        .trim_start_matches('-')
-                        .chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-                    && body.chars().any(|c| c.is_ascii_lowercase()))
-        })
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+            || (*depth > 0
+                && ((gradient && matches!(token, "to" | "at" | "from" | "in"))
+                    || (calculation && matches!(token, "+" | "-" | "*"))
+                    || (relative
+                        && matches!(
+                            token,
+                            "from"
+                                | "r"
+                                | "g"
+                                | "b"
+                                | "h"
+                                | "s"
+                                | "l"
+                                | "c"
+                                | "a"
+                                | "x"
+                                | "y"
+                                | "z"
+                                | "w"
+                        ))))
+        {
+            false
+        } else {
+            return false;
+        };
+        if colour && *depth == 0 {
+            colours_stood += 1;
+        }
+    }
+    list || inside_a_call || colours_stood < arity
 }
 
 /// Issue and short references with no address in the shown text.
@@ -887,18 +1587,24 @@ fn bare_spans(chars: &[char], masked: &[bool]) -> Vec<(usize, usize, String)> {
             i = end;
             continue;
         }
+        // A declaration settles its own colours. A bare colour word
+        // with no colon (`color #123456 is the background`) settles
+        // only a canonical three- or six-digit hex, since `the border
+        // #3463 landed` is an issue standing beside a noun; a
+        // four-digit colour written that way is the priced leak.
         if stylesheet_colour(chars, masked, i)
-            || matches!(
-                word_before(chars, masked, start).as_str(),
-                "color"
-                    | "colour"
-                    | "background"
-                    | "hex"
-                    | "border"
-                    | "fill"
-                    | "stroke"
-                    | "outline"
-            )
+            || (matches!(digits, 3 | 6)
+                && matches!(
+                    word_before(chars, masked, start).as_str(),
+                    "color"
+                        | "colour"
+                        | "background"
+                        | "hex"
+                        | "border"
+                        | "fill"
+                        | "stroke"
+                        | "outline"
+                ))
         {
             i = end;
             continue;
@@ -1134,6 +1840,7 @@ const VERB_CUES: &[&str] = &[
     "wouldn't",
     "shouldn't",
     "mustn't",
+    "cannot",
     "please",
     "let's",
     "lets",
@@ -1163,12 +1870,18 @@ const VERB_CUES: &[&str] = &[
     "simply",
 ];
 
-/// Plurals whose spelling doesn't end in a plain `s`, and words that
-/// end in one without being plurals at all. The predicate verbs in
-/// the second list (`waits`, `owns`, `remains`) are there because
-/// `Gate 3 waits` is a label doing something, where `checks` and
-/// `hosts` stay plural nouns: `run 4 checks` is the shape being
-/// refused, and a label in front of one of those is a priced miss.
+/// Plurals whose spelling doesn't end in a plain `s`, singular words
+/// that end in one, and a short run of predicate verbs. The verbs
+/// (`waits`, `owns`, `remains`) are there because `Gate 3 waits` is a
+/// label doing something, where `checks` and `hosts` stay plural
+/// nouns: `run 4 checks` is the shape being refused, and a label in
+/// front of one of those is a priced miss. That list is a sample of
+/// intransitive verbs rather than the class, and it's deliberately not
+/// grown by whoever reviews it next — `Python 3 ships today` and
+/// `Zephyr 2 blocks lanes` read exactly like `test 3 ships` and
+/// `test 3 sports cars` by shape, so the corpus prices predicate
+/// labels in quantity instead of the list quietly absorbing every
+/// verb somebody happened to probe.
 const IRREGULAR_PLURALS: &[&str] = &[
     "people",
     "children",
@@ -1239,19 +1952,116 @@ const NOT_PLURALS: &[&str] = &[
     "needs",
 ];
 
+/// Singular words whose spelling ends in `s`, where spelling alone
+/// doesn't settle it: function words, Latin `-us` and Greek `-as`/`-os`
+/// nouns, and the `-ics` disciplines. This list stays small because
+/// it's the exception, not the rule — a word nobody listed reads as
+/// the regular plural its spelling most often is, and an unlisted
+/// singular in one of these families is a residual the changelog
+/// names rather than a suffix rule that declares a whole family
+/// singular by fiat.
+const SINGULAR_S: &[&str] = &[
+    "this",
+    "his",
+    "its",
+    "thus",
+    "plus",
+    "minus",
+    "news",
+    "lens",
+    "gas",
+    "canvas",
+    "atlas",
+    "alias",
+    "bias",
+    "christmas",
+    "texas",
+    "kansas",
+    "chaos",
+    "cosmos",
+    "ethos",
+    "pathos",
+    "rhinoceros",
+    "bus",
+    "status",
+    "apparatus",
+    "census",
+    "consensus",
+    "campus",
+    "virus",
+    "focus",
+    "bonus",
+    "corpus",
+    "genus",
+    "syllabus",
+    "prospectus",
+    "octopus",
+    "hippopotamus",
+    "nucleus",
+    "cactus",
+    "fungus",
+    "rhombus",
+    "terminus",
+    "stimulus",
+    "opus",
+    "iris",
+    "chassis",
+    "debris",
+    "physics",
+    "mathematics",
+    "economics",
+    "linguistics",
+    "phonetics",
+    "semantics",
+    "pragmatics",
+    "gymnastics",
+    "athletics",
+    "electronics",
+    "robotics",
+    "mechanics",
+    "thermodynamics",
+];
+
+/// Whether a word reads as a plural, by how English spells one.
+///
+/// An acronym with a lowercase `s` behind it (`APIs`, `CPUs`, `UIs`,
+/// `P0s`) is unambiguous, so it's judged before lowercasing erases
+/// the evidence. A regular plural then counts whatever vowel stands
+/// in front of its `s` — `schemas`, `replicas`, `menus`, `photos`,
+/// lowercase `apis`, and the `-es` spellings `buses` and `classes`
+/// alike — because the suffix rule this replaces rejected every
+/// `-as`, `-us`, `-is` and `-os` word and so invented a label from
+/// half the technical nouns chat counts. What spelling excludes is
+/// narrower and real: no regular plural ends in `ss` (`class` takes
+/// `-es`), and Greek `-sis`/`-xis` nouns (`analysis`, `crisis`,
+/// `axis`) aren't plurals either. The singulars spelling can't
+/// settle live in `SINGULAR_S`, which keeps `Physics 101`,
+/// `Atlas 3` and `Status 4` standing.
 fn plural_word(core: &str) -> bool {
+    let segment = core.rsplit('-').next().unwrap_or(core);
+    if let Some(base) = segment.strip_suffix('s') {
+        if base.len() >= 2
+            && base.chars().any(|c| c.is_ascii_uppercase())
+            && base
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
     let lower = core.to_lowercase();
     let word = lower.rsplit('-').next().unwrap_or(&lower);
     if IRREGULAR_PLURALS.contains(&word) {
         return true;
     }
     !NOT_PLURALS.contains(&word)
+        && !SINGULAR_S.contains(&word)
         && word.len() >= 3
         && word.chars().all(|c| c.is_ascii_lowercase())
         && word.ends_with('s')
-        && !["ss", "us", "is", "as", "os"]
-            .iter()
-            .any(|ending| word.ends_with(ending))
+        && !word.ends_with("ss")
+        && !word.ends_with("sis")
+        && !word.ends_with("xis")
 }
 
 /// Words that can't stand between a digit and the noun it quantifies,
@@ -1371,6 +2181,27 @@ const NOUN_PHRASE_STOPS: &[&str] = &[
     "off",
     "away",
     "together",
+    "since",
+    "unless",
+    "until",
+    "although",
+    "though",
+    "whether",
+    "whereas",
+    "against",
+    "without",
+    "within",
+    "upon",
+    "among",
+    "across",
+    "along",
+    "around",
+    "beyond",
+    "despite",
+    "except",
+    "toward",
+    "towards",
+    "instead",
 ];
 
 fn raw_prefix<'a>(raw: &'a str, core: &str) -> &'a str {
@@ -1382,14 +2213,66 @@ fn raw_suffix<'a>(raw: &'a str, core: &str) -> &'a str {
     raw.get(at..).unwrap_or_default()
 }
 
+/// Spelled cardinals, for a partitive that spells its whole
+/// (`3 out of five lanes`). Numbers are a closed class the way CSS
+/// keywords are, so the list is whole rather than sampled.
+const NUMBER_WORDS: &[&str] = &[
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+    "twenty",
+    "thirty",
+    "forty",
+    "fifty",
+    "sixty",
+    "seventy",
+    "eighty",
+    "ninety",
+    "hundred",
+    "thousand",
+    "dozen",
+    "million",
+    "billion",
+];
+
 /// Whether the digit at `tail` quantifies a noun behind it.
 /// `we test 3 lanes` is the plain shape, but chat puts modifiers in
 /// the way just as often (`3 new lanes`, `4 more checks`, `5 CI
-/// images`, `3 very new x-gate lanes`), and a partitive says it with
-/// `of` (`3 of the lanes`, `4 of them`). A digit whose phrase a comma
-/// or a full stop already ended quantifies nothing behind it, and a
-/// function word ends the search, which is what keeps `Box 5 again`,
-/// `Slot 9 took Shard 2` and `Step 12 of 14` standing.
+/// images`, `3 brand new freshly created gate lanes`), commas inside
+/// an adjective list included (`3 new, fast lanes`), and a partitive
+/// says it with `of` or `out of` (`3 of the lanes`, `3 of 5 lanes`,
+/// `3 out of five small hosts`, `4 of them`). A digit whose own
+/// phrase a comma or a full stop already ended quantifies nothing
+/// behind it, which isn't the same comma as the adjective list's, and
+/// a function word ends the search. That's what keeps `Box 5 again`,
+/// `Slot 9 took Shard 2`, `Step 12 of 14` and `Version 2 of the
+/// record` standing, while the partitive's stricter shape — an
+/// optional determiner run, one optional number, a few modifiers, then
+/// the plural — keeps `Version 2 of the record carries Page 5` from
+/// borrowing a noun out of the next clause. A real label with a whole
+/// behind it pays for all of this (`Step 12 of 14 checks passed`), and
+/// so does one where the next clause opens with an adjective
+/// (`build 5 landed, green lanes restarted`); the corpus prices both, beside
+/// the comma-then-plural clause the rule doesn't borrow from. The search stays bounded
+/// at a handful of tokens, so a longer modifier run than that is a
+/// residual rather than a scan.
 fn quantified_noun(raws: &[&str], cores: &[&str], tail: usize) -> bool {
     if raw_suffix(raws[tail], cores[tail]).chars().any(|c| {
         matches!(
@@ -1404,18 +2287,38 @@ fn quantified_noun(raws: &[&str], cores: &[&str], tail: usize) -> bool {
             && core.chars().any(|c| c.is_alphabetic())
             && !NOUN_PHRASE_STOPS.contains(&core.to_lowercase().as_str())
     };
+    // Punctuation that ends a noun phrase. A comma isn't here, since an
+    // adjective list carries its own.
+    let ends = |at: usize| {
+        raw_suffix(raws[at], cores[at])
+            .chars()
+            .any(|c| matches!(c, '.' | ';' | ':' | '!' | '?' | '|' | '/' | ')' | ']' | '}'))
+    };
     let Some(first) = cores.get(tail + 1) else {
         return false;
     };
-    if first.eq_ignore_ascii_case("of") {
-        for core in cores.iter().skip(tail + 2).take(4) {
-            let core = *core;
-            let lower = core.to_lowercase();
-            if lower == "them" || plural_word(core) {
-                return true;
-            }
+    let partitive = if first.eq_ignore_ascii_case("of") {
+        Some(tail + 2)
+    } else if first.eq_ignore_ascii_case("out")
+        && !ends(tail + 1)
+        && cores
+            .get(tail + 2)
+            .is_some_and(|held| held.eq_ignore_ascii_case("of"))
+    {
+        Some(tail + 3)
+    } else {
+        None
+    };
+    if let Some(mut at) = partitive {
+        // Determiners, then one number where the whole is spelled or
+        // counted out. A comma on either ends the partitive, which is
+        // how `Step 12 of 14, then step 13` keeps its label.
+        for _ in 0..2 {
+            let Some(core) = cores.get(at) else {
+                return false;
+            };
             if !matches!(
-                lower.as_str(),
+                core.to_lowercase().as_str(),
                 "the"
                     | "these"
                     | "those"
@@ -1428,26 +2331,129 @@ fn quantified_noun(raws: &[&str], cores: &[&str], tail: usize) -> bool {
                     | "its"
                     | "all"
                     | "both"
-            ) && !modifier(core)
-            {
+            ) {
+                break;
+            }
+            if ends(at) || raw_suffix(raws[at], core).contains(',') {
                 return false;
             }
+            at += 1;
+        }
+        if let Some(core) = cores.get(at) {
+            let number = (!core.is_empty() && core.chars().all(|c| c.is_ascii_digit()))
+                || NUMBER_WORDS.contains(&core.to_lowercase().as_str());
+            if number {
+                if ends(at) || raw_suffix(raws[at], core).contains(',') {
+                    return false;
+                }
+                at += 1;
+            }
+        }
+        let mut comma = false;
+        for seen in 0.. {
+            let Some(core) = cores.get(at) else {
+                return false;
+            };
+            if core.eq_ignore_ascii_case("them") || plural_word(core) {
+                // An adjective list's comma wants another adjective
+                // behind it (`3 of the new, fast lanes`). A plural
+                // straight behind a comma opens the next clause
+                // instead (`Version 2 of the record, lanes moved`),
+                // and borrowing it would cost the label.
+                return !comma;
+            }
+            if seen == 3 || !modifier(core) || ends(at) {
+                return false;
+            }
+            comma = raw_suffix(raws[at], core).contains(',');
+            at += 1;
         }
         return false;
     }
-    for at in tail + 1..=(tail + 4).min(cores.len().saturating_sub(1)) {
+    let mut comma = false;
+    for at in tail + 1..=(tail + 6).min(cores.len().saturating_sub(1)) {
         let core = cores[at];
         if plural_word(core) {
-            return true;
+            return !comma;
         }
-        if at == tail + 4
-            || !modifier(core)
-            || raw_suffix(raws[at], core)
-                .chars()
-                .any(|c| matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | '|' | '/'))
-        {
+        if at == tail + 6 || !modifier(core) || ends(at) {
             return false;
         }
+        comma = raw_suffix(raws[at], core).contains(',');
+    }
+    false
+}
+
+/// Whether something in front of a lowercase verb head puts it to
+/// work as a verb, looking back over the words English slips between
+/// a subject and its verb.
+///
+/// The anchor can be a listed cue — a pronoun, a modal, `please`,
+/// `then` — or any plural noun, since `teams test 3` and `operators
+/// check 8` use the head the same way `we test 3` does and a list of
+/// subjects would only sample them. Negation, `all` and adverbs stand
+/// in the way as often as not, so the lookback steps over `not`, `all`,
+/// `both`, their kin and any lowercase `-ly` word: `we do not test 3`,
+/// `we can safely test 3`, `please carefully check 8`, `let's all test
+/// 3` and `our teams regularly test 3` all reach their anchor. An
+/// adverb alone isn't an anchor, though, and that line is what keeps
+/// `the nightly build 5 failed` a label instead of a verb with an
+/// adjective in front of it. The price stands beside it: a bare
+/// imperative has no anchor at all (`test 3, run 4 and build 5 before
+/// lunch`, `carefully check 8`), a coordinated or collective subject
+/// isn't plural in spelling (`Alice and Bob test 3`, `the crew check
+/// 8`), and a plural noun in front of a real label in chat's elliptical
+/// register reads as its subject. Refusing fragment-start verb heads
+/// whole would close the imperatives and take `build 5 is green` with
+/// them, so the corpus prices these inventions instead. A separator
+/// ends the lookback, because `lanes, test 3 is red` is a list rather
+/// than a clause.
+fn verb_cued(raws: &[&str], cores: &[&str], head: usize) -> bool {
+    let mut at = head;
+    let mut skipped = 0;
+    while at > 0 {
+        at -= 1;
+        let core = cores[at];
+        if core.is_empty() {
+            return false;
+        }
+        let lower = core.to_lowercase();
+        if VERB_CUES.contains(&lower.as_str()) {
+            // `then, test 3` keeps its cue; a sentence that already
+            // ended doesn't lend one to the next.
+            return !raw_suffix(raws[at], core)
+                .chars()
+                .any(|c| matches!(c, '.' | '!' | '?' | ';'));
+        }
+        let transparent = matches!(
+            lower.as_str(),
+            "not"
+                | "all"
+                | "both"
+                | "even"
+                | "still"
+                | "perhaps"
+                | "maybe"
+                | "indeed"
+                | "ever"
+                | "too"
+                | "rather"
+                | "soon"
+                | "again"
+                | "later"
+                | "once"
+                | "twice"
+                | "together"
+                | "instead"
+                | "meanwhile"
+        ) || (core.len() >= 4
+            && core.ends_with("ly")
+            && core.chars().all(|c| c.is_ascii_lowercase()));
+        if transparent && skipped < 4 && !opens_fragment_after(raws[at]) {
+            skipped += 1;
+            continue;
+        }
+        return plural_word(core) && !opens_fragment_after(raws[at]);
     }
     false
 }
@@ -1614,37 +2620,65 @@ fn labels_in_line(line: &str, out: &mut Vec<String>) {
                     // checks`), and an open head is a common noun as
                     // readily as a name (`Team 5 members`). A closed
                     // head capitalised mid-sentence and an acronym
-                    // keep their labels, since `Gate 3 checks failed`
-                    // and `PR 12 checks failed` are what a capital is
-                    // for; `Python 3 packages broke` is the priced
-                    // miss on the open side.
+                    // keep their labels, since `we saw Gate 3 checks
+                    // fail` and `PR 12 checks failed` are what a
+                    // capital is for. At a fragment's start the same
+                    // `Gate 3 checks failed` hasn't earned it and reads
+                    // as a count, which the corpus prices rather than
+                    // an example quietly implying both positions work;
+                    // `Python 3 packages broke` is the priced miss on
+                    // the open side, beside the predicate labels.
                     let quantified = plain
                         && (kind == HeadKind::Open
                             || (kind == HeadKind::Closed && (lowercase || opens)))
                         && quantified_noun(&raws, &cores, i + 1);
-                    // A subject, a modal or an imperative adverb in
-                    // front of a lowercase verb head settles it even
-                    // where the noun went unsaid.
+                    // A subject or a modal in front of a lowercase
+                    // verb head settles it even where the noun went
+                    // unsaid, over whatever English slips between them.
                     let verb = plain
                         && kind == HeadKind::Closed
                         && lowercase
                         && VERB_HEADS.contains(&core.to_lowercase().as_str())
-                        && i > 0
-                        && VERB_CUES.contains(&cores[i - 1].to_lowercase().as_str());
+                        && verb_cued(&raws, &cores, i);
+                    // A plural open head with a plain digit behind it
+                    // is chat's inverted count register, in every
+                    // position. Separators were the wrong place to
+                    // close it, since chat joins status clauses with
+                    // `and`, `but`, `while`, `so` and `then`, numbers
+                    // them `1) 2)`, and splits them with arrows, plus
+                    // signs, check marks and emoji just as readily as
+                    // with commas — while treating `and` as a separator
+                    // would give up the `Zephyr 2` in `we use Python 3
+                    // and Zephyr 2` beside it. The head itself carries
+                    // the distinction: `Lanes`, `Messages`, `Errors`,
+                    // `Hosts` and `People` are plural common nouns where
+                    // most open label heads aren't. `Windows 11` is the
+                    // obvious price, and the corpus carries it beside
+                    // conjunction-joined labels that still count, so
+                    // neither side is a claim without its neighbour.
+                    // A plural acronym is the same register (`APIs 3
+                    // failed` keeps `API`, not `API 3`), while a
+                    // hyphen keeps `Windows-11`, since nobody writes a
+                    // count that way — and so invents `Lanes-3`, which
+                    // the corpus prices beside it.
+                    let plural_count = plain && kind != HeadKind::Closed && plural_word(core);
                     // A lone capital behind an open head is a person's
                     // initial as often as a label, and shape can't tell
                     // `Alice B replied` from `Moonbase B is next`. The
                     // closed heads keep the tail that exists for them
                     // (`Plan B`, `Family A`, `Model S`), a hyphen keeps
                     // `Zephyr-B`, and the corpus prices the open labels
-                    // this gives up beside the initials it stops
-                    // inventing.
+                    // this gives up beside the lone-capital initials it
+                    // stops inventing. Two-letter initials (`Alice BK`)
+                    // still read as acronyms, since that's what the
+                    // shape is, and they're priced as inventions.
                     let initial = !digits && kind == HeadKind::Open;
                     if tail != "I"
                         && clean_gap(&raws, &cores, i)
                         && !counted
                         && !quantified
                         && !verb
+                        && !plural_count
                         && !initial
                         && !(kind == HeadKind::Open && opens && digits)
                     {
@@ -1743,9 +2777,11 @@ fn shape_key(term: &str) -> String {
 /// can leave `#34` from an issue number or `www.` from an ordinary
 /// address. The last token is the only one whose completeness
 /// nobody knows, so dropping it protects every class at once. The
-/// cost is a small undercount where the cap happened to land on a
-/// space, and the record already carries `shown_bodies_cut` for a
-/// reader who wants to know how much of the day was clipped.
+/// cost is a small undercount whatever the cap landed on: a whole
+/// last token goes where the cap found a space, and so does any label
+/// or deictic phrase that spanned that token. The record already
+/// carries `shown_bodies_cut` for a reader who wants to know how much
+/// of the day was clipped.
 #[must_use]
 pub fn reference_shapes(bodies: &[(&str, bool)], known: &BTreeSet<String>) -> ReferenceShapes {
     let known: BTreeSet<String> = known
@@ -1823,13 +2859,19 @@ mod tests {
     }
 
     // The tail of the corpus carries ordinary English in quantity
-    // (`#3463`): sentence starts, headings, bullets and clocks, then
-    // closed heads used as verbs, person initials, comma- and
-    // dash-separated counts, schemes without slashes and stylesheet
-    // values, each in enough spellings that one example can't stand
-    // in for the shape. Every line expects what English means rather
-    // than what the rules find, so a real label behind a separator, a
-    // plural noun or a lone capital reads as the miss it is. Malformed,
+    // (`#3463`), and it's aimed at the rules' seams on purpose:
+    // sentence starts, headings, bullets and clocks, closed heads
+    // used as verbs, person initials, counts joined by punctuation
+    // and by words, regular plurals and partitives, predicate
+    // labels, schemes without slashes and stylesheet values in the
+    // spellings a page team pastes. Each family carries both sides,
+    // because a list of examples isn't a class and a corpus holding
+    // only the spellings a rule was written for prices the last
+    // review rather than the family it stood for. Every line expects
+    // what English means rather than what the rules find, so the
+    // counts look worse than a friendlier corpus would make them;
+    // that is the point, and they still aren't a live-precision
+    // estimate. Malformed,
     // foreign-scheme and cut addresses don't leak their insides while
     // a real bracketed host still counts, and a hex hash and a tilde
     // fence stay priced residuals.
@@ -2015,6 +3057,115 @@ mod tests {
         Line { bare: &["#3463"], ..line("border: 1px solid #123456, and #3463 landed") },
         Line { bare: &["#3463", "#3462"], ..line("the border is red; #3463 landed and color: #123456 was #3462") },
         line("background: linear-gradient(90deg, #111111 0%, #222222 50%, #333333 100%)"),
+
+        // The families behind the last review's examples (`#3463`
+        // delta review of 760c), each with both sides in quantity.
+        // A list of spellings isn't a class, so these lines aim at
+        // the seams: what the mechanism closes stands beside what
+        // it gives up, and the counts below price the remainder
+        // rather than a claim covering it. Counts joined by words
+        // first, since chat joins status clauses with `and` at
+        // least as often as it uses a comma.
+        line("Lanes 3 failed and Messages 12 arrived and Errors 3 remained"),
+        line("the update says Lanes 3 failed but Messages 12 arrived while Errors 3 remained"),
+        line("status: Lanes 3 failed so Messages 12 waited then Errors 3 cleared"),
+        line("1) Lanes 3 failed 2) Messages 12 arrived 3) Errors 3 remained"),
+        line("status -> Lanes 3 failed -> Messages 12 arrived & Errors 3 remained + Users 9 replied"),
+        line("status ✅ Lanes 3 failed ✓ Messages 12 arrived"),
+        Line { labels: &["API", "CPU", "PR"], ..line("APIs 3 failed and CPUs 8 restarted while PRs 12 waited") },
+        Line { labels: &["Python 3", "Zephyr 2", "Windows 11", "Windows 11"], ..line("we use Python 3 and Zephyr 2 and Windows 11 and Windows-11 here") },
+        Line { labels: &["Python 3", "Zephyr 2", "Moonbase 4", "Galaxy 5"], ..line("1) Python 3 landed 2) Zephyr 2 waited -> Moonbase 4 shipped & Galaxy 5 stayed") },
+        Line { labels: &["Physics 101", "Atlas 3", "Status 4", "Canvas 2", "Analysis 3", "Business 3"], ..line("we run Physics 101 and Atlas 3 and Status 4 and Canvas 2 and Analysis 3 and Business 3 here") },
+        Line { labels: &["Series 3", "Data 5"], ..line("we saw Series 3 and Data 5 here") },
+        line("Lanes-3 failed and Errors-3 remained"),
+        // Regular plurals in every vowel, acronym plurals, and the
+        // partitives and adjective lists that stand in the way.
+        line("Test 3 schemas, check 8 replicas and build 5 quotas"),
+        Line { labels: &["API", "CPU", "UI"], ..line("Test 3 APIs, check 8 CPUs and stage 2 UIs") },
+        line("Test 3 menus, plan 4 ideas, slice 5 cameras and check 6 deltas"),
+        line("Test 3 photos, run 4 videos, check 5 buses and build 6 classes"),
+        Line { labels: &["API"], ..line("Test 3 of the schemas. Check 8 of those APIs. Run 4 of the replicas.") },
+        Line { labels: &["P0", "GPU"], ..line("Test 3 P0s and check 4 GPUs") },
+        line("Test 3 of 5 lanes, run 4 of 8 checks and build 2 of 9 images"),
+        line("Test 3 out of five lanes and check 4 out of eight hosts"),
+        line("Test 3 of the 5 lanes, run 4 out of the eight hosts and build 1 of them"),
+        line("Test 3 of twenty five lanes and check 4 of all the hosts"),
+        line("Test 3 new, fast lanes and check 4 small, cheap hosts"),
+        line("Test 3 new, fast, cheap lanes and check 4 brand new freshly created gate lanes"),
+        line("check 4 very very very very very fast lanes"),
+        Line { labels: &["Step 12", "Version 2", "Page 5"], ..line("Step 12 of 14 checks passed and Version 2 of the record carries Page 5") },
+        Line { labels: &["Build 5", "Python 3"], ..line("we saw build 5 landed, green lanes restarted and Python 3 landed, lanes restarted") },
+        Line { labels: &["Version 2", "Build 5"], ..line("Version 2 of the record, lanes restarted and build 5 green, lanes restarted") },
+        // Verb cues over a noun subject, negation and adverbs, with
+        // the anchorless imperatives and the subjects spelling
+        // can't see priced as inventions beside them.
+        line("teams test 3, engineers build 5 and operators check 8"),
+        line("we can safely test 3 and should probably build 5"),
+        line("please carefully check 8, then immediately build 5"),
+        line("we do not test 3 before lunch and let's all build 5 today"),
+        line("we cannot test 3, teams soon build 5 and they again check 8"),
+        line("our teams regularly test 3 and operators all check 8 and teams together build 5"),
+        line("we should never really test 3 and they all still build 5"),
+        Line { labels: &["API", "CI"], ..line("APIs test 3 and CI lanes check 8") },
+        line("test 3, run 4 and build 5 before lunch"),
+        line("carefully check 8, then test 3, run 4 and build 5 before lunch"),
+        line("the teams in Berlin test 3 and Alice and Bob build 5 and the crew check 8"),
+        Line { labels: &["Build 5", "Build 5"], ..line("the nightly build 5 failed and the hosts build 5 runs on are new") },
+        Line { labels: &["Test 3"], ..line("lanes, test 3 is red and engineers and operators check 8") },
+        Line { labels: &["Build 5", "Test 3"], ..line("build 5 is green, test 3 is red") },
+        // Predicate labels in quantity. Shape can't tell `Python 3
+        // ships` from `test 3 ships`, so these are the price rather
+        // than a longer verb list, and the listed intransitives
+        // that still work stand beside them to show the boundary.
+        Line { labels: &["Python 3", "Zephyr 2", "Moonbase 4", "Galaxy 5"], ..line("we saw Python 3 ships today, Zephyr 2 blocks lanes, Moonbase 4 crashes and Galaxy 5 fails") },
+        Line { labels: &["Python 3", "Zephyr 2", "Moonbase 4"], ..line("we saw Python 3 lands tomorrow and Zephyr 2 breaks builds and Moonbase 4 passes checks") },
+        Line { labels: &["Row 7", "Gate 3", "Phase 2", "Build 5"], ..line("row 7 blocked lanes, gate 3 shipped fixes, phase 2 moved hosts and build 5 fixed bugs") },
+        Line { labels: &["Gate 3", "Test 3", "Gate 3"], ..line("Gate 3 checks failed. Test 3 checks passed. we saw Gate 3 checks fail") },
+        Line { labels: &["Gate 3", "PR 12"], ..line("Gate 3 checks failed and PR 12 checks failed") },
+        Line { labels: &["Python 3", "Zephyr 2", "Moonbase 4"], ..line("we saw Python 3 waits and Zephyr 2 holds and Moonbase 4 remains") },
+        Line { labels: &["Python 3", "Zephyr 2"], ..line("we saw Python 3 packages and Zephyr 2 hosts") },
+        Line { labels: &["PlayStation 5", "iPhone 15", "OAuth", "gRPC"], ..line("we use PlayStation 5, iPhone 15, OAuth and gRPC") },
+        line("I told Alice BK yesterday; John DS and Mary KL replied"),
+        // Stylesheets in the spellings a page team pastes, issues
+        // standing beside colours, and the comma lists and wraps
+        // that still lose one. CSS owns its vocabulary, so the
+        // value answers to a closed set here in a way English
+        // never could above.
+        line("borderTop: '1px solid #123456', borderBottom: '2px dashed #654321'"),
+        line("backgroundImage: 'linear-gradient(#111111, #222222)'"),
+        line("mask-image: linear-gradient(#111111, #222222); -webkit-mask-image: linear-gradient(#333333, #444444)"),
+        line("background: linear-gradient(\n  #111111,\n  #222222)"),
+        line("background: linear-gradient(\n  #111111 0%,\n  #222222 50%,\n  #333333 100%)"),
+        line("\"borderColor\": \"#123456\", \"backgroundColor\": \"#654321\""),
+        line("border: 1px SOLID #123456; outline: 2PX dashed #654321; BORDER-TOP: 1PX SOLID #111111"),
+        line("background: conic-gradient(from 90deg at center, #111111, #222222); border-image: linear-gradient(#111111, #222222) 30"),
+        line("color: var(--brand, #123456); border: 1px solid color-mix(in srgb, #111111 50%, #222222)"),
+        line("border: calc(1px + 2px) solid #123456; background: no-repeat center/cover #654321"),
+        line("border-color: CanvasText #123456; color: light-dark(#111111, #222222); stop-color: #333333"),
+        line("color: rgb(from #123456 r g b); background: radial-gradient(circle at center, #111111, #222222)"),
+        line("border-block-start: 1px solid #123456; text-stroke: 1px #654321"),
+        line("background: linear-gradient(#110011 0%, #110111 5%, #110211 10%, #110311 15%, #110411 20%, #110511 25%, #110611 30%, #110711 35%, #110811 40%, #110911 45%, #111011 50%, #111111 55%, #111211 60%, #111311 65%, #111411 70%, #111511 75%, #111611 80%, #111711 85%, #111811 90%, #111911 95%)"),
+        Line { bare: &["#3463"], ..line("border: 1px solid #123456, #3463 landed") },
+        Line { bare: &["#3463", "#3462", "#3461"], ..line("background: blue fix #3463 today; color: red see #3462; border: 1px solid red #3461") },
+        Line { bare: &["#3463", "#3462"], ..line("border: 1px solid #123456; #3463 landed; background-color: #123456 #3462") },
+        Line { bare: &["#3463", "#3462", "#3461"], ..line("border-width: 1px #3463; background-repeat: repeat #3462; border-style: solid #3461") },
+        Line { bare: &["#3463", "#3462"], ..line("border-color: #111111 #222222 #333333 #444444 #3463 landed; color: red to #3462") },
+        Line { bare: &["#3462"], ..line("border-image: linear-gradient(#111111, #222222), #3462") },
+        Line { bare: &["#3463"], ..line("background: #123456, #3463 landed") },
+        Line { bare: &["#3463"], ..line("box-shadow: 0 0 4px #123456, #3463 landed") },
+        Line { bare: &["#3463"], ..line("mask: linear-gradient(#111111, #222222), #3463 landed") },
+        Line { bare: &["#3463"], ..line("--brand: #123456, #3463 landed") },
+        line("border: 1px solid\n  #123456 and color:\n  #654321"),
+        line("$brand: #123456; theme: #654321; color #3463 is ours"),
+        line("background: url(x.png?v=1) #123456; background: url(data:image/png,abc) #654321"),
+        Line { bare: &["#3463"], ..line("bg-[#123456] and text-[#654321] and #3463") },
+        // App links by address shape rather than by name, beside
+        // the categories and the two shapes that collide with them.
+        line("intent:scan#42 chrome-extension:abc#44 tg:resolve#45 whatsapp:send#43 skype:alice#44 zoommtg:join#42"),
+        line("com.example.app:open#44 app2:open#45 slack://channel#46 web+demo:thing#51 key:id=7#42"),
+        line("MAILTO:alice@example.com/#42 DATA:text/plain,CI#43"),
+        Line { bare: &["#3463", "#3462", "#3461", "#3460", "#3459"], ..line("note:#3463 issue:#3462 data:#3461 news:#3460 web+demo:#3459") },
+        Line { labels: &["API", "JSON"], bare: &["agent-utils#3463"], ..line("ref:agent-utils#3463 Intent:scan#42 status:green owner:alice API:JSON") },
     ];
 
     fn multiset(shapes: &[&str]) -> BTreeMap<String, usize> {
@@ -2080,7 +3231,7 @@ mod tests {
             .collect();
         assert_eq!(
             counts,
-            vec![(108, 3, 26), (12, 0, 0), (17, 2, 0), (20, 1, 0)]
+            vec![(145, 18, 55), (12, 0, 0), (35, 10, 5), (20, 1, 0)]
         );
     }
 
@@ -2169,5 +3320,73 @@ mod tests {
             shapes.linked.is_empty() && shapes.bare.is_empty(),
             "{shapes:?}"
         );
+    }
+    #[test]
+    fn lookbacks_stay_bounded_and_name_what_the_bound_loses() {
+        // Every new lookback answers from a fixed window, so none of
+        // these bodies can cost the square of its own length: the
+        // stylesheet reader reads at most 1,024 characters behind a
+        // hash, the scheme reader judges at most that many behind a
+        // colon, the verb cues step over at most four words and the
+        // quantified noun looks a handful of tokens ahead. No timing
+        // stands here either; the shapes are the regression, and the
+        // losses at each bound are asserted rather than hidden.
+        let gradient = |stops: usize| {
+            format!(
+                "background: linear-gradient({})",
+                (0..stops)
+                    .map(|at| format!("#11{at:02}11 {at}%"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        // Twenty stops fit inside the window whole. Eighty don't,
+        // and the stops the colon no longer reaches leak as bare
+        // references, which is the declared price of the bound.
+        assert!(
+            reference_shapes(&[(&gradient(20), false)], &BTreeSet::new())
+                .bare
+                .is_empty()
+        );
+        assert!(
+            !reference_shapes(&[(&gradient(80), false)], &BTreeSet::new())
+                .bare
+                .is_empty()
+        );
+        // An app link whose first address punctuation stands past
+        // the scheme window leaks the same way, where an ordinary
+        // one masks whole.
+        let far = format!("app:{}#42", "x".repeat(1100));
+        assert_eq!(
+            reference_shapes(&[(&far, false)], &BTreeSet::new())
+                .bare
+                .len(),
+            1
+        );
+        assert!(
+            reference_shapes(&[("app:open#42", false)], &BTreeSet::new())
+                .bare
+                .is_empty()
+        );
+        // Many hashes, many refused colon words with no whitespace
+        // between them, and a long modifier run all finish, each
+        // hash and each colon word paying only for its own window.
+        let hashes = format!(
+            "background: linear-gradient({}) and #3463",
+            "#111111, ".repeat(2000)
+        );
+        assert!(reference_shapes(&[(&hashes, false)], &BTreeSet::new())
+            .bare
+            .contains(&"#3463".to_owned()));
+        let colons = format!("{}(", "ab:".repeat(5000));
+        assert!(reference_shapes(&[(&colons, false)], &BTreeSet::new())
+            .bare
+            .is_empty());
+        let modifiers = format!(
+            "we test 3 {}lanes and teams {}test 3",
+            "very ".repeat(2000),
+            "safely ".repeat(2000)
+        );
+        let _ = reference_shapes(&[(&modifiers, false)], &BTreeSet::new());
     }
 }

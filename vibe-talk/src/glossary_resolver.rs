@@ -612,9 +612,11 @@ pub struct Resolution {
     /// Resources spent.
     pub spend: Spend,
     /// One lookup record per seed, in caller order. An errored seed's
-    /// record keeps an empty outcome, as the old lookup left it, so the
-    /// caller stamps the error it answers with. Logging and redaction
-    /// stay with the caller.
+    /// record keeps an empty outcome, as the old lookup left it. Where
+    /// the resolver knows which way it failed its own code stands in
+    /// the record, and the caller stamps the error it answers with
+    /// only where nobody wrote one. Logging and redaction stay with
+    /// the caller.
     pub traces: Vec<crate::glossary_lookup_log::LookupRecord>,
 }
 
@@ -3520,8 +3522,10 @@ fn cross_channel_miss(
 /// source or usage dressed up can't read as a miss: none of them is a
 /// judgement that this channel holds no definition. Only an explicit
 /// decline is. The record keeps an empty outcome, as every errored
-/// seed's does, so the caller stamps the error it answers with, and
-/// the node keeps its evidence, since Daily's lookup-error request
+/// seed's does, while the resolver's own code for which way the
+/// retry failed stands in it — the caller writes its API code only
+/// where the resolver didn't — and the node keeps its evidence,
+/// since Daily's lookup-error request
 /// still wants messages to point at.
 fn scope_retry_error(
     selected: &str,
