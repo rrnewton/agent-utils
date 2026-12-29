@@ -584,8 +584,10 @@ impl SystemLabels {
             )
             .await
             .expect("the internal read answered");
+            // Settle each view's behind-read before starting the next so Main's
+            // serve-correction pass cannot race Thread(WEEKLY)'s cache write.
+            filled(&self.state).await;
         }
-        filled(&self.state).await;
     }
 
     async fn assert_no_system_rows(&self) {

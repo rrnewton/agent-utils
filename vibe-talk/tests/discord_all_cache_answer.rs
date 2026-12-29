@@ -930,13 +930,14 @@ async fn an_access_refusal_behind_a_copy_answer_reaches_the_next_read() {
     )
     .await;
     assert!(texts(&body).contains(&"a two".to_owned()), "{body}");
-    assert_eq!(d.flat_reads(), 1, "the behind read was the refused one");
 
     // The refusal is kept for the next read: it answers with the refusal, never hides
-    // behind the copy for good. The wait is the keep's own event, backstopped.
+    // behind the copy for good. The wait is the keep's own event, backstopped; check the
+    // spawned behind-read count only after `kept` proves the behind read has actually run.
     tokio::time::timeout(WAIT, &mut kept)
         .await
         .expect("the refused behind read was kept for the next read");
+    assert_eq!(d.flat_reads(), 1, "the behind read was the refused one");
     let (status, body) = call(
         &d.state,
         "/api/v1/channels/1111111111/timeline?view=flat&limit=4&reason=poll",
