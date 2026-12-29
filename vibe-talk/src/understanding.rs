@@ -167,7 +167,20 @@ pub const RECORD_VERSION: u32 = 7;
 /// 7): the repair counts carry the drafts too large to check, which an
 /// older record doesn't say and a defaulted zero mustn't pool into
 /// this series.
-pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v10";
+///
+/// `v11` (`#3463 glossary-reference-classes`) makes the label count
+/// mean something beyond sentence starts, and the reference shapes
+/// move to `shown-reference-shapes/v3` with it. Closed heads used as
+/// verbs, person initials and counts separated by commas, dashes or
+/// pipes no longer invent labels, because a digit with a plural noun
+/// behind it quantifies that noun, a lone capital behind an open head
+/// doesn't count, and every separator chat uses opens a fragment.
+/// Recognised schemes without slashes and stylesheet declarations
+/// also stop leaking bare references. Candidates and grounded rates
+/// don't move, but the label and bare counts aren't the `v10` counts,
+/// so no series pools them. No field changes, so the record shape
+/// stays 7.
+pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v11";
 /// The aggregate export's own schema name (`#3457`). A report
 /// generator refuses a schema it doesn't know rather than formatting
 /// counts whose meaning moved under it. `v2` is the drafts too large
@@ -628,8 +641,8 @@ pub struct UnderstandingRecord {
     /// means the counts beside it are no data, never a measured zero.
     #[serde(default)]
     pub reference_extractor: String,
-    /// Reference shapes in the shown bodies, counted. Labels nobody
-    /// registered or reported, addresses carried whole, bare issue
+    /// Reference shapes in the shown bodies, counted. Labels outside
+    /// the kept register, addresses carried whole, bare issue
     /// and short references, and closed-list deictic phrases; see
     /// [`crate::glossary_references`] for what each shape doesn't claim.
     #[serde(default)]
@@ -2624,7 +2637,7 @@ mod tests {
         }
         let text = run_report(std::slice::from_ref(&r), 7, false, 86_400_000);
         assert!(
-            text.contains("reference shapes [shown-reference-shapes/v2] 1 labels"),
+            text.contains("reference shapes [shown-reference-shapes/v3] 1 labels"),
             "{text}"
         );
         let json = run_report(std::slice::from_ref(&r), 7, true, 86_400_000);

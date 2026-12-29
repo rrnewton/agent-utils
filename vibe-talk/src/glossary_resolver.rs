@@ -3905,8 +3905,10 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
             || term.split_whitespace().count() > dyn_gloss::MAX_TERM_WORDS
         {
             trace.error = Some("term_too_long".to_owned());
+            let mut node = bare_node(&selected, Status::Dangling(Dangling::LookupError), true);
+            node.evidence = references;
             return seed_error(
-                bare_node(&selected, Status::Dangling(Dangling::LookupError), true),
+                node,
                 ResolveError::Summarizer(crate::summarize::SummaryError::Shape(
                     "the glossary answer named a term longer than a selection may be".to_owned(),
                 )),
@@ -3924,8 +3926,10 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
             });
         let Some(definition_text) = definition_text else {
             trace.error = Some("no_definition".to_owned());
+            let mut node = bare_node(&selected, Status::Dangling(Dangling::LookupError), true);
+            node.evidence = references;
             return seed_error(
-                bare_node(&selected, Status::Dangling(Dangling::LookupError), true),
+                node,
                 ResolveError::Summarizer(crate::summarize::SummaryError::Shape(
                     "the glossary answer carried no definition".to_owned(),
                 )),

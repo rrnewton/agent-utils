@@ -151,11 +151,11 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
             "record_version": 7,
             "model": "model-a",
             "prompt_fingerprint": 111,
-            "reference_extractor": "shown-reference-shapes/v2",
+            "reference_extractor": "shown-reference-shapes/v3",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -284,11 +284,11 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
             "record_version": 7,
             "model": "model-a",
             "prompt_fingerprint": 111,
-            "reference_extractor": "shown-reference-shapes/v2",
+            "reference_extractor": "shown-reference-shapes/v3",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -529,11 +529,11 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
             "record_version": 7,
             "model": "",
             "prompt_fingerprint": 0,
-            "reference_extractor": "shown-reference-shapes/v2",
+            "reference_extractor": "shown-reference-shapes/v3",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -653,11 +653,11 @@
         },
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
             "record_version": 7,
             "model": "model-a",
             "prompt_fingerprint": 111,
-            "reference_extractor": "shown-reference-shapes/v2",
+            "reference_extractor": "shown-reference-shapes/v3",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -785,11 +785,11 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
             "record_version": 7,
             "model": "model-b",
             "prompt_fingerprint": 111,
-            "reference_extractor": "shown-reference-shapes/v2",
+            "reference_extractor": "shown-reference-shapes/v3",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -918,11 +918,11 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
             "record_version": 7,
             "model": "",
             "prompt_fingerprint": 0,
-            "reference_extractor": "shown-reference-shapes/v2",
+            "reference_extractor": "shown-reference-shapes/v3",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -1042,11 +1042,11 @@
         },
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
             "record_version": 7,
             "model": "model-b",
             "prompt_fingerprint": 111,
-            "reference_extractor": "shown-reference-shapes/v2",
+            "reference_extractor": "shown-reference-shapes/v3",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -1296,11 +1296,11 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
         "record_version": 7,
         "model": "model-a",
         "prompt_fingerprint": 111,
-        "reference_extractor": "shown-reference-shapes/v2",
+        "reference_extractor": "shown-reference-shapes/v3",
         "glossary_cap": 8,
         "daily_max_messages": 400
       },
@@ -1755,11 +1755,11 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
         "record_version": 7,
         "model": "",
         "prompt_fingerprint": 0,
-        "reference_extractor": "shown-reference-shapes/v2",
+        "reference_extractor": "shown-reference-shapes/v3",
         "glossary_cap": 8,
         "daily_max_messages": 400
       },
@@ -1988,11 +1988,11 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v10",
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
         "record_version": 7,
         "model": "model-b",
         "prompt_fingerprint": 111,
-        "reference_extractor": "shown-reference-shapes/v2",
+        "reference_extractor": "shown-reference-shapes/v3",
         "glossary_cap": 8,
         "daily_max_messages": 400
       },

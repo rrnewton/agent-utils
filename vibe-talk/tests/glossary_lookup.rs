@@ -2707,6 +2707,35 @@ async fn only_a_declining_retry_earns_the_cross_channel_miss() {
     }
 }
 
+/// `#3463` delta review: a press's log line keeps which way its scope
+/// retry failed. The resolver recorded `scope_retry_garbage` and the
+/// route then overwrote it with the API's own code wherever the
+/// outcome stood empty, so the line said a retry ran and nothing
+/// about what it did. The shipped tests called the resolver directly,
+/// which is why they stayed green; this one goes through the router.
+#[tokio::test]
+async fn a_press_keeps_the_code_its_scope_retry_failed_with() {
+    let (state, summarizer, dir, _local_id, foreign_id, _usage_id) = local_and_foreign("").await;
+    summarizer.answer_prompts_with(vec![
+        foreign_answer(&foreign_id),
+        "the moonbase thing, probably the sweep".to_owned(),
+    ]);
+    let app = vibe_talk::http::router(state);
+    let (status, body) = post(
+        &app,
+        &lookup_path(),
+        Some(WRITE_TOKEN),
+        &json!({"selected": "moonbase", "context": "moonbase ran late again"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let records = vibe_talk::glossary_lookup_log::read_records(dir.path());
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].outcome, "error");
+    assert!(records[0].scope_retry, "{records:?}");
+    assert_eq!(records[0].error.as_deref(), Some("scope_retry_garbage"));
+}
+
 /// `#3463`: a retry can't starve a later seed. Daily gives a batch
 /// one first attempt per term, and a retry charged to that shared
 /// pool would let the first term's disobedient model spend the second

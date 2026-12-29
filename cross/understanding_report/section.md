@@ -8,18 +8,18 @@ Daily Discuss over 7 ET days, 2026-12-23 to 2026-12-29, by period end. Torn reco
 - 2026-12-24 — 1 runs
   - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v7 · model-a · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
 - 2026-12-25 — 1 runs
-  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v10 · model-a · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
+  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v11 · model-a · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
 - 2026-12-26 — 2 runs
-  - Summarised, whole period shown, unknown list capped (summary) [shown-glossary-terms-plus-reported-unknowns/v10 · model-a · prompt 111]: 1 runs, 4 shown messages, no language rate
-  - Summarised, truncated, unknowns reported (merge) [shown-glossary-terms-plus-reported-unknowns/v10 · model-a · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
+  - Summarised, whole period shown, unknown list capped (summary) [shown-glossary-terms-plus-reported-unknowns/v11 · model-a · prompt 111]: 1 runs, 4 shown messages, no language rate
+  - Summarised, truncated, unknowns reported (merge) [shown-glossary-terms-plus-reported-unknowns/v11 · model-a · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
 - 2026-12-27 — 2 runs
-  - Quiet, unproven [shown-glossary-terms-plus-reported-unknowns/v10 · no model ran · prompt 0]: 1 runs, 0 shown messages, no language rate
-  - Summarised, whole period shown, no unknown heading (summary) [shown-glossary-terms-plus-reported-unknowns/v10 · model-a · prompt 111]: 1 runs, 4 shown messages, no language rate
+  - Quiet, unproven [shown-glossary-terms-plus-reported-unknowns/v11 · no model ran · prompt 0]: 1 runs, 0 shown messages, no language rate
+  - Summarised, whole period shown, no unknown heading (summary) [shown-glossary-terms-plus-reported-unknowns/v11 · model-a · prompt 111]: 1 runs, 4 shown messages, no language rate
 - 2026-12-28 — 1 runs
-  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v10 · model-b · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
+  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v11 · model-b · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
 - 2026-12-29 — 2 runs
-  - Empty, nothing substantive held [shown-glossary-terms-plus-reported-unknowns/v10 · no model ran · prompt 0]: 1 runs, 0 shown messages, no language rate
-  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v10 · model-b · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
+  - Empty, nothing substantive held [shown-glossary-terms-plus-reported-unknowns/v11 · no model ran · prompt 0]: 1 runs, 0 shown messages, no language rate
+  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v11 · model-b · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
 
 ### 7 days, series kept apart
 
@@ -40,7 +40,7 @@ Extractor `shown-glossary-terms-plus-reported-unknowns/v7`, record shape 5, prom
 
 > **Series break.** The extractor, model, prompt or caps differ from the summarised series above, so these rates aren't pooled with it and no headline spans the break.
 
-Extractor `shown-glossary-terms-plus-reported-unknowns/v10`, record shape 7, prompt fingerprint 111, reference extractor `shown-reference-shapes/v2`, learning cap 8, fetch bound 400. Period ends 2026-12-25 to 2026-12-27 ET.
+Extractor `shown-glossary-terms-plus-reported-unknowns/v11`, record shape 7, prompt fingerprint 111, reference extractor `shown-reference-shapes/v3`, learning cap 8, fetch bound 400. Period ends 2026-12-25 to 2026-12-27 ET.
 
 **Summarised, whole period shown, unknowns reported (summary)** — 1 runs in 1 channels, period ends 2026-12-25 to 2026-12-25 ET.
 - Denominators: 5 period messages held (40 words), 4 shown (3 unread, 1 settled, 0 owner, 0 bodies cut) carrying 31 shown words; 0 noise and 0 system messages hidden, 5 candidates in 7 occurrences, 3 of them defined and seen.
@@ -78,7 +78,7 @@ Extractor `shown-glossary-terms-plus-reported-unknowns/v10`, record shape 7, pro
 
 #### Series 3 — no model ran
 
-Extractor `shown-glossary-terms-plus-reported-unknowns/v10`, record shape 7, prompt fingerprint 0, reference extractor `shown-reference-shapes/v2`, learning cap 8, fetch bound 400. Period ends 2026-12-27 to 2026-12-29 ET.
+Extractor `shown-glossary-terms-plus-reported-unknowns/v11`, record shape 7, prompt fingerprint 0, reference extractor `shown-reference-shapes/v3`, learning cap 8, fetch bound 400. Period ends 2026-12-27 to 2026-12-29 ET.
 
 **Empty, nothing substantive held** — 1 runs in 1 channels, period ends 2026-12-29 to 2026-12-29 ET.
 - Denominators: 0 period messages held (0 words), 0 shown (0 unread, 0 settled, 0 owner, 0 bodies cut) carrying 0 shown words; 0 noise and 0 system messages hidden, 0 candidates in 0 occurrences, 0 of them defined and seen.
@@ -94,7 +94,7 @@ Extractor `shown-glossary-terms-plus-reported-unknowns/v10`, record shape 7, pro
 
 > **Series break.** The extractor, model, prompt or caps differ from the summarised series above, so these rates aren't pooled with it and no headline spans the break.
 
-Extractor `shown-glossary-terms-plus-reported-unknowns/v10`, record shape 7, prompt fingerprint 111, reference extractor `shown-reference-shapes/v2`, learning cap 8, fetch bound 400. Period ends 2026-12-28 to 2026-12-29 ET.
+Extractor `shown-glossary-terms-plus-reported-unknowns/v11`, record shape 7, prompt fingerprint 111, reference extractor `shown-reference-shapes/v3`, learning cap 8, fetch bound 400. Period ends 2026-12-28 to 2026-12-29 ET.
 
 **Summarised, whole period shown, unknowns reported (summary)** — 2 runs in 1 channels, period ends 2026-12-28 to 2026-12-29 ET.
 - Denominators: 10 period messages held (80 words), 8 shown (6 unread, 2 settled, 0 owner, 0 bodies cut) carrying 62 shown words; 0 noise and 0 system messages hidden, 10 candidates in 14 occurrences, 6 of them defined and seen.

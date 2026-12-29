@@ -4937,7 +4937,13 @@ pub async fn glossary_lookup(
     if let Err(error) = &result {
         if record.outcome.is_empty() {
             record.outcome = "error".to_owned();
-            record.error = Some(error.code.to_owned());
+            // The resolver's own code stands where it wrote one
+            // (`#3463`): a press whose scope retry came back garbage
+            // kept `scope_retry: true` and lost which way the retry
+            // failed, because the API's code overwrote it here.
+            if record.error.is_none() {
+                record.error = Some(error.code.to_owned());
+            }
         }
     }
     crate::glossary_lookup_log::file(&state, &mut record, now).await;

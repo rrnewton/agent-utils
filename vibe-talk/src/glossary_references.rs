@@ -24,26 +24,40 @@
 //! what they say, while how often a real channel's caps words are
 //! labels stays unmeasured until an operator labels real days.
 //!
-//! The first version's corpus didn't measure ordinary English in
-//! quantity, and the cold review of `#3463
-//! glossary-reference-classes` showed what that hid: `Tests 3` stood
-//! as one false positive where sentence-initial counts were a
-//! systematic shape the extractor counted every time. The corpus now
-//! carries counts at sentence starts, behind headings and bullets,
-//! beside clocks, and in closed heads used as verbs, and the label
-//! rule asks an open capitalised head to earn its capital. The
-//! fixtures look worse for it, which is the measurement improving
-//! rather than the extractor getting worse. On them as they stand,
-//! labels read 84 hits with 6 false positives and 10 misses, linked
-//! references 12 with none of either, bare references 12 with a bus
-//! route and a tilde fence invented, and deictic phrases 20 with a
-//! grammar example invented. The label false positives are a shout,
-//! a mid-sentence heading count, two closed heads used as verbs, a
-//! tilde fence and a hex hash; the misses are mixed-case names,
-//! spelled numbers, plurals, a decimal, a shouted line's acronym,
-//! and a real label at a sentence or heading start, which nobody can
-//! tell from a count by shape alone. They're priced in the test
-//! rather than chased with rules that would invent ordinary words.
+//! Ordinary English is what the corpus has to measure in quantity,
+//! and two reviews of `#3463 glossary-reference-classes` each showed
+//! a version of it stopping short. The first counted every
+//! sentence-initial count, so an open capitalised head learned to
+//! earn its capital. The second still invented a label from every
+//! closed head used as a verb (`we test 3 lanes, run 4 checks`),
+//! every person's initial (`Alice B`, `Mary K`), and every count a
+//! comma or a dash separated (`update, Lanes 3 failed, Messages 12
+//! arrived`), against a corpus that priced two verb cases and none
+//! of the rest. Four ordinary lines produced more invented labels
+//! than the corpus reported in total, which is exactly how a
+//! precision number stops meaning what a reader takes it to mean.
+//!
+//! The rules now refuse those shapes and the corpus carries them in
+//! quantity, so the numbers below include their cost. A digit with a
+//! plural noun behind it quantifies that noun where the head hasn't
+//! earned its capital, a subject or a modal settles a lowercase verb
+//! head even where the noun went unsaid, a lone capital behind an
+//! open head doesn't count at all, and every separator chat actually
+//! uses opens a fragment. On the fixtures as they stand, labels read
+//! 108 hits with 3 false positives and 26 misses, linked references
+//! 12 with none of either, bare references 17 with a bus route and a
+//! tilde fence invented, and deictic phrases 20 with a grammar
+//! example invented. The false positives are a shout, a tilde fence
+//! and a hex hash. The misses are the price, stated plainly:
+//! mixed-case names, spelled numbers, plurals, a decimal and a
+//! shouted line's acronym, beside real labels these rules give up —
+//! one behind a comma, a dash, a pipe or a bracket, one with a plural
+//! noun or a plural object behind it, and every open head with a lone
+//! capital. Precision is what this class was asked for, and a label
+//! nobody can tell from a count by shape alone is cheaper missed than
+//! invented. Fixture precision still isn't live precision, because
+//! synthetic lines can't say how often a real channel writes any of
+//! these shapes.
 //!
 //! Direct references also cover less than the name suggests, and the
 //! record says so rather than this comment alone: no configured ids,
@@ -75,7 +89,7 @@ use crate::glossary_dynamic::normalize;
 /// that changes the counts moves this and the metric's series with
 /// it, since an aggregate sums one series and mustn't pool two ideas
 /// of what a label is.
-pub const REFERENCE_EXTRACTOR: &str = "shown-reference-shapes/v2";
+pub const REFERENCE_EXTRACTOR: &str = "shown-reference-shapes/v3";
 
 /// Every shape one set of shown bodies held, occurrences in the order
 /// they stood. The metric stores counts alone; the names exist so the
@@ -403,8 +417,11 @@ fn prose(chars: &[char], masked: &[bool]) -> String {
 /// to the sentence. The host has to look like one, or `https://x` in
 /// an example would count beside a real link. Only `http`, `https`
 /// and `www.` count, because those are the addresses a reader could
-/// open from the text; every address-shaped run the scanner examines
-/// gets masked either way, refused ones and other schemes included,
+/// open from the text. A recognised scheme without slashes counts
+/// nothing and masks whole, while an unrecognised word in front of a
+/// colon isn't a scheme here, since `note:#3463` is a reference.
+/// Every address-shaped run the scanner examines
+/// gets masked either way, refused ones included,
 /// since none of a malformed address's insides are prose the channel
 /// wrote as words.
 ///
@@ -503,9 +520,70 @@ fn scan_address(chars: &[char], masked: &mut [bool], i: usize, out: &mut Vec<Str
     end.max(i + 1)
 }
 
-/// The length of a generic `scheme://` at `i`, where the run doesn't
-/// touch a word before it. `ftp://example.com/#42` earns no linked
-/// count, but its fragment isn't a bare reference either.
+/// Schemes whose address carries no `//`. The list is closed on
+/// purpose: any lowercase word in front of a colon can't qualify,
+/// because `note:#3463` and `issue:#3462` are references a reader
+/// made, and `API:JSON` is two acronyms. A scheme with a `+` in it
+/// (`web+demo:`) qualifies without a list entry, since ordinary chat
+/// doesn't write a word that way in front of a colon.
+const OPAQUE_SCHEMES: &[&str] = &[
+    "about",
+    "acap",
+    "arxiv",
+    "bitcoin",
+    "blob",
+    "chrome",
+    "cid",
+    "crid",
+    "data",
+    "dict",
+    "dns",
+    "doi",
+    "ethereum",
+    "file",
+    "ftp",
+    "geo",
+    "git",
+    "gopher",
+    "h323",
+    "http",
+    "https",
+    "iax",
+    "isbn",
+    "issn",
+    "javascript",
+    "magnet",
+    "mailto",
+    "mid",
+    "news",
+    "nntp",
+    "pmid",
+    "prospero",
+    "sip",
+    "sips",
+    "slack",
+    "sms",
+    "spotify",
+    "ssh",
+    "tel",
+    "telnet",
+    "tn3270",
+    "urn",
+    "vbscript",
+    "view-source",
+    "vscode",
+    "wais",
+    "ws",
+    "wss",
+    "xmpp",
+];
+
+/// The length of a foreign scheme at `i` — a generic `scheme://`, or
+/// a recognised scheme whose address carries no slashes — where the
+/// run doesn't touch a word before it. None of them earns a linked
+/// count, but no fragment of one is a bare reference either:
+/// `ftp://example.com/#42`, `mailto:alice@example.com/#42`,
+/// `data:text/plain,CI#42` and `urn:isbn:123#42` all mask whole.
 fn generic_scheme(chars: &[char], masked: &[bool], i: usize) -> Option<usize> {
     if i > 0
         && !masked[i - 1]
@@ -521,7 +599,21 @@ fn generic_scheme(chars: &[char], masked: &[bool], i: usize) -> Option<usize> {
         end += 1;
     }
     let held: String = chars[end..(end + 3).min(chars.len())].iter().collect();
-    (held == "://").then_some(end + 3 - i)
+    if held == "://" {
+        return Some(end + 3 - i);
+    }
+    if chars.get(end) != Some(&':')
+        || chars
+            .get(end + 1)
+            .is_none_or(|next| next.is_whitespace() || masked[end + 1])
+    {
+        return None;
+    }
+    let scheme: String = chars[i..end]
+        .iter()
+        .collect::<String>()
+        .to_ascii_lowercase();
+    (scheme.contains('+') || OPAQUE_SCHEMES.contains(&scheme.as_str())).then_some(end + 1 - i)
 }
 
 /// Whether an authority's host looks like one. A bracketed IPv6 host
@@ -583,6 +675,116 @@ fn word_before(chars: &[char], masked: &[bool], at: usize) -> String {
         start -= 1;
     }
     chars[start..end].iter().collect::<String>().to_lowercase()
+}
+
+/// Whether the `#` at `at` stands in a stylesheet declaration that
+/// takes a colour. A colour word right in front of the hex only
+/// settles `color: #123456`; a real declaration puts a whole value
+/// between them (`border: 1px solid #123456`, `box-shadow: 0 0 4px
+/// #123456`, a gradient's second stop), so this reads the current
+/// declaration instead. The property has to take a colour, and
+/// everything between its colon and the hash has to read as a value —
+/// lengths, keywords, functions and earlier hex stops, with no
+/// article or conjunction — which is what keeps `border: 1px solid
+/// #123456, and #3463 landed` counting the issue beside the colour.
+fn stylesheet_colour(chars: &[char], masked: &[bool], at: usize) -> bool {
+    let mut start = at;
+    while start > 0 && at - start < 240 && !matches!(chars[start - 1], '\n' | ';' | '{' | '}') {
+        start -= 1;
+    }
+    let Some(separator) = (start..at)
+        .rev()
+        .find(|&held| !masked[held] && matches!(chars[held], ':' | '='))
+    else {
+        return false;
+    };
+    let mut end = separator;
+    while end > start && matches!(chars[end - 1], ' ' | '\t') {
+        end -= 1;
+    }
+    let mut begin = end;
+    while begin > start
+        && !masked[begin - 1]
+        && (chars[begin - 1].is_ascii_alphanumeric() || matches!(chars[begin - 1], '-' | '_'))
+    {
+        begin -= 1;
+    }
+    let property: String = chars[begin..end]
+        .iter()
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let takes_a_colour = property.starts_with("--")
+        || property.ends_with("color")
+        || property.ends_with("colour")
+        || property.contains("shadow")
+        || ["border", "background", "outline", "column-rule"]
+            .iter()
+            .any(|head| property == *head || property.starts_with(&format!("{head}-")))
+        || matches!(
+            property.as_str(),
+            "fill" | "stroke" | "hex" | "text-decoration" | "scrollbar" | "caret"
+        );
+    if !takes_a_colour {
+        return false;
+    }
+    let value: String = (separator + 1..at)
+        .filter(|&held| !masked[held])
+        .map(|held| chars[held])
+        .collect();
+    value
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '/' | '"' | '\''))
+        .filter(|token| !token.is_empty())
+        .all(|token| {
+            if let Some(hex) = token.strip_prefix('#') {
+                return !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit());
+            }
+            if token.chars().any(|c| c.is_ascii_uppercase())
+                || matches!(
+                    token,
+                    "and"
+                        | "or"
+                        | "but"
+                        | "is"
+                        | "was"
+                        | "are"
+                        | "were"
+                        | "the"
+                        | "a"
+                        | "an"
+                        | "that"
+                        | "this"
+                        | "it"
+                        | "we"
+                        | "they"
+                        | "you"
+                        | "its"
+                        | "their"
+                        | "our"
+                        | "your"
+                        | "my"
+                )
+            {
+                return false;
+            }
+            // A length or a percentage (`1px`, `-2px`, `.5`, `90deg`,
+            // `50%`), or a keyword, function or custom property
+            // (`solid`, `linear-gradient`, `--brand`).
+            let body = token.strip_prefix(['-', '+']).unwrap_or(token);
+            let digits = body
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .count();
+            (digits > 0
+                && body[digits..]
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c == '%'))
+                || (!body.is_empty()
+                    && body
+                        .trim_start_matches('-')
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                    && body.chars().any(|c| c.is_ascii_lowercase()))
+        })
 }
 
 /// Issue and short references with no address in the shown text.
@@ -685,10 +887,19 @@ fn bare_spans(chars: &[char], masked: &[bool]) -> Vec<(usize, usize, String)> {
             i = end;
             continue;
         }
-        if matches!(
-            word_before(chars, masked, start).as_str(),
-            "color" | "colour" | "background" | "hex" | "border" | "fill" | "stroke" | "outline"
-        ) {
+        if stylesheet_colour(chars, masked, i)
+            || matches!(
+                word_before(chars, masked, start).as_str(),
+                "color"
+                    | "colour"
+                    | "background"
+                    | "hex"
+                    | "border"
+                    | "fill"
+                    | "stroke"
+                    | "outline"
+            )
+        {
             i = end;
             continue;
         }
@@ -878,17 +1089,448 @@ fn label_head(head: &str) -> Option<(String, HeadKind)> {
     None
 }
 
-/// Whether the token behind `raw` opens a sentence. Colons and
-/// semicolons belong beside the full stop, because a count after a
-/// heading is common in chat (`Notes: Lanes 3 failed`); the loss is
-/// a real label in `Phase: Python 3 landed`, and the corpus prices
-/// it. Closing quotes and brackets come off first, so `"Lanes 3
-/// failed." Messages 12` still sees the boundary.
-fn opens_sentence_after(raw: &str) -> bool {
+/// Closed heads that are ordinary verbs as readily as nouns. A
+/// subject, a modal or an imperative adverb in front of one of these
+/// in lowercase settles which one it is, whatever follows the digit:
+/// `we test 3 today` and `then run 4` hold no label, while `the
+/// test 3 failed` and a capitalised `Test 3` mid-sentence keep
+/// theirs.
+const VERB_HEADS: &[&str] = &[
+    "attempt", "batch", "box", "bucket", "build", "check", "class", "figure", "gate", "group",
+    "level", "line", "model", "page", "pass", "plan", "release", "room", "round", "run", "section",
+    "seed", "shard", "slice", "slot", "sprint", "stage", "table", "task", "test", "track", "type",
+    "wave",
+];
+
+/// Words that put a lowercase verb head to work as a verb.
+const VERB_CUES: &[&str] = &[
+    "i",
+    "we",
+    "you",
+    "they",
+    "he",
+    "she",
+    "it",
+    "who",
+    "can",
+    "could",
+    "will",
+    "would",
+    "shall",
+    "should",
+    "may",
+    "might",
+    "must",
+    "to",
+    "do",
+    "did",
+    "does",
+    "don't",
+    "didn't",
+    "doesn't",
+    "can't",
+    "couldn't",
+    "won't",
+    "wouldn't",
+    "shouldn't",
+    "mustn't",
+    "please",
+    "let's",
+    "lets",
+    "we'll",
+    "they'll",
+    "you'll",
+    "i'll",
+    "gonna",
+    "wanna",
+    "gotta",
+    "let",
+    "help",
+    "then",
+    "also",
+    "just",
+    "now",
+    "first",
+    "next",
+    "finally",
+    "quickly",
+    "manually",
+    "always",
+    "never",
+    "often",
+    "usually",
+    "really",
+    "simply",
+];
+
+/// Plurals whose spelling doesn't end in a plain `s`, and words that
+/// end in one without being plurals at all. The predicate verbs in
+/// the second list (`waits`, `owns`, `remains`) are there because
+/// `Gate 3 waits` is a label doing something, where `checks` and
+/// `hosts` stay plural nouns: `run 4 checks` is the shape being
+/// refused, and a label in front of one of those is a priced miss.
+const IRREGULAR_PLURALS: &[&str] = &[
+    "people",
+    "children",
+    "men",
+    "women",
+    "feet",
+    "teeth",
+    "geese",
+    "mice",
+    "series",
+    "species",
+    "data",
+    "media",
+    "criteria",
+    "phenomena",
+    "indices",
+    "matrices",
+    "vertices",
+    "oxen",
+    "deer",
+    "sheep",
+    "fish",
+    "aircraft",
+    "staff",
+];
+const NOT_PLURALS: &[&str] = &[
+    "does",
+    "yes",
+    "always",
+    "afterwards",
+    "besides",
+    "towards",
+    "perhaps",
+    "news",
+    "waits",
+    "owns",
+    "remains",
+    "stands",
+    "belongs",
+    "depends",
+    "seems",
+    "exists",
+    "continues",
+    "begins",
+    "goes",
+    "comes",
+    "sits",
+    "lies",
+    "matters",
+    "happens",
+    "arrives",
+    "carries",
+    "holds",
+    "covers",
+    "takes",
+    "makes",
+    "gives",
+    "shows",
+    "keeps",
+    "leaves",
+    "moves",
+    "looks",
+    "feels",
+    "grows",
+    "rises",
+    "starts",
+    "works",
+    "needs",
+];
+
+fn plural_word(core: &str) -> bool {
+    let lower = core.to_lowercase();
+    let word = lower.rsplit('-').next().unwrap_or(&lower);
+    if IRREGULAR_PLURALS.contains(&word) {
+        return true;
+    }
+    !NOT_PLURALS.contains(&word)
+        && word.len() >= 3
+        && word.chars().all(|c| c.is_ascii_lowercase())
+        && word.ends_with('s')
+        && !["ss", "us", "is", "as", "os"]
+            .iter()
+            .any(|ending| word.ends_with(ending))
+}
+
+/// Words that can't stand between a digit and the noun it quantifies,
+/// because each one ends the noun phrase or starts something else.
+const NOUN_PHRASE_STOPS: &[&str] = &[
+    "a",
+    "an",
+    "the",
+    "and",
+    "or",
+    "but",
+    "if",
+    "when",
+    "while",
+    "before",
+    "after",
+    "because",
+    "so",
+    "then",
+    "than",
+    "that",
+    "which",
+    "who",
+    "whom",
+    "whose",
+    "where",
+    "why",
+    "how",
+    "is",
+    "was",
+    "are",
+    "were",
+    "be",
+    "been",
+    "being",
+    "has",
+    "have",
+    "had",
+    "do",
+    "does",
+    "did",
+    "will",
+    "would",
+    "can",
+    "could",
+    "should",
+    "may",
+    "might",
+    "must",
+    "not",
+    "no",
+    "yes",
+    "in",
+    "on",
+    "at",
+    "for",
+    "with",
+    "from",
+    "by",
+    "to",
+    "into",
+    "onto",
+    "over",
+    "under",
+    "about",
+    "between",
+    "through",
+    "during",
+    "per",
+    "via",
+    "as",
+    "like",
+    "near",
+    "behind",
+    "beside",
+    "again",
+    "now",
+    "today",
+    "yesterday",
+    "tomorrow",
+    "here",
+    "there",
+    "first",
+    "next",
+    "it",
+    "they",
+    "we",
+    "you",
+    "he",
+    "she",
+    "i",
+    "this",
+    "these",
+    "those",
+    "them",
+    "him",
+    "her",
+    "us",
+    "me",
+    "its",
+    "their",
+    "our",
+    "your",
+    "my",
+    "his",
+    "once",
+    "still",
+    "already",
+    "just",
+    "also",
+    "only",
+    "even",
+    "back",
+    "up",
+    "down",
+    "out",
+    "off",
+    "away",
+    "together",
+];
+
+fn raw_prefix<'a>(raw: &'a str, core: &str) -> &'a str {
+    &raw[..raw.find(core).unwrap_or(0)]
+}
+
+fn raw_suffix<'a>(raw: &'a str, core: &str) -> &'a str {
+    let at = raw.find(core).unwrap_or(0) + core.len();
+    raw.get(at..).unwrap_or_default()
+}
+
+/// Whether the digit at `tail` quantifies a noun behind it.
+/// `we test 3 lanes` is the plain shape, but chat puts modifiers in
+/// the way just as often (`3 new lanes`, `4 more checks`, `5 CI
+/// images`, `3 very new x-gate lanes`), and a partitive says it with
+/// `of` (`3 of the lanes`, `4 of them`). A digit whose phrase a comma
+/// or a full stop already ended quantifies nothing behind it, and a
+/// function word ends the search, which is what keeps `Box 5 again`,
+/// `Slot 9 took Shard 2` and `Step 12 of 14` standing.
+fn quantified_noun(raws: &[&str], cores: &[&str], tail: usize) -> bool {
+    if raw_suffix(raws[tail], cores[tail]).chars().any(|c| {
+        matches!(
+            c,
+            ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '|' | '/'
+        )
+    }) {
+        return false;
+    }
+    let modifier = |core: &str| {
+        !core.is_empty()
+            && core.chars().any(|c| c.is_alphabetic())
+            && !NOUN_PHRASE_STOPS.contains(&core.to_lowercase().as_str())
+    };
+    let Some(first) = cores.get(tail + 1) else {
+        return false;
+    };
+    if first.eq_ignore_ascii_case("of") {
+        for core in cores.iter().skip(tail + 2).take(4) {
+            let core = *core;
+            let lower = core.to_lowercase();
+            if lower == "them" || plural_word(core) {
+                return true;
+            }
+            if !matches!(
+                lower.as_str(),
+                "the"
+                    | "these"
+                    | "those"
+                    | "our"
+                    | "their"
+                    | "your"
+                    | "my"
+                    | "his"
+                    | "her"
+                    | "its"
+                    | "all"
+                    | "both"
+            ) && !modifier(core)
+            {
+                return false;
+            }
+        }
+        return false;
+    }
+    for at in tail + 1..=(tail + 4).min(cores.len().saturating_sub(1)) {
+        let core = cores[at];
+        if plural_word(core) {
+            return true;
+        }
+        if at == tail + 4
+            || !modifier(core)
+            || raw_suffix(raws[at], core)
+                .chars()
+                .any(|c| matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | '|' | '/'))
+        {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether the token behind `raw` opens a fragment. A full stop is
+/// only one of the ways chat separates one status from the next, and
+/// treating it as the only one left the commonest register counting
+/// its counts: `update, Lanes 3 failed, Messages 12 arrived` and
+/// `status — Lanes 3 failed — Messages 12 arrived` invented every
+/// label in them. Commas, dashes, pipes, slashes, bullets, colons and
+/// semicolons therefore open a fragment the way a heading colon
+/// already did. The loss is a real label behind one of them — the
+/// `Zephyr 2` in a comma list, `Phase: Python 3 landed` — and the
+/// corpus prices each shape rather than hiding it. Closing quotes
+/// and brackets come off first, so `"Lanes 3 failed." Messages 12`
+/// still sees the boundary.
+fn opens_fragment_after(raw: &str) -> bool {
     raw.trim_end_matches(['"', '\'', '\u{201d}', '\u{2019}', ')', ']', '}', '*', '_'])
         .chars()
         .last()
-        .is_some_and(|c| matches!(c, '.' | '!' | '?' | ';' | ':'))
+        .is_some_and(|c| {
+            matches!(
+                c,
+                '.' | '!'
+                    | '?'
+                    | ';'
+                    | ':'
+                    | ','
+                    | '|'
+                    | '/'
+                    | '-'
+                    | '\u{2014}'
+                    | '\u{2013}'
+                    | '\u{2022}'
+                    | '\u{00b7}'
+                    | '\u{2026}'
+            )
+        })
+}
+
+/// Whether a token's own opening punctuation puts it at a fragment's
+/// start: a quoted or bracketed status, or a dash glued to the word
+/// behind it. Emphasis isn't here, since `**Row 7**` is the same
+/// label with its coat on.
+fn opens_its_own_fragment(raw: &str, core: &str) -> bool {
+    raw_prefix(raw, core).chars().any(|c| {
+        matches!(
+            c,
+            '(' | '['
+                | '{'
+                | '"'
+                | '\''
+                | '\u{201c}'
+                | '\u{2018}'
+                | '\u{2014}'
+                | '\u{2013}'
+                | '-'
+                | '|'
+                | '/'
+                | '\u{2022}'
+                | '\u{00b7}'
+                | '>'
+        )
+    })
+}
+
+/// Whether a head and its tail stand cleanly beside each other. A
+/// colon or an equals sign on the head makes it a heading whose value
+/// is a count (`Lanes: 3 failed and Messages: 12 arrived`), and a
+/// comma between them isn't how anybody writes a label. Emphasis and
+/// the `#` of `Gate #3` stay.
+fn clean_gap(raws: &[&str], cores: &[&str], head: usize) -> bool {
+    raw_suffix(raws[head], cores[head])
+        .chars()
+        .all(|c| matches!(c, '*' | '_' | '~' | '"' | '\'' | '\u{201d}' | '\u{2019}'))
+        && raw_prefix(raws[head + 1], cores[head + 1])
+            .chars()
+            .all(|c| {
+                matches!(
+                    c,
+                    '*' | '_' | '~' | '#' | '"' | '\'' | '\u{201c}' | '\u{2018}'
+                )
+            })
 }
 
 /// Label shapes in one line of prose. Ordinals eat their tokens first,
@@ -899,14 +1541,15 @@ fn opens_sentence_after(raw: &str) -> bool {
 ///
 /// An open capitalised head has to earn its capital
 /// (`#3463 glossary-reference-classes`). In the middle of a sentence
-/// `Python 3` and `Zephyr 2` are labels, while at the start of one
-/// English capitalises whatever stands there, and the first version
-/// counted `Lanes 3`, `Messages 12`, `People 5` and `Errors 3` from
-/// one ordinary line of counts. A spaced digit tail behind an open
-/// head therefore counts only where the head doesn't open a
-/// sentence. A hyphenated label such as `Zephyr-2` and a letter tail
-/// such as `Moonbase B` count anywhere, since nobody writes a count
-/// that way and the shape carries the evidence the capital didn't.
+/// `Python 3` and `Zephyr 2` are labels, while at the start of a
+/// fragment English capitalises whatever stands there, and the first
+/// version counted `Lanes 3`, `Messages 12`, `People 5` and
+/// `Errors 3` from one ordinary line of counts. A spaced digit tail
+/// behind an open head therefore counts only where no separator put
+/// the head first. A hyphenated label such as `Zephyr-2` counts
+/// anywhere, since nobody writes a count that way, but a letter tail
+/// no longer does: `Moonbase B` and `Alice B` are the same shape, and
+/// only the closed heads keep it.
 fn labels_in_line(line: &str, out: &mut Vec<String>) {
     let raws: Vec<&str> = line.split_whitespace().collect();
     let cores: Vec<&str> = raws.iter().map(|raw| token_core(raw)).collect();
@@ -926,19 +1569,19 @@ fn labels_in_line(line: &str, out: &mut Vec<String>) {
         .count();
     let shouting = alpha >= 4 && shouted * 2 > alpha;
     let mut i = 0;
-    let mut sentence_start = true;
+    let mut fragment_start = true;
     while i < cores.len() {
         let core = cores[i];
         if core.is_empty() {
             // An empty core mustn't clear the flag, or a bullet or a
             // heading mark would launder the token behind it. It may
             // still open a sentence, as a lone ellipsis does.
-            sentence_start = sentence_start || opens_sentence_after(raws[i]);
+            fragment_start = fragment_start || opens_fragment_after(raws[i]);
             i += 1;
             continue;
         }
-        let opens = sentence_start;
-        sentence_start = opens_sentence_after(raws[i]);
+        let opens = fragment_start || opens_its_own_fragment(raws[i], core);
+        fragment_start = opens_fragment_after(raws[i]);
         // A token that opens with `#` isn't prose for this scan. The
         // hashtag parser refused `#PINNED`, and it shouldn't return
         // here as the acronym `PINNED`.
@@ -952,20 +1595,61 @@ fn labels_in_line(line: &str, out: &mut Vec<String>) {
             if !raws[i + 1].contains('%') {
                 if let Some(tail) = label_tail(next, kind.letter_ok()) {
                     let digits = tail.chars().next().is_some_and(|c| c.is_ascii_digit());
+                    // A plain digit is the ambiguous tail. `2b`
+                    // carries its own evidence, and nobody quantifies
+                    // a noun with it.
+                    let plain = digits && tail.chars().all(|c| c.is_ascii_digit());
+                    let lowercase = !core.chars().any(|c| c.is_ascii_uppercase());
                     // A number in front of a count word quantifies
                     // that word, for any head.
                     let counted = digits
                         && cores.get(i + 2).is_some_and(|held| {
                             COUNT_WORDS.contains(&held.to_lowercase().as_str())
                         });
-                    // A closed or capitalised head in front of a lone
-                    // capital needs the capital to end the thought or
-                    // carry punctuation; `Family A test` still counts,
-                    // while `Plan I think` doesn't reach here because
-                    // its tail is the pronoun.
-                    if tail != "I" && !counted && !(kind == HeadKind::Open && opens && digits) {
+                    // A digit with a plural noun behind it quantifies
+                    // that noun, where the head hasn't already earned
+                    // its capital. A closed head in lowercase or at a
+                    // fragment's start is a verb or a status until
+                    // proven otherwise (`we test 3 lanes`, `Run 4
+                    // checks`), and an open head is a common noun as
+                    // readily as a name (`Team 5 members`). A closed
+                    // head capitalised mid-sentence and an acronym
+                    // keep their labels, since `Gate 3 checks failed`
+                    // and `PR 12 checks failed` are what a capital is
+                    // for; `Python 3 packages broke` is the priced
+                    // miss on the open side.
+                    let quantified = plain
+                        && (kind == HeadKind::Open
+                            || (kind == HeadKind::Closed && (lowercase || opens)))
+                        && quantified_noun(&raws, &cores, i + 1);
+                    // A subject, a modal or an imperative adverb in
+                    // front of a lowercase verb head settles it even
+                    // where the noun went unsaid.
+                    let verb = plain
+                        && kind == HeadKind::Closed
+                        && lowercase
+                        && VERB_HEADS.contains(&core.to_lowercase().as_str())
+                        && i > 0
+                        && VERB_CUES.contains(&cores[i - 1].to_lowercase().as_str());
+                    // A lone capital behind an open head is a person's
+                    // initial as often as a label, and shape can't tell
+                    // `Alice B replied` from `Moonbase B is next`. The
+                    // closed heads keep the tail that exists for them
+                    // (`Plan B`, `Family A`, `Model S`), a hyphen keeps
+                    // `Zephyr-B`, and the corpus prices the open labels
+                    // this gives up beside the initials it stops
+                    // inventing.
+                    let initial = !digits && kind == HeadKind::Open;
+                    if tail != "I"
+                        && clean_gap(&raws, &cores, i)
+                        && !counted
+                        && !quantified
+                        && !verb
+                        && !initial
+                        && !(kind == HeadKind::Open && opens && digits)
+                    {
                         out.push(format!("{head} {tail}"));
-                        sentence_start = opens_sentence_after(raws[i + 1]);
+                        fragment_start = opens_fragment_after(raws[i + 1]);
                         i += 2;
                         continue;
                     }
@@ -1138,15 +1822,17 @@ mod tests {
         }
     }
 
-    // The tail of the corpus carries ordinary counts in quantity
-    // (`#3463`) — sentence starts, headings, bullets and clocks are
-    // where English supplies the capital, so one example of each
-    // wouldn't measure it — beside malformed, foreign-scheme and cut
-    // addresses, which don't leak their insides while a real
-    // bracketed host still counts. The closed heads used as verbs, a
-    // real label behind a heading colon, a hex hash and a tilde fence
-    // stay in expecting what English means rather than what the rules
-    // find, because those prices are the measurement.
+    // The tail of the corpus carries ordinary English in quantity
+    // (`#3463`): sentence starts, headings, bullets and clocks, then
+    // closed heads used as verbs, person initials, comma- and
+    // dash-separated counts, schemes without slashes and stylesheet
+    // values, each in enough spellings that one example can't stand
+    // in for the shape. Every line expects what English means rather
+    // than what the rules find, so a real label behind a separator, a
+    // plural noun or a lone capital reads as the miss it is. Malformed,
+    // foreign-scheme and cut addresses don't leak their insides while
+    // a real bracketed host still counts, and a hex hash and a tilde
+    // fence stay priced residuals.
     const CORPUS: &[Line] = &[
         Line { labels: &["CI", "KVM", "P0"], ..line("CI went green after the KVM fix, but P0 still blocks the merge") },
         Line { labels: &["Row 7", "Row 7"], ..line("Row 7 is the x-gate test and row 7 failed again") },
@@ -1267,6 +1953,68 @@ mod tests {
         Line { deictic: &["above-mentioned"], ..line("the above-mentioned lane still waits") },
         line("~~~\nCI #3463 in a tilde fence\n~~~"),
         line("the DEADBEEF hash and thread 216 and a file path stay unmeasured"),
+
+        // Closed heads used as verbs, in quantity (`#3463` delta
+        // review): the review's own line first, then imperatives,
+        // modifiers in the way, the rest of the verb heads, an
+        // unsaid noun behind a subject or a modal, and partitives.
+        // The labels behind them are what the rule keeps and what it
+        // gives up, both priced.
+        line("we test 3 lanes, run 4 checks, build 5 images, stage 2 releases, batch 6 messages, slice 7 files, check 8 hosts"),
+        line("Test 3 lanes before merging. Run 4 checks. Build 5 images. Check 8 hosts."),
+        Line { labels: &["CI"], ..line("we test 3 new lanes, run 4 more checks, build 5 CI images and stage 2 extra releases") },
+        line("they plan 3 lanes, track 4 hosts, release 2 builds, group 5 messages, seed 6 hosts and shard 3 tables"),
+        line("please page 3 operators, box 4 servers, bucket 5 messages, slot 6 lanes and table 2 proposals"),
+        line("we test 3 today, they run 4, I build 5 and we can check 8"),
+        line("to test 3, then run 4, also build 5 and just check 8"),
+        line("Test 3 of the lanes. Run 4 of these checks. Build 5 of them."),
+        line("we round 3 numbers, wave 4 flags, line 5 lanes, level 6 hosts and attempt 7 retries"),
+        line("we page 3 people, check 4 series and build 5 data sets"),
+        line("we are Team 5 members and Alice 3 children joined"),
+        Line { labels: &["Test 3", "Run 4", "Build 5", "Gate 3"], ..line("Test 3 failed. Run 4 landed. Build 5 is green. Gate 3 waits.") },
+        Line { labels: &["Test 3", "Gate 3", "Row 7"], ..line("the test 3 failed and the gate 3 waits, while row 7 is red") },
+        Line { labels: &["Test 3", "Gate 3", "Phase 2"], ..line("test 3 checks failed, gate 3 checks failed and phase 2 hosts moved") },
+        Line { labels: &["Gate 3", "PR 12"], ..line("we saw Gate 3 checks fail and PR 12 checks fail") },
+        Line { labels: &["Python 3", "Windows 11"], ..line("we run Python 3 packages and Windows 11 hosts here") },
+        Line { labels: &["Row 7"], ..line("row 7 blocked several lanes") },
+        Line { labels: &["Phase 2b", "Test 3"], ..line("Phase 2b lanes moved and test-3 lanes failed") },
+        // Person initials beside the letter tails that stay. An open
+        // head's lone capital goes whole, so the real open labels in
+        // that shape are misses here rather than a claim.
+        line("I told Alice B yesterday; John D Smith and Mary K replied"),
+        line("Alice B. Smith, John D. Smith and Mary K. replied"),
+        line("I told Priya S yesterday; Tomas R and Elena M replied, and Sam J agreed"),
+        line("Dr Alice B, Prof John D and Mary K joined the call"),
+        Line { labels: &["Moonbase B", "Galaxy S", "Zephyr C"], ..line("Moonbase B is next, Galaxy S landed and Zephyr C waits") },
+        Line { labels: &["Plan B", "Family A", "Model S", "Type C"], ..line("Plan B, Family A, Model S and Type C all stand") },
+        Line { labels: &["Zephyr B", "Moonbase C"], ..line("Zephyr-B and Moonbase-C landed") },
+        // Separated counts in chat's ordinary register, with the
+        // real labels a separator costs priced behind them.
+        line("update, Lanes 3 failed, Messages 12 arrived, Errors 3 remained"),
+        line("status — Lanes 3 failed — Messages 12 arrived – Errors 3 remained"),
+        line("status | Lanes 3 failed | Messages 12 arrived / Errors 3 remained • Users 9 replied"),
+        line("Lanes: 3 failed and Messages: 12 arrived and Errors: 3 remained"),
+        line("he said \"Lanes 3 failed\" and (Messages 12 arrived) and [Errors 3 remained]"),
+        line("status —Lanes 3 failed —Messages 12 arrived"),
+        line("Notes: Lanes 3 failed; Messages 12 arrived; Errors 3 remained"),
+        Line { labels: &["Python 3", "Zephyr 2", "Windows 11"], ..line("we run Python 3, Zephyr 2 and Windows 11 here") },
+        Line { labels: &["Python 3", "Zephyr 2", "Moonbase 4"], ..line("we run Python 3 — Zephyr 2 landed — Moonbase 4 waited") },
+        Line { labels: &["Python 3", "Zephyr 2"], ..line("the cache (Python 3) and Zephyr 2 both ship") },
+        Line { labels: &["Python 3", "Zephyr 2", "Moonbase 4"], ..line("we run Python 3 | Zephyr 2 | Moonbase 4") },
+        // Schemes without slashes and stylesheet values, beside the
+        // references that stand next to them.
+        line("mailto:alice@example.com/#42 and data:text/plain,CI#43 and urn:isbn:123#44"),
+        line("tel:+1-555-0100#45 sms:123#46 geo:37.7,-122.4#47 about:blank#48"),
+        line("blob:https://example.com/#49 javascript:run(1)#50 web+demo:thing#51"),
+        line("doi:10.1000/xyz#52 magnet:?xt=urn:btih:abc#53 file:notes#54 https:example.com#55"),
+        Line { labels: &["API", "JSON"], bare: &["#3463", "#3462"], ..line("note:#3463 and issue:#3462 and API:JSON") },
+        line("border: 1px solid #123456; box-shadow: 0 0 4px #654321; outline: 2px dashed #111111"),
+        line("background: linear-gradient(#111111, #222222); text-shadow: 1px 1px 2px #333333"),
+        line("caret-color: #111111; column-rule: 1px solid #222222; scrollbar-color: #333333 #444444"),
+        line("style=\"color: red; border: 1px solid #123456\" and fill=\"#654321\" and --brand: #111111"),
+        Line { bare: &["#3463"], ..line("border: 1px solid #123456, and #3463 landed") },
+        Line { bare: &["#3463", "#3462"], ..line("the border is red; #3463 landed and color: #123456 was #3462") },
+        line("background: linear-gradient(90deg, #111111 0%, #222222 50%, #333333 100%)"),
     ];
 
     fn multiset(shapes: &[&str]) -> BTreeMap<String, usize> {
@@ -1332,7 +2080,7 @@ mod tests {
             .collect();
         assert_eq!(
             counts,
-            vec![(84, 6, 10), (12, 0, 0), (12, 2, 0), (20, 1, 0)]
+            vec![(108, 3, 26), (12, 0, 0), (17, 2, 0), (20, 1, 0)]
         );
     }
 
