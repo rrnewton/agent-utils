@@ -4258,9 +4258,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
             // The exact generation, read the strict way an archived
             // revive reads it: a private pinned directory, a record
-            // this build accepts, and the name, token and stopped
-            // lifecycle the journal claims. An empty directory, a
-            // link, another generation, or a lane that never stopped
+            // this build accepts, the name and token the journal
+            // claims, and a proved stop. An empty directory, a link,
+            // another generation, or a lane that never stopped
             // proves nothing.
             let archived = self
                 .registry
@@ -4274,10 +4274,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 continue;
             }
             match super::revive::read_record_at(&archived, &name) {
-                Ok((_, record, _))
-                    if record.name == name
-                        && record.token == token
-                        && record.lifecycle == "stopped" => {}
+                Ok((pinned, record, _)) if record.name == name && record.token == token => {
+                    if let Some(reason) = self.unproved_stop(&pinned, &record, &journal.document) {
+                        stand(reason);
+                        continue;
+                    }
+                }
                 Ok(_) => {
                     stand("the archived record isn't this generation, stopped");
                     continue;
@@ -4308,6 +4310,64 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok((candidates, standing))
     }
 
+    /// Why this archived generation isn't proved stopped, or `None`
+    /// when it is (#3492 orphan-restart-journal).
+    ///
+    /// A record that says `stopped` is the proof. One kept-slot stop
+    /// of an interrupted restart archived its record still saying
+    /// `running`, with the stop only in the `stop.json` beside it,
+    /// so `running` alone earns a second reading, and both facts
+    /// have to hold. The receipt is dated at or after the restart
+    /// began, because a revive renames an archive back without
+    /// clearing an older receipt, and that one says nothing about
+    /// this restart. Every process the record names is proved dead
+    /// too, since a receipt is a file and a failed probe isn't an
+    /// exit.
+    fn unproved_stop(
+        &self,
+        pinned: &PinnedAgentDirectory,
+        record: &AgentRecord,
+        journal: &Value,
+    ) -> Option<&'static str> {
+        match record.lifecycle.as_str() {
+            "stopped" => return None,
+            "running" => {}
+            _ => return Some("the archived record isn't this generation, stopped"),
+        }
+        let stopped_at = super::revive::artifact_bytes(pinned, "stop.json")
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|receipt| receipt["stopped_at"].as_f64());
+        let Some(stopped_at) = stopped_at else {
+            return Some(
+                "the archived record isn't this generation, stopped, and no readable stop receipt stands beside it",
+            );
+        };
+        if !journal["started_at"]
+            .as_f64()
+            .is_some_and(|started_at| stopped_at >= started_at)
+        {
+            return Some(
+                "the archived record isn't this generation, stopped, and its stop receipt isn't proved later than the restart",
+            );
+        }
+        let mut processes = [&record.harness_identity, &record.custom_process_identity]
+            .into_iter()
+            .flatten()
+            .peekable();
+        if processes.peek().is_none() {
+            return Some(
+                "the archived record isn't this generation, stopped, and it names no process to prove gone",
+            );
+        }
+        if processes.any(|process| self.client.process_liveness(process) != ProcessLiveness::Dead) {
+            return Some(
+                "the archived record isn't this generation, stopped, and a process it names isn't proved gone",
+            );
+        }
+        None
+    }
+
     /// Bare doctor's rows for the journals the repair would retire
     /// (#3492 orphan-restart-journal), so a wedged operator finds
     /// the remedy where they already look. Read-only, and damage
@@ -4324,7 +4384,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         "agent": name,
                         "journal": super::revive::shown_custody_path(&path),
                         "detail": "an exited restart journal whose exact generation is \
-                                   archived stopped, with no live record and no revive \
+                                   archived and proved stopped, with no live record and no revive \
                                    or rename journal beside it; restart needs a live \
                                    record, revive --archived fences on the journal, \
                                    and org decisions refuse while it pins the name, so \

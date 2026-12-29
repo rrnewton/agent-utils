@@ -2196,7 +2196,7 @@ pub(super) fn pin_directory(path: &Path, name: &str) -> Result<PinnedAgentDirect
     })
 }
 
-fn artifact_bytes(pinned: &PinnedAgentDirectory, file_name: &str) -> Result<Vec<u8>> {
+pub(super) fn artifact_bytes(pinned: &PinnedAgentDirectory, file_name: &str) -> Result<Vec<u8>> {
     ManagedAgents::<HerdrClient>::verify_pinned_agent_directory(pinned)?;
     let mut file =
         ManagedAgents::<HerdrClient>::open_pinned_file(pinned, file_name, libc::O_RDONLY)?;

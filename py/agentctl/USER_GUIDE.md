@@ -8704,24 +8704,28 @@ tick.
 
 The Rust edition's doctor also reports `orphan-restart-journal` under
 `registry` (#3492 orphan-restart-journal): an ordinary restart journal at
-`exited` whose exact generation is archived stopped, with no live record and
-no revive, rename, departure or queue custody beside it. That journal wedges
-the name, because restart needs a live record, `revive --archived` fences on
-the journal before it can restore the newest archive, and the org snapshot
-refuses every grant in the registry while it pins the name; those refusals
-name the remedy conditionally, in this edition too. `agentctl doctor
---repair-orphan-restart-journals` retires each proved journal whole into
-`.restarts/custody/retired/`, re-judging it under the operation, binding and
-lifecycle locks and moving it with a numbered copy when the custody name is
-taken. The report masks generation tokens, names what stayed standing and
-why, and exits 1 when a proved journal couldn't move, beside whatever did; it
-carries `agentctl-doctor-orphan-restart-journals/v1` under `--json` and won't
-combine with another doctor report or repair. A torn record, an unreadable or
-empty archive, another pinning phase, a switch or replace, and a pending
-revive or rename all stay standing with their reasons. A restart that hasn't begun exiting and
-a journal the stale sweep would clear pin nothing, so the report doesn't list
-them. This edition doesn't have the flag and retires
-nothing, as with `--repair-native-sessions`.
+`exited` whose exact generation is archived and proved stopped, with no live
+record and no revive, rename, departure or queue custody beside it. An
+archived record that says `stopped` is that proof. One that still says
+`running` counts only when the `stop.json` beside it is dated at or after the
+restart began and every process the record names is proved dead; an older
+receipt, a live process or a probe that can't tell leaves the journal
+standing. That journal wedges the name, because restart needs a live record,
+`revive --archived` fences on the journal before it can restore the newest
+archive, and the org snapshot refuses every grant in the registry while it
+pins the name; those refusals name the remedy conditionally, in this edition
+too. `agentctl doctor --repair-orphan-restart-journals` retires each proved
+journal whole into `.restarts/custody/retired/`, re-judging it under the
+operation, binding and lifecycle locks and moving it with a numbered copy when
+the custody name is taken. The report masks generation tokens, names what
+stayed standing and why, and exits 1 when a proved journal couldn't move,
+beside whatever did; it carries `agentctl-doctor-orphan-restart-journals/v1`
+under `--json` and won't combine with another doctor report or repair. A torn
+record, an unreadable or empty archive, another pinning phase, a switch or
+replace, and a pending revive or rename all stay standing with their reasons.
+A restart that hasn't begun exiting and a journal the stale sweep would clear
+pin nothing, so the report doesn't list them. This edition doesn't have the
+flag and retires nothing, as with `--repair-native-sessions`.
 
 ## Goals and native conversation identity
 

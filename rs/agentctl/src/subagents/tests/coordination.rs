@@ -3978,6 +3978,254 @@ fn an_orphan_repair_leaves_everything_it_cant_prove_standing() {
     assert!(!findings[0].to_string().contains("gone-generation"));
 }
 
+/// When the restart below began, and when its lane was stopped.
+const RESTART_BEGAN: f64 = 1_700_000_050.084_163;
+const KEPT_STOP: f64 = 1_700_000_388.518_045_4;
+
+/// The archive a kept-slot stop of an interrupted restart left
+/// behind (#3492): the exact generation, its record still saying
+/// `running`, one pinned pane process that has since exited, and
+/// the stop recorded only in the `stop.json` beside it.
+fn kept_stop_fixture() -> Fixture {
+    let (fixture, _) = setup(&["coord", "lead", "worker", "gone"]);
+    let process = Fake::harness(2_843_061);
+    let archived = archive_gone(&fixture, "gone-generation", "running");
+    let mut record = agent::read_private_json(&archived.join("agent.json")).unwrap();
+    record["adapter"] = json!("herdr-pane");
+    record["harness"] = json!("muse");
+    record["launch_spec"]["harness"] = json!("muse");
+    let root = fixture.root.display().to_string();
+    record["slot"] = json!("gone-slot");
+    record["slot_path"] = json!(format!("{root}/gone-slot"));
+    record["slot_project"] = json!(root);
+    record["slot_isolation"] = json!("cgroup");
+    record["anchor_rule"] = Value::Null;
+    record["harness_identity"] = Value::Null;
+    record["custom_process_identity"] = json!(process);
+    agent::atomic_json(&archived.join("agent.json"), &record).unwrap();
+    agent::atomic_json(
+        &archived.join("stop.json"),
+        &json!({
+            "slot_kept": {
+                "awaiting": "coordinator", "kept": true,
+                "project": root, "slot": "gone-slot",
+            },
+            "stopped_at": KEPT_STOP,
+        }),
+    )
+    .unwrap();
+    fs::remove_dir_all(directory(&fixture, "gone")).unwrap();
+    restart_journal(
+        &fixture,
+        "gone-generation",
+        json!({
+            "schema": "agentctl-restart/v1", "name": "gone",
+            "old_token": "gone-generation", "session": "session-1",
+            "started_at": RESTART_BEGAN, "phase": "exited",
+            "discarded_queued_input": [], "stopped_background_items": [],
+        }),
+    );
+    fixture
+        .client
+        .custom_processes
+        .lock()
+        .unwrap()
+        .insert("gone-pane".to_owned(), process);
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert("gone-pane".to_owned());
+    fixture
+}
+
+#[test]
+fn a_kept_stop_that_left_its_archive_running_still_proves_the_orphan() {
+    let fixture = kept_stop_fixture();
+    let manager = fixture.manager();
+    designate(&fixture, &manager, "coord");
+    raw_managed(&fixture, "worker", "lead");
+    let archived = registry(&fixture).join("archive/gone-gone-generation");
+    let journal = registry(&fixture).join(".restarts/gone-generation.json");
+    let kept = |name: &str| fs::read(archived.join(name)).unwrap();
+    let (record, receipt) = (kept("agent.json"), kept("stop.json"));
+    let journal_bytes = fs::read(&journal).unwrap();
+
+    // The journal pins an unrelated grant, and bare doctor names it.
+    let grant = || manager.manager_grant("lead", Some("Own the span."), None, &sender(), owner());
+    let error = grant().unwrap_err().to_string();
+    assert!(
+        error.contains("restart of \"gone\" is incomplete"),
+        "{error}"
+    );
+    let findings = manager.orphan_restart_journal_findings();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["agent"], "gone");
+
+    let report = manager.repair_orphan_restart_journals().unwrap();
+    assert_eq!(report["retired"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["standing"], json!([]), "{report}");
+    assert_eq!(report["failures"], json!([]), "{report}");
+    assert!(!journal.exists());
+    assert_eq!(
+        fs::read(registry(&fixture).join(format!(
+            ".restarts/custody/retired/gone-generation.{:x}.json",
+            Sha256::digest(&journal_bytes)
+        )))
+        .unwrap(),
+        journal_bytes,
+        "the journal moves whole"
+    );
+    // The archive is evidence, so the repair doesn't correct it.
+    assert_eq!(
+        (kept("agent.json"), kept("stop.json")),
+        (record, receipt),
+        "the archived record and its receipt stand as they were"
+    );
+    assert_eq!(grant().unwrap()["granted"], true);
+
+    // A receipt from the same instant the restart began counts, and
+    // so does a pinned harness process in place of a pane process.
+    let fixture = kept_stop_fixture();
+    let archived = registry(&fixture).join("archive/gone-gone-generation");
+    agent::atomic_json(
+        &archived.join("stop.json"),
+        &json!({"stopped_at": RESTART_BEGAN}),
+    )
+    .unwrap();
+    let mut record = agent::read_private_json(&archived.join("agent.json")).unwrap();
+    record["harness_identity"] = record["custom_process_identity"].take();
+    agent::atomic_json(&archived.join("agent.json"), &record).unwrap();
+    let report = fixture.manager().repair_orphan_restart_journals().unwrap();
+    assert_eq!(report["retired"].as_array().unwrap().len(), 1, "{report}");
+}
+
+#[test]
+fn a_running_archive_without_the_whole_stop_proof_stays_standing() {
+    // Each case spoils one fact of the proved shape above. The
+    // journal and the archive have to stand byte for byte, with the
+    // reason in the report and nothing for bare doctor to offer.
+    type Spoil = fn(&Fixture, &Path);
+    fn edit_record(archived: &Path, change: impl FnOnce(&mut Value)) {
+        let mut record = agent::read_private_json(&archived.join("agent.json")).unwrap();
+        change(&mut record);
+        agent::atomic_json(&archived.join("agent.json"), &record).unwrap();
+    }
+    fn receipt(archived: &Path, value: Value) {
+        agent::atomic_json(&archived.join("stop.json"), &value).unwrap();
+    }
+    const NO_RECEIPT: &str = "no readable stop receipt stands beside it";
+    const NOT_LATER: &str = "its stop receipt isn't proved later than the restart";
+    const NOT_GONE: &str = "a process it names isn't proved gone";
+    const NOT_STOPPED: &str = "the archived record isn't this generation, stopped\"";
+    let cases: [(&str, &str, Spoil); 14] = [
+        ("no receipt", NO_RECEIPT, |_, archived| {
+            fs::remove_file(archived.join("stop.json")).unwrap();
+        }),
+        ("a torn receipt", NO_RECEIPT, |_, archived| {
+            fs::write(archived.join("stop.json"), b"{ torn").unwrap();
+        }),
+        ("a linked receipt", NO_RECEIPT, |fixture, archived| {
+            let elsewhere = registry(fixture).join("elsewhere.json");
+            fs::rename(archived.join("stop.json"), &elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, archived.join("stop.json")).unwrap();
+        }),
+        ("a receipt with no time", NO_RECEIPT, |_, archived| {
+            receipt(archived, json!({"slot_kept": {"kept": true}}));
+        }),
+        ("a receipt with a text time", NO_RECEIPT, |_, archived| {
+            receipt(archived, json!({"stopped_at": KEPT_STOP.to_string()}));
+        }),
+        // A revive renames an archive back without clearing the
+        // receipt of the stop before it.
+        (
+            "a receipt older than the restart",
+            NOT_LATER,
+            |_, archived| {
+                receipt(archived, json!({"stopped_at": RESTART_BEGAN - 0.001}));
+            },
+        ),
+        ("a journal with no start time", NOT_LATER, |fixture, _| {
+            let journal = registry(fixture).join(".restarts/gone-generation.json");
+            let mut document = agent::read_private_json(&journal).unwrap();
+            document.as_object_mut().unwrap().remove("started_at");
+            agent::atomic_json(&journal, &document).unwrap();
+        }),
+        ("a live process", NOT_GONE, |fixture, _| {
+            fixture.client.dead_panes.lock().unwrap().clear();
+        }),
+        ("a probe that can't tell", NOT_GONE, |fixture, _| {
+            fixture
+                .client
+                .liveness_unknown
+                .store(true, Ordering::Relaxed);
+        }),
+        (
+            "a live harness beside a dead pane process",
+            NOT_GONE,
+            |fixture, archived| {
+                let harness = Fake::harness(2_843_062);
+                edit_record(archived, |record| {
+                    record["harness_identity"] = json!(harness);
+                });
+                fixture
+                    .client
+                    .custom_processes
+                    .lock()
+                    .unwrap()
+                    .insert("harness-pane".to_owned(), harness);
+            },
+        ),
+        (
+            "no recorded process",
+            "it names no process to prove gone",
+            |_, archived| {
+                edit_record(archived, |record| {
+                    record["custom_process_identity"] = Value::Null;
+                });
+            },
+        ),
+        ("a stop that never finished", NOT_STOPPED, |_, archived| {
+            edit_record(archived, |record| record["lifecycle"] = json!("stopping"));
+        }),
+        ("a failed launch", NOT_STOPPED, |_, archived| {
+            edit_record(archived, |record| {
+                record["lifecycle"] = json!("launch_failed");
+            });
+        }),
+        ("another generation", NOT_STOPPED, |_, archived| {
+            edit_record(archived, |record| record["token"] = json!("gone-other"));
+        }),
+    ];
+    for (case, reason, spoil) in cases {
+        let fixture = kept_stop_fixture();
+        let archived = registry(&fixture).join("archive/gone-gone-generation");
+        let journal = registry(&fixture).join(".restarts/gone-generation.json");
+        spoil(&fixture, &archived);
+        let standing =
+            || ["agent.json", "stop.json"].map(|name| fs::read(archived.join(name)).ok());
+        let before = (fs::read(&journal).unwrap(), standing());
+        assert_eq!(
+            fixture.manager().orphan_restart_journal_findings(),
+            Vec::<Value>::new(),
+            "{case}"
+        );
+        let report = fixture.manager().repair_orphan_restart_journals().unwrap();
+        assert_eq!(report["retired"], json!([]), "{case}: {report}");
+        assert_eq!(report["failures"], json!([]), "{case}: {report}");
+        assert!(
+            report["standing"].to_string().contains(reason),
+            "{case}: {report}"
+        );
+        assert_eq!(
+            (fs::read(&journal).unwrap(), standing()),
+            before,
+            "{case}: {report}"
+        );
+    }
+}
+
 #[test]
 fn an_orphan_collision_earns_a_numbered_copy_and_masks_its_token() {
     // The third cold probe: something already stands at the

@@ -17,6 +17,12 @@ again.
 
 ## [Unreleased]
 
+## [0.56.4] - 2026-12-28
+
+### Fixed
+
+- The orphan journal repair accepts an archived record a kept-slot stop left at `running`, when the `stop.json` beside it is dated at or after the restart began and every process the record names is proved dead (#3492 orphan-restart-journal). An older receipt, a live or unreadable process, a record that names none, and any other lifecycle stay standing with their reasons.
+
 ## [0.56.3] - 2026-12-28
 
 ### Fixed
