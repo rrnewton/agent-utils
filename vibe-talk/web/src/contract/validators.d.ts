@@ -262,7 +262,8 @@ export interface CatchupRequest {
  */
 export interface CatchupResponse {
   /**
-   * Which backend answered, said out loud so a page can never imply a model it did not get.
+   * Which backend wrote the standing text, said out loud so a page can never imply a model it
+   * did not get. Empty where the server wrote the words itself and called no model (`#3457`).
    */
   backend: string;
   /**
@@ -277,6 +278,12 @@ export interface CatchupResponse {
    */
   cited_ids?: MessageId[];
   /**
+   * The wire dialect that call spoke, where its backend has one: `anthropic` or `vertex` on
+   * `messages_api` (`#3457`). Absent elsewhere, and absent from an answer an older server
+   * gave, whose dialect nobody recorded — a page mustn't call that one Anthropic.
+   */
+  dialect?: string | null;
+  /**
    * One link per unread message covered, oldest first.
    */
   footer_links: CatchupFooterLink[];
@@ -290,7 +297,7 @@ export interface CatchupResponse {
    */
   markable_ids: MessageId[];
   /**
-   * The model it asked.
+   * The model that answered, empty where its backend named none.
    */
   model: string;
   /**
@@ -1384,7 +1391,7 @@ export type DiscussEntry = {
  */
 export interface DiscussSummary {
   /**
-   * Which backend answered.
+   * Which backend wrote the standing text.
    */
   backend: string;
   /**
@@ -1406,6 +1413,11 @@ export interface DiscussSummary {
    */
   created_ms: number;
   /**
+   * The wire dialect that call spoke, where its backend has one (`#3457`). Absent in records
+   * saved before the field existed, whose `messages_api` therefore names no provider.
+   */
+  dialect?: string | null;
+  /**
    * One link per covered message, oldest first.
    */
   footer_links: CatchupFooterLink[];
@@ -1420,7 +1432,7 @@ export interface DiscussSummary {
    */
   markable_ids: MessageId[];
   /**
-   * The model it asked.
+   * The model that answered, empty where its backend named none.
    */
   model: string;
   /**

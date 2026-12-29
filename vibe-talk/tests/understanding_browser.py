@@ -5,9 +5,11 @@
 binary, `--fake-discord` as its only fake beside a loopback model stub
 nothing here calls, a throwaway store and message cache in
 `browser_scratch`). The walk writes understanding records into the state
-before the server starts — a busy truncated merge with a dangling term
-that missed the warm-up beside a reviewed one that reached it and still
-failed, a capped day, a quiet-unproven day, another channel's run and
+before the server starts — a busy truncated merge a Vertex summary
+and two fallbacks shared, with a dangling term that missed the warm-up
+beside a reviewed one that reached it and still failed, a capped day,
+a quiet-unproven day that only extracted a pending reply, an
+unattributed record an older build wrote, another channel's run and
 one from last month — because a fake API handing the page its own rows
 would let the page pass on names nobody serves.
 
@@ -53,23 +55,44 @@ if TYPE_CHECKING:
 
 CHANNEL = "100000000000000303"
 DAY = 24 * 60 * 60_000
-EXTRACTOR = "shown-glossary-terms-plus-reported-unknowns/v13"
+EXTRACTOR = "shown-glossary-terms-plus-reported-unknowns/v14"
 
 Json = dict[str, object]
 
 
+def winner(backend: str, model: str, dialect: str | None = None) -> Json:
+    held: Json = {"backend": backend, "model": model}
+    if dialect is not None:
+        held["dialect"] = dialect
+    return held
+
+
+VERTEX = winner("messages_api", "claude-sonnet-small-2026", "vertex")
+ANTHROPIC = winner("messages_api", "claude-sonnet-small-2026", "anthropic")
+GEMINI = winner("gemini_api", "gemini-fallback-flash")
+MUSE = winner("muse_exec", "muse-watermelon-preview")
+
+
 def record(now: int, *, channel: str = CHANNEL, end: int, outcome: str = "summarised",
            truncated: bool = False, capped: bool = False, source: str = "summary",
-           shown: int = 4, candidates: list[Json] | None = None) -> Json:
-    """One understanding record as Daily files it, counts consistent enough to read."""
+           shown: int = 4, candidates: list[Json] | None = None,
+           attribution: Json | None = None, version: int = 9,
+           extractor: str = EXTRACTOR) -> Json:
+    """One understanding record as Daily files it, counts consistent enough to read.
+
+    Attribution defaults to one Anthropic provider, and `attribution={}`
+    plus an older version is how the caller writes a record that
+    predates it — the key comes off below, since that build never
+    wrote one (#3457).
+    """
     terms = candidates or []
     summarised = outcome == "summarised"
-    return {
-        "v": 8, "extractor": EXTRACTOR, "channel": channel,
+    held = {
+        "v": version, "extractor": extractor, "channel": channel,
         "period": [end - DAY, end], "outcome": outcome,
-        "model": "small" if summarised else "",
-        "attribution": ({"summary": {"backend": "messages_api", "model": "small"},
-                         "lookups": [{"backend": "messages_api", "model": "small"}]}
+        "model": "claude-sonnet-small-2026" if summarised else "",
+        "attribution": (attribution if attribution is not None else
+                        {"summary": ANTHROPIC, "lookups": [ANTHROPIC]}
                         if summarised else {}),
         "prompt_fingerprint": 111 if summarised else 0, "warmup_fingerprint": 7,
         "coverage": {"scope": "main", "main_covers_period": True, "main_head_ms": end,
@@ -105,6 +128,9 @@ def record(now: int, *, channel: str = CHANNEL, end: int, outcome: str = "summar
             "cited_shown_unread_of_shown_unread", "citations_standing_of_attempted")},
         "not_measured": ["panel_links"], "candidates": terms,
     }
+    if version < 8:
+        del held["attribution"]
+    return held
 
 
 def term(name: str, status: str, *, reason: str | None = None, origin: str | None = None,
@@ -133,7 +159,13 @@ class Server:
         held = work / "understanding"
         held.mkdir()
         records = [
+            # A truncated merge really has chunk calls, and this
+            # one's fallbacks make the longest label a reader meets:
+            # the stills have to show it wrapping on a phone (#3457).
             record(now, end=now - 60_000, truncated=True, source="merge", shown=400,
+                   attribution={"summary": VERTEX,
+                                "chunks": [VERTEX, VERTEX, GEMINI, GEMINI],
+                                "lookups": [MUSE], "pending": [GEMINI]},
                    candidates=[
                        term("wave three", "dangling", reason="no_definition",
                             in_warmup=False, occurrences=4),
@@ -143,7 +175,14 @@ class Server:
                    ]),
             record(now, end=now - DAY, capped=True, candidates=[
                 term("splice", "dangling", reason="usage_only", in_warmup=False)]),
-            record(now, end=now - 2 * DAY, outcome="quiet_unproven", shown=0),
+            record(now, end=now - 2 * DAY, outcome="quiet_unproven", shown=0,
+                   attribution={"pending": [GEMINI]}),
+            # An older build's record whole: shape 7, its extractor,
+            # the configured model and no attribution key at all.
+            record(now, end=now - 3 * DAY, version=7,
+                   extractor="shown-glossary-terms-plus-reported-unknowns/v11",
+                   candidates=[term("older term", "dangling",
+                                    reason="no_definition")]),
             record(now, channel="another-channel", end=now - 60_000, candidates=[
                 term("secret other term", "dangling", reason="no_definition")]),
             record(now, end=now - 30 * DAY, candidates=[
@@ -217,8 +256,8 @@ def check_server(server: Server) -> None:
     answer = call(server.base, "GET",
                   f"/api/v1/channels/{CHANNEL}/glossary/understanding?days=7", WRITE_TOKEN)
     runs = cast(list[Json], answer.get("runs") or [])
-    check(len(runs) == 3 and answer.get("torn_lines") == 1,
-          f"the drill-down doesn't hold this channel's three runs: {answer}")
+    check(len(runs) == 4 and answer.get("torn_lines") == 1,
+          f"the drill-down doesn't hold this channel's four runs: {answer}")
     words = json.dumps(answer)
     check("secret other term" not in words and "ancient term" not in words,
           f"another channel's words, or last month's, reached this channel: {words}")
@@ -226,6 +265,20 @@ def check_server(server: Server) -> None:
           and runs[1]["measurement"] == "capped"
           and runs[2]["outcome"] == "quiet_unproven",
           f"the runs don't read newest first in their own shapes: {runs}")
+    # Who actually answered, role by role on the record (#3457):
+    # Vertex isn't Anthropic, a quiet run names pending extraction
+    # rather than a bare provider, and the older record stays
+    # unattributed beside the configured name.
+    check([one["attribution"] for one in runs] == [
+        "summary messages_api (vertex)/claude-sonnet-small-2026 · "
+        "chunks gemini_api/gemini-fallback-flash, "
+        "messages_api (vertex)/claude-sonnet-small-2026 · "
+        "lookups muse_exec/muse-watermelon-preview · "
+        "pending gemini_api/gemini-fallback-flash",
+        "messages_api (anthropic)/claude-sonnet-small-2026",
+        "pending gemini_api/gemini-fallback-flash",
+        "unattributed (configured claude-sonnet-small-2026)"],
+        f"attribution doesn't name who answered: {runs}")
     terms = {str(one["term"]): one for one in cast(list[Json], runs[0]["terms"])}
     check(terms["wave three"]["in_warmup"] is False
           and terms["quiesce"]["in_warmup"] is True
@@ -236,7 +289,7 @@ def check_server(server: Server) -> None:
     check(status_of(server, None, "?days=7") == 401, "nobody signed in and still read them")
     check(status_of(server, WRITE_TOKEN, "?days=90") == 400,
           "a window past the bound clamped instead of refusing")
-    print("server: this channel's three runs newest first, neither another channel's "
+    print("server: this channel's four runs newest first, neither another channel's "
           "words nor last month's, the read token refused and a long window refused")
 
 
@@ -255,7 +308,7 @@ def open_panel(page: Page, server: Server, scheme: str, where: str) -> None:
     page.click("#glossary-popover-open")
     until(page,
           "() => !document.getElementById('glossary-panel').hidden"
-          " && document.querySelectorAll('.glossary-understanding-run').length === 3",
+          " && document.querySelectorAll('.glossary-understanding-run').length === 4",
           f"{where}: the drill-down never arrived in the glossary")
 
 
@@ -300,7 +353,11 @@ def check_states(page: Page, where: str, shots: Path | None, label: str) -> list
                    "not grounded · no definition · 4 shown occurrences · missed the warm-up",
                    "defined, but the model still reported it unknown",
                    "reached the warm-up", "unknown list capped, no rate",
-                   "Quiet, unproven", "No model answered, so this run judged no terms",
+                   "Quiet, unproven", "pending gemini_api/gemini-fallback-flash",
+                   "No summary stood, so this run judged no terms",
+                   "messages_api (vertex)/claude-sonnet-small-2026",
+                   "messages_api (anthropic)/claude-sonnet-small-2026",
+                   "unattributed (configured claude-sonnet-small-2026)", "older term",
                    "1 record lines didn't parse"):
         check(wanted in words, f"{where}: the ledger doesn't say {wanted!r}: {words}")
     check("secret other term" not in words and "ancient term" not in words,
@@ -329,8 +386,9 @@ def walk(browser: Browser, server: Server) -> None:
         page.click("#glossary-panel-close")
         check_clean(page, errors, regime)
         page.context.close()
-    print("page: the ledger folded above the glossary and opened on one press, a truncated "
-          "merge beside a capped day with no rate and a quiet one, on a phone and a desk")
+    print("page: the ledger folded above the glossary and opened on one press, a mixed "
+          "truncated merge beside a capped day, a pending-only quiet one and an "
+          "unattributed older run, on a phone and a desk")
 
 
 def stills(browser: Browser, server: Server, folder: Path, binary: Path) -> None:

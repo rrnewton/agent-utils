@@ -2475,8 +2475,8 @@ async fn another_channels_definition_doesnt_land_in_this_glossary() {
     );
     let records = vibe_talk::glossary_lookup_log::read_records(dir.path());
     assert_eq!(records[1].outcome, "miss_cross_channel_definition");
-    assert_eq!(records[1].engine, "wtf-engine-6");
-    assert_eq!(records[1].v, 4);
+    assert_eq!(records[1].engine, "wtf-engine-7");
+    assert_eq!(records[1].v, 5);
     assert!(!records[1].scope_retry, "{records:?}");
     // The prompt ranked and marked the evidence, rather than leaving
     // the model to guess which channel a message came from. Exactly
@@ -2536,7 +2536,13 @@ async fn a_model_that_chooses_context_is_asked_once_more_locally() {
             ("gemini_api", "model-b"),
         ]
         .into_iter()
-        .map(|(backend, model)| (backend.to_owned(), Some(model.to_owned())))
+        .map(|(backend, model)| vibe_talk::summarize::CallWinner {
+            backend: backend.to_owned(),
+            // Vertex, not Anthropic: the slug alone used to say
+            // neither and the panel guessed wrong (#3457).
+            dialect: (backend == "messages_api").then(|| "vertex".to_owned()),
+            model: Some(model.to_owned()),
+        })
         .collect(),
     );
     let (status, body) = post(
@@ -2608,8 +2614,8 @@ async fn a_model_that_chooses_context_is_asked_once_more_locally() {
     for record in &records[1..] {
         assert_eq!(record.outcome, "found", "{record:?}");
         assert!(record.scope_retry, "{record:?}");
-        assert_eq!(record.engine, "wtf-engine-6");
-        assert_eq!(record.v, 4);
+        assert_eq!(record.engine, "wtf-engine-7");
+        assert_eq!(record.v, 5);
         assert_eq!(
             record.source.as_ref().map(|s| s.id.as_str()),
             Some(local_id.as_str()),
@@ -2621,7 +2627,7 @@ async fn a_model_that_chooses_context_is_asked_once_more_locally() {
         assert_eq!(record.model.as_deref(), Some("model-b"));
         assert_eq!(
             record.first_attempt.as_ref().map(|held| held.label()),
-            Some("messages_api/model-a".to_owned())
+            Some("messages_api (vertex)/model-a".to_owned())
         );
     }
     assert_eq!(
@@ -2758,6 +2764,76 @@ async fn a_press_keeps_the_code_its_scope_retry_failed_with() {
     assert_eq!(records[0].outcome, "error");
     assert!(records[0].scope_retry, "{records:?}");
     assert_eq!(records[0].error.as_deref(), Some("scope_retry_garbage"));
+}
+
+/// `#3457` review: a scope retry that fails on every backend files
+/// an error with no winner, through the real router and on both
+/// error arms. The retry branch copied the first winner aside
+/// without clearing the trace, and both arms return that trace as
+/// it stands, so a press whose first call chose a foreign
+/// definition on one provider and whose retry then failed
+/// everywhere stood in that provider's WTF? row. The shipped retry
+/// test scripted only a success, which overwrites the fields
+/// anyway.
+#[tokio::test]
+async fn a_retry_that_fails_everywhere_files_no_winner() {
+    use vibe_talk::summarize::SummaryError;
+
+    for (name, failure) in [
+        (
+            "every backend unreachable",
+            SummaryError::Transport("every backend is down".to_owned()),
+        ),
+        (
+            "nothing configured to answer",
+            SummaryError::NotConfigured("summaries.llm"),
+        ),
+    ] {
+        let (state, summarizer, dir, _local_id, foreign_id, _usage_id) =
+            local_and_foreign("").await;
+        summarizer.answer_prompts_with(vec![foreign_answer(&foreign_id)]);
+        summarizer.script_prompt_winners(vec![vibe_talk::summarize::CallWinner {
+            backend: "messages_api".to_owned(),
+            dialect: Some("vertex".to_owned()),
+            model: Some("model-a".to_owned()),
+        }]);
+        summarizer.script_prompt_errors(vec![None, Some(failure)]);
+        let app = vibe_talk::http::router(state);
+        let (status, body) = post(
+            &app,
+            &lookup_path(),
+            Some(WRITE_TOKEN),
+            &json!({"selected": "moonbase", "context": "moonbase ran late again"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{name}: {body}");
+        assert_eq!(summarizer.prompt_calls().len(), 2, "{name}: the retry ran");
+        let records = vibe_talk::glossary_lookup_log::read_records(dir.path());
+        assert_eq!(records.len(), 1, "{name}: {records:?}");
+        let record = &records[0];
+        assert_eq!(record.outcome, "error", "{name}");
+        assert!(record.scope_retry, "{name}: {record:?}");
+        assert_eq!(record.engine, "wtf-engine-7", "{name}");
+        assert_eq!(record.v, 5, "{name}");
+        assert_eq!(
+            (
+                record.backend.as_deref(),
+                record.dialect.as_deref(),
+                record.model.as_deref()
+            ),
+            (None, None, None),
+            "{name}: an outcome that rests on a failure has no winner: {record:?}"
+        );
+        assert_eq!(
+            record.first_attempt.as_ref().map(|held| held.label()),
+            Some("messages_api (vertex)/model-a".to_owned()),
+            "{name}: the call that did answer survives beside it"
+        );
+        assert!(
+            vibe_talk::glossary_dynamic::load_entries(dir.path()).is_empty(),
+            "{name}: nothing was filed"
+        );
+    }
 }
 
 /// `#3463`: a retry can't starve a later seed. Daily gives a batch

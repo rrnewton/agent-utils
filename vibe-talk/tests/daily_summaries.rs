@@ -4846,7 +4846,13 @@ async fn a_chunked_day_repairs_its_merged_draft_once_through_the_handler() {
             ("claude_session", "model-d"),
         ]
         .into_iter()
-        .map(|(backend, model)| (backend.to_owned(), Some(model.to_owned())))
+        .map(|(backend, model)| vibe_talk::summarize::CallWinner {
+            backend: backend.to_owned(),
+            // Vertex, not Anthropic: the slug alone used to say
+            // neither and the panel guessed wrong (#3457).
+            dialect: (backend == "messages_api").then(|| "vertex".to_owned()),
+            model: Some(model.to_owned()),
+        })
         .collect(),
     );
     let report = run_pass(&state, until).await.expect("daily pass");
@@ -4963,6 +4969,10 @@ async fn a_chunked_day_repairs_its_merged_draft_once_through_the_handler() {
     // model, and the record keeps every role's winner whole.
     assert_eq!(summary["backend"], "claude_session", "{body}");
     assert_eq!(summary["model"], "model-d", "{body}");
+    assert!(
+        summary.get("dialect").is_none(),
+        "the repair had none: {body}"
+    );
     let attribution = metric.attribution.as_ref().expect("the run was measured");
     let labels = |held: &[vibe_talk::summarize::CallWinner]| {
         held.iter()
@@ -4976,7 +4986,7 @@ async fn a_chunked_day_repairs_its_merged_draft_once_through_the_handler() {
     );
     assert_eq!(
         labels(&attribution.chunks),
-        ["messages_api/model-a", "gemini_api/model-b"]
+        ["messages_api (vertex)/model-a", "gemini_api/model-b"]
     );
     assert_eq!(
         attribution.repair.as_ref().map(|held| held.label()),
@@ -5982,6 +5992,7 @@ async fn the_drilldown_names_this_channels_terms_behind_the_write_scope() {
         attribution: Some(vibe_talk::understanding::RunAttribution {
             summary: Some(vibe_talk::summarize::CallWinner {
                 backend: "gemini_api".to_owned(),
+                dialect: None,
                 model: Some("model-b".to_owned()),
             }),
             ..vibe_talk::understanding::RunAttribution::default()

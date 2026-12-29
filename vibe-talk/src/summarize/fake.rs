@@ -43,7 +43,8 @@ struct State {
     threads: Vec<String>,
     prompts: Vec<(String, String)>,
     prompt_answers: Vec<String>,
-    prompt_winners: Vec<(String, Option<String>)>,
+    prompt_winners: Vec<super::CallWinner>,
+    prompt_errors: Vec<Option<SummaryError>>,
     discuss_script: Vec<super::discuss::ModelStep>,
     discuss_steps: usize,
 }
@@ -119,12 +120,24 @@ impl FakeSummarizer {
         self.lock().prompt_answers = answers;
     }
 
-    /// Name who answered successive prompt calls, in order, as
-    /// `(backend, model)` (`#3457`). A call past the script keeps the
-    /// fake's own backend and no model, which is what an unnamed
-    /// winner looks like rather than a configured name standing in.
-    pub fn script_prompt_winners(&self, winners: Vec<(String, Option<String>)>) {
+    /// Name who answered successive prompt calls, in order
+    /// (`#3457`), dialect included. A call past the script keeps
+    /// the fake's own backend and no model, which is what an
+    /// unnamed winner looks like rather than a configured name
+    /// standing in. Only a call that answered spends one.
+    pub fn script_prompt_winners(&self, winners: Vec<super::CallWinner>) {
         self.lock().prompt_winners = winners;
+    }
+
+    /// Fail successive prompt calls, in order, where an entry stands
+    /// (`#3457`). `fail_next` can only fail the first call a test
+    /// makes, and the interesting failure is often the second — a
+    /// scope retry whose first attempt answered, say, where the
+    /// winner a caller already holds mustn't stand for an error.
+    /// A failed call still counts as a prompt call and spends no
+    /// scripted answer or winner.
+    pub fn script_prompt_errors(&self, errors: Vec<Option<SummaryError>>) {
+        self.lock().prompt_errors = errors;
     }
 
     /// Script the Discuss tool loop's model steps, in order. `#1356 discuss-readonly-tools`.
@@ -195,6 +208,11 @@ impl Summarizer for FakeSummarizer {
             return Err(SummaryError::Transport(why));
         }
         state.prompts.push((system.to_owned(), prompt.to_owned()));
+        if !state.prompt_errors.is_empty() {
+            if let Some(why) = state.prompt_errors.remove(0) {
+                return Err(why);
+            }
+        }
         if !state.prompt_answers.is_empty() {
             return Ok(state.prompt_answers.remove(0));
         }
@@ -211,18 +229,23 @@ impl Summarizer for FakeSummarizer {
         prompt: &str,
     ) -> Result<super::PromptCompletion, SummaryError> {
         let text = self.complete_prompt(system, prompt).await?;
-        let (backend, model) = {
+        let winner = {
             let mut state = self.lock();
             if state.prompt_winners.is_empty() {
-                (self.backend().to_owned(), None)
+                super::CallWinner {
+                    backend: self.backend().to_owned(),
+                    dialect: None,
+                    model: None,
+                }
             } else {
                 state.prompt_winners.remove(0)
             }
         };
         Ok(super::PromptCompletion {
             text,
-            backend,
-            model,
+            backend: winner.backend,
+            dialect: winner.dialect,
+            model: winner.model,
         })
     }
 

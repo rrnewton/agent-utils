@@ -10,12 +10,16 @@ become a second definition of the metric.
 These files are the boundary between them:
 
 - `export.json` is one deterministic week. It holds a day no run
-  ended on, a quiet-unproven and an empty day, a busy truncated
-  merge whose draft was too large to check, a capped and an
-  unreported day, a recurring term that missed the warm-up beside one
-  that reached it and still failed, citations that don't all stand,
-  a provider change, and a no-evidence press standing where no model
-  answered. The old series keeps its own extractor, record shape and
+  ended on, a quiet-unproven day that only extracted a pending
+  reply and an empty one, a busy truncated merge whose draft was too
+  large to check, a capped and an unreported day, a recurring term
+  that missed the warm-up beside one that reached it and still
+  failed, citations that don't all stand, a mixed run beside a
+  provider change, and presses that never reached a model standing
+  where no model answered beside a hit the model discovered. Mixed
+  runs pool by the summary's winner and the set of winners alone,
+  whatever role or share a fallback held, and the caveats in the
+  export say exactly that. The old series keeps its own extractor, record shape and
   reference shapes, reads as unattributed beside its configured
   model because nothing in it can name the winner, and the count it
   never measured reads unmeasured rather than as a zero. The Rust

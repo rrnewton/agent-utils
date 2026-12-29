@@ -392,7 +392,7 @@
       "description": "One Discuss answer: the model text, and exactly what it covers. `catchup-side-agent`.",
       "properties": {
         "backend": {
-          "description": "Which backend answered, said out loud so a page can never imply a model it did not get.",
+          "description": "Which backend wrote the standing text, said out loud so a page can never imply a model it\ndid not get. Empty where the server wrote the words itself and called no model (`#3457`).",
           "type": "string"
         },
         "channel": {
@@ -405,6 +405,13 @@
             "$ref": "#/$defs/MessageId"
           },
           "type": "array"
+        },
+        "dialect": {
+          "description": "The wire dialect that call spoke, where its backend has one: `anthropic` or `vertex` on\n`messages_api` (`#3457`). Absent elsewhere, and absent from an answer an older server\ngave, whose dialect nobody recorded — a page mustn't call that one Anthropic.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "footer_links": {
           "description": "One link per unread message covered, oldest first.",
@@ -428,7 +435,7 @@
           "type": "array"
         },
         "model": {
-          "description": "The model it asked.",
+          "description": "The model that answered, empty where its backend named none.",
           "type": "string"
         },
         "stamp": {
@@ -1744,7 +1751,7 @@
       "description": "One saved Discuss summary: the top of a record (`discuss-transcript-persist`).\nKept whole so a reopen draws exactly what was answered, with no model call.",
       "properties": {
         "backend": {
-          "description": "Which backend answered.",
+          "description": "Which backend wrote the standing text.",
           "type": "string"
         },
         "cited_addresses": {
@@ -1776,6 +1783,13 @@
           "format": "int64",
           "type": "integer"
         },
+        "dialect": {
+          "description": "The wire dialect that call spoke, where its backend has one (`#3457`). Absent in records\nsaved before the field existed, whose `messages_api` therefore names no provider.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "footer_links": {
           "description": "One link per covered message, oldest first.",
           "items": {
@@ -1798,7 +1812,7 @@
           "type": "array"
         },
         "model": {
-          "description": "The model it asked.",
+          "description": "The model that answered, empty where its backend named none.",
           "type": "string"
         },
         "since_ms": {

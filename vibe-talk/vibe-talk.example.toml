@@ -752,10 +752,12 @@ enabled = true
 # exports the aggregate a daily measurements page formats (#3457): counts,
 # rates, denominators, reasons and versions, with series that aren't
 # comparable kept apart and no channel, term or message text. A
-# series names the backend and model that actually answered each
-# call, never the configured first backend, so a week a fallback
-# wrote breaks the series under its own name; records that predate
-# attribution read as unattributed. The
+# series names the summary's winner and the set of winners that
+# actually answered, backend, dialect and model, never the configured
+# first backend, so a week a fallback wrote breaks the series under
+# its own name. Mixed runs pool by that pair alone, whatever role or
+# share a fallback held, and records that predate attribution read as
+# unattributed. The
 # counter-measures ride beside the language rates — cited shown unread
 # messages, summary terms, the reviewed share, logged WTF? presses and
 # definition requests still unanswered. Term names stay in the glossary

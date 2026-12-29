@@ -3845,8 +3845,16 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
             // The retry is a second call and can land on a second
             // provider, so the first attempt's winner moves aside
             // rather than being overwritten by whatever answers next,
-            // a transport failure included.
-            trace.first_attempt = winner.clone();
+            // a transport failure included. It moves, rather than
+            // being copied (`#3457` review): both error arms below
+            // return the trace as it stands, and a retry that failed
+            // on every backend used to file its error under the
+            // first provider, with that provider repeated beside it.
+            // An outcome that rests on a failure has no winner.
+            trace.first_attempt = winner.take();
+            trace.backend = None;
+            trace.dialect = None;
+            trace.model = None;
         }
         let raw = agent.complete_prompt_with_meta(system, &prompt).await;
         trace.ms.model = trace
@@ -3855,10 +3863,12 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
             .saturating_add(u64::try_from(model_started.elapsed().as_millis()).unwrap_or(u64::MAX));
         let raw = match raw {
             Ok(completion) => {
-                winner = Some(completion.winner());
-                spend.winners.push(completion.winner());
-                trace.backend = Some(completion.backend);
-                trace.model = completion.model;
+                let answered = completion.winner();
+                spend.winners.push(answered.clone());
+                trace.backend = Some(answered.backend.clone());
+                trace.dialect = answered.dialect.clone();
+                trace.model = answered.model.clone();
+                winner = Some(answered);
                 completion.text
             }
             Err(crate::summarize::SummaryError::NotConfigured(_)) => {

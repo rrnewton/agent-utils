@@ -360,15 +360,17 @@ def test_the_understanding_section_matches_the_shared_fixture() -> None:
     """Rust writes cross/understanding_report/export.json from a
     deterministic week (#3457) and this side draws exactly the
     checked-in section. The week holds a missing day, a
-    quiet-unproven and an empty one, a busy truncated merge, a capped
-    and an unreported day, a recurring term that missed the warm-up
-    beside one that reached it and still failed, citations that don't
-    all stand, an unattributed old series, and a provider change."""
+    quiet-unproven day that only extracted a pending reply and an
+    empty one, a busy truncated merge, a capped and an unreported
+    day, a recurring term that missed the warm-up beside one that
+    reached it and still failed, citations that don't all stand, an
+    unattributed old series, and a mixed run beside a provider
+    change."""
     export = gate_stats.load_understanding(FIXTURES / "export.json", "2026-12-29")
     text = gate_stats.render_understanding(export)
     assert text == (FIXTURES / "section.md").read_text()
     assert "2026-12-23 — **no data**" in text
-    assert text.count("**Series break.**") == 2
+    assert text.count("**Series break.**") == 3
     assert "1 missed the warm-up and 1 reached it and still failed" in text
     assert "cited shown unread 1/3 (33.3%)" in text
     assert "citations 2/4 (50.0%) standing" in text
@@ -377,10 +379,33 @@ def test_the_understanding_section_matches_the_shared_fixture() -> None:
     # provider breaks the series under its own name, the old records
     # say nobody can name their winner, and a no-evidence miss stands
     # where no model answered rather than under a model row.
-    assert "gemini_api/model-b" in text
+    assert "messages_api (anthropic)/model-a" in text
+    assert "pending gemini_api/model-b" in text
+    assert ("summary messages_api (anthropic)/model-a · mixed "
+            "(gemini_api/model-b, messages_api (anthropic)/model-a)") in text
+    assert "whatever role or share a fallback held" in text
+    assert "who answered each model call" not in text
     assert "unattributed (configured model-a)" in text
-    assert "| no model answered | 2 |" in text
+    assert "| no model answered | 3 |" in text
     assert "conditional on reaching the model" in text
+    assert "learned hit the model discovered keeps its winner" in text
+    # The break keys on a summarised population (#3457): the quiet
+    # pending series sits between two summarised ones and carries no
+    # break of its own, while the provider change after it still does.
+    series = text.split("#### Series ")[1:]
+    pending = next(one for one in series if one.startswith("3 — pending"))
+    assert "**Series break.**" not in pending
+    assert "no rate, because no summary stood" in pending
+    after = next(one for one in series if one.startswith("4 — gemini_api"))
+    assert "**Series break.**" in after
+    # A messages_api winner an older record kept no dialect for reads
+    # as unknown here too, never as Anthropic.
+    assert gate_stats._u_winner_label(
+        {"backend": "messages_api", "model": "model-a"}) == \
+        "messages_api (dialect unknown)/model-a"
+    assert gate_stats._u_winner_label(
+        {"backend": "messages_api", "dialect": "vertex",
+         "model": "model-a"}) == "messages_api (vertex)/model-a"
     # A capped or missing unknown list keeps its counts and loses
     # the sourced share, which used to print a perfect score there.
     assert "sourced 3/3 (100.0%)" not in text
@@ -444,7 +469,7 @@ def test_the_daily_and_range_pages_carry_the_section(tmp_path: Path) -> None:
         capture_output=True, text=True)
     assert structured.returncode == 0, structured.stderr
     assert json.loads(structured.stdout)["understanding"]["schema"] == \
-        "understanding-export/v3"
+        "understanding-export/v4"
     ranged = subprocess.run(
         [sys.executable, str(SCRIPT), "--range", "2026-12-29", "2026-12-29",
          "--ledger", str(led), "--journals", str(tmp_path / "journals"),

@@ -2846,9 +2846,15 @@ pub struct CatchupResponse {
     /// them collapsed. Absent from an older server, and when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unknown_terms: Vec<String>,
-    /// Which backend answered, said out loud so a page can never imply a model it did not get.
+    /// Which backend wrote the standing text, said out loud so a page can never imply a model it
+    /// did not get. Empty where the server wrote the words itself and called no model (`#3457`).
     pub backend: String,
-    /// The model it asked.
+    /// The wire dialect that call spoke, where its backend has one: `anthropic` or `vertex` on
+    /// `messages_api` (`#3457`). Absent elsewhere, and absent from an answer an older server
+    /// gave, whose dialect nobody recorded — a page mustn't call that one Anthropic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<String>,
+    /// The model that answered, empty where its backend named none.
     pub model: String,
     /// How the read spent its time.
     pub stamp: CatchupStamp,
@@ -2888,9 +2894,13 @@ pub struct DiscussSummary {
     pub text_html: String,
     /// Terms the answer said it did not understand.
     pub unknown_terms: Vec<String>,
-    /// Which backend answered.
+    /// Which backend wrote the standing text.
     pub backend: String,
-    /// The model it asked.
+    /// The wire dialect that call spoke, where its backend has one (`#3457`). Absent in records
+    /// saved before the field existed, whose `messages_api` therefore names no provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<String>,
+    /// The model that answered, empty where its backend named none.
     pub model: String,
     /// How the read spent its time.
     pub stamp: CatchupStamp,

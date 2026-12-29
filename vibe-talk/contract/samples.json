@@ -175,7 +175,7 @@
   "CatchupRecordResponse": [
     {
       "current_summary": {
-        "backend": "meta-gateway",
+        "backend": "messages_api",
         "cited_addresses": [
           "?c=chan&v=all&m=discord:chan:1010"
         ],
@@ -186,6 +186,7 @@
           "1010"
         ],
         "created_ms": 1700000000000,
+        "dialect": "vertex",
         "footer_links": [
           {
             "id": "1010",
@@ -309,7 +310,7 @@
   ],
   "CatchupResponse": [
     {
-      "backend": "meta-gateway",
+      "backend": "messages_api",
       "channel": {
         "added": false,
         "alias": null,
@@ -321,6 +322,7 @@
       "cited_ids": [
         "1010"
       ],
+      "dialect": "vertex",
       "footer_links": [
         {
           "id": "1010",
@@ -369,7 +371,7 @@
       }
     },
     {
-      "backend": "messages-api",
+      "backend": "",
       "channel": {
         "added": false,
         "alias": null,
@@ -380,7 +382,7 @@
       },
       "footer_links": [],
       "markable_ids": [],
-      "model": "some-model",
+      "model": "",
       "stamp": {
         "context_ms": 3,
         "first_token_ms": null,
@@ -1286,10 +1288,10 @@
       "days": 7,
       "runs": [
         {
-          "attribution": "summary gemini_api/model-b · chunks messages_api/model-a",
+          "attribution": "summary gemini_api/model-b · chunks messages_api (vertex)/model-a",
           "candidates": 9,
           "day": "2026-12-29",
-          "extractor": "shown-glossary-terms-plus-reported-unknowns/v13",
+          "extractor": "shown-glossary-terms-plus-reported-unknowns/v14",
           "measurement": "reported",
           "outcome": "summarised",
           "period_end_ms": 1798563600000,

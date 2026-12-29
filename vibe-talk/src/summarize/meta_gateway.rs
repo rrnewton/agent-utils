@@ -856,7 +856,11 @@ impl Summarizer for MetaGatewaySummarizer {
             .await?;
         Ok(super::PromptCompletion {
             text,
-            backend: self.backend().to_owned(),
+            // The configuration's spelling, not the hyphenated
+            // cache-key slug (`#3457`); a lone gateway and the same
+            // entry inside failover are one provider.
+            backend: crate::config::LlmBackend::MetaGateway.as_str().to_owned(),
+            dialect: None,
             model: Some(model),
         })
     }

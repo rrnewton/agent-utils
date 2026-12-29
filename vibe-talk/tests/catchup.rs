@@ -1071,6 +1071,13 @@ async fn the_endpoint_answers_with_the_fake_text_and_the_contract_shape() {
     state.catchup_summarizer = Some(summarizer.clone());
     state.catchup_model = Some(Arc::from("fake-model"));
     summarizer.answer_with("one point worth knowing");
+    // The winner names the model now, never the configured one
+    // (`#3457`), so the fake says who answered as a backend would.
+    summarizer.script_prompt_winners(vec![vibe_talk::summarize::CallWinner {
+        backend: vibe_talk::summarize::agent::BACKEND.to_owned(),
+        dialect: None,
+        model: Some("fake-model".to_owned()),
+    }]);
     let app = vibe_talk::http::router(state);
     // The page learns before any click that Discuss can answer here.
     let (status, config) = get(&app, "/api/v1/client-config", READ_TOKEN).await;
@@ -1225,6 +1232,12 @@ async fn the_endpoint_answers_a_cache_miss_without_a_model_call() {
     );
     assert_eq!(body["window"]["count"], json!(0));
     assert_eq!(body["stamp"]["model_ms"], json!(0));
+    // No provider stands beside words the server wrote itself
+    // (`#3457` review): `active_backend` used to name whichever
+    // entry happened to be standing.
+    assert_eq!(body["backend"], json!(""), "{body}");
+    assert!(body.get("dialect").is_none(), "{body}");
+    assert_eq!(body["model"], json!(""), "{body}");
 }
 
 #[tokio::test]
@@ -1552,6 +1565,79 @@ async fn an_update_covers_only_the_new_ids_and_merges() {
         "{record}"
     );
     assert_eq!(record["timeline"], json!([]), "{record}");
+}
+
+#[tokio::test]
+async fn a_nothing_new_update_keeps_whoever_wrote_the_standing_text() {
+    // `#3457` review: the delta call answered on a fallback and
+    // found nothing new, and the handler stamped the standing text
+    // with that fallback anyway. One provider's words read as
+    // another's after a quota switch; New-summary already got this
+    // right under the same condition.
+    let messages: Vec<Message> = (0..5).map(|seq| message(seq, None, false)).collect();
+    let backend = backend_with(messages);
+    let (state, _store, summarizer, _dir) =
+        cached_state(&testing::config_toml(), backend.clone()).await;
+    fill(&state, TimelineView::Flat, None).await;
+    let mut state = state;
+    state.catchup_summarizer = Some(summarizer.clone());
+    let app = vibe_talk::http::router(state.clone());
+    let channel_path = format!("/api/v1/channels/{WRITE_CHANNEL}/catchup");
+    let winner =
+        |backend: &str, dialect: Option<&str>, model: &str| vibe_talk::summarize::CallWinner {
+            backend: backend.to_owned(),
+            dialect: dialect.map(str::to_owned),
+            model: Some(model.to_owned()),
+        };
+
+    summarizer.answer_with("## Old\n- first point worth knowing");
+    summarizer.script_prompt_winners(vec![winner("messages_api", Some("vertex"), "model-a")]);
+    let (status, first) = post(&app, &channel_path, Some(WRITE_TOKEN), &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    // The dialect travels, so the panel can't call this Anthropic.
+    assert_eq!(first["backend"], json!("messages_api"), "{first}");
+    assert_eq!(first["dialect"], json!("vertex"), "{first}");
+    assert_eq!(first["model"], json!("model-a"), "{first}");
+
+    backend
+        .messages
+        .lock()
+        .expect("messages")
+        .push(message(5, None, false));
+    fill(&state, TimelineView::Flat, None).await;
+    summarizer.answer_with("Nothing new since you last read this.");
+    summarizer.script_prompt_winners(vec![winner("gemini_api", None, "model-b")]);
+    let (status, body) = post(
+        &app,
+        &format!("{channel_path}/update"),
+        Some(WRITE_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(summarizer.prompt_calls().len(), 2, "the delta call ran");
+    assert_eq!(body["text"], first["text"], "{body}");
+    assert_eq!(
+        (
+            body["backend"].clone(),
+            body["dialect"].clone(),
+            body["model"].clone()
+        ),
+        (json!("messages_api"), json!("vertex"), json!("model-a")),
+        "the response stamped the fallback over the standing text: {body}"
+    );
+    let (status, record) = get(&app, &format!("{channel_path}/record"), WRITE_TOKEN).await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    let saved = &record["current_summary"];
+    assert_eq!(
+        (
+            saved["backend"].clone(),
+            saved["dialect"].clone(),
+            saved["model"].clone()
+        ),
+        (json!("messages_api"), json!("vertex"), json!("model-a")),
+        "the saved summary lost its writer: {record}"
+    );
 }
 
 #[tokio::test]

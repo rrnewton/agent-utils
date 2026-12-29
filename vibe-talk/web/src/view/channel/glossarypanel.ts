@@ -790,7 +790,12 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
         box.append(element("p", "glossary-understanding-note",
           run.outcome === "summarised"
             ? "No term needs attention in this run."
-            : "No model answered, so this run judged no terms."));
+            // Pending extraction may well have answered (#3457);
+            // the attribution above says who, and what this run
+            // has none of is a summary to judge terms against.
+            : run.attribution === "no model answered"
+              ? "No model answered, so this run judged no terms."
+              : "No summary stood, so this run judged no terms."));
       } else {
         const rows = element("ul", "glossary-entries glossary-understanding-terms");
         for (const term of run.terms) {

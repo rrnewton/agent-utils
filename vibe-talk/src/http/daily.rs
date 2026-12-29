@@ -948,6 +948,7 @@ async fn run_channel(
         text_html,
         unknown_terms: unknown_terms.clone(),
         backend: summary_winner.backend.clone(),
+        dialect: summary_winner.dialect.clone(),
         model: model.clone(),
         stamp: crate::contract::CatchupStamp {
             context_ms: 0,
@@ -1376,6 +1377,7 @@ async fn run_repair(
     // repair's winner rather than the draft's (`#3457`).
     if let Some(winner) = &plan.receipt.winner {
         summary.backend = winner.backend.clone();
+        summary.dialect = winner.dialect.clone();
         summary.model = winner.model.clone().unwrap_or_default();
     }
 

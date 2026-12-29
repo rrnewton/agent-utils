@@ -3,8 +3,9 @@
 //! `contract/vibe-talk.schema.json` is generated from `src/contract.rs`, and the browser's
 //! declarations and validators are generated from that schema. These tests fail when either the
 //! schema or the sample payloads beside it are stale, so a change to a wire type cannot land
-//! without the reviewable diff it implies. `make -C vibe-talk contract` rewrites both (it runs
-//! these tests with `VIBE_TALK_UPDATE_CONTRACT=1`) and then regenerates the browser files.
+//! without the reviewable diff it implies. Running these tests with
+//! `VIBE_TALK_UPDATE_CONTRACT=1` rewrites both, and `node contract/generate.mjs` then
+//! regenerates the browser files; there's no Make target for either step.
 //!
 //! The samples are serialized by the real types, so `tests/js/contract.test.mjs` can prove the
 //! generated validators accept exactly what this server sends — every union variant, and every
@@ -2099,7 +2100,10 @@ fn samples() -> Value {
                 text: "one point worth knowing".into(),
                 text_html: "<p>one point worth knowing</p>".into(),
                 unknown_terms: vec!["step 3A".into(), "wave Q".into()],
-                backend: "meta-gateway".into(),
+                // `#3457`: the configuration's spelling, with the
+                // dialect beside it. A Vertex answer isn't Anthropic.
+                backend: "messages_api".into(),
+                dialect: Some("vertex".into()),
                 model: "some-model".into(),
                 stamp: CatchupStamp {
                     context_ms: 120,
@@ -2136,8 +2140,11 @@ fn samples() -> Value {
                 text: String::new(),
                 text_html: String::new(),
                 unknown_terms: Vec::new(),
-                backend: "messages-api".into(),
-                model: "some-model".into(),
+                // A window that held nothing called no model, so no
+                // provider stands beside the server's own words.
+                backend: String::new(),
+                dialect: None,
+                model: String::new(),
                 stamp: CatchupStamp {
                     context_ms: 3,
                     model_ms: 10,
@@ -2239,7 +2246,8 @@ fn samples() -> Value {
                     text: "one point".into(),
                     text_html: "<p>one point</p>".into(),
                     unknown_terms: vec!["small-elk".into()],
-                    backend: "meta-gateway".into(),
+                    backend: "messages_api".into(),
+                    dialect: Some("vertex".into()),
                     model: "some-model".into(),
                     stamp: CatchupStamp {
                         context_ms: 3,
@@ -2460,7 +2468,7 @@ fn samples() -> Value {
                     measurement: "reported".into(),
                     unknowns_source: "merge".into(),
                     extractor: vibe_talk::understanding::EXTRACTOR.into(),
-                    attribution: "summary gemini_api/model-b · chunks messages_api/model-a".into(),
+                    attribution: "summary gemini_api/model-b · chunks messages_api (vertex)/model-a".into(),
                     shown_messages: 400,
                     unknown_terms: 2,
                     candidates: 9,

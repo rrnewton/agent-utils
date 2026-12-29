@@ -54,8 +54,17 @@ pub const KEEP_DAYS: i64 = 30;
 /// first backend's model before the call ran. A row grouped by model
 /// therefore means something different on each side of the line, so
 /// the tag moves rather than letting a fallback week pool under the
-/// primary's name.
-pub const ENGINE: &str = "wtf-engine-6";
+/// primary's name. `wtf-engine-7` (`#3457` again) finds the same
+/// definitions once more, and its rows still don't compare with
+/// engine 6's. A scope retry that then failed on every backend
+/// kept the first attempt's provider in engine 6, so an error
+/// stood in a model row; the dialect also rides beside
+/// `messages_api` now, which splits Anthropic from Vertex, and
+/// a lone backend spells its slug the way failover does. Lines
+/// engine 6 already wrote keep the winner it filed, wrong retry
+/// included, because nothing in them can tell that case from one
+/// the first provider really answered.
+pub const ENGINE: &str = "wtf-engine-7";
 /// Record shape version. Version 2 (`#3457
 /// understanding-metric-report`) says who asked, because Daily files
 /// its unattended lookups in this same log through the same resolver
@@ -69,9 +78,11 @@ pub const ENGINE: &str = "wtf-engine-6";
 /// two providers as quota runs out between them and one field can't
 /// say that even in principle. A version 3 line's model is the
 /// configured one and its absent backend is what tells a reader so.
-/// An older build reads every shape fine, since nothing here denies
-/// unknown fields.
-pub const RECORD_VERSION: u32 = 4;
+/// Version 5 (`#3457`) carries the dialect beside the backend,
+/// the first attempt's included. An older build reads every shape
+/// fine, since nothing here denies unknown fields; it simply
+/// doesn't see the dialect, which is what it wrote anyway.
+pub const RECORD_VERSION: u32 = 5;
 /// The longest selection, context, term or definition kept, in characters.
 pub const MAX_TEXT_CHARS: usize = 500;
 /// The most searches one record lists.
@@ -248,12 +259,22 @@ pub struct LookupRecord {
     #[serde(default)]
     pub stopped: Option<String>,
     /// Backend that answered the call this outcome rests on
-    /// (`#3457`). Absent where no model answered — a cache hit, no
-    /// evidence, an unattempted seed, a call every backend failed —
-    /// and absent from every line an older build wrote, whose `model`
-    /// is the configured one instead.
+    /// (`#3457`). Absent where no model answered that call — a hit
+    /// settled before a model call, no evidence, an unattempted
+    /// seed, a call every backend failed, a scope retry included —
+    /// and absent from a line that predates attribution, whose
+    /// `model` is the configured one instead. A reviewed or learned
+    /// hit the model discovered, by naming a term the short-circuit
+    /// never tried, keeps its winner, because the press did reach
+    /// the model and the outcome rests on that answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
+    /// Wire dialect that call spoke, where its backend has one.
+    /// Absent from an older `messages_api` line, whose dialect
+    /// nobody recorded and whose row therefore keeps apart from a
+    /// known Anthropic or Vertex one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<String>,
     /// Model that answered that call, where its backend named one.
     /// An unknown model stays absent rather than borrowing the
     /// configured name.
@@ -692,12 +713,12 @@ mod tests {
 
     #[test]
     fn a_scope_retry_names_itself_and_older_lines_still_read() {
-        // Shape 3 (`#3463`), carried into 4 (`#3457`): the retry
+        // Shape 3 (`#3463`), carried into 5 (`#3457`): the retry
         // flag and the first attempt's winner ride only where a retry
         // ran, so a version 2 line reads as none and an ordinary
         // lookup's line doesn't grow a field saying nothing happened.
-        assert_eq!(RECORD_VERSION, 4);
-        assert_eq!(ENGINE, "wtf-engine-6");
+        assert_eq!(RECORD_VERSION, 5);
+        assert_eq!(ENGINE, "wtf-engine-7");
         let plain = serde_json::to_string(&record("alpha", "found")).unwrap();
         assert!(!plain.contains("scope_retry"), "{plain}");
         let mut retried = record("alpha", "found");
@@ -706,6 +727,7 @@ mod tests {
         retried.model = Some("model-b".to_owned());
         retried.first_attempt = Some(crate::summarize::CallWinner {
             backend: "messages_api".to_owned(),
+            dialect: Some("vertex".to_owned()),
             model: Some("model-a".to_owned()),
         });
         let line = serde_json::to_string(&retried).unwrap();
@@ -716,8 +738,27 @@ mod tests {
         assert_eq!(back.model.as_deref(), Some("model-b"));
         assert_eq!(
             back.first_attempt.as_ref().map(|held| held.label()),
-            Some("messages_api/model-a".to_owned()),
+            Some("messages_api (vertex)/model-a".to_owned()),
             "the two calls landed on two providers, and the line says so"
+        );
+        // An engine-6 line kept no dialect. It reads as one nobody
+        // recorded rather than as Anthropic, and its hyphenated
+        // lone-backend slug folds to the one spelling readers use.
+        let engine6: LookupRecord = serde_json::from_str(
+            "{\"v\":4,\"ts\":\"2026-09-20T10:00:00Z\",\"engine\":\"wtf-engine-6\",\
+             \"channel\":\"c1\",\"selected\":\"alpha\",\"caller\":\"reader\",\
+             \"outcome\":\"found\",\"backend\":\"messages-api\",\"model\":\"model-a\"}",
+        )
+        .unwrap();
+        assert_eq!(engine6.dialect, None);
+        assert_eq!(
+            crate::summarize::CallWinner {
+                backend: engine6.backend.clone().unwrap(),
+                dialect: engine6.dialect.clone(),
+                model: engine6.model.clone(),
+            }
+            .label(),
+            "messages_api (dialect unknown)/model-a"
         );
         let older: LookupRecord = serde_json::from_str(
             "{\"v\":2,\"ts\":\"2026-09-20T10:00:00Z\",\"engine\":\"wtf-engine-4\",\

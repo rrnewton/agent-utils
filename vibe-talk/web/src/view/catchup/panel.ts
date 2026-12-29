@@ -108,6 +108,8 @@ export interface CatchupAnswer {
   stamp: CatchupStamp | null;
   /** Backend slug that produced this summary (e.g. `codex_session`, `claude_session`, `gemini_api`). */
   backend?: string;
+  /** Wire dialect it spoke where the backend has one (`#3457`); absent from an older record. */
+  dialect?: string;
   /** Model name that produced this summary. */
   model?: string;
   /** `#3233`: an unattended daily summary over 24 hours, read or not. */
@@ -546,6 +548,7 @@ export function asCatchupAnswer(value: unknown): CatchupAnswer {
     text_html: typeof record.text_html === "string" ? record.text_html : "",
     unknown_terms: stringsOf(record.unknown_terms),
     backend: typeof record.backend === "string" ? record.backend : undefined,
+    dialect: typeof record.dialect === "string" ? record.dialect : undefined,
     model: typeof record.model === "string" ? record.model : undefined,
     stamp: rawStamp === null ? null : {
       context_ms: numberOrNull(rawStamp.context_ms) ?? 0,
@@ -606,6 +609,7 @@ function asSavedAnswer(value: unknown): { answer: CatchupAnswer; created_ms: num
       text_html: typeof record.text_html === "string" ? record.text_html : "",
       unknown_terms: stringsOf(record.unknown_terms),
       backend: typeof record.backend === "string" ? record.backend : undefined,
+      dialect: typeof record.dialect === "string" ? record.dialect : undefined,
       model: typeof record.model === "string" ? record.model : undefined,
       daily: record.view === "daily",
       stamp: rawStamp === null ? null : {
@@ -935,17 +939,32 @@ export function countSince(unread: readonly CatchupUnreadRef[], time: string): n
   return count;
 }
 
-/** Short human-readable label for the subscription/backend that wrote a summary. */
-function formatBackendLabel(backend?: string, model?: string): string {
-  const name = backend === "codex_session"
+/**
+ * Short human-readable label for the subscription/backend that wrote a summary.
+ *
+ * `messages_api` alone doesn't name a provider (`#3457`), and this used to call
+ * every one of them Anthropic, so a summary Vertex wrote whole read "Anthropic"
+ * to the reader. The dialect decides now, and a record saved before the server
+ * kept one says nobody recorded it rather than borrowing a provider. The old
+ * hyphenated lone-backend slugs fold to the one spelling on the way in, since a
+ * saved summary shouldn't change its name with the configuration it ran in.
+ */
+function formatBackendLabel(backend?: string, dialect?: string, model?: string): string {
+  const slug = backend === "messages-api" ? "messages_api"
+    : backend === "meta-gateway" ? "meta_gateway" : backend;
+  const name = slug === "codex_session"
     ? "Codex"
-    : backend === "claude_session"
+    : slug === "claude_session"
       ? "Claude"
-      : backend === "gemini_api"
+      : slug === "gemini_api"
         ? "Gemini"
-        : backend === "messages_api"
-          ? "Anthropic"
-          : backend || "";
+        : slug === "meta_gateway"
+          ? "Meta gateway"
+          : slug === "messages_api"
+            ? dialect === "anthropic" ? "Anthropic"
+              : dialect === "vertex" ? "Vertex"
+                : dialect ? `Messages API (${dialect})` : "Messages API (dialect unknown)"
+            : slug || "";
   if (name && model) return `${name} (${model})`;
   return name || model || "";
 }
@@ -957,11 +976,11 @@ function formatBackendLabel(backend?: string, model?: string): string {
  */
 export function formatStampLine(
   stamp: CatchupStamp | null,
-  source?: { backend?: string; model?: string } | null,
+  source?: { backend?: string; dialect?: string; model?: string } | null,
 ): string {
   if (stamp === null) return "";
   const parts: string[] = [];
-  const label = source ? formatBackendLabel(source.backend, source.model) : "";
+  const label = source ? formatBackendLabel(source.backend, source.dialect, source.model) : "";
   if (label) parts.push(label);
   parts.push(
     `cache ${Math.round(stamp.context_ms)} ms`,

@@ -5234,8 +5234,7 @@ pub async fn catchup(
     let held_nothing = fetched.messages.is_empty();
     let mut chunked = false;
     let model_began = std::time::Instant::now();
-    let mut completed_backend: Option<String> = None;
-    let mut completed_model: Option<String> = None;
+    let mut completed: Option<crate::summarize::CallWinner> = None;
     let raw = if held_nothing {
         if fetched.system_hidden > 0 {
             // Not "holds nothing": the cache held the exchange, and
@@ -5264,8 +5263,7 @@ pub async fn catchup(
                     crate::summarize::SummaryError::NotConfigured(_) => discuss_not_available(),
                     other => ApiError::from(OpError::Summarizer(other)),
                 })?;
-            completed_backend = Some(done.backend);
-            completed_model = done.model;
+            completed = Some(done.winner());
             done.text
         } else {
             chunked = true;
@@ -5306,8 +5304,7 @@ pub async fn catchup(
                     crate::summarize::SummaryError::NotConfigured(_) => discuss_not_available(),
                     other => ApiError::from(OpError::Summarizer(other)),
                 })?;
-            completed_backend = Some(done.backend);
-            completed_model = done.model;
+            completed = Some(done.winner());
             done.text
         }
     };
@@ -5405,7 +5402,10 @@ pub async fn catchup(
                 Some(t) => format!("{channel_id}/thread:{t}"),
                 None => channel_id.clone(),
             };
-            let model = completed_model.clone().unwrap_or_default();
+            let model = completed
+                .as_ref()
+                .and_then(|held| held.model.clone())
+                .unwrap_or_default();
             let record = crate::unknown_terms_log::UnknownTermsRecord {
                 time: jiff::Timestamp::now().to_string(),
                 scope,
@@ -5438,11 +5438,17 @@ pub async fn catchup(
         system_hidden: fetched.system_hidden,
         fetch_blocked: fetched.fetch_blocked,
     };
-    let backend = completed_backend.unwrap_or_else(|| agent.active_backend());
-    // An unnamed winner stays unnamed (`#3457`): the panel draws
-    // the backend alone rather than the configured model standing in
-    // for a call it may not have answered.
-    let model = completed_model.unwrap_or_default();
+    // A window that held nothing called no model, so the server's
+    // own words carry no provider's name (`#3457` review).
+    // `active_backend` used to fill one in from whichever entry
+    // happened to be standing, and an unnamed winner likewise stays
+    // unnamed: the panel draws the backend alone rather than the
+    // configured model standing in for a call it may not have
+    // answered.
+    let (backend, dialect, model) = match completed {
+        Some(held) => (held.backend, held.dialect, held.model.unwrap_or_default()),
+        None => (String::new(), None, String::new()),
+    };
     // Save the record (`discuss-transcript-persist`): this summary becomes the top,
     // the one it replaces collapses into the timeline. Best-effort beside the answer —
     // a deployment without a store still gets its summary, and says so in the log.
@@ -5465,6 +5471,7 @@ pub async fn catchup(
             text_html: text_html.clone(),
             unknown_terms: unknown_terms.clone(),
             backend: backend.clone(),
+            dialect: dialect.clone(),
             model: model.clone(),
             stamp: stamp.clone(),
             created_ms: crate::store::now_ms(),
@@ -5511,6 +5518,7 @@ pub async fn catchup(
         text_html,
         unknown_terms,
         backend,
+        dialect,
         model,
         stamp,
     })))
@@ -5703,6 +5711,7 @@ pub async fn catchup_update(
             text_html: cleared.text_html.clone(),
             unknown_terms: cleared.unknown_terms.clone(),
             backend: cleared.backend.clone(),
+            dialect: cleared.dialect.clone(),
             model: cleared.model.clone(),
             stamp: crate::contract::CatchupStamp {
                 context_ms,
@@ -5739,9 +5748,8 @@ pub async fn catchup_update(
             crate::summarize::SummaryError::NotConfigured(_) => discuss_not_available(),
             other => ApiError::from(OpError::Summarizer(other)),
         })?;
-    let raw = completion.text;
-    let backend = completion.backend;
-    let model = completion.model.unwrap_or_default();
+    let raw = completion.text.clone();
+    let delta_winner = completion.winner();
     let model_ms = u64::try_from(model_began.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (raw, delta_terms) = {
         let (raw, parsed) = crate::catchup::split_unknown_terms(&raw);
@@ -5787,6 +5795,26 @@ pub async fn catchup_update(
         &trusted,
     );
     let nothing_new = delta_text.trim() == "Nothing new since you last read this.";
+    // The stamp names whoever wrote the standing text (`#3457`
+    // review). A delta that found nothing new keeps that text
+    // whole, so stamping it with the delta call's provider made one
+    // provider's words read as another's after a quota switch;
+    // New-summary already got this right under the same condition.
+    // A merged summary does carry the delta, and keeps the delta's
+    // winner, as it did before.
+    let (backend, dialect, model) = if nothing_new {
+        (
+            summary.backend.clone(),
+            summary.dialect.clone(),
+            summary.model.clone(),
+        )
+    } else {
+        (
+            delta_winner.backend,
+            delta_winner.dialect,
+            delta_winner.model.unwrap_or_default(),
+        )
+    };
     let (text, text_html, fresh_ids) = if nothing_new {
         (summary.text.clone(), summary.text_html.clone(), Vec::new())
     } else {
@@ -5888,6 +5916,7 @@ pub async fn catchup_update(
         text_html,
         unknown_terms: merged_terms,
         backend: backend.clone(),
+        dialect: dialect.clone(),
         model: model.clone(),
         stamp: stamp.clone(),
         created_ms: crate::store::now_ms(),
@@ -5925,6 +5954,7 @@ pub async fn catchup_update(
         text_html: merged.text_html.clone(),
         unknown_terms: merged.unknown_terms.clone(),
         backend,
+        dialect,
         model,
         stamp,
     })))
@@ -6018,9 +6048,9 @@ pub async fn catchup_new_summary(
             crate::summarize::SummaryError::NotConfigured(_) => discuss_not_available(),
             other => ApiError::from(OpError::Summarizer(other)),
         })?;
-    let raw = completion.text;
-    let backend = completion.backend;
-    let model = completion.model.unwrap_or_default();
+    let raw = completion.text.clone();
+    let held = completion.winner();
+    let (backend, dialect, model) = (held.backend, held.dialect, held.model.unwrap_or_default());
     let model_ms = u64::try_from(model_began.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (raw, delta_terms) = {
         let (raw, parsed) = crate::catchup::split_unknown_terms(&raw);
@@ -6075,6 +6105,7 @@ pub async fn catchup_new_summary(
             text_html: summary.text_html.clone(),
             unknown_terms: summary.unknown_terms.clone(),
             backend: summary.backend.clone(),
+            dialect: summary.dialect.clone(),
             model: summary.model.clone(),
             stamp: crate::contract::CatchupStamp {
                 context_ms,
@@ -6140,6 +6171,7 @@ pub async fn catchup_new_summary(
         text_html: text_html.clone(),
         unknown_terms: delta_terms.clone(),
         backend: backend.clone(),
+        dialect: dialect.clone(),
         model: model.clone(),
         stamp: stamp.clone(),
         created_ms: crate::store::now_ms(),
@@ -6184,6 +6216,7 @@ pub async fn catchup_new_summary(
         text_html,
         unknown_terms: delta_terms,
         backend,
+        dialect,
         model,
         stamp,
     })))

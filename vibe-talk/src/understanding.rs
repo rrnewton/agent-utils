@@ -36,7 +36,7 @@ use crate::glossary_resolver::{occurrences, Status};
 pub use crate::glossary_resolver::{Definition, Origin};
 
 /// Shape version.
-pub const RECORD_VERSION: u32 = 8;
+pub const RECORD_VERSION: u32 = 9;
 /// The series a record belongs to: candidate extractor plus the
 /// grounding rules its snapshot was taken under.
 ///
@@ -207,7 +207,27 @@ pub const RECORD_VERSION: u32 = 8;
 /// weakened or widened a claim behind an honest gloss leaves the
 /// draft standing where `v12` filed it repaired. No field moves, so
 /// the record shape and export schema stay put.
-pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v13";
+///
+/// `v14` (`#3457`) finishes the attribution `v12` started, because
+/// `messages_api` isn't a provider. A winner carries its dialect
+/// beside the backend and model, so an Anthropic primary and a
+/// Vertex fallback serving the same Claude model — a plausible
+/// failover pair, not an exotic one — stop pooling seamlessly
+/// under one name, and every backend spells its slug the
+/// configuration's way whether it ran alone or inside failover.
+/// The identity itself doesn't change shape beyond that: it still
+/// carries the summary's winner beside every distinct winner, so
+/// mixed runs pool by that pair whatever role or share a fallback
+/// held, and the caveats now say exactly that instead of claiming
+/// a comparability the normalisation never had. A quiet run that
+/// only extracted pending replies says so in its identity, since
+/// a bare provider there drew a series break over rates that don't
+/// exist. The record shape moved with it ([`RECORD_VERSION`] 9),
+/// which is also what keeps a shape-8 winner — no dialect, and a
+/// slug that depends on the configuration it ran in — from pooling
+/// with a measured one even where the backend never had a dialect
+/// to lose.
+pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v14";
 /// The aggregate export's own schema name (`#3457`). A report
 /// generator refuses a schema it doesn't know rather than formatting
 /// counts whose meaning moved under it. `v2` is the drafts too large
@@ -217,8 +237,14 @@ pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v13";
 /// a quiet zero where a budget refused work. `v3` (`#3457`) replaces
 /// the identity's configured model with who actually answered and
 /// gives a WTF? row its backend, so a formatter that still read a
-/// model string would draw the old claim over new numbers.
-pub const EXPORT_SCHEMA: &str = "understanding-export/v3";
+/// model string would draw the old claim over new numbers. `v4`
+/// (`#3457`) gives a winner its dialect, a WTF? row the same, and a
+/// quiet identity the fact that pending extraction was all it
+/// spent; a formatter that dropped any of those would call Vertex
+/// by the slug alone and draw a break over a quiet series. The
+/// reference shapes don't move here, since nothing about what a
+/// label is changed.
+pub const EXPORT_SCHEMA: &str = "understanding-export/v4";
 /// The zone a report day belongs to, the daily page's own.
 pub const REPORT_TIMEZONE: &str = "America/New_York";
 /// The longest standing summary whose terms the record scans: the
@@ -401,17 +427,38 @@ impl RunAttribution {
     /// a day the same provider repaired — while this form still
     /// splits wherever a fallback answered anything, and wherever
     /// the summary itself changed hands.
+    ///
+    /// What it doesn't do is tell mixed runs apart by role or by
+    /// share, and every reader-facing claim has to stop where the
+    /// mechanism does. Chunks on a fallback beside lookups on the
+    /// primary, the same two the other way round, a fallback repair
+    /// alone, a fallback extracting one pending reply, and one
+    /// fallback chunk of four beside three of four are one identity
+    /// here, provided the summary winner and the winner set match.
+    /// A role-aware form that didn't also split a busy day from a
+    /// plain one would need a subtler rule than this one invites,
+    /// and the record keeps the exact roles either way, so the
+    /// caveats name the pooling rather than the identity pretending
+    /// to more than it holds. The one role the identity does keep is
+    /// pending extraction standing alone, because a quiet run has
+    /// no summary and no rates, and a bare provider there read as a
+    /// series somebody measured.
     #[must_use]
     pub fn normalized(&self) -> AttributionIdentity {
         let mut winners: BTreeSet<crate::summarize::CallWinner> = BTreeSet::new();
-        winners.extend(self.summary.iter().cloned());
-        winners.extend(self.chunks.iter().cloned());
-        winners.extend(self.repair.iter().cloned());
-        winners.extend(self.lookups.iter().cloned());
-        winners.extend(self.pending.iter().cloned());
+        winners.extend(self.summary.iter().map(|held| held.normalized()));
+        winners.extend(self.chunks.iter().map(|held| held.normalized()));
+        winners.extend(self.repair.iter().map(|held| held.normalized()));
+        winners.extend(self.lookups.iter().map(|held| held.normalized()));
+        winners.extend(self.pending.iter().map(|held| held.normalized()));
         AttributionIdentity {
-            summary: self.summary.clone(),
+            summary: self.summary.as_ref().map(|held| held.normalized()),
             winners: winners.into_iter().collect(),
+            pending_only: self.summary.is_none()
+                && self.chunks.is_empty()
+                && self.repair.is_none()
+                && self.lookups.is_empty()
+                && !self.pending.is_empty(),
         }
     }
 
@@ -426,22 +473,25 @@ impl RunAttribution {
     }
 
     /// The attribution in a reader's words. One provider answering
-    /// everything reads as that provider alone; a mixed run names
-    /// each role, because that's the case a single name would lie
-    /// about.
+    /// a summary and everything around it reads as that provider
+    /// alone; a mixed run names each role, because that's the case
+    /// a single name would lie about, and a run with no summary
+    /// names its roles too. A quiet day that only extracted a
+    /// pending reply is `pending gemini_api/model-b`, never a bare
+    /// provider standing where a measured series would.
     #[must_use]
     pub fn label(&self) -> String {
         let distinct = |held: &[crate::summarize::CallWinner]| {
             held.iter()
-                .cloned()
+                .map(|held| held.normalized())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>()
         };
         let held = Self {
-            summary: self.summary.clone(),
+            summary: self.summary.as_ref().map(|held| held.normalized()),
             chunks: distinct(&self.chunks),
-            repair: self.repair.clone(),
+            repair: self.repair.as_ref().map(|held| held.normalized()),
             lookups: distinct(&self.lookups),
             pending: distinct(&self.pending),
         };
@@ -452,9 +502,9 @@ impl RunAttribution {
         everyone.extend(&held.lookups);
         everyone.extend(&held.pending);
         let distinct: BTreeSet<&crate::summarize::CallWinner> = everyone.into_iter().collect();
-        match distinct.len() {
-            0 => "no model answered".to_owned(),
-            1 => distinct.into_iter().next().expect("one winner").label(),
+        match (distinct.len(), held.summary.is_some()) {
+            (0, _) => "no model answered".to_owned(),
+            (1, true) => distinct.into_iter().next().expect("one winner").label(),
             _ => {
                 let many = |winners: &[crate::summarize::CallWinner]| {
                     winners
@@ -494,30 +544,42 @@ pub struct AttributionIdentity {
     pub summary: Option<crate::summarize::CallWinner>,
     /// Every distinct winner across summary, chunks, repair, lookups
     /// and pending extraction, sorted. A fallback answering any one
-    /// of those calls appears here and breaks the series.
+    /// of those calls appears here and breaks the series. Which role
+    /// it held, and how much of that role, aren't here at all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub winners: Vec<crate::summarize::CallWinner>,
+    /// Pending extraction was the only work that answered, so no
+    /// summary stood and the series holds no rates for a break to
+    /// stand over (`#3457`). The one role this form keeps.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_only: bool,
 }
 
 impl AttributionIdentity {
-    /// The identity in a reader's words.
+    /// The identity in a reader's words, saying no more than it
+    /// holds: a mixed label names the summary's winner and the set,
+    /// because which role a fallback held isn't in this form.
     #[must_use]
     pub fn label(&self) -> String {
-        match self.winners.len() {
-            0 => "no model answered".to_owned(),
-            1 => self.winners[0].label(),
-            _ => {
-                let everyone = self
-                    .winners
-                    .iter()
-                    .map(crate::summarize::CallWinner::label)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                self.summary.as_ref().map_or_else(
-                    || format!("mixed ({everyone})"),
-                    |winner| format!("summary {} · mixed ({everyone})", winner.label()),
-                )
+        let everyone = self
+            .winners
+            .iter()
+            .map(crate::summarize::CallWinner::label)
+            .collect::<Vec<_>>()
+            .join(", ");
+        match (self.winners.len(), &self.summary, self.pending_only) {
+            (0, _, _) => "no model answered".to_owned(),
+            (1, _, true) => format!("pending {everyone}"),
+            (_, _, true) => format!("pending mixed ({everyone})"),
+            (1, Some(_), _) => everyone,
+            (_, Some(winner), _) => {
+                format!("summary {} · mixed ({everyone})", winner.label())
             }
+            // Daily doesn't write this shape — the calls that need a
+            // summary don't run without one — and a record that held
+            // it anyway still shouldn't read as a measured series.
+            (1, None, _) => format!("no summary · {everyone}"),
+            (_, None, _) => format!("no summary · mixed ({everyone})"),
         }
     }
 }
@@ -1333,11 +1395,13 @@ pub struct SeriesIdentity {
     /// can move where a name doesn't.
     pub record_version: u32,
     /// Who wrote the summary and every provider that answered
-    /// anything in the run (`#3457`). Absent where the records
-    /// predate attribution, and
-    /// those never pool with a measured run however the configured
-    /// name reads. The backend rides beside the model, so the same
-    /// model name served through a different harness splits too.
+    /// anything in the run (`#3457`), which is all of it: mixed runs
+    /// pool by that pair whatever role or share a fallback held.
+    /// Absent where the records predate attribution, and those never
+    /// pool with a measured run however the configured name reads.
+    /// The backend and its dialect ride beside the model, so the
+    /// same model name served through a different harness, or
+    /// through Vertex rather than Anthropic, splits too.
     pub attribution: Option<AttributionIdentity>,
     /// The configured model an older build stamped, kept only where
     /// no attribution stands. It splits unattributed series by what
@@ -1690,25 +1754,34 @@ pub struct DayExport {
 
 /// Logged reader WTF? presses under one engine and winner (`#3457`).
 ///
-/// A model row holds only the presses that reached a model and got
-/// an answer from it, so its miss share is conditional on reaching
-/// the model at all. Cache hits, no-evidence misses, unattempted
-/// presses, early errors and calls every backend failed stand
-/// together in the row where no model answered, rather than being
-/// assigned to whichever model a neighbouring press used. That makes
-/// each row honest about the presses in it and useless as a
-/// whole-week hit rate, which is exactly why the export offers no
-/// pooled one and the caveats say what the rows condition on. A scope
-/// retry's press stands under the winner its outcome rests on; the
-/// private log line keeps the first attempt's.
+/// From `wtf-engine-7` a model row holds only the presses that
+/// reached a model and got an answer from it, so its miss share is
+/// conditional on reaching the model at all. Hits settled before a
+/// model call, no-evidence misses, unattempted presses, early
+/// errors and calls every backend failed — a scope retry included —
+/// stand together in the row where no model answered, rather than
+/// being assigned to whichever model a neighbouring press used. A
+/// reviewed or learned hit the model discovered keeps its winner
+/// instead, because that press did reach the model. That makes each
+/// row honest about the presses in it and useless as a whole-week
+/// hit rate, which is exactly why the export offers no pooled one
+/// and the caveats say what the rows condition on. A scope retry's
+/// press stands under the winner its outcome rests on; the private
+/// log line keeps the first attempt's. An engine-6 row keeps the
+/// winner that build filed, a retry that failed everywhere
+/// included, since its lines can't tell that case apart.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WtfSeries {
     /// Lookup engine tag.
     pub engine: String,
-    /// Backend that answered, absent where none did and absent from
-    /// every line that predates attribution, whose model is the
-    /// configured one.
+    /// Backend that answered, in the one spelling readers compare,
+    /// absent where none did and absent from every line that
+    /// predates attribution, whose model is the configured one.
     pub backend: Option<String>,
+    /// Wire dialect it spoke, where its backend has one. An older
+    /// `messages_api` line has none to give, so its row keeps apart
+    /// from a known Anthropic or Vertex one.
+    pub dialect: Option<String>,
     /// Model that answered, where its backend named one.
     pub model: Option<String>,
     /// Logged reader presses.
@@ -1860,7 +1933,9 @@ fn wtf_export(
         torn_lines: torn,
         ..WtfExport::default()
     };
-    let mut series: BTreeMap<(String, Option<String>, Option<String>), WtfSeries> = BTreeMap::new();
+    // Engine, backend, dialect, model.
+    type RowKey = (String, Option<String>, Option<String>, Option<String>);
+    let mut series: BTreeMap<RowKey, WtfSeries> = BTreeMap::new();
     for record in lookups {
         let Ok(instant) = record.ts.parse::<jiff::Timestamp>() else {
             out.torn_lines += 1;
@@ -1893,13 +1968,31 @@ fn wtf_export(
         } else {
             record.engine.clone()
         };
-        let backend = record.backend.clone().filter(|held| !held.is_empty());
+        // One spelling on the way in (`#3457`): an older lone
+        // backend wrote `messages-api` where failover wrote
+        // `messages_api`, and those are one row, still apart from a
+        // line that knows its dialect.
+        let backend = record
+            .backend
+            .clone()
+            .filter(|held| !held.is_empty())
+            .map(|held| crate::summarize::canonical_backend(&held).to_owned());
+        let dialect = record
+            .dialect
+            .clone()
+            .filter(|held| !held.trim().is_empty() && backend.is_some());
         let model = record.model.clone().filter(|held| !held.is_empty());
         let row = series
-            .entry((engine.clone(), backend.clone(), model.clone()))
+            .entry((
+                engine.clone(),
+                backend.clone(),
+                dialect.clone(),
+                model.clone(),
+            ))
             .or_insert_with(|| WtfSeries {
                 engine,
                 backend,
+                dialect,
                 model,
                 ..WtfSeries::default()
             });
@@ -2028,9 +2121,11 @@ pub fn export_window(
         unanswered_definition_requests: unanswered_export(&kept),
         caveats: [
             "A day no Daily run ended on is no data, never a zero, and a failed run writes no record at all.",
-            "Series that differ in extractor, record shape, who answered each model call, prompt, reference extractor or caps aren't pooled, and neither are quiet, truncated, capped, unreported or merged days inside one series. There's no headline rate across them.",
-            "Attribution names the backend and model that actually answered each role's calls — summary, chunks, repair, lookups and pending extraction — with an unknown model left unknown. Records that predate it hold the configured first backend's model and nothing from which anybody could reconstruct the winner, so they read as unattributed and never pool with a measured run.",
-            "A WTF? model row holds only the presses that reached a model and got an answer from it, so its miss share is conditional on reaching the model. Cache hits, no-evidence misses, unattempted presses and calls every backend failed stand in the row where no model answered.",
+            "Series that differ in extractor, record shape, summary winner, winner set, prompt, reference extractor or caps aren't pooled, and neither are quiet, truncated, capped, unreported or merged days inside one series. There's no headline rate across them.",
+            "Mixed runs pool by the summary's winner and the set of winners alone, whatever role or share a fallback held. A week where the fallback wrote every chunk shares denominators with a week where it only extracted one pending reply, provided the summary winner and the set match; the record itself keeps the exact roles, and a quiet run that only extracted pending replies says so.",
+            "Attribution names the backend, dialect and model that actually answered each role's calls — summary, chunks, repair, lookups and pending extraction — with an unknown model left unknown. Records that predate it hold the configured first backend's model and nothing from which anybody could reconstruct the winner, so they read as unattributed and never pool with a measured run. A messages_api winner with no dialect is an older record whose provider nobody recorded, and it never pools with a known Anthropic or Vertex one.",
+            "Reasoning effort and the output budget aren't in a winner. The catch-up agent forces medium effort for meta_gateway and muse_exec while messages_api and gemini_api send none, so only claude_session or codex_session entries differing in configured effort, or one changed mid-window, can pool where they shouldn't.",
+            "From wtf-engine-7, a WTF? model row holds only the presses that reached a model and got an answer from it, so its miss share is conditional on reaching the model. Hits settled before a model call, no-evidence misses, unattempted presses and calls every backend failed, a scope retry included, stand in the row where no model answered; a reviewed or learned hit the model discovered keeps its winner, because that press did reach the model. Engine-6 lines keep the winner that build filed, a retry that failed everywhere included.",
             "Roll-ups sum denominators inside one population; they never average daily percentages.",
             "Read the counter-measures beside the rates. A week where unknowns fall while citations collapse isn't progress.",
             "WTF? counts are logged reader presses alone. Logging can be off, a day file can reach its cap, and older log lines don't say who asked, so absence is no data rather than nobody pressing.",
@@ -2201,16 +2296,18 @@ pub fn parse_report_args(
 }
 
 /// Help.
-pub const REPORT_USAGE: &str = "vibe-talk understanding-report — what Discuss understood, per channel\n\nUSAGE:\n    vibe-talk understanding-report [--days N] [--day YYYY-MM-DD] [--terms] [--json] STATE_DIR\n\nReads daily records and the WTF? lookup log under STATE_DIR, over the N\nAmerica/New_York days ending on --day (default today, default N 7), by\nperiod end. A day no run ended on is no data. Series that differ in\nextractor, record shape, who answered each model call, prompt,\nreference extractor or caps aren't pooled, and quiet, truncated, capped, unreported and merged days\nstay apart inside one series; roll-ups sum denominators. Text keys\nchannels locally, and --terms adds the terms themselves. JSON is the\naggregate export a report generator formats: counts, rates,\ndenominators, reasons and versions, with no channel, term or message\ntext, which is why --terms --json refuses. Local files only.\n\nEXAMPLE:\n    vibe-talk understanding-report --days 7 --day 2026-12-29 --json STATE_DIR > understanding-export.json\n";
+pub const REPORT_USAGE: &str = "vibe-talk understanding-report — what Discuss understood, per channel\n\nUSAGE:\n    vibe-talk understanding-report [--days N] [--day YYYY-MM-DD] [--terms] [--json] STATE_DIR\n\nReads daily records and the WTF? lookup log under STATE_DIR, over the N\nAmerica/New_York days ending on --day (default today, default N 7), by\nperiod end. A day no run ended on is no data. Series that differ in\nextractor, record shape, summary winner, winner set, prompt,\nreference extractor or caps aren't pooled, and quiet, truncated, capped, unreported and merged days\nstay apart inside one series; roll-ups sum denominators. Mixed runs\npool by the summary's winner and the set of winners alone, whatever\nrole or share a fallback held, so a fallback that wrote every chunk\nshares denominators with one that only extracted a pending reply\nwhere that pair matches. Text keys\nchannels locally, and --terms adds the terms themselves. JSON is the\naggregate export a report generator formats: counts, rates,\ndenominators, reasons and versions, with no channel, term or message\ntext, which is why --terms --json refuses. Local files only.\n\nEXAMPLE:\n    vibe-talk understanding-report --days 7 --day 2026-12-29 --json STATE_DIR > understanding-export.json\n";
 
 /// A WTF? row's winner in a reader's words. A line that predates
 /// attribution carries a model and no backend, which is the
 /// configured name and says so; a row with neither is where no model
-/// answered, cache hits and no-evidence misses included.
+/// answered, hits settled before a model call and no-evidence
+/// misses included.
 fn wtf_winner_label(row: &WtfSeries) -> String {
     match (&row.backend, &row.model) {
         (Some(backend), model) => crate::summarize::CallWinner {
             backend: backend.clone(),
+            dialect: row.dialect.clone(),
             model: model.clone(),
         }
         .label(),
@@ -2551,7 +2648,18 @@ mod tests {
     fn winner(backend: &str, model: &str) -> crate::summarize::CallWinner {
         crate::summarize::CallWinner {
             backend: backend.into(),
+            // A `messages_api` winner this build writes always knows
+            // its dialect (`#3457`); a test that wants an older one
+            // clears it and says so.
+            dialect: (backend == "messages_api").then(|| "anthropic".to_owned()),
             model: Some(model.into()),
+        }
+    }
+
+    fn vertex(model: &str) -> crate::summarize::CallWinner {
+        crate::summarize::CallWinner {
+            dialect: Some("vertex".to_owned()),
+            ..winner("messages_api", model)
         }
     }
 
@@ -2799,7 +2907,7 @@ mod tests {
             ..RepairCounts::default()
         };
         let r = record(&f);
-        assert_eq!(r.v, 8);
+        assert_eq!(r.v, 9);
         assert_eq!(r.summary_pass, "repaired");
         assert_eq!(r.denominators.candidates, draft.denominators.candidates);
         assert_eq!(r.views.grounded, draft.views.grounded);
@@ -3063,7 +3171,10 @@ mod tests {
         // 2026-12-23 has no run at all. The 24th ran under the old
         // extractor, the 25th to 27th under model-a with a busy
         // truncated merge, a capped day, an unreported day and a
-        // quiet-unproven one, and the model changes on the 28th.
+        // quiet-unproven one that only extracted a pending reply.
+        // The 28th holds a mixed run beside the provider change,
+        // because a fixture where every run had one provider shipped
+        // the mixed and pending labels unproved (`#3457`).
         let mut old = record(&fixture_day("2026-12-24", "channel-secret-alpha"));
         old.v = 5;
         // An older build stamped the configured model and captured
@@ -3116,12 +3227,15 @@ mod tests {
         unreported.unknown_terms.clear();
         unreported.term_outcomes.clear();
         unreported.unknowns_listed = 0;
-        let quiet = |day: &str, outcome: &str, terms: usize| {
+        let quiet = |day: &str, outcome: &str, terms: usize, pending: Vec<_>| {
             record(&RunFacts {
                 channel: "channel-secret-beta".into(),
                 period: (at_day(day) - 86_400_000, at_day(day)),
                 outcome: outcome.into(),
-                attribution: Some(RunAttribution::default()),
+                attribution: Some(RunAttribution {
+                    pending,
+                    ..RunAttribution::default()
+                }),
                 glossary_cap: 8,
                 glossary_budget_remaining: 8,
                 daily_max_messages: Some(400),
@@ -3133,6 +3247,13 @@ mod tests {
                 ..RunFacts::default()
             })
         };
+        // A mixed run: Anthropic wrote the summary and a fallback
+        // answered its lookups, so the series names the summary's
+        // winner beside the set and nothing about the role.
+        let mut mixed = fixture_day("2026-12-28", "channel-secret-beta");
+        if let Some(held) = mixed.attribution.as_mut() {
+            held.lookups = vec![winner("gemini_api", "model-b")];
+        }
         let mut model_b = fixture_day("2026-12-28", "channel-secret-alpha");
         model_b.attribution = answered_by("gemini_api", "model-b");
         let mut latest = fixture_day("2026-12-29", "channel-secret-alpha");
@@ -3148,10 +3269,16 @@ mod tests {
             record(&truncated),
             record(&capped),
             record(&unreported),
-            quiet("2026-12-27", "quiet_unproven", 2),
+            quiet(
+                "2026-12-27",
+                "quiet_unproven",
+                2,
+                vec![winner("gemini_api", "model-b")],
+            ),
+            record(&mixed),
             record(&model_b),
             record(&latest),
-            quiet("2026-12-29", "empty", 1),
+            quiet("2026-12-29", "empty", 1, Vec::new()),
         ]
     }
 
@@ -3162,9 +3289,9 @@ mod tests {
                       outcome: &str,
                       winner: Option<(&str, &str)>| {
             crate::glossary_lookup_log::LookupRecord {
-                v: 4,
+                v: 5,
                 ts: format!("{day}T17:00:00Z"),
-                engine: "wtf-engine-6".into(),
+                engine: "wtf-engine-7".into(),
                 channel: "channel-secret-alpha".into(),
                 selected: "secret selected words".into(),
                 context: "secret message text".into(),
@@ -3172,6 +3299,9 @@ mod tests {
                 caller: caller.map(str::to_owned),
                 outcome: outcome.into(),
                 backend: winner.map(|held| held.0.to_owned()),
+                dialect: winner
+                    .filter(|held| held.0 == "messages_api")
+                    .map(|_| "anthropic".to_owned()),
                 model: winner.map(|held| held.1.to_owned()),
                 ..crate::glossary_lookup_log::LookupRecord::default()
             }
@@ -3194,6 +3324,26 @@ mod tests {
                 Some(("messages_api", "model-a")),
             ),
             lookup("2026-12-26", Some("reader"), None, "reviewed_hit", None),
+            // A learned hit the model discovered by naming a term the
+            // short-circuit never tried (`#3457`): that press did
+            // reach the model, so its winner stands where the hit
+            // above, settled before a model call, has none.
+            lookup(
+                "2026-12-28",
+                Some("reader"),
+                None,
+                "learned_hit",
+                Some(("gemini_api", "model-b")),
+            ),
+            // A scope retry that failed on every backend: the first
+            // attempt survives on the private line and the error
+            // itself has no winner (`#3457`).
+            crate::glossary_lookup_log::LookupRecord {
+                scope_retry: true,
+                first_attempt: Some(winner("messages_api", "model-a")),
+                error: Some("summarizer_error".into()),
+                ..lookup("2026-12-28", Some("reader"), None, "error", None)
+            },
             lookup(
                 "2026-12-28",
                 Some("reader"),
@@ -3209,14 +3359,18 @@ mod tests {
                 "miss_no_evidence",
                 None,
             ),
-            // A version 1 line: it doesn't say who asked.
-            lookup(
-                "2026-12-28",
-                None,
-                None,
-                "found",
-                Some(("gemini_api", "model-b")),
-            ),
+            // A version 1 line as that build wrote one: it doesn't
+            // say who asked, and it predates the current shape, the
+            // current engine and any backend at all. Its model is
+            // whatever was configured (`#3457` review).
+            crate::glossary_lookup_log::LookupRecord {
+                v: 1,
+                engine: "wtf-engine-1".into(),
+                backend: None,
+                dialect: None,
+                model: Some("model-b".into()),
+                ..lookup("2026-12-28", None, None, "found", None)
+            },
         ]
     }
 
@@ -3282,20 +3436,34 @@ mod tests {
                 (
                     EXTRACTOR,
                     "unattributed (no model named)".to_owned(),
-                    Some("messages_api/model-a".to_owned()),
+                    Some("messages_api (anthropic)/model-a".to_owned()),
                 ),
                 (
                     EXTRACTOR,
                     "unattributed (no model named)".to_owned(),
-                    Some("no model answered".to_owned()),
+                    Some("pending gemini_api/model-b".to_owned()),
                 ),
                 (
                     EXTRACTOR,
                     "unattributed (no model named)".to_owned(),
                     Some("gemini_api/model-b".to_owned()),
                 ),
+                (
+                    EXTRACTOR,
+                    "unattributed (no model named)".to_owned(),
+                    Some(
+                        "summary messages_api (anthropic)/model-a · mixed \
+                         (gemini_api/model-b, messages_api (anthropic)/model-a)"
+                            .to_owned(),
+                    ),
+                ),
+                (
+                    EXTRACTOR,
+                    "unattributed (no model named)".to_owned(),
+                    Some("no model answered".to_owned()),
+                ),
             ],
-            "an extractor change, a provider change and an unattributed record each break the series"
+            "an extractor change, a pending-only quiet run, a provider change, a mixed run and an unattributed record each stand apart"
         );
         let current = &export.series[1];
         assert_eq!(
@@ -3345,7 +3513,7 @@ mod tests {
             assert_eq!(held.rates.sourced_of_summary_terms, None, "{held:?}");
         }
         assert!(reported.rates.sourced_of_summary_terms.is_some());
-        assert_eq!(export.schema, "understanding-export/v3");
+        assert_eq!(export.schema, "understanding-export/v4");
         // The old series measured none of the counter-measures, and
         // absence doesn't become a zero on the way out.
         let old = &export.series[0].populations[0];
@@ -3368,10 +3536,12 @@ mod tests {
         // count as themselves.
         assert_eq!(export.wtf.status, "logged_only");
         assert_eq!(export.wtf.series.len(), 3);
-        // The no-evidence miss stands with the cache hit where no
+        // The no-evidence miss stands with the hit settled before a
+        // model call and the retry that failed everywhere, where no
         // model answered, so a model row's share conditions on
         // reaching the model and the fixture doesn't mask that by
-        // stamping a model the resolver never called.
+        // stamping a model the resolver never called. The learned
+        // hit the model discovered stands in its model's row.
         let rows: Vec<_> = export
             .wtf
             .series
@@ -3379,15 +3549,15 @@ mod tests {
             .map(|row| (wtf_winner_label(row), row.presses, row.misses))
             .collect();
         assert!(
-            rows.contains(&("no model answered".to_owned(), 2, 1)),
+            rows.contains(&("no model answered".to_owned(), 3, 1)),
             "{rows:?}"
         );
         assert!(
-            rows.contains(&("messages_api/model-a".to_owned(), 1, 0)),
+            rows.contains(&("messages_api (anthropic)/model-a".to_owned(), 1, 0)),
             "{rows:?}"
         );
         assert!(
-            rows.contains(&("gemini_api/model-b".to_owned(), 1, 1)),
+            rows.contains(&("gemini_api/model-b".to_owned(), 2, 1)),
             "{rows:?}"
         );
         assert_eq!(
@@ -3537,6 +3707,313 @@ mod tests {
         let held = only_population(&[base, unscanned]);
         assert_eq!(held.summary_terms_unmeasured_records, 1);
         assert_eq!(held.rates.sourced_of_summary_terms, None);
+    }
+
+    #[test]
+    fn mixed_runs_pool_by_summary_and_set_and_the_claim_says_so() {
+        // The review's probe, kept whole (`#3457`). The identity is
+        // the summary's winner beside the set of winners, so role
+        // swaps and fallback shares pool by design; what changed is
+        // that every claim now stops there. A test that only checked
+        // the splits would let the sentence grow back.
+        let p = winner("messages_api", "model-a");
+        let f = winner("gemini_api", "model-b");
+        let run = |summary: Option<_>, chunks, repair, lookups, pending| RunAttribution {
+            summary,
+            chunks,
+            repair,
+            lookups,
+            pending,
+        };
+        let chunks_f = run(
+            Some(p.clone()),
+            vec![f.clone(); 4],
+            None,
+            vec![p.clone()],
+            Vec::new(),
+        );
+        for (name, other) in [
+            (
+                "the same two the other way round",
+                run(
+                    Some(p.clone()),
+                    vec![p.clone(); 4],
+                    None,
+                    vec![f.clone()],
+                    Vec::new(),
+                ),
+            ),
+            (
+                "a fallback repair alone",
+                run(
+                    Some(p.clone()),
+                    Vec::new(),
+                    Some(f.clone()),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            ),
+            (
+                "a fallback extracting one pending reply",
+                run(
+                    Some(p.clone()),
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                    vec![f.clone()],
+                ),
+            ),
+            (
+                "one fallback chunk of four",
+                run(
+                    Some(p.clone()),
+                    vec![f.clone(), p.clone(), p.clone(), p.clone()],
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            ),
+            (
+                "three fallback chunks of four",
+                run(
+                    Some(p.clone()),
+                    vec![f.clone(), f.clone(), f.clone(), p.clone()],
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            ),
+        ] {
+            assert_eq!(
+                chunks_f.normalized(),
+                other.normalized(),
+                "{name} stopped pooling, so the caveats are wrong again"
+            );
+            // Through the series grouping too, not only the form.
+            let base = record(&fixture_day("2026-12-29", "alpha"));
+            let mut a = base.clone();
+            a.attribution = Some(chunks_f.clone());
+            let mut b = base;
+            b.attribution = Some(other);
+            assert_eq!(series_of(&[a, b]).len(), 1, "{name}");
+        }
+        assert_eq!(
+            chunks_f.normalized().label(),
+            "summary messages_api (anthropic)/model-a · mixed \
+             (gemini_api/model-b, messages_api (anthropic)/model-a)",
+            "the label names the pair it holds and no role it doesn't"
+        );
+        // What does split: the summary changing hands, either
+        // provider answering whole, the same model through another
+        // harness, an unknown model, and a busy day one provider
+        // answered whole standing with a plain one.
+        let summary_f = run(
+            Some(f.clone()),
+            vec![p.clone()],
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_ne!(chunks_f.normalized(), summary_f.normalized());
+        let plain = run(Some(p.clone()), Vec::new(), None, Vec::new(), Vec::new());
+        let busy = run(
+            Some(p.clone()),
+            vec![p.clone(); 4],
+            Some(p.clone()),
+            vec![p.clone()],
+            vec![p.clone()],
+        );
+        assert_eq!(plain.normalized(), busy.normalized());
+        for other in [
+            run(Some(f.clone()), Vec::new(), None, Vec::new(), Vec::new()),
+            run(
+                Some(winner("muse_exec", "model-a")),
+                Vec::new(),
+                None,
+                Vec::new(),
+                Vec::new(),
+            ),
+            run(
+                Some(crate::summarize::CallWinner {
+                    model: None,
+                    ..p.clone()
+                }),
+                Vec::new(),
+                None,
+                Vec::new(),
+                Vec::new(),
+            ),
+            RunAttribution::default(),
+        ] {
+            assert_ne!(plain.normalized(), other.normalized(), "{other:?}");
+        }
+        // The export's own words, since those are what a reader
+        // meets. The old sentence claimed series differing in who
+        // answered each call weren't pooled.
+        let export = export_window(&[], &[], 0, 0, 7, "2026-12-29").expect("a window");
+        let caveats = export.caveats.join("\n");
+        assert!(
+            caveats.contains("whatever role or share a fallback held")
+                && caveats.contains("wrote every chunk shares denominators"),
+            "{caveats}"
+        );
+        assert!(
+            !caveats.contains("who answered each model call"),
+            "{caveats}"
+        );
+        assert!(REPORT_USAGE.contains("whatever\nrole or share a fallback held"));
+        assert!(!REPORT_USAGE.contains("who answered each model call"));
+    }
+
+    #[test]
+    fn a_dialect_is_part_of_who_answered_and_an_old_winner_has_none() {
+        // `#3457` review: `messages_api` isn't a provider. Anthropic
+        // and Vertex serving the same model split, a shape-8 winner
+        // with no dialect splits from both and reads as unknown, and
+        // the hyphenated slug a lone backend used to write folds to
+        // the one spelling rather than becoming a third provider.
+        let anthropic = winner("messages_api", "model-a");
+        let held_vertex = vertex("model-a");
+        let old = crate::summarize::CallWinner {
+            backend: "messages-api".into(),
+            dialect: None,
+            model: Some("model-a".into()),
+        };
+        let old_failover = crate::summarize::CallWinner {
+            backend: "messages_api".into(),
+            ..old.clone()
+        };
+        assert_eq!(old.normalized(), old_failover.normalized());
+        assert_eq!(old.label(), "messages_api (dialect unknown)/model-a");
+        assert_eq!(held_vertex.label(), "messages_api (vertex)/model-a");
+        let base = record(&fixture_day("2026-12-29", "alpha"));
+        let series_with = |held: crate::summarize::CallWinner| {
+            let mut one = base.clone();
+            one.attribution = Some(RunAttribution {
+                summary: Some(held),
+                ..RunAttribution::default()
+            });
+            one
+        };
+        for (a, b) in [
+            (anthropic.clone(), held_vertex.clone()),
+            (anthropic.clone(), old.clone()),
+            (held_vertex, old.clone()),
+        ] {
+            assert_eq!(
+                series_of(&[series_with(a), series_with(b)]).len(),
+                2,
+                "a dialect, or its absence, pooled"
+            );
+        }
+        // Record shape 9 keeps a shape-8 run apart even where the
+        // backend never had a dialect to lose, and the old JSON
+        // still reads whole.
+        let mut older: serde_json::Value = serde_json::from_str(
+            &serde_json::to_string(&series_with(winner("gemini_api", "model-b"))).unwrap(),
+        )
+        .unwrap();
+        older["v"] = serde_json::json!(8);
+        older["extractor"] = serde_json::json!("shown-glossary-terms-plus-reported-unknowns/v13");
+        let older: UnderstandingRecord =
+            serde_json::from_str(&older.to_string()).expect("a shape-8 record still reads");
+        assert_eq!(
+            series_of(&[series_with(winner("gemini_api", "model-b")), older]).len(),
+            2
+        );
+        // Nothing here denies unknown fields, which is what lets a
+        // rollback build read a record, receipt or lookup line this
+        // one wrote. The old binary isn't here to ask, so this pins
+        // the half this tree controls: a field from a newer build
+        // doesn't refuse the record.
+        let mut newer: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&base).unwrap()).unwrap();
+        newer["a_field_from_later"] = serde_json::json!({"held": true});
+        assert!(serde_json::from_str::<UnderstandingRecord>(&newer.to_string()).is_ok());
+
+        // WTF? rows split the same way, and an engine-6 row keeps
+        // apart from a known dialect under its own engine.
+        let lookup = |engine: &str, held: Option<crate::summarize::CallWinner>| {
+            crate::glossary_lookup_log::LookupRecord {
+                v: 5,
+                ts: "2026-12-29T17:00:00Z".into(),
+                engine: engine.into(),
+                channel: "alpha".into(),
+                caller: Some("reader".into()),
+                outcome: "found".into(),
+                backend: held.as_ref().map(|one| one.backend.clone()),
+                dialect: held.as_ref().and_then(|one| one.dialect.clone()),
+                model: held.and_then(|one| one.model),
+                ..crate::glossary_lookup_log::LookupRecord::default()
+            }
+        };
+        let export = export_window(
+            &[],
+            &[
+                lookup("wtf-engine-7", Some(anthropic)),
+                lookup("wtf-engine-7", Some(vertex("model-a"))),
+                lookup("wtf-engine-7", Some(old.clone())),
+                lookup("wtf-engine-7", Some(old_failover)),
+                lookup("wtf-engine-6", Some(old)),
+            ],
+            0,
+            0,
+            7,
+            "2026-12-29",
+        )
+        .expect("a window");
+        let rows: Vec<_> = export
+            .wtf
+            .series
+            .iter()
+            .map(|row| (row.engine.as_str(), wtf_winner_label(row), row.presses))
+            .collect();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(
+            rows.contains(&(
+                "wtf-engine-7",
+                "messages_api (dialect unknown)/model-a".to_owned(),
+                2
+            )),
+            "the two old spellings are one row: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.1 == "messages_api (vertex)/model-a"),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_quiet_pending_run_names_its_role_and_holds_no_rates() {
+        // `#3457` review: pending extraction alone read as a bare
+        // provider, and the daily page drew a series break over it.
+        let pending = RunAttribution {
+            pending: vec![winner("gemini_api", "model-b")],
+            ..RunAttribution::default()
+        };
+        assert_eq!(pending.label(), "pending gemini_api/model-b");
+        assert!(pending.normalized().pending_only);
+        assert_eq!(pending.normalized().label(), "pending gemini_api/model-b");
+        let both = RunAttribution {
+            pending: vec![winner("gemini_api", "model-b"), vertex("model-a")],
+            ..RunAttribution::default()
+        };
+        assert_eq!(
+            both.normalized().label(),
+            "pending mixed (gemini_api/model-b, messages_api (vertex)/model-a)"
+        );
+        assert_ne!(pending.normalized(), both.normalized());
+        assert_ne!(pending.normalized(), RunAttribution::default().normalized());
+        // A summarised run that also extracted pending replies isn't
+        // pending-only, whatever else it shares.
+        let summarised = RunAttribution {
+            summary: Some(winner("gemini_api", "model-b")),
+            pending: vec![winner("gemini_api", "model-b")],
+            ..RunAttribution::default()
+        };
+        assert!(!summarised.normalized().pending_only);
+        assert_ne!(pending.normalized(), summarised.normalized());
     }
 
     #[test]

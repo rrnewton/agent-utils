@@ -1316,6 +1316,23 @@ test("catchup: the stamp line names chars without tokens and tokens with them", 
     "cache 9 ms · model 80 ms · total 95 ms · in 1400 tokens · out 210 tokens",
   );
   assert.equal(formatStampLine(null), "");
+  // #3457: the dialect names the provider. messages_api alone used
+  // to read "Anthropic", so a summary Vertex wrote whole said so to
+  // the reader, and an older record with no dialect still says
+  // nobody recorded one. The old hyphenated lone-backend slugs fold
+  // too, and a window that held nothing names no provider.
+  const stamp = { context_ms: 1, model_ms: 2, first_token_ms: null, total_ms: 3,
+    input_tokens: null, output_tokens: null, input_chars: 4, output_chars: 5 };
+  const who = (source) => formatStampLine(stamp, source).split(" · cache")[0];
+  assert.equal(who({ backend: "messages_api", dialect: "vertex", model: "model-a" }),
+    "Vertex (model-a)");
+  assert.equal(who({ backend: "messages_api", dialect: "anthropic", model: "model-a" }),
+    "Anthropic (model-a)");
+  assert.equal(who({ backend: "messages-api", model: "model-a" }),
+    "Messages API (dialect unknown) (model-a)");
+  assert.equal(who({ backend: "meta-gateway", model: "model-a" }),
+    who({ backend: "meta_gateway", model: "model-a" }));
+  assert.match(formatStampLine(stamp, { backend: "", model: "" }), /^cache /);
   const fx = fixture();
   try {
     const view = createDiscussView(fx.deps);
