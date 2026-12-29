@@ -1,0 +1,13 @@
+[Unit]
+Description=Vibe Talk host-side tool-free summarizer socket helper
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/vibe-talk-summarizerd --socket %h/.config/vibe-talk/summarizer/sock
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=default.target

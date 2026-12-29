@@ -1205,6 +1205,10 @@ pub struct LlmConfig {
     /// The `muse` launcher for the `muse_exec` backend, never a binary it starts.
     /// `#2964 vibe-talk-summariser-gateway-403`.
     pub muse_program: String,
+    /// Optional Unix domain socket path for delegating `codex_session` / `claude_session`
+    /// calls to the host-side `vibe-talk-summarizerd` helper instead of spawning CLIs inside
+    /// the container.
+    pub socket_path: Option<PathBuf>,
     /// Ordered failover backends (`[[summaries.llm.backends]]`). When non-empty, requests try
     /// each backend in order and fail over when one hits a quota / rate-limit wall.
     pub backends: Vec<LlmConfig>,
@@ -2462,6 +2466,7 @@ struct FileLlm {
     claude_program: Option<String>,
     codex_program: Option<String>,
     muse_program: Option<String>,
+    socket_path: Option<String>,
     backends: Option<Vec<FileLlm>>,
     pool_size: Option<u32>,
     recycle_turns: Option<u64>,
@@ -4226,6 +4231,18 @@ fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigE
     let bearer_token_file = path("bearer_token_file", file.bearer_token_file)?;
     let client_identity_file = path("client_identity_file", file.client_identity_file)?;
     let ca_bundle_file = path("ca_bundle_file", file.ca_bundle_file)?;
+    let socket_path = path("socket_path", file.socket_path)?;
+    if socket_path.is_some()
+        && !matches!(
+            backend,
+            LlmBackend::CodexSession | LlmBackend::ClaudeSession
+        )
+    {
+        return Err(invalid(
+            "socket_path",
+            "is only supported for codex_session and claude_session backends".to_owned(),
+        ));
+    }
     let bearer_token_command = match file.bearer_token_command {
         Some(argv) if argv.first().is_none_or(|program| program.trim().is_empty()) => {
             return Err(invalid(
@@ -4640,6 +4657,7 @@ fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigE
         claude_program,
         codex_program,
         muse_program,
+        socket_path,
         backends: Vec::new(),
         pool_size,
         recycle_turns,

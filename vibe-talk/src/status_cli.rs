@@ -25,6 +25,8 @@ pub struct ProviderStatus {
     pub model: String,
     /// Whether this provider's credential/sign-in file is present and non-empty.
     pub signed_in: bool,
+    /// Where the active login comes from (`"shared with this machine"` or `"own"`).
+    pub credential_source: Option<String>,
     /// Next command to sign in when `signed_in` is false (e.g. `"vibe-talk login claude"`).
     pub login_hint: Option<String>,
     /// Remaining wait text when this provider is currently quota-exhausted (e.g. `"2h 15m"`).
@@ -101,6 +103,11 @@ impl StatusSnapshot {
             } else {
                 format!("{} ({})", p.name, p.model)
             };
+            let source_suffix = p
+                .credential_source
+                .as_deref()
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
             if !p.signed_in {
                 let hint = p
                     .login_hint
@@ -110,7 +117,7 @@ impl StatusSnapshot {
                 out.push_str(&format!("  {}. {label}: NOT SIGNED IN{hint}\n", idx + 1));
             } else if let Some(wait) = &p.exhausted_until {
                 out.push_str(&format!(
-                    "  {}. {label}: signed in, USED UP (resets in {wait})\n",
+                    "  {}. {label}: signed in{source_suffix}, USED UP (resets in {wait})\n",
                     idx + 1
                 ));
             } else {
@@ -120,7 +127,10 @@ impl StatusSnapshot {
                 } else {
                     " [standby]"
                 };
-                out.push_str(&format!("  {}. {label}: signed in{role}\n", idx + 1));
+                out.push_str(&format!(
+                    "  {}. {label}: signed in{source_suffix}{role}\n",
+                    idx + 1
+                ));
             }
         }
         out.push_str(&format!(
@@ -209,21 +219,36 @@ fn exhausted_wait_for(backend: LlmBackend, headline: Option<&str>) -> Option<Str
     None
 }
 
-fn evaluate_provider(
+async fn evaluate_provider(
     backend: LlmBackend,
     model: &str,
     api_key_file: Option<&Path>,
+    socket_path: Option<&Path>,
     headline: Option<&str>,
 ) -> ProviderStatus {
     match backend {
         LlmBackend::CodexSession => {
-            let signed_in = cred_dir_for("CODEX_HOME", "codex")
-                .is_some_and(|d| non_empty_file(&d.join("auth.json")));
+            let (signed_in, credential_source) = if let Some(sock) = socket_path {
+                match crate::summarize::host_socket::probe_health(sock).await {
+                    Some(health) => {
+                        let entry = &health["providers"]["codex"];
+                        let signed = entry["signed_in"].as_bool().unwrap_or(false);
+                        let src = entry["credential_source"].as_str().map(str::to_owned);
+                        (signed, src)
+                    }
+                    None => (false, None),
+                }
+            } else {
+                let signed = cred_dir_for("CODEX_HOME", "codex")
+                    .is_some_and(|d| non_empty_file(&d.join("auth.json")));
+                (signed, signed.then(|| "own".to_owned()))
+            };
             ProviderStatus {
                 name: "codex".to_owned(),
                 backend: backend.as_str().to_owned(),
                 model: model.to_owned(),
                 signed_in,
+                credential_source,
                 login_hint: (!signed_in).then(|| "vibe-talk login codex".to_owned()),
                 exhausted_until: if signed_in {
                     exhausted_wait_for(backend, headline)
@@ -233,15 +258,29 @@ fn evaluate_provider(
             }
         }
         LlmBackend::ClaudeSession => {
-            let signed_in = cred_dir_for("CLAUDE_CONFIG_DIR", "claude").is_some_and(|d| {
-                non_empty_file(&d.join(".credentials.json"))
-                    || non_empty_file(&d.join("credentials.json"))
-            });
+            let (signed_in, credential_source) = if let Some(sock) = socket_path {
+                match crate::summarize::host_socket::probe_health(sock).await {
+                    Some(health) => {
+                        let entry = &health["providers"]["claude"];
+                        let signed = entry["signed_in"].as_bool().unwrap_or(false);
+                        let src = entry["credential_source"].as_str().map(str::to_owned);
+                        (signed, src)
+                    }
+                    None => (false, None),
+                }
+            } else {
+                let signed = cred_dir_for("CLAUDE_CONFIG_DIR", "claude").is_some_and(|d| {
+                    non_empty_file(&d.join(".credentials.json"))
+                        || non_empty_file(&d.join("credentials.json"))
+                });
+                (signed, signed.then(|| "own".to_owned()))
+            };
             ProviderStatus {
                 name: "claude".to_owned(),
                 backend: backend.as_str().to_owned(),
                 model: model.to_owned(),
                 signed_in,
+                credential_source,
                 login_hint: (!signed_in).then(|| "vibe-talk login claude".to_owned()),
                 exhausted_until: if signed_in {
                     exhausted_wait_for(backend, headline)
@@ -257,6 +296,7 @@ fn evaluate_provider(
                 backend: backend.as_str().to_owned(),
                 model: model.to_owned(),
                 signed_in,
+                credential_source: signed_in.then(|| "own".to_owned()),
                 login_hint: (!signed_in).then(|| "configure summaries.llm.api_key_file".to_owned()),
                 exhausted_until: exhausted_wait_for(backend, headline),
             }
@@ -266,6 +306,7 @@ fn evaluate_provider(
             backend: other.as_str().to_owned(),
             model: model.to_owned(),
             signed_in: true,
+            credential_source: None,
             login_hint: None,
             exhausted_until: exhausted_wait_for(other, headline),
         },
@@ -395,20 +436,28 @@ pub async fn run_cli(args: impl Iterator<Item = String>) -> anyhow::Result<i32> 
     if let Some(llm) = config.as_ref().and_then(|c| c.summaries.llm.as_ref()) {
         if !llm.backends.is_empty() {
             for entry in &llm.backends {
-                providers.push(evaluate_provider(
-                    entry.backend,
-                    &entry.model,
-                    entry.api_key_file.as_deref(),
-                    headline.as_deref(),
-                ));
+                providers.push(
+                    evaluate_provider(
+                        entry.backend,
+                        &entry.model,
+                        entry.api_key_file.as_deref(),
+                        entry.socket_path.as_deref(),
+                        headline.as_deref(),
+                    )
+                    .await,
+                );
             }
         } else {
-            providers.push(evaluate_provider(
-                llm.backend,
-                &llm.model,
-                llm.api_key_file.as_deref(),
-                headline.as_deref(),
-            ));
+            providers.push(
+                evaluate_provider(
+                    llm.backend,
+                    &llm.model,
+                    llm.api_key_file.as_deref(),
+                    llm.socket_path.as_deref(),
+                    headline.as_deref(),
+                )
+                .await,
+            );
         }
     }
 
@@ -524,6 +573,7 @@ mod tests {
                 backend: "codex_session".to_owned(),
                 model: "gpt-6-luna".to_owned(),
                 signed_in: true,
+                credential_source: Some("shared with this machine".to_owned()),
                 login_hint: None,
                 exhausted_until: None,
             },
@@ -532,13 +582,16 @@ mod tests {
                 backend: "claude_session".to_owned(),
                 model: "claude-haiku-5-5".to_owned(),
                 signed_in: false,
+                credential_source: None,
                 login_hint: Some("vibe-talk login claude".to_owned()),
                 exhausted_until: None,
             },
         ]);
         assert!(snap.should_exit_nonzero());
         let text = snap.render();
-        assert!(text.contains("1. codex (gpt-6-luna): signed in [serving]"));
+        assert!(
+            text.contains("1. codex (gpt-6-luna): signed in (shared with this machine) [serving]")
+        );
         assert!(text.contains("2. claude (claude-haiku-5-5): NOT SIGNED IN"));
         assert!(text.contains("vibe-talk login claude"));
         assert!(text.contains("WARNING: 1 configured summary provider(s) not signed in: claude"));
@@ -552,6 +605,7 @@ mod tests {
                 backend: "codex_session".to_owned(),
                 model: "gpt-6-luna".to_owned(),
                 signed_in: true,
+                credential_source: Some("shared with this machine".to_owned()),
                 login_hint: None,
                 exhausted_until: Some("2h 15m".to_owned()),
             },
@@ -560,14 +614,17 @@ mod tests {
                 backend: "claude_session".to_owned(),
                 model: "claude-haiku-5-5".to_owned(),
                 signed_in: true,
+                credential_source: Some("own".to_owned()),
                 login_hint: None,
                 exhausted_until: None,
             },
         ]);
         assert!(!snap.should_exit_nonzero());
         let text = snap.render();
-        assert!(text.contains("1. codex (gpt-6-luna): signed in, USED UP (resets in 2h 15m)"));
-        assert!(text.contains("2. claude (claude-haiku-5-5): signed in [serving]"));
+        assert!(text.contains(
+            "1. codex (gpt-6-luna): signed in (shared with this machine), USED UP (resets in 2h 15m)"
+        ));
+        assert!(text.contains("2. claude (claude-haiku-5-5): signed in (own) [serving]"));
     }
 
     #[tokio::test]

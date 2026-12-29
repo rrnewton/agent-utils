@@ -1,0 +1,571 @@
+#!/usr/bin/env python3
+"""Host-side local-socket summarizer helper for Vibe Talk.
+
+Listens on a 0600 Unix domain socket (mounted into the Vibe Talk container at
+/run/vibe-talk-summarizer/sock) and runs pinned, tool-free Codex or Claude CLI
+invocations in an empty working directory on the host.
+
+Credential resolution (never copies logins; uses the original directly):
+  1. Host's existing login (~/.codex or ~/.claude) -> "shared with this machine"
+  2. Server's own login (~/.config/vibe-talk/creds/{codex,claude}) -> "own"
+
+Enforces:
+  - 0600 socket permissions (0700 parent directory)
+  - Pinned codex/claude binary versions (run test-summarizer-isolation.py before updating pins)
+  - Prompt/system/body byte limits
+  - Token-bucket rate limit (default 15 req/min, burst 3)
+  - Zero message text, prompt text, or credentials in logs
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.server
+import json
+import logging
+import os
+import shutil
+import socket
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+PINNED_CODEX_VERSION = "0.180.0"
+PINNED_CLAUDE_VERSION = "2.1.358"
+
+DEFAULT_CODEX_BIN = "/home/newton/.codex/packages/standalone/releases/0.180.0-x86_64-unknown-linux-musl/bin/codex"
+DEFAULT_CLAUDE_BIN = "/home/newton/.local/share/claude/versions/2.1.358"
+
+MAX_BODY_BYTES = 300 * 1024
+MAX_PROMPT_BYTES = 256 * 1024
+MAX_SYSTEM_BYTES = 32 * 1024
+DEFAULT_RPM = 15.0
+DEFAULT_BURST = 3.0
+DEFAULT_TIMEOUT_SECS = 120
+
+CODEX_TOOL_FREE_FLAGS = [
+    "--disable", "shell_tool",
+    "--disable", "apply_patch_freeform",
+    "--disable", "unified_exec",
+    "--disable", "web_search",
+    "--disable", "code_mode_host",
+    "--disable", "browser_use",
+    "--disable", "browser_use_external",
+    "-c", 'approval_policy="never"',
+    "-c", 'sandbox_mode="read-only"',
+    "-c", "mcp_servers={}",
+]
+
+LOG = logging.getLogger("vibe-talk-summarizerd")
+
+
+class TokenBucket:
+    """Thread-safe token-bucket rate limiter."""
+
+    def __init__(self, rpm: float, burst: float) -> None:
+        self._rate = max(rpm, 0.1) / 60.0
+        self._capacity = max(burst, 1.0)
+        self._tokens = self._capacity
+        self._last = time.monotonic()
+        self._lock = threading.Lock()
+
+    def allow(self) -> tuple[bool, int]:
+        with self._lock:
+            now = time.monotonic()
+            elapsed = max(0.0, now - self._last)
+            self._last = now
+            self._tokens = min(self._capacity, self._tokens + elapsed * self._rate)
+            if self._tokens >= 1.0:
+                self._tokens -= 1.0
+                return True, 0
+            wait = int((1.0 - self._tokens) / self._rate) + 1
+            return False, max(wait, 1)
+
+
+def _non_empty(path: Path) -> bool:
+    try:
+        st = path.stat()
+        return path.is_file() and st.st_size > 0
+    except OSError:
+        return False
+
+
+def resolve_codex_creds(own_dir: Path, host_dir: Path) -> tuple[Path | None, str | None]:
+    """Prefer the host's existing login; fall back to Vibe Talk's own login."""
+    if _non_empty(host_dir / "auth.json"):
+        return host_dir, "shared with this machine"
+    if _non_empty(own_dir / "auth.json"):
+        return own_dir, "own"
+    return None, None
+
+
+def resolve_claude_creds(own_dir: Path, host_dir: Path) -> tuple[Path | None, str | None]:
+    """Prefer the host's existing login; fall back to Vibe Talk's own login."""
+    if _non_empty(host_dir / ".credentials.json") or _non_empty(host_dir / "credentials.json"):
+        return host_dir, "shared with this machine"
+    if _non_empty(own_dir / ".credentials.json") or _non_empty(own_dir / "credentials.json"):
+        return own_dir, "own"
+    return None, None
+
+
+def read_binary_version(binary: str) -> str | None:
+    if not Path(binary).is_file():
+        return None
+    try:
+        res = subprocess.run(
+            [binary, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+        return res.stdout.strip().splitlines()[0].strip() if res.stdout.strip() else None
+    except OSError:
+        return None
+
+
+def version_matches_pin(reported: str | None, pin: str) -> bool:
+    return bool(reported and pin in reported)
+
+
+def _is_quota_message(text: str) -> bool:
+    low = text.lower()
+    return any(
+        needle in low
+        for needle in (
+            "usage limit",
+            "weekly limit",
+            "out of tokens",
+            "quota",
+            "rate limit",
+            "too many requests",
+            "hit your limit",
+        )
+    )
+
+
+def run_codex(
+    codex_bin: str,
+    codex_home: Path,
+    model: str,
+    effort: str | None,
+    system: str,
+    prompt: str,
+    timeout_secs: int,
+) -> tuple[int, dict]:
+    empty_dir = Path(tempfile.mkdtemp(prefix="vibe-talk-codex-empty-"))
+    os.chmod(empty_dir, 0o700)
+    env = os.environ.copy()
+    env["CODEX_HOME"] = str(codex_home)
+    cmd = [codex_bin, "app-server", *CODEX_TOOL_FREE_FLAGS]
+    if effort:
+        cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+    combined = f"{system}\n\n{prompt}" if system.strip() else prompt
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(empty_dir),
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.stdin and proc.stdout
+
+        def send(obj: dict) -> None:
+            proc.stdin.write(json.dumps(obj) + "\n")
+            proc.stdin.flush()
+
+        send({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {"name": "vibe-talk-summarizerd", "version": "1.0"},
+                "capabilities": {},
+            },
+        })
+        deadline = time.monotonic() + timeout_secs
+        text_parts: list[str] = []
+        turn_error: str | None = None
+        while time.monotonic() < deadline:
+            raw = proc.stdout.readline()
+            if not raw:
+                break
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if msg.get("id") == 1:
+                send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+                send({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "thread/start",
+                    "params": {
+                        "model": model,
+                        "cwd": str(empty_dir),
+                        "approvalPolicy": "never",
+                        "sandbox": "read-only",
+                    },
+                })
+            elif msg.get("id") == 2:
+                if "error" in msg:
+                    turn_error = str(msg["error"])
+                    break
+                result = msg.get("result") or {}
+                thread = result.get("thread") or {}
+                thread_id = thread.get("id") or result.get("threadId")
+                if not thread_id:
+                    return 502, {"error_class": "provider_shape"}
+                send({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "turn/start",
+                    "params": {
+                        "threadId": thread_id,
+                        "input": [{"type": "text", "text": combined}],
+                    },
+                })
+            elif msg.get("id") == 3 and "error" in msg:
+                turn_error = str(msg["error"])
+                break
+            else:
+                method = msg.get("method", "")
+                params = msg.get("params") or {}
+                if method == "item/agentMessage/delta":
+                    delta = params.get("delta", "")
+                    if isinstance(delta, str):
+                        text_parts.append(delta)
+                elif method == "turn/completed":
+                    turn = params.get("turn") or {}
+                    if turn.get("status") == "failed":
+                        turn_error = str(turn.get("error") or "failed")
+                    break
+        if turn_error:
+            if _is_quota_message(turn_error):
+                return 429, {"error_class": "quota_exhausted", "retry_after_seconds": 300}
+            return 502, {"error_class": "provider_failed"}
+        answer = "".join(text_parts).strip()
+        if not answer:
+            return 502, {"error_class": "empty_answer"}
+        return 200, {"text": answer, "provider": "codex_session", "model": model}
+    except subprocess.TimeoutExpired:
+        return 504, {"error_class": "timeout"}
+    except OSError:
+        return 502, {"error_class": "provider_spawn_failed"}
+    finally:
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        shutil.rmtree(empty_dir, ignore_errors=True)
+
+
+def run_claude(
+    claude_bin: str,
+    claude_config_dir: Path,
+    model: str,
+    system: str,
+    prompt: str,
+    timeout_secs: int,
+) -> tuple[int, dict]:
+    empty_dir = Path(tempfile.mkdtemp(prefix="vibe-talk-claude-empty-"))
+    os.chmod(empty_dir, 0o700)
+    env = os.environ.copy()
+    env["CLAUDE_CONFIG_DIR"] = str(claude_config_dir)
+    cmd = [
+        claude_bin,
+        "-p",
+        "--output-format", "stream-json",
+        "--verbose",
+        "--model", model,
+        "--tools", "",
+        "--disable-slash-commands",
+        "--strict-mcp-config",
+        "--no-session-persistence",
+    ]
+    if system.strip():
+        cmd.extend(["--system-prompt", system])
+    cmd.extend(["--", prompt])
+    try:
+        res = subprocess.run(
+            cmd,
+            cwd=str(empty_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_secs,
+            check=False,
+        )
+        final_text = ""
+        is_error = False
+        err_text = res.stderr or ""
+        for line in res.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("type") == "result":
+                final_text = str(obj.get("result") or "")
+                is_error = bool(obj.get("is_error"))
+        if res.returncode != 0 or is_error:
+            if _is_quota_message(err_text) or _is_quota_message(final_text):
+                return 429, {"error_class": "quota_exhausted", "retry_after_seconds": 300}
+            return 502, {"error_class": "provider_failed"}
+        answer = final_text.strip()
+        if not answer:
+            return 502, {"error_class": "empty_answer"}
+        return 200, {"text": answer, "provider": "claude_session", "model": model}
+    except subprocess.TimeoutExpired:
+        return 504, {"error_class": "timeout"}
+    except OSError:
+        return 502, {"error_class": "provider_spawn_failed"}
+    finally:
+        shutil.rmtree(empty_dir, ignore_errors=True)
+
+
+class HelperState:
+    def __init__(
+        self,
+        codex_bin: str,
+        claude_bin: str,
+        own_creds_root: Path,
+        host_home: Path,
+        rpm: float,
+        burst: float,
+        timeout_secs: int,
+    ) -> None:
+        self.codex_bin = codex_bin
+        self.claude_bin = claude_bin
+        self.own_codex_dir = own_creds_root / "codex"
+        self.own_claude_dir = own_creds_root / "claude"
+        self.host_codex_dir = host_home / ".codex"
+        self.host_claude_dir = host_home / ".claude"
+        self.limiter = TokenBucket(rpm=rpm, burst=burst)
+        self.timeout_secs = timeout_secs
+        self.codex_version = read_binary_version(codex_bin)
+        self.claude_version = read_binary_version(claude_bin)
+
+    def health(self) -> dict:
+        codex_dir, codex_src = resolve_codex_creds(self.own_codex_dir, self.host_codex_dir)
+        claude_dir, claude_src = resolve_claude_creds(self.own_claude_dir, self.host_claude_dir)
+        return {
+            "ok": True,
+            "providers": {
+                "codex": {
+                    "signed_in": codex_dir is not None,
+                    "credential_source": codex_src,
+                    "version": self.codex_version,
+                    "pinned_version": PINNED_CODEX_VERSION,
+                    "pinned_ok": version_matches_pin(self.codex_version, PINNED_CODEX_VERSION),
+                },
+                "claude": {
+                    "signed_in": claude_dir is not None,
+                    "credential_source": claude_src,
+                    "version": self.claude_version,
+                    "pinned_version": PINNED_CLAUDE_VERSION,
+                    "pinned_ok": version_matches_pin(self.claude_version, PINNED_CLAUDE_VERSION),
+                },
+            },
+        }
+
+
+class UnixHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    address_family = socket.AF_UNIX
+    daemon_threads = True
+
+    def __init__(self, socket_path: Path, handler_cls: type, state: HelperState) -> None:
+        self.helper_state = state
+        socket_path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(socket_path.parent, 0o700)
+        if socket_path.exists() or socket_path.is_symlink():
+            socket_path.unlink()
+        old_umask = os.umask(0o177)
+        try:
+            super().__init__(str(socket_path), handler_cls)
+        finally:
+            os.umask(old_umask)
+        os.chmod(socket_path, 0o600)
+
+    def server_bind(self) -> None:
+        self.socket.bind(self.server_address)
+        self.server_name = "vibe-talk-summarizerd"
+        self.server_port = 0
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        # Never use BaseHTTPRequestHandler's default stderr logger.
+        return
+
+    def _send_json(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/healthz":
+            self._send_json(200, self.server.helper_state.health())
+            return
+        self._send_json(404, {"error_class": "not_found"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        if self.path != "/v1/complete":
+            self._send_json(404, {"error_class": "not_found"})
+            return
+        started = time.monotonic()
+        state: HelperState = self.server.helper_state
+        allowed, retry_after = state.limiter.allow()
+        if not allowed:
+            LOG.info("complete status=429 error_class=rate_limited")
+            self._send_json(429, {"error_class": "rate_limited", "retry_after_seconds": retry_after})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_json(400, {"error_class": "invalid_length"})
+            return
+        if length <= 0 or length > MAX_BODY_BYTES:
+            self._send_json(400, {"error_class": "body_too_large"})
+            return
+        raw = self.rfile.read(length)
+        try:
+            req = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(400, {"error_class": "invalid_json"})
+            return
+        provider = str(req.get("provider") or "").strip().lower()
+        model = str(req.get("model") or "").strip()
+        effort = req.get("effort")
+        effort_str = str(effort).strip() if isinstance(effort, str) and effort.strip() else None
+        system = str(req.get("system") or "")
+        prompt = str(req.get("prompt") or "")
+        if len(system.encode("utf-8")) > MAX_SYSTEM_BYTES or len(prompt.encode("utf-8")) > MAX_PROMPT_BYTES:
+            self._send_json(400, {"error_class": "prompt_too_large"})
+            return
+        if not prompt.strip() or not model:
+            self._send_json(400, {"error_class": "missing_fields"})
+            return
+
+        if provider in ("codex", "codex_session"):
+            if not version_matches_pin(state.codex_version, PINNED_CODEX_VERSION):
+                LOG.warning("complete provider=codex status=503 error_class=unpinned_version")
+                self._send_json(503, {"error_class": "unpinned_version"})
+                return
+            cred_dir, cred_src = resolve_codex_creds(state.own_codex_dir, state.host_codex_dir)
+            if cred_dir is None:
+                LOG.info("complete provider=codex status=401 error_class=not_signed_in")
+                self._send_json(401, {"error_class": "not_signed_in"})
+                return
+            status, payload = run_codex(
+                state.codex_bin, cred_dir, model, effort_str, system, prompt, state.timeout_secs
+            )
+        elif provider in ("claude", "claude_session"):
+            if not version_matches_pin(state.claude_version, PINNED_CLAUDE_VERSION):
+                LOG.warning("complete provider=claude status=503 error_class=unpinned_version")
+                self._send_json(503, {"error_class": "unpinned_version"})
+                return
+            cred_dir, cred_src = resolve_claude_creds(state.own_claude_dir, state.host_claude_dir)
+            if cred_dir is None:
+                LOG.info("complete provider=claude status=401 error_class=not_signed_in")
+                self._send_json(401, {"error_class": "not_signed_in"})
+                return
+            status, payload = run_claude(
+                state.claude_bin, cred_dir, model, system, prompt, state.timeout_secs
+            )
+        else:
+            self._send_json(400, {"error_class": "unsupported_provider"})
+            return
+
+        if status == 200:
+            payload["credential_source"] = cred_src
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        LOG.info(
+            "complete provider=%s model=%s source=%s status=%d prompt_bytes=%d elapsed_ms=%d error_class=%s",
+            provider,
+            model,
+            cred_src,
+            status,
+            len(prompt.encode("utf-8")),
+            elapsed_ms,
+            payload.get("error_class", "none"),
+        )
+        self._send_json(status, payload)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--socket",
+        default=os.environ.get(
+            "VIBE_TALK_SUMMARIZER_SOCKET",
+            str(Path.home() / ".config/vibe-talk/summarizer/sock"),
+        ),
+    )
+    parser.add_argument("--codex-bin", default=os.environ.get("VIBE_TALK_CODEX_BIN", DEFAULT_CODEX_BIN))
+    parser.add_argument("--claude-bin", default=os.environ.get("VIBE_TALK_CLAUDE_BIN", DEFAULT_CLAUDE_BIN))
+    parser.add_argument(
+        "--own-creds-root",
+        default=os.environ.get("VIBE_TALK_CREDS_ROOT", str(Path.home() / ".config/vibe-talk/creds")),
+    )
+    parser.add_argument("--rpm", type=float, default=float(os.environ.get("VIBE_TALK_SUMMARIZER_RPM", DEFAULT_RPM)))
+    parser.add_argument("--burst", type=float, default=float(os.environ.get("VIBE_TALK_SUMMARIZER_BURST", DEFAULT_BURST)))
+    parser.add_argument("--timeout", type=int, default=int(os.environ.get("VIBE_TALK_SUMMARIZER_TIMEOUT", DEFAULT_TIMEOUT_SECS)))
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    state = HelperState(
+        codex_bin=args.codex_bin,
+        claude_bin=args.claude_bin,
+        own_creds_root=Path(args.own_creds_root),
+        host_home=Path.home(),
+        rpm=args.rpm,
+        burst=args.burst,
+        timeout_secs=args.timeout,
+    )
+    server = UnixHTTPServer(Path(args.socket), Handler, state)
+    LOG.info(
+        "listening socket=%s codex_version=%s claude_version=%s rpm=%.1f burst=%.1f",
+        args.socket,
+        state.codex_version,
+        state.claude_version,
+        args.rpm,
+        args.burst,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
