@@ -4268,29 +4268,7 @@ fn glossary_not_available() -> ApiError {
 fn glossary_source_view(
     source: &crate::glossary_dynamic::GlossarySource,
 ) -> crate::contract::GlossarySourceView {
-    match source {
-        crate::glossary_dynamic::GlossarySource::Message { href, label, .. } => {
-            crate::contract::GlossarySourceView {
-                kind: "message".to_owned(),
-                href: href.clone(),
-                label: label.clone(),
-            }
-        }
-        crate::glossary_dynamic::GlossarySource::Document { key, label, .. } => {
-            crate::contract::GlossarySourceView {
-                kind: "document".to_owned(),
-                href: key.clone(),
-                label: label.clone(),
-            }
-        }
-        crate::glossary_dynamic::GlossarySource::Link { href, label } => {
-            crate::contract::GlossarySourceView {
-                kind: "link".to_owned(),
-                href: href.clone(),
-                label: label.clone(),
-            }
-        }
-    }
+    crate::glossary_grounding::source_view(source)
 }
 
 /// `#3211` candidate/extract/delete bodies.
@@ -4454,8 +4432,18 @@ pub async fn glossary_extract(
     let Some(found) = found else {
         return Ok(Json(serde_json::json!({"state":"unresolved","term":term})));
     };
+    // `#3462`: an agent's reply is a definition the popover shows, so
+    // it answers for its dependencies the way a lookup does. The
+    // node holds the definition that answered, which is a held one
+    // where the race went that way.
+    let grounding = match found.node.definition.clone() {
+        Some(root) => {
+            Some(crate::glossary_grounding::for_definition(&state, &channel_id, root).await)
+        }
+        None => None,
+    };
     Ok(Json(
-        serde_json::json!({"state":"found","term":term,"definition":found.definition,"source":{"kind":"message","href":found.href,"label":"agent reply"}}),
+        serde_json::json!({"state":"found","term":term,"definition":found.definition,"source":{"kind":"message","href":found.href,"label":"agent reply"},"grounding":grounding}),
     ))
 }
 
@@ -4465,6 +4453,7 @@ pub async fn glossary_extract(
 fn glossary_term_view(
     term: &crate::glossary_history::TermHistory,
     origin: &str,
+    grounding: crate::contract::GlossaryGroundingView,
 ) -> crate::contract::GlossaryTermView {
     let current = term.current();
     let use_view = |held: &crate::glossary_history::TermUse| crate::contract::GlossaryUseView {
@@ -4517,6 +4506,7 @@ fn glossary_term_view(
             .collect(),
         first_seen: term.first_seen().map(use_view),
         latest_seen: term.latest_seen().map(use_view),
+        grounding,
     }
 }
 
@@ -4536,16 +4526,24 @@ fn glossary_term_view(
 /// it would take the legacy learned rows through `for_channel` and pick
 /// its reviewed entries from an empty label, which may not be the
 /// defaults at all. A learned row whose source moved still serves here,
-/// although `#3461` stopped it feeding the warm-up; `#3462` owns this
-/// surface, and until it lands the metric can call a definition
-/// ungrounded while this route links it.
+/// because the reader may want its history or want to delete it, but
+/// `#3462` stopped it serving as known: every term carries the
+/// server's bounded closure over the standing glossary, source checks
+/// included, so the link in a message, the popover and the panel all
+/// read one verdict instead of the metric calling a definition
+/// ungrounded while this route linked it plain.
 ///
 /// Each term carries its dated meanings, its pending proposals and the
 /// uses this channel observed (`#3456`). The page needs the whole
 /// history of a term it links, because the meaning inside an old
 /// message is decided by that message's date and a second request per
 /// tap would make the popover wait on the network for facts the term
-/// list already had. A reviewed term carries one undated meaning and
+/// list already had. The dated verdict is the exception, and it
+/// doesn't make the popover wait: which meaning of a dependency stood
+/// changes inside an interval, so no per-meaning verdict in this list
+/// could be true of every message in it, and the popover draws the
+/// definition from here at once while `glossary_grounding` answers
+/// for the tapped instant. A reviewed term carries one undated meaning and
 /// the learned proposals beside it: reviewed wins at every date, so a
 /// prior learned meaning isn't offered under it. Uses travel as first
 /// and latest seen plus a count per interval, since the endpoints
@@ -4568,8 +4566,13 @@ pub async fn glossary_terms(
         (Some(history), Some(channel)) => history.for_channel(channel),
         _ => Vec::new(),
     };
+    let reviewed = crate::glossary_resolver::reviewed_entries(&state, channel);
+    // Before the rows are assembled, and over the entries they come
+    // from (`#3462`): a verdict from a second read of the store could
+    // be about a glossary this answer doesn't carry.
+    let grounding = crate::glossary_grounding::standing(&state, &reviewed, &dynamic).await;
     let mut terms: Vec<crate::contract::GlossaryTermView> = Vec::new();
-    for entry in crate::glossary_resolver::reviewed_entries(&state, channel) {
+    for entry in &reviewed {
         let norm = crate::glossary_dynamic::normalize(&entry.term);
         // The learned history of a reviewed term contributes its
         // pending proposals and nothing else; uses come from the
@@ -4579,7 +4582,7 @@ pub async fn glossary_terms(
             .position(|term| term.norm == norm)
             .map(|at| dynamic.remove(at));
         let term = crate::glossary_history::TermHistory::reviewed(
-            &entry,
+            entry,
             channel.map(str::to_owned),
             match (&history, channel) {
                 (Some(history), Some(channel)) => history.uses_of(channel, &norm),
@@ -4587,14 +4590,18 @@ pub async fn glossary_terms(
             },
             learned.map_or_else(Vec::new, |term| term.proposals),
         );
-        terms.push(glossary_term_view(&term, "reviewed"));
+        if let Some(held) = grounding.get(&norm) {
+            terms.push(glossary_term_view(&term, "reviewed", held.clone()));
+        }
     }
     for term in &dynamic {
         // A proposal without a meaning isn't a term the page links.
         if term.current().is_none() {
             continue;
         }
-        terms.push(glossary_term_view(term, "dynamic"));
+        if let Some(held) = grounding.get(&term.norm) {
+            terms.push(glossary_term_view(term, "dynamic", held.clone()));
+        }
     }
     Ok(Json(crate::contract::GlossaryTermsResponse { terms }).into_response())
 }
@@ -4606,6 +4613,52 @@ pub struct GlossaryTermsQuery {
     /// Absent, empty or not a channel this server holds serves the
     /// reviewed defaults alone.
     pub channel: Option<String>,
+}
+
+/// Query of `GET …/glossary/grounding`.
+#[derive(Debug, Default, Deserialize)]
+pub struct GlossaryGroundingQuery {
+    /// The term to check, as the term list displayed it.
+    pub term: Option<String>,
+    /// The instant to select meanings at, in Unix milliseconds: the
+    /// tapped message's. Absent checks the standing glossary.
+    pub at_ms: Option<i64>,
+}
+
+/// `GET /api/v1/channels/{channel_id}/glossary/grounding` — whether one
+/// term's dependencies held at one instant (`#3462 wtf-grounding-page`).
+///
+/// READ scope and cache only: it reads the dated events, checks the
+/// sources against what this server still holds, and spends no
+/// retrieval and no model call, so a tap can ask it where a lookup
+/// couldn't. A term this channel's glossary doesn't hold, or holds
+/// only as a proposal, is a 404 rather than a dangling verdict,
+/// because there is no definition here to be dangling.
+pub async fn glossary_grounding(
+    State(state): State<AppState>,
+    _scope: ReadScope,
+    Path(channel_id): Path<String>,
+    Query(query): Query<GlossaryGroundingQuery>,
+) -> Result<Response, ApiError> {
+    let _ = ops::allowed_channel(&state, &channel_id).await?;
+    let term = query.term.as_deref().map(str::trim).unwrap_or_default();
+    if term.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "term is required",
+        ));
+    }
+    let (term, grounding) = crate::glossary_grounding::at(&state, &channel_id, term, query.at_ms)
+        .await
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "glossary_term_not_found",
+                "this channel's glossary holds no such term with a meaning to check",
+            )
+        })?;
+    Ok(Json(crate::contract::GlossaryGroundingResponse { term, grounding }).into_response())
 }
 
 /// Query of `POST …/glossary/lookup`: the operator probe (`#2232`).
@@ -4680,23 +4733,41 @@ pub async fn glossary_lookup(
     .await;
     let mut record = resolution.traces.remove(0);
     let seed = resolution.seeds.remove(0);
+    // `#3462`: what the found definition leans on, checked over the
+    // glossary the page links rather than the resolver's
+    // exact-channel snapshot, so a legacy term the page links isn't
+    // called missing here. The definition itself is taken as given,
+    // because a probe filed nothing and an append can fail. No
+    // dependency spends a retrieval or a model call: the press
+    // already spent its one call on the selected term.
+    let grounding = match (seed.error.is_none(), seed.state) {
+        (true, crate::glossary_resolver::SeedState::Found) => match resolution
+            .nodes
+            .get(&seed.key)
+            .and_then(|node| node.definition.clone())
+        {
+            Some(root) => {
+                Some(crate::glossary_grounding::for_definition(&state, &channel_id, root).await)
+            }
+            None => None,
+        },
+        _ => None,
+    };
     let result = match seed.error {
         Some(error) => Err(glossary_resolve_error(error)),
         None => Ok(crate::contract::GlossaryLookupResponse {
-            // The contract carries no unattempted state yet (`#3462`
-            // owns the popover), and a press's own budget always covers
-            // its one term, so this only names the honest fallback.
-            state: if seed.state == crate::glossary_resolver::SeedState::Unattempted {
-                "not_found".to_owned()
-            } else {
-                seed.state.as_str().to_owned()
-            },
+            // Unattempted travels as itself now (`#3462`). A press's
+            // own budget covers its one term, so this is still the
+            // honest name for a state the route shouldn't invent a
+            // miss for.
+            state: seed.state.as_str().to_owned(),
             term: seed.term,
             definition: seed.definition,
             source: seed.source.as_ref().map(glossary_source_view),
             cached: seed.cached,
             saved: seed.saved,
             reason: seed.reason,
+            grounding,
         }),
     };
     record.ms.total = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);

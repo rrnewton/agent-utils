@@ -1936,6 +1936,497 @@
         }
       ]
     },
+    "GlossaryDependencyView": {
+      "description": "One dependency the server checked for a definition\n(`#3462 wtf-grounding-page`).",
+      "properties": {
+        "definition": {
+          "description": "Its one-line definition, where one stands, so the row opens\nin place without another request.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "depth": {
+          "description": "One for a term the definition itself names, and so on.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "origin": {
+          "description": "`reviewed` or `dynamic`, where a definition stands.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "Why it dangles or wasn't finished: `no_definition`, `cycle`,\n`missing_dependency`, `inaccessible_source` or\n`closure_bound`. Absent where it holds.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GlossarySourceView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Its source, where the definition names one. The row's status\nsays whether the server could still link it; a message the\ndisposable cache dropped may still open upstream, so the\naddress isn't thrown away with the verdict."
+        },
+        "status": {
+          "description": "`grounded`, `dangling` or `unattempted`. A checked term can\nstill read unattempted where the bound left its own\ndependencies unchecked.",
+          "type": "string"
+        },
+        "term": {
+          "description": "The term the definition leans on, as written.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "term",
+        "status",
+        "reason",
+        "origin",
+        "definition",
+        "source",
+        "depth"
+      ],
+      "type": "object"
+    },
+    "GlossaryGroundingResponse": {
+      "description": "The answer of `GET /api/v1/channels/{channel_id}/glossary/grounding`:\nwhether one term's dependencies held at one instant (`#3462`).",
+      "properties": {
+        "grounding": {
+          "$ref": "#/$defs/GlossaryGroundingView",
+          "description": "The bounded closure, with the instant its meanings were\nselected at."
+        },
+        "term": {
+          "description": "The term as displayed.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "term",
+        "grounding"
+      ],
+      "type": "object"
+    },
+    "GlossaryGroundingView": {
+      "description": "Whether a definition's dependencies hold, checked by the server\nover a bounded closure (`#3462 wtf-grounding-page`).\n\nThe page can't rebuild this: a term nobody defined isn't in the\nterm list at all, and which meaning of a dependency stood depends\non the instant being asked about. `grounded` means no registered\nor answer-named term is left in the closure, which still\nundercounts pidgin nobody has registered yet.",
+      "properties": {
+        "at_ms": {
+          "description": "The instant the meanings were selected at, in Unix\nmilliseconds, where a dated check asked for one. Absent for\nthe standing glossary. Source links are checked now either\nway, since the cache can't say what it held then.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "dependencies": {
+          "description": "Dependencies checked, direct ones first and each once, at\nmost the server's bound of them.",
+          "items": {
+            "$ref": "#/$defs/GlossaryDependencyView"
+          },
+          "type": "array"
+        },
+        "reason": {
+          "description": "Why it dangles or wasn't finished, in the dependency rows'\nvocabulary. Absent where it holds.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "`grounded`, `dangling` or `unattempted`. A proven dangling\ndependency decides the verdict even where the bound left\nother work unchecked, because checking more couldn't close\nthat one; only an otherwise-clean closure reads unattempted.",
+          "type": "string"
+        },
+        "unattempted": {
+          "description": "Distinct dependencies the walk reached the name of and the\nbound left unchecked. Their own dependencies weren't read,\nso this is the known remainder rather than everything more\nchecking would have found.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status",
+        "reason",
+        "dependencies",
+        "unattempted",
+        "at_ms"
+      ],
+      "type": "object"
+    },
+    "GlossaryLookupRequest": {
+      "description": "The body of `POST /api/v1/channels/{channel_id}/glossary/lookup`.\n`#2156 vibe-talk-wtf-glossary-lookup`.",
+      "properties": {
+        "context": {
+          "default": null,
+          "description": "The containing line as rendered, bounded by the server.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message_id": {
+          "default": null,
+          "description": "The message the selection stands in, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selected": {
+          "description": "The words the reader selected (at most 200 characters, 8 words).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "selected",
+        "message_id",
+        "context"
+      ],
+      "type": "object"
+    },
+    "GlossaryLookupResponse": {
+      "description": "The answer of one WTF lookup.",
+      "properties": {
+        "cached": {
+          "description": "True when an existing entry answered with no model call.",
+          "type": "boolean"
+        },
+        "definition": {
+          "description": "The one-line definition, when found.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "grounding": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GlossaryGroundingView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether the found definition's dependencies hold (`#3462`).\nThe press checks a bounded closure over the glossary as it\nstands, the definition it just filed included, and spends no\nmodel call on a dependency: the selected term comes back as\nsoon as it's sourced, with what its words lean on said beside\nit rather than a one-step result reading as understood.\nAbsent where nothing was found."
+        },
+        "reason": {
+          "description": "Why nothing was found, when `state` is `not_found`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "saved": {
+          "description": "True when this press persisted a new dynamic entry.",
+          "type": "boolean"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GlossarySourceView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The best source link, when found."
+        },
+        "state": {
+          "description": "`found`, `not_found`, `evidence` for a retrieval probe, or\n`unattempted` where the model budget ran out first. The last\none isn't a miss: it says nothing about whether a definition\nstands (`#3462`; it used to travel as `not_found`).",
+          "type": "string"
+        },
+        "term": {
+          "description": "The chosen logical term (may be shorter than the selection).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "term",
+        "definition",
+        "source",
+        "cached",
+        "saved",
+        "reason",
+        "grounding"
+      ],
+      "type": "object"
+    },
+    "GlossaryMeaningView": {
+      "description": "One dated meaning of a term (`#3456 dated-glossary-definitions`).",
+      "properties": {
+        "definition": {
+          "description": "One-line definition.",
+          "type": "string"
+        },
+        "dependencies": {
+          "description": "Terms this meaning's own text depends on.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "from_date": {
+          "description": "The date an answer named, `YYYY-MM-DD`, where the interval\nstarts there. Shown as written.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from_ms": {
+          "description": "Where the interval starts, in Unix milliseconds. Absent for a\nreviewed entry, which stands at every date.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "origin": {
+          "description": "`reviewed` or `dynamic`.",
+          "type": "string"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GlossarySourceView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The definition site, when one can still be named."
+        },
+        "start_known": {
+          "description": "Whether `from_ms` is a definition date rather than the instant\nrecording started.",
+          "type": "boolean"
+        },
+        "until_date": {
+          "description": "The next meaning's named date, where its interval starts there.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "until_ms": {
+          "description": "Where the next meaning takes over, where one does.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "uses": {
+          "description": "Observed uses inside this interval. Endpoints per Daily run,\nso this counts observations, never every message.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "definition",
+        "source",
+        "origin",
+        "from_ms",
+        "from_date",
+        "start_known",
+        "until_ms",
+        "until_date",
+        "dependencies",
+        "uses"
+      ],
+      "type": "object"
+    },
+    "GlossaryProposalView": {
+      "description": "A proposed redefinition nobody has decided.",
+      "properties": {
+        "definition": {
+          "description": "The proposed meaning, where a signal carried one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requires_person": {
+          "description": "Whether a person has to decide it.",
+          "type": "boolean"
+        },
+        "signals": {
+          "description": "Why it was proposed, strongest first.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GlossarySourceView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The site it rests on."
+        }
+      },
+      "required": [
+        "definition",
+        "source",
+        "signals",
+        "requires_person"
+      ],
+      "type": "object"
+    },
+    "GlossarySourceView": {
+      "description": "The source link of one glossary entry, for the popover.",
+      "properties": {
+        "href": {
+          "description": "In-app href, document key or `https` address, as `kind` says.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "`message`, `document`, or `link` for an outside definition site.",
+          "type": "string"
+        },
+        "label": {
+          "description": "Human label, e.g. `message, Tue 09:51`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "href",
+        "label"
+      ],
+      "type": "object"
+    },
+    "GlossaryTermView": {
+      "description": "One known glossary term as served to the page.",
+      "properties": {
+        "case_sensitive": {
+          "description": "Only the exact case links in message text.",
+          "type": "boolean"
+        },
+        "definition": {
+          "description": "The standing one-line definition.",
+          "type": "string"
+        },
+        "first_seen": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GlossaryUseView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The first use this server observed in this channel."
+        },
+        "grounding": {
+          "$ref": "#/$defs/GlossaryGroundingView",
+          "description": "Whether the standing meaning's dependencies hold (`#3462`).\nA term whose source moved, or whose definition leans on a\nterm nobody defined, still serves — the reader may want its\nhistory, or to delete it — but it doesn't serve as known:\nthis is what the link in a message, the popover and the\nglossary panel read before saying anything about it. An\nearlier meaning's verdict isn't in here, because which\nmeaning of a dependency stood changes inside an interval;\nthe grounding route answers for one instant."
+        },
+        "latest_seen": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GlossaryUseView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The latest use this server observed in this channel."
+        },
+        "meanings": {
+          "description": "Every dated meaning, oldest first, the standing one last. A\nreviewed term carries exactly one, undated, because reviewed\nwins at every date.",
+          "items": {
+            "$ref": "#/$defs/GlossaryMeaningView"
+          },
+          "type": "array"
+        },
+        "origin": {
+          "description": "`reviewed` (committed or per-channel file) or `dynamic` (WTF-learned).",
+          "type": "string"
+        },
+        "proposals": {
+          "description": "Proposed redefinitions awaiting a decision. A proposal is\nnever a meaning, so it stands beside them rather than in them.",
+          "items": {
+            "$ref": "#/$defs/GlossaryProposalView"
+          },
+          "type": "array"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GlossarySourceView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The standing meaning's source, when it has one."
+        },
+        "term": {
+          "description": "The term as displayed.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "term",
+        "definition",
+        "source",
+        "origin",
+        "case_sensitive",
+        "meanings",
+        "proposals",
+        "first_seen",
+        "latest_seen",
+        "grounding"
+      ],
+      "type": "object"
+    },
+    "GlossaryTermsResponse": {
+      "description": "The answer of `GET /api/v1/glossary/terms`: every term the page links.",
+      "properties": {
+        "terms": {
+          "description": "Known terms, reviewed first, then dynamic, each once by identity.",
+          "items": {
+            "$ref": "#/$defs/GlossaryTermView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "terms"
+      ],
+      "type": "object"
+    },
+    "GlossaryUseView": {
+      "description": "One observed use of a term, as the page shows it.",
+      "properties": {
+        "at_ms": {
+          "description": "When the message was written, in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "source": {
+          "$ref": "#/$defs/GlossarySourceView",
+          "description": "The message, linked in-app."
+        }
+      },
+      "required": [
+        "at_ms",
+        "source"
+      ],
+      "type": "object"
+    },
     "Heading": {
       "description": "What a message's first line says about it, lifted out for the row's header. `#242\nrich-headers`.\n\nEvery piece is UNTRUSTED plain text out of `content`, to be drawn as text. Flat and optional\nthroughout, so the contract can grow without an older page refusing the row.",
       "properties": {
@@ -6734,6 +7225,18 @@
     },
     {
       "$ref": "#/$defs/RenderedBodiesResponse"
+    },
+    {
+      "$ref": "#/$defs/GlossaryLookupRequest"
+    },
+    {
+      "$ref": "#/$defs/GlossaryLookupResponse"
+    },
+    {
+      "$ref": "#/$defs/GlossaryTermsResponse"
+    },
+    {
+      "$ref": "#/$defs/GlossaryGroundingResponse"
     }
   ],
   "description": "Generated from vibe-talk/src/contract.rs by `make -C vibe-talk contract`. Do not edit.",

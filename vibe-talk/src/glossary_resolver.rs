@@ -356,6 +356,22 @@ pub enum Unattempted {
     NoModel,
     /// A retrieval probe stops before the model on purpose.
     RetrievalOnly,
+    /// A bounded closure checked its stated number of dependencies
+    /// before this term's turn came (`#3462`).
+    ClosureBound,
+}
+
+impl Unattempted {
+    /// The wire's name for the reason.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ModelBudget => "model_budget",
+            Self::NoModel => "no_model",
+            Self::RetrievalOnly => "retrieval_only",
+            Self::ClosureBound => "closure_bound",
+        }
+    }
 }
 
 /// One node's closure verdict.
@@ -414,6 +430,34 @@ pub struct Closure {
     pub nodes: BTreeMap<TermKey, Node>,
     /// Dependency edges.
     pub edges: BTreeSet<Edge>,
+}
+
+/// One dependency a bounded closure checked, at the distance it was
+/// first reached from the root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedDependency {
+    /// The node, with its closure verdict.
+    pub node: Node,
+    /// One for a term the root's own definition names, and so on.
+    pub depth: usize,
+}
+
+/// What a bounded closure can honestly say about one definition
+/// (`#3462 wtf-grounding-page`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundedClosure {
+    /// The root's verdict. A proven dangling dependency decides it
+    /// even where the bound left other work unattempted, because
+    /// checking more couldn't close that one.
+    pub status: Status,
+    /// Dependencies checked, direct ones first and each once, at
+    /// most the caller's bound of them.
+    pub dependencies: Vec<CheckedDependency>,
+    /// Distinct dependencies the walk reached the name of and the
+    /// bound left unchecked. Their own dependencies weren't read at
+    /// all, so this counts the known remainder rather than claiming
+    /// the whole of what checking more would have found.
+    pub unattempted: usize,
 }
 
 /// How one seed came back, before a surface shapes its own answer.
@@ -1071,6 +1115,120 @@ pub fn closure(
 ) -> Closure {
     let flagged: BTreeSet<TermKey> = undefined.keys().cloned().collect();
     closure_with(BTreeMap::new(), definitions, undefined, &flagged, seeds)
+}
+
+/// Close one definition over at most `bound` dependencies, direct
+/// ones first, and label the known remainder unattempted (`#3462`).
+///
+/// A reader's popover can't carry a whole glossary, and a list the
+/// server checked whole before cutting it for display would call work
+/// it really did unattempted. So the bound is on the checking itself:
+/// the walk expands the root, then the dependencies it took in the
+/// order it reached them, and a name reached after the bound stands
+/// in the closure as an unattempted node whose own words are never
+/// read. The verdicts then come from [`closure_with`] itself, over
+/// that seeded walk, so a cycle, a moved source and a missing
+/// dependency mean here exactly what they mean to the metric, and a
+/// proven dangling dependency still decides a parent whose other
+/// dependencies weren't checked. A root nobody defined, or one whose
+/// source moved, has no dependencies to check: an untrusted
+/// definition's words don't become edges, as in the full closure.
+#[must_use]
+pub fn bounded_closure(
+    definitions: &BTreeMap<TermKey, Definition>,
+    root: &str,
+    bound: usize,
+) -> BoundedClosure {
+    let empty_known = BTreeMap::new();
+    let empty_flagged = BTreeSet::new();
+    let Some(held) = definitions.get(root) else {
+        return BoundedClosure {
+            status: Status::Dangling(Dangling::NoDefinition),
+            dependencies: Vec::new(),
+            unattempted: 0,
+        };
+    };
+    if !held.sourced {
+        return BoundedClosure {
+            status: Status::Dangling(Dangling::InaccessibleSource),
+            dependencies: Vec::new(),
+            unattempted: 0,
+        };
+    }
+    // Breadth first, so the bound spends itself on the terms nearest
+    // the definition the reader is looking at rather than on one
+    // deep chain. The root counts as visited without counting toward
+    // the bound, which is how a circle back to it stays a circle
+    // instead of the root listing itself as its own dependency.
+    let mut checked: Vec<(TermKey, usize)> = Vec::new();
+    let mut remainder: BTreeSet<TermKey> = BTreeSet::new();
+    let mut queue: Vec<(TermKey, usize)> = vec![(root.to_owned(), 0)];
+    let mut at = 0;
+    while at < queue.len() {
+        let (key, depth) = queue[at].clone();
+        at += 1;
+        let Some(definition) = definitions.get(&key).filter(|held| held.sourced) else {
+            continue;
+        };
+        for dep in dependencies_of(definitions, &empty_known, &empty_flagged, &key, definition) {
+            if dep == root
+                || checked.iter().any(|(held, _)| held == &dep)
+                || remainder.contains(&dep)
+            {
+                continue;
+            }
+            if checked.len() < bound {
+                checked.push((dep.clone(), depth + 1));
+                queue.push((dep, depth + 1));
+            } else {
+                remainder.insert(dep);
+            }
+        }
+    }
+    let seeded: BTreeMap<TermKey, Node> = remainder
+        .iter()
+        .map(|key| {
+            (
+                key.clone(),
+                Node {
+                    key: key.clone(),
+                    term: key.clone(),
+                    definition: None,
+                    status: Status::Unattempted(Unattempted::ClosureBound),
+                    evidence: Vec::new(),
+                    attempted: false,
+                    reported_unknown: false,
+                },
+            )
+        })
+        .collect();
+    let closed = closure_with(
+        seeded,
+        definitions,
+        &empty_known,
+        &empty_flagged,
+        &[root.to_owned()],
+    );
+    BoundedClosure {
+        status: closed.nodes[root].status,
+        dependencies: checked
+            .into_iter()
+            .filter_map(|(key, depth)| {
+                closed.nodes.get(&key).map(|node| CheckedDependency {
+                    // Checked against the snapshot, missing ones
+                    // included: the full closure leaves a missing node
+                    // unattempted because nobody looked it up, while
+                    // this walk's whole job was looking.
+                    node: Node {
+                        attempted: true,
+                        ..node.clone()
+                    },
+                    depth,
+                })
+            })
+            .collect(),
+        unattempted: remainder.len(),
+    }
 }
 
 /// Status words. "Row 7: still broken" has a definitional cue and
@@ -2813,7 +2971,7 @@ fn learned_for_selection<'a>(
     None
 }
 
-fn reviewed_definition(entry: &crate::glossary::GlossaryEntry) -> Definition {
+pub(crate) fn reviewed_definition(entry: &crate::glossary::GlossaryEntry) -> Definition {
     Definition {
         term: entry.term.clone(),
         definition: entry.definition.clone(),
@@ -4568,6 +4726,111 @@ mod tests {
         assert_eq!(
             closed.nodes["alpha lane"].status,
             Status::Dangling(Dangling::MissingDependency)
+        );
+    }
+
+    /// `#3462`: the bound is on the checking, direct terms first, and
+    /// what it leaves reads unattempted rather than unknown or, worse,
+    /// grounded. A proven dangling term still decides its parent.
+    #[test]
+    fn a_bounded_closure_checks_near_terms_first_and_labels_the_remainder() {
+        let mut root = defined(
+            "alpha lane",
+            "the crew that runs the beta sweep and gamma job",
+        );
+        root.dependencies = vec!["wave three".to_owned()];
+        let definitions = map(vec![
+            root,
+            defined("beta sweep", "the nightly cleanup the delta job schedules"),
+            defined("gamma job", "a scheduled cleanup of old files"),
+            defined("delta job", "the scheduler for old files"),
+        ]);
+        // Whole, the answer-named term nobody defined keeps it dangling,
+        // and every checked term carries the distance it was reached at.
+        let whole = bounded_closure(&definitions, "alpha lane", 12);
+        assert_eq!(whole.status, Status::Dangling(Dangling::MissingDependency));
+        assert_eq!(whole.unattempted, 0);
+        let shown: Vec<(&str, usize, Status)> = whole
+            .dependencies
+            .iter()
+            .map(|held| (held.node.term.as_str(), held.depth, held.node.status))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("beta sweep", 1, Status::Grounded),
+                ("gamma job", 1, Status::Grounded),
+                ("wave three", 1, Status::Dangling(Dangling::NoDefinition)),
+                ("delta job", 2, Status::Grounded),
+            ],
+            "direct terms first, then what they lean on"
+        );
+        assert!(whole.dependencies.iter().all(|held| held.node.attempted));
+
+        // Cut at two, the direct terms are what got checked, the deep
+        // chain didn't spend the bound, and the missing term the walk
+        // never reached says nothing either way.
+        let cut = bounded_closure(&definitions, "alpha lane", 2);
+        assert_eq!(
+            cut.status,
+            Status::Unattempted(Unattempted::ClosureBound),
+            "an unchecked closure never reads grounded"
+        );
+        assert_eq!(
+            cut.dependencies
+                .iter()
+                .map(|held| held.node.term.as_str())
+                .collect::<Vec<_>>(),
+            ["beta sweep", "gamma job"]
+        );
+        assert_eq!(
+            cut.dependencies[0].node.status,
+            Status::Unattempted(Unattempted::ClosureBound),
+            "a checked term whose own dependency wasn't checked isn't grounded"
+        );
+        assert_eq!(cut.unattempted, 2, "wave three and delta job, once each");
+
+        // A dangling term inside the bound decides the root even where
+        // the remainder might have held anything.
+        let mut moved = defined("beta sweep", "the nightly cleanup of old files");
+        moved.sourced = false;
+        let definitions = map(vec![
+            defined(
+                "alpha lane",
+                "the crew that runs the beta sweep and gamma job",
+            ),
+            moved,
+            defined("gamma job", "a scheduled cleanup of old files"),
+        ]);
+        let cut = bounded_closure(&definitions, "alpha lane", 1);
+        assert_eq!(cut.status, Status::Dangling(Dangling::MissingDependency));
+        assert_eq!(cut.unattempted, 1);
+
+        // A circle back to the root is a circle, and the root doesn't
+        // list itself; a moved root has no edges at all.
+        let definitions = map(vec![
+            defined("splice", "the assembly lane output"),
+            defined("assembly lane", "the lane that makes the splice"),
+        ]);
+        let closed = bounded_closure(&definitions, "splice", 12);
+        assert_eq!(closed.status, Status::Dangling(Dangling::Cycle));
+        assert_eq!(closed.dependencies.len(), 1);
+        assert_eq!(
+            closed.dependencies[0].node.status,
+            Status::Dangling(Dangling::Cycle)
+        );
+        let mut moved = defined("splice", "the assembly lane output");
+        moved.sourced = false;
+        let definitions = map(vec![moved, defined("assembly lane", "a lane in the fleet")]);
+        let closed = bounded_closure(&definitions, "splice", 12);
+        assert_eq!(
+            closed.status,
+            Status::Dangling(Dangling::InaccessibleSource)
+        );
+        assert!(closed.dependencies.is_empty());
+        assert_eq!(
+            bounded_closure(&definitions, "nowhere", 12).status,
+            Status::Dangling(Dangling::NoDefinition)
         );
     }
 

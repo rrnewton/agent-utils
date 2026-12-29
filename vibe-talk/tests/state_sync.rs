@@ -910,6 +910,10 @@ fn zero_cases() -> Vec<(&'static str, String)> {
             path(ch, "/catchup/record"),
         ),
         ("/api/v1/glossary/terms", "/api/v1/glossary/terms".into()),
+        (
+            "/api/v1/channels/{channel_id}/glossary/grounding",
+            path(ch, "/glossary/grounding?term=moonbase"),
+        ),
         ("/api/v1/channels/{channel_id}/drafts", path(ch, "/drafts")),
         (
             "/api/v1/post-proposals",
@@ -2065,6 +2069,11 @@ fn classification() -> Vec<Entry> {
             Class::Local,
         ),
         e("GET", "/api/v1/glossary/terms", Class::Zero),
+        e(
+            "GET",
+            "/api/v1/channels/{channel_id}/glossary/grounding",
+            Class::Zero,
+        ),
         e("GET", "/api/v1/channels/{channel_id}/drafts", Class::Zero),
         e("PUT", "/api/v1/channels/{channel_id}/drafts", Class::Local),
         e(

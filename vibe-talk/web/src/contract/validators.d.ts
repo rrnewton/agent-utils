@@ -1514,6 +1514,346 @@ export interface DraftMention {
 export type DraftScope = "main" | "discuss";
 
 /**
+ * One dependency the server checked for a definition
+ * (`#3462 wtf-grounding-page`).
+ */
+export interface GlossaryDependencyView {
+  /**
+   * Its one-line definition, where one stands, so the row opens
+   * in place without another request.
+   */
+  definition: string | null;
+  /**
+   * One for a term the definition itself names, and so on.
+   */
+  depth: number;
+  /**
+   * `reviewed` or `dynamic`, where a definition stands.
+   */
+  origin: string | null;
+  /**
+   * Why it dangles or wasn't finished: `no_definition`, `cycle`,
+   * `missing_dependency`, `inaccessible_source` or
+   * `closure_bound`. Absent where it holds.
+   */
+  reason: string | null;
+  /**
+   * Its source, where the definition names one. The row's status
+   * says whether the server could still link it; a message the
+   * disposable cache dropped may still open upstream, so the
+   * address isn't thrown away with the verdict.
+   */
+  source: GlossarySourceView | null;
+  /**
+   * `grounded`, `dangling` or `unattempted`. A checked term can
+   * still read unattempted where the bound left its own
+   * dependencies unchecked.
+   */
+  status: string;
+  /**
+   * The term the definition leans on, as written.
+   */
+  term: string;
+}
+
+/**
+ * The answer of `GET /api/v1/channels/{channel_id}/glossary/grounding`:
+ * whether one term's dependencies held at one instant (`#3462`).
+ */
+export interface GlossaryGroundingResponse {
+  /**
+   * The bounded closure, with the instant its meanings were
+   * selected at.
+   */
+  grounding: GlossaryGroundingView;
+  /**
+   * The term as displayed.
+   */
+  term: string;
+}
+
+/**
+ * Whether a definition's dependencies hold, checked by the server
+ * over a bounded closure (`#3462 wtf-grounding-page`).
+ *
+ * The page can't rebuild this: a term nobody defined isn't in the
+ * term list at all, and which meaning of a dependency stood depends
+ * on the instant being asked about. `grounded` means no registered
+ * or answer-named term is left in the closure, which still
+ * undercounts pidgin nobody has registered yet.
+ */
+export interface GlossaryGroundingView {
+  /**
+   * The instant the meanings were selected at, in Unix
+   * milliseconds, where a dated check asked for one. Absent for
+   * the standing glossary. Source links are checked now either
+   * way, since the cache can't say what it held then.
+   */
+  at_ms: number | null;
+  /**
+   * Dependencies checked, direct ones first and each once, at
+   * most the server's bound of them.
+   */
+  dependencies: GlossaryDependencyView[];
+  /**
+   * Why it dangles or wasn't finished, in the dependency rows'
+   * vocabulary. Absent where it holds.
+   */
+  reason: string | null;
+  /**
+   * `grounded`, `dangling` or `unattempted`. A proven dangling
+   * dependency decides the verdict even where the bound left
+   * other work unchecked, because checking more couldn't close
+   * that one; only an otherwise-clean closure reads unattempted.
+   */
+  status: string;
+  /**
+   * Distinct dependencies the walk reached the name of and the
+   * bound left unchecked. Their own dependencies weren't read,
+   * so this is the known remainder rather than everything more
+   * checking would have found.
+   */
+  unattempted: number;
+}
+
+/**
+ * The body of `POST /api/v1/channels/{channel_id}/glossary/lookup`.
+ * `#2156 vibe-talk-wtf-glossary-lookup`.
+ */
+export interface GlossaryLookupRequest {
+  /**
+   * The containing line as rendered, bounded by the server.
+   */
+  context: string | null;
+  /**
+   * The message the selection stands in, when known.
+   */
+  message_id: string | null;
+  /**
+   * The words the reader selected (at most 200 characters, 8 words).
+   */
+  selected: string;
+}
+
+/**
+ * The answer of one WTF lookup.
+ */
+export interface GlossaryLookupResponse {
+  /**
+   * True when an existing entry answered with no model call.
+   */
+  cached: boolean;
+  /**
+   * The one-line definition, when found.
+   */
+  definition: string | null;
+  /**
+   * Whether the found definition's dependencies hold (`#3462`).
+   * The press checks a bounded closure over the glossary as it
+   * stands, the definition it just filed included, and spends no
+   * model call on a dependency: the selected term comes back as
+   * soon as it's sourced, with what its words lean on said beside
+   * it rather than a one-step result reading as understood.
+   * Absent where nothing was found.
+   */
+  grounding: GlossaryGroundingView | null;
+  /**
+   * Why nothing was found, when `state` is `not_found`.
+   */
+  reason: string | null;
+  /**
+   * True when this press persisted a new dynamic entry.
+   */
+  saved: boolean;
+  /**
+   * The best source link, when found.
+   */
+  source: GlossarySourceView | null;
+  /**
+   * `found`, `not_found`, `evidence` for a retrieval probe, or
+   * `unattempted` where the model budget ran out first. The last
+   * one isn't a miss: it says nothing about whether a definition
+   * stands (`#3462`; it used to travel as `not_found`).
+   */
+  state: string;
+  /**
+   * The chosen logical term (may be shorter than the selection).
+   */
+  term: string;
+}
+
+/**
+ * One dated meaning of a term (`#3456 dated-glossary-definitions`).
+ */
+export interface GlossaryMeaningView {
+  /**
+   * One-line definition.
+   */
+  definition: string;
+  /**
+   * Terms this meaning's own text depends on.
+   */
+  dependencies: string[];
+  /**
+   * The date an answer named, `YYYY-MM-DD`, where the interval
+   * starts there. Shown as written.
+   */
+  from_date: string | null;
+  /**
+   * Where the interval starts, in Unix milliseconds. Absent for a
+   * reviewed entry, which stands at every date.
+   */
+  from_ms: number | null;
+  /**
+   * `reviewed` or `dynamic`.
+   */
+  origin: string;
+  /**
+   * The definition site, when one can still be named.
+   */
+  source: GlossarySourceView | null;
+  /**
+   * Whether `from_ms` is a definition date rather than the instant
+   * recording started.
+   */
+  start_known: boolean;
+  /**
+   * The next meaning's named date, where its interval starts there.
+   */
+  until_date: string | null;
+  /**
+   * Where the next meaning takes over, where one does.
+   */
+  until_ms: number | null;
+  /**
+   * Observed uses inside this interval. Endpoints per Daily run,
+   * so this counts observations, never every message.
+   */
+  uses: number;
+}
+
+/**
+ * A proposed redefinition nobody has decided.
+ */
+export interface GlossaryProposalView {
+  /**
+   * The proposed meaning, where a signal carried one.
+   */
+  definition: string | null;
+  /**
+   * Whether a person has to decide it.
+   */
+  requires_person: boolean;
+  /**
+   * Why it was proposed, strongest first.
+   */
+  signals: string[];
+  /**
+   * The site it rests on.
+   */
+  source: GlossarySourceView | null;
+}
+
+/**
+ * The source link of one glossary entry, for the popover.
+ */
+export interface GlossarySourceView {
+  /**
+   * In-app href, document key or `https` address, as `kind` says.
+   */
+  href: string;
+  /**
+   * `message`, `document`, or `link` for an outside definition site.
+   */
+  kind: string;
+  /**
+   * Human label, e.g. `message, Tue 09:51`.
+   */
+  label: string;
+}
+
+/**
+ * One known glossary term as served to the page.
+ */
+export interface GlossaryTermView {
+  /**
+   * Only the exact case links in message text.
+   */
+  case_sensitive: boolean;
+  /**
+   * The standing one-line definition.
+   */
+  definition: string;
+  /**
+   * The first use this server observed in this channel.
+   */
+  first_seen: GlossaryUseView | null;
+  /**
+   * Whether the standing meaning's dependencies hold (`#3462`).
+   * A term whose source moved, or whose definition leans on a
+   * term nobody defined, still serves — the reader may want its
+   * history, or to delete it — but it doesn't serve as known:
+   * this is what the link in a message, the popover and the
+   * glossary panel read before saying anything about it. An
+   * earlier meaning's verdict isn't in here, because which
+   * meaning of a dependency stood changes inside an interval;
+   * the grounding route answers for one instant.
+   */
+  grounding: GlossaryGroundingView;
+  /**
+   * The latest use this server observed in this channel.
+   */
+  latest_seen: GlossaryUseView | null;
+  /**
+   * Every dated meaning, oldest first, the standing one last. A
+   * reviewed term carries exactly one, undated, because reviewed
+   * wins at every date.
+   */
+  meanings: GlossaryMeaningView[];
+  /**
+   * `reviewed` (committed or per-channel file) or `dynamic` (WTF-learned).
+   */
+  origin: string;
+  /**
+   * Proposed redefinitions awaiting a decision. A proposal is
+   * never a meaning, so it stands beside them rather than in them.
+   */
+  proposals: GlossaryProposalView[];
+  /**
+   * The standing meaning's source, when it has one.
+   */
+  source: GlossarySourceView | null;
+  /**
+   * The term as displayed.
+   */
+  term: string;
+}
+
+/**
+ * The answer of `GET /api/v1/glossary/terms`: every term the page links.
+ */
+export interface GlossaryTermsResponse {
+  /**
+   * Known terms, reviewed first, then dynamic, each once by identity.
+   */
+  terms: GlossaryTermView[];
+}
+
+/**
+ * One observed use of a term, as the page shows it.
+ */
+export interface GlossaryUseView {
+  /**
+   * When the message was written, in Unix milliseconds.
+   */
+  at_ms: number;
+  /**
+   * The message, linked in-app.
+   */
+  source: GlossarySourceView;
+}
+
+/**
  * What a message's first line says about it, lifted out for the row's header. `#242
  * rich-headers`.
  *
@@ -5105,6 +5445,10 @@ export interface Contract {
   DocumentFetchError: DocumentFetchError;
   RenderedBodiesRequest: RenderedBodiesRequest;
   RenderedBodiesResponse: RenderedBodiesResponse;
+  GlossaryLookupRequest: GlossaryLookupRequest;
+  GlossaryLookupResponse: GlossaryLookupResponse;
+  GlossaryTermsResponse: GlossaryTermsResponse;
+  GlossaryGroundingResponse: GlossaryGroundingResponse;
 }
 
 /** A contract type a peer may extend with new `type` tags. */

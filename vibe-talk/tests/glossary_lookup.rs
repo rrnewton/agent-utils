@@ -1767,3 +1767,320 @@ async fn dated_meanings_and_reviewed_proposals_reach_the_page() {
         "the learned gate linked beside the reviewed one: {body}"
     );
 }
+
+/// A learned row whose source still links, by shape: an `https` site the
+/// server never fetches (`#3455`). `learned_row`'s message isn't in the
+/// cache, which is exactly what a moved source is.
+fn sourced_row(
+    term: &str,
+    definition: &str,
+    channel: Option<&str>,
+) -> vibe_talk::glossary_dynamic::DynamicEntry {
+    let mut row = learned_row(term, definition, channel);
+    row.source = Some(vibe_talk::glossary_dynamic::GlossarySource::Link {
+        href: format!("https://example.test/{}", term.replace(' ', "-")),
+        label: format!("{term} site"),
+    });
+    row
+}
+
+/// `#3462 wtf-grounding-page`, through the real router: a press, the
+/// term list and the dated check all read one bounded closure, and the
+/// date changes the answer where a dependency wasn't defined yet.
+///
+/// The term list is the half the `#3452` review named. A row whose
+/// source moved used to serve here unchecked while the metric called
+/// it ungrounded and the warm-up refused it, so the page linked it
+/// plain; now it serves with its verdict beside it.
+#[tokio::test]
+async fn grounding_reaches_the_press_the_term_list_and_the_dated_check() {
+    use vibe_talk::glossary_dynamic::glossary_path;
+    use vibe_talk::glossary_history::{append_definition, instant_ms};
+    let backend = backend_with(vec![message(1, "alpha lane and moonbase both ran")]);
+    let dir = testing::TempDir::new("glossary-grounding");
+    let reviewed = dir.path().join("glossary.md");
+    std::fs::write(
+        &reviewed,
+        "# Synthetic glossary\n\n- **gate**: the validation run a change passes\n",
+    )
+    .expect("reviewed glossary");
+    let text = format!(
+        "{}\n[storage]\npath = \"{}\"\n[summaries]\ncatchup_warmup_files = [\"{}\"]\n",
+        testing::config_toml(),
+        dir.path().join("store.db").display(),
+        reviewed.display()
+    );
+    let (mut state, _discord, _store, summarizer) = testing::state_with_summarizer(&text);
+    state.replace_chat(backend);
+    let clock = testing::ManualClock::at(base_ms() + 3_600_000);
+    let mut state = testing::with_message_cache(state, dir.path(), clock).await;
+    state.catchup_summarizer = Some(summarizer);
+    state.catchup_model = Some(Arc::from("fake-model"));
+    fill(&state).await;
+
+    let path = glossary_path(dir.path());
+    let file = |row: &vibe_talk::glossary_dynamic::DynamicEntry, site: &str| {
+        append_definition(&path, row, instant_ms(site), None).expect("dated definition")
+    };
+    // One dependency of each standing kind, plus a legacy term the page
+    // links and the resolver's exact-channel snapshot doesn't hold.
+    let mut alpha = sourced_row(
+        "alpha lane",
+        "the crew that runs the beta sweep through the gate from the harbor",
+        Some(WRITE_CHANNEL),
+    );
+    alpha.dependencies = vec!["wave three".to_owned()];
+    alpha.created = "2026-03-20T00:00:00Z".to_owned();
+    file(&alpha, "2026-03-18T12:00:00Z");
+    let mut beta = sourced_row(
+        "beta sweep",
+        "the nightly cleanup of old files",
+        Some(WRITE_CHANNEL),
+    );
+    beta.created = "2026-03-01T00:00:00Z".to_owned();
+    file(&beta, "2026-03-01T12:00:00Z");
+    let mut harbor = sourced_row("harbor", "the queue a lane waits in", None);
+    harbor.created = "2026-03-01T00:00:00Z".to_owned();
+    file(&harbor, "2026-03-01T12:00:00Z");
+    // The moved source, and a term redefined after its dependency
+    // arrived: dangling in January, grounded in February, and a
+    // different meaning altogether by March.
+    let mut splice = learned_row("splice", "the assembly output", Some(WRITE_CHANNEL));
+    splice.created = "2026-03-01T00:00:00Z".to_owned();
+    file(&splice, "2026-03-01T12:00:00Z");
+    let mut moonbase = sourced_row(
+        "moonbase",
+        "the nightly sweep the zephyr cache feeds",
+        Some(WRITE_CHANNEL),
+    );
+    moonbase.dependencies = vec!["zephyr cache".to_owned()];
+    moonbase.created = "2026-01-12T00:00:00Z".to_owned();
+    let first = file(&moonbase, "2026-01-10T12:00:00Z");
+    let mut zephyr = sourced_row(
+        "zephyr cache",
+        "a cache for runner results",
+        Some(WRITE_CHANNEL),
+    );
+    zephyr.created = "2026-02-02T00:00:00Z".to_owned();
+    file(&zephyr, "2026-02-01T12:00:00Z");
+    let mut crew = sourced_row(
+        "moonbase",
+        "the crew that runs the nightly sweep",
+        Some(WRITE_CHANNEL),
+    );
+    crew.created = "2026-03-20T00:00:00Z".to_owned();
+    crew.defined_on = Some("2026-03-15".to_owned());
+    append_definition(
+        &path,
+        &crew,
+        instant_ms("2026-03-18T12:00:00Z"),
+        Some(first.id),
+    )
+    .expect("redefinition");
+
+    let app = vibe_talk::http::router(state);
+    let (status, body) = post(
+        &app,
+        &lookup_path(),
+        Some(WRITE_TOKEN),
+        &json!({"selected": "alpha lane", "context": "the alpha lane ran cleanly"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], json!("found"), "{body}");
+    assert_eq!(body["cached"], json!(true), "no model call: {body}");
+    let grounding = &body["grounding"];
+    assert_eq!(grounding["status"], json!("dangling"), "{body}");
+    assert_eq!(grounding["reason"], json!("missing_dependency"), "{body}");
+    assert_eq!(grounding["unattempted"], json!(0), "{body}");
+    let deps = grounding["dependencies"].as_array().expect("dependencies");
+    let named = |term: &str| {
+        deps.iter()
+            .find(|one| one["term"] == json!(term))
+            .unwrap_or_else(|| panic!("no {term} in {body}"))
+            .clone()
+    };
+    assert_eq!(named("beta sweep")["status"], json!("grounded"));
+    assert_eq!(named("beta sweep")["origin"], json!("dynamic"));
+    assert_eq!(
+        named("beta sweep")["definition"],
+        json!("the nightly cleanup of old files"),
+        "the row opens in place: {body}"
+    );
+    assert_eq!(named("beta sweep")["source"]["kind"], json!("link"));
+    assert_eq!(named("gate")["origin"], json!("reviewed"));
+    assert_eq!(named("gate")["status"], json!("grounded"));
+    assert_eq!(
+        named("harbor")["status"],
+        json!("grounded"),
+        "a legacy term the page links isn't missing here: {body}"
+    );
+    // The term nobody defined isn't in the term list, which is why the
+    // server has to be the one to name it.
+    assert_eq!(named("wave three")["status"], json!("dangling"));
+    assert_eq!(named("wave three")["reason"], json!("no_definition"));
+    assert_eq!(named("wave three")["origin"], Value::Null);
+
+    let (status, body) = get(
+        &app,
+        &format!("/api/v1/glossary/terms?channel={WRITE_CHANNEL}"),
+        READ_TOKEN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let terms = body["terms"].as_array().expect("terms");
+    let term = |name: &str| {
+        terms
+            .iter()
+            .find(|one| one["term"] == json!(name))
+            .unwrap_or_else(|| panic!("no {name} in {body}"))
+            .clone()
+    };
+    assert_eq!(term("alpha lane")["grounding"]["status"], json!("dangling"));
+    assert_eq!(
+        term("splice")["grounding"]["status"],
+        json!("dangling"),
+        "a moved source doesn't serve as known: {body}"
+    );
+    assert_eq!(
+        term("splice")["grounding"]["reason"],
+        json!("inaccessible_source")
+    );
+    assert!(
+        term("splice")["source"].is_object(),
+        "the address stays, since the message may open upstream: {body}"
+    );
+    assert_eq!(term("gate")["grounding"]["status"], json!("grounded"));
+    assert_eq!(
+        term("moonbase")["grounding"]["status"],
+        json!("grounded"),
+        "the standing meaning leans on nothing: {body}"
+    );
+    assert!(
+        terms.iter().all(|one| one["term"] != json!("wave three")),
+        "{body}"
+    );
+
+    // The dated check. Read scope, because a tap spends nothing.
+    let check = |term: &str, at: &str| {
+        let app = app.clone();
+        let uri = format!(
+            "/api/v1/channels/{WRITE_CHANNEL}/glossary/grounding?term={}&at_ms={}",
+            term.replace(' ', "%20"),
+            instant_ms(at).unwrap()
+        );
+        async move { get(&app, &uri, READ_TOKEN).await }
+    };
+    let (status, january) = check("moonbase", "2026-01-20T12:00:00Z").await;
+    assert_eq!(status, StatusCode::OK, "{january}");
+    assert_eq!(
+        january["grounding"]["status"],
+        json!("dangling"),
+        "the zephyr cache wasn't defined yet: {january}"
+    );
+    assert_eq!(
+        january["grounding"]["dependencies"][0]["reason"],
+        json!("no_definition")
+    );
+    assert_eq!(
+        january["grounding"]["at_ms"],
+        json!(instant_ms("2026-01-20T12:00:00Z").unwrap())
+    );
+    let (_, february) = check("moonbase", "2026-02-15T12:00:00Z").await;
+    assert_eq!(
+        february["grounding"]["status"],
+        json!("grounded"),
+        "the same meaning, once its dependency arrived: {february}"
+    );
+    assert_eq!(
+        february["grounding"]["dependencies"][0]["term"],
+        json!("zephyr cache")
+    );
+    // A message older than the term gets the earliest meaning in the
+    // popover, so the check runs where that meaning began and says so.
+    let (_, before) = check("moonbase", "2026-01-01T12:00:00Z").await;
+    assert_eq!(
+        before["grounding"]["at_ms"],
+        json!(instant_ms("2026-01-10T12:00:00Z").unwrap()),
+        "{before}"
+    );
+    assert_eq!(before["grounding"]["status"], json!("dangling"));
+    // No such term is a 404, not a dangling definition, and no term at
+    // all is the caller's mistake.
+    let (status, _) = check("wave three", "2026-02-15T12:00:00Z").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = get(
+        &app,
+        &format!("/api/v1/channels/{WRITE_CHANNEL}/glossary/grounding"),
+        READ_TOKEN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// `#3462`: a closure wider than the bound comes back unattempted with
+/// the remainder counted, never grounded on the part that was checked.
+#[tokio::test]
+async fn a_closure_past_the_bound_reads_unattempted_through_the_router() {
+    let backend = backend_with(vec![message(1, "the alpha lane ran")]);
+    let (state, _summarizer, dir) = cached_state(backend, true).await;
+    fill(&state).await;
+    let names: Vec<String> = (1..=14).map(|at| format!("sweep{at:02}")).collect();
+    for name in &names {
+        file_row(
+            dir.path(),
+            &sourced_row(name, "a nightly cleanup of old files", Some(WRITE_CHANNEL)),
+        );
+    }
+    let mut alpha = sourced_row(
+        "alpha lane",
+        "the crew that runs every sweep",
+        Some(WRITE_CHANNEL),
+    );
+    alpha.dependencies = names;
+    file_row(dir.path(), &alpha);
+
+    let app = vibe_talk::http::router(state);
+    let (status, body) = post(
+        &app,
+        &lookup_path(),
+        Some(WRITE_TOKEN),
+        &json!({"selected": "alpha lane"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let grounding = &body["grounding"];
+    assert_eq!(grounding["status"], json!("unattempted"), "{body}");
+    assert_eq!(grounding["reason"], json!("closure_bound"), "{body}");
+    assert_eq!(
+        grounding["dependencies"].as_array().map(Vec::len),
+        Some(vibe_talk::glossary_grounding::MAX_CHECKED_DEPENDENCIES),
+        "{body}"
+    );
+    assert_eq!(grounding["unattempted"], json!(2), "{body}");
+    assert!(
+        grounding["dependencies"]
+            .as_array()
+            .expect("dependencies")
+            .iter()
+            .all(|one| one["status"] == json!("grounded")),
+        "what was checked holds; the verdict is about the rest: {body}"
+    );
+    // The term list says the same thing, so the link and the popover
+    // can't disagree about a term nobody finished checking.
+    let (_, body) = get(
+        &app,
+        &format!("/api/v1/glossary/terms?channel={WRITE_CHANNEL}"),
+        READ_TOKEN,
+    )
+    .await;
+    let alpha = body["terms"]
+        .as_array()
+        .expect("terms")
+        .iter()
+        .find(|one| one["term"] == json!("alpha lane"))
+        .expect("alpha lane")
+        .clone();
+    assert_eq!(alpha["grounding"]["status"], json!("unattempted"), "{body}");
+    assert_eq!(alpha["grounding"]["unattempted"], json!(2));
+}

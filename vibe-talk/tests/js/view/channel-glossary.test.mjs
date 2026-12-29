@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { moduleForTests } from "../../../web/build.mjs";
 
-const { glossaryDateLabel, glossaryMatchAt, glossaryMeaningAt, glossaryMeaningNote } =
+const { glossaryDateLabel, glossaryDependencyNote, glossaryGroundingBadge, glossaryGroundingNote, glossaryGroundingOf, glossaryMatchAt, glossaryMeaningAt, glossaryMeaningNote } =
   await moduleForTests("src/view/channel/glossarypanel.ts");
 
 test("`vibe-talk-glossary-case-sensitive`: Discuss links capitalized only, other terms unchanged", () => {
@@ -67,4 +67,39 @@ test("`#3456`: reviewed wins at every date and recording never reads as a defini
   assert.equal(glossaryDateLabel(at("2026-03-15T00:00:00Z"), "2026-03-15"), "Mar 15, 2026");
   // An older server's term has no meanings; the popover keeps its definition.
   assert.equal(glossaryMeaningAt({ term: "x", definition: "y", source: null, origin: "dynamic" }, at("2026-01-01T12:00:00Z")), null);
+});
+
+test("`#3462`: only a verdict this page knows is a verdict, and unfinished never reads as holding", () => {
+  // An older server sends nothing, a newer one could send a status this page predates, and
+  // neither may be guessed at: both are "wasn't checked".
+  for (const held of [undefined, null, "grounded", {}, { status: "probably" }, { status: 3 }]) {
+    assert.equal(glossaryGroundingOf(held), null, JSON.stringify(held));
+  }
+  const cut = glossaryGroundingOf({ status: "unattempted", reason: "closure_bound", unattempted: 2.7,
+    at_ms: "soon", dependencies: [
+      { term: "gate", status: "unattempted", reason: "closure_bound", origin: "reviewed",
+        definition: "the gate", source: null, depth: 2 },
+      { term: "", status: "grounded" },
+      { term: "x", status: "maybe" },
+      null,
+    ] });
+  assert.equal(cut.unattempted, 2);
+  assert.equal(cut.at_ms, null);
+  assert.deepStrictEqual(cut.dependencies.map((one) => one.term), ["gate"],
+    "a row the page can't read isn't drawn as one it can");
+  assert.match(glossaryGroundingNote(cut), /^Not fully checked —/);
+  assert.equal(glossaryGroundingBadge(cut), "Not fully checked");
+  assert.equal(glossaryDependencyNote(cut.dependencies[0]), "its own dependencies weren't checked");
+
+  for (const [reason, words] of [["inaccessible_source", /can't still link/], ["cycle", /circle/],
+    ["missing_dependency", /doesn't hold/], [null, /doesn't hold/]]) {
+    const dangling = glossaryGroundingOf({ status: "dangling", reason, dependencies: [], unattempted: 0 });
+    assert.match(glossaryGroundingNote(dangling), /^Not grounded —/);
+    assert.match(glossaryGroundingNote(dangling), words);
+    assert.equal(glossaryGroundingBadge(dangling), "Not grounded");
+  }
+  const plain = glossaryGroundingOf({ status: "grounded", dependencies: [], unattempted: 0 });
+  assert.match(glossaryGroundingNote(plain), /names no glossary terms/);
+  assert.equal(glossaryGroundingBadge(plain), "");
+  assert.equal(glossaryGroundingBadge(null), "");
 });

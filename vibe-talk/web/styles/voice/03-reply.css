@@ -472,6 +472,15 @@
   cursor: pointer;
 }
 
+/* `#3462 wtf-grounding-page`. A term whose standing definition doesn't hold keeps its link —
+   the reader may want its history, or to delete it — under a warning underline rather than the
+   accent one, so the list doesn't present it as settled before anyone taps it. The words in the
+   popover carry the verdict too, since colour alone isn't a sentence. */
+.glossary-term-ungrounded {
+  text-decoration: underline dotted var(--warn);
+  text-decoration-thickness: 2px;
+}
+
 /* `#2156 vibe-talk-wtf-glossary-lookup`. The glossary popover: term, definition and source,
    floating under the selection or the tapped term like the quick reply. */
 .glossary-popover {
@@ -522,6 +531,112 @@
 .glossary-popover-source {
   margin: 0.4rem 0 0;
   font-size: 0.85rem;
+}
+
+/* `#3462 wtf-grounding-page`: the verdict under the definition, then the terms it leans on.
+   The list scrolls inside the popover where a closure runs long, so the definition and its
+   verdict stay where the reader opened them on a phone. */
+.glossary-popover-grounding {
+  margin: 0.55rem 0 0;
+  padding: 0.5rem 0 0;
+  border-top: 1px solid color-mix(in srgb, var(--edge) 70%, transparent);
+}
+
+.glossary-popover-grounding[hidden] { display: none; }
+
+.glossary-popover-grounding-state {
+  margin: 0;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.glossary-popover-grounding[data-grounding="dangling"] .glossary-popover-grounding-state { color: var(--warn); }
+.glossary-popover-grounding[data-grounding="grounded"] .glossary-popover-grounding-state { color: var(--ok); }
+.glossary-popover-grounding[data-grounding="unattempted"] .glossary-popover-grounding-state,
+.glossary-popover-grounding[data-grounding="unchecked"] .glossary-popover-grounding-state,
+.glossary-popover-grounding[data-grounding="loading"] .glossary-popover-grounding-state { color: var(--muted); }
+
+.glossary-popover-dependencies {
+  margin: 0.4rem 0 0;
+  padding: 0;
+  list-style: none;
+  max-height: 14rem;
+  overflow-y: auto;
+}
+
+.glossary-popover-dependencies:empty { display: none; }
+
+.glossary-dependency { margin: 0 0 0.3rem; }
+
+.glossary-dependency-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem;
+  font-size: 0.82rem;
+}
+
+.glossary-dependency-chip {
+  display: inline-block;
+  padding: 0 6px;
+  border: 1px solid var(--edge);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.glossary-dependency-chip[data-status="grounded"] {
+  border-color: color-mix(in srgb, var(--ok) 65%, transparent);
+  color: var(--ok);
+}
+
+.glossary-dependency-chip[data-status="dangling"] {
+  border-color: color-mix(in srgb, var(--warn) 75%, transparent);
+  color: var(--warn);
+}
+
+.glossary-dependency-open {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.glossary-dependency-term { font-weight: 600; overflow-wrap: anywhere; }
+.glossary-dependency-note { color: var(--muted); }
+
+.glossary-dependency-detail {
+  margin: 0.2rem 0 0.35rem 0.6rem;
+  padding: 0.35rem 0.5rem;
+  border-left: 2px solid color-mix(in srgb, var(--edge) 80%, transparent);
+  font-size: 0.82rem;
+}
+
+.glossary-dependency-detail[hidden] { display: none; }
+.glossary-dependency-definition { margin: 0; overflow-wrap: anywhere; }
+.glossary-dependency-source { margin: 0.25rem 0 0; color: var(--muted); }
+
+.glossary-popover-grounding-more {
+  margin: 0.35rem 0 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.glossary-popover-grounding-more[hidden] { display: none; }
+
+.glossary-dependency-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 /* `#2233 vibe-talk-glossary-popup`, `#3228`: Hide and Glossary are matching

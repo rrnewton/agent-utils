@@ -2677,9 +2677,22 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       const wanted = String(body && body.selected || "").toLowerCase();
       const known = this.glossaryTerms.find((entry) => wanted.includes(String(entry.term).toLowerCase()));
       return known
-        ? { state: "found", term: known.term, definition: known.definition, source: known.source, cached: true, reason: null, saved: false }
+        ? { state: "found", term: known.term, definition: known.definition, source: known.source, cached: true, reason: null, saved: false,
+          grounding: known.grounding ?? null }
         : { state: "not_found", term: String(body && body.selected || ""), definition: null, source: null, cached: false,
-          reason: "Searched recent messages and fetched documents.", saved: false };
+          reason: "Searched recent messages and fetched documents.", saved: false, grounding: null };
+    },
+    /** `#3462`. Every dated grounding check, as `{term, atMs}`, in order. */
+    glossaryGroundingReads: [],
+    /** `#3462`. A promise a grounding check waits on before it answers, or null. */
+    glossaryGroundingHold: null,
+    /**
+     * `#3462`. The dated check's answer: the term's own verdict by default, so a test that wants
+     * the date to change it replaces this. Null answers 404, as a term the server doesn't hold does.
+     */
+    glossaryGrounding(term, atMs) {
+      const known = this.glossaryTerms.find((entry) => String(entry.term).toLowerCase() === String(term).toLowerCase());
+      return known?.grounding ? { term: known.term, grounding: { ...known.grounding, at_ms: atMs } } : null;
     },
     /** The scope the server reports for the saved token; `undefined` plays a malformed answer. */
     tokenScope: "write",
@@ -5481,6 +5494,16 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         const body = JSON.parse(options.body);
         page.glossaryLookups.push(body);
         return json(200, page.glossaryLookup(body));
+      }
+      if (/^\/api\/v1\/channels\/[^/]+\/glossary\/grounding\?/.test(String(path))) {
+        const query = new URL(String(path), "https://fixture.invalid").searchParams;
+        const term = query.get("term") || "";
+        const atMs = query.get("at_ms") === null ? null : Number(query.get("at_ms"));
+        page.glossaryGroundingReads.push({ term, atMs });
+        if (page.glossaryGroundingHold) await page.glossaryGroundingHold;
+        const answer = page.glossaryGrounding(term, atMs);
+        return answer ? json(200, answer)
+          : json(404, { error: "glossary_term_not_found", detail: "no such term" });
       }
       if (/\/glossary\/candidate$/.test(String(path))) {
         const body = options && options.body ? JSON.parse(options.body) : {};

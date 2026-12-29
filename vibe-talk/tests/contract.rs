@@ -34,6 +34,11 @@ use vibe_talk::contract::{
     VoicePostPrefix, VoicePromptSettings, VoiceSend, VoiceSettings,
 };
 use vibe_talk::contract::{ChannelHistoryState, HistoryModeChoice, HistoryModeRequest};
+use vibe_talk::contract::{
+    GlossaryDependencyView, GlossaryGroundingResponse, GlossaryGroundingView,
+    GlossaryLookupRequest, GlossaryLookupResponse, GlossaryMeaningView, GlossaryProposalView,
+    GlossarySourceView, GlossaryTermView, GlossaryTermsResponse, GlossaryUseView,
+};
 use vibe_talk::contract::{PromptDelivery, PromptTransport, SessionPrompt};
 use vibe_talk::contract::{PutComposerDraftRequest, PutComposerDraftResponse};
 use vibe_talk::conversation::{VoiceDescription, VoiceSession};
@@ -642,6 +647,50 @@ fn sent_record(outcome: SendOutcome, how: SendHow) -> SentRecord {
 
 fn to<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).expect("a sample serializes")
+}
+
+/// `#3462`: one verdict carrying a dependency of each kind, so the
+/// generated validators meet every shape the popover reads.
+fn glossary_grounding() -> GlossaryGroundingView {
+    GlossaryGroundingView {
+        status: "dangling".into(),
+        reason: Some("missing_dependency".into()),
+        dependencies: vec![
+            GlossaryDependencyView {
+                term: "beta sweep".into(),
+                status: "grounded".into(),
+                reason: None,
+                origin: Some("dynamic".into()),
+                definition: Some("the nightly cleanup of old files".into()),
+                source: Some(GlossarySourceView {
+                    kind: "message".into(),
+                    href: "?c=100&v=main&m=discord:100:300".into(),
+                    label: "message, Tue 09:51".into(),
+                }),
+                depth: 1,
+            },
+            GlossaryDependencyView {
+                term: "wave three".into(),
+                status: "dangling".into(),
+                reason: Some("no_definition".into()),
+                origin: None,
+                definition: None,
+                source: None,
+                depth: 1,
+            },
+            GlossaryDependencyView {
+                term: "gate".into(),
+                status: "unattempted".into(),
+                reason: Some("closure_bound".into()),
+                origin: Some("reviewed".into()),
+                definition: Some("the validation gate a change passes".into()),
+                source: None,
+                depth: 2,
+            },
+        ],
+        unattempted: 2,
+        at_ms: None,
+    }
 }
 
 fn samples() -> Value {
@@ -2273,6 +2322,126 @@ fn samples() -> Value {
                     input_chars: 40,
                     output_chars: 10,
                     unknown_term_count: 0,
+                },
+            }),
+        ],
+        // `#3462 wtf-grounding-page`: the glossary's bodies, roots at last.
+        "GlossaryLookupRequest": [
+            to(&GlossaryLookupRequest {
+                selected: "alpha lane".into(),
+                message_id: Some("300".into()),
+                context: Some("the alpha lane ran cleanly".into()),
+            }),
+            to(&GlossaryLookupRequest { selected: "alpha lane".into(), ..GlossaryLookupRequest::default() }),
+        ],
+        "GlossaryLookupResponse": [
+            to(&GlossaryLookupResponse {
+                state: "found".into(),
+                term: "alpha lane".into(),
+                definition: Some("the crew that runs the beta sweep".into()),
+                source: Some(GlossarySourceView {
+                    kind: "document".into(),
+                    href: "paste:synthetic-runbook".into(),
+                    label: "document: Synthetic runbook".into(),
+                }),
+                cached: false,
+                saved: true,
+                reason: None,
+                grounding: Some(glossary_grounding()),
+            }),
+            to(&GlossaryLookupResponse {
+                state: "not_found".into(),
+                term: "wave three".into(),
+                definition: None,
+                source: None,
+                cached: false,
+                saved: false,
+                reason: Some("Searched recent messages.".into()),
+                grounding: None,
+            }),
+            // A budget that ran out isn't a miss.
+            to(&GlossaryLookupResponse {
+                state: "unattempted".into(),
+                term: "wave three".into(),
+                definition: None,
+                source: None,
+                cached: false,
+                saved: false,
+                reason: Some("the resolution's model budget ran out before this term".into()),
+                grounding: None,
+            }),
+        ],
+        "GlossaryTermsResponse": [
+            to(&GlossaryTermsResponse {
+                terms: vec![GlossaryTermView {
+                    term: "alpha lane".into(),
+                    definition: "the crew that runs the beta sweep".into(),
+                    source: Some(GlossarySourceView {
+                        kind: "link".into(),
+                        href: "https://example.test/alpha#L12".into(),
+                        label: "alpha.rs".into(),
+                    }),
+                    origin: "dynamic".into(),
+                    case_sensitive: false,
+                    meanings: vec![
+                        GlossaryMeaningView {
+                            definition: "the nightly crew".into(),
+                            source: None,
+                            origin: "dynamic".into(),
+                            from_ms: Some(1_767_744_000_000),
+                            from_date: None,
+                            start_known: false,
+                            until_ms: Some(1_773_532_800_000),
+                            until_date: Some("2026-03-15".into()),
+                            dependencies: Vec::new(),
+                            uses: 2,
+                        },
+                        GlossaryMeaningView {
+                            definition: "the crew that runs the beta sweep".into(),
+                            source: None,
+                            origin: "dynamic".into(),
+                            from_ms: Some(1_773_532_800_000),
+                            from_date: Some("2026-03-15".into()),
+                            start_known: true,
+                            until_ms: None,
+                            until_date: None,
+                            dependencies: vec!["wave three".into()],
+                            uses: 1,
+                        },
+                    ],
+                    proposals: vec![GlossaryProposalView {
+                        definition: None,
+                        source: None,
+                        signals: vec!["stale_press".into()],
+                        requires_person: false,
+                    }],
+                    first_seen: Some(GlossaryUseView {
+                        at_ms: 1_767_312_000_000,
+                        source: GlossarySourceView {
+                            kind: "message".into(),
+                            href: "?c=100&v=main&m=discord:100:300".into(),
+                            label: "message 300".into(),
+                        },
+                    }),
+                    latest_seen: None,
+                    grounding: glossary_grounding(),
+                }],
+            }),
+            to(&GlossaryTermsResponse { terms: Vec::new() }),
+        ],
+        "GlossaryGroundingResponse": [
+            to(&GlossaryGroundingResponse {
+                term: "alpha lane".into(),
+                grounding: GlossaryGroundingView { at_ms: Some(1_770_000_000_000), ..glossary_grounding() },
+            }),
+            to(&GlossaryGroundingResponse {
+                term: "gate".into(),
+                grounding: GlossaryGroundingView {
+                    status: "grounded".into(),
+                    reason: None,
+                    dependencies: Vec::new(),
+                    unattempted: 0,
+                    at_ms: None,
                 },
             }),
         ],

@@ -19,6 +19,10 @@
 // document's key (opened in Documents), or an `https` definition site a coding agent cited
 // (`#3455`, checked again here and opened in a new tab). Anything else is shown as plain words.
 //
+// `#3462 wtf-grounding-page`: a row says whether the standing meaning's dependencies hold, in the
+// server's verdict rather than one rebuilt here, because a term nobody defined isn't in this list
+// for the page to find. The popover carries the checked dependencies themselves.
+//
 // `#2234 vibe-talk-glossary-term-index` (not built here) adds label rows and a per-term mentions
 // index on these same rows: each row is one `GlossaryTerm`, keyed by its normalized term
 // (`data-term`). `#3456 dated-glossary-definitions` gives each row its dated meanings, its
@@ -55,6 +59,111 @@ export interface GlossaryProposal {
   requires_person: boolean;
 }
 
+/** One dependency the server checked (`#3462`). */
+export interface GlossaryDependency {
+  term: string;
+  status: string;
+  reason: string | null;
+  origin: string | null;
+  definition: string | null;
+  source: GlossarySource | null;
+  depth: number;
+}
+
+/** Whether a definition's dependencies hold, over a bounded closure (`#3462`). */
+export interface GlossaryGrounding {
+  status: string;
+  reason: string | null;
+  dependencies: GlossaryDependency[];
+  unattempted: number;
+  at_ms: number | null;
+}
+
+const GROUNDING_STATUSES = new Set(["grounded", "dangling", "unattempted"]);
+
+/**
+ * A grounding verdict the page may show, or null where the server sent none it can trust the shape
+ * of. An older server sends no field at all, which is "wasn't checked" and never "holds"; a
+ * status this page doesn't know gets the same answer, since guessing at a newer verdict's meaning
+ * is exactly how a dangling definition would read as understood.
+ */
+export function glossaryGroundingOf(value: unknown): GlossaryGrounding | null {
+  if (!value || typeof value !== "object") return null;
+  const held = value as Record<string, unknown>;
+  if (typeof held.status !== "string" || !GROUNDING_STATUSES.has(held.status)) return null;
+  const dependencies: GlossaryDependency[] = [];
+  for (const one of Array.isArray(held.dependencies) ? held.dependencies : []) {
+    if (!one || typeof one !== "object") continue;
+    const dep = one as Record<string, unknown>;
+    if (typeof dep.term !== "string" || !dep.term
+      || typeof dep.status !== "string" || !GROUNDING_STATUSES.has(dep.status)) continue;
+    dependencies.push({
+      term: dep.term,
+      status: dep.status,
+      reason: typeof dep.reason === "string" ? dep.reason : null,
+      origin: typeof dep.origin === "string" ? dep.origin : null,
+      definition: typeof dep.definition === "string" ? dep.definition : null,
+      source: dep.source && typeof dep.source === "object" ? dep.source as GlossarySource : null,
+      depth: typeof dep.depth === "number" && Number.isFinite(dep.depth) && dep.depth >= 1
+        ? Math.floor(dep.depth) : 1,
+    });
+  }
+  return {
+    status: held.status,
+    reason: typeof held.reason === "string" ? held.reason : null,
+    dependencies,
+    unattempted: typeof held.unattempted === "number" && Number.isFinite(held.unattempted)
+      ? Math.max(0, Math.floor(held.unattempted)) : 0,
+    at_ms: typeof held.at_ms === "number" && Number.isFinite(held.at_ms) ? held.at_ms : null,
+  };
+}
+
+/** Why a dependency doesn't hold, in words a reader can act on. */
+export function glossaryDependencyNote(dependency: GlossaryDependency): string {
+  if (dependency.status === "grounded") return "holds";
+  switch (dependency.reason) {
+    case "no_definition": return "no definition in this glossary";
+    case "inaccessible_source": return "the server can't still link its source";
+    case "cycle": return "part of a circle of definitions";
+    case "missing_dependency": return "a term it leans on doesn't hold";
+    case "closure_bound": return "its own dependencies weren't checked";
+    case "usage_only": return "used in messages, never defined there";
+    case "lookup_error": return "its lookup failed";
+    default: return dependency.status === "unattempted" ? "wasn't checked" : "doesn't hold";
+  }
+}
+
+/**
+ * The verdict's own sentence. It says "not grounded" outright rather than leaving the reader to
+ * read it off the rows, and an unfinished check never borrows the grounded wording.
+ */
+export function glossaryGroundingNote(grounding: GlossaryGrounding): string {
+  if (grounding.status === "grounded") {
+    return grounding.dependencies.length
+      ? "Grounded — the terms it leans on all hold."
+      : "Grounded — this definition names no glossary terms.";
+  }
+  if (grounding.status === "unattempted") {
+    return "Not fully checked — this request stopped at its dependency bound, so the rest is unattempted.";
+  }
+  switch (grounding.reason) {
+    case "inaccessible_source":
+      return "Not grounded — the server can't still link this definition's source.";
+    case "cycle":
+      return "Not grounded — these definitions lean on each other in a circle.";
+    case "no_definition":
+      return "Not grounded — no definition stands for this term.";
+    default:
+      return "Not grounded — a term this definition leans on doesn't hold.";
+  }
+}
+
+/** The short badge a verdict wears, or nothing where it holds. */
+export function glossaryGroundingBadge(grounding: GlossaryGrounding | null): string {
+  if (!grounding || grounding.status === "grounded") return "";
+  return grounding.status === "unattempted" ? "Not fully checked" : "Not grounded";
+}
+
 /** One known term as `GET /api/v1/glossary/terms` serves it. */
 export interface GlossaryTerm {
   term: string;
@@ -67,6 +176,8 @@ export interface GlossaryTerm {
   proposals?: GlossaryProposal[];
   first_seen?: { at_ms: number; source: GlossarySource } | null;
   latest_seen?: { at_ms: number; source: GlossarySource } | null;
+  /** Whether the standing meaning's dependencies hold (`#3462`); absent from an older server. */
+  grounding?: GlossaryGrounding | null;
 }
 
 const GLOSSARY_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -378,6 +489,17 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
       badge.setAttribute("data-origin", entry.origin);
       head.append(document.createTextNode(" "), badge);
     }
+    // `#3462`: the standing verdict beside the origin, so a row whose
+    // source moved or whose words lean on a term nobody defined isn't
+    // listed as though it were settled. A grounded row needs no badge;
+    // its line below says so where a reader looks for it.
+    const grounding = glossaryGroundingOf(entry.grounding);
+    const groundingBadge = glossaryGroundingBadge(grounding);
+    if (grounding && groundingBadge) {
+      const badge = element("span", "glossary-entry-badge glossary-entry-grounding-badge", groundingBadge);
+      badge.setAttribute("data-grounding", grounding.status);
+      head.append(document.createTextNode(" "), badge);
+    }
     if (deps.hiddenNorms?.().has(norm)) {
       const badge = element("span", "glossary-entry-badge", "Hidden");
       const button = element("button", "secondary glossary-entry-unhide", "Unhide");
@@ -390,6 +512,11 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
     row.append(element("p", "glossary-entry-definition", String(entry.definition ?? "")));
     const line = sourceLine(entry.source);
     if (line) row.append(line);
+    if (grounding) {
+      const checked = element("p", "glossary-entry-grounding", glossaryGroundingNote(grounding));
+      checked.setAttribute("data-grounding", grounding.status);
+      row.append(checked);
+    }
     // `#3456`: the dated history under the standing meaning. Text only, as
     // the definition is, because every word here is model output or a
     // label a message carried.

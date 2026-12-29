@@ -286,10 +286,10 @@ export type { NoiseActs, NoiseActsDependencies } from "./noiseacts.ts";
 export { createGlossaryView, GLOSSARY_HIDDEN_KEY } from "./glossary.ts";
 export type { GlossaryDependencies, GlossaryTerm, GlossaryView } from "./glossary.ts";
 export {
-  createGlossaryPanel, filterGlossaryTerms, glossaryDateLabel, glossaryLetter, glossaryMeaningAt, glossaryMeaningNote, glossaryOriginLabel, glossarySourceTarget, normalizeGlossaryTerm,
+  createGlossaryPanel, filterGlossaryTerms, glossaryDateLabel, glossaryDependencyNote, glossaryGroundingBadge, glossaryGroundingNote, glossaryGroundingOf, glossaryLetter, glossaryMeaningAt, glossaryMeaningNote, glossaryOriginLabel, glossarySourceTarget, normalizeGlossaryTerm,
   sortGlossaryTerms,
 } from "./glossarypanel.ts";
-export type { GlossaryPanel, GlossaryPanelDependencies, GlossarySourceTarget } from "./glossarypanel.ts";
+export type { GlossaryDependency, GlossaryGrounding, GlossaryPanel, GlossaryPanelDependencies, GlossarySourceTarget } from "./glossarypanel.ts";
 export { mountTextSelection } from "./textselection.ts";
 export type { KeptTextSelection, TextSelection, TextSelectionDependencies } from "./textselection.ts";
 export * from "./searchopen.ts";

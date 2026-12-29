@@ -75,6 +75,7 @@ pub mod glossary;
 pub mod glossary_calibration;
 pub mod glossary_detection;
 pub mod glossary_dynamic;
+pub mod glossary_grounding;
 pub mod glossary_history;
 pub mod glossary_lookup_log;
 pub mod glossary_query;

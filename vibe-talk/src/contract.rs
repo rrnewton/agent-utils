@@ -2463,6 +2463,67 @@ pub struct GlossaryProposalView {
     pub requires_person: bool,
 }
 
+/// One dependency the server checked for a definition
+/// (`#3462 wtf-grounding-page`).
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct GlossaryDependencyView {
+    /// The term the definition leans on, as written.
+    pub term: String,
+    /// `grounded`, `dangling` or `unattempted`. A checked term can
+    /// still read unattempted where the bound left its own
+    /// dependencies unchecked.
+    pub status: String,
+    /// Why it dangles or wasn't finished: `no_definition`, `cycle`,
+    /// `missing_dependency`, `inaccessible_source` or
+    /// `closure_bound`. Absent where it holds.
+    pub reason: Option<String>,
+    /// `reviewed` or `dynamic`, where a definition stands.
+    pub origin: Option<String>,
+    /// Its one-line definition, where one stands, so the row opens
+    /// in place without another request.
+    pub definition: Option<String>,
+    /// Its source, where the definition names one. The row's status
+    /// says whether the server could still link it; a message the
+    /// disposable cache dropped may still open upstream, so the
+    /// address isn't thrown away with the verdict.
+    pub source: Option<GlossarySourceView>,
+    /// One for a term the definition itself names, and so on.
+    pub depth: usize,
+}
+
+/// Whether a definition's dependencies hold, checked by the server
+/// over a bounded closure (`#3462 wtf-grounding-page`).
+///
+/// The page can't rebuild this: a term nobody defined isn't in the
+/// term list at all, and which meaning of a dependency stood depends
+/// on the instant being asked about. `grounded` means no registered
+/// or answer-named term is left in the closure, which still
+/// undercounts pidgin nobody has registered yet.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct GlossaryGroundingView {
+    /// `grounded`, `dangling` or `unattempted`. A proven dangling
+    /// dependency decides the verdict even where the bound left
+    /// other work unchecked, because checking more couldn't close
+    /// that one; only an otherwise-clean closure reads unattempted.
+    pub status: String,
+    /// Why it dangles or wasn't finished, in the dependency rows'
+    /// vocabulary. Absent where it holds.
+    pub reason: Option<String>,
+    /// Dependencies checked, direct ones first and each once, at
+    /// most the server's bound of them.
+    pub dependencies: Vec<GlossaryDependencyView>,
+    /// Distinct dependencies the walk reached the name of and the
+    /// bound left unchecked. Their own dependencies weren't read,
+    /// so this is the known remainder rather than everything more
+    /// checking would have found.
+    pub unattempted: usize,
+    /// The instant the meanings were selected at, in Unix
+    /// milliseconds, where a dated check asked for one. Absent for
+    /// the standing glossary. Source links are checked now either
+    /// way, since the cache can't say what it held then.
+    pub at_ms: Option<i64>,
+}
+
 /// One known glossary term as served to the page.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct GlossaryTermView {
@@ -2487,12 +2548,25 @@ pub struct GlossaryTermView {
     pub first_seen: Option<GlossaryUseView>,
     /// The latest use this server observed in this channel.
     pub latest_seen: Option<GlossaryUseView>,
+    /// Whether the standing meaning's dependencies hold (`#3462`).
+    /// A term whose source moved, or whose definition leans on a
+    /// term nobody defined, still serves — the reader may want its
+    /// history, or to delete it — but it doesn't serve as known:
+    /// this is what the link in a message, the popover and the
+    /// glossary panel read before saying anything about it. An
+    /// earlier meaning's verdict isn't in here, because which
+    /// meaning of a dependency stood changes inside an interval;
+    /// the grounding route answers for one instant.
+    pub grounding: GlossaryGroundingView,
 }
 
 /// The answer of one WTF lookup.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct GlossaryLookupResponse {
-    /// `found` or `not_found`.
+    /// `found`, `not_found`, `evidence` for a retrieval probe, or
+    /// `unattempted` where the model budget ran out first. The last
+    /// one isn't a miss: it says nothing about whether a definition
+    /// stands (`#3462`; it used to travel as `not_found`).
     pub state: String,
     /// The chosen logical term (may be shorter than the selection).
     pub term: String,
@@ -2506,6 +2580,25 @@ pub struct GlossaryLookupResponse {
     pub saved: bool,
     /// Why nothing was found, when `state` is `not_found`.
     pub reason: Option<String>,
+    /// Whether the found definition's dependencies hold (`#3462`).
+    /// The press checks a bounded closure over the glossary as it
+    /// stands, the definition it just filed included, and spends no
+    /// model call on a dependency: the selected term comes back as
+    /// soon as it's sourced, with what its words lean on said beside
+    /// it rather than a one-step result reading as understood.
+    /// Absent where nothing was found.
+    pub grounding: Option<GlossaryGroundingView>,
+}
+
+/// The answer of `GET /api/v1/channels/{channel_id}/glossary/grounding`:
+/// whether one term's dependencies held at one instant (`#3462`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct GlossaryGroundingResponse {
+    /// The term as displayed.
+    pub term: String,
+    /// The bounded closure, with the instant its meanings were
+    /// selected at.
+    pub grounding: GlossaryGroundingView,
 }
 
 /// The answer of `GET /api/v1/glossary/terms`: every term the page links.
@@ -3031,6 +3124,13 @@ fn roots(generator: &mut schemars::SchemaGenerator) -> Vec<schemars::Schema> {
         // `#3510 discord-short-links`. Appended, for the same reason.
         generator.subschema_for::<RenderedBodiesRequest>(),
         generator.subschema_for::<RenderedBodiesResponse>(),
+        // `#3462 wtf-grounding-page`. The glossary's bodies were never
+        // roots, so the schema said nothing about what the page reads
+        // here and a field could move without a reviewable diff.
+        generator.subschema_for::<GlossaryLookupRequest>(),
+        generator.subschema_for::<GlossaryLookupResponse>(),
+        generator.subschema_for::<GlossaryTermsResponse>(),
+        generator.subschema_for::<GlossaryGroundingResponse>(),
     ]
 }
 

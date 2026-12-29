@@ -344,6 +344,10 @@ export interface ElementById {
   "glossary-popover-close": HTMLButtonElement;
   "glossary-popover-define": HTMLButtonElement;
   "glossary-popover-delete": HTMLButtonElement;
+  "glossary-popover-dependencies": HTMLUListElement;
+  "glossary-popover-grounding": HTMLDivElement;
+  "glossary-popover-grounding-more": HTMLParagraphElement;
+  "glossary-popover-grounding-state": HTMLParagraphElement;
   "glossary-popover-hide": HTMLButtonElement;
   "glossary-popover-link": HTMLAnchorElement;
   "glossary-popover-open": HTMLButtonElement;

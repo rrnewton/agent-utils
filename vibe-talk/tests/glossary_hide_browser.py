@@ -4,7 +4,9 @@
 A defined term is tapped in the real page on a phone and a desk in both
 schemes. Hide and Glossary must be matching rectangles in the term's row,
 and the popup must end at its words: no footer row, and no blank actions
-or state line taking room under a short definition.
+or state line taking room under a short definition. Since `#3462` those
+words end with the server's grounding verdict, so the walk serves one
+and judges the blank room under it.
 """
 
 from __future__ import annotations
@@ -32,8 +34,10 @@ SIZES = (("phone-412-dark", 412, 915, "dark", True), ("phone-412-light", 412, 91
          ("desk-1280-dark", 1280, 800, "dark", False), ("desk-1280-light", 1280, 800, "light", False))
 
 
+GROUNDING: dict[str, object] = {"status": "grounded", "reason": None, "dependencies": [],
+             "unattempted": 0, "at_ms": None}
 TERMS = [{"term": "runner", "definition": "A build worker that takes queued jobs.",
-          "origin": "reviewed", "source": None}]
+          "origin": "reviewed", "source": None, "grounding": GROUNDING}]
 
 
 class GlossaryApi(FakeApi):
@@ -53,6 +57,9 @@ def serve(api: GlossaryApi) -> ThreadingHTTPServer:
             if unquote(urlsplit(self.path).path) == "/api/v1/glossary/terms":
                 self.json(200, {"terms": TERMS})
                 return
+            if unquote(urlsplit(self.path).path).endswith("/glossary/grounding"):
+                self.json(200, {"term": "runner", "grounding": GROUNDING})
+                return
             super().do_GET()
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -69,7 +76,9 @@ def glossary_walk(desk: Desk, api: GlossaryApi) -> None:
                   "the runner never linked")
     page.locator("#discord-log .glossary-term").first.click()
     desk.wait_for("() => !document.getElementById('glossary-popover').hidden"
-                  " && !document.getElementById('glossary-popover-hide').hidden",
+                  " && !document.getElementById('glossary-popover-hide').hidden"
+                  " && document.getElementById('glossary-popover-grounding')"
+                  ".getAttribute('data-grounding') === 'grounded'",
                   "the popup or its Hide never showed")
     found = page.evaluate("""() => {
       const box = (id) => { const r = document.getElementById(id).getBoundingClientRect();
@@ -81,12 +90,13 @@ def glossary_walk(desk: Desk, api: GlossaryApi) -> None:
       const actions = pop.querySelector('.glossary-popover-actions');
       return {pop: box('glossary-popover'), hide: box('glossary-popover-hide'),
               open: box('glossary-popover-open'), body: box('glossary-popover-body'),
-              term: box('glossary-popover-term'),
+              term: box('glossary-popover-term'), grounding: box('glossary-popover-grounding'),
               actions: getComputedStyle(actions).display,
               state: getComputedStyle(document.getElementById('glossary-popover-state')).display,
               words: pop.textContent};
     }""")
-    hide, opened, pop, body = found["hide"], found["open"], found["pop"], found["body"]
+    hide, opened, pop = found["hide"], found["open"], found["pop"]
+    body, grounding = found["body"], found["grounding"]
     desk.check(abs(hide["top"] - opened["top"]) <= 1 and hide["right"] <= opened["left"],
                f"Hide isn't beside Glossary in its row: {found}")
     desk.check(hide["height"] == opened["height"] and hide["radius"] == opened["radius"]
@@ -94,8 +104,8 @@ def glossary_walk(desk: Desk, api: GlossaryApi) -> None:
                f"Hide and Glossary aren't matching rectangles: {found}")
     desk.check(found["actions"] == "none" and found["state"] == "none",
                f"an empty footer still takes room: {found}")
-    desk.check(pop["bottom"] - body["bottom"] < 20,
-               f"blank space stands under the definition: {found}")
+    desk.check(grounding["top"] >= body["bottom"] and pop["bottom"] - grounding["bottom"] < 20,
+               f"blank space stands under the verdict: {found}")
     desk.check(pop["right"] <= desk.width + 1, f"the popup leaves the screen: {found}")
     desk.shot("1-glossary-hide")
     # Drawn isn't enough on its own: the press has to close the popup and
