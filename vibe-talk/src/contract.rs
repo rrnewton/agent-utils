@@ -1162,6 +1162,21 @@ pub struct TimelineResponse {
     /// holds current. Absent when no store is configured, and from an older server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels_revision: Option<i64>,
+    /// The stamp of everything that places or names a chat link, captured
+    /// after this request learned what it could and before it drew a body
+    /// (`#3510 discord-short-links`). On every read, newest page and delta
+    /// alike, as `labels_revision` is and for its reason: a delta carries
+    /// message changes rather than render changes, so a snapshot landing
+    /// or a thread key learned elsewhere would otherwise leave rows the
+    /// page already holds — saved ones, and rows older than any page a
+    /// read carries again — drawn under knowledge the server has moved
+    /// past. When the stamp differs from the one its rows were drawn
+    /// under, the page redraws the held rows a link could change through
+    /// `POST /api/v1/channels/{channel}/rendered-bodies`. Opaque: a page
+    /// compares it and never reads it. Absent from a transcript day, whose
+    /// rows join no channel store, and from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_stamp: Option<String>,
     /// What this server knows of the channel's threads as a whole. Absent when its cache
     /// cannot say, and from an older server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2138,6 +2153,54 @@ pub struct MessageLabelsResponse {
     pub revision: i64,
 }
 
+/// `POST /api/v1/channels/{channel_id}/rendered-bodies` (`#3510
+/// discord-short-links`): the held rows a page wants redrawn, by id alone.
+/// Ids and never words, as speech preparation asks, because only this
+/// server's own copy may say what a message says. At most 128 ids in one
+/// ask; a page holding more candidates asks in chunks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RenderedBodiesRequest {
+    /// The messages to redraw. A repeat is answered once.
+    pub message_ids: Vec<MessageId>,
+}
+
+/// One held row redrawn under what the server knows now (`#3510`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RenderedBody {
+    /// The message.
+    pub message_id: MessageId,
+    /// The words this server's copy holds, which are the words that were
+    /// drawn. The page lays the body over a row only when the row still
+    /// says exactly this, so an edit either side hasn't seen can't put
+    /// one message's HTML over another's text. UNTRUSTED, as `content`
+    /// is everywhere.
+    pub content: String,
+    /// The rendered body, empty when the page should draw plain
+    /// paragraphs, exactly as a timeline row carries it.
+    pub content_html: String,
+    /// The heading read from those words, or null. Always present, so a
+    /// redraw can take a heading away as well as give one.
+    pub heading: Option<crate::model::Heading>,
+}
+
+/// Held rows redrawn from this server's own copy alone (`#3510
+/// discord-short-links`), with no upstream call, as an `around` read and
+/// the pinned threads are answered. A row the copy doesn't hold is simply
+/// absent: the copy is never filled for this request, and the page keeps
+/// the row it has without saving its stale HTML as current.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RenderedBodiesResponse {
+    /// The channel.
+    pub channel_id: ChannelId,
+    /// The stamp these bodies were drawn under, captured before any of
+    /// them was drawn. A page takes the new stamp only when it agrees
+    /// with the one that sent it here, because knowledge that moved again
+    /// mid-catch-up means some rows may already be behind.
+    pub render_stamp: String,
+    /// The rows the copy holds, in the order they were asked for.
+    pub bodies: Vec<RenderedBody>,
+}
+
 /// `PUT` or `DELETE /api/v1/channels/{channel_id}/message-labels/{message_id}` (`#2279`): the
 /// label to add or remove, as the owner typed it (`#kvm`, `merge queue`). The server normalizes it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2888,6 +2951,9 @@ fn roots(generator: &mut schemars::SchemaGenerator) -> Vec<schemars::Schema> {
         // `#2852 documents-held-first-paint`. Appended, for the same reason.
         generator.subschema_for::<LiveDocumentEvent>(),
         generator.subschema_for::<DocumentFetchError>(),
+        // `#3510 discord-short-links`. Appended, for the same reason.
+        generator.subschema_for::<RenderedBodiesRequest>(),
+        generator.subschema_for::<RenderedBodiesResponse>(),
     ]
 }
 

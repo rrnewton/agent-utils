@@ -3260,6 +3260,30 @@ pub trait StateStore: Send + Sync {
     /// failure.
     async fn cached_summary(&self, key: &SummaryKey) -> Result<Option<CachedSummary>, StoreError>;
 
+    /// The newest `limit` entries under `version` whose message id begins
+    /// with `prefix`, newest first, each with its whole key (`#3510
+    /// discord-short-links`).
+    ///
+    /// The one caller preloads the filed thread names at startup, so a
+    /// thread named last week places a chat link after a restart before
+    /// anything reads the thread again. Those rows are already bounded
+    /// apart by [`Retention::max_summaries`]; `limit` bounds what a
+    /// caller may hold in memory whatever the operator set there, and
+    /// the newest survive it because an old name is the one a link is
+    /// least likely to need. Ties answer by channel and message, so
+    /// both backends hand back the same list.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Unavailable`] when no store is configured; [`StoreError::Backend`] on a read
+    /// failure.
+    async fn summaries_with_prefix(
+        &self,
+        version: &str,
+        prefix: &str,
+        limit: u32,
+    ) -> Result<Vec<(SummaryKey, CachedSummary)>, StoreError>;
+
     /// File a summary under its key, replacing any entry already there.
     ///
     /// `cut_at` is the length `summary` was cut at before it was filed, or `None` when it is whole

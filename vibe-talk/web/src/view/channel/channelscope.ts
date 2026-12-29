@@ -4,7 +4,7 @@
 // the script. The store, the cache and the directory are core/channels', made in the script
 // and handed in; how old the rows look (the freshness pill) stays in the script for now.
 
-import { MESSAGE_CACHE_ROWS, savedTimelineOf, tokenFingerprint } from "../../core/channels/index.ts";
+import { MESSAGE_CACHE_ROWS, savedTimelineOf, tokenFingerprint, withoutStaleHtml } from "../../core/channels/index.ts";
 import type { CacheEntry, ChannelDirectory, ChannelStore, MessageCache, MessageCacheEnvelope, ProviderFacts } from "../../core/channels/index.ts";
 import type { Message, ProviderDescription } from "../../contract/index.ts";
 
@@ -34,6 +34,10 @@ export interface ChannelScopeDependencies {
   readModes(): { hiding(): boolean };
   bookmarkToSave(channel: string): unknown;
   listedMessages(): Message[];
+  /** A flat channel's render stamp and the rows a moved one left behind (`#3510`). */
+  flatRender(channel: string): { stamp: string | null; stale: ReadonlySet<string> };
+  /** The stamp a flat channel's saved rows were current at, as they're drawn back. */
+  noteFlatRender(channel: string, stamp: string | undefined): void;
   plainReach(): { gapFrom(): number | null; restore(gap: number | null): void };
   loadCanon(channel: unknown): void;
   inheritAllCover(view: string, threadId: unknown, thread: unknown): void;
@@ -135,7 +139,9 @@ export function createChannelScope(deps: ChannelScopeDependencies): ChannelScope
     } else {
       // In time order, gathered replies or not (`#215 reply-coalesce`): a reload draws these as they
       // are saved, and nothing it draws is gathered.
-      const messages = deps.listedMessages();
+      const render = deps.flatRender(key);
+      // `#3510`: as a timeline entry, a row a moved stamp left behind keeps its words alone.
+      const messages = deps.listedMessages().map((message) => withoutStaleHtml(message, render.stale));
       const shown = new Set(messages.map((message) => String(message.id)));
       entry = {
         mode: "page",
@@ -148,6 +154,7 @@ export function createChannelScope(deps: ChannelScopeDependencies): ChannelScope
         // `#578 search-status-clarity`: where the rows saved stop being one stretch, if they do.
         gapFrom: deps.plainReach().gapFrom(),
         dismissed: [...deps.doneState().archived].filter((id) => shown.has(id)),
+        ...(render.stamp === null ? {} : { renderStamp: render.stamp }),
         bookmark: deps.bookmarkToSave(key),
       };
     }
@@ -176,6 +183,7 @@ export function createChannelScope(deps: ChannelScopeDependencies): ChannelScope
     entry.usedAt = Date.now();
     deps.messageCache.writeMessageCache(cache as MessageCacheEnvelope, key);
     deps.restoreSavedBookmark(key, entry.bookmark);
+    deps.noteFlatRender(key, entry.renderStamp);
     const payload = {
       channel: deps.knownChannel(channel),
       messages: entry.messages,

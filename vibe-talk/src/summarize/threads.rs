@@ -577,6 +577,22 @@ struct NamesState {
     /// What the store holds, or `None` for "it holds nothing", so an unnamed thread is not read
     /// from the store on every refresh either.
     known: HashMap<Key, Option<ThreadRecord>>,
+    /// The names the store held at startup, by thread (`#3510
+    /// discord-short-links`), apart from `known` on purpose: a name
+    /// alone is not the record, and taking it for one would keep
+    /// `lookup` from ever fetching the sentence beside it. Link
+    /// placement and slugs read it where `known` hasn't answered yet,
+    /// so a thread filed last week places a Discord link after a
+    /// restart. Bounded by the preload's limit.
+    filed: HashMap<Key, String>,
+    /// How many times what a rendered body can learn here has changed:
+    /// a thread key learned or dropped, a name learned, the filed
+    /// names loaded. The render cache keys on it, so a body drawn
+    /// before this process knew a thread's parent is drawn again
+    /// after, rather than staying external until an unrelated naming
+    /// (`#3510`). A sentence or a touch alone doesn't move it, because
+    /// no body draws either.
+    revision: u64,
     /// Each channel's queue and read budget.
     channels: HashMap<ChannelId, ChannelQueue>,
     /// The threads taken from a queue and not yet settled: being read, named or filed.
@@ -706,6 +722,16 @@ impl std::fmt::Debug for Waiting {
 }
 
 impl NamesState {
+    /// Hold `record` for `key`, moving the revision where a rendered
+    /// body could tell: the key is new, or the name it carries changed.
+    fn learn(&mut self, key: Key, record: Option<ThreadRecord>) {
+        let name = |held: &Option<ThreadRecord>| held.as_ref().map(|record| record.name.clone());
+        if self.known.get(&key).map(name) != Some(name(&record)) {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        self.known.insert(key, record);
+    }
+
     /// How many threads wait in every queue together.
     fn queued(&self) -> usize {
         self.channels
@@ -1192,33 +1218,106 @@ impl ThreadNames {
     }
 
     /// The name this server already holds in memory for one thread, without reading the store or
-    /// queueing anything. `#269 approval-card-inline`: what a send card says its thread is called,
-    /// and nothing when the thread has not been read here since the server started. The short-ref
-    /// renderer's slug join ([`crate::short_refs::ThreadSlugs`]) reads through this too.
+    /// queueing anything. `#269 approval-card-inline`: what a send card says its thread is called.
+    /// A thread this run has read answers from that read alone, an unnamed one included; one it
+    /// hasn't read answers from the names filed before the restart (`#3510 discord-short-links`).
+    /// The short-ref renderer's slug join ([`crate::short_refs::ThreadSlugs`]) reads through
+    /// this too.
     #[must_use]
     pub fn known_name(&self, channel: &ChannelId, thread: &str) -> Option<String> {
-        self.lock()
-            .known
-            .get(&(channel.clone(), thread.to_owned()))
-            .and_then(|record| record.as_ref().map(|record| record.name.clone()))
+        let state = self.lock();
+        let key = (channel.clone(), thread.to_owned());
+        match state.known.get(&key) {
+            Some(record) => record.as_ref().map(|record| record.name.clone()),
+            None => state.filed.get(&key).cloned(),
+        }
+    }
+
+    /// Load the thread names `store` already holds, once at startup
+    /// (`#3510 discord-short-links`).
+    ///
+    /// The renderer is synchronous and the store isn't, so the names
+    /// come to it: the newest [`MAX_KNOWN`] name rows, each held to
+    /// the shape a lookup holds one to, since an unreadable row names
+    /// nothing and shouldn't place a link either. Kept rows are
+    /// already bounded apart by the store's retention, and this limit
+    /// bounds memory whatever the operator set there. No store, or a
+    /// store that can't answer, loads nothing and logs the second:
+    /// links then place from snapshots and from threads this run
+    /// reads, exactly as they did before, rather than the server
+    /// refusing to start over a name.
+    pub async fn load_filed_names(&self, store: &dyn StateStore) {
+        let held = match store
+            .summaries_with_prefix(
+                crate::store::KEPT_VERSION,
+                NAME_PREFIX,
+                u32::try_from(MAX_KNOWN).unwrap_or(u32::MAX),
+            )
+            .await
+        {
+            Ok(held) => held,
+            Err(StoreError::Unavailable(_)) => return,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "the filed thread names could not be read; chat links place from snapshots and threads this run reads"
+                );
+                return;
+            }
+        };
+        let mut filed = HashMap::new();
+        for (key, hit) in held {
+            let Some(thread) = key.message.as_str().strip_prefix(NAME_PREFIX) else {
+                continue;
+            };
+            if thread.is_empty() {
+                continue;
+            }
+            let Ok(name) = serde_json::from_str::<FiledName>(&hit.text) else {
+                continue;
+            };
+            if valid_thread_slug(&name.name) {
+                // Newest first, so the first row of a thread is its name
+                // whatever damaged neighbours stand behind it.
+                filed
+                    .entry((key.channel, thread.to_owned()))
+                    .or_insert(name.name);
+            }
+        }
+        let mut state = self.lock();
+        if state.filed != filed {
+            state.filed = filed;
+            state.revision = state.revision.wrapping_add(1);
+        }
     }
 
     /// The threads of `channel` held under the name `slug`, root ids in no
     /// promised order. `#2927 goto-message`: the reverse of
-    /// [`ThreadNames::known_name`], over the names this process holds — which
-    /// is every name it has drawn (a drawn slug is read through
-    /// `known_name`), so a slug copied off the screen always answers. A name
-    /// filed but not yet read back this run answers once its thread is drawn.
+    /// [`ThreadNames::known_name`], over the names this process holds — the
+    /// threads it has read, and the names filed before the restart for the
+    /// ones it hasn't (`#3510`), so a slug copied off the screen answers
+    /// either way. A thread read this run answers from that read alone.
     #[must_use]
     pub fn threads_with_slug(&self, channel: &ChannelId, slug: &str) -> Vec<String> {
-        self.lock()
+        let state = self.lock();
+        let read = state
             .known
             .iter()
-            .filter(|((held_channel, _), record)| {
-                held_channel == channel && record.as_ref().is_some_and(|record| record.name == slug)
+            .filter(|((held, _), record)| {
+                held.as_str() == channel.as_str()
+                    && record.as_ref().is_some_and(|record| record.name == slug)
             })
-            .map(|((_, thread), _)| thread.clone())
-            .collect()
+            .map(|((_, thread), _)| thread.clone());
+        let filed = state
+            .filed
+            .iter()
+            .filter(|(key, name)| {
+                key.0.as_str() == channel.as_str()
+                    && name.as_str() == slug
+                    && !state.known.contains_key(*key)
+            })
+            .map(|(key, _)| key.1.clone());
+        read.chain(filed).collect()
     }
 
     /// Forget the sentences remembered for `channel`'s threads and keep their names, as
@@ -1677,8 +1776,10 @@ impl ThreadNames {
             if state.known.len() >= MAX_KNOWN {
                 state.known.clear();
             }
+            // Keys went, so a body drawn while they stood is drawn again.
+            state.revision = state.revision.wrapping_add(1);
         }
-        state.known.insert(key, record.clone());
+        state.learn(key, record.clone());
         Lookup::Known(record)
     }
 
@@ -1745,8 +1846,7 @@ impl ThreadNames {
             ..record
         };
         self.lock()
-            .known
-            .insert((channel.clone(), thread.to_owned()), Some(touched.clone()));
+            .learn((channel.clone(), thread.to_owned()), Some(touched.clone()));
         let deps = deps.clone();
         let channel = channel.clone();
         let thread = thread.to_owned();
@@ -1940,7 +2040,7 @@ impl ThreadNames {
                     at: Instant::now(),
                     thread: renamed,
                 });
-                state.known.insert(key, Some(record));
+                state.learn(key, Some(record));
                 return;
             }
             // The channel was taken off the list while the thread was being named, or the
@@ -2307,8 +2407,28 @@ impl crate::short_refs::ThreadSlugs for ThreadNames {
         self.known_name(&ChannelId(channel.to_owned()), thread)
     }
 
+    fn parent(&self, thread: &str) -> Option<String> {
+        // A key is enough, named or not: this process read that thread in
+        // that channel, or the store held its filed name there at startup
+        // (`#3510`). Two channels holding one id answer nothing.
+        let state = self.lock();
+        let mut found: Option<String> = None;
+        for (channel, held) in state.known.keys().chain(state.filed.keys()) {
+            if held == thread {
+                if found.as_ref().is_some_and(|held| held != &channel.0) {
+                    return None;
+                }
+                found = Some(channel.0.clone());
+            }
+        }
+        found
+    }
+
     fn stamp(&self) -> u64 {
-        self.named() as u64
+        // Not the namings alone (`#3510`): learning an unnamed thread's
+        // key, or loading the filed names, changes what a body can
+        // place just as a naming does.
+        self.lock().revision
     }
 }
 
@@ -2574,6 +2694,119 @@ async fn file_name(deps: &ThreadDeps, channel: &ChannelId, thread: &str, name: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#3510 discord-short-links`: a thread filed last week places a
+    /// Discord link after a restart, before anything reads the thread
+    /// again. The store is seeded the way naming files a name and a
+    /// sentence, then a fresh `ThreadNames` — the restart — has to
+    /// answer for the parent, and its lookup still has to fetch the
+    /// sentence rather than taking the preloaded name for the record.
+    #[tokio::test]
+    async fn a_filed_thread_name_places_its_thread_after_a_restart() {
+        use crate::short_refs::ThreadSlugs as _;
+        const PARENT: &str = "1538907155300745327";
+        const THREAD: &str = "1581805555037638708";
+        let (state, _discord, _store) = crate::testing::state_with_store();
+        let deps = ThreadDeps::from_state(&state);
+        let channel = ChannelId(PARENT.to_owned());
+        file_name(&deps, &channel, THREAD, "the-plan", now_seconds()).await;
+        let sentence = FiledSentence {
+            summary: "The plan and what it waits on.".to_owned(),
+            at: 3,
+        };
+        deps.store
+            .cache_summary(
+                &sentence_key(&deps.version, &channel, THREAD),
+                &serde_json::to_string(&sentence).expect("sentence"),
+                None,
+            )
+            .await
+            .expect("file the sentence");
+        // An unreadable name row places nothing, as it names nothing.
+        deps.store
+            .cache_summary(
+                &name_key(&channel, "1581805555037638709"),
+                "not a filed name",
+                None,
+            )
+            .await
+            .expect("file the damaged row");
+
+        let names = ThreadNames::new();
+        names.load_filed_names(deps.store.as_ref()).await;
+        assert_eq!(names.parent(THREAD).as_deref(), Some(PARENT));
+        assert_eq!(names.slug(PARENT, THREAD).as_deref(), Some("the-plan"));
+        assert_eq!(
+            names.threads_with_slug(&channel, "the-plan"),
+            vec![THREAD.to_owned()]
+        );
+        assert_eq!(names.parent("1581805555037638709"), None);
+        match names.lookup(&deps, &channel, THREAD).await {
+            Lookup::Known(Some(record)) => {
+                assert_eq!(record.name, "the-plan");
+                assert_eq!(
+                    record.sentence.map(|held| held.summary),
+                    Some(sentence.summary),
+                    "the preloaded name must not stand in for the record"
+                );
+            }
+            _ => panic!("the filed record must still be read whole"),
+        }
+    }
+
+    /// `#3510 discord-short-links`: reading a thread this process
+    /// hadn't seen redraws the body that was cached external. Driven
+    /// through the real `ThreadNames`, never the test slug map, whose
+    /// stamp hashes its entries and would mask a production stamp
+    /// that counts namings alone. The thread here is unnamed, so no
+    /// naming happens anywhere in the test.
+    #[tokio::test]
+    async fn learning_a_thread_redraws_the_body_cached_external() {
+        const PARENT: &str = "1538907155300745327";
+        const GUILD: &str = "1538907155300745000";
+        const THREAD: &str = "1581805555037638710";
+        const MESSAGE: &str = "1581807588520099933";
+        let (state, _discord, _store) = crate::testing::state_with_store();
+        let deps = ThreadDeps::from_state(&state);
+        let names = Arc::new(ThreadNames::new());
+        let _slugs = crate::short_refs::SlugsGuard::install(
+            Arc::clone(&names) as Arc<dyn crate::short_refs::ThreadSlugs>
+        );
+        let _refs =
+            crate::short_refs::ShortRefsGuard::set(crate::short_refs::ShortRefs::default(), None);
+        let body =
+            format!("known thread probe: https://discord.com/channels/{GUILD}/{THREAD}/{MESSAGE}");
+        let draw = || {
+            crate::render::to_html_named_in(
+                &body,
+                crate::render::Markup::Discord,
+                &[],
+                None,
+                Some(PARENT),
+            )
+        };
+        let before = draw();
+        assert_eq!(draw(), before);
+        assert!(
+            before.contains(&format!(r#"data-msg="discord:{THREAD}:{MESSAGE}:""#)),
+            "{before}"
+        );
+        // This process reads the thread in its channel. Nothing names
+        // it: the store holds no record, so the key alone is learned.
+        assert!(matches!(
+            names
+                .lookup(&deps, &ChannelId(PARENT.to_owned()), THREAD)
+                .await,
+            Lookup::Known(None)
+        ));
+        let after = draw();
+        assert!(
+            after.contains(&format!(
+                r#"data-msg="discord:{PARENT}:{MESSAGE}:{THREAD}""#
+            )),
+            "the cached body must redraw in the app: {after}"
+        );
+    }
 
     #[test]
     fn a_settled_turn_tells_the_listener() {

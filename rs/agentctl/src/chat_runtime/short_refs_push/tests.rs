@@ -240,6 +240,76 @@ fn no_sink_asking_does_no_work_and_a_damaged_file_advances_nothing() {
 }
 
 #[test]
+fn a_discord_snapshot_reaches_the_sink_queue_beside_a_slack_one() {
+    // #3510 discord-short-links: the sink proof and the vibe-talk
+    // consumer learned snowflakes in #694, while this publisher still
+    // demanded a canonical Slack timestamp of every entry. One Discord
+    // entry refused the whole document, Slack channels included, so an
+    // enabled snapshot sink carried nothing for Discord at all. The
+    // records below are what the sink queue holds after its own proof,
+    // in the shape vibe-talk's ingest test posts.
+    let (root, state) = bridge("short-refs-push-discord", json!(["short_refs.snapshot"]));
+    const PARENT: &str = "1538907155300745327";
+    const THREAD: &str = "1581805555037638708";
+    const MESSAGE: &str = "1581807588520099933";
+    publish(
+        &root,
+        &json!({
+            "schema": SHORT_REFS_SCHEMA,
+            "threads": [
+                {"n": 60, "channel": "C0CHANNEL1",
+                 "root_ts": "1793377304.077519", "root_message": "1793377304.077519"},
+                {"n": 60, "channel": PARENT, "root_ts": THREAD, "root_message": THREAD},
+            ],
+            "messages": [
+                message(120, "C0CHANNEL1"),
+                {"n": 942, "channel": PARENT, "message": MESSAGE,
+                 "thread_root_ts": THREAD},
+            ],
+        }),
+    );
+    let mut publisher = ShortRefsPublisher::new(state.event_sink());
+    assert!(publisher
+        .tick(&state, Instant::now(), false)
+        .expect("a Discord entry must not refuse the document"));
+    let records = observed_sink_records(&root);
+    let discord = records
+        .iter()
+        .find(|record| record["channel_id"] == PARENT)
+        .expect("the Discord channel's record is queued");
+    assert_eq!(discord["kind"], "short_refs.snapshot");
+    assert_eq!(
+        discord["document"],
+        json!({
+            "schema": SHORT_REFS_SCHEMA,
+            "threads": [{"n": 60, "channel": PARENT,
+                         "root_ts": THREAD, "root_message": THREAD}],
+            "messages": [{"n": 942, "channel": PARENT, "message": MESSAGE,
+                          "thread_root_ts": THREAD}],
+        })
+    );
+    // The Slack channel beside it still offers its own document.
+    assert!(records
+        .iter()
+        .any(|record| record["channel_id"] == "C0CHANNEL1"
+            && record["document"]["messages"][0]["n"] == 120));
+    // An id that is neither shape still refuses, snowflake-looking
+    // short numbers included.
+    publish(
+        &root,
+        &json!({
+            "schema": SHORT_REFS_SCHEMA,
+            "threads": [],
+            "messages": [{"n": 942, "channel": PARENT, "message": "15818075",
+                          "thread_root_ts": THREAD}],
+        }),
+    );
+    let mut restarted = ShortRefsPublisher::new(state.event_sink());
+    assert!(restarted.tick(&state, Instant::now(), false).is_err());
+    fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[test]
 fn a_missing_file_is_rebuilt_rather_than_offered_as_empty_by_guess() {
     let (root, state) = bridge("short-refs-push-missing", json!(["short_refs.snapshot"]));
     publish(&root, &document(json!([message(120, "C0CHANNEL1")])));

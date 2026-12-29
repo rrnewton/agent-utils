@@ -221,6 +221,100 @@ impl ShortRefs {
             .any(|(held, _)| held == channel)
     }
 
+    /// The number this document gives `message` (a server message id) in
+    /// `channel`, or `None` (`#3510 discord-short-links`). The
+    /// reverse of [`ShortRefs::message_in`], for a full permalink whose
+    /// message the bridge already numbered. A message numbered twice in one
+    /// channel answers nothing rather than guessing.
+    #[must_use]
+    pub fn message_number(&self, channel: &str, message: &str) -> Option<u64> {
+        let mut found = None;
+        for entry in self.messages.values() {
+            if entry.channel == channel && server_message_id(&entry.message) == message {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(entry.n);
+            }
+        }
+        found
+    }
+
+    /// The number this document gives the thread `root` in `channel`.
+    #[must_use]
+    pub fn thread_number(&self, channel: &str, root: &str) -> Option<u64> {
+        let mut found = None;
+        for entry in self.threads.values() {
+            if entry.channel == channel && entry.root_ts == root {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(entry.n);
+            }
+        }
+        found
+    }
+
+    /// The one channel this document places the thread `root` in, or `None`
+    /// (`#3510`). A thread entry names it outright, and a numbered reply
+    /// names its root, so either places the thread. Two channels claiming
+    /// one root answer nothing: a Discord snowflake is unique, so that
+    /// shape is damaged state, never a choice to make here.
+    #[must_use]
+    pub fn thread_parent(&self, root: &str) -> Option<String> {
+        let mut found: Option<String> = None;
+        let mut place = |channel: &str| -> bool {
+            match &found {
+                None => {
+                    found = Some(channel.to_owned());
+                    true
+                }
+                Some(held) => held == channel,
+            }
+        };
+        for entry in self.threads.values() {
+            if entry.root_ts == root && !place(&entry.channel) {
+                return None;
+            }
+        }
+        for entry in self.messages.values() {
+            if entry.thread_root_ts.as_deref() == Some(root) && !place(&entry.channel) {
+                return None;
+            }
+        }
+        found
+    }
+
+    /// A hash of every entry, in key order: what a test's own
+    /// references stand at, where production hashes the files
+    /// themselves ([`stamp`]).
+    #[cfg(test)]
+    fn content_stamp(&self) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut threads: Vec<&ThreadEntry> = self.threads.values().collect();
+        threads.sort_by(|a, b| (&a.channel, a.n).cmp(&(&b.channel, b.n)));
+        for entry in threads {
+            hash = mix(hash, entry.channel.as_bytes());
+            hash = mix(hash, &entry.n.to_le_bytes());
+            hash = mix(hash, entry.root_ts.as_bytes());
+            hash = mix(hash, entry.root_message.as_bytes());
+            hash = mix(hash, &[0]);
+        }
+        let mut messages: Vec<&MessageEntry> = self.messages.values().collect();
+        messages.sort_by(|a, b| (&a.channel, a.n).cmp(&(&b.channel, b.n)));
+        for entry in messages {
+            hash = mix(hash, entry.channel.as_bytes());
+            hash = mix(hash, &entry.n.to_le_bytes());
+            hash = mix(hash, entry.message.as_bytes());
+            hash = mix(
+                hash,
+                entry.thread_root_ts.as_deref().unwrap_or("").as_bytes(),
+            );
+            hash = mix(hash, &[0]);
+        }
+        hash
+    }
+
     /// Whether nothing is resolved (no files, or none readable).
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -231,14 +325,120 @@ impl ShortRefs {
 /// The configured reader: file paths plus the issue template, and the cache.
 struct Reader {
     files: Vec<PathBuf>,
+    /// Where pushed snapshots land (`#3196`), scanned on each read so a
+    /// snapshot for a channel added in the app joins the reader too
+    /// (`#3510`): the route always accepted one, while a startup list of
+    /// configured channels never read it.
+    received_dir: Option<PathBuf>,
     issue_url_template: Option<String>,
-    stamps: Vec<Option<(SystemTime, u64)>>,
+    stamps: Vec<(PathBuf, Option<(SystemTime, u64)>)>,
     refs: Arc<ShortRefs>,
+}
+
+impl Reader {
+    /// Every file to read now: the configured paths, then each received
+    /// snapshot in name order. Only `.json` files count, so a snapshot's
+    /// temporary neighbour is never half-read.
+    fn files_now(&self) -> Vec<PathBuf> {
+        let mut files = self.files.clone();
+        if let Some(dir) = &self.received_dir {
+            let mut received: Vec<PathBuf> = std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .collect();
+            received.sort();
+            files.extend(received);
+        }
+        files
+    }
+
+    /// Re-read whatever changed since the last look: a file whose mtime
+    /// or size moved, one that arrived, and one that went. The stamps
+    /// the reader holds afterwards are the files as they stand, which
+    /// is what [`Reader::stamp`] hashes.
+    fn refresh(&mut self) {
+        let files = self.files_now();
+        let stamps: Vec<(PathBuf, Option<(SystemTime, u64)>)> = files
+            .iter()
+            .map(|path| {
+                (
+                    path.clone(),
+                    std::fs::metadata(path)
+                        .ok()
+                        .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len()))),
+                )
+            })
+            .collect();
+        if stamps != self.stamps {
+            let mut merged = ShortRefs::default();
+            for path in &files {
+                if let Ok(body) = std::fs::read_to_string(path) {
+                    if let Some(parsed) = ShortRefs::parse(&body) {
+                        merged.merge(parsed);
+                    }
+                }
+            }
+            self.refs = Arc::new(merged);
+            self.stamps = stamps;
+        }
+    }
+
+    /// What the references stand at now (`#3510 discord-short-links`):
+    /// a hash of each file's path, mtime to the nanosecond and size,
+    /// and of the issue template, taken after a refresh.
+    ///
+    /// The render cache keys a body on this, so a snapshot arriving —
+    /// or a removed channel's document going — redraws what was
+    /// cached under the old references. A counter wouldn't do: the
+    /// reader is reconfigured in tests and a body cached under one
+    /// configuration must never read as current under another that
+    /// happens to count alike, while the same files always hash the
+    /// same. An unchanged heartbeat isn't rewritten by the consumer,
+    /// so the stamp stands still between real changes.
+    fn stamp(&mut self) -> u64 {
+        self.refresh();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for (path, stamp) in &self.stamps {
+            hash = mix(hash, path.to_string_lossy().as_bytes());
+            hash = mix(hash, &[0]);
+            match stamp {
+                Some((mtime, len)) => {
+                    let (past, held) = match mtime.duration_since(SystemTime::UNIX_EPOCH) {
+                        Ok(held) => (1_u8, held),
+                        Err(error) => (0_u8, error.duration()),
+                    };
+                    hash = mix(hash, &[past]);
+                    hash = mix(hash, &held.as_secs().to_le_bytes());
+                    hash = mix(hash, &held.subsec_nanos().to_le_bytes());
+                    hash = mix(hash, &len.to_le_bytes());
+                }
+                None => hash = mix(hash, b"missing"),
+            }
+            hash = mix(hash, &[0]);
+        }
+        if let Some(template) = &self.issue_url_template {
+            hash = mix(hash, template.as_bytes());
+        }
+        hash
+    }
+}
+
+/// One FNV-1a step over `bytes`, as every stamp in this module hashes.
+fn mix(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 static READER: LazyLock<RwLock<Reader>> = LazyLock::new(|| {
     RwLock::new(Reader {
         files: Vec::new(),
+        received_dir: None,
         issue_url_template: None,
         stamps: Vec::new(),
         refs: Arc::new(ShortRefs::default()),
@@ -247,11 +447,16 @@ static READER: LazyLock<RwLock<Reader>> = LazyLock::new(|| {
 
 /// Configure the reader once at startup: the `short-refs.json` paths and the
 /// `issue_url_template` (`{n}` where the number goes), as `[render]` names them.
-pub fn set_short_refs(files: Vec<PathBuf>, issue_url_template: Option<String>) {
+pub fn set_short_refs(
+    files: Vec<PathBuf>,
+    received_dir: Option<PathBuf>,
+    issue_url_template: Option<String>,
+) {
     let mut reader = READER
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     reader.files = files;
+    reader.received_dir = received_dir;
     reader.issue_url_template = issue_url_template;
     reader.stamps = Vec::new();
     reader.refs = Arc::new(ShortRefs::default());
@@ -301,75 +506,79 @@ pub fn short_refs() -> Arc<ShortRefs> {
     let mut reader = READER
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let stamps: Vec<Option<(SystemTime, u64)>> = reader
-        .files
-        .iter()
-        .map(|path| {
-            std::fs::metadata(path)
-                .ok()
-                .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())))
-        })
-        .collect();
-    if stamps != reader.stamps {
-        let mut merged = ShortRefs::default();
-        for path in &reader.files {
-            if let Ok(body) = std::fs::read_to_string(path) {
-                if let Some(parsed) = ShortRefs::parse(&body) {
-                    merged.merge(parsed);
-                }
-            }
-        }
-        reader.refs = Arc::new(merged);
-        reader.stamps = stamps;
-    }
+    reader.refresh();
     Arc::clone(&reader.refs)
 }
 
 /// What names the current references in a render version, so a body or index
-/// drawn under other references is drawn again: a stable hash of each
-/// configured file's path, mtime and size, and of the issue template.
+/// drawn under other references is drawn again: [`stamp`], or `None` where
+/// no file and no issue template is configured.
 #[must_use]
 pub fn fingerprint() -> Option<String> {
     #[cfg(test)]
     if TEST_REFS.with(|cell| cell.borrow().is_some()) {
         return Some("test".to_owned());
     }
-    let reader = READER
-        .read()
+    let mut reader = READER
+        .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if reader.files.is_empty() && reader.issue_url_template.is_none() {
+    if reader.files_now().is_empty() && reader.issue_url_template.is_none() {
         return None;
     }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |bytes: &[u8]| {
-        for byte in bytes {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
+    Some(format!("{:016x}", reader.stamp()))
+}
+
+/// What the references stand at now, for the render cache's key
+/// (`#3510 discord-short-links`): [`Reader::stamp`], so a body cached
+/// before a snapshot arrived is drawn again after it, and one cached
+/// while a removed channel's numbers stood is drawn again without
+/// them. The look is the one [`short_refs`] already makes on every
+/// draw — a small directory scan and a metadata read per file — and
+/// it's what lets a cache hit know the files moved at all.
+#[must_use]
+pub fn stamp() -> u64 {
+    #[cfg(test)]
+    if let Some(refs) = TEST_REFS.with(|cell| cell.borrow().clone()) {
+        let mut hash = refs.content_stamp();
+        if let Some(template) = TEST_ISSUE.with(|cell| cell.borrow().clone()) {
+            hash = mix(hash, template.as_bytes());
         }
-    };
-    for path in &reader.files {
-        mix(path.to_string_lossy().as_bytes());
-        mix(&[0]);
-        let stamp = std::fs::metadata(path)
-            .ok()
-            .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())));
-        match stamp {
-            Some((mtime, len)) => {
-                let secs = mtime
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                mix(&secs.to_le_bytes());
-                mix(&len.to_le_bytes());
+        return hash;
+    }
+    READER
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .stamp()
+}
+
+/// Clear the snapshot this server received for `channel`, if any
+/// (`#3510 discord-short-links`).
+///
+/// The received directory is scanned as it stands, which is what lets
+/// a channel added in the app join the reader — and what would keep a
+/// removed channel's numbers alive for ever, since the route refuses
+/// fresh snapshots for a channel off the list. Taking the channel
+/// off therefore takes its received document too, as it takes its
+/// summaries; a channel put back gets a fresh whole document at the
+/// bridge's next change or heartbeat. A configured local file is the
+/// operator's and is never touched here.
+pub fn forget_received(channel: &str) {
+    let dir = READER
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .received_dir
+        .clone();
+    if let Some(dir) = dir {
+        let path = crate::short_refs_snapshot::path_for(&dir, channel);
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    %error,
+                    "a removed channel's received short references couldn't be cleared"
+                );
             }
-            None => mix(b"missing"),
         }
-        mix(&[0]);
     }
-    if let Some(template) = &reader.issue_url_template {
-        mix(template.as_bytes());
-    }
-    Some(format!("{hash:016x}"))
 }
 
 #[cfg(test)]
@@ -414,9 +623,17 @@ pub trait ThreadSlugs: Send + Sync {
     /// `None` when none is held. The name is NOT yet held to slug shape;
     /// [`thread_slug`] does that.
     fn slug(&self, channel: &str, thread: &str) -> Option<String>;
-    /// A stamp that changes when a held name is filed, so a body drawn
-    /// before it is drawn again after: the render cache's key holds it
-    /// beside the PR-names stamp.
+    /// The one channel this source holds the thread `thread` in, or `None`
+    /// (`#3510`). The threads this run has read and the names filed
+    /// before the restart are the other place this server already
+    /// knows a Discord thread's parent, beside a bridge snapshot.
+    fn parent(&self, _thread: &str) -> Option<String> {
+        None
+    }
+    /// A stamp that changes whenever what a body can learn here does —
+    /// a name filed, a thread key learned or dropped, the filed names
+    /// loaded (`#3510`) — so a body drawn before is drawn again after:
+    /// the render cache's key holds it beside the PR-names stamp.
     fn stamp(&self) -> u64;
 }
 
@@ -455,6 +672,65 @@ pub fn thread_slug(channel: &str, thread: &str) -> Option<String> {
         .filter(|name| crate::summarize::threads::valid_thread_slug(name))
 }
 
+/// The parent channel the filed thread names place `thread` in (`#3510`).
+#[must_use]
+pub fn thread_parent(thread: &str) -> Option<String> {
+    slugs()?.parent(thread)
+}
+
+/// One recognized chat link, placed as this server holds it (`#3510`).
+pub struct Linked {
+    /// The target to mark: a Discord thread segment becomes its parent
+    /// channel and thread where either a bridge snapshot or this server's
+    /// filed thread names place it, and stays as written where neither does.
+    pub target: crate::message_links::Target,
+    /// The short reference the link is, `(kind, number)` with kind `email`
+    /// or `thread`, where a snapshot numbered its message or thread.
+    pub short: Option<(&'static str, u64)>,
+}
+
+/// Place `target` (`#3510 discord-short-links`).
+///
+/// Discord writes a thread reply's permalink with the THREAD as the channel
+/// segment, exactly as this server's own copy-link does, while the page only
+/// keeps a link whose channel it serves. Reading the segment back as a
+/// channel therefore left every full Discord thread link external and whole,
+/// however well the server knew the thread. A snapshot places it first,
+/// because it also carries the number; a thread this run has read, or
+/// one whose name the store held at startup, places it where no
+/// snapshot reached this server. Neither source invents a parent, so a
+/// thread no bridge numbered, this server hasn't read and the store
+/// held no name for stays external rather than jumping to a guess. A top-level link needs no placing, and it
+/// still earns its short number where a snapshot has one.
+#[must_use]
+pub fn linked(mut target: crate::message_links::Target) -> Linked {
+    let refs = short_refs();
+    if target.service == crate::message_links::Service::Discord && target.thread.is_none() {
+        let segment = target.channel.clone();
+        let parent = refs
+            .thread_parent(&segment)
+            .or_else(|| thread_parent(&segment))
+            .filter(|parent| parent != &segment);
+        if let Some(parent) = parent {
+            target.channel = parent;
+            // The root itself stands in the parent channel; a reply names
+            // its thread, and a bare thread link opens the thread.
+            target.thread =
+                (target.message.as_deref() != Some(segment.as_str())).then_some(segment);
+        }
+    }
+    let short = match (&target.message, &target.thread) {
+        (Some(message), _) => refs
+            .message_number(&target.channel, message)
+            .map(|n| ("email", n)),
+        (None, Some(thread)) => refs
+            .thread_number(&target.channel, thread)
+            .map(|n| ("thread", n)),
+        _ => None,
+    };
+    Linked { target, short }
+}
+
 /// The installed source's stamp (0 when none is installed).
 #[must_use]
 pub fn thread_slugs_stamp() -> u64 {
@@ -486,6 +762,18 @@ impl SlugsGuard {
                     .get(&(channel.to_owned(), thread.to_owned()))
                     .cloned()
             }
+            fn parent(&self, thread: &str) -> Option<String> {
+                let mut found = None;
+                for (channel, held) in self.0.keys() {
+                    if held == thread {
+                        if found.as_ref().is_some_and(|held| held != channel) {
+                            return None;
+                        }
+                        found = Some(channel.clone());
+                    }
+                }
+                found
+            }
             fn stamp(&self) -> u64 {
                 // A hash of the entries, so two tests' different maps never
                 // share the render cache's stamp by counting alike.
@@ -512,6 +800,14 @@ impl SlugsGuard {
             .map(|(channel, thread, name)| ((channel, thread), name))
             .collect();
         Self(TEST_SLUGS.with(|cell| cell.replace(Some(Arc::new(Map(map))))))
+    }
+
+    /// Install a real source on this thread until drop (`#3510`): the
+    /// map above hashes its entries into its stamp, which is exactly
+    /// what would mask a production stamp that doesn't move, so a
+    /// redraw test drives `ThreadNames` itself.
+    pub fn install(source: Arc<dyn ThreadSlugs>) -> Self {
+        Self(TEST_SLUGS.with(|cell| cell.replace(Some(source))))
     }
 }
 
@@ -544,7 +840,7 @@ pub fn issue_url_configured(n: u64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{issue_template_problem, ShortRefs};
+    use super::{issue_template_problem, Reader, ShortRefs};
 
     const FIXTURE: &str = r#"{"schema":"agentctl-short-refs/v1","threads":[{"n":60,"channel":"C0123ABCD","root_ts":"1700000000.000100","root_message":"1700000000.000100"},{"n":61,"channel":"C0123ABCD","root_ts":"1700000100.000200","root_message":"1700000100.000200"}],"messages":[{"n":1846,"channel":"C0123ABCD","message":"1700000000.000100","thread_root_ts":"1700000000.000100"},{"n":1847,"channel":"C0123ABCD","message":"1700000050.000300","thread_root_ts":"1700000000.000100"},{"n":1848,"channel":"C0123ABCD","message":"1700000100.000200","thread_root_ts":"1700000100.000200"}]}"#;
 
@@ -634,5 +930,34 @@ mod tests {
         assert!(issue_template_problem("http://tracker.example.invalid/{n}").is_some());
         assert!(issue_template_problem("https://tracker.example.invalid/issues/").is_some());
         assert!(issue_template_problem("https://tracker.example.invalid/{n}/{n}").is_some());
+    }
+    #[test]
+    fn a_received_snapshot_for_an_added_channel_joins_the_reader() {
+        // `#3510`: the directory is scanned as it stands, so a file the
+        // route wrote after startup counts, and its temporary neighbour
+        // never does.
+        let dir = std::env::temp_dir().join(format!("vt-received-3510-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("added.json"), FIXTURE).expect("snapshot");
+        std::fs::write(dir.join("added.json.123"), "half").expect("neighbour");
+        let reader = Reader {
+            files: Vec::new(),
+            received_dir: Some(dir.clone()),
+            issue_url_template: None,
+            stamps: Vec::new(),
+            refs: std::sync::Arc::new(ShortRefs::default()),
+        };
+        assert_eq!(reader.files_now(), vec![dir.join("added.json")]);
+        let refs = ShortRefs::parse(FIXTURE).expect("fixture");
+        assert_eq!(
+            refs.thread_parent("1700000000.000100").as_deref(),
+            Some("C0123ABCD")
+        );
+        assert_eq!(
+            refs.thread_number("C0123ABCD", "1700000000.000100"),
+            Some(60)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

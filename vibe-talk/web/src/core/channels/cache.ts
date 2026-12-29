@@ -34,6 +34,8 @@ export interface SavedPage {
   /** `#578 search-status-clarity`: where the rows saved stop being one stretch, if they do. */
   gapFrom: number | null;
   dismissed: string[];
+  /** `#3510 discord-short-links`: the render stamp these bodies are current at, as a timeline entry's. */
+  renderStamp?: string;
   bookmark?: unknown;
 }
 
@@ -179,7 +181,9 @@ function validCacheEntry(entry: unknown): entry is CacheEntry {
   if (held === null || !Number.isFinite(held.usedAt) ||
       !cachedWireRowsValid(held.messages, "Message") ||
       !cachedWireRowsValid(held.threads, "ThreadSummary") ||
-      !Array.isArray(held.dismissed)) return false;
+      !Array.isArray(held.dismissed) ||
+      // Absent from an entry saved before `#3510`, whose bodies are then of unknown age.
+      !(held.renderStamp === undefined || typeof held.renderStamp === "string")) return false;
   if (held.mode === "timeline") {
     return coverageValid(held.views) && typeof held.hasThreads === "boolean" &&
       (held.threadContainer === undefined || typeof held.threadContainer === "boolean") &&

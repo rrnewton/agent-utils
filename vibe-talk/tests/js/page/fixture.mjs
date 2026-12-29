@@ -1742,10 +1742,12 @@ function commonAncestor(a, b) {
  * (`#227 github-link-abbrev`), and its `data-msg` what a link to a chat message names
  * (`#543 in-app-message-links`). `data-doc` likewise: the document key a link the
  * server recognizes opens in the reader (`#1073 documents-in-app-links`), marked
- * in after the sanitize as `data-msg` is.
+ * in after the sanitize as `data-msg` is. `data-shortref` says which kind of citation
+ * a short link is (`#2927 goto-message`); this list lacked it until `#3510` handed the
+ * page a body as the server really writes one.
  */
 const SANITIZED_ATTRIBUTES = new Map([
-  ["a", new Set(["href", "title", "target", "rel", "data-msg", "data-doc"])],
+  ["a", new Set(["href", "title", "target", "rel", "data-msg", "data-doc", "data-shortref"])],
   ["ol", new Set(["start", "class"])],
   ["ul", new Set(["class"])],
   ["li", new Set(["class"])],
@@ -2754,6 +2756,8 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         thread_pins_revision: page.threadPinsRevision,
         // `#2279`: the menu labels' revision, when a test turns it on (a server with a store).
         labels_revision: page.serveLabelsRevision ? page.labelsRevision : undefined,
+        // `#3510`: the stamp of the link knowledge the bodies were drawn under, when a test sets one.
+        render_stamp: page.renderStamp,
         bookmark: page.servedBookmark(),
       });
     },
@@ -2776,6 +2780,7 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
           .map((m) => String(m.id))
           .filter((id) => page.dealtWith.has(id)),
         pins_revision: page.servePinsRevision ? page.pinsRevision : undefined,
+        render_stamp: page.renderStamp,
         bookmark: page.servedBookmark(),
       });
     },
@@ -2989,6 +2994,16 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     typedLabels: new Map(),
     /** `#2279`: every label write and list read, as `{method, id, body}`, in order. */
     labelCalls: [],
+    /** `#3510`: the render stamp channel reads carry; undefined is an older server, which says none. */
+    renderStamp: undefined,
+    /**
+     * `#3510`: what this fake server's own copy holds, by message id, as the rendered-bodies
+     * route answers it: `{content, content_html, heading}`. A row absent here is a row the
+     * copy does not hold, however well the page holds it.
+     */
+    copyBodies: new Map(),
+    /** `#3510`: every rendered-bodies ask, as `{channel, body}`, in order. */
+    renderedBodiesCalls: [],
     /** How many times the page read the list. */
     pinReads: 0,
     /** Every pin write, as `{method, id, body}`, in order. */
@@ -4523,6 +4538,18 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
           groups, groups_revision: 1,
           labels_notice: "Labels are this fixture's own. Counts cover the loaded history only.",
         });
+      }
+      // `#3510 discord-short-links`. Held rows redrawn by id from the server's own copy alone:
+      // the rows `copyBodies` holds, at the stamp reads now carry, and a row it lacks absent.
+      const bodiesRoute = /^\/api\/v1\/channels\/([^/?]+)\/rendered-bodies$/.exec(String(path));
+      if (bodiesRoute) {
+        const body = options && options.body ? JSON.parse(options.body) : null;
+        page.renderedBodiesCalls.push({ channel: decodeURIComponent(bodiesRoute[1]), body });
+        const ids = [...new Set(((body && body.message_ids) || []).map(String))];
+        return json(200, { channel_id: decodeURIComponent(bodiesRoute[1]),
+          render_stamp: page.renderStamp,
+          bodies: ids.filter((id) => page.copyBodies.has(id))
+            .map((id) => ({ message_id: id, heading: null, ...page.copyBodies.get(id) })) });
       }
       // `#2279 vibe-talk-post-facto-labels`. The menu labels, as the server keeps them: a PUT or
       // DELETE naming one label in its body, answered with the message's labels as served now
@@ -7391,6 +7418,11 @@ const TUNING_BANDS = {
   SENTENCE_STEP_MS: [50, 400,
     "how often the sentence being read aloud is looked for again (`#379 read-aloud-sentences`): " +
     "slower lights a sentence a word or more after the voice reaches it; faster redraws for nothing"],
+  // `#3510 discord-short-links`.
+  CHUNK: [16, 128,
+    "held rows in one rendered-bodies ask when the render stamp moves: fewer turns a channel " +
+    "the page has walked back through into a long train of asks for one snapshot; more than " +
+    "128 is past MAX_RENDERED_BODIES, the route's own bound, so every catch-up would be refused"],
   RECONNECT_RECORDS_WAIT_MS: [1000, 10000,
     "how long a reconnect waits for the call's turns to reach the server before it reads the record " +
     "it hands the new session: shorter builds the record without the turn just said; longer holds " +
@@ -9941,6 +9973,8 @@ function forwardTimeline(page, { complete = true, olderCursor = null } = {}) {
       ...(server.asOf ? { as_of: server.asOf } : {}),
       // `#240 reading-bookmark`: on every read, deltas included, when a test serves it.
       ...(page.serveBookmark ? { bookmark: page.servedBookmark() } : {}),
+      // `#3510`: the render stamp, on deltas as on newest pages, when a test sets one.
+      ...(page.renderStamp !== undefined ? { render_stamp: page.renderStamp } : {}),
     };
     const dismissed = (rows) => rows.map((m) => String(m.id)).filter((id) => page.dealtWith.has(id));
     if (after) {

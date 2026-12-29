@@ -215,6 +215,44 @@ async fn a_pasted_chat_link_resolves_to_its_message() {
 }
 
 #[tokio::test]
+async fn a_pasted_discord_thread_link_resolves_under_its_parent() {
+    // `#3510 discord-short-links`: Discord puts the thread where a
+    // channel stands in its address, so the go-to box used to call the
+    // thread a channel this server does not read. The shared snapshot
+    // places it under its parent, reply and bare thread alike.
+    const THREAD: &str = "1581805555037638711";
+    let harness = Harness::snowflake();
+    let reply = format!("https://discord.com/channels/{SNOW_GUILD}/{THREAD}/{SNOW_MESSAGE}");
+    let (status, body) = harness
+        .resolve(
+            SNOW_CHANNEL,
+            &format!("url={}", urlencoding(&reply)),
+            Some(READ_TOKEN),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["channel"]["id"], SNOW_CHANNEL);
+    assert_eq!(body["kind"], "message");
+    assert_eq!(body["message"], SNOW_MESSAGE);
+    assert_eq!(body["thread"], THREAD);
+    assert_eq!(body["service"], "discord");
+
+    let bare = format!("https://discord.com/channels/{SNOW_GUILD}/{THREAD}");
+    let (status, body) = harness
+        .resolve(
+            SNOW_CHANNEL,
+            &format!("url={}", urlencoding(&bare)),
+            Some(READ_TOKEN),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["channel"]["id"], SNOW_CHANNEL);
+    assert_eq!(body["kind"], "thread");
+    assert!(body["message"].is_null(), "{body}");
+    assert_eq!(body["thread"], THREAD);
+}
+
+#[tokio::test]
 async fn a_link_to_an_unread_channel_says_so() {
     let harness = Harness::snowflake();
     let url =

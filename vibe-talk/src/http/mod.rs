@@ -64,6 +64,8 @@ pub mod daily;
 pub mod json_error_layer;
 pub mod panic_layer;
 pub mod redact_layer;
+#[cfg(test)]
+mod render_stamp_tests;
 pub mod voice_socket;
 
 use axum::extract::DefaultBodyLimit;
@@ -689,6 +691,14 @@ fn routes(state: AppState) -> Router {
         .route(
             "/api/v1/channels/{channel_id}/message-labels/{message_id}",
             axum::routing::put(api::add_message_label).delete(api::remove_message_label),
+        )
+        // `#3510 discord-short-links`. Held rows redrawn by id when the render
+        // stamp moves: READ scope, this server's own copy alone with no upstream
+        // call, and NO MCP TOOL, for the pins' reason.
+        .route(
+            "/api/v1/channels/{channel_id}/rendered-bodies",
+            post(api::rendered_bodies)
+                .layer(DefaultBodyLimit::max(api::RENDERED_BODIES_BODY_BYTES)),
         )
         // `#240 reading-bookmark`. The owner's place in a channel's backlog, one per channel. READ
         // scope to see it, WRITE scope to move or clear it — a PUT or DELETE that may carry

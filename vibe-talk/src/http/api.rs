@@ -571,6 +571,15 @@ pub async fn ingest_short_refs(
             "this server has no [render] short_refs_received_dir, so it takes no short-reference snapshots",
         ));
     };
+    // The channel check and the write under the registration lock, which
+    // a removal holds from taking the channel off the list through
+    // forgetting its snapshot (`#3510`). Without it a heartbeat that
+    // checked a moment before a removal could write the snapshot back a
+    // moment after the removal forgot it, and a channel nobody reads
+    // would keep its references on disk until the orphan sweep. Parsing
+    // and proving stay outside, so the lock is held for a lookup and one
+    // bounded file write.
+    let _registration = state.channel_registration_lock.lock().await;
     if state.channel(&snapshot.channel).is_none() {
         return Err(OpError::UnknownChannel.into());
     }
@@ -3035,6 +3044,12 @@ pub struct PageResponse {
     /// The menu labels' revision, as on a timeline read (`#2279 vibe-talk-post-facto-labels`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub labels_revision: Option<i64>,
+    /// The render stamp these bodies were drawn under, as on a timeline
+    /// read (`#3510 discord-short-links`). Present only when bodies were
+    /// drawn (`render=html`): a read that drew nothing has no stamp to
+    /// vouch for, and a page must not take one from it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub render_stamp: Option<String>,
     /// This channel's bookmark, as on a timeline read. `#240 reading-bookmark`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bookmark: Option<crate::store::Bookmark>,
@@ -3088,14 +3103,21 @@ pub async fn page(
     let excluded = classification.excluded(system_wanted(query.include_system));
     step.messages
         .retain(|message| !excluded.excludes_message(message));
-    if query.render == Some(RenderQuery::Html) {
+    // `#3510`: captured before drawing, as on the timeline. This route
+    // annotates nothing — a flat channel's threads aren't named here — so
+    // what moves its stamp is a snapshot, or a key another read learned.
+    let render_stamp = if query.render == Some(RenderQuery::Html) {
+        let stamp = crate::render::link_stamp(state.post_keys.boot_id());
         crate::render::fill(
             &state.config,
             &state.headings,
             &step.channel,
             &mut step.messages,
         );
-    }
+        Some(stamp)
+    } else {
+        None
+    };
     // `#427 server-thread-hues`: each message carries its thread's colour, rendered or not — it
     // is a number, not a second copy of the body, and the read that meets a thread colours it.
     ops::attach_message_hues(&state, caller, &step.channel.id, &mut step.messages).await;
@@ -3112,6 +3134,7 @@ pub async fn page(
     Ok(Json(PageResponse {
         pins_revision,
         labels_revision: ops::labels_revision(&state),
+        render_stamp,
         bookmark,
         returned: step.returned(),
         channel: step.channel,
@@ -3749,6 +3772,9 @@ pub async fn transcript_thread(
         pins_revision: None,
         thread_pins_revision: None,
         labels_revision: None,
+        // A transcript day's rows join no channel store, and this route
+        // annotates nothing, so there's no stamp for a page to compare.
+        render_stamp: None,
         channel_summary: None,
         newest_pins: Vec::new(),
         bookmark: None,
@@ -3764,6 +3790,64 @@ pub async fn transcript_thread(
         classification_pending,
         untrusted_content_notice: untrusted::NOTICE,
     })))
+}
+
+/// Annotate a page, then draw it, answering the stamp it was drawn under.
+/// `#3510 discord-short-links`: the order is the fix, so both routes that
+/// annotate take it from here rather than each remembering it.
+///
+/// Annotation is where this server learns a thread's key — which parent an
+/// unnamed Discord thread belongs to — and a link drawn before it has
+/// nothing to place that thread with, so the very answer that learned the
+/// key drew the thread as a channel the page doesn't serve. No delta
+/// carries the row again, which left it external until some full read
+/// happened to. Annotation also adds the threads renamed since a delta's
+/// cursor, and those roots now draw here too instead of riding in on the
+/// HTML an earlier request left in the kept copy.
+///
+/// The stamp is captured between the two, deliberately. Captured after
+/// drawing, a snapshot landing mid-request would stamp bodies drawn
+/// without it as current; captured before annotation, it wouldn't cover
+/// the keys this request just learned. Knowledge that moves during the
+/// drawing therefore leaves the stamp behind, and the page's next read
+/// sees the difference and catches up.
+///
+/// `#217 markdown-blocks`: rendering is here and not in `ops`, because
+/// these routes' only reader is the page and the operations under them are
+/// shared with paths toward a model. `#2060` Part B: a test read must not
+/// record heading tags either (the recording is a write to shared
+/// rendering state), so it takes the readonly fill, as read-scope search
+/// does. `#182 thread-display-names`: known names and sentences ride along
+/// on every thread list and thread heading; due threads are queued for the
+/// background, and only for a caller with write scope, because a read
+/// token never spends the model or fills the cache.
+async fn annotate_then_render(
+    state: &AppState,
+    caller: Scope,
+    channel: &crate::model::ChannelInfo,
+    request: &crate::threads::TimelineRequest,
+    page: &mut crate::threads::TimelinePage,
+    classification: &crate::classification::Classification,
+) -> String {
+    state
+        .thread_names
+        .annotate_for(
+            &crate::summarize::threads::ThreadDeps::from_state(state),
+            &channel.id,
+            request,
+            page,
+            caller >= crate::auth::Scope::Write,
+            Some(classification),
+            ops::Writes::in_memory_for(caller),
+        )
+        .await;
+    let stamp = crate::render::link_stamp(state.post_keys.boot_id());
+    if caller == Scope::TestRead {
+        crate::render::fill_page_readonly(&state.config, &state.headings, channel, page);
+    } else {
+        crate::render::fill_page(&state.config, &state.headings, channel, page);
+    }
+    stamp
 }
 
 /// `GET /api/v1/channels/{channel_id}/timeline` — all views share one allowlist boundary.
@@ -3898,31 +3982,17 @@ pub async fn timeline(
     // reader is the page. A write-scope read colours threads it is the first to meet; a
     // read-scope one only carries colours already assigned, and the page falls back for the rest.
     ops::attach_page_hues(&state, caller, &channel.id, &mut page).await;
-    // `#217 markdown-blocks`. Here and not in `ops::timeline`: this route's only reader is the
-    // page, and the operation under it is shared with paths toward a model.
-    // `#2060` Part B: a test read must not record heading tags either
-    // (the recording is a write to shared rendering state), so it takes
-    // the readonly fill, as read-scope search does.
-    if caller == Scope::TestRead {
-        crate::render::fill_page_readonly(&state.config, &state.headings, &channel, &mut page);
-    } else {
-        crate::render::fill_page(&state.config, &state.headings, &channel, &mut page);
-    }
-    // `#182 thread-display-names`. Known names and sentences ride along on every thread list and
-    // thread heading; due threads are queued for the background, and only for a caller with write
-    // scope, because a read token never spends the model or fills the cache.
-    state
-        .thread_names
-        .annotate_for(
-            &crate::summarize::threads::ThreadDeps::from_state(&state),
-            &channel.id,
-            &request,
-            &mut page,
-            caller >= crate::auth::Scope::Write,
-            Some(&classification),
-            ops::Writes::in_memory_for(caller),
-        )
-        .await;
+    // `#3510`: annotation learns the thread keys, so it runs before a
+    // body is drawn, and the stamp between them is what the page compares.
+    let render_stamp = annotate_then_render(
+        &state,
+        caller,
+        &channel,
+        &request,
+        &mut page,
+        &classification,
+    )
+    .await;
     // `#222 unread-replies`. Main's newest page and its deltas also say which replies in its threads
     // are Done, which its own rows cannot: Main shows a root and none of its replies. Not on a step
     // back, whose roots are older than anything the reader is waiting on; not in a channel scoped
@@ -3957,6 +4027,7 @@ pub async fn timeline(
         thread_pins_revision: thread_facts.thread_pins_revision,
         // `#2279`: from memory, no store read: the index is written through on every change.
         labels_revision: ops::labels_revision(&state),
+        render_stamp: Some(render_stamp),
         channel_summary: thread_facts.channel_summary,
         newest_pins: thread_facts.newest_pins,
         bookmark,
@@ -9198,7 +9269,7 @@ pub struct PinnedThreadsQuery {
 /// thread-picker-pinned-paging`.
 ///
 /// The summaries pass through the timeline route's serve-time pipeline in its order
-/// — classification, hues, rendering, filed names, thread facts — so a pinned
+/// — classification, hues, filed names, rendering, thread facts — so a pinned
 /// row agrees with the same thread's card everywhere else.
 pub async fn pinned_threads(
     State(state): State<AppState>,
@@ -9241,28 +9312,24 @@ pub async fn pinned_threads(
         None,
     );
     ops::attach_page_hues(&state, caller, &channel.id, page).await;
-    if caller == Scope::TestRead {
-        crate::render::fill_page_readonly(&state.config, &state.headings, &channel, page);
-    } else {
-        crate::render::fill_page(&state.config, &state.headings, &channel, page);
-    }
     let request = crate::threads::TimelineRequest {
         view: crate::threads::TimelineView::Threads,
         limit,
         ..crate::threads::TimelineRequest::default()
     };
-    state
-        .thread_names
-        .annotate_for(
-            &crate::summarize::threads::ThreadDeps::from_state(&state),
-            &channel.id,
-            &request,
-            page,
-            caller >= crate::auth::Scope::Write,
-            Some(&answered.classification),
-            ops::Writes::in_memory_for(caller),
-        )
-        .await;
+    // `#3510`: the timeline's pipeline in its order, annotation first, so
+    // a pinned card that teaches this server its thread's parent doesn't
+    // draw its own link external. The stamp isn't carried: these summaries
+    // join the thread list's store, whose timeline reads carry it.
+    let _stamp = annotate_then_render(
+        &state,
+        caller,
+        &channel,
+        &request,
+        page,
+        &answered.classification,
+    )
+    .await;
     let thread_facts = ops::attach_thread_facts(
         &state,
         &channel.id,
@@ -9425,6 +9492,70 @@ pub async fn message_labels(
         channel_id: channel.id,
         messages,
         revision,
+    })))
+}
+
+/// The most ids one rendered-bodies ask may name (`#3510`). A page's
+/// candidates are the held rows a chat link could change, which is
+/// ordinarily a handful; the bound keeps one ask to one copy lookup and a
+/// page of rendering, and a page holding more asks in chunks.
+pub const MAX_RENDERED_BODIES: usize = 128;
+
+/// The body a rendered-bodies ask may carry: [`MAX_RENDERED_BODIES`] ids
+/// of at most 1024 bytes each, with room for the JSON around them.
+pub const RENDERED_BODIES_BODY_BYTES: usize = 256 * 1024;
+
+/// `POST /api/v1/channels/{channel_id}/rendered-bodies` — held rows
+/// redrawn by id from this server's own copy alone (`#3510
+/// discord-short-links`). Read scope, and no MCP tool, for the pins'
+/// reason: only the page holds rendered rows.
+///
+/// A POST although it changes nothing a caller can see, because the ask is
+/// a list of ids and a query string would cap it far below the bound. Ids
+/// and never words: the copy says what a message says, exactly as speech
+/// preparation insists, so this can't become a way to render arbitrary
+/// text or to learn where a constructed link would go. A row the copy
+/// lacks is absent rather than fetched — no upstream call happens here,
+/// before the answer or behind it.
+pub async fn rendered_bodies(
+    State(state): State<AppState>,
+    _scope: ReadScope,
+    Path(channel_id): Path<String>,
+    Json(request): Json<crate::contract::RenderedBodiesRequest>,
+) -> Result<Response, ApiError> {
+    if request.message_ids.len() > MAX_RENDERED_BODIES {
+        return Err(ApiError::bad_request(format!(
+            "message_ids may name at most {MAX_RENDERED_BODIES} messages"
+        )));
+    }
+    if request.message_ids.iter().any(|id| {
+        id.as_str().trim().is_empty()
+            || id.as_str().len() > 1024
+            || id.as_str().chars().any(char::is_control)
+    }) {
+        return Err(ApiError::bad_request(
+            "message_ids must be non-empty message identifiers",
+        ));
+    }
+    let ids: Vec<String> = request.message_ids.iter().map(|id| id.0.clone()).collect();
+    let (channel, mut messages) = ops::held_bodies(&state, &channel_id, &ids).await?;
+    // Before drawing, as on the timeline: knowledge that moves during the
+    // drawing leaves this stamp behind, and the page catches up again
+    // rather than trusting bodies drawn without it.
+    let render_stamp = crate::render::link_stamp(state.post_keys.boot_id());
+    crate::render::fill(&state.config, &state.headings, &channel, &mut messages);
+    Ok(no_store(Json(crate::contract::RenderedBodiesResponse {
+        channel_id: channel.id,
+        render_stamp,
+        bodies: messages
+            .into_iter()
+            .map(|message| crate::contract::RenderedBody {
+                message_id: message.id,
+                content: message.content,
+                content_html: message.content_html,
+                heading: message.heading,
+            })
+            .collect(),
     })))
 }
 

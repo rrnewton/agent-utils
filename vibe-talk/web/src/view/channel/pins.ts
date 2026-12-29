@@ -313,6 +313,9 @@ export interface PinnedMessages {
   forgetPins(channel?: string): void;
   notePinsRevision(revision: unknown): void;
   ensurePins(): void;
+  /** Read the list again when it's already loaded (`#3510`): a pin keeps a rendered body
+   * of its own, so a moved render stamp leaves it external exactly as it leaves a row. */
+  reloadPins(): void;
   drawRowPin(row: Element): void;
   renderPins(): void;
   pinnedMessages(): Message[];
@@ -367,6 +370,12 @@ export function createPinnedMessages(deps: PinnedMessagesDependencies): PinnedMe
 
   function ensurePins(): void {
     (pinSync as { ensure(): void }).ensure();
+  }
+
+  function reloadPins(): void {
+    const channel = currentChannelId();
+    if (!channel || pinStore.revision() === null || pinStore.inFlight()) return;
+    deps.guard(() => pinSync.load());
   }
 
   function drawRowPin(row: Element): void {
@@ -461,7 +470,7 @@ export function createPinnedMessages(deps: PinnedMessagesDependencies): PinnedMe
   }
 
   return {
-    pinStore, freshPinsView, pinsView, isPinnedId, forgetPins, notePinsRevision, ensurePins,
+    pinStore, freshPinsView, pinsView, isPinnedId, forgetPins, notePinsRevision, ensurePins, reloadPins,
     drawRowPin, renderPins, pinnedMessages, syncPinnedList, setPinnedOnly, togglePin,
   };
 }

@@ -376,7 +376,11 @@ backend = "elevenlabs"
 # credential and read by the same reader. Absent, that route refuses. Never
 # name a local file above for a channel that also pushes: the reader merges
 # per (channel, n), so a stale local copy keeps pruned entries alive, and the
-# route refuses that channel rather than merging two truths.
+# route refuses that channel rather than merging two truths. The directory is
+# scanned as it stands (#3510), so a channel added in the app joins the reader
+# when its first snapshot lands, and taking a channel off the list clears its
+# received document. Discord snowflakes push exactly as Slack timestamps do,
+# and a body cached before a snapshot arrives redraws once it lands.
 # short_refs_received_dir = "/home/you/.local/state/vibe-talk/short-refs"
 # Where :issue:NNNN in message text points: an https template holding exactly one {n}.
 # Absent, issue references stay plain text.

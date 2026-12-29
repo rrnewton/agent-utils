@@ -4438,6 +4438,59 @@ impl StateStore for SqliteStore {
         .await
     }
 
+    async fn summaries_with_prefix(
+        &self,
+        version: &str,
+        prefix: &str,
+        limit: u32,
+    ) -> Result<Vec<(SummaryKey, CachedSummary)>, StoreError> {
+        let version = version.to_owned();
+        let prefix = prefix.to_owned();
+        self.with_connection(move |connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT channel_id, message_id, content_hash, summary, cut_at, made_at_ms
+                     FROM summaries
+                     WHERE version = ?1 AND substr(message_id, 1, length(?2)) = ?2
+                     ORDER BY made_at_ms DESC, channel_id ASC, message_id ASC,
+                              content_hash ASC
+                     LIMIT ?3",
+                )
+                .map_err(backend)?;
+            let rows = statement
+                .query_map(rusqlite::params![version, prefix, limit], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })
+                .map_err(backend)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (channel, message, hash, text, cut_at, made_at_ms) = row.map_err(backend)?;
+                out.push((
+                    SummaryKey {
+                        channel: ChannelId(channel),
+                        message: MessageId(message),
+                        content_hash: u64::from_str_radix(&hash, 16).unwrap_or(0),
+                        version: version.clone(),
+                    },
+                    CachedSummary {
+                        text,
+                        cut_at: cut_at.map(|at| u32::try_from(at).unwrap_or(u32::MAX)),
+                        made_at_ms,
+                    },
+                ));
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     async fn cache_summary(
         &self,
         key: &SummaryKey,
@@ -6075,6 +6128,75 @@ mod tests {
             ..key.clone()
         };
         assert_eq!(store.cached_summary(&elsewhere).await.expect("miss"), None);
+    }
+
+    #[tokio::test]
+    async fn summaries_with_a_prefix_answer_newest_first_under_their_limit() {
+        // `#3510 discord-short-links`: the startup preload of filed
+        // thread names reads the real table, not only the fake.
+        let dir = TempDir::new("sqlite-prefix");
+        let store = store(&dir, Retention::default());
+        let key = |channel: &str, message: &str, version: &str| SummaryKey {
+            channel: ChannelId(channel.to_owned()),
+            message: MessageId(message.to_owned()),
+            content_hash: 0,
+            version: version.to_owned(),
+        };
+        for (held, text) in [
+            (
+                key("c1", "thread-name:t1", super::super::KEPT_VERSION),
+                "one",
+            ),
+            (
+                key("c2", "thread-name:t2", super::super::KEPT_VERSION),
+                "two",
+            ),
+            (
+                key("c1", "thread-sentence:t1", super::super::KEPT_VERSION),
+                "sentence",
+            ),
+            (key("c1", "thread-name:t3", "current"), "other version"),
+        ] {
+            store.cache_summary(&held, text, None).await.expect("cache");
+        }
+        // Touch t1's row into the past, so newest-first is measured
+        // rather than hoped for from write order inside one millisecond.
+        store
+            .with_connection(|connection| {
+                connection
+                    .execute(
+                        "UPDATE summaries SET made_at_ms = made_at_ms - 1000
+                         WHERE message_id = 'thread-name:t1'",
+                        [],
+                    )
+                    .map_err(backend)?;
+                Ok(())
+            })
+            .await
+            .expect("age t1");
+        let held = store
+            .summaries_with_prefix(super::super::KEPT_VERSION, "thread-name:", 10)
+            .await
+            .expect("prefix");
+        assert_eq!(
+            held.iter()
+                .map(|(key, hit)| (
+                    key.channel.as_str(),
+                    key.message.as_str(),
+                    hit.text.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("c2", "thread-name:t2", "two"),
+                ("c1", "thread-name:t1", "one")
+            ]
+        );
+        let limited = store
+            .summaries_with_prefix(super::super::KEPT_VERSION, "thread-name:", 1)
+            .await
+            .expect("limited");
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].1.text, "two", "the newest survives the limit");
     }
 
     #[tokio::test]
@@ -9111,6 +9233,17 @@ mod tests {
                     hit.map(|h| (h.text, h.cut_at))
                 ));
             }
+            // `#3510`: the filed-name preload's read, instants aside.
+            said.push(format!(
+                "{:?}",
+                store
+                    .summaries_with_prefix(KEPT_VERSION_FOR_TESTS, "thread-name:", 10)
+                    .await
+                    .map(|held| held
+                        .into_iter()
+                        .map(|(key, hit)| (key, hit.text, hit.cut_at))
+                        .collect::<Vec<_>>())
+            ));
             said.push(format!(
                 "{:?}",
                 store.touch_summary(&key("1000000000000000100", "v2")).await
@@ -9143,6 +9276,12 @@ mod tests {
         ));
         assert!(matches!(
             disabled.rekey_summaries("v1", "v2", 640).await,
+            Err(StoreError::Unavailable(_))
+        ));
+        assert!(matches!(
+            disabled
+                .summaries_with_prefix(KEPT_VERSION_FOR_TESTS, "thread-name:", 10)
+                .await,
             Err(StoreError::Unavailable(_))
         ));
         assert!(matches!(

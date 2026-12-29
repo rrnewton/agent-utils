@@ -3849,11 +3849,12 @@ or `…/issues/{n}` for a plain issue tracker). With them, a request prompt's he
 prints its thread's permalink beside its number, `agentctl chat thread` and the
 per-request `reply_alias`/`thread_permalink` fields of `agentctl chat status` name
 the same link, and the reply references `:thread:060`, `:email:1846` and
-`:issue:658` render as clickable links (each message's `:email:` number is printed
+`:issue:658` render as clickable links, as do the emoji forms `🧵060` and
+`✉️1846`, with one space allowed before the number (each message's `:email:` number is printed
 beside it). Permalinks are built locally from the configured origin, the
 channel id and the thread root `ts`; no provider call is made to form one, and a
 part that cannot be read forms no link. Plain numbers and bare `#658` are never
-rewritten by the reference pass. An unresolvable reference stays tagged plain
+rewritten by the reference pass. An unresolvable reference stays as written, plain
 text and is reported as a warning by `agentctl chat reply` (captured replies
 log it); `thread NNN`, `reply NNN` and `per your NNNN` naming a retained thread
 are rewritten to the linked tagged form and reported, and other bare-looking
@@ -3868,7 +3869,10 @@ server and Copy Server ID). Threads then link to
 `https://discord.com/channels/<server>/<thread>` and messages to
 `https://discord.com/channels/<server>/<channel or thread>/<message>`, written as
 Markdown links, which Discord draws. `short-refs.json` holds the bare Discord ids where
-Slack's timestamps stand.
+Slack's timestamps stand, and the snapshot publisher offers them in that shape,
+a snowflake beside a canonical timestamp under one rule with the sink proof
+and the consumer (#3510 discord-short-links); it once demanded Slack's shape
+of every entry, so a Discord bridge's snapshots went nowhere.
 
 The bridge's own replies are numbered from the same counter as the messages it
 receives: `agentctl chat reply` prints the number as `message` (`:email:NNN`), and

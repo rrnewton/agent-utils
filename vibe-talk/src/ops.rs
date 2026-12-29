@@ -2957,6 +2957,42 @@ pub async fn held_message(
     Ok(held.pop())
 }
 
+/// The messages of an allowlisted channel this server's copy holds whole,
+/// of the ids asked for, in the order they were asked for and each once.
+/// `#3510 discord-short-links`: the rows behind a render-stamp catch-up,
+/// answered from the copy alone with no upstream call, as an `around`
+/// read is. An id the copy lacks is absent rather than fetched, because
+/// a page asking about its own held rows must not become a way to read
+/// the provider by id in bulk. Explicit ids are an explicit ask, so a
+/// system or transcript row answers as [`message_by_id`] answers it; the
+/// page only ever asks about rows a read already gave it.
+///
+/// # Errors
+///
+/// [`OpError::UnknownChannel`] for a channel outside the allowlist.
+pub async fn held_bodies(
+    state: &AppState,
+    channel_id: &str,
+    message_ids: &[String],
+) -> Result<(ChannelInfo, Vec<Message>), OpError> {
+    let channel = allowed(state, channel_id).await?;
+    let mut held = state
+        .message_cache
+        .held_messages(&channel.id, None, message_ids)
+        .await;
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut messages: Vec<Message> = message_ids
+        .iter()
+        .filter(|id| seen.insert(id.as_str()))
+        .filter_map(|id| held.remove(id))
+        .collect();
+    stamp(state, &mut messages);
+    crate::noise::filter_for(state, &channel.id)
+        .await
+        .mark(&mut messages);
+    Ok((channel, messages))
+}
+
 /// One message in full, by id, within the recent window. Read scope.
 ///
 /// On a provider that looks messages up by id itself ([`looks_up_by_ids`]), anywhere in the
@@ -16958,7 +16994,12 @@ pub async fn resolve_short_ref(
             }
         }
         RefQuery::Link(address) => {
-            let Some(target) = crate::message_links::recognize(address) else {
+            // `#3510`: a pasted Discord thread link places under its parent
+            // the same way a drawn one does, rather than naming a channel
+            // this server does not read.
+            let Some(target) = crate::message_links::recognize(address)
+                .map(|t| crate::short_refs::linked(t).target)
+            else {
                 return Err(OpError::UnresolvedRef(
                     "That link is not a message link this server recognises.".to_owned(),
                 ));
@@ -18653,6 +18694,10 @@ pub async fn forget_channel_summaries(
     // Nothing more is read there to name a thread either (remote-ops-audit W5).
     thread_names.forget_channel_queue(channel);
     thread_names.forget_channel_sentences(channel);
+    // `#3510 discord-short-links`: its received short references go too,
+    // or a directory scan keeps a removed channel's numbers alive while
+    // the route refuses it fresh ones.
+    crate::short_refs::forget_received(channel.as_str());
     match store.forget_channel_summaries(channel).await {
         Ok(deleted) => deleted,
         Err(crate::store::StoreError::Unavailable(_)) => 0,

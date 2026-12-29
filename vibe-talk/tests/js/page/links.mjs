@@ -11,7 +11,7 @@ import { cycleView, CHANNEL, DISCORD_POLL_MS, OTHER_CHANNEL, CSS, GLYPHS, HOLD_M
   assertMarkupContains, assistantSays, atBottomOf, backFacts, backlog, brokenModule, brokenScript,
   chooseMode, nameTranscriptDay, openTranscriptDay, cssBlock, cssRules, doneButton, enterChannel, enterDocs, inReadingMode, linkPairs, linksOf, longMessage, message, mouseTo, newPage,
   focused, forwardTimeline, pagedTimeline, passTime, pickThread, press, reReadChannel, readAloudMessages, reloadWith, reopenedChannel, replyButton,
-  replyInStream, rowMore,
+  replyInStream, rowMore, savedScopes, json,
   rowMoreButton, rowMoreMenu, rowState, rowWithId, search, showDiscord, showLinks, sideIds, sideRow, signIn,
   sourceConstant, startTalking, statusText, storedPin, tapKind, tapPin, test, threadBadge, threadData, twoColumns,
   turnTodoOn, unfiltered, untilDeepLink, upstreamReadButton, togglePinned, serveByChannel } from "./fixture.mjs";
@@ -135,6 +135,196 @@ test("`#543 in-app-message-links`: a marked link to a channel this app reads is 
     { service: "gchat", channel: "spaces/A", message: "spaces/A/messages/T.M", thread: null });
   assert.equal(GLYPHS.messageLinkRef("slack:C1:2"), null);
   assert.equal(GLYPHS.messageLinkRef(":C1::"), null);
+});
+
+test("`#3510 discord-short-links`: a full Discord thread link the server placed under its parent and drew as ✉️942 is this app's, and its tap is kept in the app", async () => {
+  const page = newPage();
+  await signIn(page);
+  const full = "https://discord.com/channels/1538907155300745000/1581805555037638708/1581807588520099933";
+  await showDiscord(page, [
+    linkMessage("8000000000000000100", full, msgMark(CHANNEL.id, "1581807588520099933", "1581805555037638708"), "✉️942"),
+    message({ id: "8000000000000000101", content: "after" }),
+  ]);
+  await page.settle();
+  const link = linkIn(rowWithId(page, "8000000000000000100"));
+  assert.equal(link.text(), "✉️942", "the page renamed the server's short link");
+  assert.ok(link.hasAttribute("data-in-app"), "a placed Discord thread link is not the app's");
+  assert.equal(link.getAttribute("href"), full, "the Discord address under the link changed");
+  assert.equal(link.getAttribute("title"), "Opens here");
+  const tap = await tapLink(page, link);
+  assert.equal(tap.prevented, true, "the tap was left to the browser, which would leave the app");
+});
+
+// `#3510 discord-short-links`, the page's own rows. Fixing the server's render cache wasn't
+// enough, because the page keeps rendered rows of its own: a delta carries message changes
+// rather than render changes, a full newest-page reconcile can wait fifteen minutes, saved
+// `content_html` survived reloads, and a row older than the newest page stayed external until
+// some read happened to carry it again. Every timeline answer now carries the stamp of the
+// link knowledge its bodies were drawn under, and a moved stamp makes the page redraw the
+// held rows a link could change, by id, from the server's own copy.
+
+const STAMP_THREAD = "1581805555037638708";
+const STAMP_MESSAGE = "1581807588520099933";
+const STAMP_FULL = `https://discord.com/channels/1538907155300745000/${STAMP_THREAD}/${STAMP_MESSAGE}`;
+/** The full link as the server drew it before it knew the thread: the thread as a channel. */
+const externalLink = (id, lead = "see") => message({
+  id, content: `${lead} ${STAMP_FULL} for the answer`,
+  content_html: `<p>${lead} <a href="${STAMP_FULL}" data-msg="${msgMark(STAMP_THREAD, STAMP_MESSAGE)}" ${MSG_LINK_ATTRS}>${STAMP_FULL}</a> for the answer</p>\n`,
+});
+/** What the server's copy answers for that row once a snapshot has placed and numbered it. */
+const placedBody = (held, lead = "see") => ({
+  content: held.content,
+  content_html: `<p>${lead} <a href="${STAMP_FULL}" data-msg="${msgMark(CHANNEL.id, STAMP_MESSAGE, STAMP_THREAD)}" data-shortref="email" ${MSG_LINK_ATTRS}>✉️942</a> for the answer</p>\n`,
+});
+
+test("`#3510 discord-short-links`: a delta whose render stamp moved redraws the held rows it does not carry, keeping place and Done, and asks once", async () => {
+  const page = newPage();
+  page.threadingSupported = true;
+  const older = externalLink("8000000000000000100");
+  // A bare number the server couldn't resolve stayed ordinary words, with no HTML at all,
+  // and an unknown emoji stayed dotted: both can change when a snapshot lands.
+  const bare = message({ id: "8000000000000000101", content: "message 942 has the answer" });
+  const dotted = message({ id: "8000000000000000102", content: "and ✉️942 too",
+    content_html: "<p>and <span class=\"shortref-unknown\">✉️942</span> too</p>\n" });
+  const fillers = Array.from({ length: 12 }, (_unused, i) =>
+    message({ id: String(8000000000000000200 + i), content: longMessage(`filler ${i}`) }));
+  page.messages = [older, bare, dotted, ...fillers];
+  page.dealtWith.add(older.id);
+  page.renderStamp = "stamp-a";
+  const server = forwardTimeline(page);
+  await signIn(page);
+  await showDiscord(page, page.messages);
+  await page.settle();
+  assert.equal(linkIn(rowWithId(page, older.id)).text(), STAMP_FULL,
+    "the premise is the whole external address on screen");
+  assert.ok(!linkIn(rowWithId(page, older.id)).hasAttribute("data-in-app"));
+  assert.equal(rowWithId(page, older.id).getAttribute("data-archived"), "true");
+  assert.equal(page.renderedBodiesCalls.length, 0, "a first read asked for a redraw it did not need");
+  // The reader is scrolled up to the older row, as somebody reading a backlog is.
+  const area = page.el("scroll-area");
+  area.scrollTop += rowWithId(page, older.id).getBoundingClientRect().top - area.getBoundingClientRect().top - 40;
+  await area.dispatch("scroll");
+  await page.settle();
+  const top = rowWithId(page, older.id).getBoundingClientRect().top;
+
+  // A snapshot lands on the server and somebody posts. The poll is a delta, so it carries
+  // the new message and none of the rows above; only the stamp says their bodies are old.
+  page.copyBodies.set(older.id, placedBody(older));
+  page.copyBodies.set(bare.id, { content: bare.content,
+    content_html: `<p><a href="${STAMP_FULL}" data-msg="${msgMark(CHANNEL.id, STAMP_MESSAGE, STAMP_THREAD)}" data-shortref="email" ${MSG_LINK_ATTRS}>message 942</a> has the answer</p>\n` });
+  page.copyBodies.set(dotted.id, { content: dotted.content,
+    content_html: `<p>and <a href="${STAMP_FULL}" data-msg="${msgMark(CHANNEL.id, STAMP_MESSAGE, STAMP_THREAD)}" data-shortref="email" ${MSG_LINK_ATTRS}>✉️942</a> too</p>\n` });
+  const fresh = message({ id: "8000000000000000300", content: "posted after the snapshot",
+    timestamp: new Date(Date.parse(fillers[fillers.length - 1].timestamp) + 60000).toISOString() });
+  server.post(fresh);
+  page.renderStamp = "stamp-b";
+  const reads = server.reads.length;
+  await reReadChannel(page);
+  await page.settle();
+  assert.ok(server.reads.slice(reads).some((read) => read.after !== null),
+    "the premise is a delta poll, not a full read that would carry the rows itself");
+  assert.equal(page.renderedBodiesCalls.length, 1,
+    `one bounded catch-up, not ${page.renderedBodiesCalls.length}`);
+  assert.deepStrictEqual(
+    [...page.renderedBodiesCalls[0].body.message_ids].sort(),
+    [older.id, bare.id, dotted.id].sort(),
+    "only the held rows a link could change were asked for");
+  const link = linkIn(rowWithId(page, older.id));
+  assert.equal(link.text(), "✉️942", "the row no delta carried still shows the whole address");
+  assert.ok(link.hasAttribute("data-in-app"), "the redrawn link is not the app's");
+  assert.equal(linkIn(rowWithId(page, bare.id)).text(), "message 942");
+  assert.ok(linkIn(rowWithId(page, bare.id)).hasAttribute("data-in-app"));
+  assert.equal(linkIn(rowWithId(page, dotted.id)).text(), "✉️942");
+  assert.equal(rowWithId(page, older.id).getAttribute("data-archived"), "true",
+    "the redraw took Done off the row");
+  assert.ok(Math.abs(rowWithId(page, older.id).getBoundingClientRect().top - top) <= 1,
+    `the redraw moved the reader from ${top} to ${rowWithId(page, older.id).getBoundingClientRect().top}`);
+  const saved = savedScopes(page)[CHANNEL.id];
+  assert.equal(saved.renderStamp, "stamp-b", "the saved copy does not say what it was drawn under");
+  assert.ok(saved.messages.find((m) => m.id === older.id).content_html.includes("✉️942"),
+    "the saved copy kept the external body for the next reload");
+  // The same stamp again is no change, however often the poll runs.
+  await reReadChannel(page);
+  await page.settle();
+  assert.equal(page.renderedBodiesCalls.length, 1, "an unmoved stamp asked again");
+});
+
+test("`#3510 discord-short-links`: saved rows older than the newest page redraw after a reload, and a row the copy lacks keeps no stale HTML", async () => {
+  const first = newPage();
+  first.threadingSupported = true;
+  const older = externalLink("8000000000000000100");
+  const lost = externalLink("8000000000000000101", "also");
+  const newest = message({ id: "8000000000000000300", content: "the newest words",
+    timestamp: new Date(Date.parse(lost.timestamp) + 60000).toISOString() });
+  first.messages = [older, lost, newest];
+  first.renderStamp = "stamp-a";
+  forwardTimeline(first);
+  await signIn(first);
+  await showDiscord(first, first.messages);
+  await first.settle();
+  assert.equal(savedScopes(first)[CHANNEL.id].renderStamp, "stamp-a");
+
+  // A reload after the snapshot landed. The newest page holds one row, so neither older
+  // row comes back on a read; the saved copy is all the page has of them. The server's copy
+  // holds the first and has lost the second, as an erased or aged-out copy would.
+  let server = null;
+  const page = reloadWith(first.storage, [older, lost, newest], (p) => {
+    p.threadingSupported = true;
+    p.renderStamp = "stamp-b";
+    p.copyBodies.set(older.id, placedBody(older));
+    server = forwardTimeline(p);
+    server.newestLimit = 1;
+  });
+  await reopenedChannel(page);
+  await page.settle();
+  await page.settle();
+  assert.equal(page.renderedBodiesCalls.length, 1, "the reload never caught its saved rows up");
+  assert.equal(linkIn(rowWithId(page, older.id)).text(), "✉️942",
+    "a saved row older than the newest page stayed external after the reload");
+  assert.ok(linkIn(rowWithId(page, older.id)).hasAttribute("data-in-app"));
+  const saved = savedScopes(page)[CHANNEL.id];
+  assert.ok(saved.messages.find((m) => m.id === older.id).content_html.includes("✉️942"));
+  // The row the copy lacks isn't saved as current, and its stale HTML isn't saved at all:
+  // the stamp stays where it was, so a later reload tries again rather than trusting it.
+  assert.equal(saved.renderStamp, "stamp-a", "a catch-up that couldn't finish claimed the new stamp");
+  const savedLost = saved.messages.find((m) => m.id === lost.id);
+  assert.ok(!savedLost.content_html, `stale HTML survived in the saved copy: ${savedLost.content_html}`);
+  assert.equal(savedLost.content, lost.content, "the words themselves went with the HTML");
+  // One ask per stamp in this page's life, whatever the poll does next.
+  await reReadChannel(page);
+  await page.settle();
+  assert.equal(page.renderedBodiesCalls.length, 1, "a row the copy lacks made every poll ask again");
+});
+
+test("`#3510 discord-short-links`: a flat channel's kept older rows redraw too, and its saved page says the stamp", async () => {
+  // Discord with its thread API off is flat, and a flat channel keeps no store: its rows
+  // hold their messages, and a newest page that says older history exists keeps the rows
+  // below it exactly as they were drawn.
+  const page = newPage();
+  const older = externalLink("8000000000000000100");
+  const newest = message({ id: "8000000000000000300", content: "the newest words",
+    timestamp: new Date(Date.parse(older.timestamp) + 60000).toISOString() });
+  let window = [older, newest];
+  page.renderStamp = "stamp-a";
+  page.channelPage = async () => json(200, { channel: CHANNEL, messages: window,
+    has_more: true, next_before: String(window[0].id), dismissed: [], render_stamp: page.renderStamp });
+  await signIn(page);
+  await showDiscord(page, window);
+  await page.settle();
+  assert.equal(linkIn(rowWithId(page, older.id)).text(), STAMP_FULL);
+  assert.equal(savedScopes(page)[CHANNEL.id].renderStamp, "stamp-a");
+  const fresh = message({ id: "8000000000000000400", content: "posted after the snapshot",
+    timestamp: new Date(Date.parse(newest.timestamp) + 60000).toISOString() });
+  window = [newest, fresh];
+  page.copyBodies.set(older.id, placedBody(older));
+  page.renderStamp = "stamp-b";
+  await reReadChannel(page);
+  await page.settle();
+  assert.equal(page.renderedBodiesCalls.length, 1);
+  assert.deepStrictEqual(page.renderedBodiesCalls[0].body.message_ids, [older.id]);
+  assert.equal(linkIn(rowWithId(page, older.id)).text(), "✉️942",
+    "a flat channel's kept row stayed external");
+  assert.equal(savedScopes(page)[CHANNEL.id].renderStamp, "stamp-b");
 });
 
 test("`#543 in-app-message-links`: a tap jumps to a reply — its thread opens over All and the message is landed — as ONE history entry, and Back puts the reader back in All on the message their eye was on, at the same height", async () => {

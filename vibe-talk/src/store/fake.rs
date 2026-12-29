@@ -1978,6 +1978,48 @@ impl StateStore for FakeStore {
             }))
     }
 
+    async fn summaries_with_prefix(
+        &self,
+        version: &str,
+        prefix: &str,
+        limit: u32,
+    ) -> Result<Vec<(SummaryKey, CachedSummary)>, StoreError> {
+        let mut state = self.lock();
+        armed(&mut state)?;
+        let mut held: Vec<(SummaryKey, CachedSummary)> = state
+            .summaries
+            .iter()
+            .filter(|((held_version, _, message, _), _)| {
+                held_version == version && message.starts_with(prefix)
+            })
+            .map(|((_, channel, message, hash), entry)| {
+                (
+                    SummaryKey {
+                        channel: ChannelId(channel.clone()),
+                        message: MessageId(message.clone()),
+                        content_hash: u64::from_str_radix(hash, 16).unwrap_or(0),
+                        version: version.to_owned(),
+                    },
+                    CachedSummary {
+                        text: entry.text.clone(),
+                        cut_at: entry.cut_at,
+                        made_at_ms: entry.made_at_ms,
+                    },
+                )
+            })
+            .collect();
+        // The real store's order, exactly: newest first, ties by key.
+        held.sort_by(|(a_key, a), (b_key, b)| {
+            b.made_at_ms
+                .cmp(&a.made_at_ms)
+                .then_with(|| a_key.channel.as_str().cmp(b_key.channel.as_str()))
+                .then_with(|| a_key.message.as_str().cmp(b_key.message.as_str()))
+                .then_with(|| a_key.content_hash.cmp(&b_key.content_hash))
+        });
+        held.truncate(limit as usize);
+        Ok(held)
+    }
+
     async fn cache_summary(
         &self,
         key: &SummaryKey,

@@ -82,7 +82,7 @@ fn entries(
                 .and_then(Value::as_str)
                 .filter(|v| canonical_ts(v) || crate::upstream_url::is_snowflake(v))
                 .ok_or_else(|| {
-                    format!("its document {list} holds a {field} that is not a canonical timestamp")
+                    format!("its document {list} holds a {field} that is neither a canonical timestamp nor a snowflake")
                 })?;
             value.insert(field.into(), serde_json::json!(stamp));
         }

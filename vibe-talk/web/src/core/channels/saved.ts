@@ -7,6 +7,7 @@ import type { Message, ThreadSummary } from "../../contract/index.ts";
 import { isTranscriptMessage, isTranscriptSummary } from "../transcripts/index.ts";
 import type { ChannelCanon } from "./canon.ts";
 import { threadOf } from "./canon.ts";
+import { withoutStaleHtml } from "./renderstamp.ts";
 
 /** What is kept of one view's cover: not its cursors, which have expired by the time they are read. */
 export interface SavedCover {
@@ -35,6 +36,13 @@ export interface SavedTimeline {
   replyGaps?: Record<string, number>;
   passedOver?: string[];
   settledByDone?: Record<string, number>;
+  /**
+   * `#3510 discord-short-links`: the render stamp these bodies are current at. Absent
+   * from a save that predates it, which the first read after a reload then catches up.
+   * The cache version doesn't move for it, as it didn't for the fields above: an older
+   * page ignores it, and this one reads an older save as unknown rather than current.
+   */
+  renderStamp?: string;
   bookmark?: unknown;
 }
 
@@ -61,11 +69,17 @@ export function savedTimelineOf(canon: ChannelCanon, usedAt: number, bookmark: u
   return {
     mode: "timeline",
     usedAt,
+    // `#3510`: a row a moved stamp left behind keeps its words and loses its HTML, and a
+    // card's root does the same, so no reload draws a body this page knew was old.
     messages: canon.messages.filter((message) => {
       const thread = threadOf(message);
       return !isTranscriptMessage(message) && !(thread !== null && dropped.has(thread));
+    }).map((message) => withoutStaleHtml(message, canon.renderStale)),
+    threads: canon.threads.filter((summary) => !isTranscriptSummary(summary)).map((summary) => {
+      if (!summary.root) return summary;
+      const root = withoutStaleHtml(summary.root, canon.renderStale);
+      return root === summary.root ? summary : { ...summary, root };
     }),
-    threads: canon.threads.filter((summary) => !isTranscriptSummary(summary)),
     views,
     hasThreads: canon.hasThreads,
     ...(canon.threadContainer ? { threadContainer: true } : {}),
@@ -79,6 +93,7 @@ export function savedTimelineOf(canon: ChannelCanon, usedAt: number, bookmark: u
     replyGaps: Object.fromEntries([...canon.replyGaps].filter(([id]) => heldThreads.has(id))),
     passedOver: [...canon.passedOver].filter((id) => heldThreads.has(id)),
     settledByDone: Object.fromEntries([...canon.settledByDone].filter(([id]) => heldThreads.has(id))),
+    ...(canon.renderStamp === null ? {} : { renderStamp: canon.renderStamp }),
     bookmark,
   };
 }
@@ -104,6 +119,8 @@ export function restoreCanon(canon: ChannelCanon, entry: SavedTimeline): void {
     return !isTranscriptMessage(message) && !(thread !== null && dropped.has(thread));
   });
   canon.threads = entry.threads.filter((summary) => !isTranscriptSummary(summary));
+  canon.renderStamp = typeof entry.renderStamp === "string" ? entry.renderStamp : null;
+  canon.renderStale = new Set();
   canon.hasThreads = entry.hasThreads;
   canon.threadContainer = entry.threadContainer === true;
   canon.scope = entry.scope || null;

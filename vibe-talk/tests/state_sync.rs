@@ -2348,6 +2348,14 @@ fn classification() -> Vec<Entry> {
             "/api/v1/channels/{channel_id}/message-labels/{message_id}",
             Class::Local,
         ),
+        // `#3510 discord-short-links`: held rows redrawn from this server's own copy
+        // alone, as an around read is. A row the copy lacks is absent, never fetched,
+        // so no page ask can spend the provider.
+        e(
+            "POST",
+            "/api/v1/channels/{channel_id}/rendered-bodies",
+            Class::Local,
+        ),
         e("GET", "/api/v1/channels/{channel_id}/bookmark", Class::Zero),
         e(
             "PUT",

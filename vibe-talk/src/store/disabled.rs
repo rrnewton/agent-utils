@@ -508,6 +508,15 @@ impl StateStore for DisabledStore {
         refuse()
     }
 
+    async fn summaries_with_prefix(
+        &self,
+        _: &str,
+        _: &str,
+        _: u32,
+    ) -> Result<Vec<(SummaryKey, CachedSummary)>, StoreError> {
+        refuse()
+    }
+
     async fn cache_summary(
         &self,
         _: &SummaryKey,

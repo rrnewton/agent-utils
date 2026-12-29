@@ -8505,6 +8505,8 @@ async fn a_tool_page_carries_no_page_route_dating() {
         dismissed: Vec::new(),
         pins_revision: None,
         labels_revision: None,
+        // No bodies were drawn for a tool page, so no stamp vouches for any.
+        render_stamp: None,
         bookmark: None,
         as_of: page.as_of.clone(),
         refresh_failed: page.refresh_failed.clone(),
@@ -8514,6 +8516,7 @@ async fn a_tool_page_carries_no_page_route_dating() {
     .expect("serializes");
     assert!(!wire.contains("refresh_failed"), "{wire}");
     assert!(!wire.contains("older_pending"), "{wire}");
+    assert!(!wire.contains("render_stamp"), "{wire}");
 }
 
 // `#3207 vibe-talk-older-pending-client`: a `/page` behind read with a

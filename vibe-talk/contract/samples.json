@@ -2087,6 +2087,47 @@
       "replaced": null
     }
   ],
+  "RenderedBodiesRequest": [
+    {
+      "message_ids": [
+        "150",
+        "151"
+      ]
+    },
+    {
+      "message_ids": []
+    }
+  ],
+  "RenderedBodiesResponse": [
+    {
+      "bodies": [
+        {
+          "content": "see ✉️942",
+          "content_html": "<p>see <a href=\"https://discord.com/channels/1/2/3\">✉️942</a></p>\n",
+          "heading": {
+            "cut": 7,
+            "tag": "deploy",
+            "time": "12:00",
+            "title": "the answer"
+          },
+          "message_id": "150"
+        },
+        {
+          "content": "plain words",
+          "content_html": "",
+          "heading": null,
+          "message_id": "151"
+        }
+      ],
+      "channel_id": "100",
+      "render_stamp": "0123456789abcdef:0000000000000001:0000000000000002"
+    },
+    {
+      "bodies": [],
+      "channel_id": "100",
+      "render_stamp": "0123456789abcdef:0000000000000001:0000000000000002"
+    }
+  ],
   "SearchResponse": [
     {
       "hits": [
@@ -2926,6 +2967,7 @@
       "notice": null,
       "page_build": "0123456789abcdef0123456789abcdef",
       "pins_revision": 1790000000000,
+      "render_stamp": "0123456789abcdef:0000000000000001:0000000000000002",
       "returned": 1,
       "thread": null,
       "threads": [],

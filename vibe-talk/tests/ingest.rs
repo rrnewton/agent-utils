@@ -1016,6 +1016,120 @@ async fn a_short_refs_snapshot_needs_the_credential_and_a_channel_this_server_re
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `#3510 discord-short-links`: a Discord snapshot in the exact record
+/// shape agentctl's publisher queues (`a_discord_snapshot_reaches_the_sink_queue_beside_a_slack_one`)
+/// lands through the real route, and the body that was already drawn
+/// external — and cached that way — draws in the app on its next read.
+/// The render cache used to key on names alone, so learning the parent
+/// changed nothing a reader could see until some unrelated naming or
+/// an eviction. Taking the channel off the list clears the received
+/// document too, and the same body goes back to external: a removed
+/// channel's numbers don't stay alive in a directory scan.
+///
+/// The reader is process-wide, so the snapshot lands in the shared
+/// seeding's received directory, for a channel no other test names:
+/// every seeding configures the same reader over it.
+#[tokio::test]
+async fn a_discord_snapshot_redraws_the_cached_body_and_removal_clears_it() {
+    const PARENT: &str = "1538907155300745327";
+    const GUILD: &str = "1538907155300745000";
+    const THREAD: &str = "1581805555037638708";
+    const MESSAGE: &str = "1581807588520099933";
+    let dir = vibe_talk::testing::shared_short_refs_received_dir();
+    let _ = std::fs::remove_file(dir.join(format!("{PARENT}.json")));
+    let text = format!(
+        "[server]\nbind = \"127.0.0.1:0\"\n\n[discord]\nbot_token = \"test-bot-token\"\n\n\
+         [auth]\nread_token = \"{READ_TOKEN}\"\nwrite_token = \"{WRITE_TOKEN}\"\n\n\
+         [[channels]]\nid = \"{PARENT}\"\nlabel = \"snow channel\"\nwritable = false\n\n\
+         [ingest]\ntoken = \"{INGEST_TOKEN}\"\n\n[render]\nshort_refs_received_dir = {:?}\n",
+        dir.to_string_lossy()
+    );
+    let (state, _chat, _voice) = vibe_talk::testing::state_from_toml(&text);
+    let app = router(state);
+    let full = format!("https://discord.com/channels/{GUILD}/{THREAD}/{MESSAGE}");
+    let body = format!("snapshot arrival probe: the full link {full} and ✉️942");
+    let draw = || {
+        vibe_talk::render::to_html_named_in(
+            &body,
+            vibe_talk::render::Markup::Discord,
+            &[],
+            None,
+            Some(PARENT),
+        )
+    };
+    // Drawn before anything is known, twice, so the external form is
+    // certainly the cached one.
+    let before = draw();
+    assert_eq!(draw(), before);
+    assert!(
+        before.contains(&format!(r#"data-msg="discord:{THREAD}:{MESSAGE}:""#)),
+        "the thread stands as an unserved channel before the snapshot: {before}"
+    );
+    assert!(before.contains(&format!(">{full}</a>")), "{before}");
+    assert!(!before.contains("data-shortref"), "{before}");
+
+    let record = json!({
+        "schema": "agentctl.chat-event.v1",
+        "event_id": "short_refs.snapshot:123e4567-e89b-42d3-a456-426614174000",
+        "kind": "short_refs.snapshot", "at": "2026-12-16T10:00:00.000Z",
+        "bridge": "coordinator", "channel_id": PARENT,
+        "revision": format!("sha256:{}", "a".repeat(64)),
+        "document": {"schema": "agentctl-short-refs/v1",
+            "threads": [{"n": 60, "channel": PARENT,
+                "root_ts": THREAD, "root_message": THREAD}],
+            "messages": [{"n": 942, "channel": PARENT, "message": MESSAGE,
+                "thread_root_ts": THREAD}]},
+    });
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/live/short-refs")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {INGEST_TOKEN}"))
+                .body(Body::from(record.to_string()))
+                .expect("request"),
+        )
+        .await
+        .expect("router responds");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let after = draw();
+    assert!(
+        after.contains(&format!(
+            r#"data-msg="discord:{PARENT}:{MESSAGE}:{THREAD}" data-shortref="email""#
+        )),
+        "the cached body must redraw in the app: {after}"
+    );
+    assert!(!after.contains(&format!(">{full}</a>")), "{after}");
+    assert!(after.contains(">✉️942</a>"), "{after}");
+    assert!(dir.join(format!("{PARENT}.json")).exists());
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/channels/{PARENT}"))
+                .header("authorization", format!("Bearer {WRITE_TOKEN}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("router responds");
+    let removed_status = response.status();
+    let gone = !dir.join(format!("{PARENT}.json")).exists();
+    let removed = draw();
+    assert_eq!(removed_status, StatusCode::OK);
+    assert!(gone, "a removed channel's received document stays on disk");
+    assert!(
+        removed.contains(&format!(r#"data-msg="discord:{THREAD}:{MESSAGE}:""#)),
+        "a removed channel's numbers stay alive: {removed}"
+    );
+    assert!(!removed.contains("data-shortref"), "{removed}");
+}
+
 #[tokio::test]
 async fn a_pushed_weekly_root_is_recorded_and_a_pushed_owner_reply_surfaces_it() {
     // `#3453`. Layout can't derive a title, so an adapter-pushed root

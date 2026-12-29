@@ -130,6 +130,22 @@ export interface ChannelCanon {
    * again from the counts it holds.
    */
   unreadSeeds: Map<string, { count: number; held: number; exact: boolean }>;
+  /**
+   * `#3510 discord-short-links`. The render stamp this store's bodies are current at, or
+   * null when nothing has said — a store restored from a save that predates the stamp, or
+   * one no read has landed in yet. Null isn't "current": the first stamp a read carries
+   * catches the held rows up, because a saved body from before the stamp existed is
+   * exactly the stale copy this is for.
+   */
+  renderStamp: string | null;
+  /**
+   * ...and the rows a moved stamp left behind, by id: candidates a catch-up hasn't
+   * redrawn, because it hasn't landed yet or because the server's copy doesn't hold
+   * them. Their HTML isn't saved (`withoutStaleHtml`), so a reload can't bring back a
+   * body this page already knows is old. In memory only: a restored store works it out
+   * again from the stamp it was saved at.
+   */
+  renderStale: Set<string>;
 }
 
 /** An empty store for `channel`. */
@@ -144,6 +160,8 @@ export function emptyCanon(channel: unknown = ""): ChannelCanon {
     passedOver: new Set(),
     settledByDone: new Map(),
     unreadSeeds: new Map(),
+    renderStamp: null,
+    renderStale: new Set(),
   };
 }
 

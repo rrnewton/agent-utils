@@ -4102,6 +4102,83 @@
       ],
       "type": "object"
     },
+    "RenderedBodiesRequest": {
+      "description": "`POST /api/v1/channels/{channel_id}/rendered-bodies` (`#3510\ndiscord-short-links`): the held rows a page wants redrawn, by id alone.\nIds and never words, as speech preparation asks, because only this\nserver's own copy may say what a message says. At most 128 ids in one\nask; a page holding more candidates asks in chunks.",
+      "properties": {
+        "message_ids": {
+          "description": "The messages to redraw. A repeat is answered once.",
+          "items": {
+            "$ref": "#/$defs/MessageId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "message_ids"
+      ],
+      "type": "object"
+    },
+    "RenderedBodiesResponse": {
+      "description": "Held rows redrawn from this server's own copy alone (`#3510\ndiscord-short-links`), with no upstream call, as an `around` read and\nthe pinned threads are answered. A row the copy doesn't hold is simply\nabsent: the copy is never filled for this request, and the page keeps\nthe row it has without saving its stale HTML as current.",
+      "properties": {
+        "bodies": {
+          "description": "The rows the copy holds, in the order they were asked for.",
+          "items": {
+            "$ref": "#/$defs/RenderedBody"
+          },
+          "type": "array"
+        },
+        "channel_id": {
+          "$ref": "#/$defs/ChannelId",
+          "description": "The channel."
+        },
+        "render_stamp": {
+          "description": "The stamp these bodies were drawn under, captured before any of\nthem was drawn. A page takes the new stamp only when it agrees\nwith the one that sent it here, because knowledge that moved again\nmid-catch-up means some rows may already be behind.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "channel_id",
+        "render_stamp",
+        "bodies"
+      ],
+      "type": "object"
+    },
+    "RenderedBody": {
+      "description": "One held row redrawn under what the server knows now (`#3510`).",
+      "properties": {
+        "content": {
+          "description": "The words this server's copy holds, which are the words that were\ndrawn. The page lays the body over a row only when the row still\nsays exactly this, so an edit either side hasn't seen can't put\none message's HTML over another's text. UNTRUSTED, as `content`\nis everywhere.",
+          "type": "string"
+        },
+        "content_html": {
+          "description": "The rendered body, empty when the page should draw plain\nparagraphs, exactly as a timeline row carries it.",
+          "type": "string"
+        },
+        "heading": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Heading"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The heading read from those words, or null. Always present, so a\nredraw can take a heading away as well as give one."
+        },
+        "message_id": {
+          "$ref": "#/$defs/MessageId",
+          "description": "The message."
+        }
+      },
+      "required": [
+        "message_id",
+        "content",
+        "content_html",
+        "heading"
+      ],
+      "type": "object"
+    },
     "ReplayUnavailable": {
       "description": "Why replay is off although the operator turned it on. `#270 voice-transcript-markers`, `#331\nresume-on-websocket`.\n\nBoth are about a `vibe-talk-v1` bridge, the one backend that takes a recap only when it says it\ndoes; see [`crate::voice_bridge`].",
       "oneOf": [
@@ -5419,6 +5496,13 @@
             "null"
           ]
         },
+        "render_stamp": {
+          "description": "The stamp of everything that places or names a chat link, captured\nafter this request learned what it could and before it drew a body\n(`#3510 discord-short-links`). On every read, newest page and delta\nalike, as `labels_revision` is and for its reason: a delta carries\nmessage changes rather than render changes, so a snapshot landing\nor a thread key learned elsewhere would otherwise leave rows the\npage already holds — saved ones, and rows older than any page a\nread carries again — drawn under knowledge the server has moved\npast. When the stamp differs from the one its rows were drawn\nunder, the page redraws the held rows a link could change through\n`POST /api/v1/channels/{channel}/rendered-bodies`. Opaque: a page\ncompares it and never reads it. Absent from a transcript day, whose\nrows join no channel store, and from an older server.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "reply_dismissals": {
           "anyOf": [
             {
@@ -6634,6 +6718,12 @@
     },
     {
       "$ref": "#/$defs/DocumentFetchError"
+    },
+    {
+      "$ref": "#/$defs/RenderedBodiesRequest"
+    },
+    {
+      "$ref": "#/$defs/RenderedBodiesResponse"
     }
   ],
   "description": "Generated from vibe-talk/src/contract.rs by `make -C vibe-talk contract`. Do not edit.",

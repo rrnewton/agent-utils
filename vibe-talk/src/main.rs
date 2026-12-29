@@ -510,20 +510,13 @@ async fn main() -> anyhow::Result<()> {
     vibe_talk::render::set_document_prefixes(vibe_talk::render::DocumentPrefixes {
         paste_url_prefixes: config.documents.paste_url_prefixes.clone(),
     });
-    // `#3196`: a received file per configured channel joins the reader
-    // before any snapshot arrives, because a missing file resolves nothing
-    // and its arrival is an mtime change like any other.
-    let mut short_refs_files = config.render.short_refs_files.clone();
-    if let Some(dir) = &config.render.short_refs_received_dir {
-        short_refs_files.extend(
-            config
-                .channels
-                .iter()
-                .map(|channel| vibe_talk::short_refs_snapshot::path_for(dir, channel.id.as_str())),
-        );
-    }
+    // `#3196`, `#3510`: the reader scans the received directory on each
+    // read, so a snapshot for a channel added in the app joins it too. The
+    // route always accepted that snapshot; a startup list of configured
+    // channels simply never read the file it wrote.
     vibe_talk::short_refs::set_short_refs(
-        short_refs_files,
+        config.render.short_refs_files.clone(),
+        config.render.short_refs_received_dir.clone(),
         config.render.issue_url_template.clone(),
     );
 
@@ -1035,6 +1028,11 @@ async fn main() -> anyhow::Result<()> {
     let thread_names = Arc::new(vibe_talk::summarize::threads::ThreadNames::with_interval(
         std::time::Duration::from_secs(config.summaries.thread_naming_interval_seconds),
     ));
+    // `#3510 discord-short-links`: the filed thread names come back
+    // before the first body draws, so a thread named last week places
+    // a Discord link after a restart. A store that can't answer loads
+    // nothing and says so in the log; the server still starts.
+    thread_names.load_filed_names(store.as_ref()).await;
     // `#1796 vibe-talk-bare-short-refs-render`: the short-ref renderer joins
     // a resolved `:thread:NNN` to the name filed here for its slug.
     vibe_talk::short_refs::set_thread_slugs(

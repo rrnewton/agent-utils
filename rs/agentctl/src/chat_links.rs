@@ -8,8 +8,13 @@
 //! names minibeads files in this repository's layout and plain tracker issues
 //! alike (`.../project-{n}.md`, `.../issues/{n}`).
 //!
-//! Agents cite with tagged references only — `:thread:060`, `:email:1846`,
-//! `:issue:1234` — and [`render_reply_links`] rewrites only those, outside
+//! Agents cite with tagged references — `:thread:060`, `:email:1846`,
+//! `:issue:1234` — or the emoji a reader draws them as, `🧵060` and
+//! `✉️1846`, with one space allowed before the number (`#3510
+//! discord-short-links`). The bridge is the one place that knows
+//! every number it assigned, so it expands either form whether or not a
+//! snapshot ever reached the reader. [`render_reply_links`] rewrites only
+//! those, outside
 //! code fences and inline code. Plain numbers and bare `#1234` are never
 //! rewritten by the token pass: they mean other things too often. The one
 //! exception is the bare-number guard in the same pass: `thread NNN`,
@@ -571,7 +576,9 @@ impl Renderer<'_> {
             // A tagged reference: `:thread:…`, `:email:…` or `:issue:…`. Not
             // inside a word or a fence name (`CHAT_REPLY_060` is the
             // fence quoting itself, never a citation).
-            if bytes[index] == b':'
+            if (bytes[index] == b':'
+                || span[index..].starts_with('🧵')
+                || span[index..].starts_with('✉'))
                 && (index == 0
                     || !(bytes[index - 1].is_ascii_alphanumeric()
                         || matches!(bytes[index - 1], b'_' | b':')))
@@ -619,6 +626,12 @@ impl Renderer<'_> {
             (":thread:", Kind::Thread),
             (":email:", Kind::Message),
             (":issue:", Kind::Issue),
+            ("🧵 ", Kind::Thread),
+            ("✉️ ", Kind::Message),
+            ("✉ ", Kind::Message),
+            ("🧵", Kind::Thread),
+            ("✉️", Kind::Message),
+            ("✉", Kind::Message),
         ] {
             let Some(payload) = rest.strip_prefix(prefix) else {
                 continue;
@@ -642,7 +655,7 @@ impl Renderer<'_> {
                             self.warn(format!(
                                 "{label} has no local permalink; shown as plain text"
                             ));
-                            (label, consumed)
+                            (rest[..consumed].to_owned(), consumed)
                         }
                     }
                 }
@@ -657,7 +670,7 @@ impl Renderer<'_> {
                             self.warn(format!(
                                 "{label} has no local permalink; shown as plain text"
                             ));
-                            (label, consumed)
+                            (rest[..consumed].to_owned(), consumed)
                         }
                     }
                 }
@@ -675,7 +688,7 @@ impl Renderer<'_> {
                             self.warn(format!(
                                 "{label} cannot be linked (no usable issue_url_template); shown as plain text"
                             ));
-                            (label, consumed)
+                            (rest[..consumed].to_owned(), consumed)
                         }
                     }
                 }
@@ -1003,6 +1016,77 @@ mod tests {
         assert_eq!(
             rendered.text,
             "See [:thread:060](https://acme.slack.com/archives/C0123ABCD/p1700000000000100), [:email:1846](https://acme.slack.com/archives/C0123ABCD/p1700000050000300?thread_ts=1700000000.000100&cid=C0123ABCD) and [#658](https://github.com/OWNER/REPO/blob/main/.minibeads/issues/project-658.md)."
+        );
+        assert!(rendered.warnings.is_empty(), "{:?}", rendered.warnings);
+    }
+
+    #[test]
+    fn emoji_references_expand_like_tagged_ones() {
+        // #3510: the bridge assigned the number, so an agent's emoji form
+        // links whether or not a snapshot reached the reader. One space
+        // may stand before the number; code and unknown numbers stay as
+        // written, with a warning for the unknown one.
+        let rendered = render_reply_links_markdown(
+            "See 🧵060, ✉️1846 and ✉️ 1846, not `✉️1846` or ✉️9999.",
+            &thread_link,
+            &message_link,
+            Some(TEMPLATE),
+        );
+        assert_eq!(
+            rendered.text.matches("[:email:1846](").count(),
+            2,
+            "{}",
+            rendered.text
+        );
+        assert!(
+            rendered.text.contains("[:thread:060]("),
+            "{}",
+            rendered.text
+        );
+        assert!(rendered.text.contains("`✉️1846`"), "{}", rendered.text);
+        assert!(rendered.text.contains("✉️9999."), "{}", rendered.text);
+        assert_eq!(rendered.warnings.len(), 1, "{:?}", rendered.warnings);
+    }
+
+    #[test]
+    fn a_discord_emoji_citation_expands_to_the_thread_address_vibe_talk_places() {
+        // #3510 discord-short-links, the bridge half of the chain:
+        // Discord's address for a thread reply names the thread where a
+        // channel stands. Vibe-talk's render test takes this exact
+        // literal and draws it in the app, since no test can run both
+        // crates in one process.
+        const PARENT: &str = "1538907155300745327";
+        const GUILD: &str = "1538907155300745000";
+        const THREAD: &str = "1581805555037638708";
+        const MESSAGE: &str = "1581807588520099933";
+        let thread_id = format!("{PARENT}/threads/{THREAD}");
+        let rendered = render_reply_links_markdown(
+            "See 🧵060 and ✉️942.",
+            &|alias| {
+                (alias == 60)
+                    .then(|| discord_thread_permalink(GUILD, PARENT, &thread_id))
+                    .flatten()
+            },
+            &|number| {
+                (number == 942)
+                    .then(|| {
+                        discord_message_permalink(
+                            GUILD,
+                            PARENT,
+                            &thread_id,
+                            &format!("{THREAD}/messages/{MESSAGE}"),
+                        )
+                    })
+                    .flatten()
+            },
+            Some(TEMPLATE),
+        );
+        assert_eq!(
+            rendered.text,
+            format!(
+                "See [:thread:060](https://discord.com/channels/{GUILD}/{THREAD}) \
+                 and [:email:942](https://discord.com/channels/{GUILD}/{THREAD}/{MESSAGE})."
+            )
         );
         assert!(rendered.warnings.is_empty(), "{:?}", rendered.warnings);
     }

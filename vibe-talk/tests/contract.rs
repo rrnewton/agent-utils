@@ -25,12 +25,13 @@ use vibe_talk::contract::{
     MessageCacheHistory, MessageCacheRequest, MessageCacheStatus, MessageLabelChangeResponse,
     MessageLabelRequest, MessageLabelsResponse, MessagesResponse, NoiseRules, PendingPost,
     PendingPostResponse, PinChangeResponse, PinnedThreadsResponse, PinsResponse, ProposalSettled,
-    ProviderDescription, ReplayUnavailable, ReplyDismissals, SearchResponse, SearchScope,
-    ShortRefResponse, ThreadLayoutEntry, ThreadLayoutFlags, ThreadLayoutResponse,
-    ThreadPinChangeResponse, ThreadPinsResponse, TimelineAround, TimelineResponse, TokenScope,
-    TranscriptRole, TranscriptThreadInfo, TranscriptsResponse, UpstreamClearAttemptView,
-    UpstreamClearNowOutcome, UpstreamClearNowResponse, UpstreamClearState, VibeTalkV1ClientFrame,
-    VibeTalkV1ServerFrame, VoicePostPrefix, VoicePromptSettings, VoiceSend, VoiceSettings,
+    ProviderDescription, RenderedBodiesRequest, RenderedBodiesResponse, RenderedBody,
+    ReplayUnavailable, ReplyDismissals, SearchResponse, SearchScope, ShortRefResponse,
+    ThreadLayoutEntry, ThreadLayoutFlags, ThreadLayoutResponse, ThreadPinChangeResponse,
+    ThreadPinsResponse, TimelineAround, TimelineResponse, TokenScope, TranscriptRole,
+    TranscriptThreadInfo, TranscriptsResponse, UpstreamClearAttemptView, UpstreamClearNowOutcome,
+    UpstreamClearNowResponse, UpstreamClearState, VibeTalkV1ClientFrame, VibeTalkV1ServerFrame,
+    VoicePostPrefix, VoicePromptSettings, VoiceSend, VoiceSettings,
 };
 use vibe_talk::contract::{ChannelHistoryState, HistoryModeChoice, HistoryModeRequest};
 use vibe_talk::contract::{PromptDelivery, PromptTransport, SessionPrompt};
@@ -543,6 +544,7 @@ fn timeline(view: TimelineView, page: TimelinePage) -> TimelineResponse {
         pins_revision: None,
         thread_pins_revision: None,
         labels_revision: None,
+        render_stamp: None,
         channel_summary: None,
         newest_pins: Vec::new(),
         bookmark: None,
@@ -951,6 +953,9 @@ fn samples() -> Value {
                 pins_revision: Some(1_790_000_000_000),
                 // `#2279`: the menu labels' revision, as every read from a server with a store.
                 labels_revision: Some(1_790_000_000_002),
+                // `#3510`: the render stamp, as every timeline read carries it; the
+                // transcript sample leaves it out.
+                render_stamp: Some("0123456789abcdef:0000000000000001:0000000000000002".into()),
                 bookmark: Some(bookmark(Some(BookmarkPlace::Above))),
                 ..timeline(TimelineView::Main, TimelinePage {
                     messages: vec![plain.clone()],
@@ -1187,6 +1192,44 @@ fn samples() -> Value {
                 channel_id: vibe_talk::model::ChannelId("100".into()),
                 messages: Vec::new(),
                 revision: 0,
+            }),
+        ],
+        "RenderedBodiesRequest": [
+            to(&RenderedBodiesRequest {
+                message_ids: vec![MessageId("150".into()), MessageId("151".into())],
+            }),
+            to(&RenderedBodiesRequest { message_ids: Vec::new() }),
+        ],
+        "RenderedBodiesResponse": [
+            // One row the copy holds, heading and all, and one drawn plain
+            // with none: a row the copy lacks is absent altogether.
+            to(&RenderedBodiesResponse {
+                channel_id: ChannelId("100".into()),
+                render_stamp: "0123456789abcdef:0000000000000001:0000000000000002".into(),
+                bodies: vec![
+                    RenderedBody {
+                        message_id: MessageId("150".into()),
+                        content: "see ✉️942".into(),
+                        content_html: "<p>see <a href=\"https://discord.com/channels/1/2/3\">✉️942</a></p>\n".into(),
+                        heading: Some(Heading {
+                            tag: Some("deploy".into()),
+                            time: Some("12:00".into()),
+                            title: Some("the answer".into()),
+                            cut: 7,
+                        }),
+                    },
+                    RenderedBody {
+                        message_id: MessageId("151".into()),
+                        content: "plain words".into(),
+                        content_html: String::new(),
+                        heading: None,
+                    },
+                ],
+            }),
+            to(&RenderedBodiesResponse {
+                channel_id: ChannelId("100".into()),
+                render_stamp: "0123456789abcdef:0000000000000001:0000000000000002".into(),
+                bodies: Vec::new(),
             }),
         ],
         "ThreadLayoutResponse": [

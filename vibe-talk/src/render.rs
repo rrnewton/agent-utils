@@ -336,7 +336,10 @@ impl SearchText {
     /// page label, never indexed, as a PR name is (`render-5`).
     /// `render-12`: a table flattened into an unlabelled code block is a
     /// table again (`#3227 vibe-talk-code-block-table`).
-    pub const VERSION: &'static str = "render-12";
+    /// `render-13`: a full chat link to a numbered message or thread draws
+    /// as its short link, a Discord thread segment places under its parent,
+    /// and an emoji may carry one space before its number (`#3510`).
+    pub const VERSION: &'static str = "render-13";
 
     /// The rendering for every provider `config` names, each with its own markup.
     #[must_use]
@@ -954,12 +957,9 @@ pub fn to_html_named_in(
     channel: Option<&str>,
 ) -> String {
     let rule = newline_rule(text, markup);
-    if let Some(html) = RENDERED.get_in(text, markup, rule, mentions, profiles, channel) {
-        return html;
-    }
-    let html = render_named(text, markup, mentions, profiles, channel);
-    RENDERED.put_in(text, markup, rule, mentions, profiles, channel, &html);
-    html
+    RENDERED.cached_or_render(text, markup, rule, mentions, profiles, channel, || {
+        render_named(text, markup, mentions, profiles, channel)
+    })
 }
 
 /// [`to_html_named_in`] with the [`Render`] argument order [`headed_body_by`]
@@ -1056,13 +1056,25 @@ pub const RENDERED_GENERATION_BYTES: usize = 8 * 1024 * 1024;
 /// code block costs milliseconds, and the timeline sends the same window again on every refresh.
 ///
 /// What a body renders to depends only on its text, its markup, the single-newline rule it is drawn
-/// under, the names of its mentions and the stamps of the names it was drawn with
-/// ([`crate::pr_names::stamp`] and the short-ref slug stamp: a name learned in the background is in a body from its next
-/// read, not whenever this cache happens to drop it), so those are the key, compared in full: a
+/// under, the names of its mentions and the stamps of what it was drawn with
+/// ([`crate::pr_names::stamp`], the thread-name stamp and [`crate::short_refs::stamp`]: a name
+/// learned in the background, a thread this process has just read and a snapshot that has just
+/// arrived are each in a body from its next read, not whenever this cache happens to drop it —
+/// `#3510 discord-short-links` was a body cached external staying external), so those are the
+/// key, compared in full: a
 /// hash only finds the candidates. Two generations, each
 /// bounded by [`RENDERED_GENERATION_BYTES`]: a body is put in the young one, and when that is full
 /// it becomes the old one and the oldest are dropped. A body found in the old generation moves to
 /// the young one, so what is still being read stays.
+///
+/// What a hit costs, named rather than hidden (`#3510`): one capture of the
+/// stamps — the short-reference reader looks at its files, which is a
+/// directory scan and a metadata call per snapshot, not a read of one that
+/// hasn't moved — and one lock held only for the map lookup and a clone. A
+/// miss captures twice, before rendering and to check nothing moved under
+/// it. That's the price of a snapshot being visible to the very next body
+/// rather than after some expiry; a time-based cache of the stamp would be
+/// cheaper and would reintroduce exactly the stale window this closes.
 static RENDERED: LazyLock<RenderCache> = LazyLock::new(RenderCache::default);
 
 #[derive(Default)]
@@ -1087,8 +1099,12 @@ struct RenderedBody {
     /// The channel this body was drawn in (`#1915`): the same words in
     /// another channel may hold different short-ref links.
     channel: Option<String>,
-    /// The thread-name stamp this body was drawn under ([`crate::pr_names::stamp`]).
+    /// The name stamps this body was drawn under ([`crate::pr_names::stamp`]
+    /// and the thread names, whose stamp moves on a learned key too).
     names_stamp: u64,
+    /// The short references it was drawn under ([`crate::short_refs::stamp`],
+    /// `#3510`): a snapshot arriving or going redraws it.
+    refs_stamp: u64,
     /// The document-prefixes stamp it was drawn under (`#2820`): a body marked
     /// under other prefixes is never served.
     prefixes_stamp: u64,
@@ -1106,6 +1122,7 @@ impl RenderedBody {
         profiles: Option<&str>,
         channel: Option<&str>,
         names_stamp: u64,
+        refs_stamp: u64,
         prefixes_stamp: u64,
     ) -> bool {
         self.markup == markup
@@ -1115,6 +1132,7 @@ impl RenderedBody {
             && self.profiles.as_deref() == profiles
             && self.channel.as_deref() == channel
             && self.names_stamp == names_stamp
+            && self.refs_stamp == refs_stamp
             && self.prefixes_stamp == prefixes_stamp
     }
 
@@ -1137,7 +1155,81 @@ impl RenderedBody {
     }
 }
 
+/// The stamps one body is drawn under, captured together. `#3510
+/// discord-short-links`: captured before rendering, never after, because a
+/// snapshot or a thread key landing mid-render would otherwise pin a body
+/// drawn under the old knowledge as current under the new stamp, and the
+/// page would keep seeing it external until some later change moved the
+/// stamp again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamps {
+    names: u64,
+    refs: u64,
+    prefixes: u64,
+}
+
+impl Stamps {
+    fn capture() -> Self {
+        Self {
+            names: crate::pr_names::stamp()
+                ^ crate::short_refs::thread_slugs_stamp().rotate_left(32),
+            refs: crate::short_refs::stamp(),
+            prefixes: document_prefixes().stamp(),
+        }
+    }
+}
+
+/// The stamp of everything that places or names a chat link, for the page
+/// (`#3510 discord-short-links`). A timeline answer carries it, and the
+/// page redraws held rows when it moves: a snapshot arriving or going, a
+/// thread key or name learned. Forge names and document prefixes aren't in
+/// it, because a link to a message doesn't depend on either.
+///
+/// The boot identity leads, and that part matters as much as the counters.
+/// The counters start over with the process while the knowledge they count
+/// doesn't come back whole — an unnamed thread's key is only in memory —
+/// so a stamp saved before a restart could coincide with one minted after
+/// it, and the page would trust rows drawn under knowledge this process
+/// doesn't have. A restart therefore moves the stamp exactly once, which
+/// costs one bounded catch-up of the rows a link could change.
+#[must_use]
+pub fn link_stamp(boot_id: &str) -> String {
+    format!(
+        "{boot_id}:{:016x}:{:016x}",
+        crate::short_refs::stamp(),
+        crate::short_refs::thread_slugs_stamp()
+    )
+}
+
 impl RenderCache {
+    /// A held body, or `render`'s answer kept for the next ask — unless the
+    /// stamps moved while it rendered, in which case the answer still goes
+    /// back (it's what this ask drew) but nothing keeps it. The next ask
+    /// renders again under what the server knows by then.
+    #[allow(clippy::too_many_arguments)]
+    fn cached_or_render(
+        &self,
+        text: &str,
+        markup: Markup,
+        rule: SingleNewline,
+        mentions: &[MentionName],
+        profiles: Option<&str>,
+        channel: Option<&str>,
+        render: impl FnOnce() -> String,
+    ) -> String {
+        let stamps = Stamps::capture();
+        if let Some(html) = self.get_in(text, markup, rule, mentions, profiles, channel, stamps) {
+            return html;
+        }
+        let html = render();
+        if Stamps::capture() == stamps {
+            self.put_in(
+                text, markup, rule, mentions, profiles, channel, stamps, &html,
+            );
+        }
+        html
+    }
+
     fn key(
         &self,
         text: &str,
@@ -1169,9 +1261,18 @@ impl RenderCache {
         mentions: &[MentionName],
         profiles: Option<&str>,
     ) -> Option<String> {
-        self.get_in(text, markup, rule, mentions, profiles, None)
+        self.get_in(
+            text,
+            markup,
+            rule,
+            mentions,
+            profiles,
+            None,
+            Stamps::capture(),
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_in(
         &self,
         text: &str,
@@ -1180,11 +1281,14 @@ impl RenderCache {
         mentions: &[MentionName],
         profiles: Option<&str>,
         channel: Option<&str>,
+        stamps: Stamps,
     ) -> Option<String> {
         let key = self.key(text, markup, rule, mentions, profiles, channel);
-        let names_stamp =
-            crate::pr_names::stamp() ^ crate::short_refs::thread_slugs_stamp().rotate_left(32);
-        let prefixes_stamp = document_prefixes().stamp();
+        let Stamps {
+            names: names_stamp,
+            refs: refs_stamp,
+            prefixes: prefixes_stamp,
+        } = stamps;
         let mut generations = self
             .generations
             .lock()
@@ -1199,6 +1303,7 @@ impl RenderCache {
                     profiles,
                     channel,
                     names_stamp,
+                    refs_stamp,
                     prefixes_stamp,
                 )
             })
@@ -1215,6 +1320,7 @@ impl RenderCache {
                 profiles,
                 channel,
                 names_stamp,
+                refs_stamp,
                 prefixes_stamp,
             )
         })?;
@@ -1234,7 +1340,16 @@ impl RenderCache {
         profiles: Option<&str>,
         html: &str,
     ) {
-        self.put_in(text, markup, rule, mentions, profiles, None, html);
+        self.put_in(
+            text,
+            markup,
+            rule,
+            mentions,
+            profiles,
+            None,
+            Stamps::capture(),
+            html,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1246,6 +1361,7 @@ impl RenderCache {
         mentions: &[MentionName],
         profiles: Option<&str>,
         channel: Option<&str>,
+        stamps: Stamps,
         html: &str,
     ) {
         let key = self.key(text, markup, rule, mentions, profiles, channel);
@@ -1256,9 +1372,9 @@ impl RenderCache {
             mentions: mentions.to_vec(),
             profiles: profiles.map(str::to_owned),
             channel: channel.map(str::to_owned),
-            names_stamp: crate::pr_names::stamp()
-                ^ crate::short_refs::thread_slugs_stamp().rotate_left(32),
-            prefixes_stamp: document_prefixes().stamp(),
+            names_stamp: stamps.names,
+            refs_stamp: stamps.refs,
+            prefixes_stamp: stamps.prefixes,
             html: html.to_owned(),
         };
         self.generations
@@ -1280,6 +1396,7 @@ impl Generations {
                 body.profiles.as_deref(),
                 body.channel.as_deref(),
                 body.names_stamp,
+                body.refs_stamp,
                 body.prefixes_stamp,
             )
         }) {
@@ -1547,11 +1664,53 @@ fn mark_message_links(html: &str) -> String {
                 rest = &rest[end + 1..];
                 continue;
             }
+            // `#3510 discord-short-links`: a Discord thread
+            // segment becomes its parent and thread where a snapshot or the
+            // filed names place it, and a bare full link to a numbered
+            // message or thread draws as that short link. A name its writer
+            // gave the link stays, and the address under it never changes,
+            // so the switch off and a modified click still go upstream.
+            let linked = crate::short_refs::linked(target);
+            let mut short_kind = None;
+            let mut replacement = None;
+            if let Some((kind, number)) = linked.short {
+                let label = if kind == "thread" {
+                    format!("🧵{number:03}")
+                } else {
+                    format!("✉️{number}")
+                };
+                if let Some(tag_end) = rest[end..].find('>').map(|at| end + at) {
+                    if let Some(close) = rest[tag_end + 1..].find("</a>").map(|at| tag_end + 1 + at)
+                    {
+                        let mut text = String::new();
+                        push_decoded(&mut text, &rest[tag_end + 1..close]);
+                        if text == href {
+                            short_kind = Some(kind);
+                            replacement = Some((tag_end, close, label));
+                        } else if text == label
+                            || (kind == "thread" && text.starts_with(&format!("{label}/")))
+                        {
+                            // The bridge's own expanded reference, whose
+                            // Discord address named the thread as a channel.
+                            short_kind = Some(kind);
+                        }
+                    }
+                }
+            }
             out.push_str(&format!(
                 " {}=\"{}\"",
                 crate::message_links::ATTRIBUTE,
-                target.attribute()
+                linked.target.attribute()
             ));
+            if let Some(kind) = short_kind {
+                out.push_str(&format!(" data-shortref=\"{kind}\""));
+            }
+            if let Some((tag_end, close, label)) = replacement {
+                out.push_str(&rest[end + 1..=tag_end]);
+                out.push_str(&label);
+                rest = &rest[close..];
+                continue;
+            }
         }
         // A recognized document link is marked for the page to open in-app
         // (reply 220); the address is untouched, as for message links.
@@ -3590,11 +3749,17 @@ struct ShortRefToken {
 /// is no token, and code never reaches here: comrak holds it in nodes of its
 /// own.
 fn short_ref_tokens(text: &str) -> Vec<ShortRefToken> {
-    const KINDS: [(&str, ShortRefKind, bool); 7] = [
+    // One space may stand between an emoji and its number (`#3510`):
+    // people and agents both write it that way, and the number still has
+    // to be canonical and known before anything links.
+    const KINDS: [(&str, ShortRefKind, bool); 10] = [
         (":thread:", ShortRefKind::Thread, false),
         (":email:", ShortRefKind::Email, false),
         (":msg:", ShortRefKind::Msg, false),
         (":issue:", ShortRefKind::Issue, false),
+        ("🧵 ", ShortRefKind::Thread, true),
+        ("✉️ ", ShortRefKind::Email, true),
+        ("✉ ", ShortRefKind::Email, true),
         ("🧵", ShortRefKind::Thread, true),
         ("✉️", ShortRefKind::Email, true),
         ("✉", ShortRefKind::Email, true),
@@ -3912,8 +4077,20 @@ fn label_link<'a>(node: &'a AstNode<'a>, names: Names, channel: Option<&str>) {
                 }
                 _ => None,
             };
-            let label = short_ref_label(token.kind, &shown, slug.as_deref());
-            link.title = "Opens here".to_owned();
+            // An emoji or bare label is already drawn as written (`#3510`).
+            // Slicing it by a tag's length dropped the first digit of
+            // `✉️942` and cut words out of `message 942`.
+            let label = if token.plain {
+                shown.clone()
+            } else {
+                short_ref_label(token.kind, &shown, slug.as_deref())
+            };
+            // Only an address in a chat service opens here (`#3510`): a
+            // label shaped like a short reference over an outside
+            // address doesn't borrow this app's promise.
+            if crate::message_links::recognize(&link.url).is_some() {
+                link.title = "Opens here".to_owned();
+            }
             drop(ast);
             let kids: Vec<_> = node.children().collect();
             if let Some((first, rest)) = kids.split_first() {
@@ -5407,6 +5584,48 @@ mod tests {
         assert_eq!(html(text), html(text));
     }
 
+    /// `#3510 discord-short-links`: a snapshot landing while a body
+    /// renders must not pin the old body under the new stamp. The cache
+    /// sampled its stamps after rendering, so a body drawn external
+    /// read as current until the next real change or an eviction. The
+    /// render here moves the references itself, which is the race made
+    /// deterministic: a concurrent ingest would land at that moment.
+    #[test]
+    fn a_render_that_races_a_snapshot_is_not_cached_under_the_new_stamp() {
+        use crate::short_refs::{ShortRefs, ShortRefsGuard};
+        const S: super::SingleNewline = super::SingleNewline::Soft;
+        let cache = super::RenderCache::default();
+        let guard = std::cell::RefCell::new(Some(ShortRefsGuard::set(ShortRefs::default(), None)));
+        let raced = cache.cached_or_render("see 942", Markup::Discord, S, &[], None, None, || {
+            // Mid-render, the snapshot lands. The old guard goes first:
+            // dropping one restores what it replaced.
+            drop(guard.borrow_mut().take());
+            *guard.borrow_mut() = Some(ShortRefsGuard::set(
+                ShortRefs::parse(
+                    r#"{"schema":"agentctl-short-refs/v1","threads":[],"messages":[{"n":942,"channel":"1538907155300745327","message":"1581807588520099933","thread_root_ts":"1581805555037638708"}]}"#,
+                )
+                .expect("refs"),
+                None,
+            ));
+            "<p>external</p>".to_owned()
+        });
+        assert_eq!(raced, "<p>external</p>", "the ask still gets what it drew");
+        assert_eq!(
+            cache.get("see 942", Markup::Discord, S, &[], None),
+            None,
+            "the old body was pinned under the new stamp"
+        );
+        // The next ask renders under the new knowledge, and that one keeps.
+        let fresh = cache.cached_or_render("see 942", Markup::Discord, S, &[], None, None, || {
+            "<p>placed</p>".to_owned()
+        });
+        assert_eq!(fresh, "<p>placed</p>");
+        assert_eq!(
+            cache.get("see 942", Markup::Discord, S, &[], None),
+            Some("<p>placed</p>".to_owned())
+        );
+    }
+
     #[test]
     fn google_chat_and_slack_read_one_asterisk_as_bold() {
         // Pins line breaks as `<br>`: the hard single-newline rule.
@@ -6840,6 +7059,10 @@ mod search_text_tests {
             "render-12",
             "08f0e2381926771e70e8c8e6a3430b13c330b1d5e84618ceb50ec91ff15da796",
         ),
+        (
+            "render-13",
+            "08f0e2381926771e70e8c8e6a3430b13c330b1d5e84618ceb50ec91ff15da796",
+        ),
     ];
 
     fn corpus_digest() -> String {
@@ -7818,6 +8041,163 @@ mod short_ref_tests {
         assert!(!html.contains("slack"), "{html}");
     }
 
+    /// `#3510 discord-short-links`, owner 178: an agent wrote an
+    /// emoji for message 942 beside the full Discord link, and neither
+    /// became the short in-app link. Discord puts the thread where a
+    /// channel stands in that address, so the page never took it.
+    #[test]
+    fn a_full_discord_thread_link_draws_as_its_short_link() {
+        const PARENT: &str = "1538907155300745327";
+        const THREAD: &str = "1581805555037638708";
+        const MESSAGE: &str = "1581807588520099933";
+        const GUILD: &str = "1538907155300745000";
+        let fixture = format!(
+            r#"{{"schema":"agentctl-short-refs/v1","threads":[{{"n":60,"channel":"{PARENT}","root_ts":"{THREAD}","root_message":"{THREAD}"}}],"messages":[{{"n":942,"channel":"{PARENT}","message":"{MESSAGE}","thread_root_ts":"{THREAD}"}}]}}"#
+        );
+        let _guard = ShortRefsGuard::set(ShortRefs::parse(&fixture).expect("parses"), None);
+        let full = format!("https://discord.com/channels/{GUILD}/{THREAD}/{MESSAGE}");
+        let html = to_html_named_in(
+            &format!(
+                "emoji ✉️942 and ✉️ 942 and 🧵 060, full {full}, thread https://discord.com/channels/{GUILD}/{THREAD}, named [the plan]({full}), written [✉️942]({full}) and [message 942]({full})"
+            ),
+            Markup::Discord,
+            &[],
+            None,
+            Some(PARENT),
+        );
+        // The full reply link is ✉️942 under its parent and thread, never
+        // the thread standing as a channel the page does not serve.
+        assert!(
+            html.contains(&format!(
+                r#"data-msg="discord:{PARENT}:{MESSAGE}:{THREAD}" data-shortref="email""#
+            )),
+            "{html}"
+        );
+        assert!(!html.contains(&format!(">{full}</a>")), "{html}");
+        assert!(html.contains(&format!(r#"href="{full}""#)), "{html}");
+        assert!(
+            html.contains(&format!(
+                r#"data-msg="discord:{PARENT}::{THREAD}" data-shortref="thread""#
+            )),
+            "{html}"
+        );
+        // A writer's name stays, and an emoji or bare label keeps every
+        // digit and word it was written with.
+        assert!(html.contains(">the plan</a>"), "{html}");
+        assert!(html.contains(">✉️942</a>"), "{html}");
+        assert!(html.contains(">message 942</a>"), "{html}");
+        assert!(!html.contains("✉️42"), "{html}");
+        assert!(html.contains(">✉️ 942</a>"), "{html}");
+        assert!(html.contains(">🧵 060</a>"), "{html}");
+
+        // Without a snapshot, filed thread names still place the thread.
+        // The page then names the bare link by where it goes, because no
+        // number is known here and none is invented.
+        let _refs = ShortRefsGuard::set(ShortRefs::default(), None);
+        let _slugs = crate::short_refs::SlugsGuard::set(vec![(
+            PARENT.to_owned(),
+            THREAD.to_owned(),
+            "the-plan".to_owned(),
+        )]);
+        let html = to_html_named_in(
+            &format!("full {full}"),
+            Markup::Discord,
+            &[],
+            None,
+            Some(PARENT),
+        );
+        assert!(
+            html.contains(&format!(
+                r#"data-msg="discord:{PARENT}:{MESSAGE}:{THREAD}""#
+            )),
+            "{html}"
+        );
+        assert!(!html.contains("data-shortref"), "{html}");
+        assert!(html.contains(&format!(">{full}</a>")), "{html}");
+
+        // Neither source knows it: the address stays exactly as written,
+        // rather than jumping to a guessed parent.
+        let _slugs = crate::short_refs::SlugsGuard::set(Vec::new());
+        let html = to_html_named_in(
+            &format!("full {full}"),
+            Markup::Discord,
+            &[],
+            None,
+            Some(PARENT),
+        );
+        assert!(
+            html.contains(&format!(r#"data-msg="discord:{THREAD}:{MESSAGE}:""#)),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn the_bridge_expanded_discord_citation_draws_in_the_app() {
+        // `#3510 discord-short-links`, the reader half of the chain. The
+        // input is the exact literal agentctl's
+        // `a_discord_emoji_citation_expands_to_the_thread_address_vibe_talk_places`
+        // pins: the bridge expanded `🧵060` and `✉️942`, and Discord's
+        // addresses name the thread where a channel stands. No test can
+        // run both crates in one process, so the literal is the joint.
+        const PARENT: &str = "1538907155300745327";
+        const THREAD: &str = "1581805555037638708";
+        const MESSAGE: &str = "1581807588520099933";
+        const GUILD: &str = "1538907155300745000";
+        let fixture = format!(
+            r#"{{"schema":"agentctl-short-refs/v1","threads":[{{"n":60,"channel":"{PARENT}","root_ts":"{THREAD}","root_message":"{THREAD}"}}],"messages":[{{"n":942,"channel":"{PARENT}","message":"{MESSAGE}","thread_root_ts":"{THREAD}"}}]}}"#
+        );
+        let _guard = ShortRefsGuard::set(ShortRefs::parse(&fixture).expect("parses"), None);
+        let _slugs = crate::short_refs::SlugsGuard::set(Vec::new());
+        let html = to_html_named_in(
+            &format!(
+                "bridge chain: See [:thread:060](https://discord.com/channels/{GUILD}/{THREAD}) \
+                 and [:email:942](https://discord.com/channels/{GUILD}/{THREAD}/{MESSAGE})."
+            ),
+            Markup::Discord,
+            &[],
+            None,
+            Some(PARENT),
+        );
+        assert!(
+            html.contains(&format!(
+                r#"data-msg="discord:{PARENT}::{THREAD}" data-shortref="thread""#
+            )),
+            "{html}"
+        );
+        assert!(
+            html.contains(&format!(
+                r#"data-msg="discord:{PARENT}:{MESSAGE}:{THREAD}" data-shortref="email""#
+            )),
+            "{html}"
+        );
+        assert!(html.contains(">🧵060</a>"), "{html}");
+        assert!(html.contains(">✉️942</a>"), "{html}");
+    }
+
+    #[test]
+    fn a_writer_named_external_link_is_not_titled_opens_here() {
+        // `#3510 discord-short-links` review: a label shaped like a short
+        // reference earned "Opens here" whatever stood under it, so an
+        // outside address borrowed this app's promise. Only an address
+        // the recognizer places in a chat service carries the title now.
+        let _guard = ShortRefsGuard::set(ShortRefs::default(), None);
+        let _slugs = crate::short_refs::SlugsGuard::set(Vec::new());
+        let html = to_html_named_in(
+            "outside [✉️942](https://example.invalid/x) and \
+             [:thread:060](https://example.invalid/y)",
+            Markup::Discord,
+            &[],
+            None,
+            Some("1538907155300745327"),
+        );
+        assert!(
+            html.contains(r#"href="https://example.invalid/x""#),
+            "{html}"
+        );
+        assert!(!html.contains("Opens here"), "{html}");
+        assert!(!html.contains("data-msg"), "{html}");
+    }
+
     #[test]
     fn overlapping_references_link_in_their_own_channel() {
         // `#1915`: the same number in two channels links to the thread of
@@ -8317,7 +8697,8 @@ mod short_ref_tests {
     #[test]
     fn a_thread_label_on_another_root_stays_a_message_link() {
         // A label naming a thread its permalink is not the root of earns no
-        // thread intent, and neither does a pasted permalink with no label.
+        // thread intent. A pasted permalink with no label is its message's
+        // short link where the bridge numbered it (`#3510`), never a thread.
         let refs = ShortRefs::parse(FIXTURE).expect("the fixture parses");
         let _guard = ShortRefsGuard::set(
             refs,
@@ -8329,7 +8710,10 @@ mod short_ref_tests {
              and https://acme.slack.com/archives/C0123ABCD/p1700000000000100",
         );
         let html = to_html(&read, Markup::Slack);
-        assert!(!html.contains("data-shortref"), "{html}");
+        assert!(!html.contains("data-shortref=\"thread\""), "{html}");
+        assert!(html.contains(">🧵060</a>"), "{html}");
+        assert!(html.contains("data-shortref=\"email\""), "{html}");
+        assert!(html.contains(">✉️1846</a>"), "{html}");
     }
 
     #[test]

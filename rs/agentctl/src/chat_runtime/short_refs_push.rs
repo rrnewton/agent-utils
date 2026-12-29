@@ -16,7 +16,11 @@
 //! Privacy is by construction, not redaction. Each record is built
 //! field by field from the known v1 fields, so no text, sender,
 //! request key, token, path or unknown key can enter it however
-//! the published file was edited. A missing or damaged file offers
+//! the published file was edited. An id stands in the shape its
+//! service mints — a canonical Slack `ts` or a Discord snowflake, by
+//! the sink proof's own rule — because this publisher once demanded
+//! Slack's shape of both and one Discord entry refused the whole
+//! document (#3510 discord-short-links). A missing or damaged file offers
 //! nothing and advances nothing: a consumer keeps the last whole
 //! document it was given, never a guess at an empty one.
 
@@ -96,10 +100,10 @@ fn entries(document: &Map<String, Value>, list: &str, timestamps: [&str; 2]) -> 
             let timestamp = entry
                 .get(field)
                 .and_then(Value::as_str)
-                .filter(|held| crate::chat_links::canonical_ts(held).as_deref() == Some(*held));
+                .filter(|held| crate::chat_event_sink::short_ref_id_in_form(held));
             let Some(timestamp) = timestamp else {
                 return Err(ChatRuntimeError::invalid(format!(
-                    "short references {list} holds a {field} that is not a canonical timestamp"
+                    "short references {list} holds a {field} that is neither a canonical timestamp nor a snowflake"
                 )));
             };
             value.insert(field.to_owned(), json!(timestamp));

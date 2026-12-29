@@ -191,7 +191,7 @@ import {createCardRuns} from "../view/channel/index.ts";
 import {createReadModeAct} from "../view/channel/index.ts";
 import { decode, decodeTagged, is, roots } from "../contract/index.ts";
 import {labelQueryFor} from "../core/channels/index.ts";
-import {mountPostFactoLabels} from "../app/index.ts";
+import {mountPostFactoLabels, mountRenderStamp} from "../app/index.ts";
 
 // vibe-talk voice page.
 //
@@ -3854,6 +3854,8 @@ function restoreSearchEntryPlace() {
 let labelsFilterRef = null;
 /** `#2279 vibe-talk-post-facto-labels`: the label picker's glue, mounted with the Labels drop-down. */
 let postFactoLabelsRef = null;
+/** `#3510 discord-short-links`: held rows redrawn when the render stamp moves, mounted beside it. */
+let renderStampRef = null;
 /** `#2722 vibe-talk-summaries-health-live-push`: the client-config owner's banner half, set when it is created below. */
 let summariesHealthRef = null;
 const searchOpenControl = createSearchOpenControl({
@@ -5564,6 +5566,8 @@ const channelScope = createChannelScope({
   readModes: () => readModes,
   bookmarkToSave: (channel) => bookmarkToSave(channel),
   listedMessages: () => listedMessages(),
+  flatRender: (channel) => renderStampRef?.flatRender(channel) ?? { stamp: null, stale: new Set() },
+  noteFlatRender: (channel, stamp) => renderStampRef?.noteFlatRender(channel, stamp),
   plainReach: () => plainReach,
   loadCanon: (channel) => loadCanon(/** @type {any} */ (channel)),
   inheritAllCover: (view, threadId, thread) => inheritAllCover(view, /** @type {any} */ (threadId), /** @type {any} */ (thread)),
@@ -6273,7 +6277,9 @@ const freshRead = createFreshRead({
   scheduleDiscordPoll: (ms) => scheduleDiscordPoll(ms),
   setChannelFreshness: (state, staleReason) => setChannelFreshness(/** @type {any} */ (state), staleReason),
   notePinsRevision: (revision) => notePinsRevision(revision),
-  noteBookmark: (payload) => { noteBookmark(payload); postFactoLabelsRef?.noteRead(payload); },
+  // `#3510`: and the render stamp its bodies were drawn under, noted before the scope is
+  // saved straight after, so a row a moved stamp left behind isn't saved with stale HTML.
+  noteBookmark: (payload) => { noteBookmark(payload); postFactoLabelsRef?.noteRead(payload); renderStampRef?.noteRead(payload); },
   providerOfChannel: (id) => providerOfChannel(id),
   providerFacts, selectedChannelId: () => selectedChannelId(),
 });
@@ -7684,7 +7690,7 @@ const pinnedMessagesOwner = createPinnedMessages({
   reactionsDrawn,
 });
 const {
-  pinStore, pinsView, isPinnedId, forgetPins, notePinsRevision, ensurePins,
+  pinStore, pinsView, isPinnedId, forgetPins, notePinsRevision, ensurePins, reloadPins,
   drawRowPin, renderPins, syncPinnedList, togglePin,
 } = pinnedMessagesOwner;
 
@@ -11724,6 +11730,33 @@ const postFactoLabels = mountPostFactoLabels({
   guard: (run) => { void guardQuietly(run)(); },
 });
 postFactoLabelsRef = postFactoLabels;
+// `#3510 discord-short-links`: a moved render stamp redraws the held rows a link could
+// change, by id, from the server's own copy. The redraw keeps the reader's place as a live
+// arrival does, and the cards and side column follow, because a card's root is a copy of
+// its own.
+const renderStamp = mountRenderStamp({
+  canon: () => channelStore.current(),
+  selectedChannel: () => String(selectedChannelId() || ""),
+  threading: () => providerFacts.threading(),
+  listedMessages: () => listedMessages(),
+  patchFlatRows: (change) => regroupChannelRows(false, change),
+  readRenderedBodies: (channel, ids) => apiDecoded("RenderedBodiesResponse",
+    `/api/v1/channels/${encodeURIComponent(channel)}/rendered-bodies`,
+    { method: "POST", body: { message_ids: ids } }),
+  redrawHeld: () => {
+    followPlacement();
+    eachColumn(() => {
+      if (selection().view !== "threads") return;
+      const byId = new Map(channelStore.current().threads.map((summary) => [String(summary.id), summary]));
+      timelineRows().threads = timelineRows().threads.map((summary) => byId.get(String(summary.id)) || summary);
+      el("thread-list").replaceChildren(...threadCards(timelineRows().threads));
+    });
+    renderSideColumn();
+  },
+  reloadPins: () => reloadPins(),
+  saveChannelScope: () => saveChannelScope(),
+});
+renderStampRef = renderStamp;
 application.track(postFactoLabels.picker);
 // `#2884`: the Drafts list, made before the application; tracked here, where it exists.
 application.track(draftsList);

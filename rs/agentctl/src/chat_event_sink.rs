@@ -270,14 +270,18 @@ fn canonical_ts_in_form(value: &str) -> bool {
 }
 
 /// A message id as `short-refs.json` holds it: a canonical Slack `ts`, or a Discord snowflake (#694).
-fn short_ref_id_in_form(value: &str) -> bool {
+/// The publisher rebuilds its entries by this same rule (#3510
+/// discord-short-links), so a document it offers is one this proof and
+/// the consumer both take — they once disagreed, and Discord snapshots
+/// went nowhere.
+pub(crate) fn short_ref_id_in_form(value: &str) -> bool {
     canonical_ts_in_form(value) || crate::chat_links::is_snowflake(value)
 }
 
 /// Prove one list of a short-reference document (#3196): at most
 /// [`MAX_SHORT_REFS_ENTRIES`] entries, each an object naming a
-/// number from 1, the record's own channel, and canonical
-/// timestamps under `timestamps`, with no number twice. Unknown
+/// number from 1, the record's own channel, and ids in form
+/// under `timestamps`, with no number twice. Unknown
 /// keys aren't read here and ride through in the proved bytes, as
 /// they do for every kind. A refusal names the field and the rule,
 /// never a value.
@@ -319,7 +323,7 @@ fn prove_short_refs_entries(
                 .is_some_and(short_ref_id_in_form)
             {
                 return Err(format!(
-                    "its document {list} holds a {field} that is not a canonical timestamp"
+                    "its document {list} holds a {field} that is neither a canonical timestamp nor a snowflake"
                 ));
             }
         }

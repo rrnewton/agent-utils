@@ -775,6 +775,13 @@ fn inventory() -> Vec<Route> {
             Write,
             Json(r##"{"name":"#kvm"}"##),
         ),
+        // `#3510 discord-short-links`: held rows redrawn by id, at read scope.
+        route(
+            "POST",
+            "/api/v1/channels/{channel_id}/rendered-bodies",
+            Read,
+            Json(r#"{"message_ids":["3333333333"]}"#),
+        ),
         // `#240 reading-bookmark`: the owner's place in a channel, seen at read scope and moved or
         // cleared at write.
         route(

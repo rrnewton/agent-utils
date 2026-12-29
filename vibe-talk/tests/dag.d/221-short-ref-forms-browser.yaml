@@ -2,7 +2,7 @@ steps:
   # `#3227 vibe-talk-code-block-table` against the real server binary.
   - group: check
     job: short-ref-forms-browser
-    desc: literal, emoji and bare shorthand links where a bridge file knows the number, while unknowns stay dotted or plain, on a phone and a desk in both schemes (#3230)
+    desc: literal, emoji, bare and full Discord links after a snapshot is pushed to an open page, while unknowns stay dotted or plain, on a phone and a desk in both schemes (#3230, #3510)
     labels: [validation-vibe-talk, validation-vibe-talk-page]
     cmd: cd vibe-talk && python3 tests/short_ref_forms_browser.py
     jobs_flag: ""

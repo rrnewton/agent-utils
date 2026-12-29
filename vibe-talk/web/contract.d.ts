@@ -3281,6 +3281,73 @@ declare namespace VibeTalk {
   }
 
   /**
+   * `POST /api/v1/channels/{channel_id}/rendered-bodies` (`#3510
+   * discord-short-links`): the held rows a page wants redrawn, by id alone.
+   * Ids and never words, as speech preparation asks, because only this
+   * server's own copy may say what a message says. At most 128 ids in one
+   * ask; a page holding more candidates asks in chunks.
+   */
+  interface RenderedBodiesRequest {
+    /**
+     * The messages to redraw. A repeat is answered once.
+     */
+    message_ids: MessageId[];
+  }
+
+  /**
+   * Held rows redrawn from this server's own copy alone (`#3510
+   * discord-short-links`), with no upstream call, as an `around` read and
+   * the pinned threads are answered. A row the copy doesn't hold is simply
+   * absent: the copy is never filled for this request, and the page keeps
+   * the row it has without saving its stale HTML as current.
+   */
+  interface RenderedBodiesResponse {
+    /**
+     * The rows the copy holds, in the order they were asked for.
+     */
+    bodies: RenderedBody[];
+    /**
+     * The channel.
+     */
+    channel_id: ChannelId;
+    /**
+     * The stamp these bodies were drawn under, captured before any of
+     * them was drawn. A page takes the new stamp only when it agrees
+     * with the one that sent it here, because knowledge that moved again
+     * mid-catch-up means some rows may already be behind.
+     */
+    render_stamp: string;
+  }
+
+  /**
+   * One held row redrawn under what the server knows now (`#3510`).
+   */
+  interface RenderedBody {
+    /**
+     * The words this server's copy holds, which are the words that were
+     * drawn. The page lays the body over a row only when the row still
+     * says exactly this, so an edit either side hasn't seen can't put
+     * one message's HTML over another's text. UNTRUSTED, as `content`
+     * is everywhere.
+     */
+    content: string;
+    /**
+     * The rendered body, empty when the page should draw plain
+     * paragraphs, exactly as a timeline row carries it.
+     */
+    content_html: string;
+    /**
+     * The heading read from those words, or null. Always present, so a
+     * redraw can take a heading away as well as give one.
+     */
+    heading: Heading | null;
+    /**
+     * The message.
+     */
+    message_id: MessageId;
+  }
+
+  /**
    * Why replay is off although the operator turned it on. `#270 voice-transcript-markers`, `#331
    * resume-on-websocket`.
    *
@@ -4341,6 +4408,22 @@ declare namespace VibeTalk {
      */
     refresh_failed?: string | null;
     /**
+     * The stamp of everything that places or names a chat link, captured
+     * after this request learned what it could and before it drew a body
+     * (`#3510 discord-short-links`). On every read, newest page and delta
+     * alike, as `labels_revision` is and for its reason: a delta carries
+     * message changes rather than render changes, so a snapshot landing
+     * or a thread key learned elsewhere would otherwise leave rows the
+     * page already holds — saved ones, and rows older than any page a
+     * read carries again — drawn under knowledge the server has moved
+     * past. When the stamp differs from the one its rows were drawn
+     * under, the page redraws the held rows a link could change through
+     * `POST /api/v1/channels/{channel}/rendered-bodies`. Opaque: a page
+     * compares it and never reads it. Absent from a transcript day, whose
+     * rows join no channel store, and from an older server.
+     */
+    render_stamp?: string | null;
+    /**
      * `#222 unread-replies`. On the newest page of Main, or a delta of it, in a channel with
      * threads: every message marked Done from a position on, the replies in Main's threads
      * included. Absent everywhere else.
@@ -5007,6 +5090,8 @@ declare namespace VibeTalk {
     MentionPeopleResponse: MentionPeopleResponse;
     LiveDocumentEvent: LiveDocumentEvent;
     DocumentFetchError: DocumentFetchError;
+    RenderedBodiesRequest: RenderedBodiesRequest;
+    RenderedBodiesResponse: RenderedBodiesResponse;
   }
 
   /** A contract type a peer may extend with new `type` tags. */

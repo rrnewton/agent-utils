@@ -2127,24 +2127,46 @@ impl Drop for TempDir {
 
 /// Seed the shared short-reference tables every resolve test reads: message
 /// 1863 and thread 60 in the read channel; message 77 only in the write
-/// channel. The reader's configuration is process-wide and its files are
+/// channel; and, in the snowflake channel `111111111111111111` the go-to
+/// link tests configure, thread 61 with message 943 in it (`#3510
+/// discord-short-links`). The reader's configuration is process-wide and its files are
 /// re-read as they change, so per-test temp files race: one test's file is
 /// deleted while another test resolves through it. One file, written once
-/// and kept for the process, makes every seeding the same seeding.
+/// and kept for the process, makes every seeding the same seeding. The
+/// received directory beside it is shared the same way (`#3510`): the
+/// ingest test's snapshot lands there for a channel no other test names,
+/// and every seeding configures the reader over both, so no test can
+/// point the reader away from another test in flight.
 pub fn seed_shared_short_refs() {
+    let dir = shared_short_refs_dir();
+    crate::short_refs::set_short_refs(
+        vec![dir.join("short-refs.json")],
+        Some(dir.join("received")),
+        None,
+    );
+}
+
+/// Where pushed snapshots land in the shared seeding, seeding it first.
+#[must_use]
+pub fn shared_short_refs_received_dir() -> std::path::PathBuf {
+    seed_shared_short_refs();
+    shared_short_refs_dir().join("received")
+}
+
+fn shared_short_refs_dir() -> &'static std::path::Path {
     static SHARED: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
     let dir = SHARED.get_or_init(|| {
         let dir = TempDir::new("shared-short-refs");
         std::fs::write(
             dir.path().join("short-refs.json"),
             format!(
-                r#"{{"schema":"agentctl-short-refs/v1","threads":[{{"n":60,"channel":"{READ_CHANNEL}","root_ts":"9000","root_message":"9000"}}],"messages":[{{"n":1863,"channel":"{READ_CHANNEL}","message":"9001","thread_root_ts":"9000"}},{{"n":1864,"channel":"{READ_CHANNEL}","message":"9002"}},{{"n":77,"channel":"{WRITE_CHANNEL}","message":"9101"}}]}}"#
+                r#"{{"schema":"agentctl-short-refs/v1","threads":[{{"n":60,"channel":"{READ_CHANNEL}","root_ts":"9000","root_message":"9000"}},{{"n":61,"channel":"111111111111111111","root_ts":"1581805555037638711","root_message":"1581805555037638711"}}],"messages":[{{"n":1863,"channel":"{READ_CHANNEL}","message":"9001","thread_root_ts":"9000"}},{{"n":1864,"channel":"{READ_CHANNEL}","message":"9002"}},{{"n":77,"channel":"{WRITE_CHANNEL}","message":"9101"}},{{"n":943,"channel":"111111111111111111","message":"900100000000000001","thread_root_ts":"1581805555037638711"}}]}}"#
             ),
         )
         .expect("shared short refs");
         dir
     });
-    crate::short_refs::set_short_refs(vec![dir.path().join("short-refs.json")], None);
+    dir.path()
 }
 
 /// A `tracing` writer that keeps everything in memory.

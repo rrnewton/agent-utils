@@ -17,6 +17,12 @@ again.
 
 ## [Unreleased]
 
+## [0.58.0] - 2026-12-29
+
+### Changed
+
+- A chat bridge expands an emoji citation exactly as it expands a tag, because the bridge assigned the number and shouldn't make the reader wait for a snapshot to learn it. `🧵060`, `✉️942` and either form with one space before the number leave as links on Slack and Discord alike, while code stays code and a number the bridge no longer retains stays as written with its warning. A Discord bridge's short-reference snapshots push now, too: the publisher offers a snowflake beside a canonical Slack timestamp under one rule with the sink proof and the consumer, where it once demanded Slack's shape of every entry and one Discord entry refused the whole document, so an enabled snapshot sink carried nothing for Discord (#3510 discord-short-links).
+
 ## [0.57.2] - 2026-12-29
 
 ### Fixed
