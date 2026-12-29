@@ -2611,7 +2611,7 @@ fn unresolved_of(
 /// first and latest seen and the uses inside a meaning's interval are
 /// exactly what endpoints across runs preserve. A failed write warns
 /// and learning continues, as a glossary append does.
-fn record_observed_uses(
+async fn record_observed_uses(
     state: &AppState,
     channel: &ChannelInfo,
     messages: &[Message],
@@ -2687,8 +2687,18 @@ fn record_observed_uses(
             ));
         }
     }
-    if let Err(error) = crate::glossary_history::record_uses(&dir, &uses) {
-        tracing::warn!(error = %error, "glossary use append failed");
+    // Only the write leaves the worker. Scanning the window's own
+    // messages is Daily's ordinary CPU, while recording waits for the
+    // store lock and syncs the file, and a hung CLI holding that lock
+    // shouldn't hold an async worker with it (`#3456`).
+    match tokio::task::spawn_blocking(move || crate::glossary_history::record_uses(&dir, &uses))
+        .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => tracing::warn!(error = %error, "glossary use append failed"),
+        Err(error) => {
+            tracing::warn!(error = %error, "glossary use append task didn't finish");
+        }
     }
 }
 
@@ -2737,7 +2747,7 @@ pub async fn learn_after_summary(
         }))
         .collect();
     let held = crate::glossary_resolver::snapshot(state, channel.id.as_str()).await;
-    record_observed_uses(state, channel, request.messages, &held, &unknown_terms);
+    record_observed_uses(state, channel, request.messages, &held, &unknown_terms).await;
     let mut receipt = LearningReceipt {
         unknowns_reported: request.unknowns_reported,
         unknown_terms_cut_by_parser: request.unknown_terms_cut_by_parser,

@@ -2585,17 +2585,34 @@ async fn file_definition(
     {
         if let Some(dir) = &dir {
             if !crate::glossary_history::same_definition(&entry.definition, &definition) {
-                let history = crate::glossary_history::load_history(dir);
-                let proposal = crate::glossary_history::ProposalEvent::coding_agent(
-                    &row,
-                    site_ms,
-                    history.standing_id(Some(channel.id.as_str()), &term.normalized),
-                    true,
+                // Off the async worker (`#3456`): the append waits for
+                // the store lock and syncs the store, and the load ahead
+                // of it is the same file work.
+                let (dir, row, channel_id, norm) = (
+                    dir.clone(),
+                    row.clone(),
+                    channel.id.as_str().to_owned(),
+                    term.normalized.clone(),
                 );
-                crate::glossary_history::append_event(
-                    &crate::glossary_dynamic::glossary_path(dir),
-                    &crate::glossary_history::HistoryEvent::Proposal(proposal),
-                )
+                tokio::task::spawn_blocking(move || {
+                    let history = crate::glossary_history::load_events(&dir);
+                    let proposal = crate::glossary_history::ProposalEvent::coding_agent(
+                        &row,
+                        site_ms,
+                        history.standing_id(Some(&channel_id), &norm),
+                        true,
+                    );
+                    crate::glossary_history::append_event(
+                        &crate::glossary_dynamic::glossary_path(&dir),
+                        &crate::glossary_history::HistoryEvent::Proposal(proposal),
+                    )
+                })
+                .await
+                .map_err(|error| {
+                    ExtractError::File(format!(
+                        "learned glossary append task didn't finish: {error}"
+                    ))
+                })?
                 .map_err(|error| {
                     ExtractError::File(format!("learned glossary append failed: {error}"))
                 })?;
@@ -2611,14 +2628,28 @@ async fn file_definition(
         // The coding agent that owns a learned term accepts its own
         // redefinition by answering, and the event names the meaning
         // it supersedes rather than overwriting it.
-        let history = crate::glossary_history::load_history(dir);
-        let standing = history.standing_id(Some(channel.id.as_str()), &term.normalized);
-        crate::glossary_history::append_definition(
-            &crate::glossary_dynamic::glossary_path(dir),
-            &row,
-            site_ms,
-            standing,
-        )
+        let (dir, row, channel_id, norm) = (
+            dir.clone(),
+            row.clone(),
+            channel.id.as_str().to_owned(),
+            term.normalized.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let history = crate::glossary_history::load_events(&dir);
+            let standing = history.standing_id(Some(&channel_id), &norm);
+            crate::glossary_history::append_definition(
+                &crate::glossary_dynamic::glossary_path(&dir),
+                &row,
+                site_ms,
+                standing,
+            )
+        })
+        .await
+        .map_err(|error| {
+            ExtractError::File(format!(
+                "learned glossary append task didn't finish: {error}"
+            ))
+        })?
         .map_err(|error| ExtractError::File(format!("learned glossary append failed: {error}")))?;
     }
     Ok(AcceptedAnswer {

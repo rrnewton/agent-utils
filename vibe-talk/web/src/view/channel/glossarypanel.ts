@@ -221,12 +221,22 @@ export function glossaryMeaningAt(
  * What the popover says about the date, or nothing where the date adds nothing. An old message
  * is told it's reading an earlier meaning, a message older than every definition is told that
  * too, and a meaning bounded only by when recording started never reads as a definition date.
+ * A learned meaning with no date at all says so: silence there read exactly as a reviewed
+ * gloss does, and it's the one meaning the server can't place against a message at all.
  */
 export function glossaryMeaningNote(entry: GlossaryTerm, atMs: number | null): string {
   const held = glossaryMeaningAt(entry, atMs);
   if (!held || held.meaning.origin === "reviewed") return "";
   const { meaning, beforeFirst } = held;
   const from = glossaryDateLabel(meaning.from_ms, meaning.from_date);
+  if (!from) {
+    const until = meaning.until_ms !== null && meaning.until_ms !== undefined
+      ? glossaryDateLabel(meaning.until_ms, meaning.until_date) : "";
+    const newer = until ? ` A newer meaning stands from ${until}.` : "";
+    return (atMs !== null
+      ? "This learned meaning carries no date, so the server can't say it stood when this message was written."
+      : "This learned meaning carries no date; when it was recorded wasn't kept.") + newer;
+  }
   if (beforeFirst) {
     return meaning.start_known
       ? `First defined ${from}, after this message.`
@@ -534,13 +544,16 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
     // label a message carried.
     const meanings = Array.isArray(entry.meanings) ? entry.meanings : [];
     const currentMeaning = meanings[meanings.length - 1];
-    if (currentMeaning && currentMeaning.origin !== "reviewed" && !currentMeaning.start_known && currentMeaning.from_ms !== null && meanings.length === 1) {
-      row.append(element("p", "glossary-entry-history",
-        `Recorded ${glossaryDateLabel(currentMeaning.from_ms, currentMeaning.from_date)}; earlier history wasn't kept.`));
+    if (currentMeaning && currentMeaning.origin !== "reviewed" && !currentMeaning.start_known && meanings.length === 1) {
+      const recorded = glossaryDateLabel(currentMeaning.from_ms, currentMeaning.from_date);
+      row.append(element("p", "glossary-entry-history", recorded
+        ? `Recorded ${recorded}; earlier history wasn't kept.`
+        : "This learned meaning carries no date; when it was recorded wasn't kept."));
     }
     for (const [at, meaning] of meanings.slice(0, -1).entries()) {
       const untilKnown = meaning.until_known ?? meanings[at + 1]?.start_known ?? false;
-      const span = `${glossaryDateLabel(meaning.from_ms, meaning.from_date)}${meaning.start_known ? "" : " (recording started)"} – ${glossaryDateLabel(meaning.until_ms, meaning.until_date)}${untilKnown ? "" : " (newer meaning recorded)"}`;
+      const started = glossaryDateLabel(meaning.from_ms, meaning.from_date);
+      const span = `${started || "undated"}${started && !meaning.start_known ? " (recording started)" : ""} – ${glossaryDateLabel(meaning.until_ms, meaning.until_date)}${untilKnown ? "" : " (newer meaning recorded)"}`;
       row.append(element("p", "glossary-entry-history", `Earlier, ${span}: ${meaning.definition}`));
       const earlier = sourceLine(meaning.source);
       if (earlier) row.append(earlier);

@@ -83,6 +83,29 @@ test("`#3456`: reviewed wins at every date and recording never reads as a defini
   assert.equal(glossaryMeaningAt({ term: "x", definition: "y", source: null, origin: "dynamic" }, at("2026-01-01T12:00:00Z")), null);
 });
 
+test("`#3456`: an undated learned meaning says so, rather than reading as reviewed", () => {
+  const undated = { term: "zephyr", definition: "the runner cache", source: null, origin: "dynamic",
+    meanings: [{ definition: "the runner cache", source: null, origin: "dynamic",
+      from_ms: null, from_date: null, start_known: false, until_ms: null, until_date: null }] };
+  // Silence is what a reviewed gloss gets, and this is the one meaning the
+  // server can't place against a message at all.
+  assert.equal(glossaryMeaningNote(undated, at("2026-02-01T12:00:00Z")),
+    "This learned meaning carries no date, so the server can't say it stood when this message was written.");
+  assert.equal(glossaryMeaningNote(undated, null),
+    "This learned meaning carries no date; when it was recorded wasn't kept.");
+  // An undated meaning in front of a dated one doesn't borrow the dated
+  // one's certainty about the message either.
+  const followed = { ...undated, meanings: [
+    { ...undated.meanings[0], until_ms: at("2026-03-15T00:00:00Z"), until_date: "2026-03-15", until_known: true },
+    { definition: "the shared runner cache", source: null, origin: "dynamic",
+      from_ms: at("2026-03-15T00:00:00Z"), from_date: "2026-03-15", start_known: true,
+      until_ms: null, until_date: null },
+  ] };
+  assert.match(glossaryMeaningNote(followed, at("2026-02-01T12:00:00Z")),
+    /carries no date.*A newer meaning stands from Mar 15, 2026\./);
+  assert.doesNotMatch(glossaryMeaningNote(followed, at("2026-02-01T12:00:00Z")), /What it meant/);
+});
+
 test("`#3462`: only a verdict this page knows is a verdict, and unfinished never reads as holding", () => {
   // An older server sends nothing, a newer one could send a status this page predates, and
   // neither may be guessed at: both are "wasn't checked".

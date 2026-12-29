@@ -4344,47 +4344,58 @@ pub async fn glossary_delete(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let _ = ops::allowed_channel(&state, &channel_id).await?;
     let term = request.term.unwrap_or(request.selected);
+    // The load and every retraction in one blocking task (`#3456`):
+    // each append waits for the store lock and syncs the store, so a
+    // hung CLI holding that lock shouldn't also hold an async worker.
     if let Some(dir) = crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref()) {
-        let norm = crate::glossary_dynamic::normalize(&term);
-        // Every scope holding meanings or proposals, so Delete
-        // doesn't leave a pending proposal to revive the term later.
-        let scopes: Vec<_> = crate::glossary_history::load_history(&dir)
-            .term_histories()
-            .into_iter()
-            .filter(|held| {
-                held.norm == norm
-                    && held
-                        .channel
-                        .as_deref()
-                        .is_none_or(|scope| scope == channel_id)
-            })
-            .map(|held| held.channel)
-            .collect();
-        for scope in if scopes.is_empty() {
-            vec![Some(channel_id.clone())]
-        } else {
-            scopes
-        } {
-            let row = crate::glossary_dynamic::DynamicEntry {
-                v: 1,
-                norm: crate::glossary_dynamic::normalize(&term),
-                term: term.clone(),
-                definition: String::new(),
-                source: None,
-                model: String::new(),
-                created: jiff::Timestamp::now().to_string(),
-                deleted: true,
-                case_sensitive: false,
-                channel: scope,
-                dependencies: Vec::new(),
-                defined_on: None,
-                verified_on: None,
-            };
-            let _ = crate::glossary_dynamic::append_row(
-                &crate::glossary_dynamic::glossary_path(&dir),
-                &row,
-                crate::glossary_dynamic::DEFAULT_MAX_BYTES,
-            );
+        let (held_term, held_channel) = (term.clone(), channel_id.clone());
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            let (term, channel_id) = (held_term, held_channel);
+            let norm = crate::glossary_dynamic::normalize(&term);
+            // Every scope holding meanings or proposals, so Delete
+            // doesn't leave a pending proposal to revive the term later.
+            let scopes: Vec<_> = crate::glossary_history::load_events(&dir)
+                .term_histories()
+                .into_iter()
+                .filter(|held| {
+                    held.norm == norm
+                        && held
+                            .channel
+                            .as_deref()
+                            .is_none_or(|scope| scope == channel_id)
+                })
+                .map(|held| held.channel)
+                .collect();
+            for scope in if scopes.is_empty() {
+                vec![Some(channel_id.clone())]
+            } else {
+                scopes
+            } {
+                let row = crate::glossary_dynamic::DynamicEntry {
+                    v: 1,
+                    norm: crate::glossary_dynamic::normalize(&term),
+                    term: term.clone(),
+                    definition: String::new(),
+                    source: None,
+                    model: String::new(),
+                    created: jiff::Timestamp::now().to_string(),
+                    deleted: true,
+                    case_sensitive: false,
+                    channel: scope,
+                    dependencies: Vec::new(),
+                    defined_on: None,
+                    verified_on: None,
+                };
+                let _ = crate::glossary_dynamic::append_row(
+                    &crate::glossary_dynamic::glossary_path(&dir),
+                    &row,
+                    crate::glossary_dynamic::DEFAULT_MAX_BYTES,
+                );
+            }
+        })
+        .await
+        {
+            tracing::warn!(error = %error, "glossary delete task didn't finish");
         }
     }
     Ok(Json(serde_json::json!({"deleted": true, "term": term})))
@@ -4568,6 +4579,13 @@ pub async fn glossary_terms(
         (Some(history), Some(channel)) => history.for_channel(channel),
         _ => Vec::new(),
     };
+    // Grouped once for the reviewed entries below, as `for_channel`
+    // groups them for its own: asking per entry scanned every use the
+    // server had observed, once per reviewed term (`#3456`).
+    let mut uses = history
+        .as_ref()
+        .map(crate::glossary_history::History::grouped_uses)
+        .unwrap_or_default();
     let reviewed = crate::glossary_resolver::reviewed_entries(&state, channel);
     // Before the rows are assembled, and over the entries they come
     // from (`#3462`): a verdict from a second read of the store could
@@ -4595,10 +4613,9 @@ pub async fn glossary_terms(
         let term = crate::glossary_history::TermHistory::reviewed(
             entry,
             channel.map(str::to_owned),
-            match (&history, channel) {
-                (Some(history), Some(channel)) => history.uses_of(channel, &norm),
-                _ => Vec::new(),
-            },
+            channel
+                .and_then(|channel| uses.remove(&(channel.to_owned(), norm.clone())))
+                .unwrap_or_default(),
             learned_proposals,
         );
         if let Some(held) = grounding.get(&norm) {

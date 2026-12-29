@@ -833,7 +833,7 @@ pub struct DetectReport {
 /// couldn't be written.
 pub fn detect_report(options: &DetectOptions) -> anyhow::Result<DetectReport> {
     let report = read_report(&options.report)?;
-    let history = crate::glossary_history::load_history(&options.state);
+    let history = crate::glossary_history::load_events(&options.state);
     let mut reviewed = std::collections::BTreeSet::new();
     for path in &options.reviewed {
         let text = std::fs::read_to_string(path)

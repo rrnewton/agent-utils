@@ -14,8 +14,10 @@
 //! (`#3456 dated-glossary-definitions`). [`crate::glossary_history`]
 //! holds the append-only definition events, the proposals and decisions
 //! beside them, and the observed uses in their own file; the standing
-//! rows this module hands out are derived from those events, and the
-//! rows an older build wrote migrate into events on load.
+//! rows this module hands out are derived from those events. The rows an
+//! older build wrote are copied into the events file at startup and
+//! before every event this build writes, while the rows themselves stay
+//! where that build left them.
 
 use std::path::{Path, PathBuf};
 
@@ -23,13 +25,16 @@ use serde::{Deserialize, Serialize};
 
 /// Subdirectory under the state directory holding the dynamic glossary.
 pub const GLOSSARY_SUBDIR: &str = "glossary";
-/// The legacy row file inside [`GLOSSARY_SUBDIR`]. This build only
-/// reads it; events go in [`crate::glossary_history::EVENTS_FILE`],
-/// whose name a row-only build doesn't know.
+/// The legacy row file inside [`GLOSSARY_SUBDIR`]. Events go in
+/// [`crate::glossary_history::EVENTS_FILE`], whose name a row-only
+/// build doesn't know; this build rewrites a legacy file only to take
+/// tagged lines an intermediate build interleaved into it back out,
+/// preserving every other line byte for byte.
 pub const GLOSSARY_FILE: &str = "dynamic-glossary.jsonl";
 /// The backup older rotation left beside the live file. Load still reads
-/// it, before the live file, and nothing removes it: a backup that
-/// compaction folded in and deleted was history one rename from gone.
+/// it, before the live file, and nothing here removes it: a backup that
+/// compaction folded in and deleted was history one rename from gone,
+/// which is why the migration pass copies its rows out first.
 pub const GLOSSARY_BACKUP: &str = "dynamic-glossary.jsonl.1";
 /// The size that used to trigger compaction. It triggers nothing now
 /// (`#3456`): the parameter stays on [`append_row`] so callers didn't
@@ -200,6 +205,9 @@ pub fn state_dir_of(storage_path: Option<&Path>) -> Option<PathBuf> {
 
 /// Parse every legacy row in `text`, skipping lines that do not parse
 /// and any `v: 2` event an intermediate build interleaved with them.
+/// Nothing in production calls this any more — the store's own classifier
+/// decides what a line is — and it stays for the fixtures that read a
+/// legacy file the way this build would.
 /// A definition event carries enough row fields to parse as one, so the
 /// tag decides rather than the shape. An older build has no tag check,
 /// which is why this build never writes events into this file:
@@ -250,8 +258,9 @@ pub fn row_line(row: &DynamicEntry) -> String {
 /// rows can't misread or compact it. `max_bytes` is the old compaction cap and does
 /// nothing: rotation and compaction both deleted definition history,
 /// which is the defect `#3456` exists to close, so no size rewrites
-/// the store now. A caller that knows when the definition site itself
-/// was written wants
+/// the store now. The append migrates legacy history first, under the
+/// store lock, as every event write does. A caller that knows when the
+/// definition site itself was written wants
 /// [`crate::glossary_history::append_definition`] instead, since a row
 /// alone can only date a meaning by the answer's date or by when it
 /// was recorded.

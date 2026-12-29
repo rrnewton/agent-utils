@@ -627,6 +627,31 @@ test("`#3456 dated-glossary-definitions`: a term tapped inside an old message is
     `a proposal read as a meaning, or vanished: ${history.join(" | ")}`);
 });
 
+test("`#3456 dated-glossary-definitions`: an undated learned meaning says it carries no date, in the popover and the glossary", async () => {
+  // A legacy row with no recording instant. The server can't place it
+  // against any message, and silence in the popover read exactly as a
+  // reviewed gloss does.
+  const terms = [{
+    term: "deploy", definition: "Shipping a synthetic build to the test fleet.", origin: "dynamic",
+    source: null,
+    meanings: [{ definition: "Shipping a synthetic build to the test fleet.", origin: "dynamic",
+      source: null, from_ms: null, from_date: null, start_known: false,
+      until_ms: null, until_date: null, until_known: false, dependencies: [], uses: 0 }],
+    proposals: [], first_seen: null, latest_seen: null,
+  }];
+  const page = await glossaryPage(DESK, { terms });
+  await tapDefinedTerm(page, "deploy");
+  assert.equal(page.el("glossary-popover-body").textContent, "Shipping a synthetic build to the test fleet.");
+  assert.match(page.el("glossary-popover-state").textContent,
+    /This learned meaning carries no date, so the server can't say it stood when this message was written\./,
+    "an undated learned gloss read as reviewed");
+  await openGlossary(page);
+  const history = page.el("glossary-panel-list").descendants()
+    .filter((node) => node.className === "glossary-entry-history").map((node) => node.text());
+  assert.ok(history.some((line) => /This learned meaning carries no date; when it was recorded wasn't kept\./.test(line)),
+    `the glossary didn't say the meaning is undated: ${history.join(" | ")}`);
+});
+
 /** `#3462`: one verdict with a dependency of each kind, as the server sends it. */
 const DANGLING = {
   status: "dangling", reason: "missing_dependency", unattempted: 2, at_ms: null,

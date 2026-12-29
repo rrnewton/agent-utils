@@ -230,6 +230,7 @@ pub fn detect(
         let mut site: Option<GlossarySource> = None;
         let mut effective_ms: Option<i64> = None;
         let mut start_known = false;
+        let mut later_ms: Option<i64> = None;
         let mut note = |signal: ProposalSignal, citation: Citation| {
             if !signals.contains(&signal) {
                 signals.push(signal);
@@ -261,8 +262,24 @@ pub fn detect(
                     if later || plan_changed {
                         // The strongest sourced meaning wins the
                         // proposal's definition; a plan change beside a
-                        // later site stays a citation.
-                        if definition.is_none() || later {
+                        // later site stays a citation. Among later sites
+                        // the latest by its own date wins, not whichever
+                        // the report happened to list last, since a replay
+                        // orders lookups by the log rather than by the
+                        // messages they cite. Sites at one instant keep
+                        // the first, and every site stays a citation
+                        // either way.
+                        let take = if later {
+                            source
+                                .at_ms
+                                .is_some_and(|at| later_ms.is_none_or(|held| at > held))
+                        } else {
+                            definition.is_none()
+                        };
+                        if take {
+                            if later {
+                                later_ms = source.at_ms;
+                            }
                             definition.clone_from(&lookup.definition);
                             site = found_site.clone();
                             effective_ms = if later {
@@ -815,5 +832,33 @@ mod tests {
             (0, 1),
             "{score:?}"
         );
+    }
+
+    /// A replay orders lookups by the log, not by the messages they cite,
+    /// so two later sites in reverse report order are the ordinary case
+    /// rather than a contrived one. Both stay citations.
+    #[test]
+    fn the_latest_later_site_by_date_wins_whatever_the_report_order() {
+        let (_dir, history) = store();
+        let mut latest = lookup("moonbase", "found", Some("the crew that runs the sweep"));
+        latest.source = Some(message_source("40", "2026-03-01T00:00:00Z"));
+        let mut earlier = lookup("moonbase", "found", Some("the sweep's own crew"));
+        earlier.source = Some(message_source("30", "2026-02-20T00:00:00Z"));
+        for held in [vec![latest.clone(), earlier.clone()], vec![earlier, latest]] {
+            let detection = detect(&history, &held, "2026-03-02T00:00:00Z", &BTreeSet::new());
+            assert_eq!(detection.proposals.len(), 1, "{detection:?}");
+            let proposal = &detection.proposals[0];
+            assert_eq!(
+                proposal.definition.as_deref(),
+                Some("the crew that runs the sweep")
+            );
+            assert_eq!(proposal.effective_ms, Some(ms("2026-03-01T00:00:00Z")));
+            assert!(matches!(
+                &proposal.site,
+                Some(GlossarySource::Message { message, .. }) if message == "40"
+            ));
+            // Both sites, beside the repeated presses they came with.
+            assert_eq!(proposal.citations.len(), 3, "a site lost its citation");
+        }
     }
 }

@@ -3384,9 +3384,18 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
             verified_on: None,
         };
         if let Some(state_dir) = dyn_gloss::state_dir_of(state.config.storage.path.as_deref()) {
-            let path = dyn_gloss::glossary_path(&state_dir);
-            match crate::glossary_history::append_definition(&path, &row, site_ms, None) {
-                Ok(_) => {
+            // Off the async worker (`#3456`): an append waits for the
+            // store lock, scans the store and syncs it, so a hung CLI
+            // holding that lock would otherwise consume a worker per
+            // request that files a definition.
+            let filed = tokio::task::spawn_blocking(move || {
+                let path = dyn_gloss::glossary_path(&state_dir);
+                let done = crate::glossary_history::append_definition(&path, &row, site_ms, None);
+                (row, done)
+            })
+            .await;
+            match filed {
+                Ok((row, Ok(_))) => {
                     saved = true;
                     // Later seeds see what this batch filed, as Daily's
                     // per-term reread let them.
@@ -3396,8 +3405,11 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
                         source_still_links: true,
                     });
                 }
-                Err(error) => {
+                Ok((_, Err(error))) => {
                     tracing::warn!(error = %error, "dynamic glossary append failed");
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "dynamic glossary append task didn't finish");
                 }
             }
         }
@@ -3867,17 +3879,29 @@ pub async fn extract_reply(
         // proposal a person decides (`#3456`).
         if let Some(dir) = &dir {
             if !crate::glossary_history::same_definition(&entry.definition, &definition) {
-                let history = crate::glossary_history::load_history(dir);
-                let proposal = crate::glossary_history::ProposalEvent::coding_agent(
-                    &row,
+                // The load and the locked append in one blocking task,
+                // for the lookup append's reason.
+                let (dir, row, site_ms, channel, norm) = (
+                    dir.clone(),
+                    row.clone(),
                     reply.created_ms(),
-                    history.standing_id(Some(channel_id), &normalize(term)),
-                    true,
+                    channel_id.to_owned(),
+                    normalize(term),
                 );
-                let _ = crate::glossary_history::append_event(
-                    &crate::glossary_dynamic::glossary_path(dir),
-                    &crate::glossary_history::HistoryEvent::Proposal(proposal),
-                );
+                let _ = tokio::task::spawn_blocking(move || {
+                    let history = crate::glossary_history::load_events(&dir);
+                    let proposal = crate::glossary_history::ProposalEvent::coding_agent(
+                        &row,
+                        site_ms,
+                        history.standing_id(Some(&channel), &norm),
+                        true,
+                    );
+                    crate::glossary_history::append_event(
+                        &crate::glossary_dynamic::glossary_path(&dir),
+                        &crate::glossary_history::HistoryEvent::Proposal(proposal),
+                    )
+                })
+                .await;
             }
         }
         let definition = reviewed_definition(entry);
@@ -3892,12 +3916,17 @@ pub async fn extract_reply(
         return Ok(Some(extracted(&held, definition, String::new())));
     }
     if let Some(dir) = &dir {
-        crate::glossary_history::append_definition(
-            &crate::glossary_dynamic::glossary_path(dir),
-            &row,
-            reply.created_ms(),
-            None,
-        )
+        let (dir, row, site_ms) = (dir.clone(), row.clone(), reply.created_ms());
+        tokio::task::spawn_blocking(move || {
+            crate::glossary_history::append_definition(
+                &crate::glossary_dynamic::glossary_path(&dir),
+                &row,
+                site_ms,
+                None,
+            )
+        })
+        .await
+        .map_err(|error| format!("learned glossary append task didn't finish: {error}"))?
         .map_err(|error| format!("learned glossary append failed: {error}"))?;
     }
     let fresh = Definition {
