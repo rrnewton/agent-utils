@@ -72,7 +72,9 @@ function makeNavigation(state) {
     documentOutlineOpen: () => state.outline === true,
     closeDocumentOutline: () => { calls.push("closeOutline"); const was = state.outline === true; state.outline = false; return was; },
     openDocument: (key) => { calls.push(["openDocument", key]); state.view = "docs"; state.docs.push(key); },
-    leaveThread: () => calls.push("leaveThread"), showScreen: () => {}, showHelp: () => {},
+    leaveThread: () => calls.push("leaveThread"),
+    showScreen: (name) => { calls.push(["showScreen", name]); state.screen = name; if (state.onShowScreen) state.onShowScreen(name); },
+    showHelp: (entry) => { calls.push(["showHelp", entry]); state.screen = "help"; },
     helpEntries: () => [], threadListOffered: () => true, threadStillKnown: () => true, threading: () => true,
     chooseView: (which) => { calls.push(["chooseView", which]); if (state.onChooseView) state.onChooseView(which); },
     selectSideThread: (id) => calls.push(["sideThread", id]),
@@ -958,4 +960,69 @@ test("`#3469`: the entry read doesn't re-arm the poll behind a side read that lo
   const whole = makeNavigation(freshState());
   await whole.nav.readEnteredChannel(false);
   assert.ok(whole.calls.includes("schedulePoll"), "an ordinary entry didn't arm the poll");
+});
+
+test("`#3469 system-messages-page`: Back to Settings reads nothing under a replacement the arrival noticed", () => {
+  // The arrival captured and asked on its own, but its refusal didn't
+  // stop the screen behind it. No preliminary step is needed: swap
+  // the token in another tab, press Back to a Settings place, and the
+  // arrival's capture ran the whole forget before `showPlace` showed
+  // Settings anyway, where five refreshes captured fresh and found
+  // the replacement simply standing there.
+  const under = { screen: "main", channel: "C1", layout: "one", view: "main",
+    thread: null, origin: null, side: null };
+  const setup = () => {
+    const state = freshState();
+    let token = "old";
+    let seen = "old";
+    // The real session as far as noticing goes: a capture that finds
+    // storage changed answers nothing, and only the next one sees the
+    // replacement standing.
+    state.captureCredential = () => {
+      if (token !== seen) { seen = token; return () => false; }
+      const held = token;
+      return () => token === held;
+    };
+    return { state, flip: () => { token = "new"; }, ...makeNavigation(state) };
+  };
+  const shown = (calls) => calls.filter((call) => Array.isArray(call) && call[0] === "showScreen");
+
+  {
+    const { flip, nav, calls } = setup();
+    flip();
+    nav.showPlace({ screen: "settings", channel: "C1", under, from: null, entry: null });
+    assert.deepStrictEqual(shown(calls), [],
+      "Settings showed, and refreshed its routes, under a replacement the arrival had noticed");
+  }
+  {
+    // The preliminary step forgets instead, which is the case the
+    // arrival's own ask already handled for the channel alone.
+    const { state, flip, nav, calls } = setup();
+    state.layout = "list";
+    state.onListBack = () => { state.layout = "one"; flip(); };
+    nav.showPlace({ screen: "settings", channel: "C1", under, from: null, entry: null });
+    assert.ok(calls.includes("listBack"), "fixture: the preliminary step didn't run");
+    assert.deepStrictEqual(shown(calls), [],
+      "Settings showed behind a preliminary step that lost the credential");
+  }
+  {
+    // Help reached from Settings takes the same door, and showing
+    // Settings on the way reads too, so Help gets its own ask.
+    const { state, flip, nav, calls } = setup();
+    state.onShowScreen = () => flip();
+    nav.showPlace({ screen: "help", channel: "C1", under, from: "settings", entry: null });
+    assert.ok(!calls.some((call) => Array.isArray(call) && call[0] === "showHelp"),
+      "Help showed behind a Settings screen that had lost the credential");
+  }
+  {
+    // The controls, so none of the above passes on a fixture that
+    // never showed anything.
+    const { nav, calls } = setup();
+    nav.showPlace({ screen: "settings", channel: "C1", under, from: null, entry: null });
+    assert.deepStrictEqual(shown(calls), [["showScreen", "settings"]]);
+    const help = setup();
+    help.nav.showPlace({ screen: "help", channel: "C1", under, from: "settings", entry: "keys" });
+    assert.ok(help.calls.some((call) => Array.isArray(call) && call[0] === "showHelp"),
+      "an ordinary arrival at Help from Settings didn't show it");
+  }
 });

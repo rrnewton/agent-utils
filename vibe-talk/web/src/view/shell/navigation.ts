@@ -1059,17 +1059,34 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     });
   }
 
-  /** Go to place `place`: off the screens over the channel, the channel on the place under, and on to its screen. */
+  /**
+   * Go to place `place`: off the screens over the channel, the channel on the place under, and on
+   * to its screen.
+   *
+   * One capture covers the whole act (`#3469 system-messages-page`). The arrival below captured
+   * and asked on its own, but its refusal didn't stop the screen behind it: a swap in another tab
+   * and then Back to a Settings place had the arrival notice the swap, run the whole forget and
+   * return, after which showing Settings pointed it at the reading channel and refreshed five
+   * routes, each capturing fresh and finding the replacement simply standing there. Help reached
+   * from Settings took the same door. So the capture stands in front of the closing screens, the
+   * channel and each screen behind them, and a forget anywhere in the act ends it where it ran.
+   */
   function showPlace(place: NavPlace): void {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     if (deps.screens().screen() === "help" && deps.visitKey(place) !== deps.visitKey(currentPlace())) deps.closeHelp();
+    if (!stands()) return;
     const under = place.screen === "main" ? place : place.under;
     if (deps.screens().screen() === "settings" && (place.screen === "main" || (place.screen === "help" && place.from !== "settings"))) {
       deps.closeSettings();
     }
+    if (!stands()) return;
     if (deps.screens().screen() === "main" && under) showChannelPlace(under);
+    if (!stands()) return;
     if (place.screen === "settings" && deps.screens().screen() !== "settings") deps.showScreen("settings");
     if (place.screen === "help" && deps.screens().screen() !== "help") {
       if (place.from === "settings" && deps.screens().screen() !== "settings") deps.showScreen("settings");
+      if (!stands()) return;
       deps.screens().setHelpReturn(deps.screens().screen());
       deps.showHelp(place.entry);
     }

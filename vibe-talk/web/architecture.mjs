@@ -256,10 +256,13 @@ function importsOf(ts, file, text, source = parseModule(ts, file, text)) {
  * object literal with the capture written out in one of the shapes below. Whoever introduces a new
  * shape can teach the checker, which is a smaller cost than another owner that never got wired.
  *
- * The honest limit is worth saying plainly. This proves every optional capture is reached by a
- * real capture in production; it doesn't prove the module asks that capture in the right places,
- * and it deliberately leaves required captures to the type checker, which already refuses a
- * construction that omits one.
+ * The honest limits are worth saying plainly. Constructions match by name, resolved through each
+ * file's imports and the re-exports behind them, so an ordinary import alias is judged as the
+ * factory it names; a local alias isn't (`const makePanel = createDiscussPanel` used as the
+ * factory walks past this, and so does a factory handed around as a value), which is the price of
+ * reading syntax rather than running a type checker over it. This also doesn't prove the module
+ * asks a capture it received in the right places, and it deliberately leaves required captures
+ * to the type checker, which already refuses a construction that omits one.
  */
 function captureWiringOf(src, ts, parsed = null) {
   const problems = [];
@@ -467,12 +470,37 @@ function captureWiringOf(src, ts, parsed = null) {
     }
   }
 
-  // 3. Every construction, matched by the callee's last identifier. The search owners arrive
+  // 3. Every construction, matched by the factory its callee names. The search owners arrive
   // through `deps.factories.createGathering` and its neighbours, so requiring a bare name would
-  // miss exactly the constructions a reader is least likely to check by hand.
-  const calleeName = (expression) => {
+  // miss exactly the constructions a reader is least likely to check by hand, and a bare name
+  // resolves through the file's own imports first (`#3469`): an import alias isn't adversarial
+  // code, it's the spelling somebody reaches for at a name collision, which is exactly when a
+  // second construction appears beside the first. A re-export's alias resolves the same way, so
+  // an index that renames a factory doesn't take its constructions out of the check either.
+  const originalName = (module, name, seen = new Set()) => {
+    if (!module || seen.has(`${module.file}:${name}`)) return name;
+    seen.add(`${module.file}:${name}`);
+    for (const statement of module.source.statements) {
+      if (!ts.isExportDeclaration(statement)) continue;
+      const elements = statement.exportClause && ts.isNamedExports(statement.exportClause)
+        ? statement.exportClause.elements : [];
+      const element = elements.find((one) => one.name.text === name);
+      if (!element) continue;
+      const local = (element.propertyName ?? element.name).text;
+      if (statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier)) {
+        return originalName(targetOf(module, statement.moduleSpecifier.text), local, seen);
+      }
+      const imported = module.imports.get(local);
+      return imported ? originalName(imported.target, imported.imported, seen) : local;
+    }
+    return name;
+  };
+  const calleeName = (module, expression) => {
     const callee = unwrap(expression);
-    if (ts.isIdentifier(callee)) return callee.text;
+    if (ts.isIdentifier(callee)) {
+      const imported = module.imports.get(callee.text);
+      return imported ? originalName(imported.target, imported.imported) : callee.text;
+    }
     if (ts.isPropertyAccessExpression(callee)) return callee.name.text;
     if (ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression)) {
       return callee.argumentExpression.text;
@@ -482,7 +510,7 @@ function captureWiringOf(src, ts, parsed = null) {
   for (const module of modules.values()) {
     visit(module.source, (node) => {
       if (!ts.isCallExpression(node) && !ts.isNewExpression(node) && !ts.isTaggedTemplateExpression(node)) return;
-      for (const factory of byName.get(calleeName(ts.isTaggedTemplateExpression(node) ? node.tag : node.expression)) ?? []) {
+      for (const factory of byName.get(calleeName(module, ts.isTaggedTemplateExpression(node) ? node.tag : node.expression)) ?? []) {
         if (!factory.ambiguous) factory.calls.push({ module, node, file: module.file, line: module.line(node) });
       }
     });

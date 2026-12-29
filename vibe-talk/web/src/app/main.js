@@ -5882,6 +5882,10 @@ const reopenReadOwed = createReopenRead();
 function createThreadList(deps) {
   return createThreadListView({
     ...deps,
+    // `#3469`: written out rather than riding the spread. This was the
+    // one aliased import in the tree, and the checker matching by the
+    // callee's last identifier never judged the construction behind it.
+    captureCredential: () => captureCredential(),
     // `#3469` review: through the central client, records and writes included. The
     // records exclude system traffic always, which is why the toggle keeps them,
     // but they were still read with a credential — and a raw fetch here carried

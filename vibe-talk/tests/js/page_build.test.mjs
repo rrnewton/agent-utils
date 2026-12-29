@@ -634,7 +634,9 @@ test("`#3235`: the page makes no automatic call to a chat service's domains", ()
 
 // ---- The credential wiring (`#3469 system-messages-page`) -------------------------------------
 //
-// The checker proves every optional capture is reached by a real capture in production. It doesn't
+// The checker proves every optional capture's constructions are reached by a real capture in
+// production, import aliases included; a local alias (`const makePanel = createPanel`) walks past
+// it, since it reads syntax rather than running a type checker. It doesn't
 // prove a module asks that capture in the right places, which is the rest of `#3469`'s work and
 // stays with the behaviour tests, and it deliberately leaves required captures to the type
 // checker, which already refuses a construction that leaves one out.
@@ -659,13 +661,15 @@ test("`#3469 system-messages-page`: production reaches every optional capture in
   assert.deepStrictEqual(found.problems, [], "an optional capture in web/src is not wired in production");
   // The floors are what keep a clean answer honest. A checker that stopped finding interfaces
   // would report no problems too, so the tree has to show it judged the page that's really there:
-  // sixty dependency types at `#3469`, fifty-six captures and four sessions, each with its factory
-  // and its one construction. Raise these with the page rather than lowering them to fit.
+  // sixty dependency types at `#3469`, fifty-six captures and four sessions, each with its factory,
+  // and sixty-one constructions because the thread list's wrapper is one beside its caller — the
+  // tree's one aliased import, which this checker didn't judge until the delta review. Raise these
+  // with the page rather than lowering them to fit.
   assert.ok(found.interfaces.length >= 60, `only ${found.interfaces.length} optional captures found in web/src`);
   assert.ok(found.interfaces.filter((one) => one.properties.includes("credential")).length >= 4,
     "the credential sessions stopped being found");
   assert.ok(found.factories.length >= 60, `only ${found.factories.length} factories found in web/src`);
-  assert.ok(found.constructions.length >= 60, `only ${found.constructions.length} constructions found in web/src`);
+  assert.ok(found.constructions.length >= 61, `only ${found.constructions.length} constructions found in web/src`);
   for (const name of ["DiscussViewDependencies", "DiscussPanelDependencies"]) {
     assert.ok(found.interfaces.some((one) => one.name === name && one.file.startsWith("view/catchup/")),
       `${name} is not among the captures judged, which is the owner that shipped unwired`);
@@ -815,6 +819,26 @@ test("`#3469 system-messages-page`: the wiring checker fails closed on every con
     ["one construction wired and one not",
       panel("createPanel({ captureCredential: () => captureCredential() });\ncreatePanel({});\n"),
       /createPanel is constructed without captureCredential/],
+    // An import alias is the spelling somebody reaches for at a name
+    // collision, which is exactly when a second construction appears
+    // beside the first. The tree held one: the thread list arrived as
+    // `createThreadListView` behind a wrapper that spread its capture.
+    ["a second construction under an import alias", {
+      "view/panel.ts": WIRING_PANEL,
+      "app/main.js": 'import { createPanel as makePanel } from "../view/panel.ts";\n' + WIRING_ENTRY +
+        "makePanel({ captureCredential: () => captureCredential() });\nmakePanel({});\n",
+    }, /createPanel is constructed without captureCredential/],
+    ["an aliased construction hiding its capture in a spread", {
+      "view/panel.ts": WIRING_PANEL,
+      "app/main.js": 'import { createPanel as makePanel } from "../view/panel.ts";\n' + WIRING_ENTRY +
+        "function wrap(deps) { return makePanel({ ...deps }); }\n" +
+        "makePanel({ captureCredential: () => captureCredential() });\n",
+    }, /without captureCredential.*a spread doesn't satisfy it/],
+    ["a construction under a re-export's alias", {
+      "view/panel.ts": WIRING_PANEL,
+      "view/index.ts": 'export { createPanel as makePanel } from "./panel.ts";\n',
+      "app/main.js": 'import { makePanel } from "../view/index.ts";\n' + WIRING_ENTRY + "makePanel({});\n",
+    }, /createPanel is constructed without captureCredential/],
     // A dependency type spelled as an alias is a dependency type all the same.
     ["an alias left unwired", {
       "view/panel.ts": "export type PanelDependencies = { captureCredential?(): () => boolean };\n" +
