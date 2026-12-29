@@ -314,6 +314,32 @@ fn handoff_frame(from_file: &Path) -> Result<Value> {
     }))
 }
 
+/// The fixture writer's environment for the host service, and nothing
+/// for anyone else (#3485). A `systemd-run --user` service inherits
+/// almost nothing from the shim, so the host sees the manager's real
+/// `HOME` and a standing disk-pool file refuses every Rust writer
+/// there, fixture registries included. `$DISK_POOLS_CONFIG` therefore
+/// travels, but only beside `WRKSLOTSD_FIXTURE_WRITER=1`, the
+/// test-only door `require_fixture` already checks for exactly that
+/// value. Forwarding the pool path on its own would let a boxed lane
+/// point the host at an absent file and walk around
+/// `disk-pool-rust-refused`, so a pool path without the fixture flag
+/// forwards nothing, and neither does a flag spelled anything but
+/// `1`. An empty pool path counts as unset, the way the pool readers
+/// read it, and a fixture with no pool path invents none: the service
+/// sees the real home and the refusal stands, which is the honest
+/// answer for a fixture nobody isolated.
+fn fixture_writer_env_argv(fixture: Option<&str>, disk_pools: Option<&str>) -> Vec<String> {
+    if fixture != Some("1") {
+        return Vec::new();
+    }
+    let mut argv = vec!["--setenv=WRKSLOTSD_FIXTURE_WRITER=1".to_string()];
+    if let Some(path) = disk_pools.filter(|path| !path.is_empty()) {
+        argv.push(format!("--setenv=DISK_POOLS_CONFIG={path}"));
+    }
+    argv
+}
+
 fn systemd_run_argv(cwd: &Path) -> Result<Vec<String>> {
     let systemd_run =
         which("systemd-run").ok_or_else(|| "systemd-run not found on PATH".to_string())?;
@@ -341,9 +367,12 @@ fn systemd_run_argv(cwd: &Path) -> Result<Vec<String>> {
         format!("--working-directory={}", cwd.display()),
         "--setenv=WRKSLOTS_RELAY_HOST=1".to_string(),
     ];
-    if std::env::var_os("WRKSLOTSD_FIXTURE_WRITER").is_some() {
-        argv.push("--setenv=WRKSLOTSD_FIXTURE_WRITER=1".to_string());
-    }
+    // `var`, not `var_os`: a value that isn't UTF-8 can't ride this
+    // argv, so it reads as unset and the host keeps its own home.
+    argv.extend(fixture_writer_env_argv(
+        std::env::var("WRKSLOTSD_FIXTURE_WRITER").ok().as_deref(),
+        std::env::var("DISK_POOLS_CONFIG").ok().as_deref(),
+    ));
     argv.extend(["--".to_string(), exe.to_string_lossy().into_owned()]);
     Ok(argv)
 }
@@ -888,6 +917,43 @@ mod tests {
         let (root, machine) = crate::cli::relay_command_root_machine(&command);
         assert_eq!(root, Some(PathBuf::from("/p")));
         assert_eq!(machine.as_deref(), Some("node-a"));
+    }
+
+    #[test]
+    fn the_pool_path_travels_only_through_the_fixture_door() {
+        let fixture = "--setenv=WRKSLOTSD_FIXTURE_WRITER=1";
+        let pool = "/scratch/absent-disk-pools.toml";
+        // The fixture's own pool path reaches the host service whole,
+        // spaces and equals signs included, because it rides one argv
+        // entry rather than a shell line.
+        assert_eq!(
+            fixture_writer_env_argv(Some("1"), Some(pool)),
+            [
+                fixture.to_string(),
+                format!("--setenv=DISK_POOLS_CONFIG={pool}")
+            ]
+        );
+        assert_eq!(
+            fixture_writer_env_argv(Some("1"), Some("/scratch/a b=c.toml"))[1],
+            "--setenv=DISK_POOLS_CONFIG=/scratch/a b=c.toml"
+        );
+        // A pool path on its own forwards nothing, so a boxed lane
+        // can't point the host at an absent file and walk around
+        // `disk-pool-rust-refused`. Only the exact `1`
+        // `require_fixture` accepts opens the door, so an explicit
+        // `0` doesn't either.
+        assert!(fixture_writer_env_argv(None, Some(pool)).is_empty());
+        for flag in ["", "0", "true", "yes", "1 "] {
+            assert!(
+                fixture_writer_env_argv(Some(flag), Some(pool)).is_empty(),
+                "{flag:?}"
+            );
+        }
+        // A fixture with no pool path invents none, and an empty path
+        // counts as unset: the service sees the real home either way.
+        assert_eq!(fixture_writer_env_argv(Some("1"), None), [fixture]);
+        assert_eq!(fixture_writer_env_argv(Some("1"), Some("")), [fixture]);
+        assert!(fixture_writer_env_argv(None, None).is_empty());
     }
 
     #[test]

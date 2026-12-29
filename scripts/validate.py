@@ -137,6 +137,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 #: gate-pytest-basetemp-leak). Without it every pytest process numbers its own basetemp under
 #: the shared ``/tmp/pytest-of-USER``, where its keep-three retention never catches up.
 PYTEST_TEMPROOT_ENV = "PYTEST_DEBUG_TEMPROOT"
+#: The host disk-pool file (#3485). The gate process keeps the caller's
+#: value so admission charges the live pool; `run` forces an absent
+#: scratch path for every step instead.
+DISK_POOLS_ENV = "DISK_POOLS_CONFIG"
 #: Prefix of one validation run's private pytest temp root, in the system temp directory.
 PYTEST_ROOT_PREFIX = "validate-pytest-"
 #: How long a root a killed run left behind must stand untouched before a later run removes it.
@@ -2762,6 +2766,22 @@ def run(
         env["AGENTCTL_REGISTRY"] = str(registry_base / "registry")
     env.setdefault("AGENTCTL_LAYOUT_AUTO_MIGRATE", "0")
     env.setdefault("AGENTCTL_TABS_DEFAULT_TIMER", "0")
+    # Steps must never inherit this host's disk pools (#3485). The gate
+    # around this process keeps the live file, because admission has to
+    # charge it, but a step that met it would charge a real ledger for a
+    # fixture or meet `disk-pool-rust-refused` for a registry that never
+    # existed. The pytest conftests already scrub their own sessions;
+    # this covers what they can't reach, such as Rust harnesses, shell
+    # steps and anything a step starts outside pytest, so it forces the
+    # absent scratch path even where the caller named a file. Tests that
+    # exercise admission point the variable at their own temporary file
+    # after this. The caller's exact value stays in this process alone,
+    # for the nested exclusive gate below.
+    ambient_disk_pools = env.get(DISK_POOLS_ENV)
+    disk_pool_dir = Path(tempfile.mkdtemp(prefix="agent-utils-validate-disk-pools-")).resolve()
+    scratch.append(disk_pool_dir)
+    absent_disk_pools = str(disk_pool_dir / "absent-disk-pools.toml")
+    env[DISK_POOLS_ENV] = absent_disk_pools
     if coverage_dir is not None:
         env[CROSS_COVERAGE_ENV] = str(coverage_dir)
     if pytest_root is not None:
@@ -2837,11 +2857,24 @@ def run(
         # --max-steps 1 keeps the steps serial inside the admission: run
         # together, the five still diverged (a verified-idle-composer probe
         # timed out beside its siblings), so alone means alone.
+        # No step carries `gate-exclusive` today, but the disk-pool split
+        # doesn't wait for one to return (#3485): the nested gate process
+        # gets the caller's exact value back below, so its admission
+        # charges or rides its parent exactly as it would have without
+        # the scrub, while `env` re-scrubs the dagrun it admits.
+        # Restoring the gate alone wouldn't do, because gate.py hands
+        # its own environment to the admitted command and the steps
+        # would meet the live pool again. The wrapper sits around
+        # dagrun rather than validate, so the outer gate's recognition
+        # and evidence directory aren't touched; this dagrun never had
+        # either.
         command = [
             sys.executable,
             str(Path(__file__).with_name("gate.py")),
             "--exclusive",
             "--",
+            "/usr/bin/env",
+            f"{DISK_POOLS_ENV}={absent_disk_pools}",
             *dagrun_command(max_steps_override="1"),
             "--selected",
             ",".join(exclusive_tags),
@@ -2858,8 +2891,15 @@ def run(
         )
         # This run deliberately selected these steps (the disabled five
         # only reach here via --cross-differentials): mark the phase so
-        # gate.py never reaps it as stale (#1249).
+        # gate.py never reaps it as stale (#1249). The gate process also
+        # gets the caller's disk-pool setting back exactly, absence
+        # included, because an absent variable is how the gate finds
+        # the host's default file (#3485).
         phase_env = {**env, CROSS_DIFFERENTIALS_ENV: "1"}
+        if ambient_disk_pools is None:
+            phase_env.pop(DISK_POOLS_ENV, None)
+        else:
+            phase_env[DISK_POOLS_ENV] = ambient_disk_pools
         done = subprocess.run(command, cwd=REPO_ROOT, check=False, env=phase_env)
         if done.returncode != 0 and result == 0:
             result = done.returncode

@@ -5554,6 +5554,26 @@ can't see writers outside it, carries a drain date, and says "ledger-only, not b
 status and refusal that names the pool. No lane can be created in a reservation image yet, so a
 backed slot pool refuses create as `reservation-lane-lifecycle-missing` rather than pretending.
 
+The example covers slots alone, which is what an empty `gate_roots` and `gate_classes` mean. A
+ledger-only pool also charges validation gates when a `gate_roots` entry is the gate's working
+directory or one of its ancestors, while a backed gate pool refuses by name, since the gate has no
+backed image lifecycle to judge it with. `gate_classes` then has two keys the gate looks up, in
+the shape `gate_classes = { shared = <bytes>, exclusive = <bytes> }`, where each value is a
+positive integer byte count for one gate in that class. `shared` charges the default class: an
+ordinary gate running in the counting slots, reruns of ordinary steps included. `exclusive`
+charges a gate that runs alone, which means `--exclusive`, a rerun naming a timing-sensitive or
+unknown step, and a nested exclusive phase whose parent doesn't already hold that pool's
+reservation. A pool needs a key for each class it'll admit, and no other key names a disk class.
+Heavy and light belong to the memory floor, so a file that puts them here prices no gate at all,
+however willingly the parser reads the table. A covering pool with no positive need for the
+gate's class refuses the start as `disk-pool-gate-class-missing` before a ticket exists, and
+`--disk-need-bytes` can't cure that, because it can only raise a class floor that stands, never
+lower one or stand in for a missing one. The need's declared when the ticket queues and the
+bytes are reserved only at the grant, so a queued gate holds nothing idle, and the row goes back
+when the run finishes. The numbers are the owner's, with no code default behind them; the test
+fixtures use `{ shared = 100, exclusive = 200 }` at fixture scale, which illustrates the shape
+and recommends nothing.
+
 Create charges the covering pool just before its journal, under the journal's own operation id,
 and the journal names the reservation back on every rewrite; commit lands between the active
 write and the journal clear, and removal through a finish journal releases the row once the slot is proven gone, while other removal routes leave it for reconcile. A retry that resumes its own stranded row renews the lease, so an expired row never rides into a journal.

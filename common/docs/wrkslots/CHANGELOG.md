@@ -5,6 +5,32 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.32.1] - 2026-12-29
+
+### Fixed
+
+- A live disk pool no longer follows validation into its fixtures
+  (#3485 backed-production-admission). The gate keeps the host's pool
+  file, because admission has to charge it, while validate now forces
+  every step onto an absent path under its own scratch, which covers
+  the Rust harnesses and shell steps the pytest conftests never
+  reached. A nested exclusive gate gets the caller's exact setting
+  back for its own admission and re-scrubs the dagrun it admits, so a
+  returning gate-exclusive step won't meet the live pool either. The
+  relay needed the other half, since a user service inherits almost
+  nothing from the shim and the host therefore saw the real home: the
+  Rust shim forwards `$DISK_POOLS_CONFIG` into that service only
+  beside `WRKSLOTSD_FIXTURE_WRITER=1`, the test-only door it already
+  had, and only the exact `1` the writers accept opens it now. A pool
+  path on its own still forwards nothing, so a boxed lane can't point
+  the host at an absent file and walk around
+  `disk-pool-rust-refused`, and a fixture nobody isolated keeps
+  meeting that refusal honestly. The guide and the gate's help also
+  name the two `gate_classes` keys the gate actually looks up,
+  `shared` and `exclusive` in bytes for one gate, since heavy and
+  light belong to the memory floor and a pool file that puts them
+  there prices no gate at all.
+
 ## [0.32.0] - 2026-12-29
 
 ### Added

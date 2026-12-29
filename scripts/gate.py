@@ -201,7 +201,11 @@ costs no preflight, and then judges it again immediately before the
 enqueue: that second answer is the ticket's, which is how a pool an
 operator rolls out during a long deferral or preflight still catches
 the gate. At enqueue the gate declares its need from the pool's
-gate_classes table, with the ledger's control directory and the pool
+gate_classes table, whose two keys are the admission classes
+themselves: `shared` for the default counting slots and `exclusive`
+for a gate that runs alone, each a positive byte count for one gate
+(heavy and light are the memory floor's classes and price no disk),
+with the ledger's control directory and the pool
 file's digest frozen beside it — --disk-need-bytes may raise that need
 but never lower it below its class floor, and the required numbers
 have no code defaults — and a need no empty pool could satisfy refuses
@@ -8260,8 +8264,12 @@ def main(argv: list[str] | None = None) -> int:
             "exists. The declaration is judged early and again immediately "
             "before the enqueue, so a pool rolled out during deferral or the "
             "preflight still catches the gate. The need comes from the pool's "
-            "gate_classes table for this gate's class; --disk-need-bytes may "
-            "raise it but never lower it. The bytes are reserved only at the "
+            "gate_classes table, whose two keys are shared (the default "
+            "counting slots) and exclusive (a gate that runs alone), each a "
+            "positive byte count for one gate; heavy and light are the memory "
+            "floor's classes and price no disk. --disk-need-bytes may raise "
+            "the class need but never lower it or stand in for a missing key. "
+            "The bytes are reserved only at the "
             "grant, inside the admission lock, with same-tier tickets ahead on "
             "the same pool keeping their needs protected, so no gate leapfrogs "
             "the head for disk; a ledger that moved under a queued ticket, or a "

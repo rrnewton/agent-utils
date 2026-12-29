@@ -1194,6 +1194,71 @@ def test_gate_exclusive_phases_run_argv_in_both_positions(
     assert second[second.index("--max-steps") + 1] == "1"
 
 
+def test_steps_never_inherit_the_hosts_disk_pools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3485: the gate charges the live pool, and no step ever meets it.
+
+    The main dagrun gets an absent path under validate's own scratch
+    whatever the caller set, because the conftests only cover pytest
+    sessions and a Rust harness or a shell step would otherwise meet
+    the live ledger. No step carries ``gate-exclusive`` today, so the
+    phase here is synthetic: it pins that the nested gate process gets
+    the caller's exact setting back for its admission, absence
+    included, while ``env`` re-scrubs the dagrun that gate admits,
+    since gate.py would otherwise hand the live pool straight back to
+    those steps.
+    """
+    validate = _validate_module()
+    live = tmp_path / "disk-pools.toml"
+    live.write_text("version = 1\n", encoding="utf-8")
+    for ambient in (str(live), "", None):
+        calls: list[tuple[list[str], dict[str, str], bool, bool]] = []
+
+        def capture(command: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+            env = kw["env"]
+            assert isinstance(env, dict)
+            named = env.get("DISK_POOLS_CONFIG")
+            scratch = Path(named) if isinstance(named, str) and named else None
+            calls.append((
+                list(command), dict(env),
+                scratch is not None and scratch.parent.is_dir(),
+                scratch is not None and os.path.lexists(scratch),
+            ))
+            return subprocess.CompletedProcess(command, 0)
+
+        for name in ("VALIDATE_DAGRUN_FLAGS", "BOX_FLAGS", validate.CROSS_MAIN_PHASE_ENV):
+            monkeypatch.delenv(name, raising=False)
+        if ambient is None:
+            monkeypatch.delenv("DISK_POOLS_CONFIG", raising=False)
+        else:
+            monkeypatch.setenv("DISK_POOLS_CONFIG", ambient)
+        monkeypatch.setattr(validate.subprocess, "run", capture)
+        assert validate.run(
+            frozenset(), frozenset(), all_contract=False,
+            gate_exclusive_phases=(["g.a"], ["x.a"]),
+        ) == 0
+        assert len(calls) == 2
+        (_main, main_env, scratch_stood, pool_stood), (phase, phase_env, _d, _p) = calls
+        absent = main_env["DISK_POOLS_CONFIG"]
+        assert absent != ambient
+        assert Path(absent).is_absolute()
+        assert Path(absent).name == "absent-disk-pools.toml"
+        assert Path(absent).parent.name.startswith("agent-utils-validate-disk-pools-")
+        assert scratch_stood and not pool_stood, "the file must not stand while steps run"
+        assert not Path(absent).parent.exists(), "the scratch goes when the run does"
+        if ambient is None:
+            assert "DISK_POOLS_CONFIG" not in phase_env
+        else:
+            assert phase_env["DISK_POOLS_CONFIG"] == ambient
+        separator = phase.index("--")
+        assert phase[separator + 1:separator + 3] == [
+            "/usr/bin/env", f"DISK_POOLS_CONFIG={absent}",
+        ]
+        assert phase[separator + 3].endswith("dagrun")
+        assert phase[phase.index("--selected") + 1] == "x.a"
+
+
 def test_cross_main_phase_env_defaults_to_exclusive(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
