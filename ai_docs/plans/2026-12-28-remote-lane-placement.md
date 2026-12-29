@@ -177,7 +177,7 @@ refusal, which names the evidence that is missing instead of reporting a budget
 problem nobody proved. Only conditions with no local analogue carry new names:
 `IdentityDenied`, `OverCap`, `PlatformExpiryUnreported`, `PlatformExpiryNotGuaranteed`,
 `LeaseTooShort`, `NotReady`, `BuildMismatch`, `PublicRepoNoEgress`, `EgressPlanWrong`,
-`NoFence`, `NoNodeCredential`, `NoContractHeadroom`, `ReaperNotPersistent`, `OutputsListingMissing`,
+`NoFence`, `NoNodeCredential`, `NoContractHeadroom`, `ReaperNotPersistent`, `OutputsListingMissing`, `ChannelClockSkew`,
 `ReaperAbsent`, `NotBound`, `RowWriteFailed`, `NodeWriteFailed`, `DeliveryFailed`, `BeginUnacknowledged`, `Swept`, `Refused`, `TeardownDue` and the `outputs-stranded` outcome. `Refusal { step, reason, detail }` always carries
 the step, so a user reads "refused at create_slot: reservation-budget-exceeded, pool
 cache needs 40 GiB, node can back 31 GiB; left behind: contract files (kept for the
@@ -187,7 +187,7 @@ match it, not text.
 ### Declaration
 
 ```text
-Declaration { incarnation, owner, assignment, purpose, git_identity,
+Declaration { incarnation, owner, assignment_id, purpose, git_identity,
               outputs: [{ name, path }],      // what the export collects; the manifest is these, read after quiesce
               allocations: [Allocation] }
 Allocation  { category: slot | state | cache | outputs | eden | contract,
@@ -434,13 +434,13 @@ judges only what the backend's `Capabilities` and the policy already say: the eg
 (section 10), the expiry kind (`PlatformExpiryUnreported` when `Unreported`,
 `PlatformExpiryNotGuaranteed` when `NotLaterThan` without a policy haircut), `NoFence` (for a
 `ProcessGroup` or `None` fence),
-`NoNodeCredential`, `NoContractHeadroom`, `ReaperNotPersistent` and `OutputsListingMissing` (the pinned outputs channel
-has no operation listing, section 8). A refusal here means
+`NoNodeCredential`, `NoContractHeadroom`, `ReaperNotPersistent`, `OutputsListingMissing` (the pinned outputs channel
+has no operation listing, section 8) and `ChannelClockSkew` (section 8, only where the channel host is the coordinator's). A refusal here means
 nothing was reserved, so there is nothing to keep.
 
 | Step | What proves it | Refusal reasons | Unwind if a later step fails |
 |---|---|---|---|
-| Preflight | the capabilities and the policy already allow a placement | `PublicRepoNoEgress`, `PlatformExpiryUnreported`, `PlatformExpiryNotGuaranteed`, `NoFence`, `NoNodeCredential`, `NoContractHeadroom`, `ReaperNotPersistent`, `OutputsListingMissing` | nothing |
+| Preflight | the capabilities and the policy already allow a placement | `PublicRepoNoEgress`, `PlatformExpiryUnreported`, `PlatformExpiryNotGuaranteed`, `NoFence`, `NoNodeCredential`, `NoContractHeadroom`, `ReaperNotPersistent`, `OutputsListingMissing`, `ChannelClockSkew` | nothing |
 | Intent | the intent row with the establish operation id is durable before the backend is called | `RowWriteFailed` (nothing reserved) | tombstone the row |
 | Reserve | a promptless session in a lane cgroup, a Reservation id, and the granted expiry; the row moves from intent to reserved | `IdentityDenied` or `OverCap` when the backend answers that nothing was created (tombstone). **Any refusal learned after the backend created something keeps the row**: a grant with no expiry, or `LeaseTooShort` against the `G` actually granted, leaves a held reservation and a cap slot: no contract, no brief, the row kept until `gone`, and the human told why | none possible: the reservation stays held |
 | Ready | a Node with id, boot id, clock offset, free bytes and checkout facts | `NotReady` (a session id is not a machine), pause-by-doubt | same |
@@ -535,8 +535,8 @@ coordinator sends a lease revision that moves `E` earlier; the node applies it i
 **The policy.** The placement numbers (lane lease, budgets, `poll_interval`, `stop_wait`,
 `sweep_after`, `begin_wait`, minimum useful time, doubt budget, contract headroom, envspec table with
 checkout roots and repo classes, observation age limit, the unguaranteed haircut, and the export numbers: `export_calls_per_window` (proposal 3),
-`export_attempt_detail` (8), `min_export_window`, `stranded_retry` (one hour after `H`), `spent_ask_after` (3) and
-`refusal_ask_after` (6)) are a
+`export_attempt_detail` (8), `min_export_window`, `stranded_retry` (one hour after `H`), `spent_ask_after` (3),
+`refusal_ask_after` (6) and `channel_clock_window` (five minutes, the owner's number)) are a
 `placement` table in the one machine-readable pool file the admission design proposes,
 read at establish and recorded in the row by path and digest. Until that file exists, the
 fake reads a `PlacementPolicy` struct with the same fields, and the row records the digest
@@ -573,15 +573,15 @@ The reaper runs the teardown (section 5). In order:
    ```text
    export_and_verify(ExportRequest {
        operation_id,      // ONE ATTEMPT: export:<incarnation>:<n>, n counted from 1 (see "One id per attempt")
-       lane, owner,       // owner identity that survives the machine
-       assignment,        // the channel's own key for this lane, from the owner record (the listing is keyed by it)
+       lane, owner,       // owner identity that survives the machine (the channel treats owner as opaque, `owner` in its JSON)
+       assignment_id,     // the channel's own key for this lane, from the owner record (the listing is keyed by it)
        slot_root, commit, // the commit the lane produced, read after THIS attempt's quiesce
+       at,                // node clock, sent as the channel's `--at`: the call's own instant; the channel refuses one more than five minutes from its host's clock
        window_start,      // node clock: the instant this attempt opened, written to the row BEFORE its quiesce
        quiesced_at,       // node clock: when this attempt's quiesce verified; never before window_start
        captured_at,       // node clock: when the rescue and the declared outputs were read; never before quiesced_at
        deadline,          // window_start + quiesce budget + export budget; the only deadline rule
        rescue: Required,  // present, or proven empty (below); each attempt carries its own
-       evidence,          // digest over everything this attempt reads: commit, every rescue part, the declared outputs' manifest
    }) -> ExportAnswer
    enum ExportAnswer {
        Exported { objects: [{ name, sha256, destination, expiry }], left_behind: [..] },
@@ -592,7 +592,7 @@ The reaper runs the teardown (section 5). In order:
    // spent-operation error, for a reused id carrying a different payload or another assignment.
    status(operation_id) -> ExportAnswer   // what the channel holds under that ONE id, a spot reading; an id it
                                           // never saw reads as refused with nothing held, not as an error
-   list_operations(assignment, prefix: "export:<incarnation>:") -> [ExportAnswer]   // reconciliation (below)
+   list_operations(assignment_id, prefix: "export:<incarnation>:") -> [ExportAnswer]   // reconciliation (below)
    ```
 
    The channel collects declared outputs only. **The rescue** is a declared output the
@@ -639,27 +639,36 @@ The reaper runs the teardown (section 5). In order:
      `in_doubt` (the next tick's first act turns a leftover `in_flight` into `in_doubt`, W0), and
      the next window opens `n + 1`. A row write that fails sends nothing (`RowWriteFailed`), the
      intent-first rule of section 6.
-   - **Freshness is in the request.** The channel's owner confirms the window slides: each proof is
-     judged against that attempt's own window, so a retry long after the first teardown's timeline
-     is not trapped by it, and a proof carried over from an earlier attempt is refused. What the
-     channel can judge is what the request carries, which is why the request carries the three
-     instants above: `quiesced_at >= window_start`, `captured_at >= quiesced_at`, and everything
-     inside `deadline`. As the owner's README reads, the channel reads no clock of its own, so
-     every instant is the node's clock and there is no third clock to translate; the fake judges
-     the same way, with no tolerance. Who judges that a call *arrived* by the deadline, given
-     that, is a question to the owner; our reaper enforces it from its side with the client
-     timeout below. `T0` in section 7 stays the teardown start; an attempt's start is
-     `window_start`, and the first attempt's `window_start` falls just after `T0`.
-   - **Evidence binds the attempt.** `evidence` is a digest over the whole of what the attempt reads
-     after its quiesce: the commit; every rescue part (the bundle's sha256, the stash commit's
-     object id for tracked changes, the untracked archive's sha256 and the porcelain status read
-     after the quiesce, or the empty-rescue record); and the declared outputs' manifest (name,
-     path, sha256). A staged bundle or archive from an earlier attempt is presented again only if
-     the digest recomputed after THIS attempt's quiesce equals the staged one; a commit that
-     matches while a dirty or untracked file beside it changed gives a different digest, and the
-     parts are rebuilt. The channel judges freshness on the proof of an empty rescue and verifies a
-     present bundle by hash; `evidence` is ours, so it is a proposal until the owner says it reads
-     it, and meanwhile it keeps our own reuse honest and goes into the receipt.
+   - **Freshness is in the request, and the channel has a clock.** The channel's owner confirms the
+     window slides: each proof is judged against that attempt's own window, so a retry long after
+     the first teardown's timeline is not trapped by it, and a proof carried over from an earlier
+     attempt is refused. The request carries the three instants above (`quiesced_at >=
+     window_start`, `captured_at >= quiesced_at`, everything inside `deadline`), and the channel
+     stamps each mutation itself: with no `--at` it uses the clock of the host running `mb`, and
+     an `--at` it is sent must sit within five minutes of that clock or it refuses by name. The
+     reaper sends `at` as the node's clock at the call, so every instant in the request is one
+     clock, and arrival is the channel's own stamp, not a field we invent. That adds a clock
+     domain to section 7's two: **a node clock more than five minutes from the channel host's
+     refuses every export, by name, window after window.** The design carries it three ways: the
+     skew allowance in `policy` must keep node-versus-channel-host offset well inside that five
+     minutes (`policy.channel_clock_window`, proposal five minutes, mirroring the owner's number,
+     which is theirs to change); a refusal by that name is an ordinary request-level refusal, so
+     the slot stays, the next window retries and `refusal_ask_after` raises the one ask; and where
+     the channel host is the coordinator's host, the preflight compares the measured
+     `machine.clock_offset` with the window and refuses an offset beyond it (`ChannelClockSkew`;
+     where it is another host, nothing here can measure it, and the ask is the guard). The fake has a
+     third clock for the channel and a test that skews it. `T0` in section 7 stays the teardown
+     start; an attempt's start is `window_start`, and the first attempt's `window_start` falls just
+     after `T0`.
+   - **Evidence binds the attempt, and it is ours.** `evidence` is a digest over the whole of what
+     the attempt reads after its quiesce: the commit; every rescue part (the bundle's sha256, the
+     stash commit's object id for tracked changes, the untracked archive's sha256 and the porcelain
+     status read after the quiesce, or the empty-rescue record); and the declared outputs'
+     manifest (name, path, sha256). The channel computes no digest over a capture; it hashes each
+     object it lands, so `evidence` stays in our attempt entry and is never sent. A staged bundle
+     or archive from an earlier attempt is presented again only if the digest recomputed after THIS
+     attempt's quiesce equals the staged one; a commit that matches while a dirty or untracked
+     file beside it changed gives a different digest, and the parts are rebuilt.
    - **Deadline, call timeout, no starved window.** Re-quiesce, capture and call share one window.
      Before the call, if what remains of it is under `policy.min_export_window`, the attempt closes
      `not_called` (reason `window_spent`) and the next window opens `n + 1`: sending a known-expired
@@ -677,10 +686,12 @@ The reaper runs the teardown (section 5). In order:
      from an older copy. On either answer the attempt closes `spent_receipt` or `spent_error`,
      `export.state` stays as it was, and the reaper retries inside the **same window**: `n` set to
      one past the highest id in its own list, the same `window_start`, `quiesced_at`, `captured_at`,
-     `deadline` and `evidence` re-presented (the channel collected and read nothing, so nothing
+     `deadline` and `evidence` re-presented, with a new `at` (the channel collected and read nothing, so nothing
      aged), at most `policy.export_calls_per_window` calls (proposal 3) and never past the
-     deadline. If the owner's door will not take one request under a second id, the retry waits
-     for the next window's full attempt instead (a question to the owner). A counter k ids behind
+     deadline. The owner confirms this works, since its door frames ids rather than requests and
+     dedupe re-reads sources and destinations, though the proof still has to sit inside that
+     attempt's timeline (the call's `at` is a new instant, the proof's instants are not).
+     A counter k ids behind
      needs `ceil(k / export_calls_per_window)` windows, and after `H` a window opens only every
      `stranded_retry`; the design tolerates being a few ids behind, not hundreds.
      `policy.spent_ask_after` consecutive windows (proposal 3) that end `spent_*` raise one ask
@@ -723,7 +734,7 @@ The reaper runs the teardown (section 5). In order:
 
    There is no `Lost` answer: a synchronous call on a vanished node returns nothing. When the
    platform later reports the reservation gone, the coordinator reconciles by the channel's
-   **listing** (minibeads `9b88d71`, "list every framed export"): the operations the channel
+   **listing** (minibeads `9b88d71`, "list every framed export", carried by agent-utils pin `cb7e531233`): the operations the channel
    framed for the lane's assignment whose id starts with the literal prefix
    `export:<incarnation>:` (the closing colon matters, and a longer incarnation starting with
    the same text stays out). It is one locked journal snapshot, in journal order, each entry
@@ -751,10 +762,11 @@ The reaper runs the teardown (section 5). In order:
    relative to that operation's frame. The row is a tombstone after `gone` and its loss report
    is never pruned (section 9), so these fields are what a person reads later to find the bytes.
    `export_reconciliation` is coordinator-written; the node's `export` section stays the node's.
-   The lane's **assignment** is the channel's own key for it, written from the owner record at
-   establish into the row's `owner` and carried in the declaration and in every export request,
-   so the listing is keyed by something the row actually holds; its exact spelling belongs to
-   the owner record's owner (section 14).
+   The lane's **`assignment_id`** is the channel's own key for it (`owner` stays opaque, spelled
+   `owner` in its JSON), written from the owner record at establish into the row's `owner` and
+   carried in the declaration and in every export request, so the listing is keyed by something
+   the row actually holds. The ledger shape behind it is not agreed between the outputs and
+   ledger owners, so nothing here builds on more than those two names.
 3. **Delete,** only on `Exported`: first kill what is left in the frozen lane cgroup, because a frozen
    process keeps its descriptors and a process holding a deleted file keeps its bytes; then the lane roots (slot, including an adopted checkout, state,
    cache, outputs, eden) with bytes before and after. The contract directory and the node row are exempt: they survive until the node is gone.
@@ -1072,7 +1084,7 @@ succeed, so faults are not in the meta-test.
 | Boundary | `lane_cannot_write_the_contract_under_other_uid`, `accident_boundary_flags_tamper_against_the_anchor`, `a_full_lane_pool_cannot_block_the_reapers_writes` (the fake bounds the lane pool and shows the node's own writes still land; preallocation itself is not modelled) |
 | Quiesce | `quiesce_freezes_the_lane_cgroup_and_accepts_frozen_holders`, `escaped_writer_blocks_export_and_is_named`, `halt_never_precedes_export`, `unreachable_node_stop_does_not_halt` |
 | Lease | `lease_arithmetic_properties` (`effective <= min(O,G) - M`; phases fit inside `H`), `timeline_matches_the_worked_example` (the only test that may hard-code policy numbers) |
-| Outputs | `export_three_answers`, `retry_is_a_fresh_attempt_that_carries_its_own_rescue`, `every_retry_uses_a_fresh_operation_id`, `the_attempt_is_written_before_the_requiesce_and_the_call` (W1; a failed row write sends nothing), `a_leftover_in_flight_becomes_in_doubt_at_the_next_ticks_first_act` (W0), `a_crash_at_each_point_between_w1_and_w2_opens_the_next_n`, `exported_is_durable_before_delete_starts_and_a_crash_after_it_resumes_delete_without_exporting` (and no retry ever meets a missing slot), `a_reused_id_is_spent_whatever_the_first_attempt_answered` (the fake spends ids as the owner's channel does, including an attempt that never returned), `a_spent_receipt_and_a_spent_error_are_recorded_apart_and_neither_changes_the_export_state`, `a_spent_retry_represents_the_same_evidence_inside_the_same_window_and_never_past_the_deadline`, `a_counter_k_behind_catches_up_in_ceil_k_over_calls_windows_and_asks_after_spent_ask_after`, `each_retry_quiesces_again_and_captures_after_its_own_window_start`, `a_proof_quiesced_before_the_windows_start_is_refused_by_the_fake` (and one captured before its quiesce, and one past the deadline), `a_staged_bundle_is_presented_again_only_when_the_whole_evidence_digest_matches` (a changed untracked file beside the same commit rebuilds it), `a_failed_requiesce_calls_nothing_and_closes_the_attempt_not_called`, `a_window_with_too_little_left_calls_nothing_and_closes_not_called`, `a_call_past_the_deadline_is_abandoned_by_the_client_timeout_and_releases_the_lock`, `the_operation_id_fits_the_owners_bound_and_the_prefix_matches_only_its_incarnation` (92 bytes at the longest incarnation id, colon-terminated, a longer incarnation stays out), `receipts_only_grow_and_a_refusal_after_a_partial_keeps_them`, `exported_needs_receipts_for_the_whole_manifest_or_it_is_a_partial` (a deduplicated object attributed to an earlier operation counts), `the_same_refusal_window_after_window_asks_once_and_keeps_retrying`, `attempt_detail_is_bounded_to_the_policy_number_and_older_ids_derive_from_n`, `stranded_retries_follow_the_policy_cadence_measured_from_the_persisted_window_start_and_a_fire_between_them_writes_nothing`, `a_call_that_crosses_h_is_recorded_exported_or_stranded_as_its_answer_says`, `reconciliation_lists_by_prefix_and_is_exact`, `all_is_one_operations_own_reading_and_is_never_stitched_across_attempts`, `reconciliation_persists_objects_best_operation_and_missing`, `a_listing_error_leaves_the_row_unsettled_and_never_settles_nothing`, `a_channel_pin_without_the_listing_is_refused_at_preflight`, `rescue_object_is_required_or_proven_empty`, `rescue_touches_no_branch`, `clean_lane_exports_an_empty_rescue_record`, `undeclared_bytes_stay_behind`, `partial_export_retries_until_the_horizon_then_strands`, `stranded_outputs_are_not_deleted` |
+| Outputs | `export_three_answers`, `retry_is_a_fresh_attempt_that_carries_its_own_rescue`, `every_retry_uses_a_fresh_operation_id`, `the_attempt_is_written_before_the_requiesce_and_the_call` (W1; a failed row write sends nothing), `a_leftover_in_flight_becomes_in_doubt_at_the_next_ticks_first_act` (W0), `a_crash_at_each_point_between_w1_and_w2_opens_the_next_n`, `exported_is_durable_before_delete_starts_and_a_crash_after_it_resumes_delete_without_exporting` (and no retry ever meets a missing slot), `a_reused_id_is_spent_whatever_the_first_attempt_answered` (the fake spends ids as the owner's channel does, including an attempt that never returned), `a_spent_receipt_and_a_spent_error_are_recorded_apart_and_neither_changes_the_export_state`, `a_spent_retry_represents_the_same_evidence_inside_the_same_window_and_never_past_the_deadline`, `a_counter_k_behind_catches_up_in_ceil_k_over_calls_windows_and_asks_after_spent_ask_after`, `each_retry_quiesces_again_and_captures_after_its_own_window_start`, `a_proof_quiesced_before_the_windows_start_is_refused_by_the_fake` (and one captured before its quiesce, and one past the deadline), `a_staged_bundle_is_presented_again_only_when_the_whole_evidence_digest_matches` (a changed untracked file beside the same commit rebuilds it), `a_failed_requiesce_calls_nothing_and_closes_the_attempt_not_called`, `a_window_with_too_little_left_calls_nothing_and_closes_not_called`, `a_call_past_the_deadline_is_abandoned_by_the_client_timeout_and_releases_the_lock`, `the_operation_id_fits_the_owners_bound_and_the_prefix_matches_only_its_incarnation` (92 bytes at the longest incarnation id, colon-terminated, a longer incarnation stays out), `receipts_only_grow_and_a_refusal_after_a_partial_keeps_them`, `exported_needs_receipts_for_the_whole_manifest_or_it_is_a_partial` (a deduplicated object attributed to an earlier operation counts), `the_same_refusal_window_after_window_asks_once_and_keeps_retrying`, `attempt_detail_is_bounded_to_the_policy_number_and_older_ids_derive_from_n`, `stranded_retries_follow_the_policy_cadence_measured_from_the_persisted_window_start_and_a_fire_between_them_writes_nothing`, `a_call_that_crosses_h_is_recorded_exported_or_stranded_as_its_answer_says`, `reconciliation_lists_by_prefix_and_is_exact`, `a_node_clock_beyond_the_channels_window_refuses_by_name_and_the_next_window_retries_and_asks`, `the_call_sends_at_as_the_node_clock_and_the_fake_channel_stamps_with_its_own`, `a_spent_retry_resends_the_same_request_under_a_new_id_with_a_new_at`, `evidence_stays_in_the_row_and_is_never_sent`,  `all_is_one_operations_own_reading_and_is_never_stitched_across_attempts`, `reconciliation_persists_objects_best_operation_and_missing`, `a_listing_error_leaves_the_row_unsettled_and_never_settles_nothing`, `a_channel_pin_without_the_listing_is_refused_at_preflight`, `rescue_object_is_required_or_proven_empty`, `rescue_touches_no_branch`, `clean_lane_exports_an_empty_rescue_record`, `undeclared_bytes_stay_behind`, `partial_export_retries_until_the_horizon_then_strands`, `stranded_outputs_are_not_deleted` |
 | Teardown and stop | `stop_outcomes_are_typed_and_never_claim_release`, `delete_unverified_names_the_holder` |
 | Gone and doubt | `confirm_gone_needs_positive_evidence_at_any_time`, `observation_error_is_unknown`, `platform_held_node_unreachable_has_two_answers`, `doubt_becomes_one_ask`, `gone_is_a_tombstone`, `gone_is_a_tombstone_and_a_loss_report_is_never_pruned` |
 | Census | `reflinked_fake_charges_the_larger_figure`, `released_allocation_counts_zero_and_contract_counts_until_the_row_is_gone`, `contract_counts_until_the_row_is_gone`, `a_gap_never_reads_as_zero`, `intent_row_counts_face_before_any_pool_exists`, `stale_reading_is_a_gap`, `axes_coexist`, `two_occupancies_are_separate`, `unattributed_tree_gets_its_own_row_keyed_without_boot`, `stale_node_revision_is_refused`, `census_row_loads_fail_closed`, `incarnation_isolation`, `reaper_refuses_foreign_incarnation` |
@@ -1112,14 +1124,14 @@ awaiting its owner**, except the export attempt rule and the listing, which #348
   required-or-proven-empty rescue charged to a separate salvage quota, and one operation id per
   attempt (`export:<incarnation>:<n>`): the owner's contract since its own cold review, not our
   proposal. The quota it charges and the surviving owner identity belong to the ledger owner record.
-  Settled by the owner, at minibeads `47ed3e4` and `9b88d71`: an export id covers one attempt, the
-  freshness window slides (each proof is judged against that attempt's own window, and the channel
-  reads no clock of its own), and the listing `export-operations ASSIGNMENT --op-prefix
-  export:<incarnation>:` returns every framed operation. Still open with the owner: who judges that
-  a call arrived by its deadline given that the channel reads no clock (our client timeout enforces
-  it from our side), whether the door takes one request under a second id after a spent answer
-  (else a spent retry waits for the next window), whether it reads `evidence`, and the spelling of
-  the assignment key that the owner record carries into our declaration and requests.
+  Settled by the owner, at minibeads `47ed3e4` and `9b88d71` (agent-utils pin `cb7e531233`): an
+  export id covers one attempt; the freshness window slides (each proof is judged against that
+  attempt's own window); the channel stamps each mutation with the clock of the host running `mb`
+  and refuses a sent `--at` more than five minutes from it, by name; one request may be resent
+  under a new id inside its window; the channel computes no digest over a capture, only a hash
+  of each object it lands; and the listing `export-operations ASSIGNMENT --op-prefix
+  export:<incarnation>:` returns every framed operation. Keys: `assignment_id` and an opaque
+  `owner`. Still open with the owner: the exact name of the clock refusal, and the ledger shape.
 - **Census (#3487 antlir-output-routing and the census it builds on).** The row in section 9, reshaped by
   that owner's review. It keeps antlir's provable, inferred and unattributed meanings and its allocated,
   referenced and exclusive numbers.
@@ -1145,7 +1157,7 @@ lane lease, 60 s poll, 15 min sweep, 60 minute minimum and 6 h doubt window are 
 measurement; the owner record's exact keys, the outputs call and the census row wait on their owners; and
 it does not cover containment beyond the lane cgroup, materialized checkouts (vendored trees, mirrors),
 multi-repository lanes or a cap enforced across registries. Under an accident-only contract boundary, I8
-holds for cooperative lanes only. Two limits follow from one id per export attempt. The coordinator's reconciliation reads
+holds for cooperative lanes only. A third follows from the channel's clock: a node whose clock is more than the channel's five minutes away exports nothing until it is fixed, and only an ask says so. Two limits follow from one id per export attempt. The coordinator's reconciliation reads
 whatever the channel's listing returns, so it is as exact as that journal snapshot and no better, and a listing
 that errors leaves the row unsettled rather than settled on a guess. And `n` is bounded by the 60 s poll, the
 cadence rules and the horizon only while the lease ends: a node that lives on after `G` with nothing ending it keeps
