@@ -480,7 +480,7 @@ teardown start `T0` (`E` for expiry, `now` for an early stop):
 |---|---|---|
 | warn | `T0 - 30 min`, only for expiry | `EXPIRING` written to the declared handoff path |
 | quiesce | `T0` to `T0 + 5` | the fence and its holders are verified |
-| export | `T0 + 5` to `T0 + 25` | nominal window; every attempt's deadline is its own start plus the export budget, and that is the only deadline rule (section 8) |
+| export | `T0 + 5` to `T0 + 25` | nominal window for the first attempt; every attempt has its own `T0` and its deadline is that `T0` plus the quiesce and export budgets, and that is the only deadline rule (section 8) |
 | delete | `T0 + 25` to `T0 + 35`, only on `Exported` | |
 | verify | `T0 + 35` to `T0 + 40` | |
 | skew | `T0 + 40` to `T0 + 45` | spare; ends at `H` |
@@ -546,7 +546,8 @@ The reaper runs the teardown (section 5). In order:
        lane, owner,       // owner identity that survives the machine
        slot_root, commit, // the commit the lane produced, read after quiesce, read again for each attempt
        rescue: Required,  // present, or proven empty (below); each attempt carries its own
-       deadline,          // per attempt: attempt start + export budget
+       t0, deadline,      // the attempt's own: t0 = attempt start, deadline = t0 + quiesce budget + export budget;
+                          // the channel judges the proof and the arrival against these, not the first teardown's
    }) -> ExportAnswer
    enum ExportAnswer {
        Exported { objects: [{ name, sha256, destination, expiry }], left_behind: [..] },
@@ -595,10 +596,20 @@ The reaper runs the teardown (section 5). In order:
      (`RowWriteFailed`), the intent-first rule of section 6. The reaper never calls the channel
      twice under one id. If it dies mid-call, or the call returns nothing, the attempt stays
      `in_doubt` for good, and the next fire opens `n + 1`.
-   - **Every retry is a new attempt.** Each fire that finds the export not `Exported` (refused,
-     partial, or an in-doubt attempt) reads the slot again: the commit after quiesce, the
-     rescue (a bundle that passes `git bundle verify`, or a proof of an empty rescue captured
-     inside that attempt's own window), and the declared outputs. Content addressing in the
+   - **Every retry is a new attempt, with its own `T0` and its own quiesce.** Each fire that
+     finds the export not `Exported` (refused, partial, or an in-doubt attempt) opens attempt
+     `n`, records its `t0`, and quiesces again (the lane's cgroup is already frozen, so this
+     re-freezes and re-verifies every holder, the section 4 check). Only then does it read the
+     slot: the commit, the rescue (a bundle that passes `git bundle verify`, or a proof of an
+     empty rescue captured after that quiesce), and the declared outputs. The channel's owner
+     confirms the window slides: it judges each proof against that attempt's own `T0` and
+     deadline, refusing a proof quiesced before this attempt's `T0` and an export arriving
+     past its own deadline, so a retry long after the first teardown's timeline is not
+     trapped by it, and a proof carried over from an earlier attempt is refused. A re-quiesce
+     that fails (an escaped writer) calls nothing: the attempt closes `not_called`, its number
+     stays spent so `n` never goes backwards, and the block is the existing `EscapedWriter`
+     one. Quiesce is part of the attempt, not a phase change: `placement.teardown_phase`
+     stays `exporting` across retries. Content addressing in the
      channel keeps the same bytes from landing twice, so a fresh id costs a re-read, not a
      second copy. A staged bundle may be presented again only after its digest and the commit
      read for the new attempt both match; otherwise it is rebuilt.
@@ -616,24 +627,31 @@ The reaper runs the teardown (section 5). In order:
      stranded export on a long-lived node does not grow `n` by hundreds a day.
 
    There is no `Lost` answer: a synchronous call on a vanished node returns nothing. When the
-   platform later reports the reservation gone, the coordinator reads `status` for **every**
-   attempt id and records in `export_reconciliation` what the channel actually holds (all of
-   it, some, or nothing). Landed bytes can sit under any attempt's id, and the channel
-   attributes an object to one operation even when a later attempt re-exported the same bytes,
-   so no single id describes the export. The reading is the union over the ids, by hash:
-   `all` when the union covers every declared output and the rescue, which is exact;
-   `some` or `nothing` otherwise, and those two are floors, because an attempt the coordinator
-   cannot name is invisible to it. It names the ids it can: `1..n` from the last node row it
-   read back, then a forward probe past `n` for attempts the node made after that
-   observation, which stops after four consecutive ids that read as nothing held (an attempt
-   written ahead of a crash and never called leaves a one-id gap, so the probe has to step
-   over gaps). An id the channel never saw reads as refused with nothing held, which is
-   indistinguishable from an attempt that was refused outright, so the probe's limit is a
-   count, not a proof. The row records how far it read (`ids_read`, `probed_to`), so a
-   `nothing` says "nothing under ids 1..N". That row field is coordinator-written; the node's
-   `export` section stays the node's. A channel call that lists every operation it framed for
-   an incarnation would replace the probe; that is a request to the owner, not something
-   this design assumes.
+   platform later reports the reservation gone, the coordinator reads what the channel holds
+   under **every** attempt id and records it in `export_reconciliation` (all of it, some, or
+   nothing). Landed bytes can sit under any attempt's id, and the channel attributes an object
+   to one operation even when a later attempt re-exported the same bytes, so no single id
+   describes the export. The reading is the union over the ids, by hash: `all` when the union
+   covers every declared output and the rescue, `some` or `nothing` otherwise. There are two
+   ways to name the ids, and the row says which one it used (`source`):
+
+   - **The listing (intended).** The channel's owner is adding a listing of the operations
+     framed for an assignment, with a prefix filter. With the prefix `export:<incarnation>:` it
+     returns every attempt the channel ever framed for this incarnation, whatever the node
+     row last said, so all three readings are exact. Its name and shape are the owner's and
+     are not fixed here; nothing below depends on them beyond "operations under a prefix".
+   - **The probe (until the listing is in the pinned channel, or when it errors).** `status`
+     per id: `1..n` from the last node row read back, then a forward probe past `n` for
+     attempts the node made after that observation, stopping after four consecutive ids that
+     read as nothing held (an attempt written ahead of a crash and never called leaves a one-id
+     gap, so the probe has to step over gaps). An id the channel never saw reads as refused with
+     nothing held, indistinguishable from an attempt refused outright, so the limit is a count,
+     not a proof. `all` stays exact, and `some` and `nothing` are floors: an attempt the
+     coordinator cannot name is invisible to it.
+
+   The row records how far it read (`ids_read`, `probed_to` for the probe), so a floor says
+   "nothing under ids 1..N". That row field is coordinator-written; the node's `export`
+   section stays the node's.
 3. **Delete,** only on `Exported`: first kill what is left in the frozen lane cgroup, because a frozen
    process keeps its descriptors and a process holding a deleted file keeps its bytes; then the lane roots (slot, including an adopted checkout, state,
    cache, outputs, eden) with bytes before and after. The contract directory and the node row are exempt: they survive until the node is gone.
@@ -718,11 +736,11 @@ unknown key may live is an opaque `extensions` object.
   export:      { state: none | exported | refused | partial | stranded,
                  n,                                                       // the highest attempt opened; id = export:<incarnation>:<n>
                  attempts: [{ n, operation_id, started_at,                // the last eight; older ones are the range 1..n-8
-                              answer: in_flight | exported | refused | partial | spent | in_doubt }],
+                              t0, answer: in_flight | exported | refused | partial | spent | in_doubt | not_called }],
                  receipts: [{ ref, sha256 }], rescue: present | empty | missing,
                  left_behind: [{ path, bytes }], remaining: [{ path, bytes, reason }] },   // node
-  export_reconciliation: { channel_holds: all | some | nothing,            // some and nothing are floors (section 8)
-                           ids_read, probed_to, at },                      // coordinator, after gone
+  export_reconciliation: { channel_holds: all | some | nothing,            // exact from the listing; floors from the probe
+                           source: listing | probe, ids_read, probed_to, at },   // coordinator, after gone
   teardown:    { disk: not-started | pending-delete | deleted-unverified | deleted-verified, proof },
 
   lease:    { ours, guaranteed_until, effective, revision,
@@ -893,7 +911,8 @@ For each case: what counts the bytes, who may retry, what a human sees.
 | Export refused or partial | the slot stays | the reaper, every fire until `H`, each time under a fresh attempt id | `ExportIncomplete`; at `H` the row goes `stranded` |
 | Reaper dies between writing an attempt and its call, or mid-call | the row: that attempt stays `in_doubt` | the next fire, under `n + 1`; the id is never called again | `ExportIncomplete`; the attempt list shows the in-doubt id |
 | The channel says the id is spent (our counter was behind) | the row: the attempt is `spent`, the export state unchanged | the same fire, under a fresh id, at most three calls | nothing, unless two collisions in a row raise one ask |
-| Reconciliation after `gone` | the row, plus what the channel holds under every attempt id | the coordinator, once per census pass until read | `channel_holds` with the ids it read; `some` and `nothing` are floors |
+| Reconciliation after `gone` | the row, plus what the channel holds under every attempt id | the coordinator, once per census pass until read | `channel_holds` with its `source`; exact from the listing, floors from the probe |
+| An attempt's re-quiesce fails (an escaped writer) | the row: the attempt is `not_called`, its number stays spent | the reaper, every fire | `EscapedWriter` with pids named; nothing was sent to the channel |
 | Clean lane, nothing unpushed | the row | none needed | a receipt with an empty rescue record |
 | Delete unverified, a holder remains | the row stays `deleted-unverified` | the next reaper fire | the path and holder named |
 | Platform says held, node unreachable | the row: `reservation: held`, `node: unreachable` | the census pass each cycle | two answers, two gaps |
@@ -944,7 +963,7 @@ succeed, so faults are not in the meta-test.
 | Boundary | `lane_cannot_write_the_contract_under_other_uid`, `accident_boundary_flags_tamper_against_the_anchor`, `a_full_lane_pool_cannot_block_the_reapers_writes` (the fake bounds the lane pool and shows the node's own writes still land; preallocation itself is not modelled) |
 | Quiesce | `quiesce_freezes_the_lane_cgroup_and_accepts_frozen_holders`, `escaped_writer_blocks_export_and_is_named`, `halt_never_precedes_export`, `unreachable_node_stop_does_not_halt` |
 | Lease | `lease_arithmetic_properties` (`effective <= min(O,G) - M`; phases fit inside `H`), `timeline_matches_the_worked_example` (the only test that may hard-code policy numbers) |
-| Outputs | `export_three_answers`, `retry_is_a_fresh_attempt_that_carries_its_own_rescue`, `every_retry_uses_a_fresh_operation_id`, `the_attempt_is_written_before_the_call` (a failed row write sends nothing), `a_crash_mid_call_leaves_an_in_doubt_attempt_and_the_next_fire_opens_the_next_n`, `a_reused_id_is_spent_whatever_the_first_attempt_answered` (the fake spends ids as the owner's channel does, including an attempt that never returned), `a_spent_answer_bumps_n_and_retries_without_changing_the_export_state` (at most three calls a fire), `the_general_spent_error_bumps_names_a_collision_and_asks_after_two`, `reconciliation_reads_every_attempt_and_unions_by_hash`, `reconciliation_probes_past_a_one_id_gap_and_stops_after_four_empty_ids`, `a_floor_is_never_reported_as_all`, `the_operation_id_fits_the_owners_bound` (512 bytes, no control characters, for the longest incarnation id), `attempt_detail_is_bounded_to_eight_and_older_ids_derive_from_n`, `stranded_retries_slow_to_the_policy_cadence`, `rescue_object_is_required_or_proven_empty`, `rescue_touches_no_branch`, `clean_lane_exports_an_empty_rescue_record`, `undeclared_bytes_stay_behind`, `partial_export_retries_until_the_horizon_then_strands`, `stranded_outputs_are_not_deleted` |
+| Outputs | `export_three_answers`, `retry_is_a_fresh_attempt_that_carries_its_own_rescue`, `every_retry_uses_a_fresh_operation_id`, `the_attempt_is_written_before_the_call` (a failed row write sends nothing), `a_crash_mid_call_leaves_an_in_doubt_attempt_and_the_next_fire_opens_the_next_n`, `a_reused_id_is_spent_whatever_the_first_attempt_answered` (the fake spends ids as the owner's channel does, including an attempt that never returned), `a_spent_answer_bumps_n_and_retries_without_changing_the_export_state` (at most three calls a fire), `the_general_spent_error_bumps_names_a_collision_and_asks_after_two`, `reconciliation_reads_every_attempt_and_unions_by_hash`, `reconciliation_probes_past_a_one_id_gap_and_stops_after_four_empty_ids`, `a_floor_is_never_reported_as_all`, `reconciliation_by_listing_is_exact_and_names_its_source`, `a_listing_error_falls_back_to_the_probe_and_says_floors`, `each_retry_quiesces_again_and_captures_its_proof_after_its_own_t0`, `a_proof_quiesced_before_the_attempts_t0_is_refused_by_the_fake` (and an export past its own deadline), `a_failed_requiesce_calls_nothing_and_closes_the_attempt_not_called`, `the_operation_id_fits_the_owners_bound` (512 bytes, no control characters, for the longest incarnation id), `attempt_detail_is_bounded_to_eight_and_older_ids_derive_from_n`, `stranded_retries_slow_to_the_policy_cadence`, `rescue_object_is_required_or_proven_empty`, `rescue_touches_no_branch`, `clean_lane_exports_an_empty_rescue_record`, `undeclared_bytes_stay_behind`, `partial_export_retries_until_the_horizon_then_strands`, `stranded_outputs_are_not_deleted` |
 | Teardown and stop | `stop_outcomes_are_typed_and_never_claim_release`, `delete_unverified_names_the_holder` |
 | Gone and doubt | `confirm_gone_needs_positive_evidence_at_any_time`, `observation_error_is_unknown`, `platform_held_node_unreachable_has_two_answers`, `doubt_becomes_one_ask`, `gone_is_a_tombstone`, `gone_is_a_tombstone_and_a_loss_report_is_never_pruned` |
 | Census | `reflinked_fake_charges_the_larger_figure`, `released_allocation_counts_zero_and_contract_counts_until_the_row_is_gone`, `contract_counts_until_the_row_is_gone`, `a_gap_never_reads_as_zero`, `intent_row_counts_face_before_any_pool_exists`, `stale_reading_is_a_gap`, `axes_coexist`, `two_occupancies_are_separate`, `unattributed_tree_gets_its_own_row_keyed_without_boot`, `stale_node_revision_is_refused`, `census_row_loads_fail_closed`, `incarnation_isolation`, `reaper_refuses_foreign_incarnation` |
@@ -982,10 +1001,11 @@ second lane started the same way needs no new procedure.
   required-or-proven-empty rescue charged to a separate salvage quota, and one operation id per
   attempt (`export:<incarnation>:<n>`): the owner's contract since its own cold review, not our
   proposal. The quota it charges and the surviving owner identity belong to the ledger owner record.
-  Two requests stay open with the owner: a call that lists every operation it framed for an
-  incarnation (it would replace the reconciliation's forward probe), and whether the freshness
-  window a proof must sit inside slides with each attempt or stays fixed at the teardown's start,
-  since our retries run after the nominal export window.
+  Two requests to the owner, both answered the same day: the freshness window slides, because the
+  channel judges each proof against that attempt's own `T0` and deadline (it refuses a proof
+  quiesced before the attempt's `T0` and an export arriving past its deadline), and a listing of
+  the operations framed for an assignment, with a prefix filter, is being added by the owner and
+  will replace the reconciliation's forward probe once it is in the pinned channel.
 - **Census (#3487 antlir-output-routing and the census it builds on).** The row in section 9, reshaped by
   that owner's review. It keeps antlir's provable, inferred and unattributed meanings and its allocated,
   referenced and exclusive numbers.
@@ -1011,9 +1031,9 @@ lane lease, 60 s poll, 15 min sweep, 60 minute minimum and 6 h doubt window are 
 measurement; the owner record's exact keys, the outputs call and the census row wait on their owners; and
 it does not cover containment beyond the lane cgroup, materialized checkouts (vendored trees, mirrors),
 multi-repository lanes or a cap enforced across registries. Under an accident-only contract boundary, I8
-holds for cooperative lanes only. One limit follows from one id per export attempt: when a node is lost
-mid-teardown, the coordinator can only name the attempt ids it last read back plus a short forward probe, so
-a `some` or `nothing` reconciliation is a floor. The 60 s poll, 24 h lease and the other numbers above also
+holds for cooperative lanes only. One limit follows from one id per export attempt: until the channel's listing
+by prefix is in the pinned channel, a coordinator reconciling a node lost mid-teardown can only name the attempt
+ids it last read back plus a short forward probe, so a `some` or `nothing` reconciliation is then a floor. The 60 s poll, 24 h lease and the other numbers above also
 bound how many attempts a lane can make, so `n` (and the one-per-`policy.stranded_retry` cadence after the
 horizon) is as unmeasured as they are.
 
