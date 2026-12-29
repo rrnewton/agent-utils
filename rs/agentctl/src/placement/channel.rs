@@ -292,6 +292,9 @@ pub(crate) enum ChannelError {
     UnknownAssignment(String),
     /// Anything else: an unreadable store, an expired credential, an actor not authorized.
     Other(String),
+    /// The caller's limit ran out while the call was running and the client gave up on it: what
+    /// the door did before then (framed the operation, landed objects) is unknown to the caller.
+    Abandoned,
 }
 
 /// The text of the unknown-assignment error for `id`.
@@ -322,23 +325,27 @@ impl Auth {
     }
 }
 
-/// The channel.
+/// The channel. Every call that can hang carries the monotonic seconds the caller has left; a
+/// call that runs past them is abandoned by its client and answers [`ChannelError::Abandoned`].
 pub(crate) trait OutputsChannel {
-    /// One export attempt.
-    fn export(
+    /// One export attempt, abandoned after `limit` monotonic seconds.
+    fn export_within(
         &mut self,
         auth: &Auth,
         assignment_id: &str,
         request: &ExportRequest,
+        limit: Secs,
     ) -> Result<ExportReceipt, ChannelError>;
     /// What an operation holds now; an id never seen reads refused with nothing held.
     fn export_status(&self, op: &str) -> ExportStatusReport;
-    /// Every framed operation of an assignment under a prefix.
-    fn export_operations(
+    /// Every framed operation of an assignment under a prefix, abandoned after `limit`
+    /// monotonic seconds.
+    fn export_operations_within(
         &self,
         auth: &Auth,
         assignment_id: &str,
         op_prefix: &str,
+        limit: Secs,
     ) -> Result<OperationsReport, ChannelError>;
 }
 
@@ -482,6 +489,10 @@ pub(crate) struct FakeChannel {
     pub(crate) listing_takes: Secs,
     /// Calls that got past the clock bound.
     pub(crate) calls: u32,
+    /// The monotonic limit every export call was made under, in order.
+    pub(crate) limits: Vec<Secs>,
+    /// The call that just ran took longer than its limit.
+    ran_past_limit: bool,
     /// Objects that landed for the first time.
     pub(crate) puts: u32,
     /// Replace every kind's quota with this many bytes.
@@ -529,6 +540,8 @@ impl FakeChannel {
             export_takes: 0,
             listing_takes: 0,
             calls: 0,
+            limits: Vec::new(),
+            ran_past_limit: false,
             puts: 0,
             quota_override: None,
             refuse_all: None,
@@ -750,12 +763,38 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-impl OutputsChannel for FakeChannel {
-    fn export(
+impl FakeChannel {
+    /// An export with no client limit: for the tests of the door itself, which are not about
+    /// how long a caller will wait.
+    pub(crate) fn export(
         &mut self,
         auth: &Auth,
         assignment_id: &str,
         request: &ExportRequest,
+    ) -> Result<ExportReceipt, ChannelError> {
+        self.export_within(auth, assignment_id, request, Secs::MAX / 4)
+    }
+
+    /// A listing with no client limit.
+    pub(crate) fn export_operations(
+        &self,
+        auth: &Auth,
+        assignment_id: &str,
+        op_prefix: &str,
+    ) -> Result<OperationsReport, ChannelError> {
+        self.export_operations_within(auth, assignment_id, op_prefix, Secs::MAX / 4)
+    }
+}
+
+impl FakeChannel {
+    /// The door's own work for one export, at full effect: the caller's limit only decides how
+    /// long the call takes on the clocks and whether the client then gives up on it.
+    fn export_inner(
+        &mut self,
+        auth: &Auth,
+        assignment_id: &str,
+        request: &ExportRequest,
+        limit: Secs,
     ) -> Result<ExportReceipt, ChannelError> {
         for clock in &self.clocks {
             clock.advance(self.stall_before_call);
@@ -766,11 +805,15 @@ impl OutputsChannel for FakeChannel {
         }
         self.calls += 1;
         self.requests.push((request.clone(), auth.clone()));
+        // The call takes `export_takes` on every clock, or until the client's limit when that
+        // comes first: it is killed there, with whatever it had done left done.
+        let spent = self.export_takes.min(limit.max(0));
+        self.ran_past_limit = self.export_takes > limit;
         for clock in &self.clocks {
-            clock.advance(self.export_takes);
+            clock.advance(spent);
         }
         for clock in &self.clocks_back {
-            clock.advance(-self.export_takes);
+            clock.advance(-spent);
         }
         if self.clock.now() >= auth.expires {
             return Err(ChannelError::Other("credential-expired".to_owned()));
@@ -845,6 +888,25 @@ impl OutputsChannel for FakeChannel {
         }
         Ok(receipt)
     }
+}
+
+impl OutputsChannel for FakeChannel {
+    fn export_within(
+        &mut self,
+        auth: &Auth,
+        assignment_id: &str,
+        request: &ExportRequest,
+        limit: Secs,
+    ) -> Result<ExportReceipt, ChannelError> {
+        self.limits.push(limit);
+        let result = self.export_inner(auth, assignment_id, request, limit);
+        if std::mem::take(&mut self.ran_past_limit) {
+            // The client killed the call at its limit. The door had begun: whatever it did stays
+            // done, and the caller is told only that it gave up.
+            return Err(ChannelError::Abandoned);
+        }
+        result
+    }
 
     fn export_status(&self, op: &str) -> ExportStatusReport {
         match self.ops.iter().find(|(id, _)| id == op) {
@@ -862,14 +924,18 @@ impl OutputsChannel for FakeChannel {
         }
     }
 
-    fn export_operations(
+    fn export_operations_within(
         &self,
         auth: &Auth,
         assignment_id: &str,
         op_prefix: &str,
+        limit: Secs,
     ) -> Result<OperationsReport, ChannelError> {
         for clock in &self.clocks {
-            clock.advance(self.listing_takes);
+            clock.advance(self.listing_takes.min(limit.max(0)));
+        }
+        if self.listing_takes > limit {
+            return Err(ChannelError::Abandoned);
         }
         if self.clock.now() >= auth.expires {
             return Err(ChannelError::Other("credential-expired".to_owned()));

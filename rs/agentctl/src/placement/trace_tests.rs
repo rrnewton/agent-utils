@@ -3006,3 +3006,70 @@ fn a_lease_file_that_is_missing_or_corrupt_is_never_replaced_by_the_row_copy() {
         assert!(lab.lane_bytes() > 0, "{name}");
     }
 }
+
+#[test]
+fn a_hung_call_is_abandoned_at_its_monotonic_limit_and_only_that_much_time_passes() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    lab.p.backend.channel.export_takes = 1_000_000;
+    to_teardown(&mut lab);
+    let before = lab.p.backend.mono.now();
+    let scope_kills = lab.host().scope_kills();
+    lab.advance(policy.poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.attempts[0].answer, AttemptAnswer::InDoubt);
+    assert_eq!(
+        export.attempts[0].reason.as_ref().unwrap().kind,
+        "client-timeout"
+    );
+    assert_eq!(
+        lab.host().scope_kills(),
+        scope_kills + 1,
+        "the child is killed"
+    );
+    let passed = lab.p.backend.mono.now() - before;
+    assert!(
+        passed <= policy.poll_interval + policy.quiesce + policy.export,
+        "the call was abandoned at the window's end, not run to completion: {passed} s"
+    );
+    // The operation may have framed and landed objects; its id is spent and never reused.
+    assert!(lab.p.backend.channel.framed(&operation_id(INC, 1)));
+    lab.p.backend.channel.export_takes = 0;
+    lab.advance(3 * policy.poll_interval);
+    assert_eq!(lab.node().sections.export.state, ExportState::Exported);
+    assert_ne!(
+        lab.node()
+            .sections
+            .export
+            .attempts
+            .last()
+            .unwrap()
+            .operation_id,
+        operation_id(INC, 1)
+    );
+}
+
+#[test]
+fn the_limit_the_call_is_made_under_is_what_is_left_on_the_monotonic_clock() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    dirty(&lab, 2);
+    // Time spent in each step, and a wall clock that jumped forward (but not back) in the capture:
+    // the wall clock must not shorten or lengthen what the call is allowed.
+    lab.p.backend.faults.quiesce_takes = 11;
+    lab.p.backend.faults.bundle_takes = 70;
+    lab.p.backend.faults.capture_takes = 13;
+    lab.p.backend.faults.capture_wall_step = 40;
+    to_teardown(&mut lab);
+    lab.advance(policy.poll_interval);
+    let limits = lab.p.backend.channel.limits.clone();
+    assert_eq!(
+        limits,
+        vec![policy.quiesce + policy.export - (11 + 70 + 13)],
+        "the monotonic seconds the window had left when the call began"
+    );
+}

@@ -522,3 +522,97 @@ fn a_later_covers_supersedes_an_under_reporting_copy() {
         .iter()
         .any(|object| object.output_id == "evidence"));
 }
+
+// ---------- the client's limit, and what the harvest credential cannot do ----------
+
+#[test]
+fn a_hung_put_is_abandoned_at_its_limit_and_only_that_much_time_passes() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    lab.p.backend.journal.set_takes(1_000_000);
+    to_teardown(&mut lab);
+    let before = lab.p.backend.mono.now();
+    lab.advance(policy.poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.harvest.error.as_deref(), Some("harvest-timeout"));
+    assert_eq!(export.harvest.acked, None);
+    assert_eq!(
+        lab.p.backend.journal.puts(),
+        1,
+        "the abandoned put had already landed"
+    );
+    let passed = lab.p.backend.mono.now() - before;
+    assert!(
+        passed < policy.poll_interval + policy.harvest + 1,
+        "the client stopped waiting at its limit, not at {passed} s"
+    );
+    // The retry finds the object and acknowledges once the destination answers in time.
+    lab.p.backend.journal.set_takes(0);
+    lab.advance(2 * policy.poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.harvest.acked, export.harvest.covers);
+    assert_eq!(lab.p.backend.journal.puts(), 1);
+}
+
+#[test]
+fn a_listing_that_runs_past_the_harvest_limit_is_abandoned_with_no_put_and_only_that_much_time() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    lab.p.backend.channel.listing_takes = 1_000_000;
+    to_teardown(&mut lab);
+    let before = lab.p.backend.mono.now();
+    lab.advance(policy.poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.harvest.error.as_deref(), Some("harvest-timeout"));
+    assert_eq!(
+        lab.p.backend.journal.puts(),
+        0,
+        "no put after a listing that gave out"
+    );
+    assert!(lab.p.backend.mono.now() - before < policy.poll_interval + policy.harvest + 1);
+}
+
+#[test]
+fn the_harvest_credential_can_neither_read_list_nor_delete() {
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    lab.lane_works();
+    to_teardown(&mut lab);
+    lab.advance(lab.policy().poll_interval);
+    let scope = prefix(&lab);
+    let object = copies(&lab).remove(0);
+    let mut sink = lab.p.backend.journal.clone();
+    let auth = HarvestAuth {
+        expires: lab.p.backend.node_clock.now() + HOUR,
+        destination: "bucket-0".to_owned(),
+        prefix: scope.clone(),
+    };
+    use super::super::export::JournalSink;
+    assert_eq!(
+        sink.read_as(&auth, &object.0),
+        Err("harvest-credential-cannot-read".to_owned())
+    );
+    assert_eq!(
+        sink.list_as(&auth, &scope),
+        Err("harvest-credential-cannot-list".to_owned())
+    );
+    assert_eq!(
+        sink.delete_as(&auth, &object.0),
+        Err("harvest-credential-cannot-delete".to_owned())
+    );
+    assert_eq!(copies(&lab).len(), 1, "nothing was deleted");
+    assert_eq!(copies(&lab)[0], object);
+    assert!(
+        lab.p.backend.journal.refusals().len() >= 3,
+        "each refusal is recorded"
+    );
+    let expired = HarvestAuth { expires: 0, ..auth };
+    assert_eq!(
+        sink.read_as(&expired, &object.0),
+        Err("credential-expired".to_owned())
+    );
+}

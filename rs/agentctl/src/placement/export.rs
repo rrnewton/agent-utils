@@ -310,15 +310,27 @@ pub(crate) enum PutOutcome {
     AlreadyExists,
 }
 
-/// Where the harvest goes: a create-only put, with no read, list or delete.
+/// The error text of a harvest step the client gave up on.
+pub(crate) const HARVEST_TIMEOUT: &str = "harvest-timeout";
+
+/// Where the harvest goes: a create-only put under the harvest credential. The credential can
+/// neither read, list nor delete, and the sink says so when it is asked to.
 pub(crate) trait JournalSink {
-    /// Create `key` unless it exists.
-    fn put_if_absent(
+    /// Create `key` unless it exists, abandoned after `limit` monotonic seconds. A put that is
+    /// abandoned may or may not have landed.
+    fn put_within(
         &mut self,
         auth: &HarvestAuth,
         key: &str,
         body: &str,
+        limit: Secs,
     ) -> Result<PutOutcome, String>;
+    /// Read an object under the harvest credential. Always refused.
+    fn read_as(&self, auth: &HarvestAuth, key: &str) -> Result<String, String>;
+    /// List keys under the harvest credential. Always refused.
+    fn list_as(&self, auth: &HarvestAuth, prefix: &str) -> Result<Vec<String>, String>;
+    /// Delete an object under the harvest credential. Always refused.
+    fn delete_as(&mut self, auth: &HarvestAuth, key: &str) -> Result<(), String>;
 }
 
 #[derive(Default)]
@@ -402,16 +414,58 @@ impl FakeJournal {
     }
 }
 
-impl JournalSink for FakeJournal {
-    fn put_if_absent(
+impl FakeJournal {
+    /// A put with no client limit: for the tests of the sink itself.
+    pub(crate) fn put_if_absent(
         &mut self,
         auth: &HarvestAuth,
         key: &str,
         body: &str,
     ) -> Result<PutOutcome, String> {
+        self.put_within(auth, key, body, Secs::MAX / 4)
+    }
+
+    fn refuse_kind(&self, auth: &HarvestAuth, key: &str, kind: &str) -> String {
+        let why = if self.clock.now() >= auth.expires {
+            "credential-expired".to_owned()
+        } else {
+            format!("harvest-credential-cannot-{kind}")
+        };
+        self.inner
+            .borrow_mut()
+            .refused
+            .push(format!("{key}: {why}"));
+        why
+    }
+}
+
+impl JournalSink for FakeJournal {
+    fn read_as(&self, auth: &HarvestAuth, key: &str) -> Result<String, String> {
+        Err(self.refuse_kind(auth, key, "read"))
+    }
+
+    fn list_as(&self, auth: &HarvestAuth, prefix: &str) -> Result<Vec<String>, String> {
+        Err(self.refuse_kind(auth, prefix, "list"))
+    }
+
+    fn delete_as(&mut self, auth: &HarvestAuth, key: &str) -> Result<(), String> {
+        Err(self.refuse_kind(auth, key, "delete"))
+    }
+
+    fn put_within(
+        &mut self,
+        auth: &HarvestAuth,
+        key: &str,
+        body: &str,
+        limit: Secs,
+    ) -> Result<PutOutcome, String> {
+        // The put takes its time on the clocks, or until the client's limit, where the client
+        // kills it: whatever the destination had done by then stays done.
+        let takes = self.takes.get();
         for clock in self.clocks.borrow().iter() {
-            clock.advance(self.takes.get());
+            clock.advance(takes.min(limit.max(0)));
         }
+        let ran_past_limit = takes > limit;
         let mut inner = self.inner.borrow_mut();
         let mut refuse = |why: &str| {
             inner.refused.push(format!("{key}: {why}"));
@@ -427,10 +481,16 @@ impl JournalSink for FakeJournal {
             return refuse("destination-unreachable");
         }
         if inner.objects.contains_key(key) {
+            if ran_past_limit {
+                return Err(HARVEST_TIMEOUT.to_owned());
+            }
             return Ok(PutOutcome::AlreadyExists);
         }
         inner.objects.insert(key.to_owned(), body.to_owned());
         inner.puts += 1;
+        if ran_past_limit {
+            return Err(HARVEST_TIMEOUT.to_owned());
+        }
         if self.fail_after_create.get() {
             return Err("timeout".to_owned());
         }
@@ -759,10 +819,6 @@ fn node_auth(ctx: &TickCtx<'_>, declaration: &Declaration) -> Auth {
     }
 }
 
-fn deadline_left(ctx: &TickCtx<'_>, deadline: Secs) -> Secs {
-    deadline - ctx.clock.now()
-}
-
 /// The chain every call is made on: `window_start <= quiesced_at <= captured_at <= at <=
 /// deadline`, and enough of the window left to make a call at all.
 pub(crate) fn chain_ok(
@@ -1055,12 +1111,13 @@ pub(crate) fn run_window(
             expected_claim_generation: None,
         };
         let auth = node_auth(ctx, declaration);
-        let limit = deadline_left(ctx, deadline);
-        let before = ctx.mono.now();
+        // The client's limit is what is left of the window on the monotonic clock: a wall clock
+        // that steps cannot lengthen it.
+        let limit = policy.quiesce + policy.export - (ctx.mono.now() - mono_open);
         let outcome = ctx
             .channel
-            .export(&auth, &declaration.assignment_id, &request);
-        let timed_out = ctx.mono.now() - before > limit;
+            .export_within(&auth, &declaration.assignment_id, &request, limit);
+        let timed_out = matches!(outcome, Err(ChannelError::Abandoned));
         if timed_out {
             // The client gave up: nothing it started may keep writing the store.
             ctx.host.kill_call_scope();
@@ -1072,7 +1129,7 @@ pub(crate) fn run_window(
             declaration,
             &manifest,
             current,
-            if timed_out { None } else { Some(outcome) },
+            Some(outcome),
             report,
         )?;
         let window = row
@@ -1134,7 +1191,9 @@ fn record_answer(
     let mut closed: Option<ClosedAs> = None;
     let mut spent = false;
     match outcome {
-        None => {
+        // The client gave up: the call may have framed the operation and landed objects, and the
+        // reaper cannot know. The id is spent either way and never called again.
+        None | Some(Err(ChannelError::Abandoned)) => {
             let attempt = attempt_mut(row, n);
             attempt.answer = AttemptAnswer::InDoubt;
             attempt.reason = Some(AttemptReason::named("client-timeout"));
@@ -1276,11 +1335,21 @@ pub(crate) fn harvest(
     // Listing is a read the node credential makes (the harvest credential only creates), so a
     // missing or expired one fails the listing, not the put.
     let node_auth = node_auth(ctx, declaration);
-    let result = match ctx.channel.export_operations(
+    let listing = ctx.channel.export_operations_within(
         &node_auth,
         &declaration.assignment_id,
         &op_prefix(&declaration.incarnation),
-    ) {
+        policy.harvest - (ctx.mono.now() - started),
+    );
+    if matches!(listing, Err(ChannelError::Abandoned)) {
+        // The listing ate the budget: no copy is written, and the next fire tries again.
+        row.sections.export.harvest.error = Some(HARVEST_TIMEOUT.to_owned());
+        report
+            .actions
+            .push(Action::HarvestFailed(HARVEST_TIMEOUT.to_owned()));
+        return commit(ctx, row);
+    }
+    let result = match listing {
         Ok(listing) => JournalResult::Listing(listing),
         Err(ChannelError::UnknownAssignment(text))
             if is_unknown_assignment(&text, &declaration.assignment_id) =>
@@ -1299,6 +1368,11 @@ pub(crate) fn harvest(
         Err(ChannelError::AtOutsideClockBound) => JournalResult::Error {
             error: "other".to_owned(),
             detail: "at-outside-clock-bound".to_owned(),
+        },
+        // Returned above, before any copy is built; kept total so no arm can panic.
+        Err(ChannelError::Abandoned) => JournalResult::Error {
+            error: "other".to_owned(),
+            detail: "abandoned".to_owned(),
         },
     };
     let object = JournalObject {
@@ -1322,15 +1396,11 @@ pub(crate) fn harvest(
     let key = format!("{}{covers}.json", row.sections.export.journal.prefix);
     // The budget covers the listing too: a listing that ate it leaves no time to put, and no put
     // is made. A put that itself ran over is not an acknowledgement either.
-    let outcome = if ctx.mono.now() - started > policy.harvest {
-        Err("harvest-timeout".to_owned())
+    let left = policy.harvest - (ctx.mono.now() - started);
+    let outcome = if left <= 0 {
+        Err(HARVEST_TIMEOUT.to_owned())
     } else {
-        let put = ctx.journal.put_if_absent(&auth, &key, &body);
-        if ctx.mono.now() - started > policy.harvest {
-            Err("harvest-timeout".to_owned())
-        } else {
-            put
-        }
+        ctx.journal.put_within(&auth, &key, &body, left)
     };
     match outcome {
         Ok(_) => {
