@@ -3,7 +3,8 @@
 //! serialization and shares nothing in memory with the coordinator.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The incarnation lock file, under its own directory.
 const LOCK: &str = "locks/incarnation.lock";
@@ -16,16 +17,17 @@ pub(crate) trait NodeStore {
     fn write(&mut self, rel: &str, content: &str) -> Result<(), String>;
     /// Create a file only if it does not exist yet; `Ok(false)` when it does.
     fn create_new(&mut self, rel: &str, content: &str) -> Result<bool, String>;
-    /// Remove a file; a missing file is fine.
-    fn remove(&mut self, rel: &str);
+    /// Remove a file and make the removal durable; a missing file is fine. An error means the
+    /// file may still be there, and a request that was consumed would be consumed again.
+    fn remove(&mut self, rel: &str) -> Result<(), String>;
     /// File names directly under `dir`, sorted.
     fn list(&self, dir: &str) -> Vec<String>;
-    /// Take the incarnation lock for `holder`; false while another holder has it. A real node
-    /// uses an flock, which the kernel releases when its holder dies; the fake models that with
-    /// [`NodeStore::release_dead`].
-    fn try_lock(&mut self, holder: &str) -> bool;
-    /// Release the lock when `holder` holds it.
-    fn unlock(&mut self, holder: &str);
+    /// Take the incarnation lock for `holder`: `Ok(false)` while another holder has it, an error
+    /// when the lock could not be tried at all. A real node uses an flock, which the kernel
+    /// releases when its holder dies; the fake models that with [`NodeStore::release_dead`].
+    fn try_lock(&mut self, holder: &str) -> Result<bool, String>;
+    /// Release the lock when `holder` holds it; an error leaves it held.
+    fn unlock(&mut self, holder: &str) -> Result<(), String>;
     /// Release the lock whoever held it, as the kernel does when a holder dies.
     fn release_dead(&mut self);
 }
@@ -35,7 +37,7 @@ pub(crate) trait NodeStore {
 /// keeps this record, and a test reads the order from it: a file is forced before its name
 /// appears, and the directory is forced after.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct SyncLog(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+pub(crate) struct SyncLog(Arc<std::sync::Mutex<Vec<String>>>);
 
 impl SyncLog {
     fn note(&self, event: String) {
@@ -50,28 +52,54 @@ impl SyncLog {
         self.0.lock().expect("the sync log is not poisoned").clone()
     }
 
-    /// The first event that breaks the order, or none: `file X` is followed by `rename X` or
-    /// `link X`, which is followed by `dir D`, with nothing between (or by `drop X`, a temporary
-    /// name given up); `unlink X` is followed by
-    /// `dir D`; `mkdir D` is followed by `dir` of its parent.
+    /// The first event that breaks the order, or none. A temporary file `T` is forced (`file T`)
+    /// and then named for the path `P` it is `T`'s extension-swapped twin of (`rename P` or
+    /// `link P`, or `drop T` when the name was given up), and the directory of `P` is forced
+    /// next, with nothing between. A removal (`unlink P`), a new directory (`mkdir D`) and a lock
+    /// file (`lock P`) are each followed by a force of their parent.
     pub(crate) fn first_break(&self) -> Option<String> {
         let events = self.events();
+        let word = |event: &str| -> (String, String) {
+            match event.split_once(' ') {
+                Some((kind, path)) => (kind.to_owned(), path.to_owned()),
+                None => (event.to_owned(), String::new()),
+            }
+        };
+        let parent_of = |path: &str| {
+            Path::new(path)
+                .parent()
+                .map(|parent| parent.display().to_string())
+                .unwrap_or_default()
+        };
         let mut index = 0;
         while index < events.len() {
-            let event = &events[index];
-            let next = events.get(index + 1).map(String::as_str).unwrap_or("");
-            let after = events.get(index + 2).map(String::as_str).unwrap_or("");
-            let ok = if event.starts_with("file ") {
-                next.starts_with("drop ")
-                    || ((next.starts_with("rename ") || next.starts_with("link "))
-                        && after.starts_with("dir "))
-            } else if event.starts_with("unlink ") || event.starts_with("mkdir ") {
-                next.starts_with("dir ")
-            } else {
-                true
+            let (kind, path) = word(&events[index]);
+            let next = events.get(index + 1).map(|e| word(e));
+            let after = events.get(index + 2).map(|e| word(e));
+            let dir_of = |named: &str, event: &Option<(String, String)>| {
+                event
+                    .as_ref()
+                    .is_some_and(|(k, p)| k == "dir" && *p == parent_of(named))
+            };
+            let ok = match kind.as_str() {
+                "file" => match &next {
+                    Some((k, _)) if k == "drop" => true,
+                    Some((k, named))
+                        if (k == "rename" || k == "link")
+                            && Path::new(named).with_extension("tmp") == Path::new(&path) =>
+                    {
+                        dir_of(named, &after)
+                    }
+                    _ => false,
+                },
+                "unlink" | "mkdir" | "lock" => dir_of(&path, &next),
+                _ => true,
             };
             if !ok {
-                return Some(format!("{event} then {next} then {after}"));
+                return Some(format!(
+                    "{} then {:?} then {:?}",
+                    events[index], next, after
+                ));
             }
             index += 1;
         }
@@ -79,42 +107,82 @@ impl SyncLog {
     }
 }
 
-/// Write `content` to `path`, and force it to disk before returning when `sync` is on.
-fn write_file(
-    path: &std::path::Path,
-    content: &str,
-    sync: bool,
-    log: &SyncLog,
-) -> Result<(), String> {
-    let mut file = fs::File::create(path).map_err(|error| error.to_string())?;
-    std::io::Write::write_all(&mut file, content.as_bytes()).map_err(|error| error.to_string())?;
-    if sync {
-        file.sync_all().map_err(|error| error.to_string())?;
-    }
-    log.note(format!("file {}", path.display()));
-    Ok(())
+/// The two calls that make a write durable. The real one is `fsync`; a test supplies one that
+/// counts the paths it is asked about, or one that fails, to show every write asks for each of
+/// them in its place and honours a failure.
+pub(crate) trait Fsync: Send + Sync {
+    /// Force a file's contents to disk.
+    fn file(&self, file: &fs::File, path: &Path) -> std::io::Result<()>;
+    /// Force a directory's entries to disk.
+    fn dir(&self, dir: &Path) -> std::io::Result<()>;
 }
 
-/// Force the directory entry of `path` to disk: a rename, a link or a removal is not durable
-/// until its directory is.
-fn sync_parent(path: &std::path::Path, sync: bool, log: &SyncLog) -> Result<(), String> {
-    match path.parent() {
-        Some(parent) => {
-            if sync {
-                fs::File::open(parent)
-                    .and_then(|dir| dir.sync_all())
-                    .map_err(|error| error.to_string())?;
-            }
-            log.note(format!("dir {}", parent.display()));
-            Ok(())
-        }
-        None => Ok(()),
+/// `fsync(2)` on the file and on the directory.
+pub(crate) struct RealFsync;
+
+impl Fsync for RealFsync {
+    fn file(&self, file: &fs::File, _path: &Path) -> std::io::Result<()> {
+        file.sync_all()
     }
+    fn dir(&self, dir: &Path) -> std::io::Result<()> {
+        fs::File::open(dir)?.sync_all()
+    }
+}
+
+/// How a store makes things durable: the call it makes, if any, and the record it keeps.
+#[derive(Clone)]
+struct Durable {
+    fsync: Option<Arc<dyn Fsync>>,
+    log: SyncLog,
+}
+
+impl std::fmt::Debug for Durable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.fsync.is_some() {
+            "Durable(fsync)"
+        } else {
+            "Durable(recorded)"
+        })
+    }
+}
+
+impl Durable {
+    /// The file is on disk: forced, then noted. Writes the event `kind` names.
+    fn file(&self, kind: &str, file: &fs::File, path: &Path) -> Result<(), String> {
+        if let Some(fsync) = &self.fsync {
+            fsync.file(file, path).map_err(|error| error.to_string())?;
+        }
+        self.log.note(format!("{kind} {}", path.display()));
+        Ok(())
+    }
+
+    /// The directory that holds `path` is on disk.
+    fn parent(&self, path: &Path) -> Result<(), String> {
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        if let Some(fsync) = &self.fsync {
+            fsync.dir(parent).map_err(|error| error.to_string())?;
+        }
+        self.log.note(format!("dir {}", parent.display()));
+        Ok(())
+    }
+
+    fn note(&self, event: String) {
+        self.log.note(event);
+    }
+}
+
+/// Write `content` to `path`, forced to disk before returning.
+fn write_file(path: &Path, content: &str, durable: &Durable) -> Result<(), String> {
+    let mut file = fs::File::create(path).map_err(|error| error.to_string())?;
+    std::io::Write::write_all(&mut file, content.as_bytes()).map_err(|error| error.to_string())?;
+    durable.file("file", &file, path)
 }
 
 /// Create `dir` and every missing ancestor, forcing each new directory's entry to disk in the
 /// directory above it.
-fn make_dirs(dir: &std::path::Path, sync: bool, log: &SyncLog) -> Result<(), String> {
+fn make_dirs(dir: &Path, durable: &Durable) -> Result<(), String> {
     let mut missing = Vec::new();
     let mut at = Some(dir);
     while let Some(path) = at {
@@ -126,8 +194,8 @@ fn make_dirs(dir: &std::path::Path, sync: bool, log: &SyncLog) -> Result<(), Str
     }
     for path in missing.iter().rev() {
         fs::create_dir(path).map_err(|error| error.to_string())?;
-        log.note(format!("mkdir {}", path.display()));
-        sync_parent(path, sync, log)?;
+        durable.note(format!("mkdir {}", path.display()));
+        durable.parent(path)?;
     }
     Ok(())
 }
@@ -136,48 +204,52 @@ fn make_dirs(dir: &std::path::Path, sync: bool, log: &SyncLog) -> Result<(), Str
 #[derive(Clone, Debug)]
 pub(crate) struct FsStore {
     root: PathBuf,
-    /// Force every write and every new name to disk before returning. A node's store always
-    /// does; a test that runs thousands of writes turns the fsync off with
-    /// [`FsStore::without_sync`] and reads [`FsStore::sync_log`] instead.
-    sync: bool,
-    log: SyncLog,
+    durable: Durable,
 }
 
 impl FsStore {
-    /// A store over `root`, which need not exist yet.
+    /// A store over `root`, which need not exist yet. It forces every write to disk.
     pub(crate) fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
-            sync: true,
-            log: SyncLog::default(),
+            durable: Durable {
+                fsync: Some(Arc::new(RealFsync)),
+                log: SyncLog::default(),
+            },
         }
     }
 
-    /// The same store with the fsync calls off: for the fake, whose files never face a power cut.
-    /// The sequence of syncs it would have made is still recorded.
+    /// The same store with the fsync calls off: for the fake, whose files never face a power
+    /// cut. The sequence of forces it would have made is still recorded.
     pub(crate) fn without_sync(mut self) -> Self {
-        self.sync = false;
+        self.durable.fsync = None;
+        self
+    }
+
+    /// The same store making its durability calls through `fsync`.
+    pub(crate) fn with_fsync(mut self, fsync: Arc<dyn Fsync>) -> Self {
+        self.durable.fsync = Some(fsync);
         self
     }
 
     /// The same store recording into `log`, which a test shares across the stores it rebuilds.
     pub(crate) fn with_log(mut self, log: SyncLog) -> Self {
-        self.log = log;
+        self.durable.log = log;
         self
     }
 
     /// What this store did to make its writes durable.
     pub(crate) fn sync_log(&self) -> SyncLog {
-        self.log.clone()
+        self.durable.log.clone()
     }
 
     fn path(&self, rel: &str) -> PathBuf {
         self.root.join(rel)
     }
 
-    fn make_parent(&self, path: &std::path::Path) -> Result<(), String> {
+    fn make_parent(&self, path: &Path) -> Result<(), String> {
         match path.parent() {
-            Some(parent) => make_dirs(parent, self.sync, &self.log),
+            Some(parent) => make_dirs(parent, &self.durable),
             None => Ok(()),
         }
     }
@@ -192,10 +264,10 @@ impl NodeStore for FsStore {
         let path = self.path(rel);
         self.make_parent(&path)?;
         let temp = path.with_extension("tmp");
-        write_file(&temp, content, self.sync, &self.log)?;
+        write_file(&temp, content, &self.durable)?;
         fs::rename(&temp, &path).map_err(|error| error.to_string())?;
-        self.log.note(format!("rename {}", path.display()));
-        sync_parent(&path, self.sync, &self.log)
+        self.durable.note(format!("rename {}", path.display()));
+        self.durable.parent(&path)
     }
 
     fn create_new(&mut self, rel: &str, content: &str) -> Result<bool, String> {
@@ -204,55 +276,62 @@ impl NodeStore for FsStore {
         // Written whole under another name and then linked in, so a reader sees the file
         // complete or not at all, and `link` fails when the name is taken.
         let temp = path.with_extension("tmp");
-        write_file(&temp, content, self.sync, &self.log)?;
+        write_file(&temp, content, &self.durable)?;
         let linked = fs::hard_link(&temp, &path);
         let _ = fs::remove_file(&temp);
         match linked {
             Ok(()) => {
-                self.log.note(format!("link {}", path.display()));
-                sync_parent(&path, self.sync, &self.log)?;
+                self.durable.note(format!("link {}", path.display()));
+                self.durable.parent(&path)?;
                 Ok(true)
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                self.log.note(format!("drop {}", temp.display()));
+                self.durable.note(format!("drop {}", temp.display()));
                 Ok(false)
             }
             Err(error) => Err(error.to_string()),
         }
     }
 
-    fn remove(&mut self, rel: &str) {
+    fn remove(&mut self, rel: &str) -> Result<(), String> {
         let path = self.path(rel);
-        if fs::remove_file(&path).is_ok() {
-            self.log.note(format!("unlink {}", path.display()));
-            // A removal that is not durable brings the file back after a power cut, and a
-            // consumed request would be consumed twice.
-            let _ = sync_parent(&path, self.sync, &self.log);
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                self.durable.note(format!("unlink {}", path.display()));
+                // A removal that is not durable brings the file back after a power cut, and a
+                // consumed request would be consumed twice.
+                self.durable.parent(&path)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.to_string()),
         }
     }
 
-    fn try_lock(&mut self, holder: &str) -> bool {
+    fn try_lock(&mut self, holder: &str) -> Result<bool, String> {
         let path = self.path(LOCK);
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
+        self.make_parent(&path)?;
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
         {
             Ok(mut file) => {
-                let _ = std::io::Write::write_all(&mut file, holder.as_bytes());
-                true
+                std::io::Write::write_all(&mut file, holder.as_bytes())
+                    .map_err(|error| error.to_string())?;
+                self.durable.file("lock", &file, &path)?;
+                self.durable.parent(&path)?;
+                Ok(true)
             }
-            Err(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error.to_string()),
         }
     }
 
-    fn unlock(&mut self, holder: &str) {
+    fn unlock(&mut self, holder: &str) -> Result<(), String> {
         if fs::read_to_string(self.path(LOCK)).is_ok_and(|held| held == holder) {
-            let _ = fs::remove_file(self.path(LOCK));
+            self.remove(LOCK)?;
         }
+        Ok(())
     }
 
     fn release_dead(&mut self) {
@@ -280,6 +359,8 @@ pub(crate) struct FlakyStore<S: NodeStore> {
     pub(crate) inner: S,
     /// How many more writes succeed; `None` is never.
     pub(crate) writes_left: Option<usize>,
+    /// Every removal fails: the disk will not forget a file.
+    pub(crate) remove_fails: bool,
 }
 
 impl<S: NodeStore> NodeStore for FlakyStore<S> {
@@ -298,17 +379,20 @@ impl<S: NodeStore> NodeStore for FlakyStore<S> {
     fn create_new(&mut self, rel: &str, content: &str) -> Result<bool, String> {
         self.inner.create_new(rel, content)
     }
-    fn remove(&mut self, rel: &str) {
-        self.inner.remove(rel);
+    fn remove(&mut self, rel: &str) -> Result<(), String> {
+        if self.remove_fails {
+            return Err("the node disk would not remove the file".to_owned());
+        }
+        self.inner.remove(rel)
     }
     fn list(&self, dir: &str) -> Vec<String> {
         self.inner.list(dir)
     }
-    fn try_lock(&mut self, holder: &str) -> bool {
+    fn try_lock(&mut self, holder: &str) -> Result<bool, String> {
         self.inner.try_lock(holder)
     }
-    fn unlock(&mut self, holder: &str) {
-        self.inner.unlock(holder);
+    fn unlock(&mut self, holder: &str) -> Result<(), String> {
+        self.inner.unlock(holder)
     }
     fn release_dead(&mut self) {
         self.inner.release_dead();
@@ -318,11 +402,39 @@ impl<S: NodeStore> NodeStore for FlakyStore<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("plc-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// A durability layer that counts what it is asked to force and can be made to fail.
+    #[derive(Default)]
+    struct Counting {
+        files: Mutex<Vec<PathBuf>>,
+        dirs: Mutex<Vec<PathBuf>>,
+        fail_dirs: std::sync::atomic::AtomicBool,
+    }
+
+    impl Fsync for Counting {
+        fn file(&self, _file: &fs::File, path: &Path) -> std::io::Result<()> {
+            self.files.lock().unwrap().push(path.to_path_buf());
+            Ok(())
+        }
+        fn dir(&self, dir: &Path) -> std::io::Result<()> {
+            if self.fail_dirs.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("the disk would not sync"));
+            }
+            self.dirs.lock().unwrap().push(dir.to_path_buf());
+            Ok(())
+        }
+    }
 
     #[test]
     fn the_durable_store_writes_whole_files_and_never_shows_a_half_written_one() {
-        let dir = std::env::temp_dir().join(format!("plc-store-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = scratch("store");
         let mut store = FsStore::new(&dir);
         store.write("a/b.json", "one").unwrap();
         store.write("a/b.json", "two").unwrap();
@@ -346,8 +458,7 @@ mod tests {
     }
 
     fn run_the_writes(sync: bool, name: &str) -> SyncLog {
-        let dir = std::env::temp_dir().join(format!("plc-sync-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = scratch(name);
         let mut store = FsStore::new(&dir);
         if !sync {
             store = store.without_sync();
@@ -361,7 +472,13 @@ mod tests {
         log.note("--".to_owned());
         assert_eq!(store.create_new("inbox/1.json", "y"), Ok(false));
         log.note("--".to_owned());
-        store.remove("inbox/1.json");
+        store.remove("inbox/1.json").unwrap();
+        log.note("--".to_owned());
+        assert_eq!(store.try_lock("holder"), Ok(true));
+        log.note("--".to_owned());
+        assert_eq!(store.try_lock("another"), Ok(false));
+        log.note("--".to_owned());
+        store.unlock("holder").unwrap();
         let _ = fs::remove_dir_all(&dir);
         log
     }
@@ -370,11 +487,18 @@ mod tests {
     fn a_write_forces_the_file_then_the_name_then_the_directory_and_a_removal_the_directory() {
         for (name, sync) in [("real", true), ("recorded", false)] {
             let log = run_the_writes(sync, name);
-            let groups: Vec<String> = kinds(&log)
-                .join(" ")
-                .split(" -- ")
-                .map(str::to_owned)
-                .collect();
+            let mut groups: Vec<String> = vec![String::new()];
+            for kind in kinds(&log) {
+                if kind == "--" {
+                    groups.push(String::new());
+                } else {
+                    let last = groups.last_mut().unwrap();
+                    if !last.is_empty() {
+                        last.push(' ');
+                    }
+                    last.push_str(&kind);
+                }
+            }
             // A fresh path makes its directories first, each forced in the one above.
             assert_eq!(
                 groups[0], "mkdir dir mkdir dir file rename dir",
@@ -390,8 +514,55 @@ mod tests {
                 "{name}: a refused create-only write leaves no name"
             );
             assert_eq!(groups[4], "unlink dir", "{name}: a removal");
+            assert_eq!(
+                groups[5], "mkdir dir lock dir",
+                "{name}: the lock file and its new directory"
+            );
+            assert_eq!(groups[6], "", "{name}: a lock that is taken forces nothing");
+            assert_eq!(groups[7], "unlink dir", "{name}: releasing the lock");
             assert_eq!(log.first_break(), None, "{name}");
         }
+    }
+
+    #[test]
+    fn every_write_asks_the_fsync_for_the_right_file_and_directory_and_honours_a_failure() {
+        let dir = scratch("counting");
+        let counting = Arc::new(Counting::default());
+        let mut store = FsStore::new(&dir).with_fsync(counting.clone());
+        store.write("a/b.json", "one").unwrap();
+        // The temporary file is forced, and then the directory that holds the name it became.
+        assert_eq!(*counting.files.lock().unwrap(), vec![dir.join("a/b.tmp")]);
+        assert_eq!(counting.dirs.lock().unwrap().last(), Some(&dir.join("a")));
+        assert!(
+            counting.dirs.lock().unwrap().contains(&dir),
+            "a new directory is forced in its parent"
+        );
+        store.remove("a/b.json").unwrap();
+        assert_eq!(counting.dirs.lock().unwrap().last(), Some(&dir.join("a")));
+        assert_eq!(store.try_lock("h"), Ok(true));
+        assert_eq!(
+            counting.files.lock().unwrap().last(),
+            Some(&dir.join(LOCK)),
+            "the lock file itself is forced"
+        );
+        store.unlock("h").unwrap();
+        // A disk that will not sync is an error from every operation, never a silent success.
+        counting
+            .fail_dirs
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(store.write("a/c.json", "x").is_err());
+        assert!(store.create_new("a/d.json", "x").is_err());
+        store.write("a/e.json", "x").unwrap_err();
+        counting
+            .fail_dirs
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        store.write("a/e.json", "x").unwrap();
+        counting
+            .fail_dirs
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(store.remove("a/e.json").is_err());
+        assert!(store.try_lock("h").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -409,5 +580,22 @@ mod tests {
             removal.first_break().is_some(),
             "a removal without its directory sync"
         );
+        // The paths have to match: forcing another directory does not make this one durable,
+        // and a name that is not the temporary file's twin was not the file that was forced.
+        let wrong_dir = SyncLog::default();
+        wrong_dir.note("file /x/a.tmp".to_owned());
+        wrong_dir.note("rename /x/a".to_owned());
+        wrong_dir.note("dir /elsewhere".to_owned());
+        assert!(wrong_dir.first_break().is_some());
+        let wrong_name = SyncLog::default();
+        wrong_name.note("file /x/a.tmp".to_owned());
+        wrong_name.note("rename /x/other".to_owned());
+        wrong_name.note("dir /x".to_owned());
+        assert!(wrong_name.first_break().is_some());
+        let whole = SyncLog::default();
+        whole.note("file /x/a.tmp".to_owned());
+        whole.note("rename /x/a".to_owned());
+        whole.note("dir /x".to_owned());
+        assert_eq!(whole.first_break(), None);
     }
 }

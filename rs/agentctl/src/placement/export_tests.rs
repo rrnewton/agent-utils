@@ -440,8 +440,9 @@ fn a_hung_call_is_abandoned_at_the_client_timeout_in_doubt_and_the_lock_released
         ExportState::None,
         "an answer that came back late is not an answer"
     );
-    assert!(
+    assert_eq!(
         lab.p.backend.store().try_lock("a-later-holder"),
+        Ok(true),
         "the lock was released"
     );
 }

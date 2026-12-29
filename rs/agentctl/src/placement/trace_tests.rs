@@ -500,8 +500,9 @@ fn a_hung_requiesce_capture_or_call_is_abandoned_at_its_limit_the_child_is_kille
         1,
         "abandoned at its limit, the child killed"
     );
-    assert!(
+    assert_eq!(
         lab.p.backend.store().try_lock("a-later-holder"),
+        Ok(true),
         "the lock was released"
     );
 
@@ -532,8 +533,9 @@ fn a_hung_requiesce_capture_or_call_is_abandoned_at_its_limit_the_child_is_kille
         1,
         "the child was killed when the client gave up"
     );
-    assert!(
+    assert_eq!(
         lab.p.backend.store().try_lock("a-later-holder"),
+        Ok(true),
         "the lock was released"
     );
 }
@@ -2749,4 +2751,258 @@ fn the_section13_table_names_every_design_name_and_cites_only_real_tests() {
         extra.is_empty(),
         "table rows the design does not list: {extra:?}"
     );
+}
+
+// ---------- the edges: absent evidence, failed writes ending the tick, a lease that will not read ----------
+
+#[test]
+fn a_missing_checkout_never_launders_a_planted_rescue() {
+    use super::super::host::NodeHost;
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    lab.lane_works();
+    // The checkout is gone, so nothing can be proven empty or built, and a file the lane planted
+    // where the rescue bundle goes is not one the reaper made.
+    lab.host().remove_tree(CHECKOUT).expect("the checkout goes");
+    lab.host().write_file("/work/outputs/rescue.bundle", 64);
+    to_teardown(&mut lab);
+    lab.advance(lab.policy().poll_interval);
+    let export = lab.node().sections.export;
+    assert_ne!(export.state, ExportState::Exported);
+    assert!(
+        export.remaining.iter().any(|r| r.name == "rescue-missing"),
+        "the door found neither a bundle nor a proof: {:?}",
+        export.remaining
+    );
+    assert!(
+        !lab.host().disk("/work/outputs/rescue.bundle").exists(),
+        "the planted file was cleared"
+    );
+    assert_ne!(
+        lab.node().sections.teardown_disk,
+        DiskState::DeletedVerified
+    );
+    assert!(lab.lane_bytes() > 0, "nothing was deleted");
+}
+
+#[test]
+fn a_manifest_that_does_not_list_the_declared_lane_roots_is_never_acted_on() {
+    use super::super::nodefiles::{Manifest, MANIFEST};
+    let cases: Vec<(&str, Box<dyn Fn(&mut Manifest)>)> = vec![
+        ("an empty manifest", Box::new(|m| m.entries.clear())),
+        ("a root left out", Box::new(|m| drop(m.entries.pop()))),
+        (
+            "a root that is not the lane's",
+            Box::new(|m| m.entries[0].path = "/somewhere/else".to_owned()),
+        ),
+        (
+            "an adopted flag changed",
+            Box::new(|m| m.entries[0].adopted = !m.entries[0].adopted),
+        ),
+    ];
+    for (name, change) in cases {
+        let mut lab = Lab::new();
+        lab.p.backend.caps.contract_boundary = Boundary::AccidentOnly;
+        let _ = lab.est();
+        lab.lane_works();
+        let mut manifest: Manifest = load(&lab.p.backend.store(), MANIFEST).expect("manifest");
+        change(&mut manifest);
+        lab.p
+            .backend
+            .lane_writes_contract_file(MANIFEST, &serde_json::to_string_pretty(&manifest).unwrap())
+            .unwrap();
+        to_teardown(&mut lab);
+        lab.advance(6 * lab.policy().poll_interval);
+        assert_eq!(
+            lab.node().last_outcome.as_deref(),
+            Some("manifest_inconsistent"),
+            "{name}"
+        );
+        for acted in [Action::Quiesced, Action::Deleted, Action::Verified] {
+            assert_eq!(lab.count(&acted), 0, "{name}: {acted:?}");
+        }
+        assert!(lab.lane_bytes() > 0, "{name}: nothing was deleted");
+        assert_ne!(
+            lab.node().sections.teardown_disk,
+            DiskState::DeletedVerified,
+            "{name}: a vacuous verify"
+        );
+        assert!(
+            lab.p.census_pass(INC).unwrap().tamper,
+            "{name}: the anchor shows it"
+        );
+    }
+}
+
+#[test]
+fn a_rejection_that_cannot_be_written_ends_the_tick_before_anything_is_deleted() {
+    let mut lab = Lab::new();
+    lab.p.backend.crash_at("start_reaper", Point::After);
+    assert_eq!(
+        refusal_of(lab.establish()),
+        (Step::StartReaper, Reason::Crashed)
+    );
+    let policy = lab.policy();
+    lab.advance(policy.sweep_after + 3 * policy.poll_interval);
+    assert!(lab.p.census_pass(INC).unwrap().swept);
+    // A verb that finished after the sweep leaves bytes; a late `refuse` will be rejected as
+    // swept, and the rejection cannot be written.
+    lab.host().write_file("/work/outputs/late.txt", 64);
+    let node = lab.node_handle();
+    lab.p
+        .backend
+        .request(&node, &InboxRequest::Refuse)
+        .expect("queued");
+    lab.p.backend.faults.store_writes_before_failure = Some(0);
+    let report = lab.p.backend.tick_now();
+    assert_eq!(report.blocked, Some(Blocked::RowWriteFailed));
+    assert!(
+        lab.host().disk("/work/outputs/late.txt").exists(),
+        "the tick ended before it converged the lane to zero"
+    );
+    assert_eq!(
+        inbox_names(&lab),
+        vec!["00000001-refuse.json".to_owned()],
+        "the request stays"
+    );
+    // A healthy fire writes the rejection, consumes the request and converges.
+    lab.p.backend.tick_now();
+    assert!(!lab.host().disk("/work/outputs/late.txt").exists());
+    assert!(inbox_names(&lab).is_empty());
+}
+
+#[test]
+fn a_request_that_cannot_be_removed_ends_the_tick_and_is_applied_again_not_lost() {
+    let mut lab = Lab::new();
+    let est = lab.est();
+    lab.lane_works();
+    lab.p
+        .backend
+        .request(
+            &est.node,
+            &InboxRequest::Renew {
+                new_ours: lab.lease().ours - 60,
+            },
+        )
+        .unwrap();
+    lab.p.backend.faults.store_remove_fails = true;
+    let report = lab.p.backend.tick_now();
+    assert_eq!(report.blocked, Some(Blocked::RowWriteFailed));
+    assert_eq!(inbox_names(&lab).len(), 1, "the request is still queued");
+    lab.p.backend.faults.store_remove_fails = false;
+    lab.p.backend.tick_now();
+    assert!(inbox_names(&lab).is_empty());
+    let applied = lab
+        .actions()
+        .iter()
+        .filter(|a| matches!(a, Action::Applied(name) if name.ends_with("-renew.json")))
+        .count();
+    assert_eq!(
+        applied, 2,
+        "applied in the tick that could not remove it, and again"
+    );
+}
+
+#[test]
+fn an_unreadable_request_keeps_its_own_bytes_and_a_vanished_one_is_left_alone() {
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    let mut store = lab.p.backend.store();
+    let garbage = "{ this is not a request";
+    assert_eq!(
+        store.create_new("inbox/00000007-stop.json", garbage),
+        Ok(true)
+    );
+    lab.p.backend.tick_now();
+    assert_eq!(
+        store
+            .read("inbox/rejected/00000007-stop.json.unreadable")
+            .as_deref(),
+        Some(garbage),
+        "the bytes themselves are kept, not an empty file"
+    );
+    assert!(inbox_names(&lab).is_empty());
+}
+
+#[test]
+fn a_failed_tick_asks_to_fire_a_poll_after_it_ended_not_after_it_began() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    lab.p.backend.faults.quiesce_takes = 40;
+    lab.p.backend.faults.capture_takes = 25;
+    to_teardown(&mut lab);
+    move_clocks(&mut lab, 1);
+    let began = lab.p.backend.node_clock.now();
+    // W1 lands (the window opens), the work takes 65 s, and the next write fails.
+    lab.p.backend.faults.store_writes_before_failure = Some(2);
+    let report = lab.p.backend.tick_now();
+    assert_eq!(report.blocked, Some(Blocked::RowWriteFailed));
+    let ended = lab.p.backend.node_clock.now();
+    assert!(ended >= began + 65, "{began} -> {ended}");
+    assert_eq!(report.next_fire, ended + policy.poll_interval);
+}
+
+#[test]
+fn request_numbers_are_never_issued_twice_and_a_counter_that_cannot_be_written_makes_no_request() {
+    use super::super::nodefiles::{push_request, INBOX_SEQ};
+    use super::super::store::FlakyStore;
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    let mut store = lab.p.backend.store();
+    store.write(INBOX_SEQ, "5").unwrap(); // a crash after the counter, before the request
+    push_request(&mut store, &InboxRequest::Begin).unwrap();
+    assert_eq!(inbox_names(&lab), vec!["00000006-begin.json".to_owned()]);
+    assert_eq!(store.read(INBOX_SEQ).as_deref(), Some("6"));
+    let mut flaky = FlakyStore {
+        inner: lab.p.backend.store(),
+        writes_left: Some(0),
+        remove_fails: false,
+    };
+    assert!(push_request(&mut flaky, &InboxRequest::Stop).is_err());
+    assert_eq!(
+        inbox_names(&lab).len(),
+        1,
+        "no request without its number recorded"
+    );
+}
+
+#[test]
+fn a_lease_file_that_is_missing_or_corrupt_is_never_replaced_by_the_row_copy() {
+    for (name, text) in [("corrupt", Some("{ not a lease")), ("missing", None)] {
+        let mut lab = Lab::new();
+        lab.p.backend.caps.contract_boundary = Boundary::AccidentOnly;
+        let _ = lab.est();
+        lab.lane_works();
+        let effective = lab.lease().effective;
+        match text {
+            Some(text) => lab
+                .p
+                .backend
+                .lane_writes_contract_file(LEASE, text)
+                .unwrap(),
+            None => {
+                let mut store = lab.p.backend.store();
+                store.remove(LEASE).unwrap();
+            }
+        }
+        let now = lab.p.backend.node_clock.now();
+        lab.advance(effective - now - 1);
+        lab.advance(6 * lab.policy().poll_interval);
+        assert_eq!(
+            lab.node().last_outcome.as_deref(),
+            Some("lease_unreadable"),
+            "{name}"
+        );
+        assert_eq!(
+            lab.p.backend.store().read(LEASE).as_deref(),
+            text,
+            "{name}: the evidence is left as it was"
+        );
+        for acted in [Action::Warned, Action::Quiesced, Action::Deleted] {
+            assert_eq!(lab.count(&acted), 0, "{name}: {acted:?}");
+        }
+        assert!(lab.lane_bytes() > 0, "{name}");
+    }
 }

@@ -116,6 +116,8 @@ pub(crate) struct Faults {
     pub(crate) store_init_refused: bool,
     /// The next tick's store accepts this many writes, then fails; one tick only.
     pub(crate) store_writes_before_failure: Option<usize>,
+    /// Every removal of a node file fails.
+    pub(crate) store_remove_fails: bool,
 }
 
 impl Faults {
@@ -168,6 +170,7 @@ impl Faults {
             store_drops_output: false,
             store_init_refused: false,
             store_writes_before_failure: None,
+            store_remove_fails: false,
         }
     }
 }
@@ -380,14 +383,18 @@ impl FakeBackend {
 
     fn take_lock(&self, step: Step) -> Result<FsStore, Refusal> {
         let mut store = self.store();
-        if store.try_lock(VERB_HOLDER) {
-            Ok(store)
-        } else {
-            Err(Refusal::new(
+        match store.try_lock(VERB_HOLDER) {
+            Ok(true) => Ok(store),
+            Ok(false) => Err(Refusal::new(
                 step,
                 Reason::NodeWriteFailed,
                 "the incarnation lock is busy",
-            ))
+            )),
+            Err(error) => Err(Refusal::new(
+                step,
+                Reason::NodeWriteFailed,
+                format!("the incarnation lock could not be taken: {error}"),
+            )),
         }
     }
 
@@ -395,7 +402,7 @@ impl FakeBackend {
         if matches!(out, Err(refusal) if refusal.reason == Reason::Crashed) {
             store.release_dead(); // the kernel releases an flock when its holder dies
         } else {
-            store.unlock(VERB_HOLDER);
+            let _ = store.unlock(VERB_HOLDER);
         }
     }
 
@@ -442,6 +449,7 @@ impl FakeBackend {
         let mut store = FlakyStore {
             inner: self.store(),
             writes_left: self.faults.store_writes_before_failure.take(),
+            remove_fails: self.faults.store_remove_fails,
         };
         let mut host = TimedHost {
             wall: self.node_clock.clone(),

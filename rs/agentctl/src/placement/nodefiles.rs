@@ -313,7 +313,7 @@ pub(crate) fn push_request(
         .read(INBOX_SEQ)
         .and_then(|text| text.trim().parse::<u64>().ok())
         .unwrap_or(0);
-    let mut next = highest(INBOX).max(highest(REJECTED)).max(issued) + 1;
+    let next = highest(INBOX).max(highest(REJECTED)).max(issued) + 1;
     let kind = match request {
         InboxRequest::Stop => "stop",
         InboxRequest::Renew { .. } => "renew",
@@ -322,9 +322,13 @@ pub(crate) fn push_request(
         InboxRequest::Revise { .. } => "revise",
     };
     let text = serde_json::to_string_pretty(request).expect("a node file serializes");
+    // The counter is written before the request exists, so a crash between the two leaves a gap
+    // in the numbers and never a number that is issued twice; a counter that cannot be written
+    // means the request is not made.
+    let mut next = next;
     loop {
+        store.write(INBOX_SEQ, &next.to_string())?;
         if store.create_new(&format!("{INBOX}/{next:08}-{kind}.json"), &text)? {
-            let _ = store.write(INBOX_SEQ, &next.to_string());
             return Ok(());
         }
         next += 1;

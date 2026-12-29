@@ -1804,7 +1804,7 @@ fn ticks_are_single_flight_and_a_crashed_holder_does_not_wedge_the_next() {
     let mut lab = Lab::new();
     let _ = lab.est();
     let mut other = lab.p.backend.store();
-    assert!(other.try_lock("a-slow-tick"));
+    assert_eq!(other.try_lock("a-slow-tick"), Ok(true));
     let busy = lab.p.backend.tick_now();
     assert_eq!(busy.actions, vec![Action::LockBusy]);
     assert!(busy.next_fire > lab.p.backend.node_clock.now());
@@ -1818,7 +1818,7 @@ fn node_verbs_hold_the_incarnation_lock_for_their_whole_run() {
     let mut lab = Lab::new();
     let node = lab.node_handle();
     let mut other = lab.p.backend.store();
-    assert!(other.try_lock("a-tick"));
+    assert_eq!(other.try_lock("a-tick"), Ok(true));
     let declaration = super::nodefiles::Declaration {
         incarnation: INC.to_owned(),
         owner: owner(),

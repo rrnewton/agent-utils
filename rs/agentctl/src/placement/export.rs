@@ -974,7 +974,21 @@ pub(crate) fn run_window(
                 }
             }
         }
-        None => {}
+        None => {
+            // The checkout cannot be read (it is gone, or not a repository): there is nothing
+            // to prove empty and nothing honest to bundle. Whatever stands at the rescue path
+            // is not ours, so it is cleared, and the door says `rescue-missing`; the lane stays.
+            row.staged_rescue = None;
+            if ctx.host.remove_file(&bundle_abs).is_err() {
+                return close_not_called(
+                    ctx,
+                    row,
+                    n,
+                    AttemptReason::named("rescue-clear-failed"),
+                    report,
+                );
+            }
+        }
     }
     let read_left =
         policy.quiesce + policy.export - policy.min_export_window - (ctx.mono.now() - mono_open);

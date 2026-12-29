@@ -136,6 +136,8 @@ pub(crate) enum Blocked {
     Unverified(Vec<String>),
     /// A durable write failed: the tick ended there.
     RowWriteFailed,
+    /// The incarnation lock could not be taken or released: an I/O error, not a busy lock.
+    LockFailed(String),
 }
 
 /// The result of one tick.
@@ -200,17 +202,72 @@ pub(crate) const TICK_HOLDER: &str = "reaper-tick";
 /// Run one fire of the reaper. A tick is single-flight: it holds the incarnation lock for its
 /// whole run, and a fire that finds the lock held does nothing but ask to fire again.
 pub(crate) fn tick(env: &mut TickEnv<'_>) -> TickReport {
-    if !env.store.try_lock(TICK_HOLDER) {
-        return TickReport {
-            next_fire: env.now + env.timer_period,
-            idle_until: env.now,
-            actions: vec![Action::LockBusy],
-            blocked: None,
-        };
+    match env.store.try_lock(TICK_HOLDER) {
+        Ok(true) => {}
+        Ok(false) => {
+            return TickReport {
+                next_fire: env.now + env.timer_period,
+                idle_until: env.now,
+                actions: vec![Action::LockBusy],
+                blocked: None,
+            };
+        }
+        Err(error) => {
+            // Not a busy lock: the lock could not be tried at all, and nothing ran.
+            return TickReport {
+                next_fire: env.now + env.timer_period,
+                idle_until: env.now + env.timer_period,
+                actions: Vec::new(),
+                blocked: Some(Blocked::LockFailed(error)),
+            };
+        }
     }
-    let report = tick_locked(env);
-    env.store.unlock(TICK_HOLDER);
+    let mut report = tick_locked(env);
+    if let Err(error) = env.store.unlock(TICK_HOLDER) {
+        report.blocked.get_or_insert(Blocked::LockFailed(error));
+    }
     report
+}
+
+/// A contract the reaper will not act on, recorded in the row: what the files hash to now, and
+/// why. Nothing else is written and nothing is done.
+fn refuse_contract(
+    store: &mut dyn NodeStore,
+    mut row: NodeRow,
+    outcome: &str,
+    now: Secs,
+    period: Secs,
+) -> TickReport {
+    row.contract_digest = digest(&[store.read(DECLARATION), store.read(MANIFEST)]);
+    row.last_outcome = Some(outcome.to_owned());
+    row.sections.observation.node_revision += 1;
+    row.sections.observation.node_reported_at = now;
+    let _ = save(store, ROW, &row);
+    TickReport {
+        next_fire: now + period,
+        idle_until: now + period,
+        ..TickReport::default()
+    }
+}
+
+/// Whether the manifest lists exactly the lane roots the declaration allocates, adopted flag
+/// included. A manifest that lists fewer proves deletion of less than the lane holds, and an
+/// empty one proves it of nothing.
+fn manifest_matches(declaration: &Declaration, manifest: &Manifest) -> bool {
+    let mut declared: Vec<(&str, bool)> = declaration
+        .allocations
+        .iter()
+        .filter(|allocation| allocation.category != Category::Contract)
+        .map(|allocation| (allocation.path.as_deref().unwrap_or(""), allocation.adopted))
+        .collect();
+    let mut listed: Vec<(&str, bool)> = manifest
+        .entries
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry.adopted))
+        .collect();
+    declared.sort_unstable();
+    listed.sort_unstable();
+    !declared.is_empty() && declared.iter().all(|(path, _)| !path.is_empty()) && declared == listed
 }
 
 fn tick_locked(env: &mut TickEnv<'_>) -> TickReport {
@@ -234,6 +291,10 @@ fn tick_locked(env: &mut TickEnv<'_>) -> TickReport {
         report.idle_until = report.next_fire;
         return report;
     };
+    if !manifest_matches(&declaration, &manifest) {
+        let period = declaration.policy.poll_interval.max(1);
+        return refuse_contract(env.store, row, "manifest_inconsistent", now, period);
+    }
     let mut ctx = env.with_policy(&declaration.policy);
     run_tick(&mut ctx, row, &declaration, &manifest)
 }
@@ -271,10 +332,17 @@ fn run_tick(
         report.idle_until = report.next_fire;
         return report;
     }
-    let Some(mut lease) = load::<Lease>(ctx.store, LEASE).or_else(|| row.sections.lease.clone())
-    else {
-        report.next_fire = now + policy.poll_interval;
-        return report;
+    // The lease is read from its own file and from nowhere else: a missing or corrupt one is
+    // never replaced by the copy in the row, which step (6) would then write back over the
+    // evidence. The reaper does nothing until a lease it can read is there.
+    let Some(mut lease) = load::<Lease>(ctx.store, LEASE) else {
+        return refuse_contract(
+            ctx.store,
+            row,
+            "lease_unreadable",
+            now,
+            policy.poll_interval.max(1),
+        );
     };
     // A lease that times another incarnation (left in the directory, or planted) never starts a
     // teardown of this one.
@@ -306,7 +374,11 @@ fn run_tick(
     if export::w0(ctx, &mut row, &mut report).is_err() {
         return write_failed(ctx, report);
     }
-    let consumed = apply_inbox(ctx, &mut row, &mut lease, &mut report);
+    // Any failed durable write ends the tick, a rejection that cannot be written and a request
+    // that cannot be removed included: nothing later runs, deletion least of all.
+    let Ok(consumed) = apply_inbox(ctx, &mut row, &mut lease, &mut report) else {
+        return write_failed(ctx, report);
+    };
     if !consumed.is_empty() {
         // What the requests did is durable before the requests go: a write that fails here
         // leaves every one of them in the inbox for the next fire.
@@ -314,7 +386,9 @@ fn run_tick(
             return write_failed(ctx, report);
         }
         for path in consumed {
-            ctx.store.remove(&path);
+            if ctx.store.remove(&path).is_err() {
+                return write_failed(ctx, report);
+            }
         }
     }
     read_allocations(ctx, &mut row);
@@ -358,9 +432,10 @@ fn run_tick(
 /// memory is persisted. The lock is released by the caller.
 fn write_failed(ctx: &mut TickCtx<'_>, mut report: TickReport) -> TickReport {
     report.blocked = Some(Blocked::RowWriteFailed);
-    // Fire again after one poll: a tick that could not write must not leave the scheduler
-    // with a default of zero.
-    report.next_fire = ctx.now + ctx.policy.poll_interval;
+    // Fire again one poll after the tick ended, not after it began: a tick that spent time before
+    // it failed must not ask to be woken in the past, and one that could not write must not leave
+    // the scheduler with a default of zero.
+    report.next_fire = ctx.clock.now().max(ctx.now) + ctx.policy.poll_interval;
     report.idle_until = report.next_fire;
     report
 }
@@ -370,7 +445,7 @@ fn apply_inbox(
     row: &mut NodeRow,
     lease: &mut Lease,
     report: &mut TickReport,
-) -> Vec<String> {
+) -> Result<Vec<String>, WriteFailed> {
     let mut consumed: Vec<String> = Vec::new();
     let mut names = ctx.store.list(INBOX);
     // Requests apply in the order of the sequence their file name carries, not directory order.
@@ -385,18 +460,19 @@ fn apply_inbox(
     for name in names {
         let path = format!("{INBOX}/{name}");
         let Some(request) = load::<InboxRequest>(ctx.store, &path) else {
-            // Never silently dropped: what could not be read is kept beside the rejections.
-            let raw = ctx.store.read(&path).unwrap_or_default();
-            if ctx
-                .store
+            // Never silently dropped: what could not be read is kept beside the rejections, with
+            // its own bytes. A file that vanished between the listing and the read has none to
+            // keep and is left for the next fire; a copy that cannot be written ends the tick.
+            let Some(raw) = ctx.store.read(&path) else {
+                continue;
+            };
+            ctx.store
                 .write(&format!("{REJECTED}/{name}.unreadable"), &raw)
-                .is_ok()
-            {
-                report
-                    .actions
-                    .push(Action::Rejected(name.clone(), "unreadable".to_owned()));
-                consumed.push(path);
-            }
+                .map_err(|_| WriteFailed)?;
+            report
+                .actions
+                .push(Action::Rejected(name.clone(), "unreadable".to_owned()));
+            consumed.push(path);
             continue;
         };
         let now = ctx.now;
@@ -461,13 +537,15 @@ fn apply_inbox(
             }
             Err(reason) => {
                 if !reject(ctx.store, &name, request, &reason, report) {
-                    continue; // the rejection is not durable: keep the request for the next fire
+                    // The rejection is not durable: the request stays for the next fire, and
+                    // so does every later one, which must not be applied around it.
+                    return Err(WriteFailed);
                 }
             }
         }
         consumed.push(path);
     }
-    consumed
+    Ok(consumed)
 }
 
 fn read_allocations(ctx: &mut TickCtx<'_>, row: &mut NodeRow) {
