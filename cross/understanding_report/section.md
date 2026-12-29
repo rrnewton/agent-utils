@@ -8,18 +8,18 @@ Daily Discuss over 7 ET days, 2026-12-23 to 2026-12-29, by period end. Torn reco
 - 2026-12-24 — 1 runs
   - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v7 · model-a · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
 - 2026-12-25 — 1 runs
-  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v8 · model-a · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
+  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v9 · model-a · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
 - 2026-12-26 — 2 runs
-  - Summarised, whole period shown, unknown list capped (summary) [shown-glossary-terms-plus-reported-unknowns/v8 · model-a · prompt 111]: 1 runs, 4 shown messages, no language rate
-  - Summarised, truncated, unknowns reported (merge) [shown-glossary-terms-plus-reported-unknowns/v8 · model-a · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
+  - Summarised, whole period shown, unknown list capped (summary) [shown-glossary-terms-plus-reported-unknowns/v9 · model-a · prompt 111]: 1 runs, 4 shown messages, no language rate
+  - Summarised, truncated, unknowns reported (merge) [shown-glossary-terms-plus-reported-unknowns/v9 · model-a · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
 - 2026-12-27 — 2 runs
-  - Quiet, unproven [shown-glossary-terms-plus-reported-unknowns/v8 · no model ran · prompt 0]: 1 runs, 0 shown messages, no language rate
-  - Summarised, whole period shown, no unknown heading (summary) [shown-glossary-terms-plus-reported-unknowns/v8 · model-a · prompt 111]: 1 runs, 4 shown messages, no language rate
+  - Quiet, unproven [shown-glossary-terms-plus-reported-unknowns/v9 · no model ran · prompt 0]: 1 runs, 0 shown messages, no language rate
+  - Summarised, whole period shown, no unknown heading (summary) [shown-glossary-terms-plus-reported-unknowns/v9 · model-a · prompt 111]: 1 runs, 4 shown messages, no language rate
 - 2026-12-28 — 1 runs
-  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v8 · model-b · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
+  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v9 · model-b · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
 - 2026-12-29 — 2 runs
-  - Empty, nothing substantive held [shown-glossary-terms-plus-reported-unknowns/v8 · no model ran · prompt 0]: 1 runs, 0 shown messages, no language rate
-  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v8 · model-b · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
+  - Empty, nothing substantive held [shown-glossary-terms-plus-reported-unknowns/v9 · no model ran · prompt 0]: 1 runs, 0 shown messages, no language rate
+  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v9 · model-b · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
 
 ### 7 days, series kept apart
 
@@ -40,7 +40,7 @@ Extractor `shown-glossary-terms-plus-reported-unknowns/v7`, record shape 5, prom
 
 > **Series break.** The extractor, model, prompt or caps differ from the summarised series above, so these rates aren't pooled with it and no headline spans the break.
 
-Extractor `shown-glossary-terms-plus-reported-unknowns/v8`, record shape 6, prompt fingerprint 111, reference extractor `shown-reference-shapes/v1`, learning cap 8, fetch bound 400. Period ends 2026-12-25 to 2026-12-27 ET.
+Extractor `shown-glossary-terms-plus-reported-unknowns/v9`, record shape 6, prompt fingerprint 111, reference extractor `shown-reference-shapes/v2`, learning cap 8, fetch bound 400. Period ends 2026-12-25 to 2026-12-27 ET.
 
 **Summarised, whole period shown, unknowns reported (summary)** — 1 runs in 1 channels, period ends 2026-12-25 to 2026-12-25 ET.
 - Denominators: 5 period messages held (40 words), 4 shown (3 unread, 1 settled, 0 owner, 0 bodies cut) carrying 31 shown words; 0 noise and 0 system messages hidden, 5 candidates in 7 occurrences, 3 of them defined and seen.
@@ -49,7 +49,7 @@ Extractor `shown-glossary-terms-plus-reported-unknowns/v8`, record shape 6, prom
 - Counter-measures: cited shown unread 1/3 (33.3%); citations 2/4 (50.0%) standing; 4 summary terms in 11 summary words, sourced 3/4 (75.0%); reviewed share 1/1 (100.0%) of grounded (0 learned), 0 newly learned and 0 learned from pending replies.
 - Draft check: 0 terms, 0 repaired in 0 runs, 0 unglossed, 0 dangling, 0 unattempted, 0 ineligible, 0 parser-cut, 0 logical repair calls.
 - Reference shapes in the shown bodies: 1 labels (1 occurrences), 1 linked (1), 1 bare (1), 1 deictic phrases (1). Shapes, never meanings.
-- Not measured: ambiguous_scope, configured_reference_ids, definitions_the_glossary_does_not_hold, deictic_antecedent_resolution, direct_reference_targets, label_shape_meanings, model_proposed_dependencies, one_click_discuss_panel, ordinary_pronouns_and_demonstratives, redefined_or_ambiguous, reference_shape_live_precision, thread_replies_cache_never_held, unregistered_pidgin_beyond_label_shapes, unregistered_pidgin_inside_definitions.
+- Not measured: ambiguous_scope, configured_reference_ids, definitions_the_glossary_does_not_hold, deictic_antecedent_resolution, direct_reference_paths_hashes_and_mentions, direct_reference_targets, emoji_and_noun_form_short_references, label_shape_meanings, model_proposed_dependencies, one_click_discuss_panel, ordinary_pronouns_and_demonstratives, redefined_or_ambiguous, reference_shape_live_precision, thread_replies_cache_never_held, unregistered_pidgin_beyond_label_shapes, unregistered_pidgin_inside_definitions.
 
 **Summarised, whole period shown, unknown list capped (summary)** — 1 runs in 1 channels, period ends 2026-12-26 to 2026-12-26 ET.
 - Denominators: 5 period messages held (40 words), 4 shown (3 unread, 1 settled, 0 owner, 0 bodies cut) carrying 31 shown words; 0 noise and 0 system messages hidden, 5 candidates in 7 occurrences, 3 of them defined and seen.
@@ -57,7 +57,7 @@ Extractor `shown-glossary-terms-plus-reported-unknowns/v8`, record shape 6, prom
 - Counter-measures: cited shown unread 1/3 (33.3%); citations 2/4 (50.0%) standing; 4 summary terms in 11 summary words, sourced 3/4 (75.0%); reviewed share 1/1 (no rate) of grounded (0 learned), 0 newly learned and 0 learned from pending replies.
 - Draft check: 0 terms, 0 repaired in 0 runs, 0 unglossed, 0 dangling, 0 unattempted, 0 ineligible, 0 parser-cut, 0 logical repair calls.
 - Reference shapes in the shown bodies: 1 labels (1 occurrences), 1 linked (1), 1 bare (1), 1 deictic phrases (1). Shapes, never meanings.
-- Not measured: ambiguous_scope, configured_reference_ids, definitions_the_glossary_does_not_hold, deictic_antecedent_resolution, direct_reference_targets, label_shape_meanings, model_proposed_dependencies, one_click_discuss_panel, ordinary_pronouns_and_demonstratives, redefined_or_ambiguous, reference_shape_live_precision, thread_replies_cache_never_held, unregistered_pidgin_beyond_label_shapes, unregistered_pidgin_inside_definitions.
+- Not measured: ambiguous_scope, configured_reference_ids, definitions_the_glossary_does_not_hold, deictic_antecedent_resolution, direct_reference_paths_hashes_and_mentions, direct_reference_targets, emoji_and_noun_form_short_references, label_shape_meanings, labels_in_the_cut_or_missing_unknown_list, model_proposed_dependencies, one_click_discuss_panel, ordinary_pronouns_and_demonstratives, redefined_or_ambiguous, reference_shape_live_precision, thread_replies_cache_never_held, unregistered_pidgin_beyond_label_shapes, unregistered_pidgin_inside_definitions.
 
 **Summarised, whole period shown, no unknown heading (summary)** — 1 runs in 1 channels, period ends 2026-12-27 to 2026-12-27 ET.
 - Denominators: 5 period messages held (40 words), 4 shown (3 unread, 1 settled, 0 owner, 0 bodies cut) carrying 31 shown words; 0 noise and 0 system messages hidden, 3 candidates in 5 occurrences, 3 of them defined and seen.
@@ -65,7 +65,7 @@ Extractor `shown-glossary-terms-plus-reported-unknowns/v8`, record shape 6, prom
 - Counter-measures: cited shown unread 1/3 (33.3%); citations 2/4 (50.0%) standing; 3 summary terms in 11 summary words, sourced 3/3 (100.0%); reviewed share 0/0 (no rate) of grounded (0 learned), 0 newly learned and 0 learned from pending replies.
 - Draft check: 0 terms, 0 repaired in 0 runs, 0 unglossed, 0 dangling, 0 unattempted, 0 ineligible, 0 parser-cut, 0 logical repair calls.
 - Reference shapes in the shown bodies: 1 labels (1 occurrences), 1 linked (1), 1 bare (1), 1 deictic phrases (1). Shapes, never meanings.
-- Not measured: ambiguous_scope, configured_reference_ids, definitions_the_glossary_does_not_hold, deictic_antecedent_resolution, direct_reference_targets, label_shape_meanings, model_proposed_dependencies, one_click_discuss_panel, ordinary_pronouns_and_demonstratives, redefined_or_ambiguous, reference_shape_live_precision, thread_replies_cache_never_held, unregistered_pidgin_beyond_label_shapes, unregistered_pidgin_inside_definitions.
+- Not measured: ambiguous_scope, configured_reference_ids, definitions_the_glossary_does_not_hold, deictic_antecedent_resolution, direct_reference_paths_hashes_and_mentions, direct_reference_targets, emoji_and_noun_form_short_references, label_shape_meanings, labels_in_the_cut_or_missing_unknown_list, model_proposed_dependencies, one_click_discuss_panel, ordinary_pronouns_and_demonstratives, redefined_or_ambiguous, reference_shape_live_precision, thread_replies_cache_never_held, unregistered_pidgin_beyond_label_shapes, unregistered_pidgin_inside_definitions.
 
 **Summarised, truncated, unknowns reported (merge)** — 1 runs in 1 channels, period ends 2026-12-26 to 2026-12-26 ET.
 - Denominators: 500 period messages held (9000 words), 4 shown (3 unread, 1 settled, 0 owner, 0 bodies cut) carrying 31 shown words; 0 noise and 0 system messages hidden, 5 candidates in 7 occurrences, 3 of them defined and seen.
@@ -74,27 +74,27 @@ Extractor `shown-glossary-terms-plus-reported-unknowns/v8`, record shape 6, prom
 - Counter-measures: cited shown unread 1/3 (33.3%); citations 2/4 (50.0%) standing; 4 summary terms in 11 summary words, sourced 3/4 (75.0%); reviewed share 1/1 (100.0%) of grounded (0 learned), 0 newly learned and 0 learned from pending replies.
 - Draft check: 0 terms, 0 repaired in 0 runs, 0 unglossed, 0 dangling, 0 unattempted, 0 ineligible, 0 parser-cut, 0 logical repair calls.
 - Reference shapes in the shown bodies: 1 labels (1 occurrences), 1 linked (1), 1 bare (1), 1 deictic phrases (1). Shapes, never meanings.
-- Not measured: ambiguous_scope, configured_reference_ids, definitions_the_glossary_does_not_hold, deictic_antecedent_resolution, direct_reference_targets, label_shape_meanings, model_proposed_dependencies, one_click_discuss_panel, ordinary_pronouns_and_demonstratives, redefined_or_ambiguous, reference_shape_live_precision, thread_replies_cache_never_held, unregistered_pidgin_beyond_label_shapes, unregistered_pidgin_inside_definitions.
+- Not measured: ambiguous_scope, configured_reference_ids, definitions_the_glossary_does_not_hold, deictic_antecedent_resolution, direct_reference_paths_hashes_and_mentions, direct_reference_targets, emoji_and_noun_form_short_references, label_shape_meanings, model_proposed_dependencies, one_click_discuss_panel, ordinary_pronouns_and_demonstratives, redefined_or_ambiguous, reference_shape_live_precision, thread_replies_cache_never_held, unregistered_pidgin_beyond_label_shapes, unregistered_pidgin_inside_definitions.
 
 #### Series 3 — no model ran
 
-Extractor `shown-glossary-terms-plus-reported-unknowns/v8`, record shape 6, prompt fingerprint 0, reference extractor `shown-reference-shapes/v1`, learning cap 8, fetch bound 400. Period ends 2026-12-27 to 2026-12-29 ET.
+Extractor `shown-glossary-terms-plus-reported-unknowns/v9`, record shape 6, prompt fingerprint 0, reference extractor `shown-reference-shapes/v2`, learning cap 8, fetch bound 400. Period ends 2026-12-27 to 2026-12-29 ET.
 
 **Empty, nothing substantive held** — 1 runs in 1 channels, period ends 2026-12-29 to 2026-12-29 ET.
 - Denominators: 0 period messages held (0 words), 0 shown (0 unread, 0 settled, 0 owner, 0 bodies cut) carrying 0 shown words; 0 noise and 0 system messages hidden, 0 candidates in 0 occurrences, 0 of them defined and seen.
 - Language: no rate, because no model answered.
-- Not measured: ambiguous_scope, configured_reference_ids, definitions_the_glossary_does_not_hold, deictic_antecedent_resolution, direct_reference_targets, label_shape_meanings, model_proposed_dependencies, one_click_discuss_panel, ordinary_pronouns_and_demonstratives, redefined_or_ambiguous, reference_shape_live_precision, thread_replies_cache_never_held, unregistered_pidgin_beyond_label_shapes, unregistered_pidgin_inside_definitions.
+- Not measured: ambiguous_scope, configured_reference_ids, definitions_the_glossary_does_not_hold, deictic_antecedent_resolution, direct_reference_paths_hashes_and_mentions, direct_reference_targets, emoji_and_noun_form_short_references, label_shape_meanings, model_proposed_dependencies, one_click_discuss_panel, ordinary_pronouns_and_demonstratives, redefined_or_ambiguous, reference_shape_live_precision, thread_replies_cache_never_held, unregistered_pidgin_beyond_label_shapes, unregistered_pidgin_inside_definitions.
 
 **Quiet, unproven** — 1 runs in 1 channels, period ends 2026-12-27 to 2026-12-27 ET.
 - Denominators: 0 period messages held (0 words), 0 shown (0 unread, 0 settled, 0 owner, 0 bodies cut) carrying 0 shown words; 0 noise and 0 system messages hidden, 0 candidates in 0 occurrences, 0 of them defined and seen.
 - Language: no rate, because no model answered.
-- Not measured: ambiguous_scope, configured_reference_ids, definitions_the_glossary_does_not_hold, deictic_antecedent_resolution, direct_reference_targets, label_shape_meanings, model_proposed_dependencies, one_click_discuss_panel, ordinary_pronouns_and_demonstratives, redefined_or_ambiguous, reference_shape_live_precision, thread_replies_cache_never_held, unregistered_pidgin_beyond_label_shapes, unregistered_pidgin_inside_definitions.
+- Not measured: ambiguous_scope, configured_reference_ids, definitions_the_glossary_does_not_hold, deictic_antecedent_resolution, direct_reference_paths_hashes_and_mentions, direct_reference_targets, emoji_and_noun_form_short_references, label_shape_meanings, model_proposed_dependencies, one_click_discuss_panel, ordinary_pronouns_and_demonstratives, redefined_or_ambiguous, reference_shape_live_precision, thread_replies_cache_never_held, unregistered_pidgin_beyond_label_shapes, unregistered_pidgin_inside_definitions.
 
 #### Series 4 — model-b
 
 > **Series break.** The extractor, model, prompt or caps differ from the summarised series above, so these rates aren't pooled with it and no headline spans the break.
 
-Extractor `shown-glossary-terms-plus-reported-unknowns/v8`, record shape 6, prompt fingerprint 111, reference extractor `shown-reference-shapes/v1`, learning cap 8, fetch bound 400. Period ends 2026-12-28 to 2026-12-29 ET.
+Extractor `shown-glossary-terms-plus-reported-unknowns/v9`, record shape 6, prompt fingerprint 111, reference extractor `shown-reference-shapes/v2`, learning cap 8, fetch bound 400. Period ends 2026-12-28 to 2026-12-29 ET.
 
 **Summarised, whole period shown, unknowns reported (summary)** — 2 runs in 1 channels, period ends 2026-12-28 to 2026-12-29 ET.
 - Denominators: 10 period messages held (80 words), 8 shown (6 unread, 2 settled, 0 owner, 0 bodies cut) carrying 62 shown words; 0 noise and 0 system messages hidden, 10 candidates in 14 occurrences, 6 of them defined and seen.
@@ -103,7 +103,7 @@ Extractor `shown-glossary-terms-plus-reported-unknowns/v8`, record shape 6, prom
 - Counter-measures: cited shown unread 2/6 (33.3%); citations 4/8 (50.0%) standing; 8 summary terms in 22 summary words, sourced 6/8 (75.0%); reviewed share 2/2 (100.0%) of grounded (0 learned), 0 newly learned and 0 learned from pending replies.
 - Draft check: 0 terms, 0 repaired in 0 runs, 0 unglossed, 0 dangling, 0 unattempted, 0 ineligible, 0 parser-cut, 0 logical repair calls.
 - Reference shapes in the shown bodies: 2 labels (2 occurrences), 2 linked (2), 2 bare (2), 2 deictic phrases (2). Shapes, never meanings.
-- Not measured: ambiguous_scope, configured_reference_ids, definitions_the_glossary_does_not_hold, deictic_antecedent_resolution, direct_reference_targets, label_shape_meanings, model_proposed_dependencies, one_click_discuss_panel, ordinary_pronouns_and_demonstratives, redefined_or_ambiguous, reference_shape_live_precision, thread_replies_cache_never_held, unregistered_pidgin_beyond_label_shapes, unregistered_pidgin_inside_definitions.
+- Not measured: ambiguous_scope, configured_reference_ids, definitions_the_glossary_does_not_hold, deictic_antecedent_resolution, direct_reference_paths_hashes_and_mentions, direct_reference_targets, emoji_and_noun_form_short_references, label_shape_meanings, model_proposed_dependencies, one_click_discuss_panel, ordinary_pronouns_and_demonstratives, redefined_or_ambiguous, reference_shape_live_precision, thread_replies_cache_never_held, unregistered_pidgin_beyond_label_shapes, unregistered_pidgin_inside_definitions.
 
 ### Standing work and reader presses
 
@@ -128,4 +128,4 @@ Logged reader presses alone. 1 Daily lookups, 1 probes and 1 lines that don't sa
 - Channel composition isn't part of a series identity. A channel enabled mid-window changes what an aggregate covers, and the channel count is what says so.
 - No target and no alert stand on these numbers yet. A few weeks of quiet and busy days kept apart come first.
 - Term names stay in the authenticated glossary panel and the local text report. Whether they may also appear in a private report is still the owner's decision, so this export doesn't carry them.
-- Candidates are glossary terms in the shown bodies plus what the model reported unknown, so pidgin nobody registered or reported still isn't counted.
+- Candidates are glossary terms in the shown bodies plus what the model reported unknown, so pidgin outside the kept register still isn't a candidate, though its label shapes get counts of their own.

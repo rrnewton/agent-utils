@@ -1288,7 +1288,7 @@
         {
           "candidates": 9,
           "day": "2026-12-29",
-          "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+          "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
           "measurement": "reported",
           "model": "small",
           "outcome": "summarised",

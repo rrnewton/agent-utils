@@ -41,14 +41,25 @@ pub const KEEP_DAYS: i64 = 30;
 /// which counted usage the model dressed up as a hit. `wtf-engine-4`
 /// (`#3463`) ranks this channel's evidence first and lets only it
 /// define a term, so a definition another channel carries reads as
-/// `miss_cross_channel_definition` rather than a hit.
-pub const ENGINE: &str = "wtf-engine-4";
+/// `miss_cross_channel_definition` rather than a hit. `wtf-engine-5`
+/// (the same issue's review fix) searches this channel and the rest
+/// apart, so ranking no longer happens after a merged limit already
+/// cut a local definition, and it gives a seed one bounded second
+/// model attempt over eligible sources alone where the first chose
+/// context beside an eligible gloss. A lookup can therefore find
+/// definitions engine 4 turned away or never saw, and its hit rate
+/// isn't comparable with engine 4's.
+pub const ENGINE: &str = "wtf-engine-5";
 /// Record shape version. Version 2 (`#3457
 /// understanding-metric-report`) says who asked, because Daily files
 /// its unattended lookups in this same log through the same resolver
 /// and a counter-measure built on the old shape would have read the
-/// server's own homework as the reader pressing WTF?.
-pub const RECORD_VERSION: u32 = 2;
+/// server's own homework as the reader pressing WTF?. Version 3
+/// (`#3463`) names the bounded scope retry, because how often the
+/// model disobeys the scope rule is the whole justification for
+/// keeping or dropping that second call later. An older build reads
+/// it fine, since nothing here denies unknown fields.
+pub const RECORD_VERSION: u32 = 3;
 /// The longest selection, context, term or definition kept, in characters.
 pub const MAX_TEXT_CHARS: usize = 500;
 /// The most searches one record lists.
@@ -63,7 +74,9 @@ pub struct LoggedQuery {
     pub q: String,
     /// `head`, `qualifier`, `full`, `window`, `word` or `link`.
     pub kind: String,
-    /// Hits the search returned before filtering.
+    /// Hits the search returned before filtering, summed over the
+    /// two scopes it ran apart (this channel, and the rest). One
+    /// planned query is still one search against the budget.
     pub hits: usize,
     /// New candidates it added after filtering and dedupe.
     #[serde(default)]
@@ -127,7 +140,7 @@ pub struct Timings {
     /// Document search.
     #[serde(default)]
     pub docs: u64,
-    /// The model step.
+    /// The model step, both attempts summed where a scope retry ran.
     #[serde(default)]
     pub model: u64,
     /// The whole lookup.
@@ -225,6 +238,15 @@ pub struct LookupRecord {
     /// Model that answered.
     #[serde(default)]
     pub model: Option<String>,
+    /// Whether the seed spent its one bounded scope retry (`#3463`):
+    /// the first attempt chose a definition from elsewhere while an
+    /// eligible source carried an explicit gloss, so the model was
+    /// asked once more over eligible sources alone. The candidates
+    /// and documents above stay the retrieval set the first attempt
+    /// saw, and `ms.model` sums both calls. Absent where no retry
+    /// ran, which is also how every older line reads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scope_retry: bool,
     /// Error code for an `error` outcome (a short code, never upstream text).
     #[serde(default)]
     pub error: Option<String>,
@@ -640,5 +662,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_records(&dir).len(), 1);
+    }
+
+    #[test]
+    fn a_scope_retry_names_itself_and_older_lines_still_read() {
+        // Shape 3 (`#3463`): the retry flag rides only where a retry
+        // ran, so a version 2 line reads as none and an ordinary
+        // lookup's line doesn't grow a field saying nothing happened.
+        assert_eq!(RECORD_VERSION, 3);
+        assert_eq!(ENGINE, "wtf-engine-5");
+        let plain = serde_json::to_string(&record("alpha", "found")).unwrap();
+        assert!(!plain.contains("scope_retry"), "{plain}");
+        let mut retried = record("alpha", "found");
+        retried.scope_retry = true;
+        let line = serde_json::to_string(&retried).unwrap();
+        assert!(line.contains("\"scope_retry\":true"), "{line}");
+        let back: LookupRecord = serde_json::from_str(&line).unwrap();
+        assert!(back.scope_retry);
+        let older: LookupRecord = serde_json::from_str(
+            "{\"v\":2,\"ts\":\"2026-09-20T10:00:00Z\",\"engine\":\"wtf-engine-4\",\
+             \"channel\":\"c1\",\"selected\":\"alpha\",\"outcome\":\"found\"}",
+        )
+        .unwrap();
+        assert_eq!(older.v, 2);
+        assert!(!older.scope_retry);
     }
 }

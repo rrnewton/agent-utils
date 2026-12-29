@@ -134,7 +134,21 @@ pub const RECORD_VERSION: u32 = 6;
 /// The record shape moved with it ([`RECORD_VERSION`] 6), every new
 /// field optional so an older record keeps saying it didn't measure
 /// them.
-pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v8";
+///
+/// `v9` (`#3463 glossary-reference-classes`) repairs the `v7`
+/// reference shapes and the evidence scope beside them, and both
+/// halves split the series on their own. The shape extractor moves
+/// to `shown-reference-shapes/v2` — a malformed `www.` hangs no
+/// longer, refused addresses don't leak their insides, a cut body
+/// drops the token nobody saw whole, an open capitalised head has to
+/// earn its capital, and the known set reads the register's own
+/// spellings — so its counts simply aren't the `v1` counts. A lookup
+/// also tries once more with only the evidence this channel may use
+/// where the model chose another channel's definition, and message
+/// search runs this channel and the rest apart, which moves learning
+/// outcomes whether or not a candidate moved. No field changes, so
+/// the record shape stays 6.
+pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v9";
 /// The aggregate export's own schema name (`#3457`). A report
 /// generator refuses a schema it doesn't know rather than formatting
 /// counts whose meaning moved under it.
@@ -918,17 +932,19 @@ pub fn record(facts: &RunFacts) -> UnderstandingRecord {
     };
     // Reference shapes read the shown bodies alone (`#3463`), so a
     // missing unknown heading doesn't unmeasure them and a repaired
-    // summary can't change them. Known labels stay with the
-    // candidates, which already carry their status.
+    // summary can't change them. Labels in the kept register stay
+    // with the candidates, which already carry their status, and a
+    // cut body keeps its flag so the extractor can drop the token
+    // nobody saw whole.
     let known: BTreeSet<String> = definitions
         .keys()
         .cloned()
         .chain(unknowns.values().map(|term| normalize(term)))
         .collect();
-    let bodies: Vec<&str> = facts
+    let bodies: Vec<(&str, bool)> = facts
         .shown
         .iter()
-        .map(|entry| entry.body.as_str())
+        .map(|entry| (entry.body.as_str(), entry.cut))
         .collect();
     let references = crate::glossary_references::reference_shapes(&bodies, &known).counts();
     let reported = facts.unknowns_reported;
@@ -987,6 +1003,8 @@ pub fn record(facts: &RunFacts) -> UnderstandingRecord {
             "label_shape_meanings",
             "direct_reference_targets",
             "configured_reference_ids",
+            "direct_reference_paths_hashes_and_mentions",
+            "emoji_and_noun_form_short_references",
             "deictic_antecedent_resolution",
             "ordinary_pronouns_and_demonstratives",
             "model_proposed_dependencies",
@@ -996,6 +1014,13 @@ pub fn record(facts: &RunFacts) -> UnderstandingRecord {
         .iter()
         .copied()
         .chain(summary_past_bound.then_some("summary_terms_past_the_repair_bound"))
+        // The label count checks the unknowns the parser kept, so a
+        // capped or missing list may hold labels the count calls
+        // outside the kept register (`#3463`).
+        .chain(
+            (facts.unknowns_capped || (facts.outcome == "summarised" && !reported))
+                .then_some("labels_in_the_cut_or_missing_unknown_list"),
+        )
         .map(Into::into)
         .collect(),
         candidates,
@@ -1703,7 +1728,7 @@ pub fn export_window(
             "Channel composition isn't part of a series identity. A channel enabled mid-window changes what an aggregate covers, and the channel count is what says so.",
             "No target and no alert stand on these numbers yet. A few weeks of quiet and busy days kept apart come first.",
             "Term names stay in the authenticated glossary panel and the local text report. Whether they may also appear in a private report is still the owner's decision, so this export doesn't carry them.",
-            "Candidates are glossary terms in the shown bodies plus what the model reported unknown, so pidgin nobody registered or reported still isn't counted.",
+            "Candidates are glossary terms in the shown bodies plus what the model reported unknown, so pidgin outside the kept register still isn't a candidate, though its label shapes get counts of their own.",
         ]
         .iter()
         .map(|held| (*held).to_owned())
@@ -2488,7 +2513,7 @@ mod tests {
     }
     #[test]
     fn reference_shapes_are_counted_beside_the_candidates() {
-        // `#3463 glossary-reference-classes`: the shown bodies carry a label nobody registered,
+        // `#3463 glossary-reference-classes`: the shown bodies carry a label outside the kept register,
         // an address, a bare issue and a phrase that points outside
         // itself. The candidates don't move, because a shape isn't a
         // term with a status, and the export carries counts alone.
@@ -2520,6 +2545,8 @@ mod tests {
             "label_shape_meanings",
             "direct_reference_targets",
             "configured_reference_ids",
+            "direct_reference_paths_hashes_and_mentions",
+            "emoji_and_noun_form_short_references",
             "deictic_antecedent_resolution",
             "ordinary_pronouns_and_demonstratives",
             "model_proposed_dependencies",
@@ -2534,7 +2561,7 @@ mod tests {
         }
         let text = run_report(std::slice::from_ref(&r), 7, false, 86_400_000);
         assert!(
-            text.contains("reference shapes [shown-reference-shapes/v1] 1 labels"),
+            text.contains("reference shapes [shown-reference-shapes/v2] 1 labels"),
             "{text}"
         );
         let json = run_report(std::slice::from_ref(&r), 7, true, 86_400_000);
@@ -2552,6 +2579,27 @@ mod tests {
         let r = record(&f);
         assert_eq!(r.references.labels, 0);
         assert_eq!(r.references.bare_references, 1);
+
+        // A capped unknown list may hold labels in its cut tail, and
+        // the record says so rather than calling them unreported.
+        let mut capped = busy();
+        capped.unknowns_capped = true;
+        capped.shown.push(shown("Row 7 needs #3463"));
+        let r = record(&capped);
+        assert!(
+            r.not_measured
+                .iter()
+                .any(|held| held == "labels_in_the_cut_or_missing_unknown_list"),
+            "{:?}",
+            r.not_measured
+        );
+        assert!(
+            !record(&busy())
+                .not_measured
+                .iter()
+                .any(|held| held == "labels_in_the_cut_or_missing_unknown_list"),
+            "a whole reported day knows its register"
+        );
 
         // An older record's silence stays silence in the report.
         let mut older: serde_json::Value =
@@ -2654,6 +2702,17 @@ mod tests {
         let mut old = record(&fixture_day("2026-12-24", "channel-secret-alpha"));
         old.v = 5;
         old.extractor = "shown-glossary-terms-plus-reported-unknowns/v7".into();
+        // A `v7` day counted its shapes under `v1`, whatever the
+        // current record this one was wound back from says.
+        old.reference_extractor = "shown-reference-shapes/v1".into();
+        old.not_measured.retain(|held| {
+            !matches!(
+                held.as_str(),
+                "direct_reference_paths_hashes_and_mentions"
+                    | "emoji_and_noun_form_short_references"
+                    | "labels_in_the_cut_or_missing_unknown_list"
+            )
+        });
         old.daily_max_messages = None;
         old.unanswered_definition_requests = None;
         old.views.citations_attempted = None;
@@ -2936,8 +2995,14 @@ mod tests {
         held.prompt_fingerprint = 222;
         moved.push(("prompt", held));
         let mut held = base.clone();
-        held.reference_extractor = "shown-reference-shapes/v2".into();
+        held.reference_extractor = "shown-reference-shapes/v1".into();
         moved.push(("reference extractor", held));
+        // The mixture an operator actually meets in the week a
+        // deployment upgrades: a record that counted no shapes at
+        // all beside one that did (`#3463`).
+        let mut held = base.clone();
+        held.reference_extractor = String::new();
+        moved.push(("empty reference extractor", held));
         let mut held = base.clone();
         held.v = 7;
         moved.push(("record shape", held));

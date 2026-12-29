@@ -190,17 +190,31 @@ async fn fill(state: &vibe_talk::state::AppState) {
     fill_channel(state, WRITE_CHANNEL).await;
 }
 
+/// Fill one channel whole, paging back as the Daily tests do. One
+/// page of 99 was enough until a saturation fixture needed an older
+/// local definition behind more than 300 newer messages (`#3463`),
+/// and a fill that quietly stopped at the first page would have left
+/// that definition out of the cache rather than out of the recent
+/// window, which is a different test altogether.
 async fn fill_channel(state: &vibe_talk::state::AppState, channel: &str) {
-    let request = TimelineRequest {
-        view: TimelineView::Flat,
-        thread_id: None,
-        before: None,
-        after: None,
-        limit: 99,
-    };
-    let _ = vibe_talk::ops::timeline(state, Scope::Write, channel, &request)
-        .await
-        .expect("fill read");
+    let mut before: Option<String> = None;
+    loop {
+        let request = TimelineRequest {
+            view: TimelineView::Flat,
+            thread_id: None,
+            before: before.clone(),
+            after: None,
+            limit: 99,
+        };
+        let (_, page) = vibe_talk::ops::timeline(state, Scope::Write, channel, &request)
+            .await
+            .expect("fill read");
+        if !page.has_more {
+            break;
+        }
+        before = page.next_before;
+        assert!(before.is_some(), "a page with more names its way back");
+    }
     let cache = state.message_cache.cache().expect("installed");
     assert!(cache.quiesce_blocking(std::time::Duration::from_secs(20)));
 }
@@ -695,7 +709,8 @@ async fn every_lookup_outcome_is_logged_privately_and_the_switch_turns_it_off() 
 #[tokio::test]
 async fn a_long_selection_with_no_evidence_stays_inside_the_query_budget() {
     // `#2232`: an eight-word selection that matches nothing runs at most the
-    // query budget of all-channel searches, and the not-found sentence names
+    // query budget of planned searches — each over this channel and the
+    // rest apart, counted once — and the not-found sentence names
     // only searches that ran. `#2599`: with no time budget in force, so the query
     // budget is the only stop it can reach, however loaded the host (rule 346);
     // the time budget has its own case below.
@@ -2331,11 +2346,83 @@ async fn a_deleted_dependency_dangles_through_the_words() {
     );
 }
 
+/// A message in the other configured channel.
+fn other_channel(seq: i64, content: &str) -> Message {
+    let mut held = message(seq, content);
+    held.channel_id = ChannelId(testing::READ_CHANNEL.to_owned());
+    held
+}
+
+/// The JSON a model answers with when it chooses one message.
+fn choosing(term: &str, definition: &str, source_id: &str) -> String {
+    format!(
+        "{{\"term\":\"{term}\",\"definition\":\"{definition}\",\
+         \"source_kind\":\"message\",\"source_id\":\"{source_id}\"}}"
+    )
+}
+
+/// The review's probe as a fixture (`#3463`): this channel defines
+/// moonbase and so does another one, with the local definition ranked
+/// first, plus a local usage a retry could wrongly cite. Returns the
+/// state with no retrieval time budget in force — counted searches
+/// decide these tests, never a clock — beside the local, foreign and
+/// usage ids.
+async fn local_and_foreign(
+    extra: &str,
+) -> (
+    vibe_talk::state::AppState,
+    Arc<vibe_talk::summarize::fake::FakeSummarizer>,
+    testing::TempDir,
+    String,
+    String,
+    String,
+) {
+    let foreign = other_channel(
+        1,
+        "Moonbase means the nightly job that sweeps caches for the other team. \
+         OTHERCHANNELMARKER",
+    );
+    let local = message(
+        2,
+        "Moonbase means the local cache sweep this channel runs each night",
+    );
+    let usage = message(3, "moonbase ran late again and the gate waited on it");
+    let ids = (
+        local.id.as_str().to_owned(),
+        foreign.id.as_str().to_owned(),
+        usage.id.as_str().to_owned(),
+    );
+    let backend = backend_with(vec![foreign, local, usage]);
+    let (mut state, summarizer, dir) = cached_state_with(backend, true, extra).await;
+    state.glossary_time_budget_ms = u64::MAX;
+    fill_channel(&state, testing::READ_CHANNEL).await;
+    fill(&state).await;
+    (state, summarizer, dir, ids.0, ids.1, ids.2)
+}
+
+fn foreign_answer(foreign_id: &str) -> String {
+    choosing(
+        "moonbase",
+        "the nightly job that sweeps caches for the other team",
+        foreign_id,
+    )
+}
+
+fn local_answer(local_id: &str) -> String {
+    choosing(
+        "moonbase",
+        "the local cache sweep this channel runs each night",
+        local_id,
+    )
+}
+
 /// `#3463`: another channel's definition is context the model may
 /// read, ranked behind this channel's own evidence, and code turns it
 /// away at the filing gate even where the model chooses it anyway.
 /// The old lookup filed that meaning as a local row, which is exactly
-/// the bug: global evidence, one channel's glossary.
+/// the bug: global evidence, one channel's glossary. This is also
+/// the retry's control, because no eligible source carries a gloss
+/// here, so a second call could only decline again.
 #[tokio::test]
 async fn another_channels_definition_doesnt_land_in_this_glossary() {
     let mut foreign = message(
@@ -2375,10 +2462,12 @@ async fn another_channels_definition_doesnt_land_in_this_glossary() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["state"], json!("not_found"), "{body}");
     assert!(
-        body["reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("another channel defines it")),
-        "the miss should say where the definition stood: {body}"
+        body["reason"].as_str().is_some_and(|reason| {
+            reason.contains("I didn't find a definition in this channel")
+                && reason.contains("another channel defines it")
+                && !reason.contains("Nothing in this channel defines")
+        }),
+        "bounded retrieval can't claim the channel holds nothing: {body}"
     );
     assert!(
         vibe_talk::glossary_dynamic::load_entries(dir.path()).is_empty(),
@@ -2386,10 +2475,15 @@ async fn another_channels_definition_doesnt_land_in_this_glossary() {
     );
     let records = vibe_talk::glossary_lookup_log::read_records(dir.path());
     assert_eq!(records[1].outcome, "miss_cross_channel_definition");
-    assert_eq!(records[1].engine, "wtf-engine-4");
+    assert_eq!(records[1].engine, "wtf-engine-5");
+    assert_eq!(records[1].v, 3);
+    assert!(!records[1].scope_retry, "{records:?}");
     // The prompt ranked and marked the evidence, rather than leaving
-    // the model to guess which channel a message came from.
+    // the model to guess which channel a message came from. Exactly
+    // one call stood behind it: the retrieval probe called no model,
+    // and local usage beside a foreign definition buys no retry.
     let calls = summarizer.prompt_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
     let (system, prompt) = &calls[0];
     assert!(system.contains("context only"), "{system}");
     let local_at = prompt.find("scope=this_channel").expect("local evidence");
@@ -2400,6 +2494,459 @@ async fn another_channels_definition_doesnt_land_in_this_glossary() {
         local_at < foreign_at,
         "local evidence should stand first: {prompt}"
     );
+}
+
+/// `#3463` review fix: the case the scope gate exists for. Both
+/// channels define moonbase, this channel's definition stands first,
+/// and the model chooses the foreign one anyway, so the old code
+/// answered `not_found` and told the reader nothing here defined it.
+/// The seed now gets one bounded second attempt over eligible sources
+/// alone, through the real router for both an operator's full probe
+/// and a press, while a retrieval probe still calls no model.
+#[tokio::test]
+async fn a_model_that_chooses_context_is_asked_once_more_locally() {
+    let (state, summarizer, dir, local_id, foreign_id, _usage_id) =
+        local_and_foreign("[summaries]\nwtf_probe = true\n").await;
+    let app = vibe_talk::http::router(state);
+    let selection = json!({"selected": "moonbase", "context": "moonbase ran late again"});
+
+    let (status, body) = post(
+        &app,
+        &format!("{}?probe=retrieval", lookup_path()),
+        Some(WRITE_TOKEN),
+        &selection,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], json!("evidence"), "{body}");
+    assert!(
+        summarizer.prompt_calls().is_empty(),
+        "a retrieval probe calls no model"
+    );
+
+    // A full probe measures the real lookup, retry included, and
+    // still files nothing.
+    summarizer.answer_prompts_with(vec![foreign_answer(&foreign_id), local_answer(&local_id)]);
+    let (status, body) = post(
+        &app,
+        &format!("{}?probe=full", lookup_path()),
+        Some(WRITE_TOKEN),
+        &selection,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], json!("found"), "{body}");
+    assert_eq!(body["saved"], json!(false), "a probe never saves: {body}");
+    assert_eq!(body["diagnostics"]["scope_retry"], json!(true), "{body}");
+    assert_eq!(summarizer.prompt_calls().len(), 2);
+    assert!(vibe_talk::glossary_dynamic::load_entries(dir.path()).is_empty());
+
+    summarizer.answer_prompts_with(vec![foreign_answer(&foreign_id), local_answer(&local_id)]);
+    let (status, body) = post(&app, &lookup_path(), Some(WRITE_TOKEN), &selection).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], json!("found"), "{body}");
+    assert_eq!(body["saved"], json!(true), "{body}");
+    assert_eq!(
+        body["definition"],
+        json!("the local cache sweep this channel runs each night"),
+        "{body}"
+    );
+    let learned = vibe_talk::glossary_dynamic::load_entries(dir.path());
+    assert_eq!(learned.len(), 1, "{learned:?}");
+    assert_eq!(learned[0].term, "moonbase");
+    assert_eq!(learned[0].channel.as_deref(), Some(WRITE_CHANNEL));
+    assert!(
+        matches!(
+            &learned[0].source,
+            Some(vibe_talk::glossary_dynamic::GlossarySource::Message { channel, message, .. })
+                if channel == WRITE_CHANNEL && message == &local_id
+        ),
+        "the row rests on this channel's message: {learned:?}"
+    );
+
+    // Two calls per lookup, and no foreign scope, id or excerpt in
+    // either second prompt.
+    let calls = summarizer.prompt_calls();
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    for (first, second) in [(&calls[0].1, &calls[1].1), (&calls[2].1, &calls[3].1)] {
+        assert!(first.contains("OTHERCHANNELMARKER"), "{first}");
+        let local_at = first.find("scope=this_channel").expect("local evidence");
+        let foreign_at = first
+            .find("scope=another_channel")
+            .expect("foreign context");
+        assert!(local_at < foreign_at, "local evidence stood first: {first}");
+        assert!(second.contains(&format!("id={local_id}")), "{second}");
+        assert!(second.contains("scope=this_channel"), "{second}");
+        for absent in [
+            "scope=another_channel",
+            "scope=document_not_mentioned_here",
+            "OTHERCHANNELMARKER",
+            foreign_id.as_str(),
+            "for the other team",
+        ] {
+            assert!(
+                !second.contains(absent),
+                "{absent} reached the retry: {second}"
+            );
+        }
+    }
+    let records = vibe_talk::glossary_lookup_log::read_records(dir.path());
+    assert_eq!(records.len(), 3, "{records:?}");
+    assert!(!records[0].scope_retry, "the retrieval probe: {records:?}");
+    for record in &records[1..] {
+        assert_eq!(record.outcome, "found", "{record:?}");
+        assert!(record.scope_retry, "{record:?}");
+        assert_eq!(record.engine, "wtf-engine-5");
+        assert_eq!(record.v, 3);
+        assert_eq!(
+            record.source.as_ref().map(|s| s.id.as_str()),
+            Some(local_id.as_str()),
+            "{record:?}"
+        );
+    }
+}
+
+/// What a retry's answer may claim (`#3463`). Only an explicit
+/// decline is a judgement that the eligible evidence defines nothing,
+/// so only it earns the cross-channel miss. Garbage, a term outside
+/// the seed, an unlinked source and usage dressed up are lookup
+/// errors, because code knows a defining shape stood in front of the
+/// model and none of those answers says this channel holds nothing.
+#[tokio::test]
+async fn only_a_declining_retry_earns_the_cross_channel_miss() {
+    use vibe_talk::glossary_resolver::SeedState;
+
+    for case in ["declined", "garbage", "outside", "unlinked", "usage"] {
+        let (state, summarizer, dir, local_id, foreign_id, usage_id) = local_and_foreign("").await;
+        let second = match case {
+            "declined" => "{\"term\": null}".to_owned(),
+            "garbage" => "the moonbase thing, probably the sweep".to_owned(),
+            "outside" => choosing(
+                "zephyr",
+                "the local cache sweep this channel runs each night",
+                &local_id,
+            ),
+            "unlinked" => choosing(
+                "moonbase",
+                "the local cache sweep this channel runs each night",
+                "999999999999",
+            ),
+            _ => choosing(
+                "moonbase",
+                "the local cache sweep this channel runs each night",
+                &usage_id,
+            ),
+        };
+        summarizer.answer_prompts_with(vec![foreign_answer(&foreign_id), second]);
+        let resolution = vibe_talk::glossary_resolver::resolve(
+            &state,
+            WRITE_CHANNEL,
+            &[vibe_talk::glossary_resolver::Seed {
+                selected: "moonbase".to_owned(),
+                context: "moonbase ran late again".to_owned(),
+                message_id: None,
+            }],
+            vibe_talk::glossary_resolver::Budget::lookup(&state),
+            vibe_talk::glossary_resolver::Policy::wtf(None),
+        )
+        .await;
+        assert_eq!(summarizer.prompt_calls().len(), 2, "{case}");
+        assert_eq!(resolution.spend.model_calls, 2, "{case}: the true total");
+        assert_eq!(resolution.spend.scope_retries, 1, "{case}");
+        assert!(resolution.traces[0].scope_retry, "{case}");
+        assert!(
+            vibe_talk::glossary_dynamic::load_entries(dir.path()).is_empty(),
+            "{case}: nothing was filed"
+        );
+        if case == "declined" {
+            assert_eq!(resolution.seeds[0].state, SeedState::NotFound, "{case}");
+            assert_eq!(
+                resolution.traces[0].outcome, "miss_cross_channel_definition",
+                "{case}"
+            );
+            let reason = resolution.seeds[0].reason.as_deref().expect("reason");
+            assert!(
+                reason.contains("I didn't find a definition in this channel")
+                    && reason.contains("another channel defines it"),
+                "{reason}"
+            );
+            assert_eq!(
+                resolution.traces[0].term.as_deref(),
+                Some("moonbase"),
+                "the miss names what the gate turned away"
+            );
+        } else {
+            assert_eq!(resolution.seeds[0].state, SeedState::Error, "{case}");
+            assert!(resolution.seeds[0].error.is_some(), "{case}");
+            assert!(
+                resolution.traces[0].outcome.is_empty(),
+                "{case}: an errored seed keeps an empty outcome for its caller"
+            );
+            assert_eq!(
+                resolution.traces[0].error.as_deref(),
+                Some(match case {
+                    "garbage" => "scope_retry_garbage",
+                    "outside" => "scope_retry_term_not_in_seed",
+                    "unlinked" => "scope_retry_unlinked_source",
+                    _ => "scope_retry_usage_only",
+                }),
+                "{case}"
+            );
+            assert_eq!(
+                resolution.nodes["moonbase"].status,
+                vibe_talk::glossary_resolver::Status::Dangling(
+                    vibe_talk::glossary_resolver::Dangling::LookupError
+                ),
+                "{case}"
+            );
+            assert!(
+                !resolution.seeds[0].evidence.is_empty(),
+                "{case}: a lookup error still carries messages to point at"
+            );
+        }
+    }
+}
+
+/// `#3463`: a retry can't starve a later seed. Daily gives a batch
+/// one first attempt per term, and a retry charged to that shared
+/// pool would let the first term's disobedient model spend the second
+/// term's call, leaving it unattempted however plainly this channel
+/// defined it. The spend still reports every call that happened.
+#[tokio::test]
+async fn a_scope_retry_cant_spend_a_later_seeds_call() {
+    let foreign = other_channel(
+        1,
+        "Moonbase means the nightly job that sweeps caches for the other team. \
+         OTHERCHANNELMARKER",
+    );
+    let local = message(
+        2,
+        "Moonbase means the local cache sweep this channel runs each night",
+    );
+    let zephyr = message(3, "Zephyr means the lane that rebuilds the cache writer");
+    let (local_id, foreign_id, zephyr_id) = (
+        local.id.as_str().to_owned(),
+        foreign.id.as_str().to_owned(),
+        zephyr.id.as_str().to_owned(),
+    );
+    let backend = backend_with(vec![foreign, local, zephyr]);
+    let (mut state, summarizer, dir) = cached_state(backend, true).await;
+    state.glossary_time_budget_ms = u64::MAX;
+    fill_channel(&state, testing::READ_CHANNEL).await;
+    fill(&state).await;
+    summarizer.answer_prompts_with(vec![
+        foreign_answer(&foreign_id),
+        local_answer(&local_id),
+        choosing(
+            "zephyr",
+            "the lane that rebuilds the cache writer",
+            &zephyr_id,
+        ),
+    ]);
+    let seeds = vec![
+        vibe_talk::glossary_resolver::Seed {
+            selected: "moonbase".to_owned(),
+            ..Default::default()
+        },
+        vibe_talk::glossary_resolver::Seed {
+            selected: "zephyr".to_owned(),
+            ..Default::default()
+        },
+    ];
+    // Two first attempts for two terms, exactly as Daily sends it.
+    let budget = vibe_talk::glossary_resolver::Budget::lookup(&state).for_terms(2);
+    assert_eq!(budget.model_calls, 2);
+    let resolution = vibe_talk::glossary_resolver::resolve(
+        &state,
+        WRITE_CHANNEL,
+        &seeds,
+        budget,
+        vibe_talk::glossary_resolver::Policy::daily(),
+    )
+    .await;
+    assert_eq!(
+        resolution.seeds[0].state,
+        vibe_talk::glossary_resolver::SeedState::Found
+    );
+    assert_eq!(
+        resolution.seeds[1].state,
+        vibe_talk::glossary_resolver::SeedState::Found,
+        "the later seed kept its own call: {:?}",
+        resolution.traces
+    );
+    assert_eq!(
+        resolution.spend.model_calls, 3,
+        "the true total, retry included"
+    );
+    assert_eq!(resolution.spend.scope_retries, 1);
+    assert!(resolution.traces[0].scope_retry);
+    assert!(!resolution.traces[1].scope_retry);
+    assert_eq!(summarizer.prompt_calls().len(), 3);
+    let learned: Vec<String> = vibe_talk::glossary_dynamic::load_entries(dir.path())
+        .into_iter()
+        .map(|row| row.term)
+        .collect();
+    assert_eq!(learned, ["moonbase", "zephyr"]);
+}
+
+/// `#3463` review fix, link saturation: ranking used to happen after
+/// a merged search had already cut to six hits across channels, so
+/// seven newer foreign messages carrying the same ticket kept this
+/// channel's older defining message out of the answer entirely. Four
+/// newer local cues fill the recent bucket and stop global searching,
+/// which leaves the link token as the only route to the definition.
+#[tokio::test]
+async fn foreign_link_hits_cant_spend_this_channels_limit() {
+    let defining = message(
+        1,
+        "Moonbase means the local cache sweep this channel runs each night. TKT-3463",
+    );
+    let defining_id = defining.id.as_str().to_owned();
+    let mut messages = vec![defining];
+    // Four newer local messages with a definitional cue. They take
+    // the recent bucket's four slots on score and time, and three
+    // strong hits are enough to stop the global searches.
+    for seq in 2..=5 {
+        messages.push(message(
+            seq,
+            &format!("moonbase: the sweep is late again on run {seq}"),
+        ));
+    }
+    for seq in 10..=16 {
+        messages.push(other_channel(
+            seq,
+            &format!("TKT-3463 moved again for the other team, note {seq}"),
+        ));
+    }
+    // The backend pages in the order it holds, so keep time order.
+    messages.sort_by_key(|held| held.created_ms().unwrap_or(0));
+    let backend = backend_with(messages);
+    let (mut state, summarizer, dir) = cached_state(backend, true).await;
+    state.glossary_time_budget_ms = u64::MAX;
+    fill_channel(&state, testing::READ_CHANNEL).await;
+    fill(&state).await;
+    summarizer.answer_with(&local_answer(&defining_id));
+    let app = vibe_talk::http::router(state);
+    let (status, body) = post(
+        &app,
+        &lookup_path(),
+        Some(WRITE_TOKEN),
+        &json!({"selected": "moonbase", "context": "moonbase is late, see TKT-3463"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let calls = summarizer.prompt_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(
+        calls[0].1.contains(&format!("id={defining_id}")),
+        "the defining message reached the prompt: {}",
+        calls[0].1
+    );
+    assert_eq!(body["state"], json!("found"), "{body}");
+    assert_eq!(body["saved"], json!(true), "{body}");
+    let records = vibe_talk::glossary_lookup_log::read_records(dir.path());
+    let record = &records[0];
+    assert!(
+        record
+            .candidates
+            .iter()
+            .any(|held| held.id == defining_id && held.bucket == "link"),
+        "the link bucket carried it, not the recent window: {record:?}"
+    );
+    // One planned search against the budget, six hits per scope, and
+    // the logged count sums this channel's one with the rest's six.
+    assert_eq!(record.queries.len(), 1, "{record:?}");
+    assert_eq!(record.queries[0].kind, "link");
+    assert_eq!(record.queries[0].hits, 7, "{record:?}");
+}
+
+/// `#3463` review fix, global saturation. This channel's definition
+/// sits behind more than 300 newer messages, so the thread and the
+/// recent window can't hand it over, and thirteen newer foreign
+/// messages name the term. A merged twelve-hit search lost the local
+/// definition before ranking ran, and its merge also discarded
+/// everything older than the newest point a foreign channel stopped
+/// on. The fillers name no term and carry no cue on purpose: three
+/// strong local hits would have stopped global searching entirely,
+/// which is a different bound and not this test's.
+#[tokio::test]
+async fn a_busy_foreign_channel_cant_bury_an_older_local_definition() {
+    let defining = message(
+        1,
+        "Moonbase means the local cache sweep this channel runs each night",
+    );
+    let defining_id = defining.id.as_str().to_owned();
+    let mut messages = vec![defining];
+    for seq in 2..=320 {
+        messages.push(message(
+            seq,
+            &format!("routine build note {seq}, the cache behaved and nothing changed"),
+        ));
+    }
+    for seq in 400..=412 {
+        messages.push(other_channel(
+            seq,
+            &format!("moonbase came up again for the other team, note {seq}"),
+        ));
+    }
+    messages.sort_by_key(|held| held.created_ms().unwrap_or(0));
+    let backend = backend_with(messages);
+    let (mut state, summarizer, dir) =
+        cached_state_with(backend, true, "[summaries]\nwtf_probe = true\n").await;
+    state.glossary_time_budget_ms = u64::MAX;
+    fill_channel(&state, testing::READ_CHANNEL).await;
+    fill(&state).await;
+    summarizer.answer_with(&local_answer(&defining_id));
+    let app = vibe_talk::http::router(state);
+
+    // The retrieval probe calls the saturated local evidence strong,
+    // since a probe saying so is part of the claim.
+    let (status, body) = post(
+        &app,
+        &format!("{}?probe=retrieval", lookup_path()),
+        Some(WRITE_TOKEN),
+        &json!({"selected": "moonbase"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], json!("evidence"), "{body}");
+    assert!(
+        summarizer.prompt_calls().is_empty(),
+        "a retrieval probe calls no model"
+    );
+
+    let (status, body) = post(
+        &app,
+        &lookup_path(),
+        Some(WRITE_TOKEN),
+        &json!({"selected": "moonbase"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let calls = summarizer.prompt_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(
+        calls[0].1.contains(&format!("id={defining_id}")),
+        "the defining message reached the prompt: {}",
+        calls[0].1
+    );
+    assert_eq!(body["state"], json!("found"), "{body}");
+    assert_eq!(body["saved"], json!(true), "{body}");
+    let records = vibe_talk::glossary_lookup_log::read_records(dir.path());
+    let record = &records[1];
+    assert_eq!(record.buckets.channel_recent_scanned, 300, "{record:?}");
+    assert!(
+        record
+            .candidates
+            .iter()
+            .any(|held| held.id == defining_id && held.bucket == "global"),
+        "global searching carried it, not the recent window: {record:?}"
+    );
+    // One planned query, twelve hits per scope: this channel's one
+    // beside the rest's twelve, summed in the log and counted once
+    // against the budget.
+    assert_eq!(record.queries.len(), 1, "{record:?}");
+    assert_eq!(record.queries[0].hits, 13, "{record:?}");
 }
 
 /// A document this channel mentioned may define a term for it, and a

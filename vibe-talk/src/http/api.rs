@@ -4824,7 +4824,9 @@ pub struct GlossaryLookupQuery {
 /// resolve the selected words to a glossary term from cache-only evidence
 /// and persist a dynamic entry. `#2156 vibe-talk-wtf-glossary-lookup`.
 ///
-/// WRITE scope: it spends a model call and writes deployment state.
+/// WRITE scope: it spends model calls — one, plus the seed's bounded
+/// scope retry where the first chose context beside an eligible gloss
+/// — and writes deployment state.
 /// Cache-only: evidence comes from this server's message cache and its
 /// already-fetched documents; the chat upstream is never called.
 ///
@@ -4890,7 +4892,9 @@ pub async fn glossary_lookup(
     // called missing here. The definition itself is taken as given,
     // because a probe filed nothing and an append can fail. No
     // dependency spends a retrieval or a model call: the press
-    // already spent its one call on the selected term. A check that
+    // already spent what it spends on the selected term, its one
+    // bounded scope retry included where the scope gate proved that
+    // call was needed. A check that
     // doesn't finish fails the request below rather than answering
     // without a verdict, and it waits for the record, since the press
     // really did spend what it spent whether or not its verdict

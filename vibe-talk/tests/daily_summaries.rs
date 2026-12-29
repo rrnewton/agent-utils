@@ -3516,6 +3516,130 @@ async fn evidence_from_another_channel_reaches_the_model_and_not_the_thread() {
     assert_eq!(asked, ["moonbase"], "Daily should ask its own agent");
 }
 
+/// `#3463` review fix: Daily's more expensive form of the same
+/// finding. This channel had already defined moonbase, the model
+/// chose the foreign definition anyway, and Daily spent a definition
+/// request on a term its own evidence defined. The seed's one bounded
+/// retry learns it instead, so nothing posts and no foreign excerpt
+/// reaches a thread.
+#[tokio::test]
+async fn a_locally_defined_term_is_learned_rather_than_asked_about() {
+    let base = base_ms();
+    let backend = Arc::new(Backend::default());
+    let mut other = message_at(
+        base - 2 * HOUR,
+        "agent",
+        "Moonbase means the nightly cache sweep OTHER-CHANNEL-MARKER runs \
+         before the first gate of the day.",
+    );
+    other.channel_id = ChannelId(testing::READ_CHANNEL.to_owned());
+    let other_id = other.id.as_str().to_owned();
+    let local = message_at(
+        base - HOUR,
+        "agent",
+        "Moonbase means the local cache sweep this channel runs each night.",
+    );
+    let local_id = local.id.as_str().to_owned();
+    backend.add(vec![other, local]);
+    let (mut state, summarizer, dir) =
+        cached_state_at(backend.clone(), &loop_config(10), base + 40 * DAY).await;
+    // Counted searches decide this, never a clock on a hot host.
+    state.glossary_time_budget_ms = u64::MAX;
+    fill_channel(&state, testing::READ_CHANNEL, TimelineView::Flat, None).await;
+    fill(&state).await;
+    let answers = vec![
+        summary_reporting(&["moonbase"]),
+        format!(
+            "{{\"term\":\"moonbase\",\"definition\":\"the nightly cache sweep\",\
+             \"source_kind\":\"message\",\"source_id\":\"{other_id}\"}}"
+        ),
+        format!(
+            "{{\"term\":\"moonbase\",\"definition\":\"the local cache sweep this \
+             channel runs each night\",\"source_kind\":\"message\",\
+             \"source_id\":\"{local_id}\"}}"
+        ),
+        // A repair answer, where the pass asks for one; unused otherwise.
+        "## Product changes\n\nSearch finds a bookmarked passage by its words.\n\n\
+         ## Ops and infrastructure\n\nMoonbase, the local cache sweep this channel \
+         runs each night, ran cleanly."
+            .to_owned(),
+    ];
+    run_day(
+        &state,
+        &backend,
+        &summarizer,
+        base + DAY,
+        vec![usage(base + HOUR, "moonbase")],
+        answers,
+    )
+    .await;
+
+    let lookups: Vec<String> = summarizer
+        .prompt_calls()
+        .into_iter()
+        .map(|(_, prompt)| prompt)
+        .filter(|prompt| prompt.contains("Selected words: moonbase"))
+        .collect();
+    assert_eq!(
+        lookups.len(),
+        2,
+        "one first attempt and one retry: {lookups:?}"
+    );
+    assert!(
+        lookups[0].contains("OTHER-CHANNEL-MARKER"),
+        "{}",
+        lookups[0]
+    );
+    assert!(
+        !lookups[1].contains("OTHER-CHANNEL-MARKER")
+            && !lookups[1].contains("scope=another_channel"),
+        "the retry saw eligible sources alone: {}",
+        lookups[1]
+    );
+    let held = held_state(&dir);
+    assert_eq!(held.learned_terms, ["moonbase"], "{held:?}");
+    assert!(
+        held.pending_requests.is_empty(),
+        "Daily asked about a term its own channel defined: {held:?}"
+    );
+    assert!(
+        backend.posts.lock().expect("posts").is_empty(),
+        "nothing should post at all"
+    );
+    assert!(backend
+        .posted
+        .lock()
+        .expect("posted")
+        .iter()
+        .all(|post| !post.content.contains("OTHER-CHANNEL-MARKER")));
+    let learning = held.calibration.learning.as_ref().expect("learning");
+    assert_eq!(
+        learning.spend.model_calls, 2,
+        "the receipt reports the true total, retry included: {learning:?}"
+    );
+    let learned = vibe_talk::glossary_dynamic::load_entries(dir.path());
+    assert_eq!(learned.len(), 1, "{learned:?}");
+    assert_eq!(
+        learned[0].definition,
+        "the local cache sweep this channel runs each night"
+    );
+    assert!(
+        matches!(
+            &learned[0].source,
+            Some(vibe_talk::glossary_dynamic::GlossarySource::Message { channel, message, .. })
+                if channel == WRITE_CHANNEL && message == &local_id
+        ),
+        "{learned:?}"
+    );
+    let records = vibe_talk::glossary_lookup_log::read_records(dir.path());
+    assert!(
+        records
+            .iter()
+            .any(|record| record.scope_retry && record.outcome == "found"),
+        "the log names the retry: {records:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_crash_retry_adopts_the_envelope_and_learns_its_answer() {
     let base = base_ms();

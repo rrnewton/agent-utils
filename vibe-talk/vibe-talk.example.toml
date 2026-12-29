@@ -736,7 +736,7 @@ enabled = true
 # the unknown-term count with the messages and words it came from, plus grounded, dangling
 # by reason, recurring-after-definition, which pass the summary numbers describe and
 # what the draft's own check found, and the reference shapes the shown bodies held
-# (#3463): labels nobody registered or reported, addresses, bare issue references and
+# (#3463): labels outside the kept register, addresses, bare issue references and
 # explicit deictic phrases, counted without claiming what any of them means or where
 # a bare reference points. One-click coverage is unmeasured until the
 # Discuss panel draws glossary links. There's no switch, because the

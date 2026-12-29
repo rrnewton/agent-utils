@@ -40,10 +40,18 @@
 //! context (`#3463`), because another channel's usage can tell a
 //! model what kind of thing it's looking at, but the scope travels
 //! with every source and only this channel's messages and documents
-//! mentioned here may define a term or land in its glossary. A
-//! definition that stands elsewhere is a miss that says so, which is
-//! what sends Daily to the coding agent instead of filing another
-//! team's meaning as this channel's. Existing learned rows keep the
+//! mentioned here may define a term or land in its glossary. Each
+//! message search runs over this channel and the rest apart, so
+//! another channel can't spend this one's limit or row budget before
+//! ranking ever sees a local definition, though this channel's own
+//! newest-first limit still can. Where the model chooses context
+//! anyway and eligible evidence carries a defining shape, the seed
+//! gets one bounded second attempt over eligible sources alone; only
+//! a model that has judged that evidence, or a channel holding no
+//! eligible gloss at all, earns the miss that says where the
+//! definition stood. That miss is what sends Daily to the coding
+//! agent instead of filing another team's meaning as this channel's.
+//! Existing learned rows keep the
 //! source they were filed with; nothing here retroactively distrusts
 //! a row a person may already have read.
 
@@ -124,9 +132,12 @@ pub struct RegisteredName {
 ///
 /// The caps used to be a term count in Daily and constants scattered
 /// through the lookup. Calibration still decides how many terms it sends,
-/// because its sequencing isn't the resolver's to change. Model calls
-/// are enforced here across the seeds, because a call either happened
-/// or it didn't, so a shared count can't overrun. Retrieval searches
+/// because its sequencing isn't the resolver's to change. First model
+/// attempts are enforced here across the seeds, because a call either
+/// happened or it didn't, so a shared count can't overrun; a seed's
+/// one bounded scope retry ([`Budget::scope_retry`]) stands outside
+/// that pool, for the same starvation reason the retrieval caps do.
+/// Retrieval searches
 /// and retrieval time stay caps on each seed, as they were on each
 /// lookup before the resolver: the time cap is only consulted before
 /// a search starts, so a shared pool would let a slow first term —
@@ -140,9 +151,22 @@ pub struct RegisteredName {
 /// bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
-    /// Model calls across the whole resolution.
+    /// First model attempts across the whole resolution. A scope
+    /// retry doesn't spend this pool (see [`Budget::scope_retry`]), so
+    /// the gate before each seed compares first attempts alone, while
+    /// [`Spend::model_calls`] still reports every call that happened.
     pub model_calls: usize,
-    /// All-channel searches one seed may run. The thread and
+    /// Whether each seed may make one bounded second model attempt
+    /// when the scope gate refuses a definition from elsewhere and an
+    /// eligible source carries an explicit gloss for the same term
+    /// (`#3463`). The allowance belongs to the seed, exactly as the
+    /// retrieval caps do: a pathological first term that needs its
+    /// retry can't spend a later term's first attempt, which a retry
+    /// charged to the shared pool plainly would. Only that provable
+    /// condition buys the call, so an ordinary press still spends one.
+    pub scope_retry: bool,
+    /// Planned message searches one seed may run; each runs over this
+    /// channel and the rest apart, and still counts once. The thread and
     /// recent-channel scans and the fetched-document search are
     /// cache-only reads of bounded windows, so they don't spend this,
     /// exactly as the query budget counted before.
@@ -155,23 +179,26 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// What one lookup spent before the resolver existed: one model
-    /// call, [`crate::glossary_query::QUERY_BUDGET`] searches, and the
-    /// state's retrieval time budget. WTF? sends this; Daily sends
-    /// [`Budget::for_terms`] of it, so neither surface got dearer or
-    /// cheaper in the move.
+    /// One lookup's budget: one first model attempt, the seed's one
+    /// bounded scope retry where the gate proves it's needed,
+    /// [`crate::glossary_query::QUERY_BUDGET`] searches, and the
+    /// state's retrieval time budget. WTF? sends this, an operator's
+    /// full probe included, since a probe exists to measure the real
+    /// lookup; Daily sends [`Budget::for_terms`] of it.
     #[must_use]
     pub fn lookup(state: &AppState) -> Self {
         Self {
             model_calls: 1,
+            scope_retry: true,
             retrieval_searches: crate::glossary_query::QUERY_BUDGET,
             retrieval_ms: state.glossary_time_budget_ms,
         }
     }
 
-    /// One lookup's budget for each of `terms` terms. Only the model
-    /// calls scale, because only they form a pool the batch shares;
-    /// the retrieval caps already belong to each seed, so a
+    /// One lookup's budget for each of `terms` terms. Only the first
+    /// model attempts scale, because only they form a pool the batch
+    /// shares; the scope retry and the retrieval caps already belong
+    /// to each seed, so a
     /// pathological first term can't spend the searches or retrieval
     /// time the later terms were given, however long its own scans
     /// and searches took.
@@ -195,11 +222,14 @@ impl Budget {
     }
 
     /// What reply extraction spent before: five search pages and three
-    /// candidate replies shown to the model.
+    /// candidate replies shown to the model. It reads one channel's
+    /// own thread, so no source it meets stands outside the scope and
+    /// it gets no scope retry.
     #[must_use]
     pub const fn reply() -> Self {
         Self {
             model_calls: 3,
+            scope_retry: false,
             retrieval_searches: 5,
             retrieval_ms: u64::MAX,
         }
@@ -209,9 +239,15 @@ impl Budget {
 /// What a resolution actually spent of its [`Budget`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Spend {
-    /// Model calls made.
+    /// Model calls made, scope retries included. Receipts report
+    /// this true total; only the pool gate sets the retries aside.
     pub model_calls: usize,
-    /// All-channel searches run.
+    /// How many of [`Spend::model_calls`] were a seed's bounded scope
+    /// retry, which is also how often the model chose context the
+    /// prompt told it not to choose beside an eligible gloss.
+    pub scope_retries: usize,
+    /// Planned message searches run, each over this channel and the
+    /// rest apart and counted once.
     pub retrieval_searches: usize,
     /// Milliseconds spent retrieving.
     pub retrieval_ms: u64,
@@ -2415,6 +2451,50 @@ fn bounded_gloss(gloss: &str) -> &str {
     &gloss[..end]
 }
 
+/// Every explicit gloss `source` carries for `term`, each bounded to
+/// its own sentence and line, in the order the term occurs.
+///
+/// This is the whole of [`explicit_definition`] except the last step,
+/// which compares a proposed definition's words with a gloss. The
+/// scope retry asks the same search whether an eligible source holds
+/// a defining shape at all (`#3463`), and sharing the code is what
+/// keeps that question from drifting away from the filing gate: a
+/// second, looser idea of a gloss would buy a model call wherever a
+/// usage looked promising, while a narrower one would refuse a retry
+/// beside a source the gate itself would have accepted. A gloss with
+/// no content words isn't returned, since no definition could ever
+/// draw its words from one.
+fn explicit_glosses(term: &str, source: &str) -> Vec<String> {
+    let text = pattern_text(source);
+    let needle = crate::glossary_query::match_fold(term);
+    bounded_spans(&text, &needle)
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let gloss = gloss_at(&text, start, end)?;
+            if clause_hedges(clause_before(&text, start))
+                || clause_asks_or_corrects(&text, end, &gloss)
+            {
+                return None;
+            }
+            let bounded = bounded_gloss(&gloss.text);
+            if gloss_refused(&gloss, bounded) || gloss_words(bounded).is_empty() {
+                return None;
+            }
+            Some(bounded.to_owned())
+        })
+        .collect()
+}
+
+/// Whether `source` carries an explicit gloss for `term`, whatever
+/// words a definition drawn from it might use. See
+/// [`explicit_glosses`]; the residuals named on
+/// [`explicit_definition`] stand here too, so a property copula
+/// counts, which is why this only ever buys a model another look
+/// rather than filing anything itself.
+fn has_explicit_gloss(term: &str, source: &str) -> bool {
+    !explicit_glosses(term, source).is_empty()
+}
+
 /// Whether `source` explicitly defines `term`, and `definition` is the
 /// gloss it carries rather than a meaning the model coined around it.
 ///
@@ -2451,8 +2531,6 @@ fn bounded_gloss(gloss: &str) -> &str {
 /// filed coinage can't, which is the trade this slice makes on purpose.
 #[must_use]
 pub fn explicit_definition(term: &str, definition: &str, source: &str) -> bool {
-    let text = pattern_text(source);
-    let needle = crate::glossary_query::match_fold(term);
     let term_words = gloss_words(term);
     // Distinct words, or one invention rides in behind repeats of the
     // gloss: "runner runner runner cache cache cache scheduler".
@@ -2463,32 +2541,15 @@ pub fn explicit_definition(term: &str, definition: &str, source: &str) -> bool {
     if wanted.is_empty() {
         return false;
     }
-    bounded_spans(&text, &needle)
-        .into_iter()
-        .any(|(start, end)| {
-            let Some(gloss) = gloss_at(&text, start, end) else {
-                return false;
-            };
-            if clause_hedges(clause_before(&text, start))
-                || clause_asks_or_corrects(&text, end, &gloss)
-            {
-                return false;
-            }
-            let bounded = bounded_gloss(&gloss.text);
-            if gloss_refused(&gloss, bounded) {
-                return false;
-            }
-            let held: BTreeSet<String> = gloss_words(bounded).into_iter().collect();
-            if held.is_empty() {
-                return false;
-            }
-            // A one-content-word gloss stands where it's exact, since
-            // "TBH means honestly" and "the AI cache" have no longer
-            // honest shape. More than two thirds everywhere else, so
-            // one invented word among three doesn't ride through.
-            let supported = wanted.iter().filter(|word| held.contains(*word)).count();
-            supported >= 1 && supported * 3 > wanted.len() * 2
-        })
+    explicit_glosses(term, source).iter().any(|bounded| {
+        let held: BTreeSet<String> = gloss_words(bounded).into_iter().collect();
+        // A one-content-word gloss stands where it's exact, since
+        // "TBH means honestly" and "the AI cache" have no longer
+        // honest shape. More than two thirds everywhere else, so
+        // one invented word among three doesn't ride through.
+        let supported = wanted.iter().filter(|word| held.contains(*word)).count();
+        supported >= 1 && supported * 3 > wanted.len() * 2
+    })
 }
 
 /// Whether the model's term is the seed's own words, on word boundaries
@@ -2705,10 +2766,21 @@ fn glossary_and_list(items: &[String]) -> String {
 /// global searches planned head-first ([`crate::glossary_query::plan`]),
 /// twelve candidates in all. Searching stops early once enough strong
 /// candidates are held, and never runs more than
-/// [`crate::glossary_query::QUERY_BUDGET`] all-channel searches or
+/// [`crate::glossary_query::QUERY_BUDGET`] planned message searches or
 /// this seed's own search cap, or past the tighter of the state's
-/// time budget and this seed's own retrieval time. Another seed's
-/// overrun never narrows either cap. Every
+/// time budget and this seed's own retrieval time. Each planned query
+/// and link token runs over this channel and the rest as two disjoint
+/// scopes, with today's limit per scope (`#3463`), and it still counts
+/// as one search with its hit counts summed. Ranking afterwards keeps
+/// its shape; it just stops being the only defence, because a merged
+/// search cut to its limit across channels and trimmed everything
+/// older than the newest point any channel stopped on, so a busy
+/// foreign channel could spend this one's limit and row budget before
+/// the resolver ranked anything. What partitioning doesn't promise is
+/// worth saying too: within one channel, search is still newest-first
+/// under a limit and a row budget, so this channel's own newer usages
+/// can still keep its older definition out of a twelve-hit answer.
+/// Another seed's overrun never narrows either cap. Every
 /// search and candidate is recorded in `trace`, and what it spent
 /// joins `spend`.
 #[allow(clippy::too_many_arguments)]
@@ -2736,26 +2808,43 @@ async fn glossary_retrieval(
     trace.head = split.head.clone();
     trace.qualifier = split.qualifier.clone();
     let target = HeadTarget::new(selected, &split);
-    let channels = state.all_channels();
+    // This channel and the rest, disjoint (`#3463`).
+    // `server_search::search` already takes the channel list, and
+    // reply extraction already hands it one channel, so a scoped
+    // search is neither a new API nor a new idea here. Each half keeps
+    // its own merge, which is the point: the merged answer cut to one
+    // limit across channels and discarded everything older than the
+    // newest point any channel stopped on, its row budget included.
+    // The duplicated work is parsing the query twice and rendering up
+    // to twice as many hits, both bounded and both small beside the
+    // cache search, since every channel still resolves its
+    // classification once and searches its copy once per query.
+    let (this_channel, the_rest): (Vec<_>, Vec<_>) = state
+        .all_channels()
+        .into_iter()
+        .partition(|channel| channel.id.as_str() == channel_id);
     let search = async |q: &str, limit: usize| -> Vec<Message> {
-        crate::server_search::search(
-            state,
-            caller,
-            channels.clone(),
-            &crate::server_search::Ask {
-                q: q.to_owned(),
-                tz: None,
-                below_ms: None,
-                limit: Some(limit),
-                // Evidence never comes from infrastructure (`#3468`): a
-                // definition answer teaches the glossary only through
-                // the thread recorded for its question.
-                include_system: false,
-            },
-        )
-        .await
-        .map(|answer| answer.hits)
-        .unwrap_or_default()
+        let ask = crate::server_search::Ask {
+            q: q.to_owned(),
+            tz: None,
+            below_ms: None,
+            limit: Some(limit),
+            // Evidence never comes from infrastructure (`#3468`): a
+            // definition answer teaches the glossary only through
+            // the thread recorded for its question.
+            include_system: false,
+        };
+        let (local, rest) = tokio::join!(
+            crate::server_search::search(state, caller, this_channel.clone(), &ask),
+            crate::server_search::search(state, caller, the_rest.clone(), &ask),
+        );
+        // Each scope fails on its own. One closure over every channel
+        // turned a single `Err` into no hits at all, so a store that
+        // couldn't answer a foreign channel's classification took
+        // this channel's answer down with it.
+        let mut hits = local.map(|answer| answer.hits).unwrap_or_default();
+        hits.extend(rest.map(|answer| answer.hits).unwrap_or_default());
+        hits
     };
     let mut strong = 0usize;
     // Thread-first: resolve the selected message from the cache alone.
@@ -2852,6 +2941,8 @@ async fn glossary_retrieval(
             break;
         }
         let began = std::time::Instant::now();
+        // Six hits per scope, one search against the budget, and the
+        // logged hit count sums both halves.
         let found = search(token, 6).await;
         searches += 1;
         let mut kept = 0;
@@ -2891,7 +2982,9 @@ async fn glossary_retrieval(
         .iter()
         .filter(|(fit, m)| fit.strong && m.channel_id.as_str() == channel_id)
         .count();
-    // Global searches, head first, rarity-weighted by definitional fit.
+    // Global searches, head first, rarity-weighted by definitional
+    // fit. Twelve hits per scope, one search against the budget per
+    // planned query, and the logged hit count sums both halves.
     let mut global: Vec<(HeadFit, Message)> = Vec::new();
     let mut searched_for: Vec<String> = Vec::new();
     if trace.stopped.is_none() {
@@ -3356,6 +3449,73 @@ fn miss_reason(sources: &[ShownSource], term: &str, head: &str) -> Dangling {
     }
 }
 
+/// A verified definition the scope gate turned away, kept across the
+/// seed's second attempt so a retry that declines still answers with
+/// the same honest miss the first attempt would have earned, term,
+/// definition and scope included.
+struct RefusedDefinition {
+    term: String,
+    definition: String,
+    scope: EvidenceScope,
+}
+
+/// The cross-channel miss, in words bounded retrieval can stand
+/// behind. It used to say nothing in this channel defined the term,
+/// which a capped cache searched under limits has never been able to
+/// prove, and which was plainly false wherever eligible evidence
+/// stood in front of a model that chose context instead.
+fn cross_channel_miss(
+    selected: &str,
+    refused: &RefusedDefinition,
+    searched_reason: &str,
+    references: Vec<EvidenceRef>,
+    trace: &mut crate::glossary_lookup_log::LookupRecord,
+) -> SeedResult {
+    trace.outcome = "miss_cross_channel_definition".to_owned();
+    trace.term = Some(refused.term.clone());
+    trace.definition = Some(refused.definition.clone());
+    let where_it_stood = match refused.scope {
+        EvidenceScope::AnotherChannel => "another channel defines it",
+        _ => "a document this channel hasn't mentioned defines it",
+    };
+    miss(
+        selected,
+        Dangling::UsageOnly,
+        &format!(
+            "I didn't find a definition in this channel for {:?}, though {where_it_stood}; \
+             this channel keeps its own glossary, so I didn't file that meaning here. \
+             {searched_reason}",
+            refused.term
+        ),
+        references,
+    )
+}
+
+/// A scope retry that came back unusable. Code already knows a
+/// defining shape stood in front of the model, since that's what
+/// bought the call, so garbage, a term outside the seed, an unlinked
+/// source or usage dressed up can't read as a miss: none of them is a
+/// judgement that this channel holds no definition. Only an explicit
+/// decline is. The record keeps an empty outcome, as every errored
+/// seed's does, so the caller stamps the error it answers with, and
+/// the node keeps its evidence, since Daily's lookup-error request
+/// still wants messages to point at.
+fn scope_retry_error(
+    selected: &str,
+    references: Vec<EvidenceRef>,
+    trace: &mut crate::glossary_lookup_log::LookupRecord,
+    code: &str,
+    why: &str,
+) -> SeedResult {
+    trace.error = Some(code.to_owned());
+    let mut node = bare_node(selected, Status::Dangling(Dangling::LookupError), true);
+    node.evidence = references;
+    seed_error(
+        node,
+        ResolveError::Summarizer(crate::summarize::SummaryError::Shape(why.to_owned())),
+    )
+}
+
 /// The first learned row a selection names, longest word span first, as
 /// the old selection probe chose it. A moved row still wins its
 /// span: the caller falls through to retrieval for that term rather
@@ -3487,7 +3647,13 @@ async fn resolve_seed(
             ResolveError::NotAvailable,
         );
     }
-    if policy.probe != Some(Probe::Retrieval) && spend.model_calls >= budget.model_calls {
+    // First attempts alone answer to the shared pool. A retry that
+    // simply incremented spend would let a pathological first term
+    // spend a later term's call, which is exactly the starvation the
+    // per-seed retrieval caps were built to prevent.
+    if policy.probe != Some(Probe::Retrieval)
+        && spend.model_calls.saturating_sub(spend.scope_retries) >= budget.model_calls
+    {
         trace.outcome = "unattempted_model_budget".to_owned();
         return seed_result(
             SeedState::Unattempted,
@@ -3538,34 +3704,31 @@ async fn resolve_seed(
         }
     };
     let space_form = selected.replace('-', " ").trim().to_owned();
-    let search_docs = |channel: Option<&str>| {
-        let mut hits = state
-            .documents
-            .search_documents(&doc_query, 5, channel, &visible)
-            .hits;
-        if space_form != selected {
-            for hit in state
-                .documents
-                .search_documents(
-                    &crate::search_query::parse(&space_form),
-                    5,
-                    channel,
-                    &visible,
-                )
-                .hits
-            {
+    // One pass per spelling, with the mention scope beside each hit:
+    // searching mentioned documents and then every document cloned
+    // the whole fetched cache twice per seed, four times for a
+    // hyphenated term, and the two lists haven't moved.
+    let (mut mentioned_docs, mut every_doc) = state
+        .documents
+        .search_documents_by_mention(&doc_query, 5, channel_id, &visible);
+    if space_form != selected {
+        let (mentioned, every) = state.documents.search_documents_by_mention(
+            &crate::search_query::parse(&space_form),
+            5,
+            channel_id,
+            &visible,
+        );
+        for (hits, more) in [(&mut mentioned_docs, mentioned), (&mut every_doc, every)] {
+            for hit in more {
                 if hits.len() < 5 && !hits.iter().any(|held| held.key == hit.key) {
                     hits.push(hit);
                 }
             }
         }
-        hits
-    };
-    let mut doc_hits: Vec<(crate::documents::DocSearchHit, bool)> = search_docs(Some(channel_id))
-        .into_iter()
-        .map(|hit| (hit, true))
-        .collect();
-    for hit in search_docs(None) {
+    }
+    let mut doc_hits: Vec<(crate::documents::DocSearchHit, bool)> =
+        mentioned_docs.into_iter().map(|hit| (hit, true)).collect();
+    for hit in every_doc {
         if doc_hits.len() < 5 && !doc_hits.iter().any(|(held, _)| held.key == hit.key) {
             doc_hits.push((hit, false));
         }
@@ -3582,7 +3745,7 @@ async fn resolve_seed(
             Vec::new(),
         );
     }
-    let (evidence, sources) = shown_evidence(state, channel_id, &hits, &doc_hits);
+    let (mut evidence, mut sources) = shown_evidence(state, channel_id, &hits, &doc_hits);
     let references: Vec<EvidenceRef> = sources.iter().map(|s| s.reference.clone()).collect();
     // A retrieval probe stops here: evidence means a local candidate
     // that names the head on word boundaries with a definitional cue,
@@ -3608,7 +3771,15 @@ async fn resolve_seed(
             references,
         );
     };
-    // 3. One model step: pick the logical term, define it from evidence.
+    // 3. The model step: pick the logical term, define it from
+    // evidence. Once, ordinarily. A seed whose first attempt chose
+    // context beside an eligible gloss gets one bounded second
+    // attempt over eligible sources alone (`#3463`), and both
+    // attempts run this same stretch, because a retry that skipped a
+    // gate would be a new hole rather than a repair. An operator's
+    // full probe retries too, since it exists to measure the real
+    // lookup; a retrieval probe already stopped above and still
+    // calls no model at all.
     let system = "You maintain a project glossary. From the fenced evidence only, decide what \
 the reader's selected words mean. Choose the logical term: the shorter name when the phrase \
 around it is just this instance of it, the full phrase when the phrase itself is the named \
@@ -3623,156 +3794,269 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
         .as_deref()
         .map(|q| format!("Qualifier: {q}\n"))
         .unwrap_or_default();
-    let prompt = format!(
-        "Selected words: {selected}\nHead phrase: {}\n{qualifier_line}Containing line: {context}\n\nEvidence:\n{}",
-        trace.head,
-        untrusted::fenced(&evidence)
-    );
     let model = state
         .catchup_model
         .as_deref()
         .unwrap_or("side-agent")
         .to_owned();
     trace.model = Some(model.clone());
-    let model_started = std::time::Instant::now();
-    spend.model_calls += 1;
-    let raw = agent.complete_prompt(system, &prompt).await;
-    trace.ms.model = u64::try_from(model_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let raw = match raw {
-        Ok(raw) => raw,
-        Err(crate::summarize::SummaryError::NotConfigured(_)) => {
+    // What the scope gate refused, once it has. Its presence is also
+    // what makes this the second attempt, and the retry's evidence
+    // holds eligible sources alone, so the loop can't come round a
+    // third time: nothing left in it can fail the scope gate.
+    let mut refused: Option<RefusedDefinition> = None;
+    let (term, definition_text, chosen_at) = loop {
+        let prompt = format!(
+        "Selected words: {selected}\nHead phrase: {}\n{qualifier_line}Containing line: {context}\n\nEvidence:\n{}",
+        trace.head,
+        untrusted::fenced(&evidence)
+    );
+        let model_started = std::time::Instant::now();
+        spend.model_calls += 1;
+        if refused.is_some() {
+            // Charged where the call happens, a transport failure
+            // included: the call was made, and the log should say the
+            // model disobeyed once whatever the second attempt did.
+            spend.scope_retries += 1;
+            trace.scope_retry = true;
+        }
+        let raw = agent.complete_prompt(system, &prompt).await;
+        trace.ms.model = trace
+            .ms
+            .model
+            .saturating_add(u64::try_from(model_started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let raw = match raw {
+            Ok(raw) => raw,
+            Err(crate::summarize::SummaryError::NotConfigured(_)) => {
+                return seed_error(
+                    bare_node(&selected, Status::Unattempted(Unattempted::NoModel), true),
+                    ResolveError::NotAvailable,
+                );
+            }
+            Err(other) => {
+                let mut node = bare_node(&selected, Status::Dangling(Dangling::LookupError), true);
+                node.evidence = references;
+                return seed_error(node, ResolveError::Summarizer(other));
+            }
+        };
+        let parsed: Option<serde_json::Value> = serde_json::from_str(raw.trim()).ok();
+        // An explicit `{"term": null}` is the model judging the evidence
+        // it was shown. Everything else that names no term — text that
+        // isn't JSON, an object without the field, a term that isn't a
+        // string or stands empty — is an answer nobody can use. The first
+        // attempt keeps reading both as a decline, as it always has; the
+        // retry can't, because code knows a defining shape stood in front
+        // of the model there.
+        let declined = parsed.as_ref().is_some_and(|parsed| {
+            parsed.is_object() && parsed.get("term") == Some(&serde_json::Value::Null)
+        });
+        let parsed = parsed.unwrap_or(serde_json::Value::Null);
+        let term = parsed
+            .get("term")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        let Some(term) = term else {
+            if let Some(refused) = &refused {
+                if !declined {
+                    return scope_retry_error(
+                        &selected,
+                        references,
+                        trace,
+                        "scope_retry_garbage",
+                        "the glossary retry answered in a shape that can't be used",
+                    );
+                }
+                // The model has now judged the eligible evidence on its
+                // own and found no definition in it — the eligible gloss
+                // was a property copula or a status line, which the
+                // check's own documentation admits it can't tell apart.
+                // This miss is finally honest.
+                return cross_channel_miss(&selected, refused, &searched_reason, references, trace);
+            }
+            trace.outcome = "miss_model_declined".to_owned();
+            return miss(
+                &selected,
+                miss_reason(&sources, &selected, &trace.head),
+                &searched_reason,
+                references,
+            );
+        };
+        if term.chars().count() > dyn_gloss::MAX_SELECTION_CHARS
+            || term.split_whitespace().count() > dyn_gloss::MAX_TERM_WORDS
+        {
+            trace.error = Some("term_too_long".to_owned());
             return seed_error(
-                bare_node(&selected, Status::Unattempted(Unattempted::NoModel), true),
-                ResolveError::NotAvailable,
+                bare_node(&selected, Status::Dangling(Dangling::LookupError), true),
+                ResolveError::Summarizer(crate::summarize::SummaryError::Shape(
+                    "the glossary answer named a term longer than a selection may be".to_owned(),
+                )),
             );
         }
-        Err(other) => {
-            let mut node = bare_node(&selected, Status::Dangling(Dangling::LookupError), true);
-            node.evidence = references;
-            return seed_error(node, ResolveError::Summarizer(other));
-        }
-    };
-    let parsed: serde_json::Value =
-        serde_json::from_str(raw.trim()).unwrap_or(serde_json::Value::Null);
-    let term = parsed
-        .get("term")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned);
-    let Some(term) = term else {
-        trace.outcome = "miss_model_declined".to_owned();
-        return miss(
-            &selected,
-            miss_reason(&sources, &selected, &trace.head),
-            &searched_reason,
-            references,
-        );
-    };
-    if term.chars().count() > dyn_gloss::MAX_SELECTION_CHARS
-        || term.split_whitespace().count() > dyn_gloss::MAX_TERM_WORDS
-    {
-        trace.error = Some("term_too_long".to_owned());
-        return seed_error(
-            bare_node(&selected, Status::Dangling(Dangling::LookupError), true),
-            ResolveError::Summarizer(crate::summarize::SummaryError::Shape(
-                "the glossary answer named a term longer than a selection may be".to_owned(),
-            )),
-        );
-    }
-    let definition_text = parsed
-        .get("definition")
-        .and_then(serde_json::Value::as_str)
-        .map(|d| d.trim().replace('\n', " "))
-        .filter(|d| !d.is_empty())
-        .map(|d| {
-            d.chars()
-                .take(dyn_gloss::MAX_DEFINITION_CHARS)
-                .collect::<String>()
-        });
-    let Some(definition_text) = definition_text else {
-        trace.error = Some("no_definition".to_owned());
-        return seed_error(
-            bare_node(&selected, Status::Dangling(Dangling::LookupError), true),
-            ResolveError::Summarizer(crate::summarize::SummaryError::Shape(
-                "the glossary answer carried no definition".to_owned(),
-            )),
-        );
-    };
-    if !term_in_seed(&term, &selected, &trace.head) {
-        trace.outcome = "miss_term_not_in_seed".to_owned();
-        trace.term = Some(term);
-        trace.definition = Some(definition_text);
-        return miss(
-            &selected,
-            miss_reason(&sources, &selected, &trace.head),
-            &searched_reason,
-            references,
-        );
-    }
-    let source_kind = parsed
-        .get("source_kind")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let source_id = parsed
-        .get("source_id")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let chosen = sources.iter().find(|source| {
-        source.reference.kind.as_str() == source_kind && source.reference.id == source_id
-    });
-    let Some(chosen) = chosen else {
-        trace.outcome = "miss_unlinked_source".to_owned();
-        trace.term = Some(term);
-        trace.definition = Some(definition_text);
-        return miss(
-            &selected,
-            miss_reason(&sources, &selected, &trace.head),
-            &searched_reason,
-            references,
-        );
-    };
-    // The cheap-grounding gate. The old lookup asked only that the cited
-    // source be among the hits, and compared the definition with the
-    // containing line alone, so any usage the model dressed up became a
-    // learned row. Now the shown source itself must define the term.
-    if !explicit_definition(&term, &definition_text, &chosen.check) {
-        trace.outcome = "miss_usage_only".to_owned();
-        trace.term = Some(term.clone());
-        trace.definition = Some(definition_text);
-        return miss(
-            &selected,
-            miss_reason(&sources, &term, &trace.head),
-            &searched_reason,
-            references,
-        );
-    }
-    // The scope gate (`#3463`), after the definition check so the
-    // outcome names a real definition turned away rather than usage
-    // dressed up. The prompt already calls these sources context
-    // only, and code doesn't rely on the model obeying it: a meaning
-    // another channel or an unmentioned document carries never lands
-    // in this channel's glossary, and the miss says where it stood so
-    // a reader isn't told nothing was found.
-    if !chosen.scope.may_define() {
-        trace.outcome = "miss_cross_channel_definition".to_owned();
-        trace.term = Some(term.clone());
-        trace.definition = Some(definition_text);
-        let where_it_stood = match chosen.scope {
-            EvidenceScope::AnotherChannel => "another channel defines it",
-            _ => "a document this channel hasn't mentioned defines it",
+        let definition_text = parsed
+            .get("definition")
+            .and_then(serde_json::Value::as_str)
+            .map(|d| d.trim().replace('\n', " "))
+            .filter(|d| !d.is_empty())
+            .map(|d| {
+                d.chars()
+                    .take(dyn_gloss::MAX_DEFINITION_CHARS)
+                    .collect::<String>()
+            });
+        let Some(definition_text) = definition_text else {
+            trace.error = Some("no_definition".to_owned());
+            return seed_error(
+                bare_node(&selected, Status::Dangling(Dangling::LookupError), true),
+                ResolveError::Summarizer(crate::summarize::SummaryError::Shape(
+                    "the glossary answer carried no definition".to_owned(),
+                )),
+            );
         };
-        return miss(
-            &selected,
-            Dangling::UsageOnly,
-            &format!(
-                "Nothing in this channel defines {term:?} yet, though {where_it_stood}; \
-                 this channel keeps its own glossary, so I didn't file that meaning here. \
-                 {searched_reason}"
-            ),
-            references,
-        );
-    }
+        if !term_in_seed(&term, &selected, &trace.head) {
+            if refused.is_some() {
+                return scope_retry_error(
+                    &selected,
+                    references,
+                    trace,
+                    "scope_retry_term_not_in_seed",
+                    "the glossary retry answered about a term outside the selection",
+                );
+            }
+            trace.outcome = "miss_term_not_in_seed".to_owned();
+            trace.term = Some(term);
+            trace.definition = Some(definition_text);
+            return miss(
+                &selected,
+                miss_reason(&sources, &selected, &trace.head),
+                &searched_reason,
+                references,
+            );
+        }
+        let source_kind = parsed
+            .get("source_kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let source_id = parsed
+            .get("source_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let chosen_at = sources.iter().position(|source| {
+            source.reference.kind.as_str() == source_kind && source.reference.id == source_id
+        });
+        let Some(chosen_at) = chosen_at else {
+            if refused.is_some() {
+                return scope_retry_error(
+                    &selected,
+                    references,
+                    trace,
+                    "scope_retry_unlinked_source",
+                    "the glossary retry cited a source it wasn't shown",
+                );
+            }
+            trace.outcome = "miss_unlinked_source".to_owned();
+            trace.term = Some(term);
+            trace.definition = Some(definition_text);
+            return miss(
+                &selected,
+                miss_reason(&sources, &selected, &trace.head),
+                &searched_reason,
+                references,
+            );
+        };
+        let chosen = &sources[chosen_at];
+        // The cheap-grounding gate. The old lookup asked only that the cited
+        // source be among the hits, and compared the definition with the
+        // containing line alone, so any usage the model dressed up became a
+        // learned row. Now the shown source itself must define the term.
+        if !explicit_definition(&term, &definition_text, &chosen.check) {
+            if refused.is_some() {
+                // The same reasoning as garbage: a defining shape stood
+                // in the retry's evidence and the model answered from
+                // something else, or paraphrased it past recognition.
+                // Neither says this channel holds no definition.
+                return scope_retry_error(
+                    &selected,
+                    references,
+                    trace,
+                    "scope_retry_usage_only",
+                    "the glossary retry cited a source that doesn't define the term",
+                );
+            }
+            trace.outcome = "miss_usage_only".to_owned();
+            trace.term = Some(term.clone());
+            trace.definition = Some(definition_text);
+            return miss(
+                &selected,
+                miss_reason(&sources, &term, &trace.head),
+                &searched_reason,
+                references,
+            );
+        }
+        // The scope gate (`#3463`), after the definition check so the
+        // outcome names a real definition turned away rather than usage
+        // dressed up. The prompt already calls these sources context
+        // only, and code doesn't rely on the model obeying it: a meaning
+        // another channel or an unmentioned document carries never lands
+        // in this channel's glossary.
+        //
+        // Refusing it isn't the end, though, and turning it straight into
+        // a miss was the review's finding: the gate exists for a model
+        // that disobeys the prompt, so it shouldn't convert that
+        // disobedience into a factual claim about the channel, least of
+        // all where a local definition stood in the same evidence ranked
+        // ahead of the foreign one. Code doesn't guess the definition
+        // itself — handing the foreign meaning to a local source would
+        // file another team's words under a local citation wherever the
+        // vocabularies overlapped, and the folded gloss alone is a
+        // fragment no reader would recognise. It asks once more instead,
+        // and only where an eligible source carries an explicit gloss for
+        // the term the model named. That condition matters: without it,
+        // the common disobedience, a foreign definition beside local
+        // usages where the model should simply have declined, would buy a
+        // second call that can only decline again.
+        if !chosen.scope.may_define() {
+            let turned_away = RefusedDefinition {
+                term: term.clone(),
+                definition: definition_text,
+                scope: chosen.scope,
+            };
+            // `refused` is still empty here however the loop got here,
+            // since a retry's evidence holds nothing this gate can
+            // refuse. The check says the bound in code rather than only
+            // in that argument.
+            if !budget.scope_retry
+                || refused.is_some()
+                || !sources.iter().any(|source| {
+                    source.scope.may_define() && has_explicit_gloss(&term, &source.check)
+                })
+            {
+                return cross_channel_miss(
+                    &selected,
+                    &turned_away,
+                    &searched_reason,
+                    references,
+                    trace,
+                );
+            }
+            refused = Some(turned_away);
+            // Eligible sources alone, rebuilt through the same cut.
+            // They already stood first in it, so the retry can't show
+            // less of them than the first call did, and no foreign scope
+            // or excerpt reaches the second prompt at all.
+            let local_hits: Vec<Message> = hits
+                .iter()
+                .filter(|message| message.channel_id.as_str() == channel_id)
+                .cloned()
+                .collect();
+            let mentioned_docs: Vec<_> =
+                doc_hits.iter().filter(|(_, here)| *here).cloned().collect();
+            (evidence, sources) = shown_evidence(state, channel_id, &local_hits, &mentioned_docs);
+            continue;
+        }
+        break (term, definition_text, chosen_at);
+    };
+    let chosen = &sources[chosen_at];
     // The model's term may be a span the short-circuit never tried, as
     // with a reviewed name in the middle of a selection. Recheck before
     // filing, so a learned row never shadows a held definition. A probe
@@ -5069,12 +5353,17 @@ mod tests {
     fn a_slow_first_term_cant_spend_the_later_terms_retrieval() {
         let one = Budget {
             model_calls: 1,
+            scope_retry: true,
             retrieval_searches: crate::glossary_query::QUERY_BUDGET,
             retrieval_ms: 4_000,
         };
         for terms in [1, 2, 5, 12] {
             let batch = one.for_terms(terms);
-            assert_eq!(batch.model_calls, terms, "only model calls pool");
+            assert_eq!(batch.model_calls, terms, "only first attempts pool");
+            assert!(
+                batch.scope_retry,
+                "the retry belongs to each seed, so it doesn't scale or vanish"
+            );
             assert_eq!(
                 batch.retrieval_caps(4_000),
                 (crate::glossary_query::QUERY_BUDGET, 4_000),
@@ -5107,6 +5396,9 @@ mod tests {
         spend.retrieval_ms = spend.retrieval_ms.saturating_add(9_000);
         assert_eq!(spend.retrieval_ms, 9_000);
         assert_eq!(one.for_terms(5).retrieval_caps(4_000).1, 4_000);
+        // Reply extraction reads one channel's own thread, so nothing
+        // it meets can fail the scope gate and it buys no retry.
+        assert!(!Budget::reply().scope_retry);
     }
 
     /// The one grounded verdict the shared closure changes. The old

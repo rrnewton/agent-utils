@@ -78,6 +78,6 @@
     "Channel composition isn't part of a series identity. A channel enabled mid-window changes what an aggregate covers, and the channel count is what says so.",
     "No target and no alert stand on these numbers yet. A few weeks of quiet and busy days kept apart come first.",
     "Term names stay in the authenticated glossary panel and the local text report. Whether they may also appear in a private report is still the owner's decision, so this export doesn't carry them.",
-    "Candidates are glossary terms in the shown bodies plus what the model reported unknown, so pidgin nobody registered or reported still isn't counted."
+    "Candidates are glossary terms in the shown bodies plus what the model reported unknown, so pidgin outside the kept register still isn't a candidate, though its label shapes get counts of their own."
   ]
 }

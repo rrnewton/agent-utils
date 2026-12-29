@@ -152,11 +152,14 @@ pub struct Host<'a> {
 /// Resources one calibration step spent, as the receipt files them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpendReceipt {
-    /// Model calls made.
+    /// Model calls made, a term's bounded scope retry included: the
+    /// receipt reports the true total, even though that retry stands
+    /// outside the batch's shared pool of first attempts.
     pub model_calls: usize,
     /// Searches counted here, which isn't every read retrieval made.
     /// Reply extraction counts each search page it asked for, a failed
-    /// page included, and a lookup counts its all-channel searches. An
+    /// page included, and a lookup counts its planned message searches,
+    /// each run over this channel and the rest apart and counted once. An
     /// extraction that read a recorded definition thread asked for no
     /// page (`#3467`), so it counts none. Document searches, thread and
     /// recent-channel scans, and a snapshot's source check per learned
@@ -164,7 +167,7 @@ pub struct SpendReceipt {
     pub retrieval_searches: usize,
     /// Milliseconds the counted retrieval took, failures included. A
     /// lookup's span runs from its thread and recent-channel scans
-    /// through its all-channel searches, while its document search and
+    /// through its planned message searches, while its document search and
     /// every snapshot source check stay outside it; reply extraction
     /// charges its whole paging loop, an error exit included, or its
     /// recorded-thread scan where it read one instead.
@@ -2884,8 +2887,9 @@ pub async fn learn_after_summary(
     }
     let mut unresolved = Vec::new();
     // One resolution for the batch. Calibration still decides how many
-    // terms it sends and in what order; only the model calls form a shared
-    // pool, and retrieval searches and time stay caps on each term, so
+    // terms it sends and in what order; only the first model attempts
+    // form a shared pool, while a term's bounded scope retry and its
+    // retrieval searches and time stay caps on that term, so
     // a pathological first term can't spend what the later ones were
     // given and leave them reading as misses. Batching does move the
     // lookup logs, though: they write after the whole batch in seed
@@ -3016,8 +3020,9 @@ pub async fn learn_after_summary(
                 &edges,
             ));
         } else if answer.state == SeedState::Unattempted {
-            // Daily gives the batch one model call per term, so this
-            // can't arise today. It still mustn't fold into a miss if
+            // Daily gives the batch one first model attempt per term,
+            // and a term's scope retry can't spend a later term's, so
+            // this can't arise today. It still mustn't fold into a miss if
             // that changes: Daily caps a term nobody looked up rather
             // than asking the coding agent about it as unknown.
             receipt.unattempted.push(UnattemptedTerm {

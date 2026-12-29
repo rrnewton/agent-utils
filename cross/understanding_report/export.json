@@ -150,11 +150,11 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
             "record_version": 6,
             "model": "model-a",
             "prompt_fingerprint": 111,
-            "reference_extractor": "shown-reference-shapes/v1",
+            "reference_extractor": "shown-reference-shapes/v2",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -200,7 +200,9 @@
                 "configured_reference_ids",
                 "definitions_the_glossary_does_not_hold",
                 "deictic_antecedent_resolution",
+                "direct_reference_paths_hashes_and_mentions",
                 "direct_reference_targets",
+                "emoji_and_noun_form_short_references",
                 "label_shape_meanings",
                 "model_proposed_dependencies",
                 "one_click_discuss_panel",
@@ -280,11 +282,11 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
             "record_version": 6,
             "model": "model-a",
             "prompt_fingerprint": 111,
-            "reference_extractor": "shown-reference-shapes/v1",
+            "reference_extractor": "shown-reference-shapes/v2",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -330,8 +332,11 @@
                 "configured_reference_ids",
                 "definitions_the_glossary_does_not_hold",
                 "deictic_antecedent_resolution",
+                "direct_reference_paths_hashes_and_mentions",
                 "direct_reference_targets",
+                "emoji_and_noun_form_short_references",
                 "label_shape_meanings",
+                "labels_in_the_cut_or_missing_unknown_list",
                 "model_proposed_dependencies",
                 "one_click_discuss_panel",
                 "ordinary_pronouns_and_demonstratives",
@@ -438,7 +443,9 @@
                 "configured_reference_ids",
                 "definitions_the_glossary_does_not_hold",
                 "deictic_antecedent_resolution",
+                "direct_reference_paths_hashes_and_mentions",
                 "direct_reference_targets",
+                "emoji_and_noun_form_short_references",
                 "label_shape_meanings",
                 "model_proposed_dependencies",
                 "one_click_discuss_panel",
@@ -518,11 +525,11 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
             "record_version": 6,
             "model": "",
             "prompt_fingerprint": 0,
-            "reference_extractor": "shown-reference-shapes/v1",
+            "reference_extractor": "shown-reference-shapes/v2",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -568,7 +575,9 @@
                 "configured_reference_ids",
                 "definitions_the_glossary_does_not_hold",
                 "deictic_antecedent_resolution",
+                "direct_reference_paths_hashes_and_mentions",
                 "direct_reference_targets",
+                "emoji_and_noun_form_short_references",
                 "label_shape_meanings",
                 "model_proposed_dependencies",
                 "one_click_discuss_panel",
@@ -639,11 +648,11 @@
         },
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
             "record_version": 6,
             "model": "model-a",
             "prompt_fingerprint": 111,
-            "reference_extractor": "shown-reference-shapes/v1",
+            "reference_extractor": "shown-reference-shapes/v2",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -689,8 +698,11 @@
                 "configured_reference_ids",
                 "definitions_the_glossary_does_not_hold",
                 "deictic_antecedent_resolution",
+                "direct_reference_paths_hashes_and_mentions",
                 "direct_reference_targets",
+                "emoji_and_noun_form_short_references",
                 "label_shape_meanings",
+                "labels_in_the_cut_or_missing_unknown_list",
                 "model_proposed_dependencies",
                 "one_click_discuss_panel",
                 "ordinary_pronouns_and_demonstratives",
@@ -767,11 +779,11 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
             "record_version": 6,
             "model": "model-b",
             "prompt_fingerprint": 111,
-            "reference_extractor": "shown-reference-shapes/v1",
+            "reference_extractor": "shown-reference-shapes/v2",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -817,7 +829,9 @@
                 "configured_reference_ids",
                 "definitions_the_glossary_does_not_hold",
                 "deictic_antecedent_resolution",
+                "direct_reference_paths_hashes_and_mentions",
                 "direct_reference_targets",
+                "emoji_and_noun_form_short_references",
                 "label_shape_meanings",
                 "model_proposed_dependencies",
                 "one_click_discuss_panel",
@@ -897,11 +911,11 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
             "record_version": 6,
             "model": "",
             "prompt_fingerprint": 0,
-            "reference_extractor": "shown-reference-shapes/v1",
+            "reference_extractor": "shown-reference-shapes/v2",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -947,7 +961,9 @@
                 "configured_reference_ids",
                 "definitions_the_glossary_does_not_hold",
                 "deictic_antecedent_resolution",
+                "direct_reference_paths_hashes_and_mentions",
                 "direct_reference_targets",
+                "emoji_and_noun_form_short_references",
                 "label_shape_meanings",
                 "model_proposed_dependencies",
                 "one_click_discuss_panel",
@@ -1018,11 +1034,11 @@
         },
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
             "record_version": 6,
             "model": "model-b",
             "prompt_fingerprint": 111,
-            "reference_extractor": "shown-reference-shapes/v1",
+            "reference_extractor": "shown-reference-shapes/v2",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -1068,7 +1084,9 @@
                 "configured_reference_ids",
                 "definitions_the_glossary_does_not_hold",
                 "deictic_antecedent_resolution",
+                "direct_reference_paths_hashes_and_mentions",
                 "direct_reference_targets",
+                "emoji_and_noun_form_short_references",
                 "label_shape_meanings",
                 "model_proposed_dependencies",
                 "one_click_discuss_panel",
@@ -1268,11 +1286,11 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
         "record_version": 6,
         "model": "model-a",
         "prompt_fingerprint": 111,
-        "reference_extractor": "shown-reference-shapes/v1",
+        "reference_extractor": "shown-reference-shapes/v2",
         "glossary_cap": 8,
         "daily_max_messages": 400
       },
@@ -1318,7 +1336,9 @@
             "configured_reference_ids",
             "definitions_the_glossary_does_not_hold",
             "deictic_antecedent_resolution",
+            "direct_reference_paths_hashes_and_mentions",
             "direct_reference_targets",
+            "emoji_and_noun_form_short_references",
             "label_shape_meanings",
             "model_proposed_dependencies",
             "one_click_discuss_panel",
@@ -1426,8 +1446,11 @@
             "configured_reference_ids",
             "definitions_the_glossary_does_not_hold",
             "deictic_antecedent_resolution",
+            "direct_reference_paths_hashes_and_mentions",
             "direct_reference_targets",
+            "emoji_and_noun_form_short_references",
             "label_shape_meanings",
+            "labels_in_the_cut_or_missing_unknown_list",
             "model_proposed_dependencies",
             "one_click_discuss_panel",
             "ordinary_pronouns_and_demonstratives",
@@ -1534,8 +1557,11 @@
             "configured_reference_ids",
             "definitions_the_glossary_does_not_hold",
             "deictic_antecedent_resolution",
+            "direct_reference_paths_hashes_and_mentions",
             "direct_reference_targets",
+            "emoji_and_noun_form_short_references",
             "label_shape_meanings",
+            "labels_in_the_cut_or_missing_unknown_list",
             "model_proposed_dependencies",
             "one_click_discuss_panel",
             "ordinary_pronouns_and_demonstratives",
@@ -1640,7 +1666,9 @@
             "configured_reference_ids",
             "definitions_the_glossary_does_not_hold",
             "deictic_antecedent_resolution",
+            "direct_reference_paths_hashes_and_mentions",
             "direct_reference_targets",
+            "emoji_and_noun_form_short_references",
             "label_shape_meanings",
             "model_proposed_dependencies",
             "one_click_discuss_panel",
@@ -1713,11 +1741,11 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
         "record_version": 6,
         "model": "",
         "prompt_fingerprint": 0,
-        "reference_extractor": "shown-reference-shapes/v1",
+        "reference_extractor": "shown-reference-shapes/v2",
         "glossary_cap": 8,
         "daily_max_messages": 400
       },
@@ -1763,7 +1791,9 @@
             "configured_reference_ids",
             "definitions_the_glossary_does_not_hold",
             "deictic_antecedent_resolution",
+            "direct_reference_paths_hashes_and_mentions",
             "direct_reference_targets",
+            "emoji_and_noun_form_short_references",
             "label_shape_meanings",
             "model_proposed_dependencies",
             "one_click_discuss_panel",
@@ -1869,7 +1899,9 @@
             "configured_reference_ids",
             "definitions_the_glossary_does_not_hold",
             "deictic_antecedent_resolution",
+            "direct_reference_paths_hashes_and_mentions",
             "direct_reference_targets",
+            "emoji_and_noun_form_short_references",
             "label_shape_meanings",
             "model_proposed_dependencies",
             "one_click_discuss_panel",
@@ -1940,11 +1972,11 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v8",
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v9",
         "record_version": 6,
         "model": "model-b",
         "prompt_fingerprint": 111,
-        "reference_extractor": "shown-reference-shapes/v1",
+        "reference_extractor": "shown-reference-shapes/v2",
         "glossary_cap": 8,
         "daily_max_messages": 400
       },
@@ -1990,7 +2022,9 @@
             "configured_reference_ids",
             "definitions_the_glossary_does_not_hold",
             "deictic_antecedent_resolution",
+            "direct_reference_paths_hashes_and_mentions",
             "direct_reference_targets",
+            "emoji_and_noun_form_short_references",
             "label_shape_meanings",
             "model_proposed_dependencies",
             "one_click_discuss_panel",
@@ -2133,6 +2167,6 @@
     "Channel composition isn't part of a series identity. A channel enabled mid-window changes what an aggregate covers, and the channel count is what says so.",
     "No target and no alert stand on these numbers yet. A few weeks of quiet and busy days kept apart come first.",
     "Term names stay in the authenticated glossary panel and the local text report. Whether they may also appear in a private report is still the owner's decision, so this export doesn't carry them.",
-    "Candidates are glossary terms in the shown bodies plus what the model reported unknown, so pidgin nobody registered or reported still isn't counted."
+    "Candidates are glossary terms in the shown bodies plus what the model reported unknown, so pidgin outside the kept register still isn't a candidate, though its label shapes get counts of their own."
   ]
 }

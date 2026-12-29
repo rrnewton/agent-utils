@@ -5,7 +5,7 @@
 //! a count nobody had checked would have been a guess with a number
 //! on it. This module is the extractor, and its claim is deliberately
 //! narrower than the classes' names suggest. It counts explicit
-//! shapes in prose — an unregistered acronym or label, an address or
+//! shapes in prose — an acronym or label outside the kept register, an address or
 //! a bare issue reference, a closed list of phrases that point at
 //! something outside themselves — and it says nothing about what any
 //! of them means. A label shape isn't internal pidgin until somebody
@@ -22,22 +22,48 @@
 //! precision, though, and the distinction matters as much here as it
 //! does for stale-gloss detection: synthetic lines prove the rules do
 //! what they say, while how often a real channel's caps words are
-//! labels stays unmeasured until an operator labels real days. On
-//! the fixtures as they stand, labels read 73 hits with 2 false
-//! positives and 7 misses, linked references 8 with none of either,
-//! bare references 9 with a bus route invented, and deictic phrases
-//! 19 with a grammar example invented. Mixed-case names, spelled
-//! numbers, plurals, decimals and a shouted line's acronym are the
-//! label misses, and they're priced in the test rather than chased
-//! with rules that would invent ordinary words. The
-//! record names that too, and the shapes don't join the candidate
-//! denominator, spend a learning budget, or ask a coding agent
-//! anything. Counting is the whole of it for now.
+//! labels stays unmeasured until an operator labels real days.
+//!
+//! The first version's corpus didn't measure ordinary English in
+//! quantity, and the cold review of `#3463
+//! glossary-reference-classes` showed what that hid: `Tests 3` stood
+//! as one false positive where sentence-initial counts were a
+//! systematic shape the extractor counted every time. The corpus now
+//! carries counts at sentence starts, behind headings and bullets,
+//! beside clocks, and in closed heads used as verbs, and the label
+//! rule asks an open capitalised head to earn its capital. The
+//! fixtures look worse for it, which is the measurement improving
+//! rather than the extractor getting worse. On them as they stand,
+//! labels read 84 hits with 6 false positives and 10 misses, linked
+//! references 12 with none of either, bare references 12 with a bus
+//! route and a tilde fence invented, and deictic phrases 20 with a
+//! grammar example invented. The label false positives are a shout,
+//! a mid-sentence heading count, two closed heads used as verbs, a
+//! tilde fence and a hex hash; the misses are mixed-case names,
+//! spelled numbers, plurals, a decimal, a shouted line's acronym,
+//! and a real label at a sentence or heading start, which nobody can
+//! tell from a count by shape alone. They're priced in the test
+//! rather than chased with rules that would invent ordinary words.
+//!
+//! Direct references also cover less than the name suggests, and the
+//! record says so rather than this comment alone: no configured ids,
+//! no file paths, no commit hashes, no user mentions, and neither
+//! the emoji nor the noun form of a short reference. A shouted list
+//! such as `CI KVM API JSON`, non-ASCII capitals, and an IPv4-looking
+//! host with impossible octets stay residuals of the same kind. The
+//! shapes don't join the candidate denominator, spend a learning
+//! budget, or ask a coding agent anything. Counting is the whole of
+//! it for now.
 //!
 //! Code and channel markup aren't prose. Fences, inline code and
 //! `<#C…>` references wear the hashtag parser's own mask, so a URL in
 //! an example and a `#123` in a snippet don't read as references the
 //! channel made, and both modules keep one idea of what code is.
+//! Tilde fences and indented code aren't code to that parser, so
+//! their contents still count here. Changing the shared mask would
+//! move hashtag extraction everywhere, which is a bigger decision
+//! than this metric should make on its own, so the corpus prices the
+//! leak instead.
 
 use std::collections::BTreeSet;
 
@@ -49,15 +75,15 @@ use crate::glossary_dynamic::normalize;
 /// that changes the counts moves this and the metric's series with
 /// it, since an aggregate sums one series and mustn't pool two ideas
 /// of what a label is.
-pub const REFERENCE_EXTRACTOR: &str = "shown-reference-shapes/v1";
+pub const REFERENCE_EXTRACTOR: &str = "shown-reference-shapes/v2";
 
 /// Every shape one set of shown bodies held, occurrences in the order
 /// they stood. The metric stores counts alone; the names exist so the
 /// fixtures can judge the extractor occurrence by occurrence.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReferenceShapes {
-    /// Acronyms, ordinal labels and hashtags nobody registered or
-    /// reported unknown, canonicalised (`CI`, `Row 7`, `#kvm`).
+    /// Acronyms, ordinal labels and hashtags outside the kept
+    /// register, canonicalised (`CI`, `Row 7`, `#kvm`).
     pub labels: Vec<String>,
     /// Addresses the text carried whole.
     pub linked: Vec<String>,
@@ -73,7 +99,7 @@ pub struct ReferenceShapes {
 /// counts the export does rather than a second, richer copy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReferenceCounts {
-    /// Distinct unregistered label shapes.
+    /// Distinct label shapes outside the kept register.
     pub labels: usize,
     /// Their occurrences in the shown bodies.
     pub label_occurrences: usize,
@@ -105,7 +131,9 @@ impl ReferenceShapes {
         ReferenceCounts {
             labels: distinct(&self.labels),
             label_occurrences: self.labels.len(),
-            linked_references: distinct(&self.linked),
+            // A path is case-sensitive, so `/A` and `/a` stay two
+            // addresses rather than merging under a fold.
+            linked_references: self.linked.iter().collect::<BTreeSet<_>>().len(),
             linked_occurrences: self.linked.len(),
             bare_references: distinct(&self.bare),
             bare_occurrences: self.bare.len(),
@@ -143,6 +171,8 @@ const DEICTIC_PHRASES: &[&str] = &[
     "mentioned above",
     "mentioned below",
     "the aforementioned",
+    "above-mentioned",
+    "below-mentioned",
     "aforementioned",
     "the one above",
     "the one below",
@@ -367,112 +397,182 @@ fn prose(chars: &[char], masked: &[bool]) -> String {
         .collect()
 }
 
-/// Addresses the prose carried whole, with their spans. A Slack
+/// Addresses the prose carried whole. A Slack
 /// `<https://…|words>` ends at its bar and a Markdown target at its
 /// bracket, while sentence punctuation behind a bare address belongs
 /// to the sentence. The host has to look like one, or `https://x` in
-/// an example would count beside a real link.
-fn linked_spans(chars: &[char], masked: &[bool]) -> Vec<(usize, usize, String)> {
+/// an example would count beside a real link. Only `http`, `https`
+/// and `www.` count, because those are the addresses a reader could
+/// open from the text; every address-shaped run the scanner examines
+/// gets masked either way, refused ones and other schemes included,
+/// since none of a malformed address's insides are prose the channel
+/// wrote as words.
+///
+/// Every step either consumes a run or moves one character. That
+/// guarantee is written down because the first version didn't have
+/// it: `www.` carried a scheme length of 0, the refused-host branch
+/// advanced by that length, and a body holding `www.` spun Daily's
+/// worker forever (`#3463 glossary-reference-classes`).
+fn linked_spans(chars: &[char], masked: &mut [bool]) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < chars.len() {
-        if masked[i]
-            || !(chars[i].eq_ignore_ascii_case(&'h') || chars[i].eq_ignore_ascii_case(&'w'))
-        {
-            i += 1;
-            continue;
-        }
-        let rest: String = chars[i..(i + 8).min(chars.len())]
-            .iter()
-            .collect::<String>()
-            .to_ascii_lowercase();
-        let scheme = if rest.starts_with("https://") {
-            8
-        } else if rest.starts_with("http://") {
-            7
-        } else if rest.starts_with("www.")
-            && (i == 0
-                || !(chars[i - 1].is_alphanumeric() || matches!(chars[i - 1], '.' | '@' | '/')))
-        {
-            0
-        } else {
-            i += 1;
-            continue;
-        };
-        let mut end = i + scheme;
-        while end < chars.len()
-            && !masked[end]
-            && !chars[end].is_whitespace()
-            && !matches!(chars[end], '<' | '>' | '"' | '|' | '`')
-        {
-            end += 1;
-        }
-        // Sentence and bracket furniture, with a bracket the address
-        // itself opened kept whole.
-        let mut trimmed = end;
-        while trimmed > i + scheme {
-            let last = chars[trimmed - 1];
-            let opens = match last {
-                ')' => Some('('),
-                ']' => Some('['),
-                '}' => Some('{'),
-                _ => None,
-            };
-            if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '\u{2019}') {
-                trimmed -= 1;
-            } else if let Some(open) = opens {
-                let held = &chars[i..trimmed];
-                if held.iter().filter(|c| **c == open).count()
-                    < held.iter().filter(|c| **c == last).count()
-                {
-                    trimmed -= 1;
-                } else {
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-        let address: String = chars[i..trimmed].iter().collect();
-        let host = address[scheme..]
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or_default()
-            .rsplit('@')
-            .next()
-            .unwrap_or_default()
-            .split(':')
-            .next()
-            .unwrap_or_default();
-        if host == "localhost"
-            || (host.contains('.')
-                && host
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
-                && host
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphanumeric())
-                && host
-                    .chars()
-                    .last()
-                    .is_some_and(|c| c.is_ascii_alphanumeric()))
-        {
-            out.push((i, trimmed, address));
-            i = end.max(trimmed);
-        } else {
-            i += scheme;
-        }
+        let next = scan_address(chars, masked, i, &mut out);
+        debug_assert!(next > i, "the address scanner must always advance");
+        i = next.max(i + 1);
     }
     out
 }
 
+/// One scanner step at `i`, returning where the next one starts.
+fn scan_address(chars: &[char], masked: &mut [bool], i: usize, out: &mut Vec<String>) -> usize {
+    if masked[i] || !chars[i].is_ascii_alphabetic() {
+        return i + 1;
+    }
+    let rest: String = chars[i..(i + 8).min(chars.len())]
+        .iter()
+        .collect::<String>()
+        .to_ascii_lowercase();
+    // `counted` separates the addresses a reader could open from a
+    // run that only deserves hiding.
+    let (scheme, counted) = if rest.starts_with("https://") {
+        (8, true)
+    } else if rest.starts_with("http://") {
+        (7, true)
+    } else if rest.starts_with("www.")
+        && (i == 0 || !(chars[i - 1].is_alphanumeric() || matches!(chars[i - 1], '.' | '@' | '/')))
+    {
+        (0, true)
+    } else if let Some(scheme) = generic_scheme(chars, masked, i) {
+        (scheme, false)
+    } else {
+        return i + 1;
+    };
+    let mut end = i + scheme;
+    while end < chars.len()
+        && !masked[end]
+        && !chars[end].is_whitespace()
+        && !matches!(chars[end], '<' | '>' | '"' | '|' | '`')
+    {
+        end += 1;
+    }
+    // Sentence and bracket furniture, with a bracket the address
+    // itself opened kept whole. The brackets get counted once,
+    // because recounting the run for every bracket trimmed made a
+    // body full of unbalanced `)` quadratic in the address length.
+    let mut opens = [0usize; 3];
+    let mut closes = [0usize; 3];
+    for held in &chars[i..end] {
+        match held {
+            '(' => opens[0] += 1,
+            ')' => closes[0] += 1,
+            '[' => opens[1] += 1,
+            ']' => closes[1] += 1,
+            '{' => opens[2] += 1,
+            '}' => closes[2] += 1,
+            _ => {}
+        }
+    }
+    let mut trimmed = end;
+    while trimmed > i + scheme {
+        let last = chars[trimmed - 1];
+        let bracket = match last {
+            ')' => Some(0),
+            ']' => Some(1),
+            '}' => Some(2),
+            _ => None,
+        };
+        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '\u{2019}') {
+            trimmed -= 1;
+        } else if let Some(kind) = bracket {
+            if opens[kind] < closes[kind] {
+                closes[kind] -= 1;
+                trimmed -= 1;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    let address: String = chars[i..trimmed].iter().collect();
+    if counted && host_looks_real(&address[scheme..]) {
+        out.push(address);
+    }
+    mask_span(masked, i, end);
+    end.max(i + 1)
+}
+
+/// The length of a generic `scheme://` at `i`, where the run doesn't
+/// touch a word before it. `ftp://example.com/#42` earns no linked
+/// count, but its fragment isn't a bare reference either.
+fn generic_scheme(chars: &[char], masked: &[bool], i: usize) -> Option<usize> {
+    if i > 0
+        && !masked[i - 1]
+        && (chars[i - 1].is_alphanumeric() || matches!(chars[i - 1], '_' | '+' | '-' | '.'))
+    {
+        return None;
+    }
+    let mut end = i + 1;
+    while end < chars.len()
+        && !masked[end]
+        && (chars[end].is_ascii_alphanumeric() || matches!(chars[end], '+' | '-' | '.'))
+    {
+        end += 1;
+    }
+    let held: String = chars[end..(end + 3).min(chars.len())].iter().collect();
+    (held == "://").then_some(end + 3 - i)
+}
+
+/// Whether an authority's host looks like one. A bracketed IPv6 host
+/// is a real address, so it gets parsed as one before a colon can
+/// mean a port; an IPv4-looking host with impossible octets such as
+/// `999.999.999.999` still passes the dotted check beside it, which
+/// stays a named residual rather than a second parser.
+fn host_looks_real(rest: &str) -> bool {
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .rsplit('@')
+        .next()
+        .unwrap_or_default();
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((host, port)) = bracketed.split_once(']') else {
+            return false;
+        };
+        return host.parse::<std::net::Ipv6Addr>().is_ok()
+            && (port.is_empty()
+                || port.strip_prefix(':').is_some_and(|digits| {
+                    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+                }));
+    }
+    let host = authority.split(':').next().unwrap_or_default();
+    host.eq_ignore_ascii_case("localhost")
+        || (host.contains('.')
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+            && host
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            && host
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric()))
+}
+
 /// The word in front of `at`, folded, where one stands on the same
 /// line. A colour's hex is the bare-reference false positive a
-/// context word can actually settle.
+/// context word can actually settle. The lookback steps over spaces,
+/// a colon and an equals sign, because `background:#123456` and
+/// `color: #654321` are how a stylesheet actually writes it; the
+/// helper only ever answers whether the word was a colour word, so
+/// stepping over that furniture can't hide anything else.
 fn word_before(chars: &[char], masked: &[bool], at: usize) -> String {
     let mut end = at;
-    while end > 0 && (masked[end - 1] || chars[end - 1] == ' ' || chars[end - 1] == '\t') {
+    while end > 0 && (masked[end - 1] || matches!(chars[end - 1], ' ' | '\t' | ':' | '=')) {
         if chars[end - 1] == '\n' {
             return String::new();
         }
@@ -499,9 +599,22 @@ fn bare_spans(chars: &[char], masked: &[bool]) -> Vec<(usize, usize, String)> {
             i += 1;
             continue;
         }
-        // `:thread:123` and its kinds, exactly as short references
-        // spell them.
-        if chars[i] == ':' {
+        // `:thread:123` and its kinds, under the renderer's own
+        // grammar (`render::short_ref_tokens`) rather than a looser
+        // idea of it: nothing alphanumeric, `_` or `:` glued in
+        // front, a thread number zero-padded to three digits and
+        // never zero, every other kind in plain decimal with no
+        // leading zero. A refused tagged run gets skipped whole, as
+        // the renderer skips it, so its digits can't come back as
+        // something else. `:thread:123456789012345` counts, because
+        // the renderer treats it as an unresolved token, and
+        // agreeing with the page is worth more than an invented
+        // digit cap. `x:thread:123` doesn't.
+        if chars[i] == ':'
+            && (i == 0
+                || masked[i - 1]
+                || !(chars[i - 1].is_ascii_alphanumeric() || matches!(chars[i - 1], '_' | ':')))
+        {
             let rest: String = chars[i..(i + 10).min(chars.len())].iter().collect();
             if let Some(kind) = [":thread:", ":email:", ":msg:", ":issue:"]
                 .iter()
@@ -512,12 +625,19 @@ fn bare_spans(chars: &[char], masked: &[bool]) -> Vec<(usize, usize, String)> {
                 while end < chars.len() && !masked[end] && chars[end].is_ascii_digit() {
                     end += 1;
                 }
-                if end > start
-                    && chars
-                        .get(end)
-                        .is_none_or(|c| !(c.is_alphanumeric() || *c == '_'))
-                {
-                    out.push((i, end, chars[i..end].iter().collect()));
+                if end > start {
+                    let digits: String = chars[start..end].iter().collect();
+                    let canonical = digits.parse::<u64>().is_ok_and(|number| {
+                        number != 0
+                            && if *kind == ":thread:" {
+                                digits == format!("{number:03}")
+                            } else {
+                                digits == number.to_string()
+                            }
+                    });
+                    if canonical {
+                        out.push((i, end, chars[i..end].iter().collect()));
+                    }
                     i = end;
                     continue;
                 }
@@ -567,7 +687,7 @@ fn bare_spans(chars: &[char], masked: &[bool]) -> Vec<(usize, usize, String)> {
         }
         if matches!(
             word_before(chars, masked, start).as_str(),
-            "color" | "colour" | "background" | "hex"
+            "color" | "colour" | "background" | "hex" | "border" | "fill" | "stroke" | "outline"
         ) {
             i = end;
             continue;
@@ -684,21 +804,65 @@ fn label_tail(core: &str, letter_ok: bool) -> Option<String> {
     None
 }
 
+/// Which kind of head opened a label. Capitalisation only means
+/// something in the middle of a sentence, so the caller has to know
+/// whether a head earned its place from a list, from its own caps,
+/// or from a capital English may have supplied for free.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeadKind {
+    Closed,
+    Acronym,
+    Open,
+}
+
+impl HeadKind {
+    fn letter_ok(self) -> bool {
+        self != Self::Acronym
+    }
+}
+
+/// Words a number quantifies rather than labels. `Alice 3 times`
+/// and `Team 5 people` aren't labels in any position, and neither
+/// is `we test 3 times`, where a closed head used as a verb would
+/// otherwise invent one.
+const COUNT_WORDS: &[&str] = &[
+    "times",
+    "people",
+    "persons",
+    "second",
+    "seconds",
+    "minute",
+    "minutes",
+    "hour",
+    "hours",
+    "day",
+    "days",
+    "week",
+    "weeks",
+    "month",
+    "months",
+    "year",
+    "years",
+    "millisecond",
+    "milliseconds",
+    "ms",
+];
+
 /// Whether `head` may open an ordinal label, and how the label spells
 /// it. A closed head counts in any case, a capitalised word counts
 /// where it isn't sentence grammar or a date, and an acronym counts
 /// in front of a number (`PR 12`) without also counting as itself.
-fn label_head(head: &str) -> Option<(String, bool)> {
+fn label_head(head: &str) -> Option<(String, HeadKind)> {
     let lower = head.to_lowercase();
     if LABEL_HEADS.contains(&lower.as_str()) {
         let mut spelled = lower.clone();
         if let Some(first) = spelled.get_mut(..1) {
             first.make_ascii_uppercase();
         }
-        return Some((spelled, true));
+        return Some((spelled, HeadKind::Closed));
     }
     if let Some(held) = acronym(head) {
-        return Some((held, false));
+        return Some((held, HeadKind::Acronym));
     }
     let chars: Vec<char> = head.chars().collect();
     if chars.len() >= 3
@@ -709,9 +873,22 @@ fn label_head(head: &str) -> Option<(String, bool)> {
         && !chars[1..].iter().all(|c| *c == '-')
         && !NOT_LABEL_HEADS.contains(&lower.as_str())
     {
-        return Some((head.to_owned(), true));
+        return Some((head.to_owned(), HeadKind::Open));
     }
     None
+}
+
+/// Whether the token behind `raw` opens a sentence. Colons and
+/// semicolons belong beside the full stop, because a count after a
+/// heading is common in chat (`Notes: Lanes 3 failed`); the loss is
+/// a real label in `Phase: Python 3 landed`, and the corpus prices
+/// it. Closing quotes and brackets come off first, so `"Lanes 3
+/// failed." Messages 12` still sees the boundary.
+fn opens_sentence_after(raw: &str) -> bool {
+    raw.trim_end_matches(['"', '\'', '\u{201d}', '\u{2019}', ')', ']', '}', '*', '_'])
+        .chars()
+        .last()
+        .is_some_and(|c| matches!(c, '.' | '!' | '?' | ';' | ':'))
 }
 
 /// Label shapes in one line of prose. Ordinals eat their tokens first,
@@ -719,6 +896,17 @@ fn label_head(head: &str) -> Option<(String, bool)> {
 /// line that mostly shouts contributes ordinals alone: caps there are
 /// emphasis, and telling its one real acronym from the rest is
 /// exactly the guess this module won't make.
+///
+/// An open capitalised head has to earn its capital
+/// (`#3463 glossary-reference-classes`). In the middle of a sentence
+/// `Python 3` and `Zephyr 2` are labels, while at the start of one
+/// English capitalises whatever stands there, and the first version
+/// counted `Lanes 3`, `Messages 12`, `People 5` and `Errors 3` from
+/// one ordinary line of counts. A spaced digit tail behind an open
+/// head therefore counts only where the head doesn't open a
+/// sentence. A hyphenated label such as `Zephyr-2` and a letter tail
+/// such as `Moonbase B` count anywhere, since nobody writes a count
+/// that way and the shape carries the evidence the capital didn't.
 fn labels_in_line(line: &str, out: &mut Vec<String>) {
     let raws: Vec<&str> = line.split_whitespace().collect();
     let cores: Vec<&str> = raws.iter().map(|raw| token_core(raw)).collect();
@@ -738,34 +926,56 @@ fn labels_in_line(line: &str, out: &mut Vec<String>) {
         .count();
     let shouting = alpha >= 4 && shouted * 2 > alpha;
     let mut i = 0;
+    let mut sentence_start = true;
     while i < cores.len() {
         let core = cores[i];
         if core.is_empty() {
+            // An empty core mustn't clear the flag, or a bullet or a
+            // heading mark would launder the token behind it. It may
+            // still open a sentence, as a lone ellipsis does.
+            sentence_start = sentence_start || opens_sentence_after(raws[i]);
+            i += 1;
+            continue;
+        }
+        let opens = sentence_start;
+        sentence_start = opens_sentence_after(raws[i]);
+        // A token that opens with `#` isn't prose for this scan. The
+        // hashtag parser refused `#PINNED`, and it shouldn't return
+        // here as the acronym `PINNED`.
+        if raws[i][..raws[i].find(core).unwrap_or(0)].contains('#') {
             i += 1;
             continue;
         }
         // A spaced ordinal, where the tail isn't a percentage or a
         // clock the core trimming already hid.
-        if let (Some((head, letter_ok)), Some(next)) = (label_head(core), cores.get(i + 1)) {
+        if let (Some((head, kind)), Some(next)) = (label_head(core), cores.get(i + 1)) {
             if !raws[i + 1].contains('%') {
-                if let Some(tail) = label_tail(next, letter_ok) {
+                if let Some(tail) = label_tail(next, kind.letter_ok()) {
+                    let digits = tail.chars().next().is_some_and(|c| c.is_ascii_digit());
+                    // A number in front of a count word quantifies
+                    // that word, for any head.
+                    let counted = digits
+                        && cores.get(i + 2).is_some_and(|held| {
+                            COUNT_WORDS.contains(&held.to_lowercase().as_str())
+                        });
                     // A closed or capitalised head in front of a lone
                     // capital needs the capital to end the thought or
                     // carry punctuation; `Family A test` still counts,
                     // while `Plan I think` doesn't reach here because
                     // its tail is the pronoun.
-                    if tail != "I" {
+                    if tail != "I" && !counted && !(kind == HeadKind::Open && opens && digits) {
                         out.push(format!("{head} {tail}"));
+                        sentence_start = opens_sentence_after(raws[i + 1]);
                         i += 2;
                         continue;
                     }
                 }
             }
         }
-        // The hyphenated spelling of the same label.
+        // The hyphenated spelling of the same label, in any position.
         if let Some((head, tail)) = core.rsplit_once('-') {
-            if let Some((spelled, letter_ok)) = label_head(head) {
-                if let Some(tail) = label_tail(tail, letter_ok).filter(|tail| tail != "I") {
+            if let Some((spelled, kind)) = label_head(head) {
+                if let Some(tail) = label_tail(tail, kind.letter_ok()).filter(|tail| tail != "I") {
                     out.push(format!("{spelled} {tail}"));
                     i += 1;
                     continue;
@@ -773,29 +983,44 @@ fn labels_in_line(line: &str, out: &mut Vec<String>) {
             }
         }
         if !shouting {
-            // `I/O` and `A/B`: two single capitals around a slash are
-            // one name, where each half alone would be grammar.
-            let held: Vec<char> = core.chars().collect();
-            if held.len() == 3
-                && held[1] == '/'
-                && held[0].is_ascii_uppercase()
-                && held[2].is_ascii_uppercase()
-            {
-                out.push(core.to_owned());
-            } else {
-                for part in core.split('/') {
-                    // `CPU-time` carries the acronym in front of an
-                    // ordinary suffix; a caps suffix stays part of the
-                    // name (`GPT-6` already left as an ordinal).
-                    let part = part
-                        .split_once('-')
-                        .filter(|(_, rest)| {
-                            rest.chars().all(|c| c.is_ascii_lowercase() || c == '-')
-                        })
-                        .map_or(part, |(head, _)| head);
-                    if let Some(held) = acronym(part) {
-                        out.push(held);
-                    }
+            // Commas, semicolons and colons join acronyms in chat
+            // (`CI,KVM;`, `API:JSON`), so each segment answers for
+            // itself before slashes get a say.
+            for segment in core.split([',', ';', ':']) {
+                // `I/O` and `A/B`: two single capitals around a slash
+                // are one name, where each half alone would be
+                // grammar.
+                let held: Vec<char> = segment.chars().collect();
+                if held.len() == 3
+                    && held[1] == '/'
+                    && held[0].is_ascii_uppercase()
+                    && held[2].is_ascii_uppercase()
+                {
+                    out.push(segment.to_owned());
+                    continue;
+                }
+                // Slash parts count only where every part looks like
+                // part of a name. `CI/CD` and `P0/P1` do; `src/CI`
+                // is a path, and its last part isn't a label the
+                // channel used.
+                let parts: Vec<Option<String>> = segment
+                    .split('/')
+                    .map(|part| {
+                        // `CPU-time` carries the acronym in front of
+                        // an ordinary suffix; a caps suffix stays part
+                        // of the name (`GPT-6` already left as an
+                        // ordinal).
+                        let part = part
+                            .split_once('-')
+                            .filter(|(_, rest)| {
+                                rest.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+                            })
+                            .map_or(part, |(head, _)| head);
+                        acronym(part)
+                    })
+                    .collect();
+                if parts.iter().all(Option::is_some) {
+                    out.extend(parts.into_iter().flatten());
                 }
             }
         }
@@ -803,26 +1028,61 @@ fn labels_in_line(line: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Every reference shape in `bodies`, with labels the glossary or the
-/// model's unknown list already names left out.
+/// The key shapes compare under: normalized, with hyphens and
+/// underscores read as spaces. A registered `row-7` and `GPT-6`
+/// should quiet the `Row 7` and `GPT 6` this extractor spells.
+fn shape_key(term: &str) -> String {
+    normalize(&term.replace(['-', '_'], " "))
+}
+
+/// Every reference shape in `bodies`, each beside whether a cap cut
+/// it, with labels the kept register already names left out.
 ///
-/// `known` holds normalized terms. A known label is already a
-/// candidate with a status of its own, so counting it here as well
-/// would let one term look like two kinds of progress; what remains
-/// is exactly the label nobody registered or reported. Case doesn't
-/// reopen it, since a case-sensitive definition's wrong case is the
-/// candidate extractor's business and this count shouldn't invent a
-/// second opinion about it.
+/// `known` holds normalized terms: the definition keys and the
+/// unknowns the parser kept. That set is the kept register rather
+/// than everything anybody reported, because the parser truncates
+/// its unknown list and a label in the cut tail never reaches here;
+/// the record names that remainder on a capped or missing day
+/// instead of this count claiming more than it checked. A known
+/// label is already a candidate with a status of its own, so
+/// counting it here as well would let one term look like two kinds
+/// of progress. Slash components join the set too, since the
+/// extractor splits `CI/CD` into two labels and a registered
+/// `ci/cd` should quiet both. Case doesn't reopen any of it, since
+/// a case-sensitive definition's wrong case is the candidate
+/// extractor's business and this count shouldn't invent a second
+/// opinion about it.
+///
+/// A cut body doesn't offer its last token. The cap can end inside
+/// `www.example.com/plan` and leave `www.example.co`, which looks
+/// like a perfectly good host the text never carried whole, and it
+/// can leave `#34` from an issue number or `www.` from an ordinary
+/// address. The last token is the only one whose completeness
+/// nobody knows, so dropping it protects every class at once. The
+/// cost is a small undercount where the cap happened to land on a
+/// space, and the record already carries `shown_bodies_cut` for a
+/// reader who wants to know how much of the day was clipped.
 #[must_use]
-pub fn reference_shapes(bodies: &[&str], known: &BTreeSet<String>) -> ReferenceShapes {
+pub fn reference_shapes(bodies: &[(&str, bool)], known: &BTreeSet<String>) -> ReferenceShapes {
+    let known: BTreeSet<String> = known
+        .iter()
+        .flat_map(|term| std::iter::once(shape_key(term)).chain(term.split('/').map(shape_key)))
+        .filter(|key| !key.is_empty())
+        .collect();
     let mut out = ReferenceShapes::default();
-    for body in bodies {
+    for &(body, cut) in bodies {
+        let body = if cut {
+            let trimmed = body.trim_end();
+            match trimmed.rfind(char::is_whitespace) {
+                Some(at) => &trimmed[..at],
+                None => "",
+            }
+        } else {
+            body
+        };
         let chars: Vec<char> = body.chars().collect();
         let mut masked = crate::labels::code_and_channel_masked_positions(&chars);
-        for (start, end, address) in linked_spans(&chars, &masked) {
-            mask_span(&mut masked, start, end);
-            out.linked.push(address);
-        }
+        out.linked.extend(linked_spans(&chars, &mut masked));
         for (start, end, reference) in bare_spans(&chars, &masked) {
             mask_span(&mut masked, start, end);
             out.bare.push(reference);
@@ -842,8 +1102,8 @@ pub fn reference_shapes(bodies: &[&str], known: &BTreeSet<String>) -> ReferenceS
         // Hashtags stood where they stood; the counts don't care, and
         // the fixtures compare multisets, so no span order survives.
         out.labels.extend(labels.into_iter().filter(|label| {
-            !known.contains(&normalize(label))
-                && !known.contains(&normalize(label.trim_start_matches('#')))
+            !known.contains(&shape_key(label))
+                && !known.contains(&shape_key(label.trim_start_matches('#')))
         }));
     }
     out
@@ -860,6 +1120,7 @@ mod tests {
     /// expect nothing and the record names them instead.
     struct Line {
         text: &'static str,
+        cut: bool,
         labels: &'static [&'static str],
         linked: &'static [&'static str],
         bare: &'static [&'static str],
@@ -869,6 +1130,7 @@ mod tests {
     const fn line(text: &'static str) -> Line {
         Line {
             text,
+            cut: false,
             labels: &[],
             linked: &[],
             bare: &[],
@@ -876,6 +1138,15 @@ mod tests {
         }
     }
 
+    // The tail of the corpus carries ordinary counts in quantity
+    // (`#3463`) — sentence starts, headings, bullets and clocks are
+    // where English supplies the capital, so one example of each
+    // wouldn't measure it — beside malformed, foreign-scheme and cut
+    // addresses, which don't leak their insides while a real
+    // bracketed host still counts. The closed heads used as verbs, a
+    // real label behind a heading colon, a hex hash and a tilde fence
+    // stay in expecting what English means rather than what the rules
+    // find, because those prices are the measurement.
     const CORPUS: &[Line] = &[
         Line { labels: &["CI", "KVM", "P0"], ..line("CI went green after the KVM fix, but P0 still blocks the merge") },
         Line { labels: &["Row 7", "Row 7"], ..line("Row 7 is the x-gate test and row 7 failed again") },
@@ -947,21 +1218,55 @@ mod tests {
         Line { labels: &["WTF", "FYI", "ASR"], ..line("WTF? FYI the ASR tier moved") },
         Line { labels: &["HW", "GiB"], ..line("316 HW threads and 256 GiB a slot") },
         Line { labels: &["P0", "P1"], ..line("P0/P1 work goes first, 24/7") },
-        Line { labels: &["Row 7", "Row 8", "Row 9"], ..line("**Row 7**, (Row 8) and rows 9 and 10") },
+        Line { labels: &["Row 7", "Row 8", "Row 9", "Row 10"], ..line("**Row 7**, (Row 8) and rows 9 and 10") },
         Line { labels: &["Wave three"], ..line("Wave three started after moonbase") },
-        line("C0CAAAF16QK and U0CA580U056 and 0.40.3 and v6"),
+        line("C0123456789 and U0123456789 and 0.40.3 and v6"),
         line("AGENTS.md, Cargo.toml and scripts/validate.py all changed"),
         Line { labels: &["README"], ..line("the README still says otherwise") },
         Line { bare: &["#3463", "#3462", "#3463"], ..line("issues #3463, #3462 and (#3463)") },
         Line { linked: &["www.example.com/plan"], ..line("www.example.com/plan has it") },
         Line { linked: &["HTTPS://EXAMPLE.COM/X"], ..line("HTTPS://EXAMPLE.COM/X answered, then stopped") },
-        line("<@UADA00001> asked in <#C0CAAAF16QK|lead>"),
+        line("<@U01234567> asked in <#C0123456789|lead>"),
         line(":thread:abc and #12345678 name nothing here"),
         Line { deictic: &["see below", "that one"], ..line("see below; that one is cheaper") },
         Line { deictic: &["the same"], ..line("the same lane failed earlier today") },
         Line { deictic: &["this one", "the other"], ..line("this one fits, and the other lane doesn't") },
         line("the words \"the above\" are a grammar example"),
         Line { labels: &["2FA", "A/B", "Rule 1", "Section 8.5"], ..line("500MB, 2FA, A/B, Rule 1 and Section 8.5") },
+        line("Lanes 3 failed. Messages 12 arrived. People 5 joined. Errors 3 remained"),
+        line("Team 5 people joined, and Alice 3 times asked"),
+        line("we are Team 5 people and I told Alice 3 times"),
+        line("Alice 3 times asked. Team 5 people joined."),
+        line("Notes: Lanes 3 failed; Errors 3 remained"),
+        line("- Lanes 3 failed\n- Messages 12 arrived\n- Errors 3 remained"),
+        line("People 5 joined the call. Users 12 replied. Hosts 3 restarted. Slots 9 freed"),
+        line("Errors 3 remained? Lanes 2 failed! Messages 9 arrived"),
+        line("\"Lanes 3 failed.\" Messages 12 arrived"),
+        line("Lanes: 3 failed and Messages: 12 arrived"),
+        line("On December 25 at 5:30 pm and Monday 9 am we stopped"),
+        line("we test 3 lanes and run 2 checks"),
+        line("we test 3 times a day and wait 2 hours"),
+        Line { labels: &["Python 3", "Zephyr 2", "Windows 11"], ..line("we run Python 3 and Zephyr 2, plus Windows 11 here") },
+        Line { labels: &["Python 3"], ..line("Phase: Python 3 landed") },
+        Line { labels: &["Zephyr 2", "Moonbase B"], ..line("Zephyr-2 landed. Moonbase B is next") },
+        line("see www. for it, www.!! and www.#3463"),
+        line("https://x/#3463 and https://x/CI and ftp://example.com/#42"),
+        Line { linked: &["http://[::1]:8421/#3463"], ..line("http://[::1]:8421/#3463 answered") },
+        Line { labels: &["CI"], ..line("[the plan](https://x/#42) and <https://x/#42|the CI lane>") },
+        Line { labels: &["Row 7"], cut: true, ..line("Row 7 is at www.example.co") },
+        Line { cut: true, ..line("the issue is #34") },
+        Line { labels: &["Gate 3"], cut: true, ..line("Gate 3 needs https://example.com/pl") },
+        Line { linked: &["www.example.com/plan"], ..line("www.example.com/plan, then www.") },
+        Line { linked: &["https://example.com/A", "https://example.com/a"], ..line("https://example.com/A and https://example.com/a differ") },
+        line("background:#123456 and color: #654321 and hex = #123456"),
+        Line { bare: &["#2026"], ..line("#2026 is an issue here, not only a year") },
+        Line { bare: &[":thread:012"], ..line("x:thread:123 and a:issue:99 and :thread:12 and :issue:012 and :thread:000 and :msg:0, but :thread:012") },
+        Line { bare: &[":thread:123456789012345"], ..line(":thread:123456789012345 is unresolved, as the page draws it") },
+        line("#PINNED and src/CI and scripts/validate.py"),
+        Line { labels: &["CI", "KVM", "API", "JSON"], ..line("CI,KVM; API:JSON all moved") },
+        Line { deictic: &["above-mentioned"], ..line("the above-mentioned lane still waits") },
+        line("~~~\nCI #3463 in a tilde fence\n~~~"),
+        line("the DEADBEEF hash and thread 216 and a file path stay unmeasured"),
     ];
 
     fn multiset(shapes: &[&str]) -> BTreeMap<String, usize> {
@@ -981,7 +1286,7 @@ mod tests {
         let (mut hits, mut false_positives, mut misses) = (0, 0, 0);
         let mut detail = Vec::new();
         for held in CORPUS {
-            let shapes = reference_shapes(&[held.text], &BTreeSet::new());
+            let shapes = reference_shapes(&[(held.text, held.cut)], &BTreeSet::new());
             let want = multiset(expected(held));
             let seen: Vec<&str> = got(&shapes).iter().map(String::as_str).collect();
             let seen = multiset(&seen);
@@ -1025,7 +1330,10 @@ mod tests {
             .iter()
             .map(|(_, (hits, false_positives, misses, _))| (*hits, *false_positives, *misses))
             .collect();
-        assert_eq!(counts, vec![(73, 2, 7), (8, 0, 0), (9, 1, 0), (19, 1, 0)]);
+        assert_eq!(
+            counts,
+            vec![(84, 6, 10), (12, 0, 0), (12, 2, 0), (20, 1, 0)]
+        );
     }
 
     #[test]
@@ -1035,7 +1343,10 @@ mod tests {
             .map(|term| (*term).to_owned())
             .collect();
         let shapes = reference_shapes(
-            &["CI and Row 7 and #kvm, but KVM and Gate 3 and Gate 3"],
+            &[(
+                "CI and Row 7 and #kvm, but KVM and Gate 3 and Gate 3",
+                false,
+            )],
             &known,
         );
         assert_eq!(shapes.labels, ["Gate 3", "Gate 3"]);
@@ -1043,7 +1354,72 @@ mod tests {
         assert_eq!((counts.labels, counts.label_occurrences), (1, 2));
         // A phrase can't join across bodies, and code isn't prose in
         // any class.
-        let split = reference_shapes(&["the", "above still holds"], &BTreeSet::new());
+        let split = reference_shapes(
+            &[("the", false), ("above still holds", false)],
+            &BTreeSet::new(),
+        );
         assert!(split.deictic.is_empty(), "{split:?}");
+
+        // The kept register's own spellings quiet the shapes: a
+        // hyphen or an underscore reads as the space the extractor
+        // spells, a slash term covers both halves, and a hashtag
+        // whose registered spelling carries a hyphen stays known.
+        let known: BTreeSet<String> = ["row-7", "ci/cd", "gpt-6", "slot_9", "x-gate"]
+            .iter()
+            .map(|term| (*term).to_owned())
+            .collect();
+        let shapes = reference_shapes(
+            &[(
+                "Row 7 and row-7 and CI/CD and GPT-6 and GPT 6 and Slot 9 and #x-gate, \
+                 but Gate 3",
+                false,
+            )],
+            &known,
+        );
+        assert_eq!(shapes.labels, ["Gate 3"], "{shapes:?}");
+        // A path is case-sensitive.
+        let shapes = reference_shapes(
+            &[("https://example.com/A https://example.com/a", false)],
+            &BTreeSet::new(),
+        );
+        assert_eq!(shapes.counts().linked_references, 2);
+    }
+
+    #[test]
+    fn malformed_and_cut_addresses_terminate_and_stay_out() {
+        // `#3463 glossary-reference-classes`, the hang itself: `www.`
+        // carried a scheme length of 0 and the refused branch
+        // advanced by it, so each of these bodies spun the scanner
+        // on the same character forever, Daily's synchronous record
+        // included. A cap cutting an ordinary address manufactures
+        // the first shape without the channel writing anything
+        // exotic. No timing stands here, because the shapes are the
+        // regression and a wall clock on a hot machine would only
+        // add its own failures.
+        for body in [
+            "see www. for it",
+            "www.!! and www.#3463 and www.",
+            "https://x/#3463 and https://x/CI and ftp://example.com/#42",
+        ] {
+            let shapes = reference_shapes(&[(body, false)], &BTreeSet::new());
+            assert_eq!(shapes, ReferenceShapes::default(), "{body:?}");
+        }
+        // A cut body drops only its last token. What stood whole
+        // before the cap still counts, while the clipped host, issue
+        // number and address don't count as shapes the text carried.
+        let shapes = reference_shapes(
+            &[
+                ("Row 7 is at www.example.co", true),
+                ("the issue is #34", true),
+                ("www.example.co", true),
+                ("Gate 3, then www.", true),
+            ],
+            &BTreeSet::new(),
+        );
+        assert_eq!(shapes.labels, ["Row 7", "Gate 3"], "{shapes:?}");
+        assert!(
+            shapes.linked.is_empty() && shapes.bare.is_empty(),
+            "{shapes:?}"
+        );
     }
 }
