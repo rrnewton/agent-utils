@@ -2345,10 +2345,7 @@ pub async fn extract_prose(
             .any(|held| !outcome.examined.contains(&examined_key(held)));
         outcome
     };
-    let (Some(summarizer), Some(model)) = (
-        state.catchup_summarizer.clone(),
-        state.catchup_model.clone(),
-    ) else {
+    let Some(summarizer) = state.catchup_summarizer.clone() else {
         return finish(outcome);
     };
     let room = 3.min(budget.model_calls.saturating_sub(spend.model_calls));
@@ -2369,11 +2366,17 @@ pub async fn extract_prose(
             term.term, shown
         );
         spend.model_calls += 1;
-        let raw = match summarizer
-            .complete_prompt("You extract glossary definitions.", &prompt)
+        let (raw, model) = match summarizer
+            .complete_prompt_with_meta("You extract glossary definitions.", &prompt)
             .await
         {
-            Ok(raw) => raw,
+            Ok(completion) => {
+                spend.winners.push(completion.winner());
+                (
+                    completion.text,
+                    completion.model.clone().unwrap_or_default(),
+                )
+            }
             Err(error) => {
                 // A transport error examined nothing, so this candidate
                 // keeps its turn for a later run.

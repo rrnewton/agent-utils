@@ -151,7 +151,7 @@ pub struct Host<'a> {
 }
 
 /// Resources one calibration step spent, as the receipt files them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpendReceipt {
     /// Model calls made, a term's bounded scope retry included: the
     /// receipt reports the true total, even though that retry stands
@@ -173,6 +173,11 @@ pub struct SpendReceipt {
     /// charges its whole paging loop, an error exit included, or its
     /// recorded-thread scan where it read one instead.
     pub retrieval_ms: u64,
+    /// Who answered each model call that answered, in call order
+    /// (`#3457`). Absent from a receipt an older build filed, and
+    /// shorter than `model_calls` where a call failed everywhere.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub winners: Vec<crate::summarize::CallWinner>,
 }
 
 impl SpendReceipt {
@@ -182,6 +187,7 @@ impl SpendReceipt {
             .retrieval_searches
             .saturating_add(spend.retrieval_searches);
         self.retrieval_ms = self.retrieval_ms.saturating_add(spend.retrieval_ms);
+        self.winners.extend(spend.winners);
     }
 }
 
@@ -569,6 +575,12 @@ pub struct RepairReceipt {
     pub output_chars: usize,
     /// Milliseconds the call took.
     pub model_ms: u64,
+    /// Who answered the repair call, where it answered (`#3457`).
+    /// A rejected rewrite still names its writer; a call that failed
+    /// everywhere, a repair nobody planned and a receipt an older
+    /// build filed all leave this absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winner: Option<crate::summarize::CallWinner>,
 }
 
 impl RepairReceipt {

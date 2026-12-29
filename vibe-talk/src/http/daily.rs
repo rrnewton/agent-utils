@@ -587,6 +587,9 @@ async fn run_channel(
         )
         .await
     };
+    // Pending runs before the fetch, so even a quiet day's record
+    // names who answered its extraction calls (`#3457`).
+    let pending_winners = pending_receipt.spend.winners.clone();
     put_glossary(daily, channel.id.as_str(), &glossary);
     if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
         held.calibration.pending = pending_receipt;
@@ -645,6 +648,10 @@ async fn run_channel(
                 channel: channel.id.as_str().to_owned(),
                 period: (from_ms, until_ms),
                 outcome: "quiet_unproven".to_owned(),
+                attribution: Some(crate::understanding::RunAttribution {
+                    pending: pending_winners.clone(),
+                    ..crate::understanding::RunAttribution::default()
+                }),
                 coverage,
                 gap_ms,
                 // An empty period never earns the message-limit reason, so
@@ -693,6 +700,10 @@ async fn run_channel(
                 channel: channel.id.as_str().to_owned(),
                 period: (from_ms, until_ms),
                 outcome: "empty".to_owned(),
+                attribution: Some(crate::understanding::RunAttribution {
+                    pending: pending_winners.clone(),
+                    ..crate::understanding::RunAttribution::default()
+                }),
                 coverage: coverage.clone(),
                 gap_ms,
                 truncated,
@@ -797,11 +808,17 @@ async fn run_channel(
     };
     let system = crate::catchup::DAILY_SYSTEM_PROMPT;
     let model_began = std::time::Instant::now();
-    let raw = if chunks.len() <= 1 {
-        agent
-            .complete_prompt(system, &format!("{prompt}{note}"))
+    // Every call names its winner (`#3457`). Chunks and the merge
+    // can land on different backends as cooldowns expire mid-run, so
+    // each keeps its own rather than the merge's standing for work it
+    // never read whole.
+    let mut chunk_winners = Vec::new();
+    let (raw, summary_winner) = if chunks.len() <= 1 {
+        let done = agent
+            .complete_prompt_with_meta(system, &format!("{prompt}{note}"))
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        (done.text.clone(), done.winner())
     } else {
         let mut answers = Vec::with_capacity(chunks.len());
         for (index, chunk) in chunks.iter().enumerate() {
@@ -811,12 +828,12 @@ async fn run_channel(
             } else {
                 format!("{}{note}", chunk.prompt)
             };
-            answers.push(
-                agent
-                    .complete_prompt(system, &prompt)
-                    .await
-                    .map_err(|error| error.to_string())?,
-            );
+            let done = agent
+                .complete_prompt_with_meta(system, &prompt)
+                .await
+                .map_err(|error| error.to_string())?;
+            chunk_winners.push(done.winner());
+            answers.push(done.text);
         }
         // The merge gets the warm-up too (`#3464 daily-repair-pass`).
         // It writes the final draft, so a warm-up only the chunks saw
@@ -830,10 +847,11 @@ async fn run_channel(
         } else {
             format!("{warmup}\n\n{merge}{note}")
         };
-        agent
-            .complete_prompt(system, &prompt)
+        let done = agent
+            .complete_prompt_with_meta(system, &prompt)
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        (done.text.clone(), done.winner())
     };
     let model_ms = u64::try_from(model_began.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (raw, parsed_unknowns) = crate::catchup::split_unknown_terms(&raw);
@@ -887,11 +905,11 @@ async fn run_channel(
         .filter(|id| shown_ids.contains(id.as_str()))
         .cloned()
         .collect();
-    let model = state
-        .catchup_model
-        .as_deref()
-        .unwrap_or_else(|| agent.backend())
-        .to_owned();
+    // The summary call's winner, never the configured first backend
+    // (`#3457`): a saved Daily summary read "failover (claude-haiku)"
+    // even where Gemini wrote every word of it. An unnamed model
+    // stays empty, and the panel draws the backend alone.
+    let model = summary_winner.model.clone().unwrap_or_default();
     let cited_messages = cited_ids.len();
     // The draft's citations, attempted and standing (`#3457`). The
     // repair only ever sees the cleaned draft, so counting attempts
@@ -929,7 +947,7 @@ async fn run_channel(
         text,
         text_html,
         unknown_terms: unknown_terms.clone(),
-        backend: agent.backend().to_owned(),
+        backend: summary_winner.backend.clone(),
         model: model.clone(),
         stamp: crate::contract::CatchupStamp {
             context_ms: 0,
@@ -1079,6 +1097,7 @@ async fn run_channel(
         &raw,
         parsed_unknowns.listed.saturating_sub(unknown_terms.len()),
     );
+    let lookup_winners = learned.receipt.spend.winners.clone();
     if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
         held.calibration.learning = Some(learned.receipt);
     }
@@ -1108,6 +1127,7 @@ async fn run_channel(
         None => (raw, "draft", cited_messages),
     };
     let repair_counts = plan.receipt.counts();
+    let repair_winner = plan.receipt.winner.clone();
     if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
         // The filed summary and this state drop a repaired term from
         // what the reader is told wasn't understood. Learning's
@@ -1137,7 +1157,13 @@ async fn run_channel(
             channel: channel.id.as_str().to_owned(),
             period: (from_ms, until_ms),
             outcome: "summarised".to_owned(),
-            model,
+            attribution: Some(crate::understanding::RunAttribution {
+                summary: Some(summary_winner),
+                chunks: chunk_winners,
+                repair: repair_winner,
+                lookups: lookup_winners,
+                pending: pending_winners,
+            }),
             prompt_fingerprint: crate::understanding::fingerprint(system),
             warmup_fingerprint,
             warmup_terms,
@@ -1258,10 +1284,13 @@ async fn run_repair(
     plan.receipt.logical_model_calls = 1;
     plan.receipt.input_chars = system.chars().count() + prompt.chars().count();
     let began = std::time::Instant::now();
-    let answer = agent.complete_prompt(system, &prompt).await;
+    let answer = agent.complete_prompt_with_meta(system, &prompt).await;
     plan.receipt.model_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
     let answer = match answer {
-        Ok(answer) => answer,
+        Ok(completion) => {
+            plan.receipt.winner = Some(completion.winner());
+            completion.text
+        }
         Err(error) => {
             plan.receipt.outcome = RepairOutcome::Failed;
             plan.receipt.failure = Some(crate::diagnostics::redacted(&error.to_string(), state));
@@ -1343,6 +1372,12 @@ async fn run_repair(
         .saturating_add(plan.receipt.input_chars);
     summary.stamp.output_chars = raw.chars().count();
     summary.stamp.unknown_term_count = summary.unknown_terms.len();
+    // The standing text is the repair's, so its stamp names the
+    // repair's winner rather than the draft's (`#3457`).
+    if let Some(winner) = &plan.receipt.winner {
+        summary.backend = winner.backend.clone();
+        summary.model = winner.model.clone().unwrap_or_default();
+    }
 
     // Replace the draft in place, timeline untouched, and only where
     // the draft still stands. A manual summary that landed while the

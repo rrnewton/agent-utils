@@ -2656,8 +2656,11 @@ pub struct GlossaryUnderstandingRunView {
     pub unknowns_source: String,
     /// Extractor the run was counted under.
     pub extractor: String,
-    /// Model that answered; empty where none ran.
-    pub model: String,
+    /// Who answered the run's model calls, by role where they
+    /// differed (`#3457`). A record that predates attribution reads
+    /// as unattributed beside its configured model, because nobody
+    /// can reconstruct the winner from it.
+    pub attribution: String,
     /// Bodies the model was shown.
     pub shown_messages: usize,
     /// Unknown terms the run kept, meaningful only where it reported.

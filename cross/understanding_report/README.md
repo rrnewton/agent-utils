@@ -14,8 +14,10 @@ These files are the boundary between them:
   merge whose draft was too large to check, a capped and an
   unreported day, a recurring term that missed the warm-up beside one
   that reached it and still failed, citations that don't all stand,
-  and both an extractor and a model change. The old series keeps its
-  own extractor, record shape and reference shapes, and the count it
+  a provider change, and a no-evidence press standing where no model
+  answered. The old series keeps its own extractor, record shape and
+  reference shapes, reads as unattributed beside its configured
+  model because nothing in it can name the winner, and the count it
   never measured reads unmeasured rather than as a zero. The Rust
   test builds the records and compares the export whole; channel ids,
   term names and message text mustn't appear in it.

@@ -363,7 +363,7 @@ def test_the_understanding_section_matches_the_shared_fixture() -> None:
     quiet-unproven and an empty one, a busy truncated merge, a capped
     and an unreported day, a recurring term that missed the warm-up
     beside one that reached it and still failed, citations that don't
-    all stand, and both an extractor and a model change."""
+    all stand, an unattributed old series, and a provider change."""
     export = gate_stats.load_understanding(FIXTURES / "export.json", "2026-12-29")
     text = gate_stats.render_understanding(export)
     assert text == (FIXTURES / "section.md").read_text()
@@ -373,6 +373,17 @@ def test_the_understanding_section_matches_the_shared_fixture() -> None:
     assert "cited shown unread 1/3 (33.3%)" in text
     assert "citations 2/4 (50.0%) standing" in text
     assert "1 drafts too large to check" in text  # the truncated merge's (#3464)
+    # Who answered, never who was configured (#3457): the fallback
+    # provider breaks the series under its own name, the old records
+    # say nobody can name their winner, and a no-evidence miss stands
+    # where no model answered rather than under a model row.
+    assert "gemini_api/model-b" in text
+    assert "unattributed (configured model-a)" in text
+    assert "| no model answered | 2 |" in text
+    assert "conditional on reaching the model" in text
+    # A capped or missing unknown list keeps its counts and loses
+    # the sourced share, which used to print a perfect score there.
+    assert "sourced 3/3 (100.0%)" not in text
     for private in ("channel-secret", "splice", "quiesce", "example.com"):
         assert private not in text
     empty = gate_stats.load_understanding(FIXTURES / "no-data.json", "2026-12-29")
@@ -433,7 +444,7 @@ def test_the_daily_and_range_pages_carry_the_section(tmp_path: Path) -> None:
         capture_output=True, text=True)
     assert structured.returncode == 0, structured.stderr
     assert json.loads(structured.stdout)["understanding"]["schema"] == \
-        "understanding-export/v2"
+        "understanding-export/v3"
     ranged = subprocess.run(
         [sys.executable, str(SCRIPT), "--range", "2026-12-29", "2026-12-29",
          "--ledger", str(led), "--journals", str(tmp_path / "journals"),

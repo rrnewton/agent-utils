@@ -2460,7 +2460,7 @@ fn samples() -> Value {
                     measurement: "reported".into(),
                     unknowns_source: "merge".into(),
                     extractor: vibe_talk::understanding::EXTRACTOR.into(),
-                    model: "small".into(),
+                    attribution: "summary gemini_api/model-b · chunks messages_api/model-a".into(),
                     shown_messages: 400,
                     unknown_terms: 2,
                     candidates: 9,

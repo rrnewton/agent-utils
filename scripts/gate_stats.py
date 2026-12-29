@@ -1127,10 +1127,13 @@ def render_timing(report: dict[str, object]) -> str:
 # sums, divides or groups: even a day's run count arrives counted.
 
 # v2 carries the drafts too large to check (#3464 daily-repair-pass).
-# This formatter requires the key the way it requires every other
-# count, so a v1 export meets the regenerate message below rather
-# than a missing-key complaint or a zero where a budget refused work.
-UNDERSTANDING_SCHEMA = "understanding-export/v2"
+# v3 replaces the identity's configured model with who actually
+# answered each call (#3457) and gives a WTF? row its backend. This
+# formatter requires every key the way it requires every count, so an
+# older export meets the regenerate message below rather than a
+# missing-key complaint, a zero where a budget refused work, or the
+# old claim drawn over new numbers.
+UNDERSTANDING_SCHEMA = "understanding-export/v3"
 # Keys that would mean private deployment state reached a daily
 # page. Counts wear some of the same names (`candidates`, `terms`),
 # so those refuse only in the shape that names something.
@@ -1262,10 +1265,46 @@ def _u_population_label(p: dict[str, object]) -> str:
     return held + (", truncated" if p.get("truncated") is True else "")
 
 
+def _u_winner_label(held: object) -> str:
+    winner = _u_obj(held, "a call winner")
+    backend = _u_str(winner, "backend")
+    model = winner.get("model")
+    return f"{backend}/{model}" if isinstance(model, str) and model \
+        else f"{backend} (model unknown)"
+
+
+def _u_attribution(identity: dict[str, object]) -> tuple[str, bool]:
+    """A series' attribution in words, and whether anybody answered.
+
+    Rust decided the grouping; this only spells it. A record that
+    predates attribution holds the configured first backend's model
+    and nothing from which anybody could reconstruct the winner, so
+    it reads as unattributed beside that name rather than as a
+    measured run under it (#3457).
+    """
+    if "attribution" not in identity:
+        raise ValueError("understanding export: attribution is missing")
+    held = identity["attribution"]
+    if held is None:
+        configured = _u_str(identity, "configured_model")
+        return (f"unattributed (configured {configured})" if configured
+                else "unattributed (no model named)"), bool(configured)
+    attribution = _u_obj(held, "attribution")
+    winners = [_u_winner_label(one)
+               for one in _u_list(attribution.get("winners", []), "winners")]
+    if not winners:
+        return "no model answered", False
+    if len(winners) == 1:
+        return winners[0], True
+    summary = attribution.get("summary")
+    everyone = ", ".join(winners)
+    return (f"summary {_u_winner_label(summary)} · mixed ({everyone})"
+            if summary is not None else f"mixed ({everyone})"), True
+
+
 def _u_identity_label(identity: dict[str, object]) -> str:
-    model = _u_str(identity, "model")
     return (f"{_u_str(identity, 'extractor')} · "
-            f"{model or 'no model ran'} · prompt {_u_int(identity, 'prompt_fingerprint')}")
+            f"{_u_attribution(identity)[0]} · prompt {_u_int(identity, 'prompt_fingerprint')}")
 
 
 def _u_day_of_ms(value: int) -> str:
@@ -1424,16 +1463,17 @@ def render_understanding(export: dict[str, object]) -> str:
     for index, held_series in enumerate(_u_list(export.get("series"), "series"), start=1):
         series = _u_obj(held_series, "a series")
         identity = _u_obj(series.get("identity"), "identity")
-        model = _u_str(identity, "model")
-        lines.append(f"#### Series {index} — {model or 'no model ran'}")
+        attribution, answered = _u_attribution(identity)
+        lines.append(f"#### Series {index} — {attribution}")
         lines.append("")
-        # A break stands where the ruler changed. The no-model series
-        # isn't one: quiet days have no model to change from.
-        if model and summarised_seen:
-            lines += ["> **Series break.** The extractor, model, prompt or caps "
+        # A break stands where the ruler changed. The series where
+        # no model answered isn't one: quiet days have no provider
+        # to change from.
+        if answered and summarised_seen:
+            lines += ["> **Series break.** The extractor, who answered, prompt or caps "
                       "differ from the summarised series above, so these rates "
                       "aren't pooled with it and no headline spans the break.", ""]
-        if model:
+        if answered:
             summarised_seen = True
         bound = _u_opt_int(identity, "daily_max_messages")
         lines += [
@@ -1471,13 +1511,18 @@ def render_understanding(export: dict[str, object]) -> str:
             f"{_u_int(wtf, 'torn_lines')} torn). Logging can be off or capped, so "
             "absence isn't nobody pressing.")
     else:
-        lines += ["| WTF? engine | Model | Presses | Hits | Misses | Errors | Unattempted |",
+        lines += ["| WTF? engine | Who answered | Presses | Hits | Misses | Errors | Unattempted |",
                   "|---|---|---:|---:|---:|---:|---:|"]
         for held in _u_list(wtf.get("series"), "wtf series"):
             row = _u_obj(held, "a WTF series")
-            wtf_model = row.get("model")
+            backend, wtf_model = row.get("backend"), row.get("model")
+            who = (_u_winner_label({"backend": backend, "model": wtf_model})
+                   if isinstance(backend, str) and backend
+                   else f"unattributed (configured {wtf_model})"
+                   if isinstance(wtf_model, str) and wtf_model
+                   else "no model answered")
             lines.append(
-                f"| `{_u_str(row, 'engine')}` | {wtf_model if isinstance(wtf_model, str) else 'none called'} | "
+                f"| `{_u_str(row, 'engine')}` | {who} | "
                 f"{_u_int(row, 'presses')} | {_u_int(row, 'hits')} | "
                 f"{_u_int(row, 'misses')} ({_u_pct(_u_rate(row, 'misses_of_presses'))}) | "
                 f"{_u_int(row, 'errors')} | {_u_int(row, 'unattempted')} |")
@@ -1485,8 +1530,12 @@ def render_understanding(export: dict[str, object]) -> str:
                       f"Daily lookups, {_u_int(wtf, 'probe_records')} probes and "
                       f"{_u_int(wtf, 'unclassified_records')} lines that don't say who "
                       f"asked stand outside the table, beside {_u_int(wtf, 'torn_lines')} "
-                      "torn lines; a cache hit called no model, so no pooled hit "
-                      "rate spans these rows."]
+                      "torn lines. A model row holds only the presses that reached "
+                      "a model and got an answer from it, so its miss share "
+                      "conditions on reaching the model; cache hits, no-evidence "
+                      "misses, unattempted presses and calls every backend failed "
+                      "stand where no model answered, and no pooled hit rate "
+                      "spans these rows."]
     lines += ["", "### What these numbers can't claim", ""]
     lines += [f"- {held}" for held in _u_list(export.get("caveats"), "caveats")]
     lines.append("")

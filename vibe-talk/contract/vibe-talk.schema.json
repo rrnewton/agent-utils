@@ -2446,6 +2446,10 @@
     "GlossaryUnderstandingRunView": {
       "description": "One Daily run in the drill-down.",
       "properties": {
+        "attribution": {
+          "description": "Who answered the run's model calls, by role where they\ndiffered (`#3457`). A record that predates attribution reads\nas unattributed beside its configured model, because nobody\ncan reconstruct the winner from it.",
+          "type": "string"
+        },
         "candidates": {
           "description": "Candidates the run judged, grounded ones included.",
           "format": "uint",
@@ -2462,10 +2466,6 @@
         },
         "measurement": {
           "description": "`reported`, `capped`, `unreported` or `not_applicable`.",
-          "type": "string"
-        },
-        "model": {
-          "description": "Model that answered; empty where none ran.",
           "type": "string"
         },
         "outcome": {
@@ -2525,7 +2525,7 @@
         "measurement",
         "unknowns_source",
         "extractor",
-        "model",
+        "attribution",
         "shown_messages",
         "unknown_terms",
         "candidates",

@@ -4833,6 +4833,22 @@ async fn a_chunked_day_repairs_its_merged_draft_once_through_the_handler() {
             product.id, ops.id
         ),
     ]);
+    // Failover mid-run (`#3457`): the primary answers one chunk, a
+    // fallback writes the merge, and the repair lands somewhere else
+    // again. The configured model is none of them.
+    summarizer.script_prompt_winners(
+        [
+            ("messages_api", "model-a"),
+            ("gemini_api", "model-b"),
+            ("gemini_api", "model-b"),
+            ("muse_exec", "model-c"),
+            ("gemini_api", "model-b"),
+            ("claude_session", "model-d"),
+        ]
+        .into_iter()
+        .map(|(backend, model)| (backend.to_owned(), Some(model.to_owned())))
+        .collect(),
+    );
     let report = run_pass(&state, until).await.expect("daily pass");
     assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
     let calls = summarizer.prompt_calls();
@@ -4942,6 +4958,55 @@ async fn a_chunked_day_repairs_its_merged_draft_once_through_the_handler() {
     assert_eq!(metric.denominators.summary_terms, 2);
     assert_eq!(metric.views.summary_terms_with_sourced_definition, 1);
     assert_eq!(metric.views.cited_messages, 2);
+    // The standing text is the repair's, so its stamp names the
+    // repair's winner rather than "failover" beside the configured
+    // model, and the record keeps every role's winner whole.
+    assert_eq!(summary["backend"], "claude_session", "{body}");
+    assert_eq!(summary["model"], "model-d", "{body}");
+    let attribution = metric.attribution.as_ref().expect("the run was measured");
+    let labels = |held: &[vibe_talk::summarize::CallWinner]| {
+        held.iter()
+            .map(vibe_talk::summarize::CallWinner::label)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        attribution.summary.as_ref().map(|held| held.label()),
+        Some("gemini_api/model-b".to_owned()),
+        "the merge wrote the draft"
+    );
+    assert_eq!(
+        labels(&attribution.chunks),
+        ["messages_api/model-a", "gemini_api/model-b"]
+    );
+    assert_eq!(
+        attribution.repair.as_ref().map(|held| held.label()),
+        Some("claude_session/model-d".to_owned())
+    );
+    assert_eq!(
+        labels(&attribution.lookups),
+        ["muse_exec/model-c", "gemini_api/model-b"]
+    );
+    assert!(attribution.pending.is_empty());
+    assert_eq!(
+        metric.model, "model-b",
+        "the summary call's model, not the configured one"
+    );
+    assert!(
+        attribution.label().contains("summary gemini_api/model-b")
+            && attribution
+                .label()
+                .contains("repair claude_session/model-d"),
+        "{}",
+        attribution.label()
+    );
+    // The learned row's author is the lookup that verified it.
+    let learned = vibe_talk::glossary_dynamic::load_entries(dir.path());
+    assert!(
+        learned
+            .iter()
+            .any(|row| row.term == "quiesce" && row.model == "model-c"),
+        "{learned:?}"
+    );
 }
 
 /// `#3464 daily-repair-pass`: undefined labels alone buy no repair call, and the term
@@ -5897,7 +5962,13 @@ async fn the_drilldown_names_this_channels_terms_behind_the_write_scope() {
         channel: channel.to_owned(),
         period: (end - DAY, end),
         outcome: "summarised".to_owned(),
-        model: "fake-model".to_owned(),
+        attribution: Some(vibe_talk::understanding::RunAttribution {
+            summary: Some(vibe_talk::summarize::CallWinner {
+                backend: "gemini_api".to_owned(),
+                model: Some("model-b".to_owned()),
+            }),
+            ..vibe_talk::understanding::RunAttribution::default()
+        }),
         chunks: 1,
         unknowns_source: "summary".to_owned(),
         unknowns_reported: true,
@@ -5944,6 +6015,10 @@ async fn the_drilldown_names_this_channels_terms_behind_the_write_scope() {
     assert_eq!(answer["runs"].as_array().map(Vec::len), Some(1), "{body}");
     assert_eq!(answer["runs"][0]["terms"][0]["term"], "wave three");
     assert_eq!(answer["runs"][0]["terms"][0]["unknown"], true);
+    assert_eq!(
+        answer["runs"][0]["attribution"], "gemini_api/model-b",
+        "the panel names who answered, not who was configured: {body}"
+    );
     assert!(
         !body.contains("secret other term") && !body.contains("ancient term"),
         "another channel's words, or last month's, reached this channel: {body}"

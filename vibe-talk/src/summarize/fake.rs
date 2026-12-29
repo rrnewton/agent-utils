@@ -43,6 +43,7 @@ struct State {
     threads: Vec<String>,
     prompts: Vec<(String, String)>,
     prompt_answers: Vec<String>,
+    prompt_winners: Vec<(String, Option<String>)>,
     discuss_script: Vec<super::discuss::ModelStep>,
     discuss_steps: usize,
 }
@@ -116,6 +117,14 @@ impl FakeSummarizer {
     /// glossary definitions, and one fixed reply can't tell those apart.
     pub fn answer_prompts_with(&self, answers: Vec<String>) {
         self.lock().prompt_answers = answers;
+    }
+
+    /// Name who answered successive prompt calls, in order, as
+    /// `(backend, model)` (`#3457`). A call past the script keeps the
+    /// fake's own backend and no model, which is what an unnamed
+    /// winner looks like rather than a configured name standing in.
+    pub fn script_prompt_winners(&self, winners: Vec<(String, Option<String>)>) {
+        self.lock().prompt_winners = winners;
     }
 
     /// Script the Discuss tool loop's model steps, in order. `#1356 discuss-readonly-tools`.
@@ -194,6 +203,27 @@ impl Summarizer for FakeSummarizer {
             return Ok(reply.clone());
         }
         Ok(format!("catchup #{}", state.prompts.len()))
+    }
+
+    async fn complete_prompt_with_meta(
+        &self,
+        system: &str,
+        prompt: &str,
+    ) -> Result<super::PromptCompletion, SummaryError> {
+        let text = self.complete_prompt(system, prompt).await?;
+        let (backend, model) = {
+            let mut state = self.lock();
+            if state.prompt_winners.is_empty() {
+                (self.backend().to_owned(), None)
+            } else {
+                state.prompt_winners.remove(0)
+            }
+        };
+        Ok(super::PromptCompletion {
+            text,
+            backend,
+            model,
+        })
     }
 
     async fn complete_followup(

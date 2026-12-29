@@ -804,7 +804,7 @@ const UNDERSTANDING = {
     {
       day: "2026-12-29", period_start_ms: 1798477200000, period_end_ms: 1798563600000,
       outcome: "summarised", truncated: true, measurement: "reported", unknowns_source: "merge",
-      extractor: "shown-glossary-terms-plus-reported-unknowns/v8", model: "small",
+      extractor: "shown-glossary-terms-plus-reported-unknowns/v8", attribution: "summary gemini_api/model-b · chunks messages_api/model-a",
       shown_messages: 400, unknown_terms: 3, candidates: 9, terms_omitted: 2,
       terms: [
         { term: "wave three", occurrences: 4, unknown: true, origin: null,
@@ -819,7 +819,7 @@ const UNDERSTANDING = {
       day: "2026-12-28", period_start_ms: 1798390800000, period_end_ms: 1798477200000,
       outcome: "quiet_unproven", truncated: false, measurement: "not_applicable",
       unknowns_source: "", extractor: "shown-glossary-terms-plus-reported-unknowns/v8",
-      model: "", shown_messages: 0, unknown_terms: 0, candidates: 0, terms: [], terms_omitted: 0,
+      attribution: "no model answered", shown_messages: 0, unknown_terms: 0, candidates: 0, terms: [], terms_omitted: 0,
     },
   ],
 };
@@ -844,6 +844,8 @@ for (const size of [PHONE, DESK]) {
     assert.match(words, /What Daily didn't understand/);
     assert.match(words, /2026-12-29 Summarised, truncated, unknowns reported \(merge\)/);
     assert.match(words, /400 shown messages, 9 candidates, 3 unknown terms kept/);
+    assert.match(words, /summary gemini_api\/model-b · chunks messages_api\/model-a/,
+      "the run named a configured model instead of who answered each role");
     assert.match(words, /wave three/);
     assert.match(words, /not grounded · no definition · 4 shown occurrences · missed the warm-up/);
     assert.match(words, /quiesce/);

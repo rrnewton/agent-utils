@@ -4779,7 +4779,10 @@ pub async fn glossary_understanding(
                 measurement: population.measurement,
                 unknowns_source: population.unknowns_source,
                 extractor: record.extractor.clone(),
-                model: record.model.clone(),
+                attribution: crate::understanding::attribution_label(
+                    record.attribution.as_ref(),
+                    &record.model,
+                ),
                 shown_messages: record.denominators.shown_messages,
                 unknown_terms: record.views.unknown_terms,
                 candidates: record.denominators.candidates,
@@ -5233,71 +5236,81 @@ pub async fn catchup(
     let model_began = std::time::Instant::now();
     let mut completed_backend: Option<String> = None;
     let mut completed_model: Option<String> = None;
-    let raw =
-        if held_nothing {
-            if fetched.system_hidden > 0 {
-                // Not "holds nothing": the cache held the exchange, and
-                // the window's coverage count names it (`#3467`).
-                "Everything this window held was vibe-talk's own system traffic, which \
+    let raw = if held_nothing {
+        if fetched.system_hidden > 0 {
+            // Not "holds nothing": the cache held the exchange, and
+            // the window's coverage count names it (`#3467`).
+            "Everything this window held was vibe-talk's own system traffic, which \
              Discuss leaves out."
-                    .to_owned()
-            } else if thread_id.is_some() {
-                "This server's cache holds nothing of this thread yet. Open it once so the \
+                .to_owned()
+        } else if thread_id.is_some() {
+            "This server's cache holds nothing of this thread yet. Open it once so the \
              server holds it, then Discuss."
-                    .to_owned()
-            } else {
-                "This server's cache holds nothing of this channel yet.".to_owned()
-            }
+                .to_owned()
         } else {
-            // `#1761`: a window too large for one call is summarized in ordered
-            // chunks, then merged — every message covered by exactly one chunk.
-            let chunks = crate::catchup::chunk_contexts(&fetched.messages, &fetched.read, &owner);
-            if chunks.len() <= 1 {
+            "This server's cache holds nothing of this channel yet.".to_owned()
+        }
+    } else {
+        // `#1761`: a window too large for one call is summarized in ordered
+        // chunks, then merged — every message covered by exactly one chunk.
+        let chunks = crate::catchup::chunk_contexts(&fetched.messages, &fetched.read, &owner);
+        if chunks.len() <= 1 {
+            let done = agent
+                .complete_prompt_with_meta(&system, &built.prompt)
+                .await
+                .map_err(|error| match error {
+                    // A backend with no free-form prompt in the side-agent seat is the same
+                    // deployment fact as no side agent at all, and gets the same clear answer.
+                    crate::summarize::SummaryError::NotConfigured(_) => discuss_not_available(),
+                    other => ApiError::from(OpError::Summarizer(other)),
+                })?;
+            completed_backend = Some(done.backend);
+            completed_model = done.model;
+            done.text
+        } else {
+            chunked = true;
+            let mut answers: Vec<String> = Vec::with_capacity(chunks.len());
+            for (index, chunk) in chunks.iter().enumerate() {
+                let prompt = if index == 0 && !warmup.is_empty() {
+                    format!("{warmup}\n\n{}", chunk.prompt)
+                } else {
+                    chunk.prompt.clone()
+                };
                 let done = agent
-                    .complete_prompt_with_meta(&system, &built.prompt)
-                    .await
-                    .map_err(|error| match error {
-                        // A backend with no free-form prompt in the side-agent seat is the same
-                        // deployment fact as no side agent at all, and gets the same clear answer.
-                        crate::summarize::SummaryError::NotConfigured(_) => discuss_not_available(),
-                        other => ApiError::from(OpError::Summarizer(other)),
-                    })?;
-                completed_backend = Some(done.backend);
-                completed_model = done.model;
-                done.text
-            } else {
-                chunked = true;
-                let mut answers: Vec<String> = Vec::with_capacity(chunks.len());
-                for (index, chunk) in chunks.iter().enumerate() {
-                    let prompt = if index == 0 && !warmup.is_empty() {
-                        format!("{warmup}\n\n{}", chunk.prompt)
-                    } else {
-                        chunk.prompt.clone()
-                    };
-                    answers.push(agent.complete_prompt(&system, &prompt).await.map_err(
-                        |error| match error {
-                            crate::summarize::SummaryError::NotConfigured(_) => {
-                                discuss_not_available()
-                            }
-                            other => ApiError::from(OpError::Summarizer(other)),
-                        },
-                    )?);
-                }
-                let done = agent
-                    .complete_prompt_with_meta(
-                        &system,
-                        &crate::catchup::merge_prompt(&answers, fetched.messages.len()),
-                    )
+                    .complete_prompt_with_meta(&system, &prompt)
                     .await
                     .map_err(|error| match error {
                         crate::summarize::SummaryError::NotConfigured(_) => discuss_not_available(),
                         other => ApiError::from(OpError::Summarizer(other)),
                     })?;
-                completed_backend = Some(done.backend);
-                completed_model = done.model;
-                done.text
+                // The saved summary's stamp names the merge, which
+                // wrote the text a reader sees. A chunk that fell
+                // over to another provider still shaped what the
+                // merge could cite, so its winner goes to the log
+                // rather than being discarded (`#3457`).
+                tracing::info!(
+                    channel = %channel_id,
+                    chunk = index,
+                    winner = %done.winner().label(),
+                    "discuss chunk answered"
+                );
+                answers.push(done.text);
             }
-        };
+            let done = agent
+                .complete_prompt_with_meta(
+                    &system,
+                    &crate::catchup::merge_prompt(&answers, fetched.messages.len()),
+                )
+                .await
+                .map_err(|error| match error {
+                    crate::summarize::SummaryError::NotConfigured(_) => discuss_not_available(),
+                    other => ApiError::from(OpError::Summarizer(other)),
+                })?;
+            completed_backend = Some(done.backend);
+            completed_model = done.model;
+            done.text
+        }
+    };
     let model_ms = if held_nothing {
         0
     } else {
@@ -5392,11 +5405,7 @@ pub async fn catchup(
                 Some(t) => format!("{channel_id}/thread:{t}"),
                 None => channel_id.clone(),
             };
-            let model = state
-                .catchup_model
-                .as_deref()
-                .unwrap_or_else(|| agent.backend())
-                .to_owned();
+            let model = completed_model.clone().unwrap_or_default();
             let record = crate::unknown_terms_log::UnknownTermsRecord {
                 time: jiff::Timestamp::now().to_string(),
                 scope,
@@ -5430,9 +5439,10 @@ pub async fn catchup(
         fetch_blocked: fetched.fetch_blocked,
     };
     let backend = completed_backend.unwrap_or_else(|| agent.active_backend());
-    let model = completed_model
-        .or_else(|| state.catchup_model.as_deref().map(str::to_owned))
-        .unwrap_or_else(|| backend.clone());
+    // An unnamed winner stays unnamed (`#3457`): the panel draws
+    // the backend alone rather than the configured model standing in
+    // for a call it may not have answered.
+    let model = completed_model.unwrap_or_default();
     // Save the record (`discuss-transcript-persist`): this summary becomes the top,
     // the one it replaces collapses into the timeline. Best-effort beside the answer —
     // a deployment without a store still gets its summary, and says so in the log.
@@ -5655,10 +5665,6 @@ pub async fn catchup_update(
     let covered: std::collections::HashSet<&str> =
         summary.covered_ids.iter().map(|id| id.as_str()).collect();
     let delta_ids: Vec<MessageId> = new_unread_ids(&summary, &fetched, &built);
-    let model = agent
-        .active_model()
-        .or_else(|| state.catchup_model.as_deref().map(str::to_owned))
-        .unwrap_or_else(|| agent.active_backend());
     // Nothing new: no model call. The Update still clears the green.
     if delta_ids.is_empty() {
         let mut cleared = summary.clone();
@@ -5735,7 +5741,7 @@ pub async fn catchup_update(
         })?;
     let raw = completion.text;
     let backend = completion.backend;
-    let model = completion.model.unwrap_or(model);
+    let model = completion.model.unwrap_or_default();
     let model_ms = u64::try_from(model_began.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (raw, delta_terms) = {
         let (raw, parsed) = crate::catchup::split_unknown_terms(&raw);
@@ -5994,10 +6000,6 @@ pub async fn catchup_new_summary(
             "no new messages since the last summary".to_owned(),
         ));
     }
-    let model = agent
-        .active_model()
-        .or_else(|| state.catchup_model.as_deref().map(str::to_owned))
-        .unwrap_or_else(|| agent.active_backend());
     let delta_set: std::collections::HashSet<MessageId> = delta_ids.iter().cloned().collect();
     let delta_messages: Vec<Message> = fetched
         .messages
@@ -6018,7 +6020,7 @@ pub async fn catchup_new_summary(
         })?;
     let raw = completion.text;
     let backend = completion.backend;
-    let model = completion.model.unwrap_or(model);
+    let model = completion.model.unwrap_or_default();
     let model_ms = u64::try_from(model_began.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (raw, delta_terms) = {
         let (raw, parsed) = crate::catchup::split_unknown_terms(&raw);

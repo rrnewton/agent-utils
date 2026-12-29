@@ -1,5 +1,5 @@
 {
-  "schema": "understanding-export/v2",
+  "schema": "understanding-export/v3",
   "timezone": "America/New_York",
   "first_day": "2026-12-23",
   "last_day": "2026-12-29",
@@ -22,7 +22,8 @@
           "identity": {
             "extractor": "shown-glossary-terms-plus-reported-unknowns/v7",
             "record_version": 5,
-            "model": "model-a",
+            "attribution": null,
+            "configured_model": "model-a",
             "prompt_fingerprint": 111,
             "reference_extractor": "shown-reference-shapes/v1",
             "glossary_cap": 8,
@@ -151,9 +152,21 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
-            "record_version": 7,
-            "model": "model-a",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+            "record_version": 8,
+            "attribution": {
+              "summary": {
+                "backend": "messages_api",
+                "model": "model-a"
+              },
+              "winners": [
+                {
+                  "backend": "messages_api",
+                  "model": "model-a"
+                }
+              ]
+            },
+            "configured_model": "",
             "prompt_fingerprint": 111,
             "reference_extractor": "shown-reference-shapes/v3",
             "glossary_cap": 8,
@@ -284,9 +297,21 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
-            "record_version": 7,
-            "model": "model-a",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+            "record_version": 8,
+            "attribution": {
+              "summary": {
+                "backend": "messages_api",
+                "model": "model-a"
+              },
+              "winners": [
+                {
+                  "backend": "messages_api",
+                  "model": "model-a"
+                }
+              ]
+            },
+            "configured_model": "",
             "prompt_fingerprint": 111,
             "reference_extractor": "shown-reference-shapes/v3",
             "glossary_cap": 8,
@@ -401,7 +426,7 @@
                 "grounded_of_candidates": null,
                 "dangling_of_candidates": null,
                 "recurring_of_defined_seen": null,
-                "sourced_of_summary_terms": 0.75,
+                "sourced_of_summary_terms": null,
                 "reviewed_of_grounded": null,
                 "cited_shown_unread_of_shown_unread": 0.3333333333333333,
                 "citations_standing_of_attempted": 0.5
@@ -529,9 +554,10 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
-            "record_version": 7,
-            "model": "",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+            "record_version": 8,
+            "attribution": {},
+            "configured_model": "",
             "prompt_fingerprint": 0,
             "reference_extractor": "shown-reference-shapes/v3",
             "glossary_cap": 8,
@@ -653,9 +679,21 @@
         },
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
-            "record_version": 7,
-            "model": "model-a",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+            "record_version": 8,
+            "attribution": {
+              "summary": {
+                "backend": "messages_api",
+                "model": "model-a"
+              },
+              "winners": [
+                {
+                  "backend": "messages_api",
+                  "model": "model-a"
+                }
+              ]
+            },
+            "configured_model": "",
             "prompt_fingerprint": 111,
             "reference_extractor": "shown-reference-shapes/v3",
             "glossary_cap": 8,
@@ -768,7 +806,7 @@
                 "grounded_of_candidates": null,
                 "dangling_of_candidates": null,
                 "recurring_of_defined_seen": null,
-                "sourced_of_summary_terms": 1.0,
+                "sourced_of_summary_terms": null,
                 "reviewed_of_grounded": null,
                 "cited_shown_unread_of_shown_unread": 0.3333333333333333,
                 "citations_standing_of_attempted": 0.5
@@ -785,9 +823,21 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
-            "record_version": 7,
-            "model": "model-b",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+            "record_version": 8,
+            "attribution": {
+              "summary": {
+                "backend": "gemini_api",
+                "model": "model-b"
+              },
+              "winners": [
+                {
+                  "backend": "gemini_api",
+                  "model": "model-b"
+                }
+              ]
+            },
+            "configured_model": "",
             "prompt_fingerprint": 111,
             "reference_extractor": "shown-reference-shapes/v3",
             "glossary_cap": 8,
@@ -918,9 +968,10 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
-            "record_version": 7,
-            "model": "",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+            "record_version": 8,
+            "attribution": {},
+            "configured_model": "",
             "prompt_fingerprint": 0,
             "reference_extractor": "shown-reference-shapes/v3",
             "glossary_cap": 8,
@@ -1042,9 +1093,21 @@
         },
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
-            "record_version": 7,
-            "model": "model-b",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+            "record_version": 8,
+            "attribution": {
+              "summary": {
+                "backend": "gemini_api",
+                "model": "model-b"
+              },
+              "winners": [
+                {
+                  "backend": "gemini_api",
+                  "model": "model-b"
+                }
+              ]
+            },
+            "configured_model": "",
             "prompt_fingerprint": 111,
             "reference_extractor": "shown-reference-shapes/v3",
             "glossary_cap": 8,
@@ -1174,7 +1237,8 @@
       "identity": {
         "extractor": "shown-glossary-terms-plus-reported-unknowns/v7",
         "record_version": 5,
-        "model": "model-a",
+        "attribution": null,
+        "configured_model": "model-a",
         "prompt_fingerprint": 111,
         "reference_extractor": "shown-reference-shapes/v1",
         "glossary_cap": 8,
@@ -1296,9 +1360,21 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
-        "record_version": 7,
-        "model": "model-a",
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+        "record_version": 8,
+        "attribution": {
+          "summary": {
+            "backend": "messages_api",
+            "model": "model-a"
+          },
+          "winners": [
+            {
+              "backend": "messages_api",
+              "model": "model-a"
+            }
+          ]
+        },
+        "configured_model": "",
         "prompt_fingerprint": 111,
         "reference_extractor": "shown-reference-shapes/v3",
         "glossary_cap": 8,
@@ -1524,7 +1600,7 @@
             "grounded_of_candidates": null,
             "dangling_of_candidates": null,
             "recurring_of_defined_seen": null,
-            "sourced_of_summary_terms": 0.75,
+            "sourced_of_summary_terms": null,
             "reviewed_of_grounded": null,
             "cited_shown_unread_of_shown_unread": 0.3333333333333333,
             "citations_standing_of_attempted": 0.5
@@ -1634,7 +1710,7 @@
             "grounded_of_candidates": null,
             "dangling_of_candidates": null,
             "recurring_of_defined_seen": null,
-            "sourced_of_summary_terms": 1.0,
+            "sourced_of_summary_terms": null,
             "reviewed_of_grounded": null,
             "cited_shown_unread_of_shown_unread": 0.3333333333333333,
             "citations_standing_of_attempted": 0.5
@@ -1755,9 +1831,10 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
-        "record_version": 7,
-        "model": "",
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+        "record_version": 8,
+        "attribution": {},
+        "configured_model": "",
         "prompt_fingerprint": 0,
         "reference_extractor": "shown-reference-shapes/v3",
         "glossary_cap": 8,
@@ -1988,9 +2065,21 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v11",
-        "record_version": 7,
-        "model": "model-b",
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v12",
+        "record_version": 8,
+        "attribution": {
+          "summary": {
+            "backend": "gemini_api",
+            "model": "model-b"
+          },
+          "winners": [
+            {
+              "backend": "gemini_api",
+              "model": "model-b"
+            }
+          ]
+        },
+        "configured_model": "",
         "prompt_fingerprint": 111,
         "reference_extractor": "shown-reference-shapes/v3",
         "glossary_cap": 8,
@@ -2117,22 +2206,9 @@
     "status": "logged_only",
     "series": [
       {
-        "engine": "wtf-engine-4",
+        "engine": "wtf-engine-6",
+        "backend": null,
         "model": null,
-        "presses": 1,
-        "hits": 1,
-        "misses": 0,
-        "errors": 0,
-        "unattempted": 0,
-        "other": 0,
-        "outcomes": {
-          "reviewed_hit": 1
-        },
-        "misses_of_presses": 0.0
-      },
-      {
-        "engine": "wtf-engine-4",
-        "model": "model-a",
         "presses": 2,
         "hits": 1,
         "misses": 1,
@@ -2140,13 +2216,14 @@
         "unattempted": 0,
         "other": 0,
         "outcomes": {
-          "found": 1,
-          "miss_no_evidence": 1
+          "miss_no_evidence": 1,
+          "reviewed_hit": 1
         },
         "misses_of_presses": 0.5
       },
       {
-        "engine": "wtf-engine-4",
+        "engine": "wtf-engine-6",
+        "backend": "gemini_api",
         "model": "model-b",
         "presses": 1,
         "hits": 0,
@@ -2158,6 +2235,21 @@
           "miss_usage_only": 1
         },
         "misses_of_presses": 1.0
+      },
+      {
+        "engine": "wtf-engine-6",
+        "backend": "messages_api",
+        "model": "model-a",
+        "presses": 1,
+        "hits": 1,
+        "misses": 0,
+        "errors": 0,
+        "unattempted": 0,
+        "other": 0,
+        "outcomes": {
+          "found": 1
+        },
+        "misses_of_presses": 0.0
       }
     ],
     "unclassified_records": 1,
@@ -2176,7 +2268,9 @@
   },
   "caveats": [
     "A day no Daily run ended on is no data, never a zero, and a failed run writes no record at all.",
-    "Series that differ in extractor, record shape, model, prompt, reference extractor or caps aren't pooled, and neither are quiet, truncated, capped, unreported or merged days inside one series. There's no headline rate across them.",
+    "Series that differ in extractor, record shape, who answered each model call, prompt, reference extractor or caps aren't pooled, and neither are quiet, truncated, capped, unreported or merged days inside one series. There's no headline rate across them.",
+    "Attribution names the backend and model that actually answered each role's calls — summary, chunks, repair, lookups and pending extraction — with an unknown model left unknown. Records that predate it hold the configured first backend's model and nothing from which anybody could reconstruct the winner, so they read as unattributed and never pool with a measured run.",
+    "A WTF? model row holds only the presses that reached a model and got an answer from it, so its miss share is conditional on reaching the model. Cache hits, no-evidence misses, unattempted presses and calls every backend failed stand in the row where no model answered.",
     "Roll-ups sum denominators inside one population; they never average daily percentages.",
     "Read the counter-measures beside the rates. A week where unknowns fall while citations collapse isn't progress.",
     "WTF? counts are logged reader presses alone. Logging can be off, a day file can reach its cap, and older log lines don't say who asked, so absence is no data rather than nobody pressing.",

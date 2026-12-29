@@ -29647,7 +29647,7 @@ validate390.evaluated = {"props":{"grounding":true,"term":true},"dynamicProps":f
 
 exports.GlossaryUnderstandingResponse = validate392;
 const schema264 = {"properties":{"days":{"format":"uint32","minimum":0,"type":"integer"},"runs":{"items":{"$ref":"#/$defs/GlossaryUnderstandingRunView"},"type":"array"},"torn_lines":{"format":"uint","minimum":0,"type":"integer"}},"required":["days","runs","torn_lines"],"type":"object"};
-const schema265 = {"properties":{"candidates":{"format":"uint","minimum":0,"type":"integer"},"day":{"type":"string"},"extractor":{"type":"string"},"measurement":{"type":"string"},"model":{"type":"string"},"outcome":{"type":"string"},"period_end_ms":{"format":"int64","type":"integer"},"period_start_ms":{"format":"int64","type":"integer"},"shown_messages":{"format":"uint","minimum":0,"type":"integer"},"terms":{"items":{"$ref":"#/$defs/GlossaryUnderstandingTermView"},"type":"array"},"terms_omitted":{"format":"uint","minimum":0,"type":"integer"},"truncated":{"type":"boolean"},"unknown_terms":{"format":"uint","minimum":0,"type":"integer"},"unknowns_source":{"type":"string"}},"required":["day","period_start_ms","period_end_ms","outcome","truncated","measurement","unknowns_source","extractor","model","shown_messages","unknown_terms","candidates","terms","terms_omitted"],"type":"object"};
+const schema265 = {"properties":{"attribution":{"type":"string"},"candidates":{"format":"uint","minimum":0,"type":"integer"},"day":{"type":"string"},"extractor":{"type":"string"},"measurement":{"type":"string"},"outcome":{"type":"string"},"period_end_ms":{"format":"int64","type":"integer"},"period_start_ms":{"format":"int64","type":"integer"},"shown_messages":{"format":"uint","minimum":0,"type":"integer"},"terms":{"items":{"$ref":"#/$defs/GlossaryUnderstandingTermView"},"type":"array"},"terms_omitted":{"format":"uint","minimum":0,"type":"integer"},"truncated":{"type":"boolean"},"unknown_terms":{"format":"uint","minimum":0,"type":"integer"},"unknowns_source":{"type":"string"}},"required":["day","period_start_ms","period_end_ms","outcome","truncated","measurement","unknowns_source","extractor","attribution","shown_messages","unknown_terms","candidates","terms","terms_omitted"],"type":"object"};
 const schema266 = {"properties":{"in_warmup":{"type":["boolean","null"]},"occurrences":{"format":"uint","minimum":0,"type":"integer"},"origin":{"type":["string","null"]},"reason":{"type":["string","null"]},"status":{"type":"string"},"term":{"type":"string"},"unknown":{"type":"boolean"}},"required":["term","occurrences","unknown","origin","status","reason","in_warmup"],"type":"object"};
 
 function validate250(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
@@ -29663,25 +29663,16 @@ evaluated0.items = undefined;
 if(errors === 0){
 if(data && typeof data == "object" && !Array.isArray(data)){
 let missing0;
-if(((((((((((((((data.day === undefined) && (missing0 = "day")) || ((data.period_start_ms === undefined) && (missing0 = "period_start_ms"))) || ((data.period_end_ms === undefined) && (missing0 = "period_end_ms"))) || ((data.outcome === undefined) && (missing0 = "outcome"))) || ((data.truncated === undefined) && (missing0 = "truncated"))) || ((data.measurement === undefined) && (missing0 = "measurement"))) || ((data.unknowns_source === undefined) && (missing0 = "unknowns_source"))) || ((data.extractor === undefined) && (missing0 = "extractor"))) || ((data.model === undefined) && (missing0 = "model"))) || ((data.shown_messages === undefined) && (missing0 = "shown_messages"))) || ((data.unknown_terms === undefined) && (missing0 = "unknown_terms"))) || ((data.candidates === undefined) && (missing0 = "candidates"))) || ((data.terms === undefined) && (missing0 = "terms"))) || ((data.terms_omitted === undefined) && (missing0 = "terms_omitted"))){
+if(((((((((((((((data.day === undefined) && (missing0 = "day")) || ((data.period_start_ms === undefined) && (missing0 = "period_start_ms"))) || ((data.period_end_ms === undefined) && (missing0 = "period_end_ms"))) || ((data.outcome === undefined) && (missing0 = "outcome"))) || ((data.truncated === undefined) && (missing0 = "truncated"))) || ((data.measurement === undefined) && (missing0 = "measurement"))) || ((data.unknowns_source === undefined) && (missing0 = "unknowns_source"))) || ((data.extractor === undefined) && (missing0 = "extractor"))) || ((data.attribution === undefined) && (missing0 = "attribution"))) || ((data.shown_messages === undefined) && (missing0 = "shown_messages"))) || ((data.unknown_terms === undefined) && (missing0 = "unknown_terms"))) || ((data.candidates === undefined) && (missing0 = "candidates"))) || ((data.terms === undefined) && (missing0 = "terms"))) || ((data.terms_omitted === undefined) && (missing0 = "terms_omitted"))){
 validate250.errors = [{instancePath,schemaPath:"#/required",keyword:"required",params:{missingProperty: missing0},message:"must have required property '"+missing0+"'"}];
 return false;
 }
 else {
-if(data.candidates !== undefined){
-let data0 = data.candidates;
+if(data.attribution !== undefined){
 const _errs1 = errors;
-if(!(((typeof data0 == "number") && (!(data0 % 1) && !isNaN(data0))) && (isFinite(data0)))){
-validate250.errors = [{instancePath:instancePath+"/candidates",schemaPath:"#/properties/candidates/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
+if(typeof data.attribution !== "string"){
+validate250.errors = [{instancePath:instancePath+"/attribution",schemaPath:"#/properties/attribution/type",keyword:"type",params:{type: "string"},message:"must be string"}];
 return false;
-}
-if(errors === _errs1){
-if((typeof data0 == "number") && (isFinite(data0))){
-if(data0 < 0 || isNaN(data0)){
-validate250.errors = [{instancePath:instancePath+"/candidates",schemaPath:"#/properties/candidates/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
-return false;
-}
-}
 }
 var valid0 = _errs1 === errors;
 }
@@ -29689,11 +29680,20 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.day !== undefined){
+if(data.candidates !== undefined){
+let data1 = data.candidates;
 const _errs3 = errors;
-if(typeof data.day !== "string"){
-validate250.errors = [{instancePath:instancePath+"/day",schemaPath:"#/properties/day/type",keyword:"type",params:{type: "string"},message:"must be string"}];
+if(!(((typeof data1 == "number") && (!(data1 % 1) && !isNaN(data1))) && (isFinite(data1)))){
+validate250.errors = [{instancePath:instancePath+"/candidates",schemaPath:"#/properties/candidates/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
 return false;
+}
+if(errors === _errs3){
+if((typeof data1 == "number") && (isFinite(data1))){
+if(data1 < 0 || isNaN(data1)){
+validate250.errors = [{instancePath:instancePath+"/candidates",schemaPath:"#/properties/candidates/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
+return false;
+}
+}
 }
 var valid0 = _errs3 === errors;
 }
@@ -29701,10 +29701,10 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.extractor !== undefined){
+if(data.day !== undefined){
 const _errs5 = errors;
-if(typeof data.extractor !== "string"){
-validate250.errors = [{instancePath:instancePath+"/extractor",schemaPath:"#/properties/extractor/type",keyword:"type",params:{type: "string"},message:"must be string"}];
+if(typeof data.day !== "string"){
+validate250.errors = [{instancePath:instancePath+"/day",schemaPath:"#/properties/day/type",keyword:"type",params:{type: "string"},message:"must be string"}];
 return false;
 }
 var valid0 = _errs5 === errors;
@@ -29713,10 +29713,10 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.measurement !== undefined){
+if(data.extractor !== undefined){
 const _errs7 = errors;
-if(typeof data.measurement !== "string"){
-validate250.errors = [{instancePath:instancePath+"/measurement",schemaPath:"#/properties/measurement/type",keyword:"type",params:{type: "string"},message:"must be string"}];
+if(typeof data.extractor !== "string"){
+validate250.errors = [{instancePath:instancePath+"/extractor",schemaPath:"#/properties/extractor/type",keyword:"type",params:{type: "string"},message:"must be string"}];
 return false;
 }
 var valid0 = _errs7 === errors;
@@ -29725,10 +29725,10 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.model !== undefined){
+if(data.measurement !== undefined){
 const _errs9 = errors;
-if(typeof data.model !== "string"){
-validate250.errors = [{instancePath:instancePath+"/model",schemaPath:"#/properties/model/type",keyword:"type",params:{type: "string"},message:"must be string"}];
+if(typeof data.measurement !== "string"){
+validate250.errors = [{instancePath:instancePath+"/measurement",schemaPath:"#/properties/measurement/type",keyword:"type",params:{type: "string"},message:"must be string"}];
 return false;
 }
 var valid0 = _errs9 === errors;
@@ -30028,7 +30028,7 @@ return false;
 validate250.errors = vErrors;
 return errors === 0;
 }
-validate250.evaluated = {"props":{"candidates":true,"day":true,"extractor":true,"measurement":true,"model":true,"outcome":true,"period_end_ms":true,"period_start_ms":true,"shown_messages":true,"terms":true,"terms_omitted":true,"truncated":true,"unknown_terms":true,"unknowns_source":true},"dynamicProps":false,"dynamicItems":false};
+validate250.evaluated = {"props":{"attribution":true,"candidates":true,"day":true,"extractor":true,"measurement":true,"outcome":true,"period_end_ms":true,"period_start_ms":true,"shown_messages":true,"terms":true,"terms_omitted":true,"truncated":true,"unknown_terms":true,"unknowns_source":true},"dynamicProps":false,"dynamicItems":false};
 
 
 function validate392(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){

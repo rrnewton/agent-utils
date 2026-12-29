@@ -94,6 +94,7 @@ pub mod threads;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{ElevenLabsConfig, SummariesConfig};
 use crate::elevenlabs::TextChatProvider;
@@ -473,6 +474,46 @@ pub struct PromptCompletion {
     pub backend: String,
     /// Model name that actually produced this response, when known.
     pub model: Option<String>,
+}
+
+/// The backend and model that actually answered one call (`#3457
+/// understanding-metric-report`).
+///
+/// Failover makes this a fact only the completion holds: the
+/// configured model is the first backend's, fixed at startup, while a
+/// quota-exhausted primary can have a fallback write every word for a
+/// week. An unknown model stays unknown rather than borrowing the
+/// configured name, because a backend that didn't name its model
+/// hasn't told anybody which one answered.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CallWinner {
+    /// Backend slug that produced the answer.
+    pub backend: String,
+    /// Model that produced it, where the backend named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl CallWinner {
+    /// `backend/model`, or the backend alone where no model is known.
+    #[must_use]
+    pub fn label(&self) -> String {
+        self.model.as_ref().map_or_else(
+            || format!("{} (model unknown)", self.backend),
+            |model| format!("{}/{model}", self.backend),
+        )
+    }
+}
+
+impl PromptCompletion {
+    /// Who answered this call, without its text.
+    #[must_use]
+    pub fn winner(&self) -> CallWinner {
+        CallWinner {
+            backend: self.backend.clone(),
+            model: self.model.clone(),
+        }
+    }
 }
 
 /// Something that can turn one message into one line.

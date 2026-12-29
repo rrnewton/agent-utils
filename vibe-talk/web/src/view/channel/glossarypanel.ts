@@ -191,7 +191,7 @@ export interface GlossaryUnderstandingRun {
   measurement: string;
   unknowns_source: string;
   extractor: string;
-  model: string;
+  attribution: string;
   shown_messages: number;
   unknown_terms: number;
   candidates: number;
@@ -227,7 +227,7 @@ export function glossaryUnderstandingOf(value: unknown): GlossaryUnderstanding |
   for (const one of held.runs) {
     if (!one || typeof one !== "object") return null;
     const run = one as Record<string, unknown>;
-    const strings = ["day", "outcome", "measurement", "unknowns_source", "extractor", "model"];
+    const strings = ["day", "outcome", "measurement", "unknowns_source", "extractor", "attribution"];
     if (strings.some((key) => typeof run[key] !== "string")
       || typeof run.truncated !== "boolean" || !Array.isArray(run.terms)) return null;
     const counts = ["shown_messages", "unknown_terms", "candidates", "terms_omitted"]
@@ -264,7 +264,7 @@ export function glossaryUnderstandingOf(value: unknown): GlossaryUnderstanding |
       measurement: run.measurement as string,
       unknowns_source: run.unknowns_source as string,
       extractor: run.extractor as string,
-      model: run.model as string,
+      attribution: run.attribution as string,
       shown_messages: counts[0]!,
       unknown_terms: counts[1]!,
       candidates: counts[2]!,
@@ -784,7 +784,7 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
       box.append(element("p", "glossary-understanding-note",
         `${run.shown_messages} shown messages, ${run.candidates} candidates, `
         + `${run.unknown_terms} unknown terms kept`
-        + (run.model ? ` · ${run.model}` : "")
+        + (run.attribution ? ` · ${run.attribution}` : "")
         + ` · ${run.extractor}`));
       if (!run.terms.length) {
         box.append(element("p", "glossary-understanding-note",

@@ -237,7 +237,7 @@ impl Budget {
 }
 
 /// What a resolution actually spent of its [`Budget`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Spend {
     /// Model calls made, scope retries included. Receipts report
     /// this true total; only the pool gate sets the retries aside.
@@ -251,6 +251,11 @@ pub struct Spend {
     pub retrieval_searches: usize,
     /// Milliseconds spent retrieving.
     pub retrieval_ms: u64,
+    /// Who answered each model call that answered, in call order
+    /// (`#3457`). A call every backend failed has no winner here, so
+    /// this can stand shorter than [`Spend::model_calls`] and says so
+    /// by its length rather than naming the configured model.
+    pub winners: Vec<crate::summarize::CallWinner>,
 }
 
 /// An operator probe (`#2232`), as the route admits it.
@@ -3812,12 +3817,12 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
         .as_deref()
         .map(|q| format!("Qualifier: {q}\n"))
         .unwrap_or_default();
-    let model = state
-        .catchup_model
-        .as_deref()
-        .unwrap_or("side-agent")
-        .to_owned();
-    trace.model = Some(model.clone());
+    // Who answered comes from the completion, never from the
+    // configuration (`#3457`). The configured model is the first
+    // backend's, fixed at startup, and stamping it here before the
+    // call ran filed a fallback's answer — and a call every backend
+    // failed — under the primary's name.
+    let mut winner: Option<crate::summarize::CallWinner> = None;
     // What the scope gate refused, once it has. Its presence is also
     // what makes this the second attempt, and the retry's evidence
     // holds eligible sources alone, so the loop can't come round a
@@ -3837,14 +3842,25 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
             // model disobeyed once whatever the second attempt did.
             spend.scope_retries += 1;
             trace.scope_retry = true;
+            // The retry is a second call and can land on a second
+            // provider, so the first attempt's winner moves aside
+            // rather than being overwritten by whatever answers next,
+            // a transport failure included.
+            trace.first_attempt = winner.clone();
         }
-        let raw = agent.complete_prompt(system, &prompt).await;
+        let raw = agent.complete_prompt_with_meta(system, &prompt).await;
         trace.ms.model = trace
             .ms
             .model
             .saturating_add(u64::try_from(model_started.elapsed().as_millis()).unwrap_or(u64::MAX));
         let raw = match raw {
-            Ok(raw) => raw,
+            Ok(completion) => {
+                winner = Some(completion.winner());
+                spend.winners.push(completion.winner());
+                trace.backend = Some(completion.backend);
+                trace.model = completion.model;
+                completion.text
+            }
             Err(crate::summarize::SummaryError::NotConfigured(_)) => {
                 return seed_error(
                     bare_node(&selected, Status::Unattempted(Unattempted::NoModel), true),
@@ -4128,7 +4144,13 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
             term: term.clone(),
             definition: definition_text.clone(),
             source: Some(source.clone()),
-            model,
+            // The row's author is the model that answered the call
+            // this definition rests on, empty where its backend
+            // named none (`#3457`).
+            model: winner
+                .as_ref()
+                .and_then(|held| held.model.clone())
+                .unwrap_or_default(),
             created: jiff::Timestamp::now().to_string(),
             deleted: false,
             case_sensitive: false,
@@ -4547,10 +4569,7 @@ pub async fn extract_reply(
     if candidates.is_empty() {
         return Ok(None);
     }
-    let (Some(summarizer), Some(model)) = (
-        state.catchup_summarizer.clone(),
-        state.catchup_model.clone(),
-    ) else {
+    let Some(summarizer) = state.catchup_summarizer.clone() else {
         return Ok(None);
     };
     let mut found = None;
@@ -4565,10 +4584,12 @@ pub async fn extract_reply(
             shown
         );
         spend.model_calls += 1;
-        let raw = summarizer
-            .complete_prompt("You extract glossary definitions.", &prompt)
+        let completion = summarizer
+            .complete_prompt_with_meta("You extract glossary definitions.", &prompt)
             .await
             .map_err(|error| error.to_string())?;
+        spend.winners.push(completion.winner());
+        let (raw, winner) = (completion.text.clone(), completion.winner());
         let parsed: Option<serde_json::Value> = raw
             .find('{')
             .zip(raw.rfind('}'))
@@ -4589,11 +4610,11 @@ pub async fn extract_reply(
             // that really defines the term still gets its turn.
             .filter(|d| explicit_definition(term, d, &shown));
         if let Some(definition) = definition {
-            found = Some((reply, definition));
+            found = Some((reply, definition, winner));
             break;
         }
     }
-    let Some((reply, definition)) = found else {
+    let Some((reply, definition, winner)) = found else {
         return Ok(None);
     };
     // A held definition wins over filing a fresh one, reviewed first. A
@@ -4614,7 +4635,7 @@ pub async fn extract_reply(
         term: term.to_owned(),
         definition: definition.clone(),
         source: Some(source.clone()),
-        model: model.to_string(),
+        model: winner.model.clone().unwrap_or_default(),
         // This stamp belongs to the unconditional definition below,
         // which appends against the snapshot and names no superseded
         // meaning (`#3456`). The judged proposal doesn't use it:

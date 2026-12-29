@@ -48,8 +48,14 @@ pub const KEEP_DAYS: i64 = 30;
 /// model attempt over eligible sources alone where the first chose
 /// context beside an eligible gloss. A lookup can therefore find
 /// definitions engine 4 turned away or never saw, and its hit rate
-/// isn't comparable with engine 4's.
-pub const ENGINE: &str = "wtf-engine-5";
+/// isn't comparable with engine 4's. `wtf-engine-6` (`#3457`) finds
+/// the same definitions engine 5 did and names the backend and model
+/// that actually answered, where engine 5 stamped the configured
+/// first backend's model before the call ran. A row grouped by model
+/// therefore means something different on each side of the line, so
+/// the tag moves rather than letting a fallback week pool under the
+/// primary's name.
+pub const ENGINE: &str = "wtf-engine-6";
 /// Record shape version. Version 2 (`#3457
 /// understanding-metric-report`) says who asked, because Daily files
 /// its unattended lookups in this same log through the same resolver
@@ -57,9 +63,15 @@ pub const ENGINE: &str = "wtf-engine-5";
 /// server's own homework as the reader pressing WTF?. Version 3
 /// (`#3463`) names the bounded scope retry, because how often the
 /// model disobeys the scope rule is the whole justification for
-/// keeping or dropping that second call later. An older build reads
-/// it fine, since nothing here denies unknown fields.
-pub const RECORD_VERSION: u32 = 3;
+/// keeping or dropping that second call later. Version 4 (`#3457`)
+/// carries the winning backend beside the model, and the first
+/// attempt's winner where a retry ran, because two calls can land on
+/// two providers as quota runs out between them and one field can't
+/// say that even in principle. A version 3 line's model is the
+/// configured one and its absent backend is what tells a reader so.
+/// An older build reads every shape fine, since nothing here denies
+/// unknown fields.
+pub const RECORD_VERSION: u32 = 4;
 /// The longest selection, context, term or definition kept, in characters.
 pub const MAX_TEXT_CHARS: usize = 500;
 /// The most searches one record lists.
@@ -235,9 +247,23 @@ pub struct LookupRecord {
     /// Why searching stopped early (`strong`, `query_budget`, `time_budget`).
     #[serde(default)]
     pub stopped: Option<String>,
-    /// Model that answered.
+    /// Backend that answered the call this outcome rests on
+    /// (`#3457`). Absent where no model answered — a cache hit, no
+    /// evidence, an unattempted seed, a call every backend failed —
+    /// and absent from every line an older build wrote, whose `model`
+    /// is the configured one instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Model that answered that call, where its backend named one.
+    /// An unknown model stays absent rather than borrowing the
+    /// configured name.
     #[serde(default)]
     pub model: Option<String>,
+    /// Who answered the first attempt, where a scope retry ran and
+    /// the outcome therefore rests on a second call. The two can
+    /// differ, and this is the only place that fact survives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_attempt: Option<crate::summarize::CallWinner>,
     /// Whether the seed spent its one bounded scope retry (`#3463`):
     /// the first attempt chose a definition from elsewhere while an
     /// eligible source carried an explicit gloss, so the model was
@@ -666,19 +692,33 @@ mod tests {
 
     #[test]
     fn a_scope_retry_names_itself_and_older_lines_still_read() {
-        // Shape 3 (`#3463`): the retry flag rides only where a retry
+        // Shape 3 (`#3463`), carried into 4 (`#3457`): the retry
+        // flag and the first attempt's winner ride only where a retry
         // ran, so a version 2 line reads as none and an ordinary
         // lookup's line doesn't grow a field saying nothing happened.
-        assert_eq!(RECORD_VERSION, 3);
-        assert_eq!(ENGINE, "wtf-engine-5");
+        assert_eq!(RECORD_VERSION, 4);
+        assert_eq!(ENGINE, "wtf-engine-6");
         let plain = serde_json::to_string(&record("alpha", "found")).unwrap();
         assert!(!plain.contains("scope_retry"), "{plain}");
         let mut retried = record("alpha", "found");
         retried.scope_retry = true;
+        retried.backend = Some("gemini_api".to_owned());
+        retried.model = Some("model-b".to_owned());
+        retried.first_attempt = Some(crate::summarize::CallWinner {
+            backend: "messages_api".to_owned(),
+            model: Some("model-a".to_owned()),
+        });
         let line = serde_json::to_string(&retried).unwrap();
         assert!(line.contains("\"scope_retry\":true"), "{line}");
         let back: LookupRecord = serde_json::from_str(&line).unwrap();
         assert!(back.scope_retry);
+        assert_eq!(back.backend.as_deref(), Some("gemini_api"));
+        assert_eq!(back.model.as_deref(), Some("model-b"));
+        assert_eq!(
+            back.first_attempt.as_ref().map(|held| held.label()),
+            Some("messages_api/model-a".to_owned()),
+            "the two calls landed on two providers, and the line says so"
+        );
         let older: LookupRecord = serde_json::from_str(
             "{\"v\":2,\"ts\":\"2026-09-20T10:00:00Z\",\"engine\":\"wtf-engine-4\",\
              \"channel\":\"c1\",\"selected\":\"alpha\",\"outcome\":\"found\"}",
@@ -686,5 +726,7 @@ mod tests {
         .unwrap();
         assert_eq!(older.v, 2);
         assert!(!older.scope_retry);
+        assert_eq!(older.backend, None, "an older line names no winner");
+        assert_eq!(older.first_attempt, None);
     }
 }

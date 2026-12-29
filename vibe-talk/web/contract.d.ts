@@ -1876,6 +1876,13 @@ declare namespace VibeTalk {
    */
   interface GlossaryUnderstandingRunView {
     /**
+     * Who answered the run's model calls, by role where they
+     * differed (`#3457`). A record that predates attribution reads
+     * as unattributed beside its configured model, because nobody
+     * can reconstruct the winner from it.
+     */
+    attribution: string;
+    /**
      * Candidates the run judged, grounded ones included.
      */
     candidates: number;
@@ -1891,10 +1898,6 @@ declare namespace VibeTalk {
      * `reported`, `capped`, `unreported` or `not_applicable`.
      */
     measurement: string;
-    /**
-     * Model that answered; empty where none ran.
-     */
-    model: string;
     /**
      * `summarised`, `empty`, `quiet_unproven` or `other`.
      */

@@ -2475,8 +2475,8 @@ async fn another_channels_definition_doesnt_land_in_this_glossary() {
     );
     let records = vibe_talk::glossary_lookup_log::read_records(dir.path());
     assert_eq!(records[1].outcome, "miss_cross_channel_definition");
-    assert_eq!(records[1].engine, "wtf-engine-5");
-    assert_eq!(records[1].v, 3);
+    assert_eq!(records[1].engine, "wtf-engine-6");
+    assert_eq!(records[1].v, 4);
     assert!(!records[1].scope_retry, "{records:?}");
     // The prompt ranked and marked the evidence, rather than leaving
     // the model to guess which channel a message came from. Exactly
@@ -2527,6 +2527,18 @@ async fn a_model_that_chooses_context_is_asked_once_more_locally() {
     // A full probe measures the real lookup, retry included, and
     // still files nothing.
     summarizer.answer_prompts_with(vec![foreign_answer(&foreign_id), local_answer(&local_id)]);
+    // Quota runs out between the attempts, twice over (`#3457`).
+    summarizer.script_prompt_winners(
+        [
+            ("messages_api", "model-a"),
+            ("gemini_api", "model-b"),
+            ("messages_api", "model-a"),
+            ("gemini_api", "model-b"),
+        ]
+        .into_iter()
+        .map(|(backend, model)| (backend.to_owned(), Some(model.to_owned())))
+        .collect(),
+    );
     let (status, body) = post(
         &app,
         &format!("{}?probe=full", lookup_path()),
@@ -2596,14 +2608,26 @@ async fn a_model_that_chooses_context_is_asked_once_more_locally() {
     for record in &records[1..] {
         assert_eq!(record.outcome, "found", "{record:?}");
         assert!(record.scope_retry, "{record:?}");
-        assert_eq!(record.engine, "wtf-engine-5");
-        assert_eq!(record.v, 3);
+        assert_eq!(record.engine, "wtf-engine-6");
+        assert_eq!(record.v, 4);
         assert_eq!(
             record.source.as_ref().map(|s| s.id.as_str()),
             Some(local_id.as_str()),
             "{record:?}"
         );
+        // The outcome rests on the retry, and the first attempt's
+        // provider survives beside it rather than being overwritten.
+        assert_eq!(record.backend.as_deref(), Some("gemini_api"));
+        assert_eq!(record.model.as_deref(), Some("model-b"));
+        assert_eq!(
+            record.first_attempt.as_ref().map(|held| held.label()),
+            Some("messages_api/model-a".to_owned())
+        );
     }
+    assert_eq!(
+        learned[0].model, "model-b",
+        "the row's author answered the retry"
+    );
 }
 
 /// What a retry's answer may claim (`#3463`). Only an explicit
