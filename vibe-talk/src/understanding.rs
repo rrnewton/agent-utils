@@ -99,13 +99,17 @@ pub const RECORD_VERSION: u32 = 5;
 /// those with `v5` would read a repair as the model getting better on
 /// its own. The warm-up also ranks the bodies the kept chunks showed
 /// rather than a second rendering of the whole period, so a term in a
-/// discarded chunk no longer spends room a shown term needed. The
-/// record shape moved with it ([`RECORD_VERSION`] 4): `summary_pass`
+/// discarded chunk no longer spends room a shown term needed, and
+/// the merge gets that warm-up too because it writes the final draft.
+/// A repaired term is one the server's sentence check found glossed or
+/// dropped, while a definition the reader still meets bare counts
+/// unglossed. The record shape moved with it ([`RECORD_VERSION`] 4):
+/// `summary_pass`
 /// and the repair counts, both absent from an older record, which
 /// reads as a draft nobody checked because that's what it was.
 ///
-/// `v7` (`#3463`) counts the reference shapes the shown bodies held,
-/// beside the candidates rather than inside them. Candidates,
+/// `v7` (`#3463 glossary-reference-classes`) counts the reference
+/// shapes the shown bodies held, beside the candidates rather than inside them. Candidates,
 /// grounded rates and the denominator don't move — a label shape
 /// isn't a term anybody defined, and folding one in would change
 /// what "understood" means to flatter or punish a day for its caps
@@ -118,6 +122,11 @@ pub const RECORD_VERSION: u32 = 5;
 /// moved with it ([`RECORD_VERSION`] 5): `reference_extractor` and
 /// the counts, both absent from an older record.
 pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v7";
+/// The longest standing summary whose terms the record scans: the
+/// repair's draft bound, its definition packet and its slack, with a
+/// little room for the headings around them (`#3464
+/// daily-repair-pass`).
+const MAX_MEASURED_SUMMARY_CHARS: usize = 9_000;
 /// State subdirectory.
 pub const RECORD_SUBDIR: &str = "understanding";
 /// Record file.
@@ -162,21 +171,31 @@ pub struct Coverage {
     pub main_head_settled: bool,
 }
 
-/// What checking the draft against its own terms found (`#3464`),
-/// counted rather than named where an aggregate carries it.
+/// What checking the draft against its own terms found (`#3464
+/// daily-repair-pass`), counted rather than named where an aggregate
+/// carries it.
 ///
-/// The statuses partition `checked`. Unattempted covers every budget
-/// that kept work from running — the learning cap, the repair packet,
-/// a draft too large to send back — because none of those says the
-/// term has no definition, and folding one into dangling would make a
-/// busy day read as a less understood one.
+/// The statuses partition `checked`, and the parser-cut count stands
+/// beside them because those terms never reached the check.
+/// Unattempted covers every budget that kept work from running — the
+/// learning cap, the repair packet, a draft too large to send back —
+/// because none of those says the term has no definition, and folding
+/// one into dangling would make a busy day read as a less understood
+/// one. Unglossed is its own count for the mirror reason: a definition
+/// stands and the reader still met the term bare.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepairCounts {
     /// Registered terms and reported unknowns the draft used.
     pub checked: usize,
-    /// Grounded, with no accepted repair carrying them.
+    /// Grounded, and the draft's first use already carried the
+    /// definition's substance.
     pub grounded: usize,
-    /// Glossed by the one accepted repair.
+    /// A definition stands, but the standing summary doesn't show
+    /// what it means.
+    #[serde(default)]
+    pub unglossed: usize,
+    /// Glossed by the one accepted repair, which the server checked
+    /// sentence by sentence rather than trusting a changed answer.
     pub repaired: usize,
     /// No grounded definition stands.
     pub dangling: usize,
@@ -184,8 +203,29 @@ pub struct RepairCounts {
     pub unattempted: usize,
     /// Too long or too many words to look up.
     pub ineligible: usize,
-    /// Repair calls spent: zero or one a record.
-    pub model_calls: usize,
+    /// Reported unknowns the parser cut before the check saw them.
+    #[serde(default)]
+    pub unknown_terms_cut_by_parser: usize,
+    /// Logical repair calls spent: zero or one a record. Failover
+    /// attempts inside one aren't counted, because the trait doesn't
+    /// report them.
+    #[serde(default, alias = "model_calls")]
+    pub logical_model_calls: usize,
+}
+
+/// One learning outcome as Daily hands it to the metric, checked
+/// identity and exact spelling together (`#3464 daily-repair-pass`).
+/// The key judges first; the spelling only answers where the draft
+/// and the shown bodies spelled a case-sensitive term differently,
+/// and it matches exactly, so `Row` and `row` still can't fold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TermOutcomeFact {
+    /// Checked identity, wrong-case suffix included.
+    pub key: String,
+    /// The term exactly as learning was asked about it.
+    pub term: String,
+    /// What learning made of it.
+    pub outcome: TermOutcome,
 }
 
 /// Facts one run holds.
@@ -236,7 +276,7 @@ pub struct RunFacts {
     /// Bodies exactly shown.
     pub shown: Vec<ShownEntry>,
     /// Which pass `summary` came from: `draft`, `repaired`, or empty
-    /// where no summary stood (`#3464`).
+    /// where no summary stood (`#3464 daily-repair-pass`).
     pub summary_pass: String,
     /// The summary prose that stands, repaired where one was accepted.
     /// Candidates and the unknown list beside it still describe the draft.
@@ -247,8 +287,8 @@ pub struct RunFacts {
     pub unknown_terms: Vec<String>,
     /// Channel definitions before model answered.
     pub definitions: Vec<Definition>,
-    /// Exact outcome per reported unknown, by term.
-    pub term_outcomes: Vec<(String, TermOutcome)>,
+    /// Exact outcome per term learning judged, by checked key.
+    pub term_outcomes: Vec<TermOutcomeFact>,
     /// Configured glossary cap.
     pub glossary_cap: usize,
     /// Learning budget for the run. Pending replies spend a budget of
@@ -259,7 +299,7 @@ pub struct RunFacts {
     /// Terms learned after summary.
     pub newly_learned: Vec<String>,
     /// Definitions the server held after learning, for the standing
-    /// summary's terms alone (`#3464`). Empty reads as the pre-draft
+    /// summary's terms alone (`#3464 daily-repair-pass`). Empty reads as the pre-draft
     /// snapshot, which is what a caller that never checked a draft has.
     pub summary_definitions: Vec<Definition>,
     /// What the draft's own check found, counted.
@@ -436,7 +476,7 @@ pub struct UnderstandingRecord {
     pub unknowns_listed: usize,
     /// Capped.
     pub unknowns_capped: bool,
-    /// Which pass the summary numbers describe (`#3464`): `draft` or
+    /// Which pass the summary numbers describe (`#3464 daily-repair-pass`): `draft` or
     /// `repaired` where a summary stood, `none` where none did, and
     /// empty from a record an older build wrote. Candidates, grounded
     /// rates and the unknown count describe the draft either way; the
@@ -546,7 +586,8 @@ pub fn record(facts: &RunFacts) -> UnderstandingRecord {
     let outcomes: BTreeMap<String, TermOutcome> = facts
         .term_outcomes
         .iter()
-        .map(|(t, o)| (normalize(t), o.clone()))
+        .filter(|held| !held.key.is_empty())
+        .map(|held| (held.key.clone(), held.outcome.clone()))
         .collect();
     let in_warmup: BTreeSet<String> = facts
         .warmup_terms
@@ -570,9 +611,15 @@ pub fn record(facts: &RunFacts) -> UnderstandingRecord {
         let term = candidate.term.clone();
         let seen = candidate.occurrences;
         let unknown = candidate.unknown;
-        let outcome = unknowns
-            .get(norm)
-            .and_then(|t| outcomes.get(&normalize(t)).cloned());
+        let outcome = unknowns.get(norm).and_then(|reported| {
+            outcomes.get(norm).cloned().or_else(|| {
+                facts
+                    .term_outcomes
+                    .iter()
+                    .find(|held| &held.term == reported)
+                    .map(|held| held.outcome.clone())
+            })
+        });
         if definition.is_some() && seen > 0 {
             defined_seen += 1;
         }
@@ -664,7 +711,7 @@ pub fn record(facts: &RunFacts) -> UnderstandingRecord {
         });
     }
     // The standing summary's terms read the definitions held after
-    // learning (`#3464`), so a term the repair glossed counts as
+    // learning (`#3464 daily-repair-pass`), so a term the repair glossed counts as
     // sourced there. Everything above kept the pre-draft snapshot,
     // and the record's pass says which text these numbers describe.
     let mut summary_definitions: BTreeMap<String, &Definition> = BTreeMap::new();
@@ -679,22 +726,31 @@ pub fn record(facts: &RunFacts) -> UnderstandingRecord {
             .map(|(key, definition)| (key.clone(), definition))
             .collect();
     }
+    // Length first here too. A repaired summary can't pass the
+    // repair's own bounds, so a standing summary past them is a draft
+    // nobody checked, and scanning it against a mature glossary would
+    // put back exactly the unbounded work the check refused. Its
+    // summary terms read unmeasured below rather than as a zero
+    // somebody counted.
+    let summary_past_bound = facts.summary.chars().count() > MAX_MEASURED_SUMMARY_CHARS;
     let mut summary_terms = 0;
-    for d in summary_definitions.values() {
-        if occurrences(&facts.summary, &d.term, d.case_sensitive) > 0 {
-            summary_terms += 1;
-            if d.sourced {
-                views.summary_terms_with_sourced_definition += 1;
+    if !summary_past_bound {
+        for d in summary_definitions.values() {
+            if occurrences(&facts.summary, &d.term, d.case_sensitive) > 0 {
+                summary_terms += 1;
+                if d.sourced {
+                    views.summary_terms_with_sourced_definition += 1;
+                }
             }
         }
-    }
-    for term in unknowns
-        .iter()
-        .filter(|(k, _)| !summary_definitions.contains_key(*k))
-        .map(|(_, t)| t)
-    {
-        if occurrences(&facts.summary, term, false) > 0 {
-            summary_terms += 1;
+        for term in unknowns
+            .iter()
+            .filter(|(k, _)| !summary_definitions.contains_key(*k))
+            .map(|(_, t)| t)
+        {
+            if occurrences(&facts.summary, term, false) > 0 {
+                summary_terms += 1;
+            }
         }
     }
     let (mut unread, mut settled_count, mut owner) = (0, 0, 0);
@@ -799,7 +855,9 @@ pub fn record(facts: &RunFacts) -> UnderstandingRecord {
             "thread_replies_cache_never_held",
         ]
         .iter()
-        .map(|s| (*s).into())
+        .copied()
+        .chain(summary_past_bound.then_some("summary_terms_past_the_repair_bound"))
+        .map(Into::into)
         .collect(),
         candidates,
     }
@@ -952,7 +1010,9 @@ fn aggregate(records: &[UnderstandingRecord]) -> Aggregate {
         out.repair.dangling += r.repair.dangling;
         out.repair.unattempted += r.repair.unattempted;
         out.repair.ineligible += r.repair.ineligible;
-        out.repair.model_calls += r.repair.model_calls;
+        out.repair.unglossed += r.repair.unglossed;
+        out.repair.unknown_terms_cut_by_parser += r.repair.unknown_terms_cut_by_parser;
+        out.repair.logical_model_calls += r.repair.logical_model_calls;
         if !r.model.is_empty() {
             models.insert(r.model.clone());
         }
@@ -1162,7 +1222,7 @@ pub fn run_report_counted(
             )
         };
         format!(
-            "{name} [{}]: {} records ({} reported, {} unreported, {} capped, {} truncated, {} empty, {} quiet-unproven), {} shown messages, {} shown words, {} system messages excluded; {} unknown terms on reported days; grounded {}/{} reported candidates, reported-unknown-defined {}, dangling {} ({}), capped {}, ineligible {}, unmeasured {}, recurring {}/{}, sourced summary terms {}/{} (panel links unmeasured), {} cited; draft check {} terms, {} repaired in {} records, {} dangling, {} unattempted, {} repair calls; {}; not measured: {}\n",
+            "{name} [{}]: {} records ({} reported, {} unreported, {} capped, {} truncated, {} empty, {} quiet-unproven), {} shown messages, {} shown words, {} system messages excluded; {} unknown terms on reported days; grounded {}/{} reported candidates, reported-unknown-defined {}, dangling {} ({}), capped {}, ineligible {}, unmeasured {}, recurring {}/{}, sourced summary terms {}/{} (panel links unmeasured), {} cited; draft check {} terms, {} repaired in {} records, {} unglossed, {} dangling, {} unattempted, {} parser-cut, {} logical repair calls; {}; not measured: {}\n",
             a.extractor,
             a.records,
             a.reported_records,
@@ -1195,9 +1255,11 @@ pub fn run_report_counted(
             a.repair.checked,
             a.repair.repaired,
             a.repaired_records,
+            a.repair.unglossed,
             a.repair.dangling,
             a.repair.unattempted,
-            a.repair.model_calls,
+            a.repair.unknown_terms_cut_by_parser,
+            a.repair.logical_model_calls,
             references,
             a.not_measured.join(", ")
         )
@@ -1233,6 +1295,13 @@ mod tests {
             case_sensitive: false,
             source: None,
             dependencies: Vec::new(),
+        }
+    }
+    fn outcome_of(term: &str, outcome: TermOutcome) -> TermOutcomeFact {
+        TermOutcomeFact {
+            key: normalize(term),
+            term: term.into(),
+            outcome,
         }
     }
     fn shown(body: &str) -> ShownEntry {
@@ -1277,9 +1346,9 @@ mod tests {
                 ),
             ],
             term_outcomes: vec![
-                ("wave three".into(), TermOutcome::NotFound),
-                ("assembly lane".into(), TermOutcome::Capped),
-                ("splice".into(), TermOutcome::AlreadyDefined),
+                outcome_of("wave three", TermOutcome::NotFound),
+                outcome_of("assembly lane", TermOutcome::Capped),
+                outcome_of("splice", TermOutcome::AlreadyDefined),
             ],
             glossary_cap: 1,
             glossary_budget_remaining: 1,
@@ -1328,14 +1397,14 @@ mod tests {
     fn outcomes_stay_exact() {
         let mut f = busy();
         f.term_outcomes = vec![
-            ("wave three".into(), TermOutcome::LookupError),
-            ("assembly lane".into(), TermOutcome::Ineligible),
-            ("splice".into(), TermOutcome::AlreadyDefined),
+            outcome_of("wave three", TermOutcome::LookupError),
+            outcome_of("assembly lane", TermOutcome::Ineligible),
+            outcome_of("splice", TermOutcome::AlreadyDefined),
         ];
         let r = record(&f);
         assert_eq!(r.views.dangling.get("lookup_error"), Some(&1));
         assert_eq!(r.views.ineligible, 1);
-        f.term_outcomes[0].1 = TermOutcome::DefinedAfterSummary;
+        f.term_outcomes[0].outcome = TermOutcome::DefinedAfterSummary;
         assert_eq!(
             record(&f).views.dangling.get("no_definition_at_summary"),
             Some(&1)
@@ -1357,7 +1426,7 @@ mod tests {
             },
         ];
         f.unknown_terms = vec!["wave three".into()];
-        f.term_outcomes = vec![("wave three".into(), TermOutcome::NotFound)];
+        f.term_outcomes = vec![outcome_of("wave three", TermOutcome::NotFound)];
         let r = record(&f);
         assert_eq!(r.views.grounded, 0);
         assert_eq!(r.views.dangling.get("cycle"), Some(&2));
@@ -1453,7 +1522,7 @@ mod tests {
     }
     #[test]
     fn a_repair_moves_the_summary_numbers_and_not_the_candidates() {
-        // `#3464`: learning defined wave three after the draft, so the
+        // `#3464 daily-repair-pass`: learning defined wave three after the draft, so the
         // repaired text counts it as sourced while the candidates,
         // the unknown count and the rates keep describing a draft
         // written without it.
@@ -1467,10 +1536,9 @@ mod tests {
             checked: 3,
             grounded: 1,
             repaired: 1,
-            dangling: 0,
             unattempted: 1,
-            ineligible: 0,
-            model_calls: 1,
+            logical_model_calls: 1,
+            ..RepairCounts::default()
         };
         let r = record(&f);
         assert_eq!(r.v, 5);
@@ -1516,10 +1584,25 @@ mod tests {
             serde_json::from_str(&older.to_string()).expect("an older record still reads");
         assert_eq!(older.summary_pass, "");
         assert_eq!(older.repair, RepairCounts::default());
+
+        // A draft past the repair's bounds isn't scanned against the
+        // glossary for its summary terms either, and the record names
+        // that gap rather than filing a counted zero.
+        let mut f = busy();
+        f.summary = "The splice landed after the gate. ".repeat(400);
+        let r = record(&f);
+        assert_eq!(r.denominators.summary_terms, 0);
+        assert!(
+            r.not_measured
+                .iter()
+                .any(|held| held == "summary_terms_past_the_repair_bound"),
+            "{:?}",
+            r.not_measured
+        );
     }
     #[test]
     fn reference_shapes_are_counted_beside_the_candidates() {
-        // `#3463`: the shown bodies carry a label nobody registered,
+        // `#3463 glossary-reference-classes`: the shown bodies carry a label nobody registered,
         // an address, a bare issue and a phrase that points outside
         // itself. The candidates don't move, because a shape isn't a
         // term with a status, and the export carries counts alone.

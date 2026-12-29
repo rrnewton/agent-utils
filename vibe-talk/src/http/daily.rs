@@ -4,7 +4,7 @@
 //! The job stays off until `[summaries] daily_channels` names a channel.
 //! Each named channel then gets at most four summary chunks plus a merge per 24 hours over
 //! the prior day, plus at most one small repair call where a grounded
-//! definition can gloss a term the draft used (`#3464`), and a failed
+//! definition can gloss a term the draft used (`#3464 daily-repair-pass`), and a failed
 //! attempt still uses that day's turn: the
 //! attempt time is filed before the model is asked, so a broken backend
 //! can't turn a 15-minute check into a retry storm. A success becomes the
@@ -23,9 +23,10 @@
 //! module schedules those steps around the fetch and the model calls
 //! and files the receipt they return, which names what calibration
 //! spent and what it left unattempted. The draft stands before any of
-//! that spends, and the repair replaces it only where the rewrite
-//! keeps its sections, its citations and its own terms, so a crash or
-//! a bad rewrite leaves the summary the reader already had.
+//! that spends, and the repair replaces it only where the server's
+//! own sentence-by-sentence check finds each target glossed or
+//! dropped and everything else copied, so a crash or a bad rewrite
+//! leaves the summary the reader already had.
 //!
 //! Enabling Daily enables the whole cycle, asking included, and
 //! `daily_ask_coding_agent` is the kill switch rather than a second
@@ -751,7 +752,7 @@ async fn run_channel(
         .collect();
     // The metric's own snapshot, so the warm-up and the record can't
     // disagree about a source that moved between two glossary reads.
-    // The window is the bodies the kept chunks show (`#3464`), not a
+    // The window is the bodies the kept chunks show (`#3464 daily-repair-pass`), not a
     // second rendering of the whole period: that rendering cut bodies
     // at different places and kept chunks the cap had discarded, so a
     // term nobody was shown could spend warm-up room a shown term
@@ -807,14 +808,20 @@ async fn run_channel(
                     .map_err(|error| error.to_string())?,
             );
         }
+        // The merge gets the warm-up too (`#3464 daily-repair-pass`).
+        // It writes the final draft, so a warm-up only the chunks saw
+        // proved nothing about the call that used a term bare, and
+        // the repair then refused busy days the help a quiet day got.
+        // One more copy of a bounded block the chunks each carried is
+        // the price, and it's smaller than the merge's own answers.
+        let merge = crate::catchup::merge_prompt(&answers, shown_count);
+        let prompt = if warmup.is_empty() {
+            format!("{merge}{note}")
+        } else {
+            format!("{warmup}\n\n{merge}{note}")
+        };
         agent
-            .complete_prompt(
-                system,
-                &format!(
-                    "{}{note}",
-                    crate::catchup::merge_prompt(&answers, shown_count)
-                ),
-            )
+            .complete_prompt(system, &prompt)
             .await
             .map_err(|error| error.to_string())?
     };
@@ -987,7 +994,7 @@ async fn run_channel(
 
     // The summary stands before the glossary cycle spends anything else, so
     // a crash during a lookup doesn't leave the receipt calling the day old.
-    // The repair keeps that order (`#3464`): it works from what learning
+    // The repair keeps that order (`#3464 daily-repair-pass`): it works from what learning
     // verified and replaces the draft only once a rewrite has passed, so
     // nothing the cycle does can lose the summary a reader already has.
     if let Err(why) = save_state(path, daily) {
@@ -1023,7 +1030,7 @@ async fn run_channel(
                 now_ms: until_ms,
                 messages: &messages,
                 unknowns_reported: parsed_unknowns.reported,
-                unknown_terms: &unknown_terms,
+                unknown_terms: &check.reported_terms,
                 summary_terms: &check.lookup_terms,
                 unknown_terms_cut_by_parser: parsed_unknowns
                     .listed
@@ -1036,20 +1043,24 @@ async fn run_channel(
         .await
     };
     put_glossary(daily, channel.id.as_str(), &glossary);
-    let cycle: Vec<(String, crate::understanding::TermOutcome)> = learned
+    let cycle: Vec<crate::understanding::TermOutcomeFact> = learned
         .receipt
         .outcomes
         .iter()
-        .map(|held| (held.term.clone(), held.outcome.clone()))
+        .map(|held| crate::understanding::TermOutcomeFact {
+            key: held.key.clone(),
+            term: held.term.clone(),
+            outcome: held.outcome.clone(),
+        })
         .collect();
     let mut plan = crate::glossary_calibration::plan_summary_repair(
         &check,
         &definitions,
         &learned.definitions,
         &learned.receipt,
-        &unknown_terms,
         state.config.summaries.daily_glossary_terms,
-        raw.chars().count(),
+        &raw,
+        parsed_unknowns.listed.saturating_sub(unknown_terms.len()),
     );
     if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
         held.calibration.learning = Some(learned.receipt);
@@ -1162,18 +1173,38 @@ struct FiledDraft<'a> {
     warmup_terms: &'a [String],
 }
 
+/// Mark every planned target with what the pass left it as, by
+/// checked key. A name that normalizes the same way as a target isn't
+/// the target.
+fn mark_targets(
+    plan: &mut crate::glossary_calibration::RepairPlan,
+    status: crate::glossary_calibration::SummaryTermStatus,
+    reason: Option<&str>,
+) {
+    let targets: std::collections::HashSet<&String> = plan.receipt.target_keys.iter().collect();
+    for term in &mut plan.receipt.terms {
+        if targets.contains(&term.key) {
+            term.status = status;
+            term.reason = reason.map(str::to_owned);
+        }
+    }
+}
+
 /// Spend the one repair call calibration planned, where it planned one
-/// (`#3464`), and file the rewrite only where it earns the draft's place.
+/// (`#3464 daily-repair-pass`), and file the rewrite only where it
+/// earns the draft's place.
 ///
-/// The checks are the draft's own, tightened where a rewrite could
-/// quietly lose something. Sections must keep exactly the product/ops
-/// shape, the citation set must match the draft's surviving citations
-/// — an invented or owner citation the draft's packet dropped isn't
-/// shown to the repair at all — and the rewrite may name no checked
-/// term the draft didn't use, beyond the definitions it was given. A
-/// failure, a rejection or an unchanged answer leaves the draft
-/// standing and ends the pass, because a second call arguing with the
-/// first is exactly the loop this bound exists to prevent.
+/// [`crate::glossary_calibration::validate_summary_rewrite`] makes
+/// that judgement, and it's the server's check rather than the
+/// prompt's promise: length first, sections and each section's
+/// ordered citations, then a sentence-scoped diff that lets only a
+/// target's sentences change and wants each target glossed with its
+/// definition's substance or dropped. An invented or owner citation
+/// the draft's packet dropped isn't shown to the repair at all, so the
+/// cleaned draft is what both sides compare. A failure, a rejection
+/// or an unchanged answer leaves the draft standing, its targets
+/// unglossed and the pass over, because a second call arguing with
+/// the first is exactly the loop this bound exists to prevent.
 async fn run_repair(
     state: &AppState,
     channel: &ChannelInfo,
@@ -1189,18 +1220,18 @@ async fn run_repair(
     let cited: std::collections::HashSet<crate::model::MessageId> =
         draft.summary.cited_ids.iter().cloned().collect();
     let clean = crate::catchup::validate_cites(draft.raw, &cited);
-    let definitions: Vec<(String, String)> = plan
-        .definitions
-        .iter()
-        .map(|held| (held.term.clone(), held.definition.clone()))
-        .collect();
-    let packet_chars: usize = definitions
-        .iter()
-        .map(|(term, definition)| term.chars().count() + definition.chars().count() + 6)
-        .sum();
+    let (mut targets, mut supporting) = (Vec::new(), Vec::new());
+    for (key, held) in plan.definition_keys.iter().zip(&plan.definitions) {
+        let line = (held.term.clone(), held.definition.clone());
+        if plan.receipt.target_keys.contains(key) {
+            targets.push(line);
+        } else {
+            supporting.push(line);
+        }
+    }
     let system = crate::catchup::DAILY_REPAIR_SYSTEM_PROMPT;
-    let prompt = crate::catchup::daily_repair_prompt(&clean, &definitions);
-    plan.receipt.model_calls = 1;
+    let prompt = crate::catchup::daily_repair_prompt(&clean, &targets, &supporting);
+    plan.receipt.logical_model_calls = 1;
     plan.receipt.input_chars = system.chars().count() + prompt.chars().count();
     let began = std::time::Instant::now();
     let answer = agent.complete_prompt(system, &prompt).await;
@@ -1210,6 +1241,7 @@ async fn run_repair(
         Err(error) => {
             plan.receipt.outcome = RepairOutcome::Failed;
             plan.receipt.failure = Some(crate::diagnostics::redacted(&error.to_string(), state));
+            mark_targets(plan, SummaryTermStatus::Unglossed, Some("repair_failed"));
             return None;
         }
     };
@@ -1217,53 +1249,17 @@ async fn run_repair(
     // The draft's unknown list is the record; a terms section the
     // rewrite adds anyway comes off here rather than replacing it.
     let (raw, _) = crate::catchup::split_unknown_terms(&answer);
-    let repaired_terms = crate::glossary_calibration::check_summary_terms(
+    if let Err(why) = crate::glossary_calibration::validate_summary_rewrite(
+        &clean,
         &raw,
-        &plan.final_definitions,
+        check,
+        plan,
         draft.unknown_terms,
         draft.warmup_terms,
-    );
-    // The draft's terms, plus the packet's own, which may join the
-    // prose as glosses.
-    let allowed_keys: std::collections::HashSet<String> = check
-        .terms
-        .iter()
-        .map(|term| term.key.clone())
-        .chain(
-            plan.definitions
-                .iter()
-                .map(|held| crate::glossary_dynamic::normalize(&held.term)),
-        )
-        .collect();
-    let why = if raw.trim() == clean.trim() {
-        Some("unchanged")
-    } else if raw.chars().count() > clean.chars().count() + packet_chars + 400 {
-        Some("too_large")
-    } else if raw.chars().count() * 3 < clean.chars().count() * 2 {
-        // Glossing a few terms doesn't shrink a summary by a third.
-        // Something that did has dropped claims no citation check can
-        // see, because uncited claims leave no token behind.
-        Some("too_short")
-    } else if crate::catchup::product_ops_sections(&raw).is_none() {
-        Some("sections")
-    } else if crate::catchup::cited_ids_in(&raw)
-        .into_iter()
-        .collect::<std::collections::HashSet<_>>()
-        != cited
-    {
-        Some("citations")
-    } else if repaired_terms
-        .terms
-        .iter()
-        .any(|term| !allowed_keys.contains(&term.key))
-    {
-        Some("new_terms")
-    } else {
-        None
-    };
-    if let Some(why) = why {
+    ) {
         plan.receipt.outcome = RepairOutcome::Rejected;
         plan.receipt.reason = Some(why.to_owned());
+        mark_targets(plan, SummaryTermStatus::Unglossed, Some("repair_rejected"));
         return None;
     }
     let crate::catchup::AnswerPacket {
@@ -1301,15 +1297,20 @@ async fn run_repair(
         held
     });
     summary.footer_links = footer_links;
-    let targets: std::collections::HashSet<String> = plan
-        .receipt
-        .targets
-        .iter()
-        .map(|term| crate::glossary_dynamic::normalize(term))
-        .collect();
-    summary
-        .unknown_terms
-        .retain(|term| !targets.contains(&crate::glossary_dynamic::normalize(term)));
+    // Only a repair the check accepted reaches this cleanup, and it
+    // clears exactly the checked keys that repair targeted. A
+    // wrong-case unknown beside a repaired term keeps its place in
+    // what the reader is told wasn't understood.
+    if summary.unknown_terms.len() == check.reported_terms.len() {
+        let targets: std::collections::HashSet<&String> = plan.receipt.target_keys.iter().collect();
+        summary.unknown_terms = summary
+            .unknown_terms
+            .iter()
+            .zip(&check.reported_terms)
+            .filter(|(_, held)| !targets.contains(&held.key))
+            .map(|(term, _)| term.clone())
+            .collect();
+    }
     summary.stamp.model_ms = summary.stamp.model_ms.saturating_add(plan.receipt.model_ms);
     summary.stamp.total_ms = summary.stamp.total_ms.saturating_add(plan.receipt.model_ms);
     summary.stamp.input_chars = summary
@@ -1331,6 +1332,7 @@ async fn run_repair(
         Err(error) => {
             plan.receipt.outcome = RepairOutcome::Failed;
             plan.receipt.failure = Some(crate::diagnostics::redacted(&error.to_string(), state));
+            mark_targets(plan, SummaryTermStatus::Unglossed, Some("repair_failed"));
             return None;
         }
     };
@@ -1342,6 +1344,7 @@ async fn run_repair(
     if !still_draft {
         plan.receipt.outcome = RepairOutcome::Rejected;
         plan.receipt.reason = Some("summary_replaced".to_owned());
+        mark_targets(plan, SummaryTermStatus::Unglossed, Some("summary_replaced"));
         return None;
     }
     record.current_summary = Some(summary.clone());
@@ -1352,15 +1355,17 @@ async fn run_repair(
     {
         plan.receipt.outcome = RepairOutcome::Failed;
         plan.receipt.failure = Some(crate::diagnostics::redacted(&error.to_string(), state));
+        mark_targets(plan, SummaryTermStatus::Unglossed, Some("repair_failed"));
         return None;
     }
     drop(_guard);
-    for term in &mut plan.receipt.terms {
-        if targets.contains(&crate::glossary_dynamic::normalize(&term.term)) {
-            term.status = SummaryTermStatus::Repaired;
-            term.reason = None;
-        }
-    }
+    // The summary and its record aren't one write. A crash between
+    // the store write above and the receipt Daily files next leaves a
+    // repaired summary with no repair receipt and no metric record,
+    // and the filed attempt means the day won't rerun. Making two
+    // stores atomic for that window is out of proportion here, since
+    // the ordering already protects the summary itself.
+    mark_targets(plan, SummaryTermStatus::Repaired, None);
     plan.receipt.outcome = RepairOutcome::Repaired;
     tracing::info!(
         channel = %channel.id,

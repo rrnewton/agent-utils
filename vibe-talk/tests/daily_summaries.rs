@@ -1176,6 +1176,7 @@ async fn an_unposted_prose_intent_becomes_one_envelope_batch() {
         calibration.pending.unattempted,
         vec![vibe_talk::glossary_calibration::UnattemptedTerm {
             term: "Moonbase".to_owned(),
+            key: String::new(),
             reason: vibe_talk::glossary_calibration::UnattemptedReason::AwaitingReply,
         }]
     );
@@ -1293,6 +1294,7 @@ async fn the_receipt_names_what_the_cap_left_unattempted() {
         calibration.pending.unattempted,
         vec![UnattemptedTerm {
             term: "gamma".to_owned(),
+            key: String::new(),
             reason: UnattemptedReason::TermCap
         }]
     );
@@ -1345,6 +1347,7 @@ async fn asking_off_still_posts_nothing_and_says_why() {
         learning.unasked,
         vec![vibe_talk::glossary_calibration::UnattemptedTerm {
             term: "Moonbase".to_owned(),
+            key: String::new(),
             reason: vibe_talk::glossary_calibration::UnattemptedReason::AskingDisabled,
         }]
     );
@@ -1388,6 +1391,7 @@ async fn a_bridge_without_the_sender_class_gets_no_request() {
         learning.unasked,
         vec![vibe_talk::glossary_calibration::UnattemptedTerm {
             term: "Moonbase".to_owned(),
+            key: String::new(),
             reason: vibe_talk::glossary_calibration::UnattemptedReason::SenderClassNotConfigured,
         }]
     );
@@ -4747,7 +4751,7 @@ async fn a_chunked_day_repairs_its_merged_draft_once_through_the_handler() {
     let repair = held.calibration.repair.expect("the check ran");
     assert_eq!(repair.outcome, RepairOutcome::Repaired);
     assert_eq!(repair.targets, ["quiesce"]);
-    assert_eq!(repair.model_calls, 1);
+    assert_eq!(repair.logical_model_calls, 1);
     assert_eq!(repair.terms.len(), 2);
     assert_eq!(repair.terms[0].status, SummaryTermStatus::Repaired);
     assert_eq!(repair.terms[1].term, "Moonbase");
@@ -4775,13 +4779,13 @@ async fn a_chunked_day_repairs_its_merged_draft_once_through_the_handler() {
     assert_eq!(metric.repair.checked, 2);
     assert_eq!(metric.repair.repaired, 1);
     assert_eq!(metric.repair.dangling, 1);
-    assert_eq!(metric.repair.model_calls, 1);
+    assert_eq!(metric.repair.logical_model_calls, 1);
     assert_eq!(metric.denominators.summary_terms, 2);
     assert_eq!(metric.views.summary_terms_with_sourced_definition, 1);
     assert_eq!(metric.views.cited_messages, 2);
 }
 
-/// `#3464`: undefined labels alone buy no repair call, and the term
+/// `#3464 daily-repair-pass`: undefined labels alone buy no repair call, and the term
 /// the learning cap deferred stays unattempted in both records.
 #[tokio::test]
 async fn undefined_labels_get_marks_and_the_cap_stays_unattempted() {
@@ -4819,7 +4823,7 @@ async fn undefined_labels_get_marks_and_the_cap_stays_unattempted() {
     let held = held_state(&dir);
     let repair = held.calibration.repair.expect("the check ran");
     assert_eq!(repair.outcome, RepairOutcome::NotNeeded);
-    assert_eq!(repair.model_calls, 0);
+    assert_eq!(repair.logical_model_calls, 0);
     assert_eq!(repair.terms.len(), 3);
     assert_eq!(repair.terms[0].status, SummaryTermStatus::Dangling);
     assert_eq!(repair.terms[1].status, SummaryTermStatus::Dangling);
@@ -4832,11 +4836,11 @@ async fn undefined_labels_get_marks_and_the_cap_stays_unattempted() {
     assert_eq!(metric.repair.checked, 3);
     assert_eq!(metric.repair.dangling, 2);
     assert_eq!(metric.repair.unattempted, 1);
-    assert_eq!(metric.repair.model_calls, 0);
+    assert_eq!(metric.repair.logical_model_calls, 0);
     assert_eq!(metric.views.capped, 1);
 }
 
-/// `#3464`: a rewrite that loses a citation doesn't stand, and the
+/// `#3464 daily-repair-pass`: a rewrite that loses a citation doesn't stand, and the
 /// pass ends there rather than arguing with the model.
 #[tokio::test]
 async fn a_rewrite_that_loses_a_citation_leaves_the_draft_standing() {
@@ -4904,15 +4908,16 @@ async fn a_rewrite_that_loses_a_citation_leaves_the_draft_standing() {
     let repair = held.calibration.repair.expect("the check ran");
     assert_eq!(repair.outcome, RepairOutcome::Rejected);
     assert_eq!(repair.reason.as_deref(), Some("citations"));
-    assert_eq!(repair.model_calls, 1);
+    assert_eq!(repair.logical_model_calls, 1);
     let records = vibe_talk::understanding::read_records(dir.path());
     assert_eq!(records[0].summary_pass, "draft");
     assert_eq!(records[0].repair.repaired, 0);
-    assert_eq!(records[0].repair.grounded, 1);
-    assert_eq!(records[0].repair.model_calls, 1);
+    assert_eq!(records[0].repair.grounded, 0);
+    assert_eq!(records[0].repair.unglossed, 1);
+    assert_eq!(records[0].repair.logical_model_calls, 1);
 }
 
-/// `#3464`: a registered term the draft used without reporting it
+/// `#3464 daily-repair-pass`: a registered term the draft used without reporting it
 /// spends what's left of the learning cap, so a moved row can be
 /// relearned and glossed on the day it confused a reader.
 #[tokio::test]
@@ -5008,4 +5013,647 @@ async fn a_moved_term_the_draft_used_relearns_inside_the_same_cap() {
     let summary = record.current_summary.expect("summary");
     assert!(summary.text.contains("nightly job"), "{}", summary.text);
     assert!(!summary.text.contains("old gloss"), "{}", summary.text);
+}
+
+/// What the model does when the repair call arrives (`#3464
+/// daily-repair-pass`). The scripted fake answers every call in order,
+/// so a failure or a manual summary landing mid-cycle needs a seam
+/// that knows which call is the repair.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepairAction {
+    Answer,
+    Fail,
+    ReplaceSummary,
+}
+
+struct RepairModel {
+    fake: Arc<vibe_talk::summarize::fake::FakeSummarizer>,
+    store: Arc<dyn vibe_talk::store::StateStore>,
+    action: RepairAction,
+}
+
+#[async_trait::async_trait]
+impl vibe_talk::summarize::Summarizer for RepairModel {
+    fn describe(&self) -> &'static str {
+        self.fake.describe()
+    }
+    fn backend(&self) -> &'static str {
+        self.fake.backend()
+    }
+    fn policy_input(&self) -> &str {
+        self.fake.policy_input()
+    }
+    async fn complete_prompt(
+        &self,
+        system: &str,
+        prompt: &str,
+    ) -> Result<String, vibe_talk::summarize::SummaryError> {
+        if system == vibe_talk::catchup::DAILY_REPAIR_SYSTEM_PROMPT {
+            match self.action {
+                RepairAction::Answer => {}
+                RepairAction::Fail => {
+                    return Err(vibe_talk::summarize::SummaryError::Transport(
+                        "the repair backend is down".to_owned(),
+                    ));
+                }
+                RepairAction::ReplaceSummary => {
+                    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+                    let mut record = self
+                        .store
+                        .discuss_record(&channel, "")
+                        .await
+                        .expect("record")
+                        .expect("the draft stands");
+                    let summary = record.current_summary.as_mut().expect("draft");
+                    summary.view = "flat".to_owned();
+                    summary.text = "A manual summary that landed during the cycle.".to_owned();
+                    self.store
+                        .put_discuss_record(&channel, "", &record)
+                        .await
+                        .expect("the manual summary lands");
+                }
+            }
+        }
+        self.fake.complete_prompt(system, prompt).await
+    }
+    async fn summarize(
+        &self,
+        request: &vibe_talk::summarize::SummaryRequest<'_>,
+    ) -> Result<vibe_talk::summarize::Summary, vibe_talk::summarize::SummaryError> {
+        self.fake.summarize(request).await
+    }
+}
+
+/// One daily run whose draft uses quiesce bare, with `rewrite` as the
+/// repair's answer. The template names the three cited messages, so a
+/// case can swap citations without knowing their ids.
+async fn quiesce_repair_day(
+    rewrite: &str,
+    action: RepairAction,
+) -> (
+    vibe_talk::state::AppState,
+    Arc<vibe_talk::summarize::fake::FakeSummarizer>,
+    testing::TempDir,
+    Vec<MessageId>,
+) {
+    let base = base_ms();
+    let until = base + DAY;
+    let defining = message_at(
+        base - HOUR,
+        "agent",
+        "Quiesce means waiting until the cache writer has filed everything it was handed.",
+    );
+    let product = message_at(
+        base + HOUR,
+        "agent",
+        "Discuss bookmarks now survive a reload after quiesce.",
+    );
+    let search = message_at(
+        base + 2 * HOUR,
+        "agent",
+        "Search finds a bookmarked passage by its words.",
+    );
+    let ops = message_at(
+        base + 3 * HOUR,
+        "agent",
+        "A full disk stopped three checks before they started.",
+    );
+    let backend = Arc::new(Backend::default());
+    *backend.next_ms.lock().expect("next") = until;
+    backend.add(vec![
+        defining.clone(),
+        product.clone(),
+        search.clone(),
+        ops.clone(),
+    ]);
+    let (mut state, summarizer, dir) = cached_state(backend.clone(), &daily_config(false)).await;
+    fill(&state).await;
+    if action != RepairAction::Answer {
+        state.catchup_summarizer = Some(Arc::new(RepairModel {
+            fake: summarizer.clone(),
+            store: state.store.clone(),
+            action,
+        }));
+    }
+    let fill_ids = |text: &str| {
+        text.replace("PRODUCT", product.id.as_str())
+            .replace("SEARCH", search.id.as_str())
+            .replace("OPS", ops.id.as_str())
+    };
+    let draft = "## Product changes\n\nBookmarks survive a reload after quiesce \
+                 [m:PRODUCT]. Search finds a bookmarked passage by its words \
+                 [m:SEARCH].\n\n## Ops and infrastructure\n\nA full disk stopped \
+                 three checks before they started [m:OPS].\n\n\
+                 ## Terms I didn't understand\n- quiesce";
+    summarizer.answer_prompts_with(vec![
+        fill_ids(draft),
+        format!(
+            "{{\"term\":\"quiesce\",\"definition\":\"waiting until the cache writer has filed \
+             everything it was handed\",\"source_kind\":\"message\",\"source_id\":\"{}\"}}",
+            defining.id
+        ),
+        fill_ids(rewrite),
+    ]);
+    let report = run_pass(&state, until).await.expect("daily pass");
+    assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
+    (state, summarizer, dir, vec![product.id, search.id, ops.id])
+}
+
+const GLOSSED_QUIESCE: &str = "## Product changes\n\nBookmarks survive a reload after \
+    quiesce — waiting until the cache writer has filed everything it was handed \
+    [m:PRODUCT]. Search finds a bookmarked passage by its words [m:SEARCH].\n\n\
+    ## Ops and infrastructure\n\nA full disk stopped three checks before they started [m:OPS].";
+
+async fn standing_summary(
+    state: &vibe_talk::state::AppState,
+) -> vibe_talk::contract::DiscussSummary {
+    state
+        .store
+        .discuss_record(&ChannelId(WRITE_CHANNEL.to_owned()), "")
+        .await
+        .expect("record")
+        .expect("a record stands")
+        .current_summary
+        .expect("a summary stands")
+}
+
+/// `#3464 daily-repair-pass`: the cold review's handler probe, and the
+/// section shape beside it. A rewrite that adds "today", leaves
+/// quiesce bare and swaps the citations used to file as repaired and
+/// clear the reader's unknown term.
+#[tokio::test]
+async fn a_trivial_or_malformed_rewrite_leaves_the_draft_standing_through_the_handler() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+    use vibe_talk::glossary_calibration::{RepairOutcome, SummaryTermStatus};
+
+    let cases = [
+        (
+            "the review's probe",
+            "## Product changes\n\nBookmarks survive a reload after quiesce today \
+             [m:SEARCH]. Search finds a bookmarked passage by its words \
+             [m:PRODUCT].\n\n## Ops and infrastructure\n\nA full disk stopped three \
+             checks before they started [m:OPS]."
+                .to_owned(),
+            "citations",
+        ),
+        (
+            "today alone",
+            GLOSSED_QUIESCE.replace(
+                "after quiesce — waiting until the cache writer has filed everything it was handed",
+                "after quiesce today",
+            ),
+            "target_unglossed",
+        ),
+        (
+            "a lost section",
+            GLOSSED_QUIESCE.replace("## Ops and infrastructure\n\n", ""),
+            "sections",
+        ),
+        (
+            "an extra section",
+            format!("{GLOSSED_QUIESCE}\n\n## Notes\n\nNothing else happened."),
+            "sections",
+        ),
+    ];
+    for (why, rewrite, reason) in cases {
+        let (state, summarizer, dir, ids) =
+            quiesce_repair_day(&rewrite, RepairAction::Answer).await;
+        assert_eq!(summarizer.prompt_calls().len(), 3, "{why}: no loop");
+        let repair = held_state(&dir).calibration.repair.expect("the check ran");
+        assert_eq!(repair.outcome, RepairOutcome::Rejected, "{why}");
+        assert_eq!(repair.reason.as_deref(), Some(reason), "{why}");
+        assert_eq!(
+            repair.terms[0].status,
+            SummaryTermStatus::Unglossed,
+            "{why}: a rejected target doesn't read as explained"
+        );
+        assert_eq!(repair.terms[0].reason.as_deref(), Some("repair_rejected"));
+        assert_eq!(repair.logical_model_calls, 1);
+
+        // What a reader's page actually reads.
+        let app = vibe_talk::http::router(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/channels/{WRITE_CHANNEL}/catchup/record"))
+                    .header("authorization", format!("Bearer {}", testing::WRITE_TOKEN))
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK, "{why}");
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let text = body["current_summary"]["text"].as_str().expect("text");
+        assert!(
+            vibe_talk::catchup::product_ops_sections(text).is_some(),
+            "{why}: both sections stand in {text}"
+        );
+        assert!(!text.contains("today"), "{why}: {text}");
+        assert_eq!(
+            body["current_summary"]["unknown_terms"],
+            serde_json::json!(["quiesce"]),
+            "{why}: the reader still hears what wasn't understood"
+        );
+        let summary = standing_summary(&state).await;
+        assert_eq!(summary.cited_ids, ids, "{why}");
+        let records = vibe_talk::understanding::read_records(dir.path());
+        assert_eq!(records[0].repair.unglossed, 1, "{why}");
+        assert_eq!(records[0].repair.repaired, 0, "{why}");
+        assert_eq!(records[0].summary_pass, "draft", "{why}");
+    }
+}
+
+/// `#3464 daily-repair-pass`: a failed call and a manual summary that
+/// landed mid-cycle both end the pass with the target unglossed.
+#[tokio::test]
+async fn a_failed_call_and_a_replaced_summary_end_the_repair() {
+    use vibe_talk::glossary_calibration::{RepairOutcome, SummaryTermStatus};
+
+    let (state, summarizer, dir, _) = quiesce_repair_day(GLOSSED_QUIESCE, RepairAction::Fail).await;
+    let repair = held_state(&dir).calibration.repair.expect("the check ran");
+    assert_eq!(repair.outcome, RepairOutcome::Failed);
+    assert!(
+        repair
+            .failure
+            .as_deref()
+            .is_some_and(|why| why.contains("repair backend is down")),
+        "{repair:?}"
+    );
+    assert_eq!(repair.terms[0].status, SummaryTermStatus::Unglossed);
+    assert_eq!(repair.terms[0].reason.as_deref(), Some("repair_failed"));
+    assert_eq!(repair.logical_model_calls, 1);
+    assert_eq!(
+        summarizer.prompt_calls().len(),
+        2,
+        "the summary and the lookup; the repair never answered"
+    );
+    assert_eq!(standing_summary(&state).await.unknown_terms, ["quiesce"]);
+
+    let (state, summarizer, dir, _) =
+        quiesce_repair_day(GLOSSED_QUIESCE, RepairAction::ReplaceSummary).await;
+    let repair = held_state(&dir).calibration.repair.expect("the check ran");
+    assert_eq!(repair.outcome, RepairOutcome::Rejected);
+    assert_eq!(repair.reason.as_deref(), Some("summary_replaced"));
+    assert_eq!(repair.terms[0].status, SummaryTermStatus::Unglossed);
+    assert_eq!(repair.terms[0].reason.as_deref(), Some("summary_replaced"));
+    assert_eq!(summarizer.prompt_calls().len(), 3);
+    let summary = standing_summary(&state).await;
+    assert_eq!(
+        summary.text, "A manual summary that landed during the cycle.",
+        "a repair of the draft doesn't clobber the reader's newer word"
+    );
+    let records = vibe_talk::understanding::read_records(dir.path());
+    assert_eq!(records[0].summary_pass, "draft");
+    assert_eq!(records[0].repair.unglossed, 1);
+}
+
+/// `#3464 daily-repair-pass`: a case-sensitive `Row` beside an unknown
+/// `row`. Normalized names used to fold them together after the check
+/// had kept them apart, so repairing one cleared both.
+#[tokio::test]
+async fn a_case_sensitive_repair_clears_no_other_term_through_the_handler() {
+    use vibe_talk::glossary_calibration::{RepairOutcome, SummaryTermStatus};
+
+    let base = base_ms();
+    let until = base + DAY;
+    let files = testing::TempDir::new("daily-row-glossary");
+    let glossary = files.path().join("team.md");
+    std::fs::write(
+        &glossary,
+        "# team\n\n- **Row** [case-sensitive]: one tracked unit of work.\n",
+    )
+    .expect("glossary");
+    let config = format!(
+        "{}catchup_warmup_files = [\"{}\"]\ncatchup_warmup_max_chars = 0\n",
+        daily_config(false),
+        glossary.display()
+    );
+    let product = message_at(base + HOUR, "agent", "The Row moved to done today.");
+    let ops = message_at(base + 2 * HOUR, "agent", "A row filled the cache again.");
+    let backend = Arc::new(Backend::default());
+    *backend.next_ms.lock().expect("next") = until;
+    backend.add(vec![product.clone(), ops.clone()]);
+    let (state, summarizer, dir) = cached_state(backend.clone(), &config).await;
+    fill(&state).await;
+    summarizer.answer_prompts_with(vec![
+        format!(
+            "## Product changes\n\nThe Row moved to done [m:{}].\n\n\
+             ## Ops and infrastructure\n\nA row filled the cache [m:{}].\n\n\
+             ## Terms I didn't understand\n- row",
+            product.id, ops.id
+        ),
+        format!(
+            "## Product changes\n\nThe Row, one tracked unit of work, moved to done \
+             [m:{}].\n\n## Ops and infrastructure\n\nA row filled the cache [m:{}].",
+            product.id, ops.id
+        ),
+    ]);
+    let report = run_pass(&state, until).await.expect("daily pass");
+    assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
+    let held = held_state(&dir);
+    let learning = held.calibration.learning.as_ref().expect("learning ran");
+    assert_eq!(learning.outcomes.len(), 1, "{learning:?}");
+    assert_eq!(learning.outcomes[0].key, "row\u{1}row");
+    let repair = held.calibration.repair.expect("the check ran");
+    assert_eq!(repair.outcome, RepairOutcome::Repaired, "{repair:?}");
+    assert_eq!(repair.targets, ["Row"]);
+    assert_eq!(repair.target_keys, ["row"]);
+    assert_eq!(repair.terms.len(), 2, "{repair:?}");
+    assert_eq!(repair.terms[0].key, "row\u{1}row");
+    assert_eq!(
+        repair.terms[0].status,
+        SummaryTermStatus::Dangling,
+        "the unknown row wasn't repaired by its neighbour"
+    );
+    assert_eq!(repair.terms[1].status, SummaryTermStatus::Repaired);
+    let summary = standing_summary(&state).await;
+    assert!(
+        summary.text.contains("one tracked unit of work"),
+        "{}",
+        summary.text
+    );
+    assert_eq!(
+        summary.unknown_terms,
+        ["row"],
+        "the reader still hears about the term nobody explained"
+    );
+    assert_eq!(held.unknown_terms, ["row"]);
+}
+
+/// `#3464 daily-repair-pass`: the warm-up ranks the bodies the kept
+/// chunks showed, and the merge that writes the final draft gets it.
+/// A term only a discarded chunk used, however often, can't spend the
+/// room a shown term needed.
+#[tokio::test]
+async fn a_discarded_chunk_doesnt_rank_the_warmup_or_hide_it_from_the_merge() {
+    use vibe_talk::glossary_calibration::{RepairOutcome, SummaryTermStatus};
+
+    let base = base_ms();
+    let until = base + DAY;
+    let files = testing::TempDir::new("daily-warmup-ranking");
+    let glossary = files.path().join("team.md");
+    std::fs::write(
+        &glossary,
+        "# team\n\n\
+         - **moonbase**: the nightly job that sweeps regenerable caches from idle \
+         slots before the first check of the morning, leaving every checkout where \
+         its owner left it.\n\
+         - **zephyr**: the weekly job that prunes expired artifacts from cold \
+         storage before the first deploy of the week, leaving every release where \
+         its owner published it.\n",
+    )
+    .expect("glossary");
+    let config = format!(
+        "[summaries]\ndaily_channels = [\"lead team\"]\ndaily_max_messages = 250\n\
+         daily_glossary_terms = 2\ndaily_ask_coding_agent = false\n\
+         catchup_warmup_files = [\"{}\"]\ncatchup_warmup_max_chars = 420\n",
+        glossary.display()
+    );
+    let padded = |opening: &str| {
+        let mut content = opening.to_owned();
+        while content.chars().count() < 1_200 {
+            content.push_str("The cache behaved and nothing else changed. ");
+        }
+        content.chars().take(1_200).collect::<String>()
+    };
+    let mut messages = Vec::new();
+    // Forty reports at the body cap fill one chunk, and five chunks
+    // pass the four-chunk cap, so the oldest is discarded whole. It
+    // uses zephyr in every report; a kept chunk uses moonbase once.
+    for index in 0..200 {
+        let content = if index < 40 {
+            padded(&"Zephyr ran again before the deploy. ".repeat(10))
+        } else if index == 199 {
+            padded("Moonbase ran cleanly, and search finds a bookmarked passage. ")
+        } else {
+            padded(&format!("Routine build note {index}. "))
+        };
+        messages.push(message_at(base + (index + 1) * 60_000, "agent", &content));
+    }
+    let backend = Arc::new(Backend::default());
+    *backend.next_ms.lock().expect("next") = until;
+    backend.add(messages);
+    let (state, summarizer, dir) = cached_state(backend.clone(), &config).await;
+    fill(&state).await;
+    let chunk = "## Product changes\n\nNothing a reader can do changed in this part.\n\n\
+                 ## Ops and infrastructure\n\nThe cache behaved.\n\n\
+                 ## Terms I didn't understand\n- None"
+        .to_owned();
+    summarizer.answer_prompts_with(vec![
+        chunk.clone(),
+        chunk.clone(),
+        chunk.clone(),
+        chunk,
+        "## Product changes\n\nSearch finds a bookmarked passage by its words.\n\n\
+         ## Ops and infrastructure\n\nMoonbase ran cleanly.\n\n\
+         ## Terms I didn't understand\n- moonbase"
+            .to_owned(),
+    ]);
+    let report = run_pass(&state, until).await.expect("daily pass");
+    assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
+
+    let calls = summarizer.prompt_calls();
+    assert_eq!(
+        calls.len(),
+        5,
+        "four kept chunks and a merge, with no repair"
+    );
+    let warmup = held_state(&dir).calibration.warmup.expect("a warm-up ran");
+    assert_eq!(
+        warmup
+            .kept
+            .iter()
+            .map(|term| (term.term.as_str(), term.occurrences))
+            .collect::<Vec<_>>(),
+        [("moonbase", 1)],
+        "the discarded chunk's term spent none of the budget: {warmup:?}"
+    );
+    let merge = &calls[4].1;
+    assert!(merge.contains("Below are summaries"), "{merge}");
+    assert!(
+        merge.contains("nightly job that sweeps regenerable caches"),
+        "the merge writes the final draft, so the merge gets the warm-up: {merge}"
+    );
+    assert!(!merge.contains("weekly job that prunes"), "{merge}");
+    assert!(
+        calls[..4]
+            .iter()
+            .all(|(_, prompt)| !prompt.contains("Zephyr ran again")),
+        "the discarded chunk reached no call"
+    );
+
+    // The call that wrote the draft was shown moonbase and still used
+    // it bare, so the record says unglossed rather than grounded.
+    let repair = held_state(&dir).calibration.repair.expect("the check ran");
+    assert_eq!(repair.outcome, RepairOutcome::NotNeeded);
+    assert_eq!(repair.terms[0].status, SummaryTermStatus::Unglossed);
+    assert_eq!(repair.terms[0].reason.as_deref(), Some("in_warmup"));
+    assert!(repair.terms[0].in_warmup);
+}
+
+/// `#3464 daily-repair-pass`: length answers before the glossary does.
+/// An oversized draft spends no summary-only lookup, and the terms the
+/// parser cut past its cap stand in the repair record as a count.
+#[tokio::test]
+async fn an_oversized_draft_skips_the_check_and_names_what_the_parser_cut() {
+    use vibe_talk::glossary_calibration::RepairOutcome;
+
+    let base = base_ms();
+    let until = base + DAY;
+    let held = message_at(
+        base + HOUR,
+        "agent",
+        "Moonbase ran cleanly, and search now finds a bookmarked passage by its words.",
+    );
+    let backend = Arc::new(Backend::default());
+    *backend.next_ms.lock().expect("next") = until;
+    backend.add(vec![held]);
+    let (state, summarizer, dir) = cached_state(backend.clone(), &daily_config(false)).await;
+    fill(&state).await;
+    // A moved row the draft's own check would send to learning, where
+    // the draft could be repaired at all.
+    vibe_talk::glossary_dynamic::append_row(
+        &vibe_talk::glossary_dynamic::glossary_path(dir.path()),
+        &vibe_talk::glossary_dynamic::DynamicEntry {
+            v: 1,
+            term: "moonbase".to_owned(),
+            norm: vibe_talk::glossary_dynamic::normalize("moonbase"),
+            definition: "an old gloss whose source moved".to_owned(),
+            source: Some(vibe_talk::glossary_dynamic::GlossarySource::Message {
+                channel: WRITE_CHANNEL.to_owned(),
+                message: "999000111".to_owned(),
+                href: "?m=999000111".to_owned(),
+                label: "message".to_owned(),
+            }),
+            model: "test".to_owned(),
+            created: "2026-09-20T00:00:00Z".to_owned(),
+            deleted: false,
+            case_sensitive: false,
+            channel: Some(WRITE_CHANNEL.to_owned()),
+            dependencies: Vec::new(),
+            defined_on: None,
+            verified_on: None,
+        },
+        vibe_talk::glossary_dynamic::DEFAULT_MAX_BYTES,
+    )
+    .expect("file the moved row");
+    let unknowns = (0..45)
+        .map(|index| format!("- term{index:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    summarizer.answer_prompts_with(vec![
+        format!(
+            "## Product changes\n\n{}\n\n## Ops and infrastructure\n\nThe cache behaved.\n\n\
+             ## Terms I didn't understand\n{unknowns}",
+            "Moonbase ran cleanly and search finds a bookmarked passage. ".repeat(160)
+        ),
+        "{\"term\": null}".to_owned(),
+        "{\"term\": null}".to_owned(),
+    ]);
+    let report = run_pass(&state, until).await.expect("daily pass");
+    assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
+    assert_eq!(
+        summarizer.prompt_calls().len(),
+        1,
+        "the summary alone; the capped unknowns had no evidence to ask about, \
+         and no summary-only lookup or repair followed"
+    );
+    let held = held_state(&dir);
+    let learning = held.calibration.learning.as_ref().expect("learning ran");
+    assert_eq!(learning.term_budget_used, 2, "{learning:?}");
+    assert!(
+        learning.outcomes.iter().all(|held| held.term != "moonbase"),
+        "{learning:?}"
+    );
+    let repair = held
+        .calibration
+        .repair
+        .expect("the check reported its bound");
+    assert_eq!(repair.outcome, RepairOutcome::Skipped);
+    assert_eq!(repair.reason.as_deref(), Some("summary_too_large"));
+    assert!(repair.terms.is_empty());
+    assert_eq!(repair.unknown_terms_cut_by_parser, 5);
+    let records = vibe_talk::understanding::read_records(dir.path());
+    assert_eq!(records[0].repair.unknown_terms_cut_by_parser, 5);
+    assert_eq!(records[0].repair.checked, 0);
+}
+
+/// `#3464 daily-repair-pass`: a term only the draft's own check found
+/// can join the coding agent's requests where asking is already on,
+/// within the existing cap. The changelog says this out loud because
+/// an enabled channel can now post about a term the model never
+/// reported.
+#[tokio::test]
+async fn a_summary_only_term_can_join_the_definition_requests() {
+    let base = base_ms();
+    let until = base + DAY;
+    let held = usage(base + HOUR, "moonbase");
+    let backend = Arc::new(Backend::default());
+    *backend.next_ms.lock().expect("next") = until;
+    backend.add(vec![held]);
+    let (state, summarizer, dir) = cached_state(backend.clone(), &daily_config(true)).await;
+    fill(&state).await;
+    vibe_talk::glossary_dynamic::append_row(
+        &vibe_talk::glossary_dynamic::glossary_path(dir.path()),
+        &vibe_talk::glossary_dynamic::DynamicEntry {
+            v: 1,
+            term: "moonbase".to_owned(),
+            norm: vibe_talk::glossary_dynamic::normalize("moonbase"),
+            definition: "an old gloss whose source moved".to_owned(),
+            source: Some(vibe_talk::glossary_dynamic::GlossarySource::Message {
+                channel: WRITE_CHANNEL.to_owned(),
+                message: "999000111".to_owned(),
+                href: "?m=999000111".to_owned(),
+                label: "message".to_owned(),
+            }),
+            model: "test".to_owned(),
+            created: "2026-09-20T00:00:00Z".to_owned(),
+            deleted: false,
+            case_sensitive: false,
+            channel: Some(WRITE_CHANNEL.to_owned()),
+            dependencies: Vec::new(),
+            defined_on: None,
+            verified_on: None,
+        },
+        vibe_talk::glossary_dynamic::DEFAULT_MAX_BYTES,
+    )
+    .expect("file the moved row");
+    summarizer.answer_prompts_with(vec![
+        "## Product changes\n\nSearch finds a bookmarked passage by its words.\n\n\
+         ## Ops and infrastructure\n\nMoonbase ran cleanly.\n\n\
+         ## Terms I didn't understand\n- None"
+            .to_owned(),
+        "{\"term\": null}".to_owned(),
+    ]);
+    let report = run_pass(&state, until).await.expect("daily pass");
+    assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
+    let held = held_state(&dir);
+    assert_eq!(held.pending_requests.len(), 1, "{held:?}");
+    assert_eq!(held.pending_requests[0].terms[0].term, "moonbase");
+    assert!(
+        backend
+            .posted
+            .lock()
+            .expect("posted")
+            .iter()
+            .any(|message| message.content.contains("moonbase")),
+        "the request actually posted"
+    );
+    let learning = held.calibration.learning.expect("learning ran");
+    assert_eq!(
+        learning.term_budget_used, 1,
+        "the existing cap, not a second one"
+    );
+    assert_eq!(learning.outcomes[0].key, "moonbase");
 }

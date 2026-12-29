@@ -18,7 +18,7 @@
 //! reads its replies here, because an agent may have answered it, and
 //! an unposted prose intent becomes an envelope batch rather than
 //! posting words no bridge would admit. The page's manual Ask isn't
-//! in this module at all. `#3464` added the summary's own check here:
+//! in this module at all. `#3464 daily-repair-pass` added the summary's own check here:
 //! the draft's registered terms and reported unknowns, judged against
 //! the snapshot and whatever learning just verified, with a packet for
 //! at most one repair call where a grounded definition can actually
@@ -242,13 +242,13 @@ pub enum UnattemptedReason {
     /// that can't classify it. Nothing posts until it is.
     SenderClassNotConfigured,
     /// A grounded definition didn't fit the one repair call's
-    /// definition packet, closure included (`#3464`).
+    /// definition packet, closure included (`#3464 daily-repair-pass`).
     RepairBound,
     /// The draft itself was too large to send back for one repair,
-    /// so the check filed what it found and spent no call (`#3464`).
+    /// so the check filed what it found and spent no call (`#3464 daily-repair-pass`).
     SummaryTooLarge,
     /// `daily_glossary_terms` is zero, which skips the glossary cycle
-    /// and its repair call along with it (`#3464`).
+    /// and its repair call along with it (`#3464 daily-repair-pass`).
     GlossaryCycleDisabled,
 }
 
@@ -288,8 +288,30 @@ impl UnattemptedReason {
 pub struct UnattemptedTerm {
     /// The term as it was reported or asked.
     pub term: String,
+    /// The checked identity it carried through learning (`#3464
+    /// daily-repair-pass`), wrong-case suffix included. Empty where
+    /// the term never went through a draft's check, and in a receipt
+    /// an older build filed, because inventing a key by normalizing
+    /// the name here is exactly the collapse the key exists to stop.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: TermKey,
     /// Why its turn didn't come.
     pub reason: UnattemptedReason,
+}
+
+/// A term with the identity a draft's check gave it.
+///
+/// The key travels beside the name through learning, the repair plan
+/// and the cleanup afterward. Re-normalizing the name at any of those
+/// steps would fold a case-sensitive `Row` and an unknown `row` back
+/// into one term, which is how a repair of the first used to clear
+/// the second.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyedTerm {
+    /// Identity inside the check, wrong-case suffix included.
+    pub key: TermKey,
+    /// The term as it was reported or defined.
+    pub term: String,
 }
 
 fn unattempted(terms: &[String], reason: UnattemptedReason) -> Vec<UnattemptedTerm> {
@@ -297,6 +319,7 @@ fn unattempted(terms: &[String], reason: UnattemptedReason) -> Vec<UnattemptedTe
         .iter()
         .map(|term| UnattemptedTerm {
             term: term.clone(),
+            key: String::new(),
             reason,
         })
         .collect()
@@ -353,6 +376,11 @@ pub struct VerdictRecord {
 pub struct TermOutcomeRecord {
     /// The term as the summary reported it, or as its own check named it.
     pub term: String,
+    /// The checked identity learning was handed, so the plan and the
+    /// metric judge this outcome against the term it belongs to and
+    /// not against a name that normalizes the same way.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: TermKey,
     /// The metric's exact outcome for it.
     pub outcome: TermOutcome,
 }
@@ -371,7 +399,7 @@ pub struct LearningReceipt {
     /// against the run's term cap.
     pub term_budget_used: usize,
     /// The exact outcome of every distinct term the summary reported,
-    /// plus any registered term its own check sent behind them (`#3464`).
+    /// plus any registered term its own check sent behind them (`#3464 daily-repair-pass`).
     pub outcomes: Vec<TermOutcomeRecord>,
     /// Resources the resolver spent on the batch.
     pub spend: SpendReceipt,
@@ -398,7 +426,7 @@ pub struct LearningReceipt {
     pub unasked: Vec<UnattemptedTerm>,
 }
 
-/// The largest draft one repair call may carry back (`#3464`). The
+/// The largest draft one repair call may carry back (`#3464 daily-repair-pass`). The
 /// daily prompt asks for 3,600 characters, so this leaves a model that
 /// overshot some room without letting the check re-send a window's
 /// worth of text to gloss a few terms.
@@ -412,11 +440,23 @@ pub const MAX_REPAIR_DEFINITION_CHARS: usize = 2_400;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SummaryTermStatus {
-    /// A sourced definition closes, and the draft either saw it in the
-    /// warm-up or a repair carrying it wasn't accepted.
+    /// A sourced definition closes, and the draft's first use already
+    /// carried its substance, so the reader got an explanation
+    /// without help. A term the model reported unknown never reads
+    /// this way, however many of the definition's words stood nearby.
     Grounded,
-    /// The one repair call carried a grounded definition the draft
-    /// hadn't seen, and the rewrite passed every check Daily makes.
+    /// A grounded definition stands, but the standing summary doesn't
+    /// show the reader what it means: the warm-up carried it and the
+    /// draft still used it bare, or a repair that should have glossed
+    /// it was rejected or failed. The reason beside it says which.
+    /// This isn't dangling, because a definition does stand, and it
+    /// isn't grounded either, because that read as an explanation
+    /// nobody received.
+    Unglossed,
+    /// The one repair call carried a grounded definition the warm-up
+    /// hadn't kept, and the rewrite glossed the term's first standing
+    /// use with that definition's substance or dropped the term,
+    /// inside the sentences that used it and nowhere else.
     Repaired,
     /// No grounded definition stands, for the reason beside it. A
     /// repair call can't invent one, so this is a mark and not a spend.
@@ -433,9 +473,17 @@ pub enum SummaryTermStatus {
 pub struct SummaryTermRecord {
     /// The term as its definition spells it, else as the model reported it.
     pub term: String,
+    /// The checked identity, wrong-case suffix included, so the
+    /// receipt names the term the check judged rather than a name a
+    /// later reader would have to normalize again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: TermKey,
     /// Whether the draft's unknown-terms section named it.
     pub reported_unknown: bool,
-    /// Whether the warm-up the draft was written from carried it.
+    /// Whether the warm-up carried it to the call that wrote the final
+    /// draft. The merge gets the warm-up on a chunked day, so this
+    /// says the same thing on a busy day as on a quiet one; it still
+    /// doesn't say the model saw no definition in the messages.
     pub in_warmup: bool,
     /// The check's verdict.
     pub status: SummaryTermStatus,
@@ -449,7 +497,7 @@ pub struct SummaryTermRecord {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RepairOutcome {
-    /// No grounded definition the draft hadn't seen could help a term
+    /// No grounded definition the warm-up hadn't kept could help a term
     /// it used, so no call ran. Dangling terms may still stand in the
     /// receipt, since a call with nothing to teach would only pay the
     /// model to guess or to delete claims.
@@ -465,20 +513,32 @@ pub enum RepairOutcome {
     Skipped,
 }
 
-/// What checking one draft against its own terms did (`#3464`).
+/// What checking one draft against its own terms did (`#3464 daily-repair-pass`).
 ///
 /// The terms are the draft's registered terms plus the reported
 /// unknowns it actually used, which is the whole set the existing
 /// extractor can name honestly. `targets` is narrower on purpose: a
 /// repair call runs only where the server holds a grounded definition
-/// the draft didn't see, whether learning just verified it or the
-/// warm-up's budget left it out.
+/// the warm-up didn't keep and the draft used the term bare, whether
+/// learning just verified the definition or the warm-up's budget left
+/// it out. The warm-up not keeping a term isn't proof the model never
+/// met a definition in the messages, and the record doesn't claim it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepairReceipt {
     /// Every checked term, in check order.
     pub terms: Vec<SummaryTermRecord>,
     /// Terms the repair call carried definitions for.
     pub targets: Vec<String>,
+    /// Those targets' checked identities, in the same order. Marking
+    /// and cleanup go by these, never by a normalized name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_keys: Vec<TermKey>,
+    /// Reported unknowns the summary parser cut past its cap before
+    /// the check saw them. Their names are gone by then, so the count
+    /// stands here rather than the receipt reading as though every
+    /// reported term had been checked.
+    #[serde(default)]
+    pub unknown_terms_cut_by_parser: usize,
     /// What the pass did.
     pub outcome: RepairOutcome,
     /// Why a rewrite was rejected or a call skipped, by name.
@@ -487,8 +547,12 @@ pub struct RepairReceipt {
     /// The model failure, redacted, where the call itself failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
-    /// Model calls spent: zero, or the one repair.
-    pub model_calls: usize,
+    /// Logical model calls spent: zero, or the one repair. Failover
+    /// can spend several backend attempts inside that call, and the
+    /// trait doesn't report them, so `model_ms` covers attempts this
+    /// count doesn't name.
+    #[serde(default, alias = "model_calls")]
+    pub logical_model_calls: usize,
     /// Characters that call carried, system prompt included.
     pub input_chars: usize,
     /// Characters it answered with, where it answered.
@@ -504,12 +568,14 @@ impl RepairReceipt {
     pub fn counts(&self) -> crate::understanding::RepairCounts {
         let mut counts = crate::understanding::RepairCounts {
             checked: self.terms.len(),
-            model_calls: self.model_calls,
+            unknown_terms_cut_by_parser: self.unknown_terms_cut_by_parser,
+            logical_model_calls: self.logical_model_calls,
             ..crate::understanding::RepairCounts::default()
         };
         for term in &self.terms {
             match term.status {
                 SummaryTermStatus::Grounded => counts.grounded += 1,
+                SummaryTermStatus::Unglossed => counts.unglossed += 1,
                 SummaryTermStatus::Repaired => counts.repaired += 1,
                 SummaryTermStatus::Dangling => counts.dangling += 1,
                 SummaryTermStatus::Unattempted => counts.unattempted += 1,
@@ -543,7 +609,7 @@ pub struct CalibrationReceipt {
     pub warmup: Option<WarmupReceipt>,
     /// Learning from the summary's unknown terms, where a summary stood.
     pub learning: Option<LearningReceipt>,
-    /// The draft checked against its own terms (`#3464`), where a
+    /// The draft checked against its own terms (`#3464 daily-repair-pass`), where a
     /// summary stood. Absent from a receipt an older build filed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair: Option<RepairReceipt>,
@@ -1573,6 +1639,7 @@ fn defer_unposted(
         })
         .map(|term| UnattemptedTerm {
             term: term.term.clone(),
+            key: String::new(),
             reason,
         })
         .collect()
@@ -1820,6 +1887,7 @@ async fn drive_request(
                 .find(|term| term.correlation_id == *correlation)
                 .map(|term| UnattemptedTerm {
                     term: term.term.clone(),
+                    key: String::new(),
                     reason: match why {
                         crate::definition_requests::PostDeferral::TooLarge => {
                             UnattemptedReason::EnvelopeTooLarge
@@ -2128,6 +2196,7 @@ pub async fn pending_replies(
                 if budget == 0 {
                     receipt.unattempted.push(UnattemptedTerm {
                         term: term.clone(),
+                        key: String::new(),
                         reason: UnattemptedReason::TermCap,
                     });
                     deferred.push(term.clone());
@@ -2171,6 +2240,7 @@ pub async fn pending_replies(
                     Ok(None) if reviewed => receipt.settled.push(term.clone()),
                     Ok(None) if expired => receipt.unattempted.push(UnattemptedTerm {
                         term: term.clone(),
+                        key: String::new(),
                         reason: UnattemptedReason::QuestionExpired,
                     }),
                     Ok(None) => unresolved.push(term.clone()),
@@ -2183,6 +2253,7 @@ pub async fn pending_replies(
                         if expired {
                             receipt.unattempted.push(UnattemptedTerm {
                                 term: term.clone(),
+                                key: String::new(),
                                 reason: UnattemptedReason::QuestionExpired,
                             });
                         } else {
@@ -2313,6 +2384,7 @@ pub async fn pending_replies(
             if !prose.is_empty() && budget == 0 && !absolute {
                 receipt.unattempted.push(UnattemptedTerm {
                     term: term.term.clone(),
+                    key: String::new(),
                     reason: UnattemptedReason::TermCap,
                 });
                 remaining.push(term.clone());
@@ -2486,6 +2558,7 @@ pub async fn pending_replies(
                     {
                         receipt.unattempted.push(UnattemptedTerm {
                             term: term.term.clone(),
+                            key: String::new(),
                             reason: UnattemptedReason::AwaitingReply,
                         });
                     }
@@ -2513,14 +2586,15 @@ pub struct LearningRequest<'a> {
     /// A missing or malformed heading and a reported None both arrive
     /// with no terms, so the list alone can't tell no data from none.
     pub unknowns_reported: bool,
-    /// Distinct terms the summary reported, in its order.
-    pub unknown_terms: &'a [String],
+    /// Distinct terms the summary reported, in its order, each with
+    /// the identity the draft's check gave it.
+    pub unknown_terms: &'a [KeyedTerm],
     /// Registered terms the draft used that cheap grounding doesn't
-    /// cover and the model didn't report (`#3464`). They spend what's
+    /// cover and the model didn't report (`#3464 daily-repair-pass`). They spend what's
     /// left of the same cap, after the unknowns, because the model
     /// already said the unknowns stopped it and a check shouldn't
     /// raise the day's lookup bill to help itself.
-    pub summary_terms: &'a [String],
+    pub summary_terms: &'a [KeyedTerm],
     /// Reported terms the parser cut before this list.
     pub unknown_terms_cut_by_parser: usize,
     /// The period the summary covered, `[from_ms, until_ms)`, as a
@@ -2717,7 +2791,7 @@ async fn record_observed_uses(
 /// that day couldn't ground, in the current week's thread, while
 /// earlier batches wait in theirs. Registered terms the draft used
 /// without cheap grounding join the batch behind the unknowns
-/// (`#3464`), under the same cap rather than a second one, and what
+/// (`#3464 daily-repair-pass`), under the same cap rather than a second one, and what
 /// this returns is what Daily repairs from.
 pub async fn learn_after_summary(
     state: &AppState,
@@ -2733,20 +2807,26 @@ pub async fn learn_after_summary(
     // term keeps would otherwise search for a string no message
     // matches and then poison the whole envelope at admission. What
     // doesn't clean keeps its original name for its ineligible outcome.
+    let cleaned = |held: &KeyedTerm| KeyedTerm {
+        key: held.key.clone(),
+        term: crate::definition_requests::clean_term(&held.term)
+            .unwrap_or_else(|| held.term.clone()),
+    };
     let unknown_terms: Vec<String> = request
         .unknown_terms
         .iter()
-        .map(|term| crate::definition_requests::clean_term(term).unwrap_or_else(|| term.clone()))
+        .map(|held| cleaned(held).term)
         .collect();
     // The unknowns keep their order and their first claim on the cap.
     // A summary-only term is work the check found, so it fills what's
-    // left and reads unattempted where nothing is.
-    let requested: Vec<String> = unknown_terms
+    // left and reads unattempted where nothing is. Checked identities
+    // ride through both lists, so a case-sensitive term and its
+    // wrong-case unknown stay two terms however their names normalize.
+    let requested: Vec<KeyedTerm> = request
+        .unknown_terms
         .iter()
-        .cloned()
-        .chain(request.summary_terms.iter().map(|term| {
-            crate::definition_requests::clean_term(term).unwrap_or_else(|| term.clone())
-        }))
+        .map(cleaned)
+        .chain(request.summary_terms.iter().map(cleaned))
         .collect();
     let held = crate::glossary_resolver::snapshot(state, channel.id.as_str()).await;
     record_observed_uses(state, channel, request.messages, &held, &unknown_terms).await;
@@ -2756,31 +2836,31 @@ pub async fn learn_after_summary(
         ..LearningReceipt::default()
     };
     let mut seen = std::collections::HashSet::new();
-    let mut outcomes: Vec<(String, TermOutcome)> = Vec::new();
+    let mut outcomes: Vec<(KeyedTerm, TermOutcome)> = Vec::new();
     let mut candidates = Vec::new();
     for term in &requested {
-        if !seen.insert(normalize(term)) {
+        if !seen.insert(term.key.clone()) {
             continue;
         }
         // Cheap grounding, the resolver's boundary: reviewed, or a
         // learned row whose source still links. A moved row becomes a
-        // candidate again rather than counting as known.
-        let defined = held
-            .reviewed
-            .iter()
-            .any(|h| normalize(&h.term) == normalize(term))
-            || held
-                .learned
-                .iter()
-                .any(|row| row.source_still_links && row.row.norm == normalize(term));
+        // candidate again rather than counting as known, and the wrong
+        // case of a case-sensitive term isn't defined by that term.
+        let defined = term.key == normalize(&term.term)
+            && (held.reviewed.iter().any(|h| normalize(&h.term) == term.key)
+                || held
+                    .learned
+                    .iter()
+                    .any(|row| row.source_still_links && row.row.norm == term.key));
         if defined {
             outcomes.push((term.clone(), TermOutcome::AlreadyDefined));
-        } else if crate::definition_requests::clean_term(term).is_none() {
+        } else if crate::definition_requests::clean_term(&term.term).is_none() {
             outcomes.push((term.clone(), TermOutcome::Ineligible));
         } else if candidates.len() >= cap {
             outcomes.push((term.clone(), TermOutcome::Capped));
             receipt.unattempted.push(UnattemptedTerm {
-                term: term.clone(),
+                term: term.term.clone(),
+                key: term.key.clone(),
                 reason: UnattemptedReason::TermCap,
             });
         } else {
@@ -2815,7 +2895,7 @@ pub async fn learn_after_summary(
     let seeds: Vec<crate::glossary_resolver::Seed> = candidates
         .iter()
         .map(|term| crate::glossary_resolver::Seed {
-            selected: term.clone(),
+            selected: term.term.clone(),
             context: request
                 .messages
                 .iter()
@@ -2823,7 +2903,7 @@ pub async fn learn_after_summary(
                     message
                         .content
                         .to_lowercase()
-                        .contains(&term.to_lowercase())
+                        .contains(&term.term.to_lowercase())
                 })
                 .map(|message| {
                     message
@@ -2864,7 +2944,7 @@ pub async fn learn_after_summary(
         // An exact sourced hit joins what Daily may repair from, saved
         // or not: the resolver verified an explicit definition either
         // way, and an append that failed doesn't make the gloss false.
-        if answer.state == SeedState::Found && normalize(&answer.term) == normalize(&term) {
+        if answer.state == SeedState::Found && normalize(&answer.term) == normalize(&term.term) {
             if let Some(definition) = nodes
                 .get(&answer.key)
                 .and_then(|node| node.definition.clone())
@@ -2877,7 +2957,7 @@ pub async fn learn_after_summary(
         if let Some(error) = answer.error.take() {
             outcomes.push((term.clone(), TermOutcome::LookupError));
             unresolved.push(unresolved_of(
-                term.clone(),
+                term.term.clone(),
                 crate::definition_requests::DanglingReason::LookupError,
                 &answer,
                 &nodes,
@@ -2887,7 +2967,8 @@ pub async fn learn_after_summary(
                 state,
                 glossary,
                 format!(
-                    "deeper search for {term:?} failed: {}",
+                    "deeper search for {:?} failed: {}",
+                    term.term,
                     (host.describe_resolve_error)(error)
                 ),
             );
@@ -2901,12 +2982,12 @@ pub async fn learn_after_summary(
             // itself, with the dependencies that didn't close named
             // in the envelope, because a definition that leans on
             // pidgin nobody has defined teaches a summary nothing.
-            if normalize(&answer.term) == normalize(&term) {
+            if normalize(&answer.term) == normalize(&term.term) {
                 if let Some(crate::glossary_resolver::Status::Dangling(why)) =
                     nodes.get(&answer.key).map(|node| node.status)
                 {
                     unresolved.push(unresolved_of(
-                        term.clone(),
+                        term.term.clone(),
                         why.into(),
                         &answer,
                         &nodes,
@@ -2914,7 +2995,9 @@ pub async fn learn_after_summary(
                     ));
                 }
             }
-        } else if answer.state == SeedState::Found && normalize(&answer.term) == normalize(&term) {
+        } else if answer.state == SeedState::Found
+            && normalize(&answer.term) == normalize(&term.term)
+        {
             outcomes.push((
                 term.clone(),
                 if answer.cached {
@@ -2926,7 +3009,7 @@ pub async fn learn_after_summary(
         } else if answer.state == SeedState::Found {
             outcomes.push((term.clone(), TermOutcome::FoundPrefix));
             unresolved.push(unresolved_of(
-                term,
+                term.term.clone(),
                 crate::definition_requests::DanglingReason::NoDefinition,
                 &answer,
                 &nodes,
@@ -2938,7 +3021,8 @@ pub async fn learn_after_summary(
             // that changes: Daily caps a term nobody looked up rather
             // than asking the coding agent about it as unknown.
             receipt.unattempted.push(UnattemptedTerm {
-                term: term.clone(),
+                term: term.term.clone(),
+                key: term.key.clone(),
                 reason: UnattemptedReason::ModelBudget,
             });
             outcomes.push((term, TermOutcome::Capped));
@@ -2951,12 +3035,22 @@ pub async fn learn_after_summary(
                 Some(crate::glossary_resolver::Status::Dangling(why)) => why.into(),
                 _ => crate::definition_requests::DanglingReason::NoDefinition,
             };
-            unresolved.push(unresolved_of(term, reason, &answer, &nodes, &edges));
+            unresolved.push(unresolved_of(
+                term.term.clone(),
+                reason,
+                &answer,
+                &nodes,
+                &edges,
+            ));
         }
     }
     receipt.outcomes = outcomes
         .into_iter()
-        .map(|(term, outcome)| TermOutcomeRecord { term, outcome })
+        .map(|(held, outcome)| TermOutcomeRecord {
+            term: held.term,
+            key: held.key,
+            outcome,
+        })
         .collect();
     if unresolved.is_empty() {
         return Learning {
@@ -3018,24 +3112,41 @@ pub struct SummaryCheck {
     /// Reported unknowns the draft used, in its order, then registered
     /// terms it used without reporting them, in key order.
     pub terms: Vec<CheckedTerm>,
+    /// Every reported unknown with its checked identity, in the order
+    /// the model listed them and whether the draft used it or not.
+    /// Learning and the unknown-terms cleanup go by these keys.
+    pub reported_terms: Vec<KeyedTerm>,
     /// Registered terms above that cheap grounding doesn't cover: a
     /// learned row whose source moved, in practice. A sourced term
     /// whose dependency dangles isn't here, because looking the term
     /// itself up short-circuits to the row already held and would
     /// spend a cap slot to learn nothing.
-    pub lookup_terms: Vec<String>,
+    pub lookup_terms: Vec<KeyedTerm>,
+    /// The draft passed [`MAX_REPAIR_DRAFT_CHARS`], so nobody scanned
+    /// it against the glossary. The reported identities above are the
+    /// whole of this check, and they're there because learning the
+    /// unknowns the model named doesn't need the draft.
+    pub too_large: bool,
 }
 
-/// Check one draft against the terms the server can name (`#3464`).
+/// Check one draft against the terms the server can name (`#3464
+/// daily-repair-pass`).
 ///
 /// This is the whole deterministic half, and it's pure: registered
 /// definitions occurring in the draft, plus reported unknowns the
 /// draft actually used, both by the resolver's one matching rule.
 /// Unknowns the draft didn't use stay learning's business alone, and
 /// a label nobody has registered or reported isn't invented here —
-/// `#3463` counts that shape in the metric, where a false positive
-/// costs a number rather than a model call. Running this on the final
-/// draft only, never per chunk, is what keeps a busy day's check the price of one summary.
+/// `#3463 glossary-reference-classes` counts that shape in the
+/// metric, where a false positive costs a number rather than a model
+/// call. Running this on the final draft only, never per chunk, is
+/// what keeps a busy day's check the price of one summary.
+///
+/// Length comes first. A draft too large to send back can't be
+/// repaired, so scanning it against a mature glossary and spending
+/// summary-only lookups on it would be unbounded work for a receipt
+/// that already knows its answer; the check names the reported
+/// terms' identities and stops.
 #[must_use]
 pub fn check_summary_terms(
     summary: &str,
@@ -3043,36 +3154,106 @@ pub fn check_summary_terms(
     unknown_terms: &[String],
     warmup_terms: &[String],
 ) -> SummaryCheck {
+    let by_key = definitions_by_key(definitions);
+    if summary.chars().count() > MAX_REPAIR_DRAFT_CHARS {
+        return SummaryCheck {
+            reported_terms: unknown_terms
+                .iter()
+                .map(|term| {
+                    let term = cleaned_term(term);
+                    KeyedTerm {
+                        key: reported_key(None, &by_key, &term).0,
+                        term,
+                    }
+                })
+                .collect(),
+            too_large: true,
+            ..SummaryCheck::default()
+        };
+    }
+    check_terms_in(summary, &by_key, unknown_terms, warmup_terms)
+}
+
+fn definitions_by_key(definitions: &[Definition]) -> BTreeMap<TermKey, Definition> {
     let mut by_key: BTreeMap<TermKey, Definition> = BTreeMap::new();
     for definition in definitions {
         by_key
             .entry(normalize(&definition.term))
             .or_insert_with(|| definition.clone());
     }
+    by_key
+}
+
+/// Cleaned the way learning cleans a term, so a tab inside a model's
+/// term doesn't make the check and the lookup disagree about which
+/// string the draft used.
+fn cleaned_term(term: &str) -> String {
+    crate::definition_requests::clean_term(term).unwrap_or_else(|| term.to_owned())
+}
+
+/// A reported term's checked identity, and whether the text used it.
+///
+/// The wrong case of a case-sensitive definition isn't that term, but
+/// only where the text really spelled it that way. A draft that used
+/// `Row` alone with `row` reported used the registered term, and
+/// calling the report a wrong-case term beside it would name a term
+/// the draft never spelled. Where both spellings stand, both terms
+/// stand too, with the suffix keeping them apart from here on.
+fn reported_key(
+    summary: Option<&str>,
+    by_key: &BTreeMap<TermKey, Definition>,
+    term: &str,
+) -> (TermKey, bool) {
+    let norm = normalize(term);
+    let Some(definition) = by_key.get(&norm) else {
+        return (
+            norm,
+            summary.is_some_and(|text| occurrences(text, term, false) > 0),
+        );
+    };
+    if !definition.case_sensitive || definition.term == term {
+        return (
+            norm,
+            summary.is_some_and(|text| occurrences(text, term, false) > 0),
+        );
+    }
+    let wrong = format!("{norm}\u{1}{term}");
+    let Some(text) = summary else {
+        return (wrong, false);
+    };
+    if occurrences(text, term, true) > 0 {
+        (wrong, true)
+    } else if occurrences(text, &definition.term, true) > 0 {
+        (norm, true)
+    } else {
+        (wrong, false)
+    }
+}
+
+/// [`check_summary_terms`] without its length bound, for a rewrite
+/// whose own bounds already passed. The caller owes the bound.
+fn check_terms_in(
+    summary: &str,
+    by_key: &BTreeMap<TermKey, Definition>,
+    unknown_terms: &[String],
+    warmup_terms: &[String],
+) -> SummaryCheck {
     let in_warmup: BTreeSet<String> = warmup_terms.iter().map(|term| normalize(term)).collect();
     let mut terms: Vec<CheckedTerm> = Vec::new();
     let mut seen: BTreeSet<TermKey> = BTreeSet::new();
-    // Cleaned the way learning cleans them, so a tab inside a model's
-    // term doesn't make the check and the lookup disagree about which
-    // string the draft used.
+    let mut reported_terms: Vec<KeyedTerm> = Vec::new();
     for term in unknown_terms {
-        let term = crate::definition_requests::clean_term(term).unwrap_or_else(|| term.clone());
-        if occurrences(summary, &term, false) == 0 {
+        let term = cleaned_term(term);
+        let (key, used) = reported_key(Some(summary), by_key, &term);
+        reported_terms.push(KeyedTerm {
+            key: key.clone(),
+            term: term.clone(),
+        });
+        if !used || !seen.insert(key.clone()) {
             continue;
         }
         let norm = normalize(&term);
         let held = by_key.get(&norm);
-        // Wrong case of a case-sensitive definition is not that term,
-        // exactly as the metric's extractor has it.
-        let key = match held {
-            Some(definition) if definition.case_sensitive && definition.term != term => {
-                format!("{norm}\u{1}{term}")
-            }
-            _ => norm.clone(),
-        };
-        if !seen.insert(key.clone()) {
-            continue;
-        }
         terms.push(CheckedTerm {
             term: match held {
                 Some(definition) if key == norm => definition.term.clone(),
@@ -3083,7 +3264,7 @@ pub fn check_summary_terms(
             reported_unknown: true,
         });
     }
-    for (key, definition) in &by_key {
+    for (key, definition) in by_key {
         if seen.contains(key)
             || occurrences(summary, &definition.term, definition.case_sensitive) == 0
         {
@@ -3105,12 +3286,163 @@ pub fn check_summary_terms(
                     .get(&term.key)
                     .is_some_and(|definition| !definition.sourced)
         })
-        .map(|term| term.term.clone())
+        .map(|term| KeyedTerm {
+            key: term.key.clone(),
+            term: term.term.clone(),
+        })
         .collect();
     SummaryCheck {
         terms,
+        reported_terms,
         lookup_terms,
+        too_large: false,
     }
+}
+
+/// The sentences one section holds, a line at a time.
+///
+/// A line break ends a sentence here whether punctuation does or not,
+/// because headings, bullets and wrapped prose are all units a repair
+/// has to copy rather than reflow. A full stop only ends one where
+/// whitespace or the line follows it, so a version number or an
+/// address stays inside its claim.
+fn sentence_units(section: &str) -> Vec<String> {
+    let mut units = Vec::new();
+    for line in section.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut start = 0;
+        for (at, held) in line.char_indices() {
+            let end = at + held.len_utf8();
+            if matches!(held, '.' | '!' | '?')
+                && line[end..].chars().next().is_none_or(char::is_whitespace)
+            {
+                let unit = line[start..end]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !unit.is_empty() {
+                    units.push(unit);
+                }
+                start = end;
+            }
+        }
+        let unit = line[start..]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !unit.is_empty() {
+            units.push(unit);
+        }
+    }
+    units
+}
+
+/// Every sentence of a summary in reading order, through its sections
+/// where it kept them.
+fn summary_units(text: &str) -> Vec<String> {
+    match crate::catchup::product_ops_sections(text) {
+        Some((product, ops)) => sentence_units(&product)
+            .into_iter()
+            .chain(sentence_units(&ops))
+            .collect(),
+        None => sentence_units(text),
+    }
+}
+
+/// A word as the substance check compares it: lowercased, with the
+/// ordinary English endings folded so `filed`, `filing` and `files`
+/// answer as one word. This is deliberately shallow. It exists so a
+/// gloss that conjugates the definition still counts, not to judge
+/// whether two different words mean the same thing.
+fn folded_word(word: &str) -> String {
+    let mut held = word.to_lowercase();
+    if !held.chars().all(|c| c.is_ascii_alphabetic()) {
+        return held;
+    }
+    if held.len() > 4 && (held.ends_with("ing") || held.ends_with("ed")) {
+        held.truncate(held.len() - if held.ends_with("ing") { 3 } else { 2 });
+    } else if held.len() >= 5 && held.ends_with("es") {
+        held.truncate(held.len() - 2);
+    } else if held.len() > 4 && held.ends_with('s') && !held.ends_with("ss") {
+        held.pop();
+    }
+    if held.len() > 4 && held.ends_with('e') {
+        held.pop();
+    }
+    held
+}
+
+/// The words `text` says something with, citations and grammar aside,
+/// in the order and number it says them.
+fn content_words(text: &str) -> Vec<String> {
+    const GRAMMAR: &[&str] = &[
+        "a", "an", "and", "are", "as", "at", "be", "been", "by", "can", "could", "d", "did", "do",
+        "does", "each", "for", "from", "had", "has", "have", "in", "into", "is", "it", "its", "ll",
+        "m", "may", "might", "of", "on", "one", "or", "re", "s", "should", "so", "t", "than",
+        "that", "the", "then", "to", "until", "ve", "was", "were", "what", "when", "where",
+        "which", "while", "who", "will", "with", "would",
+    ];
+    let mut bare = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("[m:") {
+        bare.push_str(&rest[..at]);
+        match rest[at..].find(']') {
+            Some(end) if !rest[at..at + end].contains('\n') => rest = &rest[at + end + 1..],
+            _ => {
+                bare.push_str("[m:");
+                rest = &rest[at + 3..];
+            }
+        }
+    }
+    bare.push_str(rest);
+    bare.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(folded_word)
+        .filter(|word| !GRAMMAR.contains(&word.as_str()))
+        .collect()
+}
+
+/// What a definition says, its own term aside.
+fn definition_words(definition: &Definition) -> BTreeSet<String> {
+    let term: BTreeSet<String> = content_words(&definition.term).into_iter().collect();
+    content_words(&definition.definition)
+        .into_iter()
+        .filter(|word| !term.contains(word))
+        .collect()
+}
+
+/// How many of a definition's words a sentence has to carry before
+/// the server calls the term explained there. A short definition
+/// travels whole, and a long one owes its key words rather than every
+/// qualifying clause, because the prompt asks for a gloss in the
+/// draft's own claim and not for the glossary entry pasted in.
+fn substance_needed(words: usize) -> usize {
+    match words {
+        0 => 0,
+        1 => 1,
+        2 | 3 => 2,
+        held => (held.div_ceil(3)).clamp(2, 4),
+    }
+}
+
+/// Whether one sentence carries a definition's substance.
+fn carries_substance(unit: &str, definition: &Definition) -> bool {
+    let wanted = definition_words(definition);
+    if wanted.is_empty() {
+        return false;
+    }
+    let held: BTreeSet<String> = content_words(unit).into_iter().collect();
+    wanted.intersection(&held).count() >= substance_needed(wanted.len())
+}
+
+/// Whether the draft already explains a term where it first uses it.
+/// A later gloss doesn't help the reader who met the bare term first,
+/// so later sentences aren't asked.
+fn draft_glossed(units: &[String], definition: &Definition) -> bool {
+    first_use(units, definition).is_some_and(|at| carries_substance(&units[at], definition))
 }
 
 /// One repair pass as calibration planned it, before Daily spends it.
@@ -3121,6 +3453,8 @@ pub struct RepairPlan {
     pub receipt: RepairReceipt,
     /// Definitions the call may carry, each target's closure whole.
     pub definitions: Vec<Definition>,
+    /// Those definitions' keys, in the same order.
+    pub definition_keys: Vec<TermKey>,
     /// Every definition the server holds after learning, for the
     /// metric's summary terms. The metric's candidates keep the
     /// snapshot from before the draft, so a repair can't flatter what
@@ -3131,15 +3465,20 @@ pub struct RepairPlan {
 /// Judge a checked draft after learning, and pack at most one repair.
 ///
 /// The cost rule lives here. A call is planned only where a grounded
-/// definition the draft didn't see can gloss a term it used — learning
-/// verified one, or the warm-up's budget left a known closure out.
+/// definition the warm-up didn't keep can gloss a term the draft used
+/// bare at its first use — learning verified one, or the warm-up's
+/// budget left a known closure out. What the code knows stops there:
+/// a defining message in the shown window means the model may have
+/// met the meaning anyway, so nothing here calls the term unseen.
 /// Undefined and dangling terms get a mark rather than a call, since
 /// the model has nothing true to add about them and the coding-agent
 /// request is already where their meaning comes from. A term the
 /// warm-up did carry gets no second showing either, however firmly
 /// the model still reported it unknown: repeating the same input at
-/// summary length is the spend this pass exists to avoid, and the
-/// recurring count already names that failure.
+/// summary length is the spend this pass exists to avoid. It reads
+/// unglossed rather than grounded, though, because the issue's
+/// bargain is a repair or an honest mark and the reader met it bare
+/// either way.
 ///
 /// Budget exhaustion stays unattempted in every direction. A term the
 /// learning cap deferred reads unattempted rather than dangling, a
@@ -3151,10 +3490,11 @@ pub fn plan_summary_repair(
     definitions: &[Definition],
     learned: &[Definition],
     learning: &LearningReceipt,
-    unknown_terms: &[String],
     term_cap: usize,
-    draft_chars: usize,
+    draft: &str,
+    unknown_terms_cut_by_parser: usize,
 ) -> RepairPlan {
+    let draft_chars = draft.chars().count();
     let mut combined: BTreeMap<TermKey, Definition> = BTreeMap::new();
     for definition in definitions {
         combined
@@ -3177,17 +3517,12 @@ pub fn plan_summary_repair(
     // and flagging it here would keep its dependents dangling for a
     // reason the packet itself removes.
     let mut undefined: BTreeMap<TermKey, String> = BTreeMap::new();
-    for term in unknown_terms {
-        let term = crate::definition_requests::clean_term(term).unwrap_or_else(|| term.clone());
-        let norm = normalize(&term);
-        let key = match combined.get(&norm) {
-            Some(definition) if definition.case_sensitive && definition.term != term => {
-                format!("{norm}\u{1}{term}")
-            }
-            Some(_) => continue,
-            None => norm,
-        };
-        undefined.entry(key).or_insert(term);
+    for held in &check.reported_terms {
+        if !combined.contains_key(&held.key) {
+            undefined
+                .entry(held.key.clone())
+                .or_insert_with(|| held.term.clone());
+        }
     }
     let seeds: Vec<TermKey> = check
         .terms
@@ -3196,26 +3531,36 @@ pub fn plan_summary_repair(
         .map(|term| term.key.clone())
         .collect();
     let closed = closure(&combined, &undefined, &seeds);
+    // By checked key throughout. An outcome an older receipt filed
+    // without one answers for nothing here, since matching it by name
+    // would fold the terms the key keeps apart.
     let outcomes: BTreeMap<String, &TermOutcome> = learning
         .outcomes
         .iter()
-        .map(|held| (normalize(&held.term), &held.outcome))
+        .filter(|held| !held.key.is_empty())
+        .map(|held| (held.key.clone(), &held.outcome))
         .collect();
     let deferred: BTreeMap<String, UnattemptedReason> = learning
         .unattempted
         .iter()
-        .map(|held| (normalize(&held.term), held.reason))
+        .filter(|held| !held.key.is_empty())
+        .map(|held| (held.key.clone(), held.reason))
         .collect();
+    let units = if check.terms.is_empty() {
+        Vec::new()
+    } else {
+        summary_units(draft)
+    };
 
     let mut records: Vec<SummaryTermRecord> = Vec::new();
     for term in &check.terms {
-        let outcome = outcomes.get(&normalize(&term.term)).copied();
+        let outcome = outcomes.get(&term.key).copied();
         let (status, reason) = match outcome {
             Some(TermOutcome::Capped) => (
                 SummaryTermStatus::Unattempted,
                 Some(
                     deferred
-                        .get(&normalize(&term.term))
+                        .get(&term.key)
                         .copied()
                         .unwrap_or(UnattemptedReason::TermCap)
                         .as_str()
@@ -3229,7 +3574,15 @@ pub fn plan_summary_repair(
                         (SummaryTermStatus::Dangling, Some("lookup_error".to_owned()))
                     } else {
                         match closed.nodes.get(&term.key).map(|node| node.status) {
-                            Some(Status::Grounded) => (SummaryTermStatus::Grounded, None),
+                            Some(Status::Grounded)
+                                if !term.reported_unknown && draft_glossed(&units, definition) =>
+                            {
+                                (SummaryTermStatus::Grounded, None)
+                            }
+                            Some(Status::Grounded) => (
+                                SummaryTermStatus::Unglossed,
+                                term.in_warmup.then(|| "in_warmup".to_owned()),
+                            ),
                             Some(Status::Dangling(why)) => {
                                 (SummaryTermStatus::Dangling, Some(why.as_str().to_owned()))
                             }
@@ -3260,6 +3613,7 @@ pub fn plan_summary_repair(
         };
         records.push(SummaryTermRecord {
             term: term.term.clone(),
+            key: term.key.clone(),
             reported_unknown: term.reported_unknown,
             in_warmup: term.in_warmup,
             status,
@@ -3272,14 +3626,22 @@ pub fn plan_summary_repair(
     let mut eligible: Vec<usize> = records
         .iter()
         .enumerate()
-        .filter(|(_, record)| record.status == SummaryTermStatus::Grounded && !record.in_warmup)
+        .filter(|(_, record)| record.status == SummaryTermStatus::Unglossed && !record.in_warmup)
         .map(|(index, _)| index)
         .collect();
     eligible.sort_by_key(|index| (!records[*index].reported_unknown, *index));
 
-    let mut receipt = RepairReceipt::default();
+    let mut receipt = RepairReceipt {
+        unknown_terms_cut_by_parser,
+        ..RepairReceipt::default()
+    };
     let mut packet: Vec<TermKey> = Vec::new();
-    if eligible.is_empty() {
+    if check.too_large {
+        // The check stopped at the bound, so there are no terms to
+        // call unattempted and the receipt says why it holds none.
+        receipt.outcome = RepairOutcome::Skipped;
+        receipt.reason = Some(UnattemptedReason::SummaryTooLarge.as_str().to_owned());
+    } else if eligible.is_empty() {
         // Nothing a call could teach. The terms above still say what
         // dangles and what the cap left alone.
     } else if term_cap == 0 || draft_chars > MAX_REPAIR_DRAFT_CHARS {
@@ -3334,6 +3696,7 @@ pub fn plan_summary_repair(
             chars += cost;
             packet.extend(fresh);
             receipt.targets.push(records[index].term.clone());
+            receipt.target_keys.push(records[index].key.clone());
         }
         if receipt.targets.is_empty() {
             receipt.outcome = RepairOutcome::Skipped;
@@ -3347,8 +3710,288 @@ pub fn plan_summary_repair(
             .iter()
             .filter_map(|key| combined.get(key).cloned())
             .collect(),
+        definition_keys: packet
+            .iter()
+            .filter(|key| combined.contains_key(*key))
+            .cloned()
+            .collect(),
         final_definitions: combined.into_values().collect(),
     }
+}
+
+/// The sentence a reader first meets a term in. A workstream heading
+/// naming it doesn't count where prose follows, because the gloss
+/// belongs in a claim; a term that stands in a heading alone still
+/// has to answer for that heading.
+fn first_use(units: &[String], definition: &Definition) -> Option<usize> {
+    let held: Vec<usize> = units
+        .iter()
+        .enumerate()
+        .filter(|(_, unit)| occurrences(unit, &definition.term, definition.case_sensitive) > 0)
+        .map(|(index, _)| index)
+        .collect();
+    held.iter()
+        .copied()
+        .find(|index| !units[*index].trim_start().starts_with('#'))
+        .or_else(|| held.first().copied())
+}
+
+fn word_counts(words: &[String]) -> BTreeMap<&str, usize> {
+    let mut counts = BTreeMap::new();
+    for word in words {
+        *counts.entry(word.as_str()).or_default() += 1;
+    }
+    counts
+}
+
+/// Whether a changed sentence still makes the draft's claim. The
+/// target terms themselves may go, since replacing one with plain
+/// words is the repair working, and a little grammar around the gloss
+/// may move. Numbers and negations may not: a sentence that keeps
+/// three quarters of its words while losing its `not` says the
+/// opposite of what the draft said.
+fn claim_kept(old: &str, new: &str, targets: &[&Definition]) -> bool {
+    const NEGATIONS: &[&str] = &[
+        "aren", "cannot", "couldn", "didn", "doesn", "don", "hadn", "hasn", "isn", "neither",
+        "never", "no", "none", "nor", "not", "shouldn", "wasn", "weren", "without", "won",
+        "wouldn",
+    ];
+    let mut wanted = content_words(old);
+    for definition in targets {
+        for _ in 0..occurrences(old, &definition.term, definition.case_sensitive) {
+            for word in content_words(&definition.term) {
+                if let Some(at) = wanted.iter().position(|held| *held == word) {
+                    wanted.remove(at);
+                }
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return true;
+    }
+    let held_words = content_words(new);
+    let held = word_counts(&held_words);
+    let wanted_counts = word_counts(&wanted);
+    let retained: usize = wanted_counts
+        .iter()
+        .map(|(word, count)| (*count).min(held.get(word).copied().unwrap_or(0)))
+        .sum();
+    let load_bearing_kept = wanted_counts.iter().all(|(word, count)| {
+        !(word.chars().any(|c| c.is_numeric()) || NEGATIONS.contains(word))
+            || held.get(word).copied().unwrap_or(0) >= *count
+    });
+    load_bearing_kept && retained * 4 >= wanted.len() * 3
+}
+
+/// Whether a rewrite's sentence explains a target the draft's didn't.
+/// The sentence has to carry the definition's substance, and the
+/// rewrite has to be what put it there: words the draft already had
+/// nearby don't become a gloss because the model added `today`.
+fn gloss_added(old: &str, new: &str, definition: &Definition) -> bool {
+    let wanted = definition_words(definition);
+    if wanted.is_empty() {
+        return false;
+    }
+    let old_words = content_words(old);
+    let new_words = content_words(new);
+    let old_counts = word_counts(&old_words);
+    let new_counts = word_counts(&new_words);
+    let total = wanted
+        .iter()
+        .filter(|word| new_counts.contains_key(word.as_str()))
+        .count();
+    let added = wanted
+        .iter()
+        .filter(|word| {
+            new_counts.get(word.as_str()).copied().unwrap_or(0)
+                > old_counts.get(word.as_str()).copied().unwrap_or(0)
+        })
+        .count();
+    let needed = substance_needed(wanted.len());
+    total >= needed && (added >= needed.min(2) || (total == wanted.len() && added >= 1))
+}
+
+/// Whether the words a changed sentence gained are the packet's own.
+/// Keeping the draft's claim isn't enough on its own, because a
+/// rewrite can keep every word of it and append a new claim beside
+/// the gloss. A little paraphrase around the definition is ordinary,
+/// so a few foreign words pass where the definition's words carry the
+/// change; `today` alone, or a revenue story, doesn't.
+fn added_words_are_the_packets(old: &str, new: &str, packet: &[Definition]) -> bool {
+    const GLUE: &[&str] = &["call", "known", "mea", "mean", "namely"];
+    let allowed: BTreeSet<String> = packet
+        .iter()
+        .flat_map(|definition| {
+            definition_words(definition)
+                .into_iter()
+                .chain(content_words(&definition.term))
+        })
+        .chain(GLUE.iter().map(|word| (*word).to_owned()))
+        .collect();
+    let old_words = content_words(old);
+    let new_words = content_words(new);
+    let old_counts = word_counts(&old_words);
+    let mut added = 0;
+    let mut foreign = 0;
+    for (word, count) in word_counts(&new_words) {
+        let gained = count.saturating_sub(old_counts.get(word).copied().unwrap_or(0));
+        added += gained;
+        if !allowed.contains(word) {
+            foreign += gained;
+        }
+    }
+    foreign <= 3 && foreign * 3 <= added
+}
+
+/// Judge one repair rewrite against the draft it would replace
+/// (`#3464 daily-repair-pass`).
+///
+/// Model output is the untrusted input here, so the prompt's
+/// instructions aren't the check. Length answers first, before
+/// anything scans the rewrite against the glossary, because the
+/// call's own bound is the only thing standing between a pathological
+/// answer and a mature glossary's worth of work. Sections and the
+/// ordered citation sequence of each section come next, counts
+/// included, so a citation can't move between claims or shed a
+/// second use. The gloss itself is a sentence-scoped diff: the same
+/// sentences in the same order, every sentence that used no target
+/// copied exactly, every changed sentence still making its claim
+/// under its own citations, and each target either glossed with its
+/// definition's substance where the reader first meets it or dropped
+/// from the summary altogether. A changed answer that did none of
+/// that isn't a repair, however well shaped it is.
+///
+/// What this can't judge stays named. A keyword's worth of definition
+/// words worked into a sentence in the wrong sense passes, because
+/// deciding sense is the second model call this pass exists not to
+/// make, and a claim reworded past the word bound fails even where
+/// the rewording was honest. Both costs land on the draft standing,
+/// which is the safe side for an unattended summary.
+///
+/// # Errors
+///
+/// The rejection's name, as the receipt files it.
+pub fn validate_summary_rewrite(
+    draft: &str,
+    rewrite: &str,
+    check: &SummaryCheck,
+    plan: &RepairPlan,
+    unknown_terms: &[String],
+    warmup_terms: &[String],
+) -> Result<(), &'static str> {
+    if rewrite.trim() == draft.trim() {
+        return Err("unchanged");
+    }
+    let packet_chars: usize = plan
+        .definitions
+        .iter()
+        .map(|held| held.term.chars().count() + held.definition.chars().count() + 6)
+        .sum();
+    if rewrite.chars().count() > draft.chars().count() + packet_chars + 400 {
+        return Err("too_large");
+    }
+    if rewrite.chars().count() * 3 < draft.chars().count() * 2 {
+        // Glossing a few terms doesn't shrink a summary by a third.
+        // Something that did has dropped claims no citation check can
+        // see, because uncited claims leave no token behind.
+        return Err("too_short");
+    }
+    let Some((draft_product, draft_ops)) = crate::catchup::product_ops_sections(draft) else {
+        return Err("sections");
+    };
+    let Some((product, ops)) = crate::catchup::product_ops_sections(rewrite) else {
+        return Err("sections");
+    };
+    for (old, new) in [(&draft_product, &product), (&draft_ops, &ops)] {
+        if crate::catchup::citation_sequence(old) != crate::catchup::citation_sequence(new) {
+            return Err("citations");
+        }
+    }
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for (old, new) in [(&draft_product, &product), (&draft_ops, &ops)] {
+        let (old, new) = (sentence_units(old), sentence_units(new));
+        if old.len() != new.len() {
+            return Err("sentences_changed");
+        }
+        pairs.extend(old.into_iter().zip(new));
+    }
+    let targets: Vec<&Definition> = plan
+        .receipt
+        .target_keys
+        .iter()
+        .filter_map(|key| {
+            plan.definition_keys
+                .iter()
+                .position(|held| held == key)
+                .and_then(|at| plan.definitions.get(at))
+        })
+        .collect();
+    if targets.len() != plan.receipt.target_keys.len() {
+        return Err("target_unglossed");
+    }
+    for (old, new) in &pairs {
+        if old == new {
+            continue;
+        }
+        let standing: Vec<&Definition> = targets
+            .iter()
+            .copied()
+            .filter(|definition| occurrences(old, &definition.term, definition.case_sensitive) > 0)
+            .collect();
+        if standing.is_empty() {
+            return Err("sentences_changed");
+        }
+        if crate::catchup::citation_sequence(old) != crate::catchup::citation_sequence(new) {
+            return Err("citations");
+        }
+        if !claim_kept(old, new, &standing) {
+            return Err("claim_changed");
+        }
+    }
+    let standing: Vec<String> = pairs.iter().map(|(_, new)| new.clone()).collect();
+    for definition in &targets {
+        let Some(at) = first_use(&standing, definition) else {
+            // Dropped from the summary altogether. The sentences that
+            // used it still had to keep their claims above.
+            continue;
+        };
+        let (old, new) = &pairs[at];
+        if occurrences(old, &definition.term, definition.case_sensitive) == 0
+            || old == new
+            || !gloss_added(old, new, definition)
+        {
+            return Err("target_unglossed");
+        }
+    }
+    if pairs
+        .iter()
+        .any(|(old, new)| old != new && !added_words_are_the_packets(old, new, &plan.definitions))
+    {
+        return Err("claim_changed");
+    }
+    // The draft's terms, plus the packet's own, which may join the
+    // prose as glosses. This scan runs last, on text the bounds above
+    // already admitted.
+    let allowed: BTreeSet<&TermKey> = check
+        .terms
+        .iter()
+        .map(|term| &term.key)
+        .chain(plan.definition_keys.iter())
+        .collect();
+    let rewritten = check_terms_in(
+        rewrite,
+        &definitions_by_key(&plan.final_definitions),
+        unknown_terms,
+        warmup_terms,
+    );
+    if rewritten
+        .terms
+        .iter()
+        .any(|term| !allowed.contains(&term.key))
+    {
+        return Err("new_terms");
+    }
+    Ok(())
 }
 
 fn mentions(content: &str, term: &str) -> bool {
@@ -3485,6 +4128,7 @@ async fn ask_coding_agent(
         match reason {
             Some(reason) => receipt.unasked.push(UnattemptedTerm {
                 term: held.term,
+                key: String::new(),
                 reason,
             }),
             None => asked.push(held),
@@ -4648,22 +5292,28 @@ mod tests {
         );
     }
 
+    /// Learning as the check handed it over: each entry names a
+    /// checked key, wrong-case suffix included, and the term comes
+    /// from that key's spelled half.
     fn learning_of(
         outcomes: &[(&str, TermOutcome)],
         unattempted: &[(&str, UnattemptedReason)],
     ) -> LearningReceipt {
+        let name = |key: &str| key.rsplit('\u{1}').next().unwrap_or(key).to_owned();
         LearningReceipt {
             outcomes: outcomes
                 .iter()
-                .map(|(term, outcome)| TermOutcomeRecord {
-                    term: (*term).to_owned(),
+                .map(|(key, outcome)| TermOutcomeRecord {
+                    term: name(key),
+                    key: (*key).to_owned(),
                     outcome: outcome.clone(),
                 })
                 .collect(),
             unattempted: unattempted
                 .iter()
-                .map(|(term, reason)| UnattemptedTerm {
-                    term: (*term).to_owned(),
+                .map(|(key, reason)| UnattemptedTerm {
+                    term: name(key),
+                    key: (*key).to_owned(),
                     reason: *reason,
                 })
                 .collect(),
@@ -4672,7 +5322,7 @@ mod tests {
     }
 
     #[test]
-    fn the_check_names_what_the_draft_used_and_repairs_only_what_it_didnt_see() {
+    fn the_check_names_what_the_draft_used_and_repairs_what_the_warmup_didnt_keep() {
         let mut harbor = learned("harbor", "the place work waits");
         harbor.dependencies = vec!["splice".to_owned()];
         let mut row = reviewed("Row", "one tracked unit");
@@ -4695,14 +5345,17 @@ mod tests {
         );
         assert_eq!(
             check.lookup_terms,
-            ["moonbase"],
+            [KeyedTerm {
+                key: "moonbase".to_owned(),
+                term: "moonbase".to_owned(),
+            }],
             "only the moved row is worth a lookup; harbor would short-circuit to itself"
         );
 
         let learning = learning_of(
             &[
                 ("quiesce", TermOutcome::DefinedAfterSummary),
-                ("row", TermOutcome::AlreadyDefined),
+                ("row\u{1}row", TermOutcome::FoundExisting),
                 ("moonbase", TermOutcome::Capped),
             ],
             &[("moonbase", UnattemptedReason::TermCap)],
@@ -4712,9 +5365,9 @@ mod tests {
             &definitions,
             &[learned("quiesce", "waiting for the gate to finish")],
             &learning,
-            &unknowns,
             2,
-            summary.chars().count(),
+            summary,
+            0,
         );
         assert_eq!(
             plan.receipt.targets,
@@ -4734,8 +5387,14 @@ mod tests {
                 .find(|held| held.term == term)
                 .expect("checked term")
         };
-        assert_eq!(record("lane").status, SummaryTermStatus::Grounded);
+        assert_eq!(
+            record("lane").status,
+            SummaryTermStatus::Unglossed,
+            "the warm-up carried it and the draft still used it bare"
+        );
+        assert_eq!(record("lane").reason.as_deref(), Some("in_warmup"));
         assert!(record("lane").in_warmup);
+        assert_eq!(record("row").key, "row\u{1}row");
         assert_eq!(record("harbor").status, SummaryTermStatus::Dangling);
         assert_eq!(
             record("harbor").reason.as_deref(),
@@ -4777,14 +5436,28 @@ mod tests {
             ],
             &[],
         );
-        let plan = plan_summary_repair(&check, &definitions, &[], &learning, &unknowns, 3, 100);
+        let plan = plan_summary_repair(
+            &check,
+            &definitions,
+            &[],
+            &learning,
+            3,
+            "The lane ran quiesce under moonbase.",
+            5,
+        );
+        assert_eq!(
+            plan.receipt.unknown_terms_cut_by_parser, 5,
+            "terms the parser cut stand in the repair record as a count"
+        );
+        assert_eq!(plan.receipt.counts().unknown_terms_cut_by_parser, 5);
+        assert_eq!(plan.receipt.counts().unglossed, 1);
         assert!(
             plan.receipt.targets.is_empty(),
             "the warm-up already showed lane, and nobody defined the rest"
         );
         assert_eq!(plan.receipt.outcome, RepairOutcome::NotNeeded);
         assert_eq!(plan.receipt.counts().dangling, 2);
-        assert_eq!(plan.receipt.counts().model_calls, 0);
+        assert_eq!(plan.receipt.counts().logical_model_calls, 0);
     }
 
     #[test]
@@ -4796,7 +5469,15 @@ mod tests {
         let definitions = vec![big, reviewed("gate", "the validation run")];
         let check = check_summary_terms("Alpha met the gate.", &definitions, &[], &[]);
         let learning = learning_of(&[], &[]);
-        let plan = plan_summary_repair(&check, &definitions, &[], &learning, &[], 3, 100);
+        let plan = plan_summary_repair(
+            &check,
+            &definitions,
+            &[],
+            &learning,
+            3,
+            "Alpha met the gate.",
+            0,
+        );
         assert_eq!(
             plan.receipt.targets,
             ["gate"],
@@ -4806,11 +5487,12 @@ mod tests {
         assert_eq!(alpha.status, SummaryTermStatus::Unattempted);
         assert_eq!(alpha.reason.as_deref(), Some("repair_bound"));
 
+        let oversized = "Alpha met the gate. ".repeat(MAX_REPAIR_DRAFT_CHARS / 10);
         for (cap, draft, why) in [
-            (3, MAX_REPAIR_DRAFT_CHARS + 1, "summary_too_large"),
-            (0, 100, "glossary_cycle_disabled"),
+            (3, oversized.as_str(), "summary_too_large"),
+            (0, "Alpha met the gate.", "glossary_cycle_disabled"),
         ] {
-            let plan = plan_summary_repair(&check, &definitions, &[], &learning, &[], cap, draft);
+            let plan = plan_summary_repair(&check, &definitions, &[], &learning, cap, draft, 0);
             assert!(plan.receipt.targets.is_empty(), "{why}");
             assert_eq!(plan.receipt.outcome, RepairOutcome::Skipped);
             assert_eq!(plan.receipt.reason.as_deref(), Some(why));
@@ -4823,5 +5505,346 @@ mod tests {
                 plan.receipt.terms
             );
         }
+    }
+    /// One draft with a fresh definition for quiesce, a registered term
+    /// it never used, and claims in both sections.
+    fn repair_fixture() -> (
+        String,
+        Vec<Definition>,
+        SummaryCheck,
+        RepairPlan,
+        Vec<String>,
+    ) {
+        let draft = "## Product changes\n\n\
+            Bookmarks survive a reload after quiesce [m:111]. Search finds a \
+            bookmarked passage by its words [m:222].\n\n\
+            ## Ops and infrastructure\n\n\
+            A full disk stopped three checks before they started [m:333]. \
+            The lane ran quiesce again before the next check."
+            .to_owned();
+        let definitions = vec![reviewed("zephyr", "the nightly sweep of idle slots")];
+        let unknowns = vec!["quiesce".to_owned()];
+        let check = check_summary_terms(&draft, &definitions, &unknowns, &[]);
+        let learning = learning_of(&[("quiesce", TermOutcome::DefinedAfterSummary)], &[]);
+        let plan = plan_summary_repair(
+            &check,
+            &definitions,
+            &[learned(
+                "quiesce",
+                "waiting until the cache writer has filed everything it was handed",
+            )],
+            &learning,
+            3,
+            &draft,
+            0,
+        );
+        assert_eq!(plan.receipt.target_keys, ["quiesce"]);
+        (draft, definitions, check, plan, unknowns)
+    }
+
+    #[test]
+    fn a_rewrite_has_to_gloss_its_target_inside_the_sentences_that_used_it() {
+        let (draft, _, check, plan, unknowns) = repair_fixture();
+        let glossed = draft.replace(
+            "after quiesce [m:111]",
+            "after quiesce — waiting until the cache writer has filed everything \
+             it was handed [m:111]",
+        );
+        let judge = |rewrite: &str| {
+            validate_summary_rewrite(&draft, rewrite, &check, &plan, &unknowns, &[])
+        };
+        assert_eq!(judge(&glossed), Ok(()), "the honest gloss stands");
+        assert_eq!(
+            judge(&draft.replace(
+                "after quiesce [m:111]",
+                "after quiesce, waiting for the cache writer to finish filing [m:111]",
+            )),
+            Ok(()),
+            "a gloss that conjugates the definition still carries it"
+        );
+        assert_eq!(
+            judge(
+                &draft
+                    .replace("after quiesce [m:111]", "after the wait [m:111]")
+                    .replace("ran quiesce again", "ran the wait again")
+            ),
+            Ok(()),
+            "dropping the term from every claim is a repair too"
+        );
+
+        // The cold review's probe, and each half of it on its own. A
+        // changed answer isn't a repair, and the citation set can't
+        // tell a swap from the draft.
+        let swapped = glossed
+            .replace("[m:111]", "[m:swap]")
+            .replace("[m:222]", "[m:111]")
+            .replace("[m:swap]", "[m:222]");
+        for (why, rewrite, reason) in [
+            ("unchanged", draft.clone(), "unchanged"),
+            (
+                "today in the target's sentence",
+                draft.replace("after quiesce", "after quiesce today"),
+                "target_unglossed",
+            ),
+            (
+                "today in another sentence",
+                glossed.replace("by its words", "by its words today"),
+                "sentences_changed",
+            ),
+            (
+                "the review's probe whole",
+                draft
+                    .replace("after quiesce [m:111]", "after quiesce today [m:222]")
+                    .replace("its words [m:222]", "its words [m:111]"),
+                "citations",
+            ),
+            ("citations swapped behind a gloss", swapped, "citations"),
+            (
+                "a citation moved between sections",
+                glossed
+                    .replace("[m:222]", "[m:333]")
+                    .replace("started [m:333]", "started [m:222]"),
+                "citations",
+            ),
+            (
+                "a lost section",
+                glossed.replace("## Ops and infrastructure\n\n", ""),
+                "sections",
+            ),
+            (
+                "an extra section",
+                format!("{glossed}\n\n## Notes\n\nNothing else happened."),
+                "sections",
+            ),
+            (
+                "a section emptied",
+                "## Product changes\n\nBookmarks survive a reload after quiesce — \
+                 waiting until the cache writer has filed everything it was handed \
+                 [m:111]. Search finds a bookmarked passage by its words [m:222].\n\n\
+                 ## Ops and infrastructure\n"
+                    .to_owned(),
+                "sections",
+            ),
+            (
+                "a term the draft never used",
+                glossed.replace("after quiesce", "after zephyr and quiesce"),
+                "new_terms",
+            ),
+            (
+                "past the length bound",
+                format!("{glossed} {}", "More words than a gloss needs. ".repeat(60)),
+                "too_large",
+            ),
+            (
+                "under the length bound",
+                "## Product changes\n\nBookmarks survive quiesce [m:111].\n\n\
+                 ## Ops and infrastructure\n\nA disk filled [m:333]."
+                    .to_owned(),
+                "too_short",
+            ),
+            (
+                "the claim traded for the definition",
+                draft.replace(
+                    "Bookmarks survive a reload after quiesce [m:111].",
+                    "Quiesce means waiting until the cache writer has filed \
+                     everything it was handed [m:111].",
+                ),
+                "claim_changed",
+            ),
+            (
+                "a new claim beside the gloss",
+                glossed.replace(
+                    "handed [m:111]",
+                    "handed, and revenue doubled overnight across every region [m:111]",
+                ),
+                "claim_changed",
+            ),
+            (
+                "today in a later use",
+                glossed.replace("ran quiesce again", "ran quiesce again today"),
+                "claim_changed",
+            ),
+            (
+                "a sentence added",
+                glossed.replace(
+                    "The lane ran quiesce again",
+                    "Nobody minded much. The lane ran quiesce again",
+                ),
+                "sentences_changed",
+            ),
+            (
+                "an uncited sentence dropped",
+                glossed.replace(" The lane ran quiesce again before the next check.", ""),
+                "sentences_changed",
+            ),
+            (
+                "only the later use glossed",
+                draft.replace(
+                    "ran quiesce again",
+                    "ran quiesce, waiting until the cache writer has filed \
+                     everything it was handed, again",
+                ),
+                "target_unglossed",
+            ),
+            (
+                "one definition word isn't a gloss",
+                draft.replace("after quiesce [m:111]", "after quiesce, the cache [m:111]"),
+                "target_unglossed",
+            ),
+        ] {
+            assert_eq!(judge(&rewrite), Err(reason), "{why}: {rewrite}");
+        }
+
+        // Counts ride in the sequence. A second use of one citation
+        // dropped behind an honest gloss leaves the set untouched.
+        let doubled = draft.replace("its words [m:222]", "its words [m:222] [m:111]");
+        let check = check_summary_terms(&doubled, &[], &unknowns, &[]);
+        let learning = learning_of(&[("quiesce", TermOutcome::DefinedAfterSummary)], &[]);
+        let plan = plan_summary_repair(
+            &check,
+            &[],
+            &[learned(
+                "quiesce",
+                "waiting until the cache writer has filed everything it was handed",
+            )],
+            &learning,
+            3,
+            &doubled,
+            0,
+        );
+        let rewritten = doubled
+            .replace(
+                "after quiesce [m:111]",
+                "after quiesce — waiting until the cache writer has filed everything \
+                 it was handed [m:111]",
+            )
+            .replace("its words [m:222] [m:111]", "its words [m:222]");
+        assert_eq!(
+            validate_summary_rewrite(&doubled, &rewritten, &check, &plan, &unknowns, &[]),
+            Err("citations")
+        );
+
+        // Numbers and negations aren't grammar a gloss may shed.
+        let target = learned("quiesce", "waiting for the cache writer");
+        assert!(!claim_kept(
+            "The lane did not run quiesce before three checks.",
+            "The lane did run quiesce, waiting for the cache writer, before three checks.",
+            &[&target],
+        ));
+        assert!(!claim_kept(
+            "Quiesce held 3 checks back.",
+            "Quiesce, waiting for the cache writer, held checks back.",
+            &[&target],
+        ));
+    }
+
+    #[test]
+    fn case_sensitive_terms_keep_their_identities_through_the_plan() {
+        let mut row = reviewed("Row", "one tracked unit of work");
+        row.case_sensitive = true;
+        let definitions = vec![row];
+        let unknowns = vec!["row".to_owned()];
+
+        // Both spellings stand, so both terms do, and only the
+        // registered one can be a target.
+        let draft = "## Product changes\n\nThe Row moved to done [m:111].\n\n\
+                     ## Ops and infrastructure\n\nA row filled the cache [m:222].";
+        let check = check_summary_terms(draft, &definitions, &unknowns, &[]);
+        assert_eq!(
+            check
+                .terms
+                .iter()
+                .map(|term| (term.key.as_str(), term.term.as_str()))
+                .collect::<Vec<_>>(),
+            [("row\u{1}row", "row"), ("row", "Row")]
+        );
+        let learning = learning_of(&[("row\u{1}row", TermOutcome::FoundExisting)], &[]);
+        let plan = plan_summary_repair(&check, &definitions, &[], &learning, 3, draft, 0);
+        assert_eq!(plan.receipt.targets, ["Row"]);
+        assert_eq!(plan.receipt.target_keys, ["row"]);
+        assert_eq!(plan.receipt.terms[0].status, SummaryTermStatus::Dangling);
+        assert_eq!(
+            validate_summary_rewrite(
+                draft,
+                &draft.replace("The Row moved", "The Row, one tracked unit of work, moved",),
+                &check,
+                &plan,
+                &unknowns,
+                &[],
+            ),
+            Ok(()),
+            "glossing Row leaves the unknown row's sentence alone"
+        );
+
+        // Only the registered spelling stands. The report names that
+        // term rather than inventing a wrong-case one beside it.
+        let draft = "The Row moved to done.";
+        let check = check_summary_terms(draft, &definitions, &unknowns, &[]);
+        assert_eq!(check.terms.len(), 1, "{:?}", check.terms);
+        assert_eq!(check.terms[0].term, "Row");
+        assert!(check.terms[0].reported_unknown);
+        assert_eq!(check.reported_terms[0].key, "row");
+
+        // A draft the server explained itself needs no call, and the
+        // same words reported unknown still do: the model said it
+        // didn't know what it was saying.
+        let definitions = vec![reviewed(
+            "moonbase",
+            "the nightly job that sweeps regenerable caches from idle slots",
+        )];
+        let draft = "Moonbase, the nightly job that sweeps regenerable caches from \
+                     idle slots, ran cleanly.";
+        for (unknowns, status, targets) in [
+            (Vec::new(), SummaryTermStatus::Grounded, 0),
+            (vec!["moonbase".to_owned()], SummaryTermStatus::Unglossed, 1),
+        ] {
+            let check = check_summary_terms(draft, &definitions, &unknowns, &[]);
+            let plan = plan_summary_repair(
+                &check,
+                &definitions,
+                &[],
+                &learning_of(&[], &[]),
+                3,
+                draft,
+                0,
+            );
+            assert_eq!(plan.receipt.terms[0].status, status, "{unknowns:?}");
+            assert_eq!(plan.receipt.targets.len(), targets, "{unknowns:?}");
+        }
+    }
+
+    #[test]
+    fn an_oversized_draft_is_never_scanned_or_sent_to_learning() {
+        let definitions = vec![
+            held("moonbase", "an old gloss", Origin::Learned, false),
+            reviewed("gate", "the validation run"),
+        ];
+        let draft = "Moonbase met the gate after quiesce. ".repeat(400);
+        assert!(draft.chars().count() > MAX_REPAIR_DRAFT_CHARS);
+        let check = check_summary_terms(&draft, &definitions, &["quiesce".to_owned()], &[]);
+        assert!(check.too_large);
+        assert!(check.terms.is_empty());
+        assert!(
+            check.lookup_terms.is_empty(),
+            "learning spends no summary-only lookup on a draft nobody can repair"
+        );
+        assert_eq!(check.reported_terms[0].key, "quiesce");
+        let plan = plan_summary_repair(
+            &check,
+            &definitions,
+            &[],
+            &learning_of(&[("quiesce", TermOutcome::NotFound)], &[]),
+            3,
+            &draft,
+            2,
+        );
+        assert_eq!(plan.receipt.outcome, RepairOutcome::Skipped);
+        assert_eq!(plan.receipt.reason.as_deref(), Some("summary_too_large"));
+        assert_eq!(plan.receipt.unknown_terms_cut_by_parser, 2);
+        assert_eq!(
+            plan.final_definitions.len(),
+            2,
+            "the metric still gets its snapshot"
+        );
     }
 }

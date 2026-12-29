@@ -720,13 +720,17 @@ enabled = true
 # channel, a provider whose threads the bridge can classify (Slack, or native Discord),
 # and daily_definition_request_channels below. Where any of those is missing, nothing
 # posts and the daily record names the reason.
-# The draft also gets checked against its own terms, once (#3464). The check itself is
+# The draft also gets checked against its own terms, once (#3464 daily-repair-pass). The check itself is
 # free, registered terms the draft used without cheap grounding spend what's left of
-# the learning cap after the unknowns, and a repair call runs only where a grounded
-# definition the draft didn't see can gloss a term it used. That call carries the draft
-# and a bounded packet of definitions, never the messages again; a rewrite that loses
-# a section or a citation is refused and the draft stands. Undefined terms get marked
-# dangling rather than a call, since the model has nothing true to add about them.
+# the learning cap after the unknowns, and where asking is already on, an unresolved
+# one can join the coding agent's definition requests even though the model never
+# reported it, within that same cap. A repair call runs only where a grounded
+# definition the warm-up didn't keep can gloss a term the draft used bare. That call
+# carries the draft and a bounded packet of definitions, never the messages again, and
+# the server checks the rewrite sentence by sentence -- sections, ordered citations,
+# every sentence without a target copied exactly, and each target glossed with its
+# definition's substance or dropped -- before it replaces the draft. Undefined terms
+# get marked dangling rather than a call, since the model has nothing true to add.
 # Each run also appends one understanding record, quiet_unproven included
 # (#3447) to <state>/understanding/records.jsonl (0700 directory, 0600 file, kept whole):
 # the unknown-term count with the messages and words it came from, plus grounded, dangling

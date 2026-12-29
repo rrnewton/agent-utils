@@ -837,49 +837,71 @@ pub async fn snapshot(state: &AppState, channel_id: &str) -> DefinitionSnapshot 
 /// alike. Underscores and hyphens join words. The warm-up kept a
 /// substring count until `#3461`, which changed its ranking deliberately
 /// rather than leaving two meanings of a term occurring.
+///
+/// The scan lowercases the term alone and folds the text a character
+/// at a time where it looks (`#3464 daily-repair-pass`). Lowercasing
+/// the whole text here made every caller pay one full copy per
+/// definition, which is exactly the mature-glossary cost a check over
+/// a draft shouldn't have.
 pub fn occurrences(text: &str, term: &str, case_sensitive: bool) -> usize {
     let term = term.trim();
     if term.is_empty() {
         return 0;
     }
-    let (haystack, needle) = if case_sensitive {
-        (text.to_owned(), term.to_owned())
+    let needle: Vec<char> = if case_sensitive {
+        term.chars().collect()
     } else {
-        (text.to_lowercase(), term.to_lowercase())
+        term.to_lowercase().chars().collect()
     };
-    let edge = |text: &str, first: bool| {
-        if first {
-            text.chars().next()
-        } else {
-            text.chars().last()
-        }
-        .is_some_and(char::is_alphanumeric)
-    };
-    let (guard_before, guard_after) = (edge(&needle, true), edge(&needle, false));
+    let guard_before = needle.first().is_some_and(|c| c.is_alphanumeric());
+    let guard_after = needle.last().is_some_and(|c| c.is_alphanumeric());
+    let joins = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
     let mut count = 0;
-    let mut rest = haystack.as_str();
-    while let Some(at) = rest.find(&needle) {
-        let after = &rest[at + needle.len()..];
-        let before_ok = !guard_before
-            || rest[..at]
-                .chars()
-                .last()
-                .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'));
-        let after_ok = !guard_after
-            || after
-                .chars()
-                .next()
-                .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'));
-        if before_ok && after_ok {
-            count += 1;
+    let mut before: Option<char> = None;
+    for (at, first) in text.char_indices() {
+        // One match attempt per character, so overlapping spellings
+        // still count and a rejected match doesn't hide a later one.
+        // The character before the attempt is the text's own, not the
+        // remainder's: stepping past a rejected match used to lose it
+        // and let the second letter of a longer word count.
+        if !guard_before || before.is_none_or(|c| !joins(c)) {
+            let mut wanted = needle.iter();
+            let mut end = at;
+            let mut matched = true;
+            for held in text[at..].chars() {
+                if wanted.as_slice().is_empty() {
+                    break;
+                }
+                // Lowercasing one character can give several, so the
+                // fold is a short run rather than a character.
+                let mut folded = ['\0'; 3];
+                let mut folded_len = 0;
+                if case_sensitive {
+                    folded[0] = held;
+                    folded_len = 1;
+                } else {
+                    for c in held.to_lowercase() {
+                        folded[folded_len] = c;
+                        folded_len += 1;
+                    }
+                }
+                if folded[..folded_len]
+                    .iter()
+                    .any(|c| wanted.next() != Some(c))
+                {
+                    matched = false;
+                    break;
+                }
+                end += held.len_utf8();
+            }
+            if matched
+                && wanted.as_slice().is_empty()
+                && (!guard_after || text[end..].chars().next().is_none_or(|c| !joins(c)))
+            {
+                count += 1;
+            }
         }
-        // Step past this match's first character, so overlapping spellings
-        // can't stall the scan and a rejected match doesn't hide a later one.
-        let step = at + rest[at..].chars().next().map_or(1, char::len_utf8);
-        rest = &rest[step.min(rest.len())..];
-        if rest.is_empty() {
-            break;
-        }
+        before = Some(first);
     }
     count
 }
@@ -5611,5 +5633,33 @@ mod tests {
             Some("Family A")
         );
         assert!(learned_for_selection(&held, "something else entirely").is_none());
+    }
+
+    #[test]
+    fn occurrences_fold_case_without_copying_the_text() {
+        // The matching rule itself, now that the scan folds a
+        // character at a time: word boundaries on both sides,
+        // underscores and hyphens joining, exact case where asked, and
+        // a lowercase that expands. The character before a rejected
+        // match also stays in view, where stepping past it used to let
+        // the second letter of a longer word count.
+        assert_eq!(occurrences("Gate, gate and GATE.", "gate", false), 3);
+        assert_eq!(
+            occurrences("splice_host splice-host splice", "splice", false),
+            1
+        );
+        assert_eq!(occurrences("xaa aa", "a", false), 0);
+        assert_eq!(occurrences("the Row and a row", "Row", true), 1);
+        assert_eq!(occurrences("the Row and a row", "row", false), 2);
+        assert_eq!(
+            occurrences("İstanbul istanbul", "i\u{307}stanbul", false),
+            1
+        );
+        assert_eq!(
+            occurrences("wave three, wave  three", "wave three", false),
+            1
+        );
+        assert_eq!(occurrences("", "gate", false), 0);
+        assert_eq!(occurrences("gate", "  ", false), 0);
     }
 }
