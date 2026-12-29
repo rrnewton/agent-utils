@@ -883,6 +883,20 @@ pub struct SearchScope {
     /// and from an older server.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale_serve: bool,
+    /// Which of this channel's hits in either partition the reader has
+    /// dismissed (`#3506 mobile-search-unread-only`), cut to the
+    /// hits as a timeline cuts its marks to its page. The page's own set
+    /// only covers its window, so without this an old read hit would stand
+    /// under Unread only as if nobody had dealt with it. Own messages are
+    /// answered as a read-scope read answers them — decided in the answer,
+    /// never recorded — because searching the copy isn't a read of the
+    /// channel. Absent where the channel wasn't searched, and from an
+    /// older server; either way the page can't prove a far hit unread, so
+    /// it doesn't stand under the toggle. An empty list is a searched
+    /// channel whose hits are all still waiting, which is why this isn't
+    /// skipped when it's empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed: Option<Vec<MessageId>>,
 }
 
 impl SearchScope {
@@ -908,6 +922,7 @@ impl SearchScope {
             dropped_ms: None,
             resume_below_ms: None,
             stale_serve: false,
+            dismissed: None,
         }
     }
 }

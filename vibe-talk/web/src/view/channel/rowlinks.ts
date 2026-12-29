@@ -10,8 +10,20 @@ import { linkKind, linksIn } from "../../foundation/index.ts";
 import {
   AUTHOR_FILTERS, LINK_KINDS, authorEmptyWords, hiddenKindWords, linkKindCountText, nextAuthorFilter,
 } from "../../present/rows/index.ts";
-import { createAuthorFilter } from "./authorfilter.ts";
+import { AUTHOR_CHIP_MS, createAuthorFilter } from "./authorfilter.ts";
 import type { AuthorFilter } from "./authorfilter.ts";
+
+/**
+ * `#3506`: the search column's widths, in px, where the bar changes shape
+ * (`measureSearchRoom` below, which says how each was measured). The
+ * stylesheet names the regimes, never these numbers, so a threshold moves
+ * in one place.
+ */
+export const SEARCH_ROWS_UNDER_PX = 720;
+export const SEARCH_HUNG_AT_PX = 410;
+export const SEARCH_TIGHT_AT_PX = 380;
+export const SEARCH_CRAMPED_AT_PX = 340;
+export const SEARCH_NARROWEST_AT_PX = 290;
 
 /** One link a row holds, with the kind its address is. */
 interface RowLink {
@@ -48,6 +60,9 @@ export interface RowLinksDependencies {
   searchOpen(): boolean;
   linksOn(): boolean;
   setLinks(on: boolean): void;
+  /** `#3506`: Unread only, as the search rows own it. Optional for doubles. */
+  unreadOn?(): boolean;
+  setUnread?(on: boolean): void;
   linksUrlsOnly?(): boolean;
   setLinksUrlsOnly?(on: boolean): void;
   linksIncludeText?(): boolean;
@@ -82,6 +97,8 @@ export interface RowLinks {
   showingLinks(row: Element): boolean;
   filterPlace(): string;
   setLinksOnly(on: boolean): void;
+  /** `#3506`: turn Unread only on or off, the reader's place kept, its chip naming where it landed. */
+  setUnreadOnly(on: boolean): void;
   authorChoosing(): string;
   setAuthorFilter(mode: string): void;
   cycleAuthorFilter(): void;
@@ -240,6 +257,58 @@ export function createRowLinks(deps: RowLinksDependencies): RowLinks {
     deps.requestVisibleSummaries();
   }
 
+  /** The Unread only chip's fade and hide timers; a fresh press restarts both. */
+  let unreadChipFade: ReturnType<typeof setTimeout> | null = null;
+  let unreadChipHide: ReturnType<typeof setTimeout> | null = null;
+
+  /**
+   * `#3506 mobile-search-unread-only`. Unread only, turned on or
+   * off the way Links and whose messages are: the reader's message kept
+   * where it stands (`#243`), Hide read stepping aside or coming back
+   * (`#262`), and both columns redrawn through the one filter pass. The
+   * dot and lines are liked once understood and forgotten just as the
+   * author bubble was (`#520`), so a press leaves the same kind of chip
+   * under the button, naming the state it landed on; it floats, and the
+   * bar and the list don't move for it. Closing the bar turns it off with
+   * the rest, and that press isn't the reader's, so no chip stands over a
+   * closed bar.
+   */
+  function setUnreadOnly(on: boolean): void {
+    if (!deps.setUnread || on === Boolean(deps.unreadOn?.())) return;
+    deps.keepingFilterPlace(() => deps.liftingHideRead(() => {
+      deps.setUnread?.(on);
+      const button = el("search-unread-only");
+      button.setAttribute("aria-pressed", on ? "true" : "false");
+      button.setAttribute("aria-label", on ? "Unread only: on. Press to show everything" : "Unread only");
+      button.setAttribute("title", on
+        ? "Unread only: showing only what you haven't dealt with. Press to show everything."
+        : "Unread only: show only what you haven't dealt with.");
+      deps.renderScrollTools();
+      deps.inOtherColumn(deps.renderScrollTools);
+    }));
+    deps.requestVisibleSummaries();
+    if (!deps.searchOpen()) return;
+    const chip = el("search-unread-chip");
+    const fading = (out: boolean): void => {
+      const names = String(chip.className).split(/\s+/).filter((name) => name && name !== "author-chip-out");
+      chip.className = out ? [...names, "author-chip-out"].join(" ") : names.join(" ");
+    };
+    chip.textContent = on ? "Unread only" : "Everything";
+    fading(false);
+    chip.hidden = false;
+    if (unreadChipFade !== null) clearTimeout(unreadChipFade);
+    if (unreadChipHide !== null) clearTimeout(unreadChipHide);
+    unreadChipFade = setTimeout(() => {
+      unreadChipFade = null;
+      fading(true);
+      unreadChipHide = setTimeout(() => {
+        unreadChipHide = null;
+        chip.hidden = true;
+        fading(false);
+      }, 400);
+    }, AUTHOR_CHIP_MS);
+  }
+
   const authorFilters: AuthorFilter = createAuthorFilter({
     lookup: (id: string) => el(id),
     searchOpen: () => deps.searchOpen(),
@@ -334,9 +403,14 @@ export function createRowLinks(deps: RowLinksDependencies): RowLinks {
     const up = deps.linksOn() && menuOpen && !el("links-filter").hidden;
     el("link-kinds").hidden = !up;
     el("links-filter").setAttribute("aria-expanded", up ? "true" : "false");
-    if (up) el("screen-main").setAttribute("data-link-kinds", "");
-    else el("screen-main").removeAttribute("data-link-kinds");
     const urlsOnly = Boolean(deps.linksUrlsOnly?.());
+    // `#3506`: the menu's own shape on the screen, beside the chips' `hidden`
+    // below. The room under the bar has to price the menu as it stands —
+    // two checkbox rows, and a row of kind chips under URLs only — rather
+    // than the one row of pills the menu replaced, which left the hung
+    // discs and the list standing under it.
+    if (up) el("screen-main").setAttribute("data-link-kinds", urlsOnly ? "chips" : "");
+    else el("screen-main").removeAttribute("data-link-kinds");
     const urls = el("links-urls-only") as HTMLInputElement;
     const text = el("links-include-text") as HTMLInputElement;
     urls.checked = urlsOnly;
@@ -361,15 +435,93 @@ export function createRowLinks(deps: RowLinksDependencies): RowLinks {
     return hiddenKindWords(linkKinds.hidden(), counts as never) as string;
   }
 
+  /**
+   * `#3506 mobile-search-unread-only`: how much room the open search bar's
+   * column gives it, said on `#screen-main` for the stylesheet.
+   *
+   * The bar's shape used to follow the window, and the window is the wrong
+   * measure: two columns give Main half of a desk, a reading column caps
+   * what a wide desk hands it, and a tablet is neither phone nor desk.
+   * Unread only, the bar's sixth square, is what made that visible. With
+   * the count standing a one-line bar overflowed below about 568px of
+   * column — at 481px the X was wholly offscreen beside a 26px field, and
+   * in two columns on a 1000px desk the X spilled over the thread list's
+   * heading. So the column itself is measured, as `#1470` measures the
+   * toolbar's free room, and the stylesheet's regimes name themselves
+   * rather than restating a width each time they need one:
+   *
+   *   `data-search-rows`      under 720px, where the one line returns with
+   *                           a field a reader can type in (47px at 600px)
+   *   `data-search-hung`      410px or under, Whose hanging under the bar
+   *   `data-search-tight`     380px or under, Unread only beside it
+   *   `data-search-cramped`   340px or under, the count out of the visual
+   *                           bar, as `#1852` already had it by window
+   *   `data-search-narrowest` 290px or under, Whole threads hung as well
+   *
+   * The last two are what a dragged split taught this. Two columns can't
+   * give Main less than 300px — the split itself clamps to 30% and the
+   * columns only stand at 1000px, so the grid's 260px floor never binds
+   * there, however wide the window was when the split was dragged — but
+   * 300px was quite enough to wrap the X onto a third row, because the
+   * count still hid by window width and a 1000px window knew nothing
+   * about it. Docked Discuss beside one column can go narrower still
+   * (260px at a 900px window with a 640px panel), and there the toggles'
+   * targets alone are wider than the bar until Whole threads hangs with
+   * the other two discs. Below about 240px that docked grid has crushed
+   * Main past anything a search bar can promise, and this doesn't claim
+   * it.
+   *
+   * Separate attributes are why this isn't one attribute with five
+   * values. The head room has to be able to say "two rows, but nothing
+   * hung" in the stylesheet's own terms; while it restated the hang as a
+   * window query, moving the hang left 401-410px paying for the bar
+   * twice.
+   *
+   * The thresholds are the column's, so they're in px with the bar's
+   * targets (00-frame.css): a reader who asks for larger type is asking
+   * for larger words, not larger buttons. Everything that decides
+   * whether a row fits is in px now for the same reason — Go to message
+   * and the field's basis were still in rem, so larger type wrapped the
+   * X at 412px and left a 106px field at 720px, and the count's type is
+   * capped in px beside its width.
+   *
+   * The anchor is the column: the grid gives it Main's cell in two
+   * columns, the reading column caps it on a desk, and it spans the window
+   * otherwise. Its own width also can't answer back — the bar floats over
+   * it absolutely — so a boundary can't oscillate, and an attribute only
+   * moves when the regime does, however often a drag resizes the column.
+   */
+  function measureSearchRoom(): void {
+    const width = el("channel-freshness-anchor").clientWidth;
+    if (!width) return;
+    const screen = el("screen-main");
+    const rooms: Array<[string, boolean]> = [
+      ["data-search-rows", width < SEARCH_ROWS_UNDER_PX],
+      ["data-search-hung", width <= SEARCH_HUNG_AT_PX],
+      ["data-search-tight", width <= SEARCH_TIGHT_AT_PX],
+      ["data-search-cramped", width <= SEARCH_CRAMPED_AT_PX],
+      ["data-search-narrowest", width <= SEARCH_NARROWEST_AT_PX],
+    ];
+    for (const [name, on] of rooms) {
+      if (screen.hasAttribute(name) !== on) screen.toggleAttribute(name, on);
+    }
+  }
+
   // The bar wraps and unwraps as the width changes: the kinds row follows
-  // Links' measured middle through it (`placeLinkKinds`).
+  // Links' measured middle through it (`placeLinkKinds`), and the column
+  // says which regime it's in (`measureSearchRoom`). Measured once here
+  // too, so a search opened before any resize still knows; a screen that
+  // isn't standing yet measures nothing, and the observer speaks when it
+  // is.
+  measureSearchRoom();
   if (typeof ResizeObserver === "function") {
     new ResizeObserver(() => placeLinkKinds()).observe(el("search-float"));
+    new ResizeObserver(() => measureSearchRoom()).observe(el("channel-freshness-anchor"));
   }
 
   return {
     authorFilters, showRowLinks, shownLinkCount, takeDownRowLinks, heldLinks, showingLinks, filterPlace,
-    setLinksOnly, authorChoosing, setAuthorFilter, cycleAuthorFilter, authorEmptySentence,
+    setLinksOnly, setUnreadOnly, authorChoosing, setAuthorFilter, cycleAuthorFilter, authorEmptySentence,
     setLinkKindShown, setLinksRaw, renderLinkKinds, renderLinkKindCounts, hiddenKindNames,
     linksOf, linksMenuOpen: () => menuOpen, setLinksMenuOpen, setLinksUrlsOnly, setLinksIncludeText,
   };

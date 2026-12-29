@@ -55,7 +55,7 @@ if TYPE_CHECKING:
 # (label, width, height, touch).
 SIZES = (("desk", 1280, 800, False), ("phone", 412, 915, True), ("phone-360", 360, 800, True))
 # Up to this width the author filter hangs under the bar's left end rather than standing on its line.
-HANGS_UNDER_PX = 400
+HANGS_UNDER_PX = 410
 # The reader's zone, and the moment the browser's clock is fixed at: Monday 12 October 2026, noon there.
 ZONE = "America/New_York"
 NOW = datetime(2026, 10, 12, 12, 0, tzinfo=ZoneInfo(ZONE))

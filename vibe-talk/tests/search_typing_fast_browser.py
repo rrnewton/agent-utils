@@ -30,7 +30,11 @@ phone and desktop sizes:
   takes its place);
   `#2262`: a reader at the very top of a thread's own view that fits on the screen keeps the head
   row's top from before the first key until the answer lands (the search keeps the head row, never
-  following the newest line down by the server line at the foot).
+  following the newest line down by the server line at the foot);
+  `#3506 mobile-search-unread-only`: the same bound with Unread only standing and words every
+  routine row matches, which is the dearest case that toggle has — read state is asked of each
+  matching row inside the input event, and it answers from the row's own messages against the
+  dismissal set, with no layout read and no message re-read.
 
 The gate is a count of synchronous work per input event, never a wall-clock budget (owner
 rule 346); every wait is a condition wait. Pass --screenshots DIR to keep a PNG of each stage.
@@ -641,6 +645,50 @@ def head_reader_walk(walk: Walk, total: int) -> None:
     walk.shot("head-reader")
 
 
+def unread_walk(walk: Walk, total: int) -> None:
+    """`#3506`: typing under Unread only stays off the layout path too.
+
+    "routine" matches the 800 routine rows, so every key asks read state of
+    nearly every row on screen — where "lantern" above asks it of four. The
+    bound is the same one, for the same reason: a row answers from its own
+    messages and the dismissal set, and nothing measures anything.
+    """
+    page = walk.page
+    open_search(walk, total)
+    page.click("#search-unread-only")
+    walk.until("() => document.getElementById('search-unread-only')"
+               ".getAttribute('aria-pressed') === 'true'",
+               "Unread only didn't turn on over the big channel")
+    # Nothing typed is the unread listing itself, and it's counted.
+    walk.until("() => /^\\d+ of \\d+ loaded$/.test(document.getElementById('search-count').textContent)",
+               "the unread listing over the big channel wasn't counted")
+    page.evaluate(RECT_INSTALL_JS)
+    deltas = page.evaluate("""() => {
+        const field = document.getElementById('search-field');
+        const values = ['r', 'ro', 'rou', 'rout', 'routi', 'routin', 'routine'];
+        const deltas = [];
+        for (const value of values) {
+            const before = window.__rectReads;
+            field.value = value;
+            field.dispatchEvent(new Event('input', { bubbles: true }));
+            deltas.push(window.__rectReads - before);
+        }
+        return deltas;
+    }""")
+    walk.check(all(isinstance(one, int) for one in deltas) and len(deltas) == 7,
+               f"the unread typing probe did not run: {deltas}")
+    walk.check(all(one <= MAX_RECT_READS_PER_KEY for one in deltas),
+               f"a keystroke under Unread only read layout {deltas} times over {total} rows "
+               f"(bound {MAX_RECT_READS_PER_KEY} per key)")
+    print(f"unread typing over {total} rows: layout reads per key {deltas}")
+    # And the settled pass lands the routine rows, read state and all: the
+    # routine notes are nobody's own and none is dismissed, so all 800 stand.
+    walk.until("() => [...document.querySelectorAll('#discord-log > li[data-id]')]"
+               ".filter((row) => !row.classList.contains('search-hidden') "
+               "&& !row.hasAttribute('data-server-hit')).length === 800",
+               "the settled routine search under Unread only didn't leave its 800 rows")
+
+
 def main() -> int:
     args = arguments()
     try:
@@ -660,6 +708,7 @@ def main() -> int:
         (walk_through, "typing bounded per key, chips follow the query"),
         (head_reader_walk, "a reader at the head of a thread that fits keeps the head row"),
         (park_walk, "the answer's parking does not move the head reader"),
+        (unread_walk, "typing under Unread only bounded per key over 800 matching rows"),
     )
     with sync_playwright() as playwright:
         for label, width, height, touch, scheme in runs:

@@ -11830,7 +11830,7 @@ return errors === 0;
 validate258.evaluated = {"props":{"detail":true,"missed":true},"dynamicProps":false,"dynamicItems":false};
 
 exports["VibeTalkV1ServerFrame/session_started"] = validate259;
-const schema273 = {"properties":{"capabilities":{"items":{"type":"string"},"type":"array"},"greeting":{"type":["boolean","null"]},"session_id":{"type":["string","null"]},"type":{"const":"session_started","type":"string"}},"required":["type"],"type":"object"};
+const schema274 = {"properties":{"capabilities":{"items":{"type":"string"},"type":"array"},"greeting":{"type":["boolean","null"]},"session_id":{"type":["string","null"]},"type":{"const":"session_started","type":"string"}},"required":["type"],"type":"object"};
 
 function validate259(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -11884,7 +11884,7 @@ if(data.greeting !== undefined){
 let data2 = data.greeting;
 const _errs5 = errors;
 if((typeof data2 !== "boolean") && (data2 !== null)){
-validate259.errors = [{instancePath:instancePath+"/greeting",schemaPath:"#/properties/greeting/type",keyword:"type",params:{type: schema273.properties.greeting.type},message:"must be boolean,null"}];
+validate259.errors = [{instancePath:instancePath+"/greeting",schemaPath:"#/properties/greeting/type",keyword:"type",params:{type: schema274.properties.greeting.type},message:"must be boolean,null"}];
 return false;
 }
 var valid0 = _errs5 === errors;
@@ -11897,7 +11897,7 @@ if(data.session_id !== undefined){
 let data3 = data.session_id;
 const _errs7 = errors;
 if((typeof data3 !== "string") && (data3 !== null)){
-validate259.errors = [{instancePath:instancePath+"/session_id",schemaPath:"#/properties/session_id/type",keyword:"type",params:{type: schema273.properties.session_id.type},message:"must be string,null"}];
+validate259.errors = [{instancePath:instancePath+"/session_id",schemaPath:"#/properties/session_id/type",keyword:"type",params:{type: schema274.properties.session_id.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs7 === errors;
@@ -11938,7 +11938,7 @@ return errors === 0;
 validate259.evaluated = {"props":{"capabilities":true,"greeting":true,"session_id":true,"type":true},"dynamicProps":false,"dynamicItems":false};
 
 exports["VibeTalkV1ServerFrame/replay_ack"] = validate260;
-const schema274 = {"properties":{"accepted":{"type":"boolean"},"reason":{"type":["string","null"]},"type":{"const":"replay_ack","type":"string"}},"required":["type","accepted"],"type":"object"};
+const schema275 = {"properties":{"accepted":{"type":"boolean"},"reason":{"type":["string","null"]},"type":{"const":"replay_ack","type":"string"}},"required":["type","accepted"],"type":"object"};
 
 function validate260(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -11974,7 +11974,7 @@ if(data.reason !== undefined){
 let data1 = data.reason;
 const _errs3 = errors;
 if((typeof data1 !== "string") && (data1 !== null)){
-validate260.errors = [{instancePath:instancePath+"/reason",schemaPath:"#/properties/reason/type",keyword:"type",params:{type: schema274.properties.reason.type},message:"must be string,null"}];
+validate260.errors = [{instancePath:instancePath+"/reason",schemaPath:"#/properties/reason/type",keyword:"type",params:{type: schema275.properties.reason.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs3 === errors;
@@ -12014,7 +12014,7 @@ return errors === 0;
 validate260.evaluated = {"props":{"accepted":true,"reason":true,"type":true},"dynamicProps":false,"dynamicItems":false};
 
 exports["VibeTalkV1ServerFrame/transcript"] = validate261;
-const schema275 = {"properties":{"final":{"type":["boolean","null"]},"role":{"$ref":"#/$defs/TranscriptRole"},"text":{"type":"string"},"turn":{"format":"uint64","minimum":0,"type":["integer","null"]},"type":{"const":"transcript","type":"string"}},"required":["type","role","text"],"type":"object"};
+const schema276 = {"properties":{"final":{"type":["boolean","null"]},"role":{"$ref":"#/$defs/TranscriptRole"},"text":{"type":"string"},"turn":{"format":"uint64","minimum":0,"type":["integer","null"]},"type":{"const":"transcript","type":"string"}},"required":["type","role","text"],"type":"object"};
 const schema118 = {"oneOf":[{"const":"user","type":"string"},{"const":"assistant","type":"string"}]};
 
 function validate261(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
@@ -12039,7 +12039,7 @@ if(data.final !== undefined){
 let data0 = data.final;
 const _errs1 = errors;
 if((typeof data0 !== "boolean") && (data0 !== null)){
-validate261.errors = [{instancePath:instancePath+"/final",schemaPath:"#/properties/final/type",keyword:"type",params:{type: schema275.properties.final.type},message:"must be boolean,null"}];
+validate261.errors = [{instancePath:instancePath+"/final",schemaPath:"#/properties/final/type",keyword:"type",params:{type: schema276.properties.final.type},message:"must be boolean,null"}];
 return false;
 }
 var valid0 = _errs1 === errors;
@@ -12157,7 +12157,7 @@ if(data.turn !== undefined){
 let data3 = data.turn;
 const _errs12 = errors;
 if((!(((typeof data3 == "number") && (!(data3 % 1) && !isNaN(data3))) && (isFinite(data3)))) && (data3 !== null)){
-validate261.errors = [{instancePath:instancePath+"/turn",schemaPath:"#/properties/turn/type",keyword:"type",params:{type: schema275.properties.turn.type},message:"must be integer,null"}];
+validate261.errors = [{instancePath:instancePath+"/turn",schemaPath:"#/properties/turn/type",keyword:"type",params:{type: schema276.properties.turn.type},message:"must be integer,null"}];
 return false;
 }
 if(errors === _errs12){
@@ -12207,7 +12207,7 @@ return errors === 0;
 validate261.evaluated = {"props":{"final":true,"role":true,"text":true,"turn":true,"type":true},"dynamicProps":false,"dynamicItems":false};
 
 exports["VibeTalkV1ServerFrame/turn_complete"] = validate262;
-const schema277 = {"properties":{"interrupted":{"type":["boolean","null"]},"turn":{"format":"uint64","minimum":0,"type":["integer","null"]},"type":{"const":"turn_complete","type":"string"}},"required":["type"],"type":"object"};
+const schema278 = {"properties":{"interrupted":{"type":["boolean","null"]},"turn":{"format":"uint64","minimum":0,"type":["integer","null"]},"type":{"const":"turn_complete","type":"string"}},"required":["type"],"type":"object"};
 
 function validate262(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -12231,7 +12231,7 @@ if(data.interrupted !== undefined){
 let data0 = data.interrupted;
 const _errs1 = errors;
 if((typeof data0 !== "boolean") && (data0 !== null)){
-validate262.errors = [{instancePath:instancePath+"/interrupted",schemaPath:"#/properties/interrupted/type",keyword:"type",params:{type: schema277.properties.interrupted.type},message:"must be boolean,null"}];
+validate262.errors = [{instancePath:instancePath+"/interrupted",schemaPath:"#/properties/interrupted/type",keyword:"type",params:{type: schema278.properties.interrupted.type},message:"must be boolean,null"}];
 return false;
 }
 var valid0 = _errs1 === errors;
@@ -12244,7 +12244,7 @@ if(data.turn !== undefined){
 let data1 = data.turn;
 const _errs3 = errors;
 if((!(((typeof data1 == "number") && (!(data1 % 1) && !isNaN(data1))) && (isFinite(data1)))) && (data1 !== null)){
-validate262.errors = [{instancePath:instancePath+"/turn",schemaPath:"#/properties/turn/type",keyword:"type",params:{type: schema277.properties.turn.type},message:"must be integer,null"}];
+validate262.errors = [{instancePath:instancePath+"/turn",schemaPath:"#/properties/turn/type",keyword:"type",params:{type: schema278.properties.turn.type},message:"must be integer,null"}];
 return false;
 }
 if(errors === _errs3){
@@ -12292,7 +12292,7 @@ return errors === 0;
 validate262.evaluated = {"props":{"interrupted":true,"turn":true,"type":true},"dynamicProps":false,"dynamicItems":false};
 
 exports["VibeTalkV1ServerFrame/error"] = validate263;
-const schema278 = {"properties":{"detail":{"type":["string","null"]},"message":{"type":["string","null"]},"type":{"const":"error","type":"string"}},"required":["type"],"type":"object"};
+const schema279 = {"properties":{"detail":{"type":["string","null"]},"message":{"type":["string","null"]},"type":{"const":"error","type":"string"}},"required":["type"],"type":"object"};
 
 function validate263(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -12316,7 +12316,7 @@ if(data.detail !== undefined){
 let data0 = data.detail;
 const _errs1 = errors;
 if((typeof data0 !== "string") && (data0 !== null)){
-validate263.errors = [{instancePath:instancePath+"/detail",schemaPath:"#/properties/detail/type",keyword:"type",params:{type: schema278.properties.detail.type},message:"must be string,null"}];
+validate263.errors = [{instancePath:instancePath+"/detail",schemaPath:"#/properties/detail/type",keyword:"type",params:{type: schema279.properties.detail.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs1 === errors;
@@ -12329,7 +12329,7 @@ if(data.message !== undefined){
 let data1 = data.message;
 const _errs3 = errors;
 if((typeof data1 !== "string") && (data1 !== null)){
-validate263.errors = [{instancePath:instancePath+"/message",schemaPath:"#/properties/message/type",keyword:"type",params:{type: schema278.properties.message.type},message:"must be string,null"}];
+validate263.errors = [{instancePath:instancePath+"/message",schemaPath:"#/properties/message/type",keyword:"type",params:{type: schema279.properties.message.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs3 === errors;
@@ -19462,7 +19462,7 @@ validate302.evaluated = {"props":{"mode":true},"dynamicProps":false,"dynamicItem
 
 exports.SearchResponse = validate303;
 const schema153 = {"properties":{"hits":{"items":{"$ref":"#/$defs/Message"},"type":"array"},"resume_below_ms":{"format":"int64","type":["integer","null"]},"scopes":{"items":{"$ref":"#/$defs/SearchScope"},"type":"array"},"transcript_hits":{"items":{"$ref":"#/$defs/Message"},"type":"array"},"untrusted_content_notice":{"type":"string"},"upstream":{"type":"string"}},"required":["hits","scopes","upstream","untrusted_content_notice"],"type":"object"};
-const schema154 = {"properties":{"as_of_ms":{"format":"int64","type":["integer","null"]},"capped":{"format":"uint64","minimum":0,"type":"integer"},"channel":{"$ref":"#/$defs/ChannelInfo"},"dropped_ms":{"format":"int64","type":["integer","null"]},"examined":{"format":"uint64","minimum":0,"type":"integer"},"expanding":{"type":"boolean"},"held_from_ms":{"format":"int64","type":["integer","null"]},"partial":{"format":"uint64","minimum":0,"type":"integer"},"reason":{"type":["string","null"]},"resume_below_ms":{"format":"int64","type":["integer","null"]},"searched_back_to_ms":{"format":"int64","type":["integer","null"]},"stale":{"default":0,"format":"uint64","minimum":0,"type":"integer"},"stale_serve":{"type":"boolean"},"state":{"type":"string"},"stuck_reason":{"type":["string","null"]},"top_level_only":{"type":"boolean"},"whole":{"type":"boolean"},"withheld":{"format":"uint64","minimum":0,"type":"integer"}},"required":["channel","state","examined","top_level_only","whole","expanding","capped","partial","withheld","stale"],"type":"object"};
+const schema154 = {"properties":{"as_of_ms":{"format":"int64","type":["integer","null"]},"capped":{"format":"uint64","minimum":0,"type":"integer"},"channel":{"$ref":"#/$defs/ChannelInfo"},"dismissed":{"items":{"$ref":"#/$defs/MessageId"},"type":["array","null"]},"dropped_ms":{"format":"int64","type":["integer","null"]},"examined":{"format":"uint64","minimum":0,"type":"integer"},"expanding":{"type":"boolean"},"held_from_ms":{"format":"int64","type":["integer","null"]},"partial":{"format":"uint64","minimum":0,"type":"integer"},"reason":{"type":["string","null"]},"resume_below_ms":{"format":"int64","type":["integer","null"]},"searched_back_to_ms":{"format":"int64","type":["integer","null"]},"stale":{"default":0,"format":"uint64","minimum":0,"type":"integer"},"stale_serve":{"type":"boolean"},"state":{"type":"string"},"stuck_reason":{"type":["string","null"]},"top_level_only":{"type":"boolean"},"whole":{"type":"boolean"},"withheld":{"format":"uint64","minimum":0,"type":"integer"}},"required":["channel","state","examined","top_level_only","whole","expanding","capped","partial","withheld","stale"],"type":"object"};
 
 function validate136(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -19528,12 +19528,29 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.dropped_ms !== undefined){
-let data3 = data.dropped_ms;
+if(data.dismissed !== undefined){
+let data3 = data.dismissed;
 const _errs6 = errors;
-if((!(((typeof data3 == "number") && (!(data3 % 1) && !isNaN(data3))) && (isFinite(data3)))) && (data3 !== null)){
-validate136.errors = [{instancePath:instancePath+"/dropped_ms",schemaPath:"#/properties/dropped_ms/type",keyword:"type",params:{type: schema154.properties.dropped_ms.type},message:"must be integer,null"}];
+if((!(Array.isArray(data3))) && (data3 !== null)){
+validate136.errors = [{instancePath:instancePath+"/dismissed",schemaPath:"#/properties/dismissed/type",keyword:"type",params:{type: schema154.properties.dismissed.type},message:"must be array,null"}];
 return false;
+}
+if(errors === _errs6){
+if(Array.isArray(data3)){
+var valid1 = true;
+const len0 = data3.length;
+for(let i0=0; i0<len0; i0++){
+const _errs8 = errors;
+if(typeof data3[i0] !== "string"){
+validate136.errors = [{instancePath:instancePath+"/dismissed/" + i0,schemaPath:"#/$defs/MessageId/type",keyword:"type",params:{type: "string"},message:"must be string"}];
+return false;
+}
+var valid1 = _errs8 === errors;
+if(!valid1){
+break;
+}
+}
+}
 }
 var valid0 = _errs6 === errors;
 }
@@ -19541,213 +19558,227 @@ else {
 var valid0 = true;
 }
 if(valid0){
+if(data.dropped_ms !== undefined){
+let data5 = data.dropped_ms;
+const _errs11 = errors;
+if((!(((typeof data5 == "number") && (!(data5 % 1) && !isNaN(data5))) && (isFinite(data5)))) && (data5 !== null)){
+validate136.errors = [{instancePath:instancePath+"/dropped_ms",schemaPath:"#/properties/dropped_ms/type",keyword:"type",params:{type: schema154.properties.dropped_ms.type},message:"must be integer,null"}];
+return false;
+}
+var valid0 = _errs11 === errors;
+}
+else {
+var valid0 = true;
+}
+if(valid0){
 if(data.examined !== undefined){
-let data4 = data.examined;
-const _errs8 = errors;
-if(!(((typeof data4 == "number") && (!(data4 % 1) && !isNaN(data4))) && (isFinite(data4)))){
+let data6 = data.examined;
+const _errs13 = errors;
+if(!(((typeof data6 == "number") && (!(data6 % 1) && !isNaN(data6))) && (isFinite(data6)))){
 validate136.errors = [{instancePath:instancePath+"/examined",schemaPath:"#/properties/examined/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
 return false;
 }
-if(errors === _errs8){
-if((typeof data4 == "number") && (isFinite(data4))){
-if(data4 < 0 || isNaN(data4)){
+if(errors === _errs13){
+if((typeof data6 == "number") && (isFinite(data6))){
+if(data6 < 0 || isNaN(data6)){
 validate136.errors = [{instancePath:instancePath+"/examined",schemaPath:"#/properties/examined/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
 return false;
 }
 }
 }
-var valid0 = _errs8 === errors;
+var valid0 = _errs13 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.expanding !== undefined){
-const _errs10 = errors;
+const _errs15 = errors;
 if(typeof data.expanding !== "boolean"){
 validate136.errors = [{instancePath:instancePath+"/expanding",schemaPath:"#/properties/expanding/type",keyword:"type",params:{type: "boolean"},message:"must be boolean"}];
 return false;
 }
-var valid0 = _errs10 === errors;
+var valid0 = _errs15 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.held_from_ms !== undefined){
-let data6 = data.held_from_ms;
-const _errs12 = errors;
-if((!(((typeof data6 == "number") && (!(data6 % 1) && !isNaN(data6))) && (isFinite(data6)))) && (data6 !== null)){
+let data8 = data.held_from_ms;
+const _errs17 = errors;
+if((!(((typeof data8 == "number") && (!(data8 % 1) && !isNaN(data8))) && (isFinite(data8)))) && (data8 !== null)){
 validate136.errors = [{instancePath:instancePath+"/held_from_ms",schemaPath:"#/properties/held_from_ms/type",keyword:"type",params:{type: schema154.properties.held_from_ms.type},message:"must be integer,null"}];
 return false;
 }
-var valid0 = _errs12 === errors;
+var valid0 = _errs17 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.partial !== undefined){
-let data7 = data.partial;
-const _errs14 = errors;
-if(!(((typeof data7 == "number") && (!(data7 % 1) && !isNaN(data7))) && (isFinite(data7)))){
+let data9 = data.partial;
+const _errs19 = errors;
+if(!(((typeof data9 == "number") && (!(data9 % 1) && !isNaN(data9))) && (isFinite(data9)))){
 validate136.errors = [{instancePath:instancePath+"/partial",schemaPath:"#/properties/partial/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
 return false;
 }
-if(errors === _errs14){
-if((typeof data7 == "number") && (isFinite(data7))){
-if(data7 < 0 || isNaN(data7)){
+if(errors === _errs19){
+if((typeof data9 == "number") && (isFinite(data9))){
+if(data9 < 0 || isNaN(data9)){
 validate136.errors = [{instancePath:instancePath+"/partial",schemaPath:"#/properties/partial/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
 return false;
 }
 }
 }
-var valid0 = _errs14 === errors;
+var valid0 = _errs19 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.reason !== undefined){
-let data8 = data.reason;
-const _errs16 = errors;
-if((typeof data8 !== "string") && (data8 !== null)){
+let data10 = data.reason;
+const _errs21 = errors;
+if((typeof data10 !== "string") && (data10 !== null)){
 validate136.errors = [{instancePath:instancePath+"/reason",schemaPath:"#/properties/reason/type",keyword:"type",params:{type: schema154.properties.reason.type},message:"must be string,null"}];
 return false;
 }
-var valid0 = _errs16 === errors;
+var valid0 = _errs21 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.resume_below_ms !== undefined){
-let data9 = data.resume_below_ms;
-const _errs18 = errors;
-if((!(((typeof data9 == "number") && (!(data9 % 1) && !isNaN(data9))) && (isFinite(data9)))) && (data9 !== null)){
+let data11 = data.resume_below_ms;
+const _errs23 = errors;
+if((!(((typeof data11 == "number") && (!(data11 % 1) && !isNaN(data11))) && (isFinite(data11)))) && (data11 !== null)){
 validate136.errors = [{instancePath:instancePath+"/resume_below_ms",schemaPath:"#/properties/resume_below_ms/type",keyword:"type",params:{type: schema154.properties.resume_below_ms.type},message:"must be integer,null"}];
 return false;
 }
-var valid0 = _errs18 === errors;
+var valid0 = _errs23 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.searched_back_to_ms !== undefined){
-let data10 = data.searched_back_to_ms;
-const _errs20 = errors;
-if((!(((typeof data10 == "number") && (!(data10 % 1) && !isNaN(data10))) && (isFinite(data10)))) && (data10 !== null)){
+let data12 = data.searched_back_to_ms;
+const _errs25 = errors;
+if((!(((typeof data12 == "number") && (!(data12 % 1) && !isNaN(data12))) && (isFinite(data12)))) && (data12 !== null)){
 validate136.errors = [{instancePath:instancePath+"/searched_back_to_ms",schemaPath:"#/properties/searched_back_to_ms/type",keyword:"type",params:{type: schema154.properties.searched_back_to_ms.type},message:"must be integer,null"}];
 return false;
 }
-var valid0 = _errs20 === errors;
+var valid0 = _errs25 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.stale !== undefined){
-let data11 = data.stale;
-const _errs22 = errors;
-if(!(((typeof data11 == "number") && (!(data11 % 1) && !isNaN(data11))) && (isFinite(data11)))){
+let data13 = data.stale;
+const _errs27 = errors;
+if(!(((typeof data13 == "number") && (!(data13 % 1) && !isNaN(data13))) && (isFinite(data13)))){
 validate136.errors = [{instancePath:instancePath+"/stale",schemaPath:"#/properties/stale/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
 return false;
 }
-if(errors === _errs22){
-if((typeof data11 == "number") && (isFinite(data11))){
-if(data11 < 0 || isNaN(data11)){
+if(errors === _errs27){
+if((typeof data13 == "number") && (isFinite(data13))){
+if(data13 < 0 || isNaN(data13)){
 validate136.errors = [{instancePath:instancePath+"/stale",schemaPath:"#/properties/stale/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
 return false;
 }
 }
 }
-var valid0 = _errs22 === errors;
+var valid0 = _errs27 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.stale_serve !== undefined){
-const _errs24 = errors;
+const _errs29 = errors;
 if(typeof data.stale_serve !== "boolean"){
 validate136.errors = [{instancePath:instancePath+"/stale_serve",schemaPath:"#/properties/stale_serve/type",keyword:"type",params:{type: "boolean"},message:"must be boolean"}];
 return false;
 }
-var valid0 = _errs24 === errors;
+var valid0 = _errs29 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.state !== undefined){
-const _errs26 = errors;
+const _errs31 = errors;
 if(typeof data.state !== "string"){
 validate136.errors = [{instancePath:instancePath+"/state",schemaPath:"#/properties/state/type",keyword:"type",params:{type: "string"},message:"must be string"}];
 return false;
 }
-var valid0 = _errs26 === errors;
+var valid0 = _errs31 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.stuck_reason !== undefined){
-let data14 = data.stuck_reason;
-const _errs28 = errors;
-if((typeof data14 !== "string") && (data14 !== null)){
+let data16 = data.stuck_reason;
+const _errs33 = errors;
+if((typeof data16 !== "string") && (data16 !== null)){
 validate136.errors = [{instancePath:instancePath+"/stuck_reason",schemaPath:"#/properties/stuck_reason/type",keyword:"type",params:{type: schema154.properties.stuck_reason.type},message:"must be string,null"}];
 return false;
 }
-var valid0 = _errs28 === errors;
+var valid0 = _errs33 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.top_level_only !== undefined){
-const _errs30 = errors;
+const _errs35 = errors;
 if(typeof data.top_level_only !== "boolean"){
 validate136.errors = [{instancePath:instancePath+"/top_level_only",schemaPath:"#/properties/top_level_only/type",keyword:"type",params:{type: "boolean"},message:"must be boolean"}];
 return false;
 }
-var valid0 = _errs30 === errors;
+var valid0 = _errs35 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.whole !== undefined){
-const _errs32 = errors;
+const _errs37 = errors;
 if(typeof data.whole !== "boolean"){
 validate136.errors = [{instancePath:instancePath+"/whole",schemaPath:"#/properties/whole/type",keyword:"type",params:{type: "boolean"},message:"must be boolean"}];
 return false;
 }
-var valid0 = _errs32 === errors;
+var valid0 = _errs37 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.withheld !== undefined){
-let data17 = data.withheld;
-const _errs34 = errors;
-if(!(((typeof data17 == "number") && (!(data17 % 1) && !isNaN(data17))) && (isFinite(data17)))){
+let data19 = data.withheld;
+const _errs39 = errors;
+if(!(((typeof data19 == "number") && (!(data19 % 1) && !isNaN(data19))) && (isFinite(data19)))){
 validate136.errors = [{instancePath:instancePath+"/withheld",schemaPath:"#/properties/withheld/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
 return false;
 }
-if(errors === _errs34){
-if((typeof data17 == "number") && (isFinite(data17))){
-if(data17 < 0 || isNaN(data17)){
+if(errors === _errs39){
+if((typeof data19 == "number") && (isFinite(data19))){
+if(data19 < 0 || isNaN(data19)){
 validate136.errors = [{instancePath:instancePath+"/withheld",schemaPath:"#/properties/withheld/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
 return false;
 }
 }
 }
-var valid0 = _errs34 === errors;
+var valid0 = _errs39 === errors;
 }
 else {
 var valid0 = true;
+}
 }
 }
 }
@@ -19776,7 +19807,7 @@ return false;
 validate136.errors = vErrors;
 return errors === 0;
 }
-validate136.evaluated = {"props":{"as_of_ms":true,"capped":true,"channel":true,"dropped_ms":true,"examined":true,"expanding":true,"held_from_ms":true,"partial":true,"reason":true,"resume_below_ms":true,"searched_back_to_ms":true,"stale":true,"stale_serve":true,"state":true,"stuck_reason":true,"top_level_only":true,"whole":true,"withheld":true},"dynamicProps":false,"dynamicItems":false};
+validate136.evaluated = {"props":{"as_of_ms":true,"capped":true,"channel":true,"dismissed":true,"dropped_ms":true,"examined":true,"expanding":true,"held_from_ms":true,"partial":true,"reason":true,"resume_below_ms":true,"searched_back_to_ms":true,"stale":true,"stale_serve":true,"state":true,"stuck_reason":true,"top_level_only":true,"whole":true,"withheld":true},"dynamicProps":false,"dynamicItems":false};
 
 
 function validate303(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
@@ -19941,7 +19972,7 @@ return errors === 0;
 validate303.evaluated = {"props":{"hits":true,"resume_below_ms":true,"scopes":true,"transcript_hits":true,"untrusted_content_notice":true,"upstream":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.CatchupRequest = validate307;
-const schema155 = {"properties":{"message_ids":{"default":null,"items":{"$ref":"#/$defs/MessageId"},"type":["array","null"]},"since_ms":{"default":null,"format":"int64","type":["integer","null"]},"thread_id":{"default":null,"type":["string","null"]},"view":{"default":null,"type":["string","null"]}},"required":["thread_id","view","since_ms","message_ids"],"type":"object"};
+const schema156 = {"properties":{"message_ids":{"default":null,"items":{"$ref":"#/$defs/MessageId"},"type":["array","null"]},"since_ms":{"default":null,"format":"int64","type":["integer","null"]},"thread_id":{"default":null,"type":["string","null"]},"view":{"default":null,"type":["string","null"]}},"required":["thread_id","view","since_ms","message_ids"],"type":"object"};
 
 function validate307(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -19965,7 +19996,7 @@ if(data.message_ids !== undefined){
 let data0 = data.message_ids;
 const _errs1 = errors;
 if((!(Array.isArray(data0))) && (data0 !== null)){
-validate307.errors = [{instancePath:instancePath+"/message_ids",schemaPath:"#/properties/message_ids/type",keyword:"type",params:{type: schema155.properties.message_ids.type},message:"must be array,null"}];
+validate307.errors = [{instancePath:instancePath+"/message_ids",schemaPath:"#/properties/message_ids/type",keyword:"type",params:{type: schema156.properties.message_ids.type},message:"must be array,null"}];
 return false;
 }
 if(errors === _errs1){
@@ -19995,7 +20026,7 @@ if(data.since_ms !== undefined){
 let data2 = data.since_ms;
 const _errs6 = errors;
 if((!(((typeof data2 == "number") && (!(data2 % 1) && !isNaN(data2))) && (isFinite(data2)))) && (data2 !== null)){
-validate307.errors = [{instancePath:instancePath+"/since_ms",schemaPath:"#/properties/since_ms/type",keyword:"type",params:{type: schema155.properties.since_ms.type},message:"must be integer,null"}];
+validate307.errors = [{instancePath:instancePath+"/since_ms",schemaPath:"#/properties/since_ms/type",keyword:"type",params:{type: schema156.properties.since_ms.type},message:"must be integer,null"}];
 return false;
 }
 var valid0 = _errs6 === errors;
@@ -20008,7 +20039,7 @@ if(data.thread_id !== undefined){
 let data3 = data.thread_id;
 const _errs8 = errors;
 if((typeof data3 !== "string") && (data3 !== null)){
-validate307.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema155.properties.thread_id.type},message:"must be string,null"}];
+validate307.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema156.properties.thread_id.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs8 === errors;
@@ -20021,7 +20052,7 @@ if(data.view !== undefined){
 let data4 = data.view;
 const _errs10 = errors;
 if((typeof data4 !== "string") && (data4 !== null)){
-validate307.errors = [{instancePath:instancePath+"/view",schemaPath:"#/properties/view/type",keyword:"type",params:{type: schema155.properties.view.type},message:"must be string,null"}];
+validate307.errors = [{instancePath:instancePath+"/view",schemaPath:"#/properties/view/type",keyword:"type",params:{type: schema156.properties.view.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs10 === errors;
@@ -20045,9 +20076,9 @@ return errors === 0;
 validate307.evaluated = {"props":{"message_ids":true,"since_ms":true,"thread_id":true,"view":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.CatchupResponse = validate308;
-const schema157 = {"properties":{"backend":{"type":"string"},"channel":{"$ref":"#/$defs/ChannelInfo"},"cited_ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"footer_links":{"items":{"$ref":"#/$defs/CatchupFooterLink"},"type":"array"},"fresh_ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"markable_ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"model":{"type":"string"},"stamp":{"$ref":"#/$defs/CatchupStamp"},"text":{"type":"string"},"text_html":{"type":"string"},"thread_id":{"type":["string","null"]},"unknown_terms":{"items":{"type":"string"},"type":"array"},"unread_ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"view":{"type":"string"},"window":{"$ref":"#/$defs/CatchupWindow"}},"required":["channel","thread_id","view","window","unread_ids","markable_ids","footer_links","text","backend","model","stamp"],"type":"object"};
-const schema163 = {"properties":{"context_ms":{"format":"uint64","minimum":0,"type":"integer"},"first_token_ms":{"format":"uint64","minimum":0,"type":["integer","null"]},"input_chars":{"format":"uint","minimum":0,"type":"integer"},"input_tokens":{"format":"uint64","minimum":0,"type":["integer","null"]},"model_ms":{"format":"uint64","minimum":0,"type":"integer"},"output_chars":{"format":"uint","minimum":0,"type":"integer"},"output_tokens":{"format":"uint64","minimum":0,"type":["integer","null"]},"total_ms":{"format":"uint64","minimum":0,"type":"integer"},"unknown_term_count":{"format":"uint","minimum":0,"type":"integer"}},"required":["context_ms","model_ms","first_token_ms","total_ms","input_tokens","output_tokens","input_chars","output_chars","unknown_term_count"],"type":"object"};
-const schema159 = {"properties":{"id":{"$ref":"#/$defs/MessageId"},"label":{"type":"string"},"thread_id":{"type":["string","null"]}},"required":["id","label","thread_id"],"type":"object"};
+const schema158 = {"properties":{"backend":{"type":"string"},"channel":{"$ref":"#/$defs/ChannelInfo"},"cited_ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"footer_links":{"items":{"$ref":"#/$defs/CatchupFooterLink"},"type":"array"},"fresh_ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"markable_ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"model":{"type":"string"},"stamp":{"$ref":"#/$defs/CatchupStamp"},"text":{"type":"string"},"text_html":{"type":"string"},"thread_id":{"type":["string","null"]},"unknown_terms":{"items":{"type":"string"},"type":"array"},"unread_ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"view":{"type":"string"},"window":{"$ref":"#/$defs/CatchupWindow"}},"required":["channel","thread_id","view","window","unread_ids","markable_ids","footer_links","text","backend","model","stamp"],"type":"object"};
+const schema164 = {"properties":{"context_ms":{"format":"uint64","minimum":0,"type":"integer"},"first_token_ms":{"format":"uint64","minimum":0,"type":["integer","null"]},"input_chars":{"format":"uint","minimum":0,"type":"integer"},"input_tokens":{"format":"uint64","minimum":0,"type":["integer","null"]},"model_ms":{"format":"uint64","minimum":0,"type":"integer"},"output_chars":{"format":"uint","minimum":0,"type":"integer"},"output_tokens":{"format":"uint64","minimum":0,"type":["integer","null"]},"total_ms":{"format":"uint64","minimum":0,"type":"integer"},"unknown_term_count":{"format":"uint","minimum":0,"type":"integer"}},"required":["context_ms","model_ms","first_token_ms","total_ms","input_tokens","output_tokens","input_chars","output_chars","unknown_term_count"],"type":"object"};
+const schema160 = {"properties":{"id":{"$ref":"#/$defs/MessageId"},"label":{"type":"string"},"thread_id":{"type":["string","null"]}},"required":["id","label","thread_id"],"type":"object"};
 
 function validate145(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -20095,7 +20126,7 @@ if(data.thread_id !== undefined){
 let data2 = data.thread_id;
 const _errs6 = errors;
 if((typeof data2 !== "string") && (data2 !== null)){
-validate145.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema159.properties.thread_id.type},message:"must be string,null"}];
+validate145.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema160.properties.thread_id.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs6 === errors;
@@ -20117,7 +20148,7 @@ return errors === 0;
 }
 validate145.evaluated = {"props":{"id":true,"label":true,"thread_id":true},"dynamicProps":false,"dynamicItems":false};
 
-const schema165 = {"properties":{"count":{"format":"uint","minimum":0,"type":"integer"},"fetch_blocked":{"type":"boolean"},"from_id":{"anyOf":[{"$ref":"#/$defs/MessageId"},{"type":"null"}]},"noise_hidden":{"format":"uint","minimum":0,"type":"integer"},"read_count":{"format":"uint","minimum":0,"type":"integer"},"system_hidden":{"format":"uint","minimum":0,"type":"integer"},"through_id":{"anyOf":[{"$ref":"#/$defs/MessageId"},{"type":"null"}]},"truncated":{"type":"boolean"},"unread_count":{"format":"uint","minimum":0,"type":"integer"}},"required":["count","unread_count","read_count","from_id","through_id","truncated","noise_hidden"],"type":"object"};
+const schema166 = {"properties":{"count":{"format":"uint","minimum":0,"type":"integer"},"fetch_blocked":{"type":"boolean"},"from_id":{"anyOf":[{"$ref":"#/$defs/MessageId"},{"type":"null"}]},"noise_hidden":{"format":"uint","minimum":0,"type":"integer"},"read_count":{"format":"uint","minimum":0,"type":"integer"},"system_hidden":{"format":"uint","minimum":0,"type":"integer"},"through_id":{"anyOf":[{"$ref":"#/$defs/MessageId"},{"type":"null"}]},"truncated":{"type":"boolean"},"unread_count":{"format":"uint","minimum":0,"type":"integer"}},"required":["count","unread_count","read_count","from_id","through_id","truncated","noise_hidden"],"type":"object"};
 
 function validate147(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -20617,7 +20648,7 @@ if(data11.first_token_ms !== undefined){
 let data13 = data11.first_token_ms;
 const _errs29 = errors;
 if((!(((typeof data13 == "number") && (!(data13 % 1) && !isNaN(data13))) && (isFinite(data13)))) && (data13 !== null)){
-validate308.errors = [{instancePath:instancePath+"/stamp/first_token_ms",schemaPath:"#/$defs/CatchupStamp/properties/first_token_ms/type",keyword:"type",params:{type: schema163.properties.first_token_ms.type},message:"must be integer,null"}];
+validate308.errors = [{instancePath:instancePath+"/stamp/first_token_ms",schemaPath:"#/$defs/CatchupStamp/properties/first_token_ms/type",keyword:"type",params:{type: schema164.properties.first_token_ms.type},message:"must be integer,null"}];
 return false;
 }
 if(errors === _errs29){
@@ -20659,7 +20690,7 @@ if(data11.input_tokens !== undefined){
 let data15 = data11.input_tokens;
 const _errs33 = errors;
 if((!(((typeof data15 == "number") && (!(data15 % 1) && !isNaN(data15))) && (isFinite(data15)))) && (data15 !== null)){
-validate308.errors = [{instancePath:instancePath+"/stamp/input_tokens",schemaPath:"#/$defs/CatchupStamp/properties/input_tokens/type",keyword:"type",params:{type: schema163.properties.input_tokens.type},message:"must be integer,null"}];
+validate308.errors = [{instancePath:instancePath+"/stamp/input_tokens",schemaPath:"#/$defs/CatchupStamp/properties/input_tokens/type",keyword:"type",params:{type: schema164.properties.input_tokens.type},message:"must be integer,null"}];
 return false;
 }
 if(errors === _errs33){
@@ -20722,7 +20753,7 @@ if(data11.output_tokens !== undefined){
 let data18 = data11.output_tokens;
 const _errs39 = errors;
 if((!(((typeof data18 == "number") && (!(data18 % 1) && !isNaN(data18))) && (isFinite(data18)))) && (data18 !== null)){
-validate308.errors = [{instancePath:instancePath+"/stamp/output_tokens",schemaPath:"#/$defs/CatchupStamp/properties/output_tokens/type",keyword:"type",params:{type: schema163.properties.output_tokens.type},message:"must be integer,null"}];
+validate308.errors = [{instancePath:instancePath+"/stamp/output_tokens",schemaPath:"#/$defs/CatchupStamp/properties/output_tokens/type",keyword:"type",params:{type: schema164.properties.output_tokens.type},message:"must be integer,null"}];
 return false;
 }
 if(errors === _errs39){
@@ -20829,7 +20860,7 @@ if(data.thread_id !== undefined){
 let data23 = data.thread_id;
 const _errs49 = errors;
 if((typeof data23 !== "string") && (data23 !== null)){
-validate308.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema157.properties.thread_id.type},message:"must be string,null"}];
+validate308.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema158.properties.thread_id.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs49 === errors;
@@ -20948,8 +20979,8 @@ return errors === 0;
 validate308.evaluated = {"props":{"backend":true,"channel":true,"cited_ids":true,"footer_links":true,"fresh_ids":true,"markable_ids":true,"model":true,"stamp":true,"text":true,"text_html":true,"thread_id":true,"unknown_terms":true,"unread_ids":true,"view":true,"window":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.CatchupPreview = validate312;
-const schema168 = {"properties":{"channel":{"$ref":"#/$defs/ChannelInfo"},"fetch_pending":{"type":"boolean"},"thread_id":{"type":["string","null"]},"unread":{"items":{"$ref":"#/$defs/CatchupUnreadRef"},"type":"array"},"view":{"type":"string"},"window":{"$ref":"#/$defs/CatchupWindow"}},"required":["channel","thread_id","view","window","unread"],"type":"object"};
-const schema169 = {"properties":{"at_ms":{"format":"int64","type":["integer","null"]},"id":{"$ref":"#/$defs/MessageId"},"label":{"type":"string"}},"required":["id","at_ms","label"],"type":"object"};
+const schema169 = {"properties":{"channel":{"$ref":"#/$defs/ChannelInfo"},"fetch_pending":{"type":"boolean"},"thread_id":{"type":["string","null"]},"unread":{"items":{"$ref":"#/$defs/CatchupUnreadRef"},"type":"array"},"view":{"type":"string"},"window":{"$ref":"#/$defs/CatchupWindow"}},"required":["channel","thread_id","view","window","unread"],"type":"object"};
+const schema170 = {"properties":{"at_ms":{"format":"int64","type":["integer","null"]},"id":{"$ref":"#/$defs/MessageId"},"label":{"type":"string"}},"required":["id","at_ms","label"],"type":"object"};
 
 function validate152(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -20973,7 +21004,7 @@ if(data.at_ms !== undefined){
 let data0 = data.at_ms;
 const _errs1 = errors;
 if((!(((typeof data0 == "number") && (!(data0 % 1) && !isNaN(data0))) && (isFinite(data0)))) && (data0 !== null)){
-validate152.errors = [{instancePath:instancePath+"/at_ms",schemaPath:"#/properties/at_ms/type",keyword:"type",params:{type: schema169.properties.at_ms.type},message:"must be integer,null"}];
+validate152.errors = [{instancePath:instancePath+"/at_ms",schemaPath:"#/properties/at_ms/type",keyword:"type",params:{type: schema170.properties.at_ms.type},message:"must be integer,null"}];
 return false;
 }
 var valid0 = _errs1 === errors;
@@ -21066,7 +21097,7 @@ if(data.thread_id !== undefined){
 let data2 = data.thread_id;
 const _errs4 = errors;
 if((typeof data2 !== "string") && (data2 !== null)){
-validate312.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema168.properties.thread_id.type},message:"must be string,null"}];
+validate312.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema169.properties.thread_id.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs4 === errors;
@@ -21146,9 +21177,9 @@ return errors === 0;
 validate312.evaluated = {"props":{"channel":true,"fetch_pending":true,"thread_id":true,"unread":true,"view":true,"window":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.CatchupRecordResponse = validate316;
-const schema171 = {"properties":{"current_summary":{"anyOf":[{"$ref":"#/$defs/DiscussSummary"},{"type":"null"}]},"exists":{"type":"boolean"},"staleness":{"anyOf":[{"$ref":"#/$defs/CatchupStaleness"},{"type":"null"}]},"thread_id":{"type":["string","null"]},"timeline":{"items":{"$ref":"#/$defs/DiscussEntry"},"type":"array"}},"required":["exists","thread_id","current_summary","timeline","staleness"],"type":"object"};
-const schema178 = {"properties":{"marked_read":{"format":"uint","minimum":0,"type":"integer"},"new_unread":{"format":"uint","minimum":0,"type":"integer"}},"required":["new_unread","marked_read"],"type":"object"};
-const schema172 = {"properties":{"backend":{"type":"string"},"cited_addresses":{"items":{"type":"string"},"type":["array","null"]},"cited_ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"covered_ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"created_ms":{"format":"int64","type":"integer"},"footer_links":{"items":{"$ref":"#/$defs/CatchupFooterLink"},"type":"array"},"fresh_ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"markable_ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"model":{"type":"string"},"since_ms":{"format":"int64","type":["integer","null"]},"stamp":{"$ref":"#/$defs/CatchupStamp"},"text":{"type":"string"},"text_html":{"type":"string"},"unknown_terms":{"items":{"type":"string"},"type":"array"},"view":{"type":"string"},"window":{"$ref":"#/$defs/CatchupWindow"}},"required":["view","since_ms","window","covered_ids","cited_ids","markable_ids","footer_links","text","text_html","unknown_terms","backend","model","stamp","created_ms"],"type":"object"};
+const schema172 = {"properties":{"current_summary":{"anyOf":[{"$ref":"#/$defs/DiscussSummary"},{"type":"null"}]},"exists":{"type":"boolean"},"staleness":{"anyOf":[{"$ref":"#/$defs/CatchupStaleness"},{"type":"null"}]},"thread_id":{"type":["string","null"]},"timeline":{"items":{"$ref":"#/$defs/DiscussEntry"},"type":"array"}},"required":["exists","thread_id","current_summary","timeline","staleness"],"type":"object"};
+const schema179 = {"properties":{"marked_read":{"format":"uint","minimum":0,"type":"integer"},"new_unread":{"format":"uint","minimum":0,"type":"integer"}},"required":["new_unread","marked_read"],"type":"object"};
+const schema173 = {"properties":{"backend":{"type":"string"},"cited_addresses":{"items":{"type":"string"},"type":["array","null"]},"cited_ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"covered_ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"created_ms":{"format":"int64","type":"integer"},"footer_links":{"items":{"$ref":"#/$defs/CatchupFooterLink"},"type":"array"},"fresh_ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"markable_ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"model":{"type":"string"},"since_ms":{"format":"int64","type":["integer","null"]},"stamp":{"$ref":"#/$defs/CatchupStamp"},"text":{"type":"string"},"text_html":{"type":"string"},"unknown_terms":{"items":{"type":"string"},"type":"array"},"view":{"type":"string"},"window":{"$ref":"#/$defs/CatchupWindow"}},"required":["view","since_ms","window","covered_ids","cited_ids","markable_ids","footer_links","text","text_html","unknown_terms","backend","model","stamp","created_ms"],"type":"object"};
 
 function validate157(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -21184,7 +21215,7 @@ if(data.cited_addresses !== undefined){
 let data1 = data.cited_addresses;
 const _errs3 = errors;
 if((!(Array.isArray(data1))) && (data1 !== null)){
-validate157.errors = [{instancePath:instancePath+"/cited_addresses",schemaPath:"#/properties/cited_addresses/type",keyword:"type",params:{type: schema172.properties.cited_addresses.type},message:"must be array,null"}];
+validate157.errors = [{instancePath:instancePath+"/cited_addresses",schemaPath:"#/properties/cited_addresses/type",keyword:"type",params:{type: schema173.properties.cited_addresses.type},message:"must be array,null"}];
 return false;
 }
 if(errors === _errs3){
@@ -21389,7 +21420,7 @@ if(data.since_ms !== undefined){
 let data15 = data.since_ms;
 const _errs34 = errors;
 if((!(((typeof data15 == "number") && (!(data15 % 1) && !isNaN(data15))) && (isFinite(data15)))) && (data15 !== null)){
-validate157.errors = [{instancePath:instancePath+"/since_ms",schemaPath:"#/properties/since_ms/type",keyword:"type",params:{type: schema172.properties.since_ms.type},message:"must be integer,null"}];
+validate157.errors = [{instancePath:instancePath+"/since_ms",schemaPath:"#/properties/since_ms/type",keyword:"type",params:{type: schema173.properties.since_ms.type},message:"must be integer,null"}];
 return false;
 }
 var valid0 = _errs34 === errors;
@@ -21435,7 +21466,7 @@ if(data16.first_token_ms !== undefined){
 let data18 = data16.first_token_ms;
 const _errs41 = errors;
 if((!(((typeof data18 == "number") && (!(data18 % 1) && !isNaN(data18))) && (isFinite(data18)))) && (data18 !== null)){
-validate157.errors = [{instancePath:instancePath+"/stamp/first_token_ms",schemaPath:"#/$defs/CatchupStamp/properties/first_token_ms/type",keyword:"type",params:{type: schema163.properties.first_token_ms.type},message:"must be integer,null"}];
+validate157.errors = [{instancePath:instancePath+"/stamp/first_token_ms",schemaPath:"#/$defs/CatchupStamp/properties/first_token_ms/type",keyword:"type",params:{type: schema164.properties.first_token_ms.type},message:"must be integer,null"}];
 return false;
 }
 if(errors === _errs41){
@@ -21477,7 +21508,7 @@ if(data16.input_tokens !== undefined){
 let data20 = data16.input_tokens;
 const _errs45 = errors;
 if((!(((typeof data20 == "number") && (!(data20 % 1) && !isNaN(data20))) && (isFinite(data20)))) && (data20 !== null)){
-validate157.errors = [{instancePath:instancePath+"/stamp/input_tokens",schemaPath:"#/$defs/CatchupStamp/properties/input_tokens/type",keyword:"type",params:{type: schema163.properties.input_tokens.type},message:"must be integer,null"}];
+validate157.errors = [{instancePath:instancePath+"/stamp/input_tokens",schemaPath:"#/$defs/CatchupStamp/properties/input_tokens/type",keyword:"type",params:{type: schema164.properties.input_tokens.type},message:"must be integer,null"}];
 return false;
 }
 if(errors === _errs45){
@@ -21540,7 +21571,7 @@ if(data16.output_tokens !== undefined){
 let data23 = data16.output_tokens;
 const _errs51 = errors;
 if((!(((typeof data23 == "number") && (!(data23 % 1) && !isNaN(data23))) && (isFinite(data23)))) && (data23 !== null)){
-validate157.errors = [{instancePath:instancePath+"/stamp/output_tokens",schemaPath:"#/$defs/CatchupStamp/properties/output_tokens/type",keyword:"type",params:{type: schema163.properties.output_tokens.type},message:"must be integer,null"}];
+validate157.errors = [{instancePath:instancePath+"/stamp/output_tokens",schemaPath:"#/$defs/CatchupStamp/properties/output_tokens/type",keyword:"type",params:{type: schema164.properties.output_tokens.type},message:"must be integer,null"}];
 return false;
 }
 if(errors === _errs51){
@@ -21723,8 +21754,8 @@ return errors === 0;
 }
 validate157.evaluated = {"props":{"backend":true,"cited_addresses":true,"cited_ids":true,"covered_ids":true,"created_ms":true,"footer_links":true,"fresh_ids":true,"markable_ids":true,"model":true,"since_ms":true,"stamp":true,"text":true,"text_html":true,"unknown_terms":true,"view":true,"window":true},"dynamicProps":false,"dynamicItems":false};
 
-const schema179 = {"oneOf":[{"properties":{"kind":{"const":"summary","type":"string"},"summary":{"$ref":"#/$defs/DiscussSummary"}},"required":["kind","summary"],"type":"object"},{"properties":{"kind":{"const":"turn","type":"string"},"turn":{"$ref":"#/$defs/DiscussTurn"}},"required":["kind","turn"],"type":"object"}]};
-const schema180 = {"properties":{"at_ms":{"format":"int64","type":"integer"},"speaker":{"type":"string"},"text":{"type":"string"},"text_html":{"type":"string"}},"required":["speaker","text","text_html","at_ms"],"type":"object"};
+const schema180 = {"oneOf":[{"properties":{"kind":{"const":"summary","type":"string"},"summary":{"$ref":"#/$defs/DiscussSummary"}},"required":["kind","summary"],"type":"object"},{"properties":{"kind":{"const":"turn","type":"string"},"turn":{"$ref":"#/$defs/DiscussTurn"}},"required":["kind","turn"],"type":"object"}]};
+const schema181 = {"properties":{"at_ms":{"format":"int64","type":"integer"},"speaker":{"type":"string"},"text":{"type":"string"},"text_html":{"type":"string"}},"required":["speaker","text","text_html","at_ms"],"type":"object"};
 
 function validate161(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -22287,7 +22318,7 @@ if(data.thread_id !== undefined){
 let data5 = data.thread_id;
 const _errs19 = errors;
 if((typeof data5 !== "string") && (data5 !== null)){
-validate316.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema171.properties.thread_id.type},message:"must be string,null"}];
+validate316.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema172.properties.thread_id.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs19 === errors;
@@ -22342,7 +22373,7 @@ return errors === 0;
 validate316.evaluated = {"props":{"current_summary":true,"exists":true,"staleness":true,"thread_id":true,"timeline":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.CatchupFollowupRequest = validate319;
-const schema181 = {"properties":{"text":{"type":"string"},"thread_id":{"default":null,"type":["string","null"]}},"required":["thread_id","text"],"type":"object"};
+const schema182 = {"properties":{"text":{"type":"string"},"thread_id":{"default":null,"type":["string","null"]}},"required":["thread_id","text"],"type":"object"};
 
 function validate319(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -22378,7 +22409,7 @@ if(data.thread_id !== undefined){
 let data1 = data.thread_id;
 const _errs3 = errors;
 if((typeof data1 !== "string") && (data1 !== null)){
-validate319.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema181.properties.thread_id.type},message:"must be string,null"}];
+validate319.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema182.properties.thread_id.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs3 === errors;
@@ -22400,7 +22431,7 @@ return errors === 0;
 validate319.evaluated = {"props":{"text":true,"thread_id":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.CatchupFollowupResponse = validate320;
-const schema182 = {"properties":{"agent":{"$ref":"#/$defs/DiscussTurn"},"stamp":{"$ref":"#/$defs/CatchupStamp"},"you":{"$ref":"#/$defs/DiscussTurn"}},"required":["you","agent","stamp"],"type":"object"};
+const schema183 = {"properties":{"agent":{"$ref":"#/$defs/DiscussTurn"},"stamp":{"$ref":"#/$defs/CatchupStamp"},"you":{"$ref":"#/$defs/DiscussTurn"}},"required":["you","agent","stamp"],"type":"object"};
 
 function validate320(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -22533,7 +22564,7 @@ if(data5.first_token_ms !== undefined){
 let data7 = data5.first_token_ms;
 const _errs17 = errors;
 if((!(((typeof data7 == "number") && (!(data7 % 1) && !isNaN(data7))) && (isFinite(data7)))) && (data7 !== null)){
-validate320.errors = [{instancePath:instancePath+"/stamp/first_token_ms",schemaPath:"#/$defs/CatchupStamp/properties/first_token_ms/type",keyword:"type",params:{type: schema163.properties.first_token_ms.type},message:"must be integer,null"}];
+validate320.errors = [{instancePath:instancePath+"/stamp/first_token_ms",schemaPath:"#/$defs/CatchupStamp/properties/first_token_ms/type",keyword:"type",params:{type: schema164.properties.first_token_ms.type},message:"must be integer,null"}];
 return false;
 }
 if(errors === _errs17){
@@ -22575,7 +22606,7 @@ if(data5.input_tokens !== undefined){
 let data9 = data5.input_tokens;
 const _errs21 = errors;
 if((!(((typeof data9 == "number") && (!(data9 % 1) && !isNaN(data9))) && (isFinite(data9)))) && (data9 !== null)){
-validate320.errors = [{instancePath:instancePath+"/stamp/input_tokens",schemaPath:"#/$defs/CatchupStamp/properties/input_tokens/type",keyword:"type",params:{type: schema163.properties.input_tokens.type},message:"must be integer,null"}];
+validate320.errors = [{instancePath:instancePath+"/stamp/input_tokens",schemaPath:"#/$defs/CatchupStamp/properties/input_tokens/type",keyword:"type",params:{type: schema164.properties.input_tokens.type},message:"must be integer,null"}];
 return false;
 }
 if(errors === _errs21){
@@ -22638,7 +22669,7 @@ if(data5.output_tokens !== undefined){
 let data12 = data5.output_tokens;
 const _errs27 = errors;
 if((!(((typeof data12 == "number") && (!(data12 % 1) && !isNaN(data12))) && (isFinite(data12)))) && (data12 !== null)){
-validate320.errors = [{instancePath:instancePath+"/stamp/output_tokens",schemaPath:"#/$defs/CatchupStamp/properties/output_tokens/type",keyword:"type",params:{type: schema163.properties.output_tokens.type},message:"must be integer,null"}];
+validate320.errors = [{instancePath:instancePath+"/stamp/output_tokens",schemaPath:"#/$defs/CatchupStamp/properties/output_tokens/type",keyword:"type",params:{type: schema164.properties.output_tokens.type},message:"must be integer,null"}];
 return false;
 }
 if(errors === _errs27){
@@ -22807,7 +22838,7 @@ return errors === 0;
 validate320.evaluated = {"props":{"agent":true,"stamp":true,"you":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.CatchupUpdateRequest = validate321;
-const schema186 = {"properties":{"thread_id":{"default":null,"type":["string","null"]},"view":{"default":null,"type":["string","null"]}},"required":["thread_id","view"],"type":"object"};
+const schema187 = {"properties":{"thread_id":{"default":null,"type":["string","null"]},"view":{"default":null,"type":["string","null"]}},"required":["thread_id","view"],"type":"object"};
 
 function validate321(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -22831,7 +22862,7 @@ if(data.thread_id !== undefined){
 let data0 = data.thread_id;
 const _errs1 = errors;
 if((typeof data0 !== "string") && (data0 !== null)){
-validate321.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema186.properties.thread_id.type},message:"must be string,null"}];
+validate321.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema187.properties.thread_id.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs1 === errors;
@@ -22844,7 +22875,7 @@ if(data.view !== undefined){
 let data1 = data.view;
 const _errs3 = errors;
 if((typeof data1 !== "string") && (data1 !== null)){
-validate321.errors = [{instancePath:instancePath+"/view",schemaPath:"#/properties/view/type",keyword:"type",params:{type: schema186.properties.view.type},message:"must be string,null"}];
+validate321.errors = [{instancePath:instancePath+"/view",schemaPath:"#/properties/view/type",keyword:"type",params:{type: schema187.properties.view.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs3 === errors;
@@ -22866,8 +22897,8 @@ return errors === 0;
 validate321.evaluated = {"props":{"thread_id":true,"view":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.TranscriptsResponse = validate322;
-const schema187 = {"properties":{"transcripts":{"items":{"$ref":"#/$defs/TranscriptThreadInfo"},"type":"array"},"untrusted_content_notice":{"type":"string"}},"required":["transcripts","untrusted_content_notice"],"type":"object"};
-const schema188 = {"properties":{"agent":{"type":"string"},"channel":{"$ref":"#/$defs/ChannelInfo"},"day":{"type":"string"},"source":{"type":"string"},"team":{"type":["string","null"]},"thread_id":{"type":"string"}},"required":["channel","thread_id","agent","day","source"],"type":"object"};
+const schema188 = {"properties":{"transcripts":{"items":{"$ref":"#/$defs/TranscriptThreadInfo"},"type":"array"},"untrusted_content_notice":{"type":"string"}},"required":["transcripts","untrusted_content_notice"],"type":"object"};
+const schema189 = {"properties":{"agent":{"type":"string"},"channel":{"$ref":"#/$defs/ChannelInfo"},"day":{"type":"string"},"source":{"type":"string"},"team":{"type":["string","null"]},"thread_id":{"type":"string"}},"required":["channel","thread_id","agent","day","source"],"type":"object"};
 
 function validate168(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -22939,7 +22970,7 @@ if(data.team !== undefined){
 let data4 = data.team;
 const _errs8 = errors;
 if((typeof data4 !== "string") && (data4 !== null)){
-validate168.errors = [{instancePath:instancePath+"/team",schemaPath:"#/properties/team/type",keyword:"type",params:{type: schema188.properties.team.type},message:"must be string,null"}];
+validate168.errors = [{instancePath:instancePath+"/team",schemaPath:"#/properties/team/type",keyword:"type",params:{type: schema189.properties.team.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs8 === errors;
@@ -23050,9 +23081,9 @@ return errors === 0;
 validate322.evaluated = {"props":{"transcripts":true,"untrusted_content_notice":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.LabelsResponse = validate324;
-const schema189 = {"properties":{"groups":{"items":{"$ref":"#/$defs/LabelGroup"},"type":"array"},"groups_revision":{"format":"int64","type":"integer"},"labels":{"items":{"$ref":"#/$defs/LabelCount"},"type":"array"},"labels_notice":{"type":"string"},"plain":{"items":{"$ref":"#/$defs/LabelCount"},"type":"array"}},"required":["labels","groups","groups_revision","labels_notice"],"type":"object"};
-const schema190 = {"properties":{"created_ms":{"format":"int64","type":"integer"},"display":{"type":"string"},"id":{"format":"int64","type":"integer"},"spellings":{"items":{"type":"string"},"type":"array"},"updated_ms":{"format":"int64","type":"integer"}},"required":["id","display","spellings","created_ms","updated_ms"],"type":"object"};
-const schema191 = {"properties":{"count":{"format":"uint","minimum":0,"type":"integer"},"group_id":{"format":"int64","type":["integer","null"]},"name":{"type":"string"}},"required":["name","count"],"type":"object"};
+const schema190 = {"properties":{"groups":{"items":{"$ref":"#/$defs/LabelGroup"},"type":"array"},"groups_revision":{"format":"int64","type":"integer"},"labels":{"items":{"$ref":"#/$defs/LabelCount"},"type":"array"},"labels_notice":{"type":"string"},"plain":{"items":{"$ref":"#/$defs/LabelCount"},"type":"array"}},"required":["labels","groups","groups_revision","labels_notice"],"type":"object"};
+const schema191 = {"properties":{"created_ms":{"format":"int64","type":"integer"},"display":{"type":"string"},"id":{"format":"int64","type":"integer"},"spellings":{"items":{"type":"string"},"type":"array"},"updated_ms":{"format":"int64","type":"integer"}},"required":["id","display","spellings","created_ms","updated_ms"],"type":"object"};
+const schema192 = {"properties":{"count":{"format":"uint","minimum":0,"type":"integer"},"group_id":{"format":"int64","type":["integer","null"]},"name":{"type":"string"}},"required":["name","count"],"type":"object"};
 
 function validate324(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -23256,7 +23287,7 @@ if(data10.group_id !== undefined){
 let data12 = data10.group_id;
 const _errs27 = errors;
 if((!(((typeof data12 == "number") && (!(data12 % 1) && !isNaN(data12))) && (isFinite(data12)))) && (data12 !== null)){
-validate324.errors = [{instancePath:instancePath+"/labels/" + i2+"/group_id",schemaPath:"#/$defs/LabelCount/properties/group_id/type",keyword:"type",params:{type: schema191.properties.group_id.type},message:"must be integer,null"}];
+validate324.errors = [{instancePath:instancePath+"/labels/" + i2+"/group_id",schemaPath:"#/$defs/LabelCount/properties/group_id/type",keyword:"type",params:{type: schema192.properties.group_id.type},message:"must be integer,null"}];
 return false;
 }
 var valid7 = _errs27 === errors;
@@ -23358,7 +23389,7 @@ if(data16.group_id !== undefined){
 let data18 = data16.group_id;
 const _errs40 = errors;
 if((!(((typeof data18 == "number") && (!(data18 % 1) && !isNaN(data18))) && (isFinite(data18)))) && (data18 !== null)){
-validate324.errors = [{instancePath:instancePath+"/plain/" + i3+"/group_id",schemaPath:"#/$defs/LabelCount/properties/group_id/type",keyword:"type",params:{type: schema191.properties.group_id.type},message:"must be integer,null"}];
+validate324.errors = [{instancePath:instancePath+"/plain/" + i3+"/group_id",schemaPath:"#/$defs/LabelCount/properties/group_id/type",keyword:"type",params:{type: schema192.properties.group_id.type},message:"must be integer,null"}];
 return false;
 }
 var valid10 = _errs40 === errors;
@@ -23420,7 +23451,7 @@ return errors === 0;
 validate324.evaluated = {"props":{"groups":true,"groups_revision":true,"labels":true,"labels_notice":true,"plain":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.LabelGroupsResponse = validate325;
-const schema193 = {"properties":{"groups":{"items":{"$ref":"#/$defs/LabelGroup"},"type":"array"},"labels_notice":{"type":"string"},"revision":{"format":"int64","type":"integer"}},"required":["groups","revision","labels_notice"],"type":"object"};
+const schema194 = {"properties":{"groups":{"items":{"$ref":"#/$defs/LabelGroup"},"type":"array"},"labels_notice":{"type":"string"},"revision":{"format":"int64","type":"integer"}},"required":["groups","revision","labels_notice"],"type":"object"};
 
 function validate325(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -23606,7 +23637,7 @@ return errors === 0;
 validate325.evaluated = {"props":{"groups":true,"labels_notice":true,"revision":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.LabelGroupRequest = validate326;
-const schema195 = {"properties":{"display":{"type":"string"},"spellings":{"items":{"type":"string"},"type":"array"}},"required":["display","spellings"],"type":"object"};
+const schema196 = {"properties":{"display":{"type":"string"},"spellings":{"items":{"type":"string"},"type":"array"}},"required":["display","spellings"],"type":"object"};
 
 function validate326(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -23681,10 +23712,10 @@ return errors === 0;
 validate326.evaluated = {"props":{"display":true,"spellings":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.ComposerDrafts = validate327;
-const schema196 = {"properties":{"drafts":{"items":{"$ref":"#/$defs/ComposerDraft"},"type":"array"}},"required":["drafts"],"type":"object"};
-const schema197 = {"properties":{"channel_id":{"type":"string"},"device_id":{"type":"string"},"device_label":{"type":"string"},"mentions":{"items":{"$ref":"#/$defs/DraftMention"},"type":"array"},"scope":{"$ref":"#/$defs/DraftScope"},"text":{"type":"string"},"thread_id":{"type":"string"},"updated_ms":{"format":"int64","type":"integer"},"version":{"format":"int64","type":"integer"}},"required":["channel_id","thread_id","scope","text","device_id","device_label","updated_ms","version"],"type":"object"};
-const schema198 = {"properties":{"id":{"type":"string"},"name":{"type":"string"}},"required":["id","name"],"type":"object"};
-const schema199 = {"oneOf":[{"const":"main","type":"string"},{"const":"discuss","type":"string"}]};
+const schema197 = {"properties":{"drafts":{"items":{"$ref":"#/$defs/ComposerDraft"},"type":"array"}},"required":["drafts"],"type":"object"};
+const schema198 = {"properties":{"channel_id":{"type":"string"},"device_id":{"type":"string"},"device_label":{"type":"string"},"mentions":{"items":{"$ref":"#/$defs/DraftMention"},"type":"array"},"scope":{"$ref":"#/$defs/DraftScope"},"text":{"type":"string"},"thread_id":{"type":"string"},"updated_ms":{"format":"int64","type":"integer"},"version":{"format":"int64","type":"integer"}},"required":["channel_id","thread_id","scope","text","device_id","device_label","updated_ms","version"],"type":"object"};
+const schema199 = {"properties":{"id":{"type":"string"},"name":{"type":"string"}},"required":["id","name"],"type":"object"};
+const schema200 = {"oneOf":[{"const":"main","type":"string"},{"const":"discuss","type":"string"}]};
 
 function validate177(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -24026,7 +24057,7 @@ return errors === 0;
 validate327.evaluated = {"props":{"drafts":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.PutComposerDraftRequest = validate329;
-const schema200 = {"properties":{"base_version":{"default":null,"format":"int64","type":["integer","null"]},"device_id":{"type":"string"},"device_label":{"type":"string"},"mentions":{"default":[],"items":{"$ref":"#/$defs/DraftMention"},"type":"array"},"scope":{"$ref":"#/$defs/DraftScope"},"text":{"type":"string"},"thread_id":{"default":null,"type":["string","null"]}},"required":["thread_id","scope","text","mentions","device_id","device_label","base_version"],"type":"object"};
+const schema201 = {"properties":{"base_version":{"default":null,"format":"int64","type":["integer","null"]},"device_id":{"type":"string"},"device_label":{"type":"string"},"mentions":{"default":[],"items":{"$ref":"#/$defs/DraftMention"},"type":"array"},"scope":{"$ref":"#/$defs/DraftScope"},"text":{"type":"string"},"thread_id":{"default":null,"type":["string","null"]}},"required":["thread_id","scope","text","mentions","device_id","device_label","base_version"],"type":"object"};
 
 function validate329(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -24050,7 +24081,7 @@ if(data.base_version !== undefined){
 let data0 = data.base_version;
 const _errs1 = errors;
 if((!(((typeof data0 == "number") && (!(data0 % 1) && !isNaN(data0))) && (isFinite(data0)))) && (data0 !== null)){
-validate329.errors = [{instancePath:instancePath+"/base_version",schemaPath:"#/properties/base_version/type",keyword:"type",params:{type: schema200.properties.base_version.type},message:"must be integer,null"}];
+validate329.errors = [{instancePath:instancePath+"/base_version",schemaPath:"#/properties/base_version/type",keyword:"type",params:{type: schema201.properties.base_version.type},message:"must be integer,null"}];
 return false;
 }
 var valid0 = _errs1 === errors;
@@ -24259,7 +24290,7 @@ if(data.thread_id !== undefined){
 let data9 = data.thread_id;
 const _errs25 = errors;
 if((typeof data9 !== "string") && (data9 !== null)){
-validate329.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema200.properties.thread_id.type},message:"must be string,null"}];
+validate329.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema201.properties.thread_id.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs25 === errors;
@@ -24286,7 +24317,7 @@ return errors === 0;
 validate329.evaluated = {"props":{"base_version":true,"device_id":true,"device_label":true,"mentions":true,"scope":true,"text":true,"thread_id":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.PutComposerDraftResponse = validate330;
-const schema203 = {"properties":{"draft":{"anyOf":[{"$ref":"#/$defs/ComposerDraft"},{"type":"null"}]},"replaced":{"anyOf":[{"$ref":"#/$defs/ComposerDraft"},{"type":"null"}]}},"required":["draft","replaced"],"type":"object"};
+const schema204 = {"properties":{"draft":{"anyOf":[{"$ref":"#/$defs/ComposerDraft"},{"type":"null"}]},"replaced":{"anyOf":[{"$ref":"#/$defs/ComposerDraft"},{"type":"null"}]}},"required":["draft","replaced"],"type":"object"};
 
 function validate330(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -24451,7 +24482,7 @@ return errors === 0;
 validate330.evaluated = {"props":{"draft":true,"replaced":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.DeleteComposerDraftRequest = validate333;
-const schema204 = {"properties":{"scope":{"$ref":"#/$defs/DraftScope"},"thread_id":{"default":null,"type":["string","null"]}},"required":["thread_id","scope"],"type":"object"};
+const schema205 = {"properties":{"scope":{"$ref":"#/$defs/DraftScope"},"thread_id":{"default":null,"type":["string","null"]}},"required":["thread_id","scope"],"type":"object"};
 
 function validate333(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -24568,7 +24599,7 @@ if(data.thread_id !== undefined){
 let data1 = data.thread_id;
 const _errs8 = errors;
 if((typeof data1 !== "string") && (data1 !== null)){
-validate333.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema204.properties.thread_id.type},message:"must be string,null"}];
+validate333.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema205.properties.thread_id.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs8 === errors;
@@ -24590,7 +24621,7 @@ return errors === 0;
 validate333.evaluated = {"props":{"scope":true,"thread_id":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.LiveOlderEvent = validate334;
-const schema206 = {"properties":{"before":{"type":"string"},"channel_id":{"$ref":"#/$defs/ChannelId"},"ok":{"type":"boolean"},"thread_id":{"type":["string","null"]},"view":{"$ref":"#/$defs/TimelineView"}},"required":["channel_id","view","before","ok"],"type":"object"};
+const schema207 = {"properties":{"before":{"type":"string"},"channel_id":{"$ref":"#/$defs/ChannelId"},"ok":{"type":"boolean"},"thread_id":{"type":["string","null"]},"view":{"$ref":"#/$defs/TimelineView"}},"required":["channel_id","view","before","ok"],"type":"object"};
 
 function validate334(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -24650,7 +24681,7 @@ if(data.thread_id !== undefined){
 let data3 = data.thread_id;
 const _errs8 = errors;
 if((typeof data3 !== "string") && (data3 !== null)){
-validate334.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema206.properties.thread_id.type},message:"must be string,null"}];
+validate334.errors = [{instancePath:instancePath+"/thread_id",schemaPath:"#/properties/thread_id/type",keyword:"type",params:{type: schema207.properties.thread_id.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs8 === errors;
@@ -24832,7 +24863,7 @@ return errors === 0;
 validate334.evaluated = {"props":{"before":true,"channel_id":true,"ok":true,"thread_id":true,"view":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.LiveLabelsEvent = validate335;
-const schema209 = {"properties":{"channel_id":{"$ref":"#/$defs/ChannelId"},"derived":{"type":"boolean"},"labels":{"items":{"type":"string"},"type":"array"},"manual_labels":{"items":{"type":"string"},"type":"array"},"message_id":{"$ref":"#/$defs/MessageId"},"plain_labels":{"items":{"type":"string"},"type":"array"},"revision":{"format":"int64","type":"integer"}},"required":["channel_id","message_id","labels","plain_labels","manual_labels","derived","revision"],"type":"object"};
+const schema210 = {"properties":{"channel_id":{"$ref":"#/$defs/ChannelId"},"derived":{"type":"boolean"},"labels":{"items":{"type":"string"},"type":"array"},"manual_labels":{"items":{"type":"string"},"type":"array"},"message_id":{"$ref":"#/$defs/MessageId"},"plain_labels":{"items":{"type":"string"},"type":"array"},"revision":{"format":"int64","type":"integer"}},"required":["channel_id","message_id","labels","plain_labels","manual_labels","derived","revision"],"type":"object"};
 
 function validate335(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -25009,7 +25040,7 @@ return errors === 0;
 validate335.evaluated = {"props":{"channel_id":true,"derived":true,"labels":true,"manual_labels":true,"message_id":true,"plain_labels":true,"revision":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.MessageLabelRequest = validate336;
-const schema212 = {"properties":{"name":{"type":"string"}},"required":["name"],"type":"object"};
+const schema213 = {"properties":{"name":{"type":"string"}},"required":["name"],"type":"object"};
 
 function validate336(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -25048,7 +25079,7 @@ return errors === 0;
 validate336.evaluated = {"props":{"name":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.MessageLabelChangeResponse = validate337;
-const schema213 = {"properties":{"changed":{"type":"boolean"},"event":{"$ref":"#/$defs/LiveLabelsEvent"},"labels_notice":{"type":"string"},"name":{"type":"string"},"text_derived":{"type":"boolean"}},"required":["event","name","changed","labels_notice"],"type":"object"};
+const schema214 = {"properties":{"changed":{"type":"boolean"},"event":{"$ref":"#/$defs/LiveLabelsEvent"},"labels_notice":{"type":"string"},"name":{"type":"string"},"text_derived":{"type":"boolean"}},"required":["event","name","changed","labels_notice"],"type":"object"};
 
 function validate190(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -25319,7 +25350,7 @@ return errors === 0;
 validate337.evaluated = {"props":{"changed":true,"event":true,"labels_notice":true,"name":true,"text_derived":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.MessageLabelsResponse = validate339;
-const schema214 = {"properties":{"channel_id":{"$ref":"#/$defs/ChannelId"},"messages":{"items":{"$ref":"#/$defs/LiveLabelsEvent"},"type":"array"},"revision":{"format":"int64","type":"integer"}},"required":["channel_id","messages","revision"],"type":"object"};
+const schema215 = {"properties":{"channel_id":{"$ref":"#/$defs/ChannelId"},"messages":{"items":{"$ref":"#/$defs/LiveLabelsEvent"},"type":"array"},"revision":{"format":"int64","type":"integer"}},"required":["channel_id","messages","revision"],"type":"object"};
 
 function validate339(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -25408,9 +25439,9 @@ return errors === 0;
 validate339.evaluated = {"props":{"channel_id":true,"messages":true,"revision":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.ThreadLayoutResponse = validate341;
-const schema216 = {"properties":{"channel_id":{"$ref":"#/$defs/ChannelId"},"entries":{"items":{"$ref":"#/$defs/ThreadLayoutEntry"},"type":"array"},"more_before":{"type":"boolean"},"thread_id":{"type":"string"},"total":{"format":"uint64","minimum":0,"type":["integer","null"]},"total_exact":{"type":"boolean"}},"required":["channel_id","thread_id","total","total_exact","entries","more_before"],"type":"object"};
-const schema218 = {"properties":{"author_id":{"$ref":"#/$defs/UserId"},"created_ms":{"format":"int64","type":"integer"},"estimated":{"type":"boolean"},"flags":{"$ref":"#/$defs/ThreadLayoutFlags"},"id":{"$ref":"#/$defs/MessageId"},"length_utf16":{"format":"uint64","minimum":0,"type":"integer"},"lines":{"format":"uint64","minimum":0,"type":"integer"}},"required":["id","created_ms","author_id","length_utf16","lines","flags","estimated"],"type":"object"};
-const schema220 = {"properties":{"attachments":{"type":"boolean"},"long":{"type":"boolean"}},"required":["attachments","long"],"type":"object"};
+const schema217 = {"properties":{"channel_id":{"$ref":"#/$defs/ChannelId"},"entries":{"items":{"$ref":"#/$defs/ThreadLayoutEntry"},"type":"array"},"more_before":{"type":"boolean"},"thread_id":{"type":"string"},"total":{"format":"uint64","minimum":0,"type":["integer","null"]},"total_exact":{"type":"boolean"}},"required":["channel_id","thread_id","total","total_exact","entries","more_before"],"type":"object"};
+const schema219 = {"properties":{"author_id":{"$ref":"#/$defs/UserId"},"created_ms":{"format":"int64","type":"integer"},"estimated":{"type":"boolean"},"flags":{"$ref":"#/$defs/ThreadLayoutFlags"},"id":{"$ref":"#/$defs/MessageId"},"length_utf16":{"format":"uint64","minimum":0,"type":"integer"},"lines":{"format":"uint64","minimum":0,"type":"integer"}},"required":["id","created_ms","author_id","length_utf16","lines","flags","estimated"],"type":"object"};
+const schema221 = {"properties":{"attachments":{"type":"boolean"},"long":{"type":"boolean"}},"required":["attachments","long"],"type":"object"};
 
 function validate199(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -25676,7 +25707,7 @@ if(data.total !== undefined){
 let data5 = data.total;
 const _errs11 = errors;
 if((!(((typeof data5 == "number") && (!(data5 % 1) && !isNaN(data5))) && (isFinite(data5)))) && (data5 !== null)){
-validate341.errors = [{instancePath:instancePath+"/total",schemaPath:"#/properties/total/type",keyword:"type",params:{type: schema216.properties.total.type},message:"must be integer,null"}];
+validate341.errors = [{instancePath:instancePath+"/total",schemaPath:"#/properties/total/type",keyword:"type",params:{type: schema217.properties.total.type},message:"must be integer,null"}];
 return false;
 }
 if(errors === _errs11){
@@ -25722,8 +25753,8 @@ return errors === 0;
 validate341.evaluated = {"props":{"channel_id":true,"entries":true,"more_before":true,"thread_id":true,"total":true,"total_exact":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.ChannelLayoutResponse = validate343;
-const schema222 = {"properties":{"as_of":{"anyOf":[{"$ref":"#/$defs/ChannelLayoutAsOf"},{"type":"null"}]},"authors":{"items":{"$ref":"#/$defs/UserId"},"type":"array"},"channel_id":{"$ref":"#/$defs/ChannelId"},"entries":{"$ref":"#/$defs/ChannelLayoutEntries"},"more_before":{"type":"boolean"},"newer":{"format":"uint64","minimum":0,"type":"integer"},"reaches_start":{"type":"boolean"},"total":{"format":"uint64","minimum":0,"type":["integer","null"]},"total_exact":{"type":"boolean"},"view":{"$ref":"#/$defs/TimelineView"}},"required":["channel_id","view","total","total_exact","newer","more_before","reaches_start","as_of","authors","entries"],"type":"object"};
-const schema223 = {"properties":{"newest_id":{"$ref":"#/$defs/MessageId"},"observed_ms":{"format":"int64","type":"integer"}},"required":["newest_id","observed_ms"],"type":"object"};
+const schema223 = {"properties":{"as_of":{"anyOf":[{"$ref":"#/$defs/ChannelLayoutAsOf"},{"type":"null"}]},"authors":{"items":{"$ref":"#/$defs/UserId"},"type":"array"},"channel_id":{"$ref":"#/$defs/ChannelId"},"entries":{"$ref":"#/$defs/ChannelLayoutEntries"},"more_before":{"type":"boolean"},"newer":{"format":"uint64","minimum":0,"type":"integer"},"reaches_start":{"type":"boolean"},"total":{"format":"uint64","minimum":0,"type":["integer","null"]},"total_exact":{"type":"boolean"},"view":{"$ref":"#/$defs/TimelineView"}},"required":["channel_id","view","total","total_exact","newer","more_before","reaches_start","as_of","authors","entries"],"type":"object"};
+const schema224 = {"properties":{"newest_id":{"$ref":"#/$defs/MessageId"},"observed_ms":{"format":"int64","type":"integer"}},"required":["newest_id","observed_ms"],"type":"object"};
 
 function validate203(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -25780,7 +25811,7 @@ return errors === 0;
 }
 validate203.evaluated = {"props":{"newest_id":true,"observed_ms":true},"dynamicProps":false,"dynamicItems":false};
 
-const schema227 = {"properties":{"author":{"items":{"format":"uint32","minimum":0,"type":"integer"},"type":"array"},"created_ms":{"items":{"format":"int64","type":"integer"},"type":"array"},"flags":{"items":{"format":"uint16","maximum":1023,"minimum":0,"type":"integer"},"type":"array"},"ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"length_utf16":{"items":{"format":"uint64","minimum":0,"type":"integer"},"type":"array"},"lines":{"items":{"format":"uint64","minimum":0,"type":"integer"},"type":"array"}},"required":["ids","created_ms","length_utf16","lines","author","flags"],"type":"object"};
+const schema228 = {"properties":{"author":{"items":{"format":"uint32","minimum":0,"type":"integer"},"type":"array"},"created_ms":{"items":{"format":"int64","type":"integer"},"type":"array"},"flags":{"items":{"format":"uint16","maximum":1023,"minimum":0,"type":"integer"},"type":"array"},"ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"length_utf16":{"items":{"format":"uint64","minimum":0,"type":"integer"},"type":"array"},"lines":{"items":{"format":"uint64","minimum":0,"type":"integer"},"type":"array"}},"required":["ids","created_ms","length_utf16","lines","author","flags"],"type":"object"};
 
 function validate205(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -26220,7 +26251,7 @@ if(data.total !== undefined){
 let data8 = data.total;
 const _errs21 = errors;
 if((!(((typeof data8 == "number") && (!(data8 % 1) && !isNaN(data8))) && (isFinite(data8)))) && (data8 !== null)){
-validate343.errors = [{instancePath:instancePath+"/total",schemaPath:"#/properties/total/type",keyword:"type",params:{type: schema222.properties.total.type},message:"must be integer,null"}];
+validate343.errors = [{instancePath:instancePath+"/total",schemaPath:"#/properties/total/type",keyword:"type",params:{type: schema223.properties.total.type},message:"must be integer,null"}];
 return false;
 }
 if(errors === _errs21){
@@ -26427,7 +26458,7 @@ return errors === 0;
 validate343.evaluated = {"props":{"as_of":true,"authors":true,"channel_id":true,"entries":true,"more_before":true,"newer":true,"reaches_start":true,"total":true,"total_exact":true,"view":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.LiveSummariesHealthEvent = validate346;
-const schema230 = {"properties":{"headline":{"type":["string","null"]},"overall":{"type":"string"}},"required":["overall"],"type":"object"};
+const schema231 = {"properties":{"headline":{"type":["string","null"]},"overall":{"type":"string"}},"required":["overall"],"type":"object"};
 
 function validate346(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -26451,7 +26482,7 @@ if(data.headline !== undefined){
 let data0 = data.headline;
 const _errs1 = errors;
 if((typeof data0 !== "string") && (data0 !== null)){
-validate346.errors = [{instancePath:instancePath+"/headline",schemaPath:"#/properties/headline/type",keyword:"type",params:{type: schema230.properties.headline.type},message:"must be string,null"}];
+validate346.errors = [{instancePath:instancePath+"/headline",schemaPath:"#/properties/headline/type",keyword:"type",params:{type: schema231.properties.headline.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs1 === errors;
@@ -26485,7 +26516,7 @@ return errors === 0;
 validate346.evaluated = {"props":{"headline":true,"overall":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.PinnedThreadsResponse = validate347;
-const schema231 = {"properties":{"channel":{"$ref":"#/$defs/ChannelInfo"},"has_more":{"type":"boolean"},"next_before":{"type":["string","null"]},"notice":{"type":["string","null"]},"revision":{"format":"int64","type":"integer"},"threads":{"items":{"$ref":"#/$defs/ThreadSummary"},"type":"array"},"total":{"format":"uint64","minimum":0,"type":"integer"}},"required":["channel","threads","has_more","next_before","total","revision"],"type":"object"};
+const schema232 = {"properties":{"channel":{"$ref":"#/$defs/ChannelInfo"},"has_more":{"type":"boolean"},"next_before":{"type":["string","null"]},"notice":{"type":["string","null"]},"revision":{"format":"int64","type":"integer"},"threads":{"items":{"$ref":"#/$defs/ThreadSummary"},"type":"array"},"total":{"format":"uint64","minimum":0,"type":"integer"}},"required":["channel","threads","has_more","next_before","total","revision"],"type":"object"};
 
 function validate347(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -26533,7 +26564,7 @@ if(data.next_before !== undefined){
 let data2 = data.next_before;
 const _errs4 = errors;
 if((typeof data2 !== "string") && (data2 !== null)){
-validate347.errors = [{instancePath:instancePath+"/next_before",schemaPath:"#/properties/next_before/type",keyword:"type",params:{type: schema231.properties.next_before.type},message:"must be string,null"}];
+validate347.errors = [{instancePath:instancePath+"/next_before",schemaPath:"#/properties/next_before/type",keyword:"type",params:{type: schema232.properties.next_before.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs4 === errors;
@@ -26546,7 +26577,7 @@ if(data.notice !== undefined){
 let data3 = data.notice;
 const _errs6 = errors;
 if((typeof data3 !== "string") && (data3 !== null)){
-validate347.errors = [{instancePath:instancePath+"/notice",schemaPath:"#/properties/notice/type",keyword:"type",params:{type: schema231.properties.notice.type},message:"must be string,null"}];
+validate347.errors = [{instancePath:instancePath+"/notice",schemaPath:"#/properties/notice/type",keyword:"type",params:{type: schema232.properties.notice.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs6 === errors;
@@ -26637,7 +26668,7 @@ return errors === 0;
 validate347.evaluated = {"props":{"channel":true,"has_more":true,"next_before":true,"notice":true,"revision":true,"threads":true,"total":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.ShortRefResponse = validate350;
-const schema232 = {"properties":{"channel":{"$ref":"#/$defs/ChannelInfo"},"kind":{"type":"string"},"message":{"type":["string","null"]},"service":{"type":"string"},"thread":{"type":["string","null"]}},"required":["channel","service","kind","message","thread"],"type":"object"};
+const schema233 = {"properties":{"channel":{"$ref":"#/$defs/ChannelInfo"},"kind":{"type":"string"},"message":{"type":["string","null"]},"service":{"type":"string"},"thread":{"type":["string","null"]}},"required":["channel","service","kind","message","thread"],"type":"object"};
 
 function validate350(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -26685,7 +26716,7 @@ if(data.message !== undefined){
 let data2 = data.message;
 const _errs4 = errors;
 if((typeof data2 !== "string") && (data2 !== null)){
-validate350.errors = [{instancePath:instancePath+"/message",schemaPath:"#/properties/message/type",keyword:"type",params:{type: schema232.properties.message.type},message:"must be string,null"}];
+validate350.errors = [{instancePath:instancePath+"/message",schemaPath:"#/properties/message/type",keyword:"type",params:{type: schema233.properties.message.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs4 === errors;
@@ -26710,7 +26741,7 @@ if(data.thread !== undefined){
 let data4 = data.thread;
 const _errs8 = errors;
 if((typeof data4 !== "string") && (data4 !== null)){
-validate350.errors = [{instancePath:instancePath+"/thread",schemaPath:"#/properties/thread/type",keyword:"type",params:{type: schema232.properties.thread.type},message:"must be string,null"}];
+validate350.errors = [{instancePath:instancePath+"/thread",schemaPath:"#/properties/thread/type",keyword:"type",params:{type: schema233.properties.thread.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs8 === errors;
@@ -26735,7 +26766,7 @@ return errors === 0;
 validate350.evaluated = {"props":{"channel":true,"kind":true,"message":true,"service":true,"thread":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.LiveThreadsEvent = validate352;
-const schema233 = {"properties":{"channel_id":{"$ref":"#/$defs/ChannelId"},"has_more":{"type":"boolean"},"next_before":{"type":["string","null"]},"observed_ms":{"format":"int64","type":"integer"},"threads":{"items":{"$ref":"#/$defs/ThreadSummary"},"type":"array"}},"required":["channel_id","threads","has_more","observed_ms"],"type":"object"};
+const schema234 = {"properties":{"channel_id":{"$ref":"#/$defs/ChannelId"},"has_more":{"type":"boolean"},"next_before":{"type":["string","null"]},"observed_ms":{"format":"int64","type":"integer"},"threads":{"items":{"$ref":"#/$defs/ThreadSummary"},"type":"array"}},"required":["channel_id","threads","has_more","observed_ms"],"type":"object"};
 
 function validate352(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -26783,7 +26814,7 @@ if(data.next_before !== undefined){
 let data2 = data.next_before;
 const _errs6 = errors;
 if((typeof data2 !== "string") && (data2 !== null)){
-validate352.errors = [{instancePath:instancePath+"/next_before",schemaPath:"#/properties/next_before/type",keyword:"type",params:{type: schema233.properties.next_before.type},message:"must be string,null"}];
+validate352.errors = [{instancePath:instancePath+"/next_before",schemaPath:"#/properties/next_before/type",keyword:"type",params:{type: schema234.properties.next_before.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs6 === errors;
@@ -26851,8 +26882,8 @@ return errors === 0;
 validate352.evaluated = {"props":{"channel_id":true,"has_more":true,"next_before":true,"observed_ms":true,"threads":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.MentionPeopleResponse = validate354;
-const schema235 = {"properties":{"available":{"type":"boolean"},"people":{"items":{"$ref":"#/$defs/MentionPerson"},"type":"array"}},"required":["available","people"],"type":"object"};
-const schema236 = {"properties":{"bot":{"type":"boolean"},"id":{"type":"string"},"last_active_ms":{"format":"int64","type":"integer"},"name":{"type":"string"}},"required":["id","name","bot","last_active_ms"],"type":"object"};
+const schema236 = {"properties":{"available":{"type":"boolean"},"people":{"items":{"$ref":"#/$defs/MentionPerson"},"type":"array"}},"required":["available","people"],"type":"object"};
+const schema237 = {"properties":{"bot":{"type":"boolean"},"id":{"type":"string"},"last_active_ms":{"format":"int64","type":"integer"},"name":{"type":"string"}},"required":["id","name","bot","last_active_ms"],"type":"object"};
 
 function validate354(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -26991,8 +27022,8 @@ return errors === 0;
 validate354.evaluated = {"props":{"available":true,"people":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.LiveDocumentEvent = validate355;
-const schema237 = {"properties":{"fetch_error":{"anyOf":[{"$ref":"#/$defs/DocumentFetchError"},{"type":"null"}]},"fetched_ms":{"format":"int64","type":["integer","null"]},"key":{"type":"string"},"stored":{"type":"boolean"},"version":{"type":["string","null"]}},"required":["key","stored"],"type":"object"};
-const schema238 = {"properties":{"at_ms":{"format":"int64","type":"integer"},"detail":{"type":"string"}},"required":["detail","at_ms"],"type":"object"};
+const schema238 = {"properties":{"fetch_error":{"anyOf":[{"$ref":"#/$defs/DocumentFetchError"},{"type":"null"}]},"fetched_ms":{"format":"int64","type":["integer","null"]},"key":{"type":"string"},"stored":{"type":"boolean"},"version":{"type":["string","null"]}},"required":["key","stored"],"type":"object"};
+const schema239 = {"properties":{"at_ms":{"format":"int64","type":"integer"},"detail":{"type":"string"}},"required":["detail","at_ms"],"type":"object"};
 
 function validate355(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -27136,7 +27167,7 @@ if(data.fetched_ms !== undefined){
 let data3 = data.fetched_ms;
 const _errs12 = errors;
 if((!(((typeof data3 == "number") && (!(data3 % 1) && !isNaN(data3))) && (isFinite(data3)))) && (data3 !== null)){
-validate355.errors = [{instancePath:instancePath+"/fetched_ms",schemaPath:"#/properties/fetched_ms/type",keyword:"type",params:{type: schema237.properties.fetched_ms.type},message:"must be integer,null"}];
+validate355.errors = [{instancePath:instancePath+"/fetched_ms",schemaPath:"#/properties/fetched_ms/type",keyword:"type",params:{type: schema238.properties.fetched_ms.type},message:"must be integer,null"}];
 return false;
 }
 var valid0 = _errs12 === errors;
@@ -27173,7 +27204,7 @@ if(data.version !== undefined){
 let data6 = data.version;
 const _errs18 = errors;
 if((typeof data6 !== "string") && (data6 !== null)){
-validate355.errors = [{instancePath:instancePath+"/version",schemaPath:"#/properties/version/type",keyword:"type",params:{type: schema237.properties.version.type},message:"must be string,null"}];
+validate355.errors = [{instancePath:instancePath+"/version",schemaPath:"#/properties/version/type",keyword:"type",params:{type: schema238.properties.version.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs18 === errors;
@@ -27255,7 +27286,7 @@ return errors === 0;
 validate356.evaluated = {"props":{"at_ms":true,"detail":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.RenderedBodiesRequest = validate357;
-const schema240 = {"properties":{"message_ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"}},"required":["message_ids"],"type":"object"};
+const schema241 = {"properties":{"message_ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"}},"required":["message_ids"],"type":"object"};
 
 function validate357(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -27313,8 +27344,8 @@ return errors === 0;
 validate357.evaluated = {"props":{"message_ids":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.RenderedBodiesResponse = validate358;
-const schema242 = {"properties":{"bodies":{"items":{"$ref":"#/$defs/RenderedBody"},"type":"array"},"channel_id":{"$ref":"#/$defs/ChannelId"},"render_stamp":{"type":"string"}},"required":["channel_id","render_stamp","bodies"],"type":"object"};
-const schema243 = {"properties":{"content":{"type":"string"},"content_html":{"type":"string"},"heading":{"anyOf":[{"$ref":"#/$defs/Heading"},{"type":"null"}]},"message_id":{"$ref":"#/$defs/MessageId"}},"required":["message_id","content","content_html","heading"],"type":"object"};
+const schema243 = {"properties":{"bodies":{"items":{"$ref":"#/$defs/RenderedBody"},"type":"array"},"channel_id":{"$ref":"#/$defs/ChannelId"},"render_stamp":{"type":"string"}},"required":["channel_id","render_stamp","bodies"],"type":"object"};
+const schema244 = {"properties":{"content":{"type":"string"},"content_html":{"type":"string"},"heading":{"anyOf":[{"$ref":"#/$defs/Heading"},{"type":"null"}]},"message_id":{"$ref":"#/$defs/MessageId"}},"required":["message_id","content","content_html","heading"],"type":"object"};
 
 function validate225(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;

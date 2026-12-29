@@ -23,6 +23,15 @@
    Its values stand on those two now. A browser without `@property` inherits it
    from them as before, which only gives the old restyle back. */
 @property --bucket-head { syntax: "*"; inherits: false; }
+/* `#3506`: the rest of the search chrome's stack, on the same terms — the
+   two-row bar's extra height, the long count's line, the Links menu and
+   the hung discs (09-to-do-view.css). They stand on the few elements whose
+   own rules place that chrome, so a search answer restyles those and no
+   row under them. */
+@property --search-bar-extra { syntax: "*"; inherits: false; }
+@property --search-count-line { syntax: "*"; inherits: false; }
+@property --search-kinds-room { syntax: "*"; inherits: false; }
+@property --search-disc-room { syntax: "*"; inherits: false; }
 
 /* `#245 done-feedback`. Where the floating chips stand: half a rem above the foot of the list, or just
    above the channel's message box wherever it reaches down into the strip they float in, so the box and

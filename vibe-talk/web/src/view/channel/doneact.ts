@@ -86,6 +86,8 @@ export interface DoneActDependencies {
   renderReadModeControl(): void;
   renderReplyLinks(): void;
   renderScrollTools(): void;
+  /** `#3506`: Unread only on the search bar, which a Done changes. Optional for doubles. */
+  unreadOnly?(): boolean;
   /** `#1976`: coalesce the scroll-tools passes one act asks for into its last. Optional for doubles. */
   holdingScrollTools?(act: () => void): void;
   renderSideColumn(): void;
@@ -635,6 +637,10 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
     } else {
       deps.renderChannelRows();
       deps.saveChannelScope();
+      // `#3506`: this path never runs the tools pass, because a Done here
+      // only ever changed a row's colour. Under Unread only it changes
+      // whether the row stands at all, so the filter decides again.
+      if (deps.unreadOnly?.()) deps.renderScrollTools();
     }
   }
 

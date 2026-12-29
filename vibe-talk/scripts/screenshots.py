@@ -3023,6 +3023,81 @@ def _act_search_close(driver: Driver) -> None:
     driver.settle(300)
 
 
+def _act_search_unread_only(driver: Driver) -> None:
+    """`#3506 mobile-search-unread-only`: Unread only on, nothing typed.
+
+    The seeded channel holds messages already dealt with beside ones still
+    waiting, so one press on the dot-and-lines square leaves the waiting rows
+    with the count saying how many of what's loaded stand — and the bar at its
+    fullest, which is the layout this state exists to photograph.
+
+    The reader reads the listing from its top, and this still doesn't
+    prove what a press at the foot lands on. Opened at the foot, where the
+    channel lands, the press kept the reader's place at a foot this seeded
+    channel's shorter listing no longer reaches, so the iPhone SE still
+    showed the bar and the composer with no result row at all; scrolling
+    to the top afterwards photographs the listing, not that press. The
+    browser walk (tests/search_unread_only_browser.py) does press at the
+    foot, at every size it walks, and asks for a waiting row in the frame
+    before it goes to the top — there the week is long enough that one
+    stands. A short listing held past its own foot is the filter hold's
+    behaviour for every filter, and this scene names it rather than
+    papering over it. The expectations below ask for a waiting row in the
+    photographed frame, because a count saying four stand is no evidence
+    anybody can see one.
+    """
+    _act_open_channel(driver)
+    driver.js("document.getElementById('scroll-area').scrollTop = 0")
+    driver.settle(200)
+    # The seeded channel is all waiting, so the reader deals with its first
+    # two messages first, through their rows' own Done buttons and the real
+    # dismiss route; `after` puts both back for the next profile.
+    driver.js(
+        "(() => { const rows = [...document.querySelectorAll('#discord-log > li[data-id]')]"
+        ".filter((li) => li.querySelector('.done-button')).slice(0, 2); "
+        "window.__unreadShot = rows.map((li) => li.dataset.id); "
+        "rows.forEach((li) => li.querySelector('.done-button').click()); return true; })()"
+    )
+    driver.page.wait_for_function(
+        "() => (window.__unreadShot || []).every((id) => { "
+        "const li = document.querySelector(`#discord-log > li[data-id=\"${id}\"]`); "
+        "return li && li.getAttribute('data-archived') === 'true'; })",
+        timeout=10_000,
+    )
+    driver.click("search-toggle")
+    driver.page.wait_for_function("() => window.__visible('search-unread-only')", timeout=5_000)
+    driver.click("search-unread-only")
+    driver.page.wait_for_function(
+        "() => document.getElementById('search-unread-only')"
+        ".getAttribute('aria-pressed') === 'true' "
+        "&& (window.__text('search-count') || '').length > 0",
+        timeout=5_000,
+    )
+    driver.js("document.getElementById('scroll-area').scrollTop = 0")
+    driver.settle(300)
+
+
+def _after_search_unread_only(driver: Driver) -> None:
+    """`#3506`: put the scene's two Done messages back, so the next profile
+    finds the seeded channel as this one did."""
+    driver.js(
+        "(() => { const close = document.getElementById('search-close'); "
+        "if (close && close.getClientRects().length) close.click(); return true; })()"
+    )
+    driver.page.wait_for_function("() => !window.__visible('search-field')", timeout=5_000)
+    driver.js(
+        "(() => { (window.__unreadShot || []).forEach((id) => { "
+        "const li = document.querySelector(`#discord-log > li[data-id=\"${id}\"]`); "
+        "const b = li && li.querySelector('.done-button'); if (b) b.click(); }); return true; })()"
+    )
+    driver.page.wait_for_function(
+        "() => (window.__unreadShot || []).every((id) => { "
+        "const li = document.querySelector(`#discord-log > li[data-id=\"${id}\"]`); "
+        "return !li || li.getAttribute('data-archived') !== 'true'; })",
+        timeout=10_000,
+    )
+
+
 def _server_anchor(href: str, label: str) -> str:
     """A link as the server renders one into `content_html`: label, address in the title."""
     return (f'<a href="{href}" title="{href}" target="_blank" rel="noopener noreferrer nofollow">'
@@ -14410,6 +14485,73 @@ SCENES: tuple[Scene, ...] = (
                 "nothing on the settings screen is wider than it",
                 "(() => { const s = document.getElementById('screen-settings'); "
                 "return s.scrollWidth <= s.clientWidth + 1; })()",
+            ),
+            ("no error banner is up", "!window.__visible('error-wrap')"),
+        ),
+    ),
+    Scene(
+        name="179-search-unread-only",
+        what="Unread only on with nothing typed: the waiting rows, the count, and the bar at its fullest (#3506)",
+        act=_act_search_unread_only,
+        after=_after_search_unread_only,
+        expect=(
+            (
+                # Exact: "on" is inside "Unread only" itself, so a looser
+                # check passed with the state never said at all.
+                "the toggle is on and says so in its name and its tooltip",
+                "document.getElementById('search-unread-only').getAttribute('aria-pressed') === 'true' "
+                "&& document.getElementById('search-unread-only').getAttribute('aria-label') "
+                "=== 'Unread only: on. Press to show everything' "
+                "&& document.getElementById('search-unread-only').getAttribute('title') "
+                "=== \"Unread only: showing only what you haven't dealt with. "
+                "Press to show everything.\"",
+            ),
+            (
+                "it's a thumb's target, on the screen, with nothing over it",
+                "(() => { const b = document.getElementById('search-unread-only'); "
+                "const r = b.getBoundingClientRect(); "
+                "const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); "
+                "return r.width >= 43.5 && r.height >= 43.5 && r.left >= 0 "
+                "&& r.right <= window.innerWidth + 1 && hit && b.contains(hit); })()",
+            ),
+            (
+                "no row the reader has dealt with stands in the list",
+                "![...document.querySelectorAll('#discord-log > li[data-id]')]"
+                ".some((li) => li.getClientRects().length && li.getAttribute('data-archived') === 'true' "
+                "&& !li.hasAttribute('data-unread-replies'))",
+            ),
+            (
+                "the count says how many of what's loaded stand, with nothing typed",
+                "/^\\d+ of \\d+ loaded$/.test((window.__text('search-count') || '').trim()) "
+                "&& document.getElementById('search-field').value === ''",
+            ),
+            (
+                "a waiting row stands in the frame, below the bar and inside the list",
+                "(() => { const area = document.getElementById('scroll-area').getBoundingClientRect(); "
+                "const bar = document.getElementById('search-float').getBoundingClientRect(); "
+                "const discs = ['author-filter', 'search-unread-only']"
+                ".map((id) => document.getElementById(id).getBoundingClientRect()); "
+                "const foot = Math.max(bar.bottom, ...discs.map((r) => r.bottom)); "
+                "return [...document.querySelectorAll('#discord-log > li[data-id]')]"
+                ".filter((li) => li.getClientRects().length)"
+                ".some((li) => { const r = li.getBoundingClientRect(); "
+                "return r.top >= foot - 1 && Math.min(r.bottom, area.bottom) - Math.max(r.top, area.top) >= 60; }); })()",
+            ),
+            (
+                "every control of the bar stands inside its column",
+                "(() => { const c = document.getElementById('channel-freshness-anchor')"
+                ".getBoundingClientRect(); "
+                "return ['search-dates', 'search-unread-only', 'search-entire-threads', 'author-filter', "
+                "'links-filter', 'labels-button', 'search-toggle', 'goto-message-open', 'search-close', "
+                "'search-field'].every((id) => { const n = document.getElementById(id); "
+                "if (!n.getClientRects().length) return true; const r = n.getBoundingClientRect(); "
+                "return r.left >= c.left - 1 && r.right <= c.right + 1; }); })()",
+            ),
+            (
+                "the X stands on the toggles' row, never wrapped onto a row of its own",
+                "(() => { const x = document.getElementById('search-close').getBoundingClientRect(); "
+                "const g = document.getElementById('goto-message-open').getBoundingClientRect(); "
+                "return Math.abs(x.top - g.top) <= 8; })()",
             ),
             ("no error banner is up", "!window.__visible('error-wrap')"),
         ),

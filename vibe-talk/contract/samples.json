@@ -2188,6 +2188,9 @@
             "provider": "discord",
             "writable": true
           },
+          "dismissed": [
+            "1000"
+          ],
           "examined": 20000,
           "expanding": true,
           "held_from_ms": 1755000000000,
@@ -2283,6 +2286,7 @@
             "provider": "discord",
             "writable": true
           },
+          "dismissed": [],
           "examined": 412,
           "expanding": false,
           "held_from_ms": 1700000000000,

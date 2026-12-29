@@ -6118,6 +6118,21 @@ const TRANSCRIPT_PAGE_LIMIT = sourceConstant("TRANSCRIPT_PAGE_LIMIT");
 // boundary between a judgement and a different behaviour wearing the same name.
 
 const TUNING_BANDS = {
+  // `#3506 mobile-search-unread-only`. The search column's widths where the bar changes
+  // shape, measured with the count standing: a one-line bar overflowed under about 568px
+  // and left a 47px field at 600px, so the rows have to start well above that and still
+  // give a 768px tablet its line back; Whose hangs where the sixth square would wrap the
+  // X (measured 401-408px); Unread only hangs beside it only where the row's targets
+  // alone are wider than the bar, never on an ordinary phone that holds them. The last
+  // two came from a dragged split and docked Discuss: the count has to leave the visual
+  // bar by column wherever it would wrap the X, the permitted 300px column included,
+  // while an ordinary 360px phone keeps its count; Whole threads hangs as a third disc
+  // only below that split, where docked Discuss can leave Main 260px.
+  SEARCH_ROWS_UNDER_PX: [680, 760, "column width under which the open search bar takes two rows"],
+  SEARCH_HUNG_AT_PX: [400, 430, "column width at or under which Whose hangs under the search bar"],
+  SEARCH_TIGHT_AT_PX: [360, 400, "column width at or under which Unread only hangs beside Whose"],
+  SEARCH_CRAMPED_AT_PX: [300, 359, "column width at or under which the count leaves the visual search bar"],
+  SEARCH_NARROWEST_AT_PX: [260, 299, "column width at or under which Whole threads hangs as a third disc"],
   // `#3397 frontier-top-row`. Siblings standing beside each section on the
   // read's path: at least the predecessor and successor the owner asked
   // for, never so many that the slice becomes the flat list it replaced

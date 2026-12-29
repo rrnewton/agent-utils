@@ -658,14 +658,22 @@ import json
 import os
 import sys
 
-manifests = glob.glob(sys.argv[1] + "/vibe-talk-*/out/web/assets.json")
+# Cargo has written both layouts, `vibe-talk-<hash>/` and `vibe-talk/<hash>/`;
+# asking for one of them answered "unknown" on a build that was right there.
+manifests = (glob.glob(sys.argv[1] + "/vibe-talk-*/out/web/assets.json")
+             + glob.glob(sys.argv[1] + "/vibe-talk/*/out/web/assets.json"))
 newest = max(manifests, key=os.path.getmtime) if manifests else ""
 print(json.load(open(newest))["page_build"] if newest else "unknown")
 PY
 )"
+    # A commit alone is a claim the folder can't support while the tree is
+    # dirty: the shots then show work that commit doesn't hold.
+    SHOTS_DIRTY=no
+    git -C "$VIBE_TALK_DIR" diff --quiet HEAD 2>/dev/null || SHOTS_DIRTY=yes
     {
         printf 'commit %s\n' "$SHOTS_HEAD"
         printf 'commit-date %s\n' "$SHOTS_HEAD_DATE"
+        printf 'dirty %s\n' "$SHOTS_DIRTY"
         printf 'page-build %s\n' "$SHOTS_PAGE_BUILD"
     } > "$SHOTS_OUT/BUILD.txt"
 

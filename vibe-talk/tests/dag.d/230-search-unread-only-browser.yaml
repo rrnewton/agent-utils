@@ -1,0 +1,16 @@
+steps:
+  - group: check
+    job: search-unread-only-browser
+    desc: Unread only in the open search bar in every column the bar gets — untyped boundaries in both themes, then typed lantern and beacon searches through a 260px column, phones, 481 to 720px, the thread list, a dragged 300px split, Links, 150% type, scrolled holds, the call view and a label with Whole threads — measuring the whole chrome stack and the gap under it, with real presses keeping only the waiting rows and cards (#3506)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && VIBE_TALK_WEB_ROOT=$PWD/target/web python3 tests/search_unread_only_browser.py
+    jobs_flag: ""
+    deps: [setup.contract-tools, build.page]
+    timeout: 360
+    cpu_timeout: 60
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 90
+      classification: latency-bound
+      preferred_inner_jobs: 4
+      rss_baseline_bytes: 1073741824

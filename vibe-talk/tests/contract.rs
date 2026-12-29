@@ -1976,6 +1976,7 @@ fn samples() -> Value {
                         partial: 1,
                         resume_below_ms: Some(1_758_801_600_000),
                         stale_serve: true,
+                        dismissed: Some(vec![MessageId("1000".into())]),
                         ..SearchScope::empty(channel())
                     },
                     SearchScope {
@@ -2000,6 +2001,7 @@ fn samples() -> Value {
                     whole: true,
                     capped: 1,
                     withheld: 1,
+                    dismissed: Some(Vec::new()),
                     ..SearchScope::empty(channel())
                 }],
                 resume_below_ms: None,

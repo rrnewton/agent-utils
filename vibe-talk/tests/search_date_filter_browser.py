@@ -419,9 +419,9 @@ def inside(box: object, width: object, height: object) -> bool:
 def walk_through(walk: Walk, keyboard: bool) -> None:
     page, api = walk.page, walk.api
     # The hint steps aside on a phone while its on-screen keyboard is up (the calendar stays), and up
-    # to 400px wide, where the hung Whose disc stands where its caption would hang (`#2490`, #2496).
+    # to 410px wide, where the hung Whose disc stands where its caption would hang (`#2490`, #2496).
     viewport = page.viewport_size
-    narrow = viewport is not None and viewport["width"] <= 400
+    narrow = viewport is not None and viewport["width"] <= 410
     hint_up = not (walk.touch and keyboard) and not narrow
     if keyboard:
         page.evaluate(f"() => window.__iosKeyboard(window.innerHeight - {KEYBOARD_PX})")
@@ -510,8 +510,8 @@ def walk_through(walk: Walk, keyboard: bool) -> None:
         place = page.evaluate(HINT_IN_SHEET_JS)
         walk.check(in_sheet(place), f"the hint is not a line of the bar's sheet: {place}")
     else:
-        # A phone with the keyboard up, or up to 400px wide: the hint steps aside.
-        walk.check(hint is None, f"the hint stands where it steps aside (keyboard up, or up to 400px wide): {hint}")
+        # A phone with the keyboard up, or up to 410px wide: the hint steps aside.
+        walk.check(hint is None, f"the hint stands where it steps aside (keyboard up, or up to 410px wide): {hint}")
     # `#2490`: the focus gone from the empty field, the hint goes; back on it, the hint is back, and a
     # tap on the hint still opens the Dates panel (the press keeps the field's focus).
     page.evaluate("() => document.getElementById('search-field').blur()")
@@ -536,8 +536,8 @@ def walk_through(walk: Walk, keyboard: bool) -> None:
         walk.settled()
         walk.check(walk.boxes()["hint"] is not None, "the panel put away, the focused empty field has no hint")
     # Every toggle on the bar stays a whole target: a tap at its centre lands on it, never on the hint
-    # (up to 400px the author filter hangs under the bar, where the hint would otherwise stand).
-    covered = page.evaluate("""() => ['search-dates', 'search-entire-threads', 'author-filter', 'links-filter',
+    # (up to 410px the author filter hangs under the bar, where the hint would otherwise stand).
+    covered = page.evaluate("""() => ['search-dates', 'search-unread-only', 'search-entire-threads', 'author-filter', 'links-filter',
         'labels-button', 'search-toggle', 'search-close'].filter((id) => {
           const e = document.getElementById(id);
           if (!e || e.hidden || !e.getClientRects().length) return false;

@@ -1794,7 +1794,10 @@ test("the Links menu pops open with its checkboxes, and PRs, Commits, Actions, I
   // so that no row, scrolled, is drawn under them: `#620 link-url-chip`, where the owner saw a line's
   // letters between the pills when the list only made room at its head.
   const below = cssBlock("#screen-main[data-searching][data-link-kinds] #scroll-area");
-  assert.match(below, /--hang-foot: calc\(var\(--float-line\) \+ var\(--search-bar\) \/ 2 \+ var\(--kinds-gap\) \+ var\(--toggle-hit\)\)/,
+  // `#3506`: the stack the sheet prices once — the bar as tall as it is,
+  // the menu as it stands, the hung discs — rather than the one row of
+  // pills this menu replaced, which left the list under its checkboxes.
+  assert.match(below, /--hang-foot: calc\(var\(--float-line\) \+ var\(--search-bar\) \/ 2 \+ var\(--search-bar-extra\) \+ var\(--search-kinds-room\) \+ var\(--search-disc-room\)\)/,
     "the list's top is not the kinds' foot");
   assert.match(below, /margin-top: var\(--hang-foot\)/, "the list does not start below the kinds, so rows scroll under them");
   assert.match(below, /padding-top: 0\.35rem/, "the room at the list's head is not given back, so every row moves");
@@ -1818,6 +1821,8 @@ test("the Links menu pops open with its checkboxes, and PRs, Commits, Actions, I
   assert.equal(page.el("links-include-text").disabled, true);
   await urlsOnly(page);
   assert.equal(page.el("link-kind-chips").hidden, false, "URLs only did not bring the kinds up");
+  assert.equal(page.el("screen-main").getAttribute("data-link-kinds"), "chips",
+    "the room under the bar doesn't know the chips stand");
   assert.equal(page.el("links-include-text").disabled, false);
   assert.deepStrictEqual(kindsPressed(page), ALL_ON, "with nothing kept, a kind starts off");
   // Off with Links (the menu standing open).

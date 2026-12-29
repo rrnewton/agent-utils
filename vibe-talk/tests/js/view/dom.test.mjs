@@ -3274,6 +3274,11 @@ test("`#2277 vibe-talk-key-scroll-freezes-11-26`: every var() of a geometry prop
   // `#1976 vibe-talk-client-perf`: the search head's room likewise, set by the sheet
   // itself on the scroller and the thread column, its only readers.
   readers.set("--bucket-head", new Set(["scroll-area", "side-column"]));
+  // `#3506`: the rest of the search chrome's stack, on the same terms.
+  for (const name of ["--search-bar-extra", "--search-count-line", "--search-kinds-room", "--search-disc-room"]) {
+    readers.set(name, new Set(["scroll-area", "side-column", "search-bucket-row", "author-filter",
+      "search-unread-only", "search-entire-threads", "side-heading"]));
+  }
   // Registered, not inherited: written on its readers alone, a change restyles those few elements.
   for (const name of readers.keys()) {
     assert.match(css, new RegExp(`@property ${name} \\{[^}]*inherits:\\s*false`), `${name} is not registered as not inherited`);

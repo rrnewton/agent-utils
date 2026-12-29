@@ -894,6 +894,25 @@ li[data-labels-below] > .meta > .label-chips {
   height: 22px;
 }
 
+/* `#3506`: Go to message is a bar control, so its size is in px as the
+   bar's squares are (00-frame.css), not the icon button's 2.4rem. In rem
+   it was the one square that grew with the reader's type — 57.6px at
+   150%, taller than the row it stands on — and larger type wrapped the
+   X at 412px for no reason a reader could see. It keeps the size it had
+   at the default type rather than taking the toggles' 44px: those six
+   pixels are the difference between the toggles' row fitting at 412px
+   and Whose hanging there, with the date caption stepping aside and a
+   Discuss half-pane's list losing another 46px of height. */
+#goto-message-open {
+  width: 38px;
+  height: 38px;
+}
+
+#goto-message-open .icon {
+  width: 21px;
+  height: 21px;
+}
+
 /* The 48px target, drawn as nothing. A pseudo-element is part of its button for hit-testing, so a
    tap anywhere in this square presses the glass while the disc stays its own size. Its box is
    measured from the button's padding box, hence the border's 1px on every side.
@@ -922,6 +941,7 @@ li[data-labels-below] > .meta > .label-chips {
 #author-filter,
 #links-filter,
 #search-entire-threads,
+#search-unread-only,
 #search-dates {
   position: relative;
   width: var(--toggle-hit);
@@ -939,9 +959,11 @@ li[data-labels-below] > .meta > .label-chips {
   flex: 0 0 auto;
   width: auto;
   align-items: center;
-  gap: 0.3rem;
+  /* `#3506`: px, as the bar's squares are, so larger type doesn't take
+     the field's room for this button's air. */
+  gap: 5px;
   height: var(--toggle-hit);
-  padding: 0 0.45rem;
+  padding: 0 7px;
   border-radius: 0;
   color: var(--muted);
 }
@@ -951,7 +973,10 @@ li[data-labels-below] > .meta > .label-chips {
    over it and a desk read an empty pill with Pinned in force. */
 #labels-button .labels-filter-word {
   position: relative;
-  font-size: 0.85rem;
+  /* `#3506`: capped in px beside the count's type. The word still grows
+     a little with the reader's type, but the one line's field is what
+     larger type used to spend it on: 106px at 720px and 150%. */
+  font-size: min(0.85rem, 14.5px);
   font-weight: 600;
   white-space: nowrap;
 }
@@ -961,20 +986,22 @@ li[data-labels-below] > .meta > .label-chips {
   height: 14px;
 }
 
-/* On a phone the bar's line is spoken for: the button is the pin square the
+/* In a narrow column the bar's line is spoken for: the button is the pin square the
    Pinned toggle was (the active label still names itself to a screen reader,
-   in the panel, and in the field for a hashtag), and the field keeps its room. */
-@media (max-width: 480px) {
-  #labels-button {
-    width: var(--toggle-hit);
-    justify-content: center;
-    padding: 0;
-  }
+   in the panel, and in the field for a hashtag), and the field keeps its room.
+   `#3506`: narrow is measured from the column the bar stands in
+   (`data-search-rows`, rowlinks.ts), never guessed from the window — a tablet,
+   a narrowed desk window, two columns and a narrow reading column all give
+   the bar the same room a phone does, at very different window widths. */
+#screen-main[data-search-rows] #labels-button {
+  width: var(--toggle-hit);
+  justify-content: center;
+  padding: 0;
+}
 
-  #labels-button .labels-filter-word,
-  #labels-button .labels-filter-chevron {
-    display: none;
-  }
+#screen-main[data-search-rows] #labels-button .labels-filter-word,
+#screen-main[data-search-rows] #labels-button .labels-filter-chevron {
+  display: none;
 }
 
 /* A filter in force says so on the button: Pinned in gold as ever, a hashtag
@@ -1009,9 +1036,19 @@ li[data-labels-below] > .meta > .label-chips {
   margin-left: calc(-1 * var(--bar-gap));
 }
 
+/* `#3506 mobile-search-unread-only`: Unread only abuts the calendar
+   and Whole threads as the bar's other squares abut each other. The discs
+   drawn inside them are what the eye separates, and the gaps would have
+   pushed the X onto a third row at a short phone's width. */
+#search-dates:not([hidden]) + #search-unread-only,
+#search-unread-only:not([hidden]) + #search-entire-threads {
+  margin-left: calc(-1 * var(--bar-gap));
+}
+
 #author-filter::before,
 #links-filter::before,
 #search-entire-threads::before,
+#search-unread-only::before,
 #search-dates::before {
   content: "";
   position: absolute;
@@ -1023,6 +1060,7 @@ li[data-labels-below] > .meta > .label-chips {
 #author-filter .icon,
 #links-filter .icon,
 #labels-button .icon,
+#search-unread-only .icon,
 #search-dates .icon {
   position: relative;
   width: 21px;
@@ -1066,7 +1104,10 @@ li[data-labels-below] > .meta > .label-chips {
   position: absolute;
   top: calc(100% + 0.4rem);
   right: 0;
-  width: min(22rem, calc(100vw - 1rem));
+  /* `#3506`: the bar is the bound, not the window — in two columns or a
+     narrow reading column the window is far wider than the column this
+     hangs in, and a panel sized by it spilled over the thread list. */
+  width: min(22rem, 100%);
   max-height: min(50vh, var(--visible-height, 50vh));
   overscroll-behavior: contain;
   overflow-y: auto;
@@ -1256,7 +1297,7 @@ li[data-labels-below] > .meta > .label-chips {
 
 /* All its rows show at once on a desk and an ordinary phone; it scrolls only past that. */
 #search-dates-panel {
-  width: min(29rem, calc(100vw - 1rem));
+  width: min(29rem, 100%);
   max-height: min(40rem, 85vh, var(--visible-height, 85vh));
 }
 
@@ -1597,7 +1638,8 @@ li[data-labels-below] > .meta > .label-chips {
    landed on in the owner's words (Both, My messages, Their messages). It wears the page's chip
    dress (`.chip`), floats under the button so nothing shifts, and fades once web/voice.js adds
    `.author-chip-out`; under reduced motion it simply goes, with no fade. */
-#author-filter .author-chip {
+#author-filter .author-chip,
+#search-unread-only .author-chip {
   position: absolute;
   top: calc(100% + 0.35rem);
   left: 50%;
@@ -1608,18 +1650,29 @@ li[data-labels-below] > .meta > .label-chips {
   z-index: var(--z-menu);
 }
 
-#author-filter .author-chip[hidden] {
+#author-filter .author-chip[hidden],
+#search-unread-only .author-chip[hidden] {
   display: none;
 }
 
-#author-filter .author-chip.author-chip-out {
+#author-filter .author-chip.author-chip-out,
+#search-unread-only .author-chip.author-chip-out {
   opacity: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  #author-filter .author-chip {
+  #author-filter .author-chip,
+  #search-unread-only .author-chip {
     transition: none;
   }
+}
+
+/* `#3506`: the Unread only chip stands at its button's left edge rather than
+   centred on it. The button is the second square from the bar's left end at
+   every width, and "Unread only" centred there runs off a phone. */
+#search-unread-only .author-chip {
+  left: 0;
+  transform: none;
 }
 
 
@@ -1627,12 +1680,14 @@ li[data-labels-below] > .meta > .label-chips {
 /* `#211 link-filter`. Links ON in the accent, the colour every other pressed toggle here wears and
    the colour its links are drawn in; gold is the pin's alone. */
 #links-filter[aria-pressed="true"],
+#search-unread-only[aria-pressed="true"],
 #search-dates[aria-pressed="true"],
 #search-dates[aria-expanded="true"] {
   color: var(--accent);
 }
 
 #links-filter[aria-pressed="true"]::before,
+#search-unread-only[aria-pressed="true"]::before,
 #search-dates[aria-pressed="true"]::before,
 #search-dates[aria-expanded="true"]::before {
   background: color-mix(in srgb, var(--accent) 18%, transparent);
@@ -1654,39 +1709,68 @@ li[data-labels-below] > .meta > .label-chips {
   box-shadow: 0 1px 6px color-mix(in srgb, var(--shadow) 35%, transparent);
 }
 
-/* `#1852` + `#1853` on a phone: five toggles and the count leave the focused
-   field only a few letters (a typed `quixotic` ended under its own clear
-   button). While the bar stands open on a phone the field takes the first
+/* `#1852` + `#1853` in a narrow column: five toggles and the count leave the
+   focused field only a few letters (a typed `quixotic` ended under its own
+   clear button). While the bar stands open there the field takes the first
    row, count beside it; every toggle stands on the row below, still one tap
    away. The shape does not change with focus, so no tap can move its own
    target as the field gives focus up, and the list's head room below is
-   sized for both rows throughout. */
-@media (max-width: 480px) {
-  #screen-main[data-searching] #search-float:has(> #labels-button:not([hidden])) {
-    flex-wrap: wrap;
-    height: auto;
-    /* Keep the top edge where the one-line bar's was: its centre, not the
-       taller bar's, stays on the float line. */
-    top: calc(-0.5 * var(--search-bar));
-    transform: none;
-    border-radius: 1.5rem;
-    row-gap: 3px;
-  }
+   sized for both rows throughout.
 
-  #screen-main[data-searching] #search-float:has(> #labels-button:not([hidden])) #search-field {
-    flex: 1 1 calc(100% - 4.75rem);
-    min-height: var(--toggle-hit);
-  }
+   `#3506 mobile-search-unread-only` measured where that line actually runs
+   out, because Unread only is its sixth square: with the count standing, a
+   one-line bar overflowed its column below about 568px (the X wholly
+   offscreen at 481px, the field 26px), and at 600px the field was still
+   47px. The old 480px window query also knew nothing about two columns,
+   where a 1000px desk gives Main 500px and the X spilled over the thread
+   list's heading. So the regime follows the column, measured in
+   rowlinks.ts: below 720px the bar takes two rows, where the one line
+   returns with a 167px field beside the count. */
+#screen-main[data-search-rows][data-searching] #search-float:has(> #labels-button:not([hidden])) {
+  flex-wrap: wrap;
+  height: auto;
+  /* Keep the top edge where the one-line bar's was: its centre, not the
+     taller bar's, stays on the float line. */
+  top: calc(-0.5 * var(--search-bar));
+  transform: none;
+  border-radius: 1.5rem;
+  row-gap: 3px;
+}
 
-  /* `#2200`: the count's long form ("5 found (4 loaded, 1 older)") takes
-     its own line under the field, whole, instead of wrapping to three
-     lines in the corner; the short form keeps the corner. */
-  #screen-main[data-searching] .search-count[data-form="found"] {
-    flex: 0 0 100%;
-    max-width: none;
-    white-space: nowrap;
-    text-align: left;
-  }
+#screen-main[data-search-rows][data-searching] #search-float:has(> #labels-button:not([hidden])) #search-field {
+  /* In px with the count it leaves room for (`#3506`): in rem, larger
+     type shrank the field's basis until the calendar joined its row at
+     some widths and wrapped the X at others. */
+  flex: 1 1 calc(100% - 76px);
+  /* Exactly the row's target (`#3506`): an input's own line height grows
+     a fraction past it at larger type, and the stack below prices rows. */
+  height: var(--toggle-hit);
+}
+
+/* `#3506`: Unread only is the sixth square on that row, and at 412px the
+   row was a few pixels wider than the bar once the count pushed the
+   calendar down onto it, so the X wrapped onto a third row the list's
+   head room knows nothing about. The bar gives up its side padding and
+   Go to message abuts the glass, which is the room the X needed: every
+   target keeps its size, and the glass's own clearance from Labels — the
+   one gap that keeps taps apart — stays. */
+#screen-main[data-search-rows][data-searching] #search-float:has(> #labels-button:not([hidden])) {
+  padding-left: 0;
+  padding-right: 0;
+}
+
+#screen-main[data-search-rows][data-searching] #goto-message-open {
+  margin-left: calc(-1 * var(--bar-gap));
+}
+
+/* `#2200`: the count's long form ("5 found (4 loaded, 1 older)") takes
+   its own line under the field, whole, instead of wrapping to three
+   lines in the corner; the short form keeps the corner. */
+#screen-main[data-search-rows][data-searching] .search-count[data-form="found"] {
+  flex: 0 0 100%;
+  max-width: none;
+  white-space: nowrap;
+  text-align: left;
 }
 
 /* Whichever filter is beside the glass — Pinned over the channel, Links over the call, which has
@@ -1733,13 +1817,17 @@ li[data-labels-below] > .meta > .label-chips {
   --bucket-head: 3.7rem;
 }
 
-/* `#2200`: at phone width the chips can wrap to a second row; until the
-   panel can be measured, the head room carries both rows, so the first
-   result never stands under the panel however the chips fall. */
-@media (max-width: 480px) {
-  #screen-main[data-searching][data-bucket-head] :is(#scroll-area, #side-column) {
-    --bucket-head: calc(3.7rem + 2.9rem);
-  }
+/* `#2200`: in a two-row column the chips can wrap to a second row; until
+   the panel can be measured, the head room carries both rows, so the
+   first result never stands under the panel however the chips fall.
+   `#3506`: this is the one guess left, it follows the column's measured
+   regime rather than a window query, and it excludes a measured panel
+   outright. The measured rules below would tie it on specificity, so
+   leaving the winner to source order would let a merge that moved either
+   one bring the blank row back without a line of either change looking
+   wrong. */
+#screen-main[data-search-rows][data-searching][data-bucket-head]:not([data-bucket-rows]) :is(#scroll-area, #side-column) {
+  --bucket-head: calc(3.7rem + 2.9rem);
 }
 
 /* `#3508 mobile-thread-list-blank`. Once the panel stands, the room is
@@ -1754,7 +1842,9 @@ li[data-labels-below] > .meta > .label-chips {
    wrapping to three rows at 360px and covering the heading its two
    reserved rows were meant to clear. Each row past the first is a chip
    (2.5rem) and the panel's gap (0.4rem); four is every chip a thread
-   view can stand, one to a line. */
+   view can stand, one to a line. `#3506 mobile-search-unread-only`'s
+   regimes need the same measurement, because a guess narrowed to them
+   still under-reserves when long counts or larger type wrap the chips. */
 #screen-main[data-searching][data-bucket-head][data-bucket-rows="1"] :is(#scroll-area, #side-column) {
   --bucket-head: 3.7rem;
 }
@@ -1769,6 +1859,66 @@ li[data-labels-below] > .meta > .label-chips {
 
 #screen-main[data-searching][data-bucket-head][data-bucket-rows="4"] :is(#scroll-area, #side-column) {
   --bucket-head: calc(3.7rem + 3 * 2.9rem);
+}
+
+/* `#3506`: the whole stack of chrome under the bar, priced once.
+ *
+ * The bar, the Links menu, the hung discs and the bucket panel each used
+ * to restate where the others ended, in formulas that only agreed at the
+ * default type size and only while nothing above them changed. A cold
+ * review measured what that cost: the long count's line grew the bar
+ * 12px into the panel, the panel stood over the hung discs on every
+ * typed phone (its two-row rule outranked the hung one that claimed to
+ * put it under them), the Links menu — two checkbox rows now, three
+ * under URLs only — was still priced as the one row of pills it
+ * replaced, and the call view paid for a second row it never takes,
+ * because three rules named the two-row regime without requiring the
+ * labels that cause it. So each piece names its own room here, and every
+ * rule below sums the pieces above it and nothing else:
+ *
+ *   --search-bar-extra   the two-row bar past the one line's foot, the
+ *                        long count's line included. Only where Labels
+ *                        stands, because that's the bar that takes rows:
+ *                        the call's bar is one line at every column. Two
+ *                        44px rows, their gap and the bar's own padding
+ *                        and edge are 99px whatever the type does, which
+ *                        is why larger type doesn't leave blank room
+ *                        here the way a fixed 51px did.
+ *   --search-kinds-room  the Links menu under the bar, as it stands.
+ *   --search-disc-room   the hung discs under that.
+ *
+ * The thread list owes neither of the last two: its discs stay in the
+ * bar and it draws no Links menu, so a menu left open in Main can't push
+ * its heading down. The rooms stand on the elements whose rules read
+ * them and aren't inherited (02-body.css), as `--bucket-head` isn't, and
+ * the noughts are load-bearing for the same reason. */
+#screen-main :is(#scroll-area, #side-column, #search-bucket-row, #author-filter, #search-unread-only, #search-entire-threads, #side-heading) {
+  --search-bar-extra: 0px;
+  --search-count-line: 0px;
+  --search-kinds-room: 0px;
+  --search-disc-room: 0px;
+}
+
+#screen-main[data-search-count-line]:not([data-search-cramped]) :is(#scroll-area, #side-column, #search-bucket-row, #author-filter, #search-unread-only, #search-entire-threads, #side-heading) {
+  /* The count's line (01-top-bar.css caps its type) and the bar's row gap. */
+  --search-count-line: calc(min(0.7rem, 12.5px) * 1.15 + 3px);
+}
+
+#screen-main[data-search-rows][data-labels] :is(#scroll-area, #side-column, #search-bucket-row, #author-filter, #search-unread-only, #search-entire-threads, #side-heading) {
+  --search-bar-extra: calc(2 * var(--toggle-hit) + 11px - var(--search-bar) + var(--search-count-line));
+}
+
+#screen-main[data-link-kinds]:not([data-columns="list"]) :is(#scroll-area, #side-column, #search-bucket-row, #author-filter, #search-unread-only, #search-entire-threads, #side-heading) {
+  /* The gap under the bar, two checkbox rows, the menu's padding and edge. */
+  --search-kinds-room: calc(var(--kinds-gap) + 2 * var(--toggle-hit) + 0.5rem + 2px);
+}
+
+#screen-main[data-link-kinds="chips"]:not([data-columns="list"]) :is(#scroll-area, #side-column, #search-bucket-row, #author-filter, #search-unread-only, #search-entire-threads, #side-heading) {
+  --search-kinds-room: calc(var(--kinds-gap) + 3 * var(--toggle-hit) + 0.5rem + 2px);
+}
+
+#screen-main[data-search-hung]:not([data-columns="list"]) :is(#scroll-area, #side-column, #search-bucket-row, #author-filter, #search-unread-only, #search-entire-threads, #side-heading) {
+  --search-disc-room: calc(var(--kinds-gap) + var(--toggle-hit));
 }
 
 /* `#2425 vibe-talk-search-date-filter`. The date hint: the syntax reminder. `#2490
@@ -1862,21 +2012,21 @@ li[data-labels-below] > .meta > .label-chips {
   visibility: hidden;
 }
 
-/* The phone's two-row bar (`#1852`) has no transform, so it makes the stacking context the caption
+/* The two-row bar (`#1852`) has no transform, so it makes the stacking context the caption
    paints inside while the caption shows; its corners are 1.5rem. */
-@media (max-width: 480px) {
-  #screen-main[data-searching] #search-float:has(> #labels-button:not([hidden])):has(> #search-date-hint[data-shown]) {
-    isolation: isolate;
-  }
+#screen-main[data-search-rows][data-searching] #search-float:has(> #labels-button:not([hidden])):has(> #search-date-hint[data-shown]) {
+  isolation: isolate;
+}
 
-  #screen-main[data-searching] #search-float:has(> #labels-button:not([hidden])) > #search-date-hint:not([hidden]) {
-    --hint-tuck: 1.5rem;
-  }
+#screen-main[data-search-rows][data-searching] #search-float:has(> #labels-button:not([hidden])) > #search-date-hint:not([hidden]) {
+  --hint-tuck: 1.5rem;
 }
 
 #search-bucket-row:not([hidden]) {
   position: absolute;
-  top: calc(var(--search-bar) / 2 + 0.35rem);
+  /* Under whatever chrome stands: the bar as tall as it is, the Links
+     menu, the hung discs (`#3506`, the stack above). */
+  top: calc(var(--search-bar) / 2 + var(--search-bar-extra) + var(--search-kinds-room) + var(--search-disc-room) + 0.35rem);
   left: calc(var(--float-edge) + env(safe-area-inset-left));
   right: calc(var(--float-edge) + env(safe-area-inset-right));
   display: flex;
@@ -1902,85 +2052,37 @@ li[data-labels-below] > .meta > .label-chips {
   pointer-events: auto;
 }
 
-/* The two-row phone bar is taller: the chips stand under its foot. */
-@media (max-width: 480px) {
-  #screen-main[data-searching][data-labels] #search-bucket-row:not([hidden]) {
-    top: calc(var(--search-bar) / 2 + var(--toggle-hit) + 11px);
-  }
-}
-
-/* The kinds of link hang under the bar while Links is on: the chips stand
-   under them, never over them. */
-#screen-main[data-link-kinds] #search-bucket-row:not([hidden]) {
-  top: calc(var(--search-bar) / 2 + 0.35rem + var(--toggle-hit) + 3px);
-}
-
-@media (max-width: 480px) {
-  #screen-main[data-link-kinds][data-searching][data-labels] #search-bucket-row:not([hidden]) {
-    top: calc(var(--search-bar) / 2 + 2 * var(--toggle-hit) + 14px);
-  }
-}
-
-
 /* ...and the list makes room for the bar at its head while it is open, so the first match is never
    under it. This is the only room the head of the list ever makes (`#1320`): the pill is not on
-   screen while the bar is, and closed there is no band at all. */
+   screen while the bar is, and closed there is no band at all. `#3506`: the room is the stack
+   above plus the bucket panel, so the two-row bar, the long count's line and the call's one line
+   are each priced as they stand, and no rule here has to exclude another to avoid counting a
+   piece twice. Where chrome hangs under the bar the list's own top edge moves below it instead
+   (the hang rules further down), and the padding there is only what stands below that edge. */
 #screen-main[data-searching] #scroll-area {
-  padding-top: calc(var(--float-line) + var(--search-bar) / 2 + 0.35rem);
+  padding-top: calc(var(--float-line) + var(--search-bar) / 2 + var(--search-bar-extra) + 0.35rem + var(--bucket-head));
+  /* `#2200`: the same head room as scroll padding on the scroller, so a
+     result scrolled into view (a bucket tap's first hit, a jump, a seam
+     line a press lands on) also stops below the floating chip panel,
+     never under it — at rest the padding above does this, in motion this
+     does. On the scroller, not as a margin on every row: a per-row
+     scroll-margin under `[data-searching]` made every row's style recalc
+     dearer on each keystroke of a search (RecalcStyleDuration per key
+     ~1.5x the pre-#2200 page, search-typing-fast at hot load). Exactly
+     the padding, since both say where the list's content may start:
+     a second formula here is what priced a second row over the call. */
+  scroll-padding-top: calc(var(--float-line) + var(--search-bar) / 2 + var(--search-bar-extra) + 0.35rem + var(--bucket-head));
 }
 
-/* `#1899`: while a bucket chip stands, the head also carries its row. */
-#screen-main[data-searching] #scroll-area {
-  padding-top: calc(var(--float-line) + var(--search-bar) / 2 + 0.35rem + var(--bucket-head));
-}
-
-/* `#2200`: the same head room as scroll padding on the scroller, so a
-   result scrolled into view (a bucket tap's first hit, a jump, a seam
-   line a press lands on) also stops below the floating chip panel,
-   never under it — at rest the padding above does this, in motion this
-   does. On the scroller, not as a margin on every row: a per-row
-   scroll-margin under `[data-searching]` made every row's style recalc
-   dearer on each keystroke of a search (RecalcStyleDuration per key
-   ~1.5x the pre-#2200 page, search-typing-fast at hot load). */
-#screen-main[data-searching] #scroll-area {
-  /* The panel's own top (its anchor's `--float-line`, then its `top:`
-     above) plus its height (`--bucket-head` carries it): a row flicked
-     to the head stops below the panel, not under it. Measured on the
-     412 phone: panel bottom 204px; without the anchor's line the seam
-     parked at 185px, still under it. */
-  scroll-padding-top: calc(var(--float-line) + var(--search-bar) / 2 + 0.35rem + var(--bucket-head));
-}
-
-@media (max-width: 480px) {
-  #screen-main[data-searching] #scroll-area {
-    scroll-padding-top: calc(var(--float-line) + var(--search-bar) / 2 + var(--toggle-hit) + 11px + var(--bucket-head));
-  }
-}
-
-
-/* The two-row phone bar above takes the second row's room at the head too,
-   so its foot never covers the first row. Only where no hang margin already
-   does that work: with the kinds up (their `--hang-foot`, any phone width)
-   or the author disc hung (a narrow phone), the margin above the list
-   already starts it below the bar, and padding here would count it twice. */
-@media (min-width: 401px) and (max-width: 480px) {
-  #screen-main[data-searching]:not([data-link-kinds]) #scroll-area {
-    padding-top: calc(var(--float-line) + var(--search-bar) / 2 + var(--toggle-hit) + 7px + 0.35rem);
-  }
-
-  #screen-main[data-searching]:not([data-link-kinds]) #scroll-area {
-    padding-top: calc(var(--float-line) + var(--search-bar) / 2 + var(--toggle-hit) + 7px + 0.35rem + var(--bucket-head));
-  }
-
-}
-
-/* The Threads view's heading stands at its column's head, where the floating
+/* The thread list's heading stands at its column's head, where the floating
    bar also stands: the two-row bar's second row is its room too, so its
-   chips (Unpack, Main, order) stay tappable under it. */
-@media (max-width: 480px) {
-  #screen-main[data-searching][data-labels] #side-heading {
-    margin-top: calc(var(--toggle-hit) + 7px);
-  }
+   chips (Unpack, Main, order) stay tappable under it. The list alone
+   (`#3506`): in two columns that heading is the right column's and the bar
+   is the left's, so a narrow left column owes it no room. How tall the
+   heading itself stands is its own business — this room is the bar's, and
+   it holds however the heading wraps. */
+#screen-main[data-search-rows][data-columns="list"][data-searching][data-labels] #side-heading {
+  margin-top: var(--search-bar-extra);
 }
 
 /* `#212 link-filter`. The kinds of link — PRs, Commits, Actions, and since `#266 link-filter-kinds`
@@ -2079,12 +2181,10 @@ li[data-labels-below] > .meta > .label-chips {
   display: none;
 }
 
-/* `#1853` on a phone: the Labels button is a square again, so the kinds keep
-   their landed offset (the wide-button delta above is the desk's alone). */
-@media (max-width: 480px) {
-  #link-kinds {
-    --links-mid: calc(2px + var(--search-disc) + var(--glass-clear) + var(--bar-gap) + 1.5 * var(--toggle-hit));
-  }
+/* `#1853` in a narrow column: the Labels button is a square again, so the kinds keep
+   their landed offset (the wide-button delta above is a wide column's alone). */
+#screen-main[data-search-rows] #link-kinds {
+  --links-mid: calc(2px + var(--search-disc) + var(--glass-clear) + var(--bar-gap) + 1.5 * var(--toggle-hit));
 }
 
 /* Over the call view there are no pins, and Links stands next to the glass. */
@@ -2180,7 +2280,7 @@ li[data-labels-below] > .meta > .label-chips {
    nothing is drawn under the row at any scroll position. The fade under the header shortens to the
    room left at the head. */
 #screen-main[data-searching][data-link-kinds] #scroll-area {
-  --hang-foot: calc(var(--float-line) + var(--search-bar) / 2 + var(--kinds-gap) + var(--toggle-hit));
+  --hang-foot: calc(var(--float-line) + var(--search-bar) / 2 + var(--search-bar-extra) + var(--search-kinds-room) + var(--search-disc-room));
   margin-top: var(--hang-foot);
   padding-top: 0.35rem;
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 0.35rem);
@@ -2190,104 +2290,123 @@ li[data-labels-below] > .meta > .label-chips {
 /* `#1899`: while a bucket chip stands, the head also carries its row. */
 #screen-main[data-searching][data-link-kinds] #scroll-area {
   padding-top: calc(0.35rem + var(--bucket-head));
+  /* `#3506`: from this list's own moved edge, as the padding is. */
+  scroll-padding-top: calc(0.35rem + var(--bucket-head));
 }
 
-/* `#251 author-filter`, on a NARROW phone. A third 44px square on the bar's line would take the field
+/* `#251 author-filter`, in a narrow column (`data-search-hung`, the column at 410px or under). A third 44px square on the bar's line would take the field
    under 100px at 360px and leave it a few letters at 313px or under a larger font — the room `#211
-   link-filter` fought for. So up to 400px the author filter hangs UNDER the bar's left end, a disc on
+   link-filter` fought for. So there the author filter hangs UNDER the bar's left end, a disc on
+   (`#3506` moved that from 400px: Unread only is the row's sixth square, and between 401 and 408px
+   the row with the author filter on it was a few pixels wider than the bar, so the X wrapped)
    the bar's panel, as the kinds of link hang under Links, and the list starts below it; with the kinds
    up as well it hangs under their row, so the two never meet. Wider, it stays on the line, left of
    Links. */
-@media (max-width: 400px) {
-  /* `#2490`: the date caption steps aside here: it would hang from the bar's foot exactly where this
-     disc hangs (#2496 gives the disc a home in the bar's sheet, and the caption its place back). */
-  #search-date-hint {
-    display: none !important;
-  }
-
-  #screen-main[data-searching] #author-filter {
-    position: absolute;
-    top: calc(100% + 1px + var(--kinds-gap));
-    left: 3px;
-  }
-
-  /* `#520 search-whose-toggle-hint`. At the bar's left end a centred chip or tooltip would run off
-     the screen: there each starts at the button's own left edge instead. */
-  #author-filter .author-chip,
-  #author-filter .author-tip {
-    left: 0;
-    transform: none;
-  }
-
-  #screen-main[data-searching][data-link-kinds] #author-filter {
-    top: calc(100% + 1px + 2 * var(--kinds-gap) + var(--toggle-hit));
-  }
-
-  #author-filter + #links-filter {
-    margin-left: 0;
-  }
-
-  #author-filter:not([aria-pressed="true"])::before {
-    background: var(--panel);
-    box-shadow: inset 0 0 0 1px var(--edge), 0 1px 6px color-mix(in srgb, var(--shadow) 35%, transparent);
-  }
-
-  /* ...and the list STARTS at the disc's foot, rather than only making room for it at its head: room
-     at the head scrolls away, and a scrolled list ran under the disc, which covered the corner of
-     whichever tile was passing. So the list's top edge moves down to the disc's foot and the room at
-     its head is given back by as much: at any scroll position every row is where it was, and the
-     list scrolls as far, but nothing is drawn under the disc. The fade under the header shortens to
-     the room left at the head, so the first row is never faded. With the kinds of link up, the disc
-     hangs under their row, and the list starts under that. */
-  #screen-main[data-searching] #scroll-area {
-    --hang-foot: calc(var(--float-line) + var(--search-bar) / 2 + var(--kinds-gap) + var(--toggle-hit));
-    margin-top: var(--hang-foot);
-    padding-top: 0.35rem;
-    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 0.35rem);
-    mask-image: linear-gradient(to bottom, transparent 0, #000 0.35rem);
-  }
-
-  #screen-main[data-searching][data-link-kinds] #scroll-area {
-    --hang-foot: calc(var(--float-line) + var(--search-bar) / 2 + 2 * (var(--kinds-gap) + var(--toggle-hit)));
-    padding-top: 0.35rem;
-  }
-
-  /* `#1899`: while a bucket chip stands, the head also carries its row,
-     and the chips stand under the hung author filter (or the kinds). */
-  #screen-main[data-searching] #scroll-area {
-    padding-top: calc(0.35rem + var(--bucket-head));
-  }
-
-  #screen-main[data-searching][data-link-kinds] #scroll-area {
-    padding-top: calc(0.35rem + var(--bucket-head));
-  }
-
-  #screen-main[data-searching] #search-bucket-row:not([hidden]) {
-    top: calc(var(--search-bar) / 2 + 0.35rem + var(--toggle-hit) + 3px);
-  }
-
-  #screen-main[data-link-kinds][data-searching] #search-bucket-row:not([hidden]) {
-    top: calc(var(--search-bar) / 2 + 0.35rem + 2 * var(--toggle-hit) + 6px);
-  }
+/* `#2490`: the date caption steps aside here: it would hang from the bar's foot exactly where this
+   disc hangs (#2496 gives the disc a home in the bar's sheet, and the caption its place back). */
+#screen-main[data-search-hung] #search-date-hint {
+  display: none !important;
 }
 
-/* The two-row phone bar's foot is one toggle lower again: every hang-foot
-   above (the kinds row, and the narrow phone's author disc under it or the
-   kinds) starts from that foot, not the one-line bar's. */
-@media (max-width: 480px) {
-  #screen-main[data-searching][data-link-kinds][data-labels] #scroll-area {
-    --hang-foot: calc(var(--float-line) + var(--search-bar) / 2 + var(--toggle-hit) + 7px + var(--kinds-gap) + var(--toggle-hit));
-  }
+#screen-main[data-search-hung][data-searching] #author-filter {
+  position: absolute;
+  /* Under the Links menu where it stands (`#3506`), at its real height. */
+  top: calc(100% + 1px + var(--search-kinds-room) + var(--kinds-gap));
+  left: 3px;
 }
 
-@media (max-width: 400px) {
-  #screen-main[data-searching] #scroll-area {
-    --hang-foot: calc(var(--float-line) + var(--search-bar) / 2 + var(--toggle-hit) + 7px + var(--kinds-gap) + var(--toggle-hit));
-  }
+/* `#520 search-whose-toggle-hint`. At the bar's left end a centred chip or tooltip would run off
+   the screen: there each starts at the button's own left edge instead. */
+#screen-main[data-search-hung] #author-filter .author-chip,
+#screen-main[data-search-hung] #author-filter .author-tip {
+  left: 0;
+  transform: none;
+}
 
-  #screen-main[data-searching][data-link-kinds][data-labels] #scroll-area {
-    --hang-foot: calc(var(--float-line) + var(--search-bar) / 2 + var(--toggle-hit) + 7px + 2 * (var(--kinds-gap) + var(--toggle-hit)));
-  }
+#screen-main[data-search-hung] #author-filter + #links-filter {
+  margin-left: 0;
+}
+
+#screen-main[data-search-hung] #author-filter:not([aria-pressed="true"])::before {
+  background: var(--panel);
+  box-shadow: inset 0 0 0 1px var(--edge), 0 1px 6px color-mix(in srgb, var(--shadow) 35%, transparent);
+}
+
+/* ...and the list STARTS at the disc's foot, rather than only making room for it at its head: room
+   at the head scrolls away, and a scrolled list ran under the disc, which covered the corner of
+   whichever tile was passing. So the list's top edge moves down to the disc's foot and the room at
+   its head is given back by as much: at any scroll position every row is where it was, and the
+   list scrolls as far, but nothing is drawn under the disc. The fade under the header shortens to
+   the room left at the head, so the first row is never faded. With the kinds of link up, the disc
+   hangs under their row, and the list starts under that. */
+#screen-main[data-search-hung][data-searching] #scroll-area {
+  --hang-foot: calc(var(--float-line) + var(--search-bar) / 2 + var(--search-bar-extra) + var(--search-kinds-room) + var(--search-disc-room));
+  margin-top: var(--hang-foot);
+  padding-top: 0.35rem;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 0.35rem);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 0.35rem);
+}
+
+/* `#1899`: while a bucket chip stands, the head also carries its row,
+   and the chips stand under the hung discs (the stack above). */
+#screen-main[data-search-hung][data-searching] #scroll-area {
+  padding-top: calc(0.35rem + var(--bucket-head));
+  scroll-padding-top: calc(0.35rem + var(--bucket-head));
+}
+
+/* `#3506 mobile-search-unread-only`, in the narrowest columns
+   (`data-search-tight`, 380px or under). The bar's second row already holds
+   five squares, the glass, Go to message and the X, and there their targets
+   alone are wider than the bar: left in the row, Unread only pushed the X
+   onto a third row the list's head room knows nothing about. So there it
+   hangs under the bar beside the author disc, which already hangs there
+   alone with the rest of that line empty, and the list already starts below
+   the two of them. With the kinds of link up both hang under their row, as
+   the author disc did.
+
+   Over the thread list it stays in the bar instead, at every width. That
+   list hides the calendar, Whose, Links and Labels, so its second row has
+   room to spare — and nothing reserves a hung line above its heading, so a
+   hung disc landed squarely on the "Thread list" title at 360px. Keeping
+   the disc in the bar can't meet the heading however tall that heading
+   stands, which matters while the heading's own spacing is being fixed
+   beside this (`#3508 mobile-thread-list-blank`). */
+#screen-main[data-search-tight]:not([data-columns="list"])[data-searching] #search-unread-only {
+  position: absolute;
+  top: calc(100% + 1px + var(--search-kinds-room) + var(--kinds-gap));
+  left: calc(3px + var(--toggle-hit) + var(--bar-gap));
+  margin-left: 0;
+}
+
+#screen-main[data-search-tight]:not([data-columns="list"]) #search-unread-only:not([aria-pressed="true"])::before {
+  background: var(--panel);
+  box-shadow: inset 0 0 0 1px var(--edge), 0 1px 6px color-mix(in srgb, var(--shadow) 35%, transparent);
+}
+
+/* Whole threads is the row's second square again here, abutting nothing. */
+#screen-main[data-search-tight]:not([data-columns="list"]) #search-unread-only:not([hidden]) + #search-entire-threads {
+  margin-left: 0;
+}
+
+/* `#3506`, in the narrowest columns of all (`data-search-narrowest`,
+   290px or under — docked Discuss beside one column, or a zoomed tiny
+   phone; two columns can't go under 300px). The count is already out
+   of the visual bar there and the calendar has the field's row, but
+   the toggles' targets are still wider than what's left: at 260px the
+   row wanted 267px of a 242px bar, so the X would wrap again. Whole
+   threads hangs as the third disc, where that line still has room to
+   spare, and the list already starts below the three of them. Over
+   the thread list it stays in the bar, for the heading's sake above. */
+#screen-main[data-search-narrowest]:not([data-columns="list"])[data-searching] #search-entire-threads {
+  position: absolute;
+  top: calc(100% + 1px + var(--search-kinds-room) + var(--kinds-gap));
+  left: calc(3px + 2 * (var(--toggle-hit) + var(--bar-gap)));
+  margin-left: 0;
+}
+
+#screen-main[data-search-narrowest]:not([data-columns="list"]) #search-entire-threads:not([aria-pressed="true"])::before {
+  background: var(--panel);
+  box-shadow: inset 0 0 0 1px var(--edge), 0 1px 6px color-mix(in srgb, var(--shadow) 35%, transparent);
 }
 
 /* Armed reads differently from merely being dragged, because the difference is the whole of what

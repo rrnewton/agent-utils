@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { cycleView, ALICE, CHANNEL, CODER, CSS, FakeElement, HOLD_MS, HTML, HTML_CODE, LINK_ATTRS, PAGE_CODE,
   RECORD_EPOCH, SCRIPT, UNPACK_STORAGE, allLeavingOut, assertMarkupContains, assistantSays,
   authorChannel, authorState, backlog, beforeOf, boxesOf, brokenModule, builtSince, cardRow, channelSummaryText,
-  chooseAuthor, chooseReadMode, collapsedRows, cssBlock, cssBlockIn, cssRules, deliver, enterVoice, excerptOf, foldButton,
+  chooseAuthor, chooseReadMode, collapsedRows, doneButton, cssBlock, cssBlockIn, cssRules, deliver, enterVoice, excerptOf, foldButton,
   gate, headOf, hitsIn, inTwoColumns, json, lineText, longMessage, marksPending, message,
   messageCacheStatus, messageRows, newPage, nodeWithinFixture, openerOf, pagedThreads, passTime, pickThread,
   press, reReadChannel, reloadPage, repliesPage, replyHint, rowWithId, ruledRows, said,
@@ -439,7 +439,7 @@ test("the open bar makes room for itself at the head of the list, the only room 
   // the pill at all, so this replaces nothing and stacks under nothing.
   assert.match(
     cssBlock("#screen-main[data-searching] #scroll-area"),
-    /padding-top:\s*calc\(var\(--float-line\) \+ var\(--search-bar\) \/ 2 \+ 0\.35rem\)/,
+    /padding-top:\s*calc\(var\(--float-line\) \+ var\(--search-bar\) \/ 2 \+ var\(--search-bar-extra\) \+ 0\.35rem \+ var\(--bucket-head\)\)/,
     "the list does not make room for the open bar"
   );
   assert.equal(cssRules(CSS, "#screen-main:not([data-searching]) > #scroll-area:has(> #pane-discord[data-freshness]:not([hidden]))").length, 0, "the pill's old band rule is still reserving room");
@@ -3228,7 +3228,7 @@ test("`#2200 vibe-talk-search-tab-counts-match-cards`: one fold — chips sum to
   // The long form is marked for its own line under the field (no wrap
   // beyond one line at phone width; the rule is in the stylesheet).
   assert.equal(page.el("search-count").getAttribute("data-form"), "found");
-  assert.ok(cssBlock("#screen-main[data-searching] .search-count[data-form=\"found\"]").includes("white-space: nowrap"),
+  assert.ok(cssBlock("#screen-main[data-search-rows][data-searching] .search-count[data-form=\"found\"]").includes("white-space: nowrap"),
     "the long form has no one-line rule of its own");
   assertFold(page, "fresh theme in Main");
   assert.deepStrictEqual(foldSnapshot(page).visible, ["150", "200", "201"],
@@ -3259,29 +3259,38 @@ test("`#2200 vibe-talk-search-tab-counts-match-cards`: in All, Main and Threads 
   assert.deepStrictEqual(foldSnapshot(page).visible, ["150", "152", "153", "200", "201", "202"]);
 });
 
-test("`#3508 mobile-thread-list-blank`: the bucket room is the rows the panel took, and the cards keep the short count", async () => {
+test("`#3508 mobile-thread-list-blank` and `#3506 mobile-search-unread-only`: the bucket room is the rows the panel took, and the cards keep the short count", async () => {
   // The owner: "above the word thread list there is empty blank space for
-  // no reason." The room was guessed from the width — two rows at phone
-  // width, whatever the counts and the phone's font actually wrapped to.
-  // The stylesheet now sizes it from the measured rows, one through every
-  // chip to a line; this host lays nothing out, so the browser walk
-  // (tests/thread_list_heading_browser.py) holds the pixels.
+  // no reason." The room was guessed from the width — two rows in every
+  // two-row column, whatever the counts and the phone's font actually
+  // wrapped to. The stylesheet now sizes it from the measured rows, one
+  // through every chip to a line, and the one guess left excludes a
+  // measured panel outright, so source order can't bring the blank back.
+  // This host lays nothing out, so the browser walk
+  // (tests/search_unread_only_browser.py, with tests/thread_list_heading_browser.py
+  // over the list) holds the pixels.
   for (const [rows, room] of [["1", "3.7rem"], ["2", "calc(3.7rem + 2.9rem)"],
       ["3", "calc(3.7rem + 2 * 2.9rem)"], ["4", "calc(3.7rem + 3 * 2.9rem)"]]) {
-    // Whole-rule text, since cssBlock splits a selector list on commas and
-    // this selector carries one inside :is().
     assert.ok(CSS.includes(`[data-bucket-rows="${rows}"] :is(#scroll-area, #side-column) {\n  --bucket-head: ${room};`),
       `${rows} measured rows don't size the room`);
   }
+  assert.ok(CSS.includes('[data-search-rows][data-searching][data-bucket-head]:not([data-bucket-rows])'),
+    "the unmeasured guess can outrank a measured panel on source order");
+  assert.match(PAGE_CODE, /new ResizeObserver\(\(\) => noteBucketRows\(\)\)\.observe\(el\("search-bucket-row"\)\)/,
+    "a rotation wouldn't move the room with the panel");
   // A search carried in from All: its count wore the long form there, with
   // a line of its own, and the cards' short count must not keep that line.
   const page = await foldPage("flat");
   await searchServer(page, "theme");
   assert.equal(page.el("search-count").getAttribute("data-form"), "found");
+  assert.equal(page.el("screen-main").hasAttribute("data-search-count-line"), true,
+    "the long count's line isn't priced on the screen");
   await pickThread(page, "threads");
   assert.match(page.el("search-count").textContent, /threads?$/);
   assert.equal(page.el("search-count").getAttribute("data-form"), "",
     "the long form followed the search into the thread list");
+  assert.equal(page.el("screen-main").hasAttribute("data-search-count-line"), false,
+    "the thread list kept room for a count line it doesn't draw");
 });
 
 test("`#2200 vibe-talk-search-tab-counts-match-cards`: an edited query lands where the fresh query lands, over random edit sequences", async () => {
@@ -4153,8 +4162,9 @@ test("`#2490 search-date-hint-beside-empty-pins`: the date hint is a Try: sugges
   assert.doesNotMatch(dress, /border-radius:\s*999px/, "the hint is drawn as a pill, a chip's shape");
   assert.match(cssBlock("#search-float > #search-date-hint:not([hidden])::after"), /pointer-events:\s*auto/,
     "the caption line itself takes no tap, so it cannot open the Dates panel");
-  // Up to 400px the hung Whose disc stands where the caption would hang (#2496): it steps aside.
-  assert.match(cssBlockIn("(max-width: 400px)", "#search-date-hint"), /display:\s*none\s*!important/);
+  // Where Whose hangs the disc stands where the caption would hang (#2496): it steps aside.
+  // The regime is the column's (`#3506`), so a narrow desk column steps aside with a phone.
+  assert.match(cssBlock("#screen-main[data-search-hung] #search-date-hint"), /display:\s*none\s*!important/);
   // On a phone with Discuss's half sheet up, the list's scroll tools (Newest) stand where the hint
   // would: it steps aside, as on a short screen and under the keyboard.
   assert.match(cssBlockIn("not ((min-width: 900px) and (pointer: fine))", ":root[data-discuss-half] #search-date-hint"),
@@ -4397,4 +4407,368 @@ test("`#3217 vibe-talk-search-typing-again`: an ordinary resident list runs no f
   await page.settle();
   assert.match(page.el("search-count").textContent, /of 150 loaded/,
     "the settled pass did not bring the search's count");
+});
+
+// --- `#3506 mobile-search-unread-only` (owner UI P0 179) --------------------------------
+
+/** Open the bar if it's shut, then press Unread only. */
+async function pressUnreadOnly(page) {
+  if (page.el("search-field").hidden) await page.el("search-toggle").click();
+  await page.el("search-unread-only").click();
+  await page.settle();
+}
+
+/** The server's placed hits in the timeline, by id. */
+const placedHitIds = (page) =>
+  page.el("discord-log").children.filter((li) => li.getAttribute("data-server-hit")).map((li) => li.getAttribute("data-id"));
+
+test("`#3506 mobile-search-unread-only`: with nothing typed the bar keeps only what's unread, and the words and Links narrow it further", async () => {
+  const page = newPage();
+  // Two dealt with, four waiting; a link on one waiting kestrel and one waiting message without it.
+  for (const id of ["1", "4"]) page.dealtWith.add(id);
+  await signIn(page);
+  await showDiscord(page, [
+    message({ id: "1", content: "a kestrel by the weir" }),
+    message({ id: "2", content: "a kestrel again https://docs.example.com/k" }),
+    message({ id: "3", content: "the notes https://docs.example.com/n" }),
+    message({ id: "4", content: "an old note" }),
+    message({ id: "5", content: "the kestrel is back" }),
+    message({ id: "6", content: "lunch" }),
+  ]);
+  await page.el("search-toggle").click();
+  await page.settle();
+  const button = page.el("search-unread-only");
+  assert.equal(button.hidden, false, "the open bar over the channel has no Unread only");
+  assert.equal(button.getAttribute("aria-pressed"), "false");
+  // Nothing typed: this is the unread listing itself, counted as words would count it.
+  await pressUnreadOnly(page);
+  assert.equal(button.getAttribute("aria-pressed"), "true");
+  // Exact: "on" is inside "Unread only" itself, so a looser check passed with no state said.
+  assert.equal(button.getAttribute("aria-label"), "Unread only: on. Press to show everything");
+  assert.equal(button.getAttribute("title"),
+    "Unread only: showing only what you haven't dealt with. Press to show everything.");
+  assert.deepStrictEqual(matchedIds(page), ["2", "3", "5", "6"], "a read message stood, or an unread one went");
+  assert.equal(page.el("search-count").textContent, "4 of 6 loaded");
+  // An icon alone is forgotten (`#520`), so the press names where it landed.
+  assert.equal(page.el("search-unread-chip").hidden, false);
+  assert.equal(page.el("search-unread-chip").textContent, "Unread only");
+  // The words AND with it, in either order: the read kestrel doesn't come back for matching.
+  await search(page, "kestrel");
+  await page.settle();
+  assert.deepStrictEqual(matchedIds(page), ["2", "5"], "a typed search brought the read hit back");
+  // And Links narrows what's left rather than replacing the toggle.
+  await page.el("links-filter").click();
+  await page.settle();
+  assert.deepStrictEqual(matchedIds(page), ["2"], "Links and Unread only didn't both have to pass");
+  await page.el("links-filter").click();
+  await page.settle();
+  // An emptied list says which filter emptied it, typed or not.
+  await search(page, "weir");
+  await page.settle();
+  assert.deepStrictEqual(matchedIds(page), []);
+  assert.equal(page.el("search-empty").textContent, "No unread messages loaded so far match that search.");
+  // NEGATIVE CONTROL: the same words find the message once the toggle is off.
+  await pressUnreadOnly(page);
+  assert.deepStrictEqual(matchedIds(page), ["1"], "turning it off didn't give the read hit back");
+  assert.equal(page.el("search-unread-chip").textContent, "Everything");
+  // Marking a standing message Done takes it out of the unread listing at once.
+  await search(page, "");
+  await page.settle();
+  await pressUnreadOnly(page);
+  assert.deepStrictEqual(matchedIds(page), ["2", "3", "5", "6"]);
+  await doneButton(rowWithId(page, "6")).click();
+  await page.settle();
+  assert.deepStrictEqual(matchedIds(page), ["2", "3", "5"], "a message just marked Done stayed unread-only");
+  // Closing the bar takes it away with the rest: no list quietly missing everything read.
+  await page.el("search-toggle").click();
+  await page.settle();
+  assert.equal(button.getAttribute("aria-pressed"), "false", "the toggle outlived its bar");
+  assert.equal(button.hidden, true);
+  await page.el("search-toggle").click();
+  await page.settle();
+  assert.deepStrictEqual(matchedIds(page), ["1", "2", "3", "4", "5", "6"],
+    "reopening the bar found the toggle still choosing rows");
+  // Over the call it isn't offered at all, as Whole threads isn't: a call turn has no read state.
+  await cycleView(page);
+  await page.settle();
+  assert.equal(button.hidden, true, "Unread only stood over Documents");
+  await cycleView(page);
+  await page.settle();
+  assert.equal(button.hidden, true, "Unread only stood over the call");
+  // The markup and the sheet: a real toggle with the bar's square, Help naming it.
+  assert.match(HTML_CODE, /<button id="search-unread-only" class="icon-button" type="button" aria-pressed="false" aria-label="Unread only"/);
+  assert.match(cssBlock("#search-unread-only[aria-pressed=\"true\"]::before"), /var\(--accent\)/);
+  assert.match(HTML_CODE, /<strong>Unread only\.<\/strong> The filled dot beside the lines/);
+  // THE CONTROL: without the read test in the pass, the toggle filters nothing.
+  const unwired = newPage(new Map(), await brokenModule([{ file: "src/view/channel/searchrows.ts",
+    find: "      (!unread || rowUnread(row, id));",
+    replace: "      true;" }]));
+  for (const id of ["1", "4"]) unwired.dealtWith.add(id);
+  await signIn(unwired);
+  await showDiscord(unwired, [1, 2, 3, 4, 5, 6].map((n) => message({ id: String(n), content: `message ${n}` })));
+  await pressUnreadOnly(unwired);
+  assert.equal(matchedIds(unwired).length, 6, "the test cannot see Unread only take anything away");
+});
+
+test("`#3506 mobile-search-unread-only`: a Main root with unread replies stands, and the cards answer for their threads", async () => {
+  const page = newPage();
+  const data = threadData();
+  page.threadingSupported = true;
+  page.threads = data.threads;
+  // Everything dealt with except the first thread's reply (202), which Main never draws.
+  for (const id of ["200", "201", "203", "204"]) page.dealtWith.add(id);
+  await signIn(page);
+  await showDiscord(page, data.messages);
+  await pickThread(page, "main");
+  await page.settle();
+  await pressUnreadOnly(page);
+  assert.deepStrictEqual(matchedIds(page), ["201"],
+    "a root whose replies are waiting was counted read, or a read root stood");
+
+  // The cards: one thread read whole, one with a fresh answer under read replies.
+  const { page: cards } = await unpackPage(null, ["703"]);
+  await pressUnreadOnly(cards);
+  assert.deepStrictEqual(shownCards(cards), ["spaces/A/threads/raw"],
+    "a read thread's card stood, or the waiting thread's went");
+  assert.equal(cards.el("search-count").textContent, "1 of 2 threads",
+    "the cards weren't counted with nothing typed");
+  // Unpacked, the block's rows answer for themselves: only the fresh answer stands.
+  await cards.el("side-unpack").click();
+  await cards.settle();
+  const block = unpackRows(cards, "spaces/A/threads/raw")
+    .filter((li) => li.getAttribute("data-unpack-run") === null && li.getAttribute("data-unpack-first") === null);
+  assert.deepStrictEqual(block.filter((li) => !li.hasClass("search-hidden") && !li.hidden)
+    .map((li) => (li.getAttribute("data-ids") || li.getAttribute("data-id"))), ["707"],
+    "an unpacked read reply stood under Unread only");
+  // Words only the read thread matches empty the cards, and the state says why.
+  await search(cards, "sum");
+  await cards.settle();
+  assert.deepStrictEqual(shownCards(cards), []);
+  assert.equal(cards.el("side-list-state").textContent, "No unread threads loaded so far match that search.");
+  // NEGATIVE CONTROL: off again, the read thread is found by the same words.
+  await pressUnreadOnly(cards);
+  assert.deepStrictEqual(shownCards(cards).filter((id) => id.includes("/threads/")), ["spaces/A/threads/sum"]);
+});
+
+test("`#3506 mobile-search-unread-only`: the server's far hits obey it, and an answer that names no dismissals proves nothing", async () => {
+  const page = await serverSearchPage();
+  const read = message({ id: "150", content: "an old kestrel, dealt with", timestamp: "2026-08-02T09:00:00Z" });
+  const waiting = message({ id: "151", content: "an old kestrel, waiting", timestamp: "2026-08-02T10:00:00Z" });
+  const readTranscript = message({ id: "152", content: "a kestrel in a transcript, dealt with", timestamp: "2026-08-02T11:00:00Z" });
+  const waitingTranscript = message({ id: "153", content: "a kestrel in a transcript, waiting", timestamp: "2026-08-02T12:00:00Z" });
+  page.serverSearch = async () => searchAnswer([read, waiting],
+    [searchedScope({ dismissed: ["150", "152"] })], { transcript_hits: [readTranscript, waitingTranscript] });
+  await searchServer(page, "kestrel");
+  assert.deepStrictEqual(placedHitIds(page), ["150", "151"], "the premise: both far hits stand");
+  assert.equal(page.el("search-bucket-transcripts").textContent, "2 in Transcripts");
+  // The page's own dismissal set never held 150 — its window is weeks newer — so this
+  // can only be the server's marks doing the work.
+  await pressUnreadOnly(page);
+  assert.deepStrictEqual(placedHitIds(page), ["151"], "an old read hit stood as unread");
+  assert.equal(page.el("search-bucket-transcripts").textContent, "1 in Transcripts",
+    "a read transcript hit was still counted");
+  // A Done on the far card itself takes it away, though the answer that brought it said waiting.
+  await doneButton(page.el("discord-log").children.find((li) => li.getAttribute("data-id") === "151")).click();
+  await page.settle();
+  assert.deepStrictEqual(placedHitIds(page), [], "a far card just marked Done stayed");
+  // An older server names no dismissals: its hits can't be proved unread, so none stand
+  // under the toggle — and the same hit stands at once with it off, which is the control.
+  const unproved = message({ id: "160", content: "an old heron", timestamp: "2026-08-02T09:00:00Z" });
+  page.serverSearch = async () => searchAnswer([unproved], [searchedScope()]);
+  await searchServer(page, "heron");
+  assert.deepStrictEqual(placedHitIds(page), [], "a hit nobody proved unread stood under Unread only");
+  await pressUnreadOnly(page);
+  assert.deepStrictEqual(placedHitIds(page), ["160"], "the unproved hit didn't stand with the toggle off");
+});
+
+test("`#3506 mobile-search-unread-only`: another channel's hits aren't exempt", async () => {
+  const page = await serverSearchPage();
+  const held = page.messages.find((m) => m.id === "202");
+  const readAway = { ...message({ id: "990", content: "a kestrel elsewhere, dealt with", timestamp: "2026-08-03T09:00:00Z" }),
+    channel_id: "2220000000000000002" };
+  const waitingAway = { ...message({ id: "991", content: "a kestrel elsewhere, waiting", timestamp: "2026-08-03T10:00:00Z" }),
+    channel_id: "2220000000000000002" };
+  page.serverSearch = async (path) => (path.startsWith("/api/v1/search?")
+    ? searchAnswer([readAway, waitingAway, held], [searchedScope({ dismissed: [] }),
+      searchedScope({ channel: { ...CHANNEL, id: "2220000000000000002", label: "ops" }, whole: true, expanding: false, dismissed: ["990"] })])
+    : searchAnswer([held], [searchedScope({ dismissed: [] })]));
+  await searchServer(page, "answer");
+  await expandServer(page);
+  await page.el("search-all-channels").setChecked(true);
+  await page.settle();
+  page.expireTimers(SERVER_SEARCH_DELAY_MS);
+  await page.settle();
+  assert.deepStrictEqual(placedHitIds(page), ["990", "991"], "the premise: both quoted hits stand");
+  await pressUnreadOnly(page);
+  assert.deepStrictEqual(placedHitIds(page), ["991"],
+    "another channel's read hit stood because the card filters only judge this channel's");
+});
+
+test("`#3506 mobile-search-unread-only`: it composes with Pinned, whose messages and dates, and an emptied list names them", async () => {
+  const page = newPage();
+  const messages = authorChannel();
+  for (const n of [2, 4, 8, 11]) page.pinned.set(String(n), storedPin(messages[n - 1], n));
+  page.servePinsRevision = true;
+  page.pinsRevision = 5;
+  for (const id of ["8", "11"]) page.dealtWith.add(id);
+  await signIn(page);
+  await showDiscord(page, messages);
+  await showPinned(page);
+  assert.deepStrictEqual(matchedIds(page, "pinned-log"), ["2", "4", "8", "11"], "the premise: four pins");
+  await pressUnreadOnly(page);
+  assert.deepStrictEqual(matchedIds(page, "pinned-log"), ["2", "4"],
+    "a dealt-with pin stood, or a waiting one went");
+  assert.equal(page.el("search-count").textContent, "2 of 4 pinned");
+  // Whose messages narrows the pins further: none of the waiting pins is the owner's, and the
+  // sentence names both filters rather than leaving the reader to guess which one emptied it.
+  await chooseAuthor(page, "mine");
+  assert.deepStrictEqual(matchedIds(page, "pinned-log"), []);
+  assert.equal(page.el("search-empty").textContent,
+    "No unread pinned messages of yours in this channel.");
+  await chooseAuthor(page, "theirs");
+  assert.deepStrictEqual(matchedIds(page, "pinned-log"), ["2", "4"]);
+  // Typed, the same list and the same filters: only the waiting deploy pin.
+  await search(page, "deploy");
+  await page.settle();
+  assert.deepStrictEqual(matchedIds(page, "pinned-log"), ["4"]);
+  await search(page, "step 8");
+  await page.settle();
+  assert.deepStrictEqual(matchedIds(page, "pinned-log"), []);
+  assert.equal(page.el("search-empty").textContent,
+    "No unread pinned messages from anyone else in this channel match that search.");
+  // NEGATIVE CONTROL: off again, the dealt-with pin is found by the same words.
+  await pressUnreadOnly(page);
+  assert.deepStrictEqual(matchedIds(page, "pinned-log"), ["8"]);
+
+  // Dates are terms, so they compose the same way: a window holding a read and a waiting
+  // message leaves the waiting one, and a window holding only the read one says so.
+  const dated = newPage();
+  dated.dealtWith.add("1");
+  await signIn(dated);
+  await showDiscord(dated, [
+    message({ id: "1", content: "kestrel, dealt with", timestamp: "2026-08-10T09:00:00Z" }),
+    message({ id: "2", content: "kestrel, waiting", timestamp: "2026-08-18T09:00:00Z" }),
+    message({ id: "3", content: "lunch", timestamp: "2026-08-18T10:00:00Z" }),
+  ]);
+  await pressUnreadOnly(dated);
+  await search(dated, "kestrel after:2026-08-01");
+  await dated.settle();
+  assert.deepStrictEqual(matchedIds(dated), ["2"], "a date window brought the read hit back");
+  await search(dated, "kestrel before:2026-08-15");
+  await dated.settle();
+  assert.deepStrictEqual(matchedIds(dated), []);
+  assert.equal(dated.el("search-empty").textContent,
+    "No unread messages loaded so far match that search.");
+});
+
+test("`#3506 mobile-search-unread-only`: over the cards, Links empties them in the toggle's words and whose messages keeps its own explanation", async () => {
+  const { page } = await unpackPage(null, ["703"]);
+  await pressUnreadOnly(page);
+  assert.deepStrictEqual(shownCards(page), ["spaces/A/threads/raw"], "the premise: one waiting card");
+  // No thread here holds a link, so Links beside the toggle empties the cards.
+  await page.el("links-filter").click();
+  await page.settle();
+  assert.deepStrictEqual(shownCards(page), []);
+  assert.equal(page.el("side-list-state").textContent,
+    "No unread threads with a link among the threads loaded so far.");
+  await page.el("links-filter").click();
+  await page.settle();
+  assert.deepStrictEqual(shownCards(page), ["spaces/A/threads/raw"]);
+  // In the Threads view whose messages hides every card whatever its read state, so blaming
+  // Unread only for that would be false: the author filter's own explanation stays.
+  await page.el("channel-view-threads").click();
+  await page.settle();
+  await chooseAuthor(page, "mine");
+  assert.equal(page.el("search-empty").textContent,
+    "This is a list of threads, and who wrote what is in their messages — open a thread to see it.");
+});
+
+test("`#3506 mobile-search-unread-only`: a deselected bucket chip isn't blamed on the toggle, and an Undo brings a far card back", async () => {
+  const page = await serverSearchPage();
+  const read = message({ id: "150", content: "an old answer, dealt with", timestamp: "2026-08-02T09:00:00Z" });
+  const waiting = message({ id: "151", content: "an old answer, waiting", timestamp: "2026-08-02T10:00:00Z" });
+  // The server's marks follow what this page does, as the real one's do.
+  let dismissed = ["150"];
+  page.serverSearch = async () => searchAnswer([read, waiting], [searchedScope({ dismissed })]);
+  await searchServer(page, "answer");
+  await pressUnreadOnly(page);
+  page.expireTimers(SERVER_SEARCH_DELAY_MS);
+  await page.settle();
+  assert.deepStrictEqual(placedHitIds(page), ["151"], "the premise: the waiting far hit stands");
+  const chip = page.el("search-bucket-main");
+  assert.equal(chip.hidden, false, "the main chip isn't standing");
+  // Turn the chip holding the loaded rows off. Rows the filters chose are standing behind a
+  // chip that says how many it holds, so no sentence claims nothing unread matched.
+  await chip.click();
+  await page.settle();
+  assert.equal(chip.getAttribute("aria-pressed"), "false");
+  assert.equal(page.el("search-empty").hidden, true,
+    `a deselected chip was blamed on Unread only: ${page.el("search-empty").textContent}`);
+  await chip.click();
+  await page.settle();
+  assert.deepStrictEqual(placedHitIds(page), ["151"]);
+
+  // Done on the far card, then a fresh answer that names it dismissed, then the Undo beside
+  // it. The page's own set can't tell a message put back here from one it never met, so this
+  // is the read ledger outranking the answer's marks.
+  await doneButton(page.el("discord-log").children.find((li) => li.getAttribute("data-id") === "151")).click();
+  await page.settle();
+  assert.deepStrictEqual(placedHitIds(page), [], "a far card just marked Done stayed");
+  dismissed = ["150", "151"];
+  await pressUnreadOnly(page);
+  await pressUnreadOnly(page);
+  page.expireTimers(SERVER_SEARCH_DELAY_MS);
+  await page.settle();
+  assert.deepStrictEqual(placedHitIds(page), [], "the premise: the answer names it dismissed");
+  assert.equal(page.el("undo-dismiss").hidden, false, "the Done offers no Undo");
+  await page.el("undo-dismiss").click();
+  await page.settle();
+  assert.deepStrictEqual(placedHitIds(page), ["151"],
+    "the Undo couldn't bring the far card back until a new search ran");
+});
+
+test("`#3506 mobile-search-unread-only`: the bar's regimes name themselves, and the chrome under it is priced once", () => {
+  // One place decides each threshold, from the column the bar stands in. The head room used to
+  // restate the hang as a 401px window query, so moving the hang left a band paying for the bar
+  // twice, and the count hid by window until a dragged 300px column in a 1000px window wrapped
+  // the X onto a third row. No window query decides any of the bar's shape now.
+  assert.equal(sourceConstant("SEARCH_ROWS_UNDER_PX"), 720);
+  assert.equal(sourceConstant("SEARCH_HUNG_AT_PX"), 410);
+  assert.equal(sourceConstant("SEARCH_TIGHT_AT_PX"), 380);
+  assert.equal(sourceConstant("SEARCH_CRAMPED_AT_PX"), 340);
+  assert.equal(sourceConstant("SEARCH_NARROWEST_AT_PX"), 290);
+  assert.match(PAGE_CODE, /measureSearchRoom[\s\S]*?channel-freshness-anchor/,
+    "nothing measures the column the bar stands in");
+  assert.match(PAGE_CODE, /new ResizeObserver\(\(\) => measureSearchRoom\(\)\)\.observe\(el\("channel-freshness-anchor"\)\)/,
+    "a dragged split or a turned tablet wouldn't change the bar's shape");
+  // The stack: each piece of chrome names its own room, and the rules that
+  // place what's under it sum those rooms and nothing else. The bar's
+  // extra height requires Labels, because the call's bar never takes rows
+  // and three rules used to price a second row over it anyway.
+  assert.ok(CSS.includes("#screen-main[data-search-rows][data-labels] :is(#scroll-area"),
+    "the two-row room doesn't require the labels that cause it");
+  assert.ok(CSS.includes("--search-bar-extra: calc(2 * var(--toggle-hit) + 11px - var(--search-bar) + var(--search-count-line));"),
+    "the long count's line isn't in the bar's room");
+  assert.ok(CSS.includes('[data-link-kinds="chips"]'),
+    "the Links menu is priced as one row whatever it draws");
+  const bucket = cssBlock("#search-bucket-row:not([hidden])");
+  assert.match(bucket, /--search-bar-extra\) \+ var\(--search-kinds-room\) \+ var\(--search-disc-room\)/,
+    "the bucket panel doesn't stand under the whole stack");
+  const head = cssBlock("#screen-main[data-searching] #scroll-area");
+  assert.match(head, /padding-top:/, "the bar's head room went");
+  assert.equal(head.match(/calc\(var\(--float-line\)[^;]+/g)?.length, 2,
+    "the head padding and the scroll padding aren't the same room");
+  // Over the thread list the discs stay in the bar: the hung rules exclude
+  // the list, so they can't meet that heading however tall it stands.
+  for (const id of ["search-unread-only", "search-entire-threads"]) {
+    assert.ok(CSS.includes(`:not([data-columns="list"])[data-searching] #${id}`),
+      `${id} can hang over the thread list's heading`);
+  }
+  assert.doesNotMatch(CSS, /@media \(min-width: 401px\)/,
+    "a width query is restating a regime the column already names");
+  assert.doesNotMatch(CSS, /@media \(max-width: (340|380|410|414|480)px\)[^}]*\{[^}]*(search-count|search-bucket|author-filter|search-unread)/,
+    "a window query decides the bar's shape again, so two columns can't follow it");
+  // Exact state in the page's own words, off and on.
+  assert.match(PAGE_CODE, /"Unread only: on\. Press to show everything"/);
+  assert.match(PAGE_CODE, /"Unread only: show only what you haven't dealt with\."/);
 });

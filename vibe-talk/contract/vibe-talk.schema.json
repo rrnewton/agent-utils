@@ -4285,6 +4285,16 @@
           "$ref": "#/$defs/ChannelInfo",
           "description": "The channel."
         },
+        "dismissed": {
+          "description": "Which of this channel's hits in either partition the reader has\ndismissed (`#3506 mobile-search-unread-only`), cut to the\nhits as a timeline cuts its marks to its page. The page's own set\nonly covers its window, so without this an old read hit would stand\nunder Unread only as if nobody had dealt with it. Own messages are\nanswered as a read-scope read answers them — decided in the answer,\nnever recorded — because searching the copy isn't a read of the\nchannel. Absent where the channel wasn't searched, and from an\nolder server; either way the page can't prove a far hit unread, so\nit doesn't stand under the toggle. An empty list is a searched\nchannel whose hits are all still waiting, which is why this isn't\nskipped when it's empty.",
+          "items": {
+            "$ref": "#/$defs/MessageId"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "dropped_ms": {
           "description": "When the channel's latest update was dropped, provider time: the \"may be stale since\"\ntime for `stale`. Absent when no update was dropped.",
           "format": "int64",

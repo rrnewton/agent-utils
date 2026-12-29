@@ -26,6 +26,14 @@ export interface ServerSearchState {
   /** Transcript hits, apart from `hits` (`#1608`): hidden by default behind the bucket chip. */
   transcriptHits: Message[];
   scopes: SearchScope[];
+  /**
+   * `#3506`: which hits the reader has dismissed, by channel, gathered over
+   * every page asked for — `scopes` itself is only the latest answer's,
+   * while the hits accumulate. A channel stands here exactly when a scope
+   * named its dismissals, empty list included, so an older server's hits
+   * can't be proved unread and don't stand under Unread only.
+   */
+  dismissed: Map<string, Set<string>>;
   /** Messages the server tested, over every page asked for. */
   examined: number;
   /** Where the next page continues (`below`), or null for none. */
@@ -74,7 +82,7 @@ export interface ServerSearch {
 /** Nothing searched yet. */
 export function createServerSearch(deps: ServerSearchDependencies): ServerSearch {
   let serverSearch: ServerSearchState = {
-    key: "", ticket: 0, loading: false, failed: "", hits: [], transcriptHits: [], scopes: [], examined: 0, resume: null,
+    key: "", ticket: 0, loading: false, failed: "", hits: [], transcriptHits: [], scopes: [], dismissed: new Map(), examined: 0, resume: null,
   };
   let serverSearchTimer: TimerHandle | null = null;
   /** Whether the search covers every channel (`#search-all-channels`). */
@@ -95,6 +103,13 @@ export function createServerSearch(deps: ServerSearchDependencies): ServerSearch
       const freshTranscripts = (answer.transcript_hits || []).filter((hit) => !knownTranscripts.has(`${hit.channel_id} ${hit.id}`));
       state.transcriptHits = [...state.transcriptHits, ...freshTranscripts];
       state.scopes = answer.scopes;
+      for (const scope of answer.scopes) {
+        if (!Array.isArray(scope.dismissed)) continue;
+        const channel = String(scope.channel.id);
+        const held = state.dismissed.get(channel) || new Set<string>();
+        for (const id of scope.dismissed) held.add(String(id));
+        state.dismissed.set(channel, held);
+      }
       state.examined += answer.scopes.reduce((sum, scope) => sum + scope.examined, 0);
       state.resume = typeof answer.resume_below_ms === "number" ? answer.resume_below_ms : null;
       state.failed = "";
@@ -121,7 +136,7 @@ export function createServerSearch(deps: ServerSearchDependencies): ServerSearch
       if (serverSearchTimer !== null) deps.clock.clearTimeout(serverSearchTimer);
       serverSearchTimer = null;
       serverSearch = { key, ticket: serverSearch.ticket + 1, loading: key !== "" && open, failed: "",
-        hits: [], transcriptHits: [], scopes: [], examined: 0, resume: null };
+        hits: [], transcriptHits: [], scopes: [], dismissed: new Map(), examined: 0, resume: null };
       // Closing the search clears the server's section at once; that is the
       // reader's act, not a keystroke of typing.
       if (key === "") {

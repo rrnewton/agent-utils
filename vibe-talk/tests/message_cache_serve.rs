@@ -235,8 +235,12 @@ struct Deployment {
 }
 
 async fn deployment(tag: &str) -> Deployment {
+    deployment_from(tag, &testing::config_toml()).await
+}
+
+async fn deployment_from(tag: &str, text: &str) -> Deployment {
     let dir = TempDir::new(tag);
-    let (mut state, fake, _voice) = testing::state_from_toml(&testing::config_toml());
+    let (mut state, fake, _voice) = testing::state_from_toml(text);
     let read = ChannelId(READ_CHANNEL.to_owned());
     let ids = (0..12)
         .map(|n| fake.seed_at(&read, "Ada", &format!("message {n}"), T0 + n * MINUTE))
@@ -1676,6 +1680,157 @@ async fn a_search_of_the_servers_copy_finds_what_it_holds_newest_first_and_pages
     )
     .await;
     assert_eq!(hit_texts(&next), ["message 9", "message 8"]);
+}
+
+#[tokio::test]
+async fn a_search_names_which_of_its_hits_the_reader_has_dismissed() {
+    // `#3506 mobile-search-unread-only`: the page's own dismissal
+    // set only covers its window, so a far hit would stand under Unread only
+    // as a guess. Each scope names the marks among the hits it actually
+    // hands out, an empty list included, and the search records nothing.
+    let d = deployment("cache-search-dismissed").await;
+    d.fill_timeline().await;
+    let all = ok(&d.state, &search_path(READ_CHANNEL, "message"), WRITE_TOKEN).await;
+    let id_of = |text: &str| {
+        all["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .find(|m| m["content"] == text)
+            .and_then(|m| m["id"].as_str())
+            .expect("the message")
+            .to_owned()
+    };
+    let channel = ChannelId(READ_CHANNEL.to_owned());
+    // One hit of the search below, and one message that search won't hand out.
+    d.state
+        .store
+        .dismiss(
+            &channel,
+            &[
+                MessageId(id_of("message 10")),
+                MessageId(id_of("message 5")),
+            ],
+        )
+        .await
+        .expect("the marks are stored");
+    let before = d.state.store.dismissals(&channel).await.expect("reads");
+    let body = ok(
+        &d.state,
+        &search_path(READ_CHANNEL, "MESSAGE 1"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(hit_texts(&body), ["message 11", "message 10", "message 1"]);
+    assert_eq!(
+        body["scopes"][0]["dismissed"],
+        serde_json::json!([id_of("message 10")]),
+        "the scope didn't name exactly the dismissed hits it handed out: {body}"
+    );
+    // A searched channel whose hits are all waiting says so with an empty
+    // list, which is how the page tells it from a server that can't say.
+    let body = ok(
+        &d.state,
+        &search_path(READ_CHANNEL, "message 3"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        body["scopes"][0]["dismissed"],
+        serde_json::json!([]),
+        "{body}"
+    );
+    // The page asks as a reader too, and searching the copy decided nothing.
+    let body = ok(
+        &d.state,
+        &search_path(READ_CHANNEL, "MESSAGE 1"),
+        READ_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        body["scopes"][0]["dismissed"],
+        serde_json::json!([id_of("message 10")]),
+        "{body}"
+    );
+    assert_eq!(
+        d.state.store.dismissals(&channel).await.expect("reads"),
+        before,
+        "a search recorded read state"
+    );
+}
+
+#[tokio::test]
+async fn a_search_answers_an_undecided_own_message_as_read() {
+    // `#3506 mobile-search-unread-only`: the claim the page rests on when
+    // an old own message doesn't stand under Unread only. Ada is the owner
+    // here and no read has met her messages — the cache was filled as a
+    // reader, who decides nothing — so the search itself is the first thing
+    // to meet them, apart from the sightings the background fill queued.
+    // That queue is exactly where this went wrong: `dismissed_within` read
+    // the store's marks first, settling then decided the queued sightings
+    // and left nothing undecided to answer, so the search called the
+    // owner's own messages waiting from both sides at once.
+    let text = testing::config_toml().replace(
+        "[discord]\n",
+        "[discord]\nowner_user_id = \"2000000000000000001\"\n",
+    );
+    let d = deployment_from("cache-search-own", &text).await;
+    let channel = ChannelId(READ_CHANNEL.to_owned());
+    ok(
+        &d.state,
+        &path(READ_CHANNEL, "/timeline?view=main&limit=50"),
+        READ_TOKEN,
+    )
+    .await;
+    filled(&d.state).await;
+    assert!(
+        d.state
+            .store
+            .dismissals(&channel)
+            .await
+            .expect("reads")
+            .is_empty(),
+        "the premise: a reader's fill decided the owner's messages"
+    );
+    for token in [READ_TOKEN, WRITE_TOKEN] {
+        let body = ok(&d.state, &search_path(READ_CHANNEL, "MESSAGE 1"), token).await;
+        assert_eq!(hit_texts(&body), ["message 11", "message 10", "message 1"]);
+        let hits: Vec<&str> = body["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .filter_map(|hit| hit["id"].as_str())
+            .collect();
+        let named: Vec<&str> = body["scopes"][0]["dismissed"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no dismissed list: {body}"))
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            named.len(),
+            hits.len(),
+            "an undecided own hit wasn't answered as read: {body}"
+        );
+        assert!(
+            hits.iter().all(|id| named.contains(id)),
+            "the scope named other ids than its hits: {body}"
+        );
+        // The hub's queued sightings are the server's own, and any read
+        // lets it decide them (`own_read`); what the search mustn't do is
+        // decide a message on its own account, which the lowered caller
+        // is what holds. Either token therefore leaves the same store.
+        assert_eq!(
+            d.state
+                .store
+                .dismissals(&channel)
+                .await
+                .expect("reads")
+                .len(),
+            d.ids.len(),
+            "the queued sightings weren't the ones decided"
+        );
+    }
 }
 
 #[tokio::test]

@@ -64,6 +64,12 @@ export interface OlderWalksDependencies {
   filterKey(): string;
   linkKindsHidden(): Iterable<string>;
   authorChoosing(): string;
+  /** `#3506`: Unread only on the search bar. Optional for doubles. */
+  unreadOnly?(): boolean;
+  /** `#3506`: whether a message is still to do, against `done` where given (`stillToDo`). Optional for doubles. */
+  stillToDo?(message: Message, done?: ReadonlySet<string>): boolean;
+  /** `#3506`: whether this page wrote a read act for the message (the read ledger's `written`). */
+  readWritten?(id: string): boolean;
   pinsOnly(): boolean;
   readRunsSuspended(): boolean;
   screensView(): string;
@@ -121,7 +127,7 @@ export interface OlderWalksDependencies {
   /** `#1608`: a transcript hit tapped — open the Transcripts view at that message. */
   openTranscriptHit?(hit: Message): void;
   serverSearchOwner: {
-    state(): { key: string; ticket: number; loading: boolean; failed: string; hits: Message[]; transcriptHits?: Message[]; scopes: SearchScope[]; examined: number; resume: number | null };
+    state(): { key: string; ticket: number; loading: boolean; failed: string; hits: Message[]; transcriptHits?: Message[]; scopes: SearchScope[]; dismissed?: Map<string, Set<string>>; examined: number; resume: number | null };
     allChannels(): boolean;
     schedule(key: string, open: boolean): void;
     chooseAllChannels(on: unknown): void;
@@ -213,6 +219,8 @@ export interface OlderWalks {
   chooseSearchAllChannels(on: boolean): void;
   renderRepliesSearch(): void;
   renderServerSearch(): void;
+  /** `#3506`: a change to the room at the lists' head, with both scrollers' readers held. */
+  holdingHeadChange(mutate: () => void): void;
   serviceWords(): string;
   repliesFloor(): number | null;
   repliesSearchOffered(): boolean;
@@ -380,7 +388,7 @@ export function mountOlderWalks(deps: OlderWalksDependencies): OlderWalks {
 
 const searchKey = () => JSON.stringify([filterKey(), searchField.open() ? searchIdentity(searchField.query()) : null, searchField.open() && searchField.links(),
   searchField.linksUrlsOnly?.() || false, searchField.linksIncludeText?.() || false,
-  [...linkKinds.hidden()], authorChoosing(), readModes.mode()]);
+  [...linkKinds.hidden()], authorChoosing(), Boolean(deps.unreadOnly?.()), readModes.mode()]);
 
 /**
  * Whether the step back of the column being worked on offers to search further back: a filter choosing
@@ -1003,9 +1011,10 @@ function searchedLoadedHits(): number {
  * 465px, counts that wrapped the chips onto a second row carried a
  * scrolled card 46.4px down the screen while the hidden Main behind it
  * absorbed the correction. Every caller here can do that — the measured
- * rows, the room first reserved or dropped, the server line at Main's
- * foot, whose change simply won't move the cards — so the cards are
- * held here, once, beside Main rather than instead of it: Main stays
+ * rows, the room first reserved or dropped, the long count's line
+ * (`#3506 mobile-search-unread-only`, through `writeSearchCount`), and
+ * the server line at Main's foot, whose change simply won't move the
+ * cards — so the cards are held here, once, beside Main rather than instead of it: Main stays
  * laid out behind the list and its reader's place is still real.
  *
  * The hold is in viewport coordinates, because it has to be.
@@ -1100,7 +1109,10 @@ function markBuckets(on: boolean): void {
  * the phone's own font decide whether three chips share a line, and
  * guessing two rows at phone width left a whole row of blank space above
  * the thread list wherever they did, while larger type wrapped them to
- * three and the panel covered the heading instead.
+ * three and the panel covered the heading instead. `#3506
+ * mobile-search-unread-only`'s column regimes need the same measurement,
+ * since a guess spread over every two-row column left a typed search at
+ * 600px with 54px of nothing under a one-row panel.
  */
 function bucketRows(): number | null {
   const row = el("search-bucket-row");
@@ -1406,6 +1418,44 @@ let bucketHitsCache: { key: string; grouped: Map<string, Message[]> } | null = n
  * answer state: `serverFreshHits` builds the held-message map and scans
  * every row on screen, and both the chip render and the fold asked for
  * the grouping per answer, paying that walk twice (search-typing-fast). */
+/**
+ * `#3506 mobile-search-unread-only`: whether a far hit is still
+ * unread. This page's dismissal set only covers its window, so the server
+ * names which of its hits you've dismissed, by channel, and they're judged
+ * with the same `stillToDo` a loaded row is — noise and hidden empties
+ * included. Another channel's hit isn't exempt: its scope named its marks
+ * too. A channel no scope named them for (an older server, or one that
+ * wasn't searched) can't prove a hit unread, so the hit doesn't stand
+ * rather than standing as a guess. Local facts still count for this
+ * channel: a message the page already holds is judged by the page, since a
+ * thread view's offers include held messages no server answer has met yet,
+ * and a read act this page wrote outranks the answer's marks either way.
+ * That second one needs the ledger (`readWritten`), because the page's own
+ * set can't tell a message put back here from one it never met: without
+ * it a Done took its far card away, but the Undo beside it couldn't bring
+ * the card back until a new search ran.
+ *
+ * One seam stays, and the issue says so plainly. This judges the hit
+ * itself, where a loaded Main root also stands for its unread replies. A
+ * far root you've dismissed whose replies don't match the words therefore
+ * doesn't stand, even while those replies are waiting; the replies aren't
+ * hits, and no scope names a thread's unread state. If a reply does match,
+ * it stands as its own Threads hit.
+ */
+function hitUnread(hit: Message, held?: Map<string, Message>): boolean {
+  if (!searchField.open() || !deps.unreadOnly?.()) return true;
+  const channel = String(hit.channel_id);
+  const here = channel === String(selectedChannelId() || "");
+  if (here && (held?.has(String(hit.id)) || deps.readWritten?.(String(hit.id)))) {
+    return !deps.stillToDo || deps.stillToDo(hit);
+  }
+  const dismissed = serverSearchNow().dismissed?.get(channel);
+  if (!dismissed) return false;
+  if (deps.stillToDo && !deps.stillToDo(hit, dismissed)) return false;
+  if (!deps.stillToDo && dismissed.has(String(hit.id))) return false;
+  return !here || !deps.stillToDo || deps.stillToDo(hit);
+}
+
 function bucketHits(): Map<string, Message[]> {
   const now = serverSearchNow();
   const key = `${now.ticket}|${now.hits.length}|${(now.transcriptHits || []).length}|` +
@@ -1420,8 +1470,12 @@ function bucketHits(): Map<string, Message[]> {
   // at all: no card, no seam, no count — so a growth never gives way to a row the filter hides.
   const passes = deps.cardFilter && deps.serverCardNode ? deps.cardFilter() : null;
   const channel = String(selectedChannelId() || "");
+  const heldHere = threadScoped() ? heldMessagesById() : undefined;
   for (const hit of serverFreshHits()) {
     const id = hitBucket(hit);
+    // `#3506`: before any card is built, so a read hit gets no card, no
+    // seam and no count, in this channel or in another.
+    if (!hitUnread(hit, heldHere)) continue;
     if (passes && String(hit.channel_id) === channel && !passes(placedCard(hit, id))) continue;
     const held = grouped.get(id);
     if (held) held.push(hit);
@@ -1600,7 +1654,7 @@ function transcriptBucketHits(): Message[] {
   const held = heldMessagesById();
   const onScreen = onScreenMessageIds();
   return [...(serverSearchNow().transcriptHits || [])]
-    .filter((hit) => !held.has(String(hit.id)) && !onScreen.has(String(hit.id)))
+    .filter((hit) => !held.has(String(hit.id)) && !onScreen.has(String(hit.id)) && hitUnread(hit, held))
     .sort(byHitTime);
 }
 
@@ -1672,7 +1726,19 @@ function cardFilterKey(): string {
   const author = authorChoosing();
   // Who "me" is decides Mine and Theirs (review F2): a choice in Settings, or our own account learned, judges again.
   const who = author !== "everyone" && deps.identityRevision ? deps.identityRevision() : 0;
-  return JSON.stringify([searchField.open() && searchField.links(), searchField.linksUrlsOnly?.() || false, searchField.linksIncludeText?.() || false, [...linkKinds.hidden()], author, who]);
+  // `#3506`: Unread only, and which of the answer's hits read state drops
+  // now. The toggle alone wouldn't recount a Done made on a far card, or a
+  // put-back, or marks a later page of the same search brought; the hits
+  // are a few hundred at most, and only while the toggle stands.
+  const unread = searchField.open() && Boolean(deps.unreadOnly?.());
+  const now = serverSearchNow();
+  const held = unread && threadScoped() ? heldMessagesById() : null;
+  const dropped = unread
+    ? [...now.hits, ...(now.transcriptHits || [])]
+      .filter((hit) => !hitUnread(hit, held ?? undefined))
+      .map((hit) => `${hit.channel_id} ${hit.id}`)
+    : [];
+  return JSON.stringify([searchField.open() && searchField.links(), searchField.linksUrlsOnly?.() || false, searchField.linksIncludeText?.() || false, [...linkKinds.hidden()], author, who, unread, dropped]);
 }
 
 /** `#2426` R4: the hit each placed card stands for, so the reader's acts can fold it (no read). */
@@ -2765,7 +2831,7 @@ function renderOlderControl() {
   }
 
   return {
-    measureFarSeams,
+    measureFarSeams, holdingHeadChange,
     renderOlderControl, olderControlPressed, searchOlder, searchOlderFromField,
     searchReplies, searchOffered, searchKey, endSearchWalks, endSearchWalk, stopSearchWalk,
     renderSearchOlderNote, historyReach, renderServerSearch, searchFurtherPressed, chooseSearchAllChannels, renderRepliesSearch, scheduleServerSearch, retireStaleBuckets, channelViewWords, oldestLoadedMs, toggleServerHits, toggleBucket, serviceWords, repliesFloor, repliesSearchOffered, allCover, allLoaded, repliesKey, endRepliesWalk, bucketOnFor, foldCounts, serverAskBelowMs, serverAnsweredWholeHistory, foldsOnClear,

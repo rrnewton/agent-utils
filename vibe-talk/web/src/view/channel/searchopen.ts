@@ -31,6 +31,8 @@ export interface SearchOpenDependencies {
   setPinnedOnly(on: boolean): void;
   /** `#1852`: Whole threads lives in this bar too, and goes with it on close. */
   setEntireThreads(on: boolean): void;
+  /** `#3506`: Unread only lives in this bar too, and goes with it on close. Optional for doubles. */
+  setUnreadOnly?(on: boolean): void;
   /** `#1853`: shut the Labels drop-down with its bar. Optional for doubles. */
   closeLabelsPanel?(): void;
   setAuthorFilter(author: string): void;
@@ -92,6 +94,10 @@ export function createSearchOpenControl(deps: SearchOpenDependencies): SearchOpe
       // `#1852`: so does Whole threads — reading or replying never touches it,
       // only closing the bar (or the toggle itself) turns it off.
       deps.setEntireThreads(false);
+      // `#3506`: so does Unread only — a list quietly missing everything
+      // read, behind a control that isn't on screen, is exactly the state
+      // this bar's filters must never leave behind.
+      deps.setUnreadOnly?.(false);
       // `#1853`: and its Labels drop-down, panel and all.
       deps.closeLabelsPanel?.();
       // `#251 author-filter`. And whose messages.
@@ -112,8 +118,14 @@ export function createSearchOpenControl(deps: SearchOpenDependencies): SearchOpe
       } catch {
         // A host without the frame keeps the screen's own mark.
       }
+      // `#3506`: inside the hold, because this render is what says
+      // whether Labels stands, and the bar's second row is priced from
+      // that. Rendered after the hold, the row's 51px landed above a
+      // scrolled reader with nothing keeping their place — the old sheet
+      // hid it by pricing a second row whether Labels stood or not,
+      // which is what left the call view paying for one.
+      deps.renderControlBar();
     });
-    deps.renderControlBar();
     // The pill shares the line the bar grows along, and gives way to it.
     deps.renderChannelFreshness();
     // Both columns: there is one search bar. `#229 desktop-two-column`.

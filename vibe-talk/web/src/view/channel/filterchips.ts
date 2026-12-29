@@ -25,6 +25,9 @@ export interface FilterChipsDependencies {
   /** Whether only the messages with links are shown, and showing only them or all again. */
   linksOnly(): boolean;
   setLinksOnly(on: boolean): void;
+  /** `#3506`: whether Unread only stands, and turning it on or off. Optional for doubles. */
+  unreadOnly?(): boolean;
+  setUnreadOnly?(on: boolean): void;
   /** Everyone, Mine, Theirs, in turn. */
   cycleAuthorFilter(): void;
   /** Whether a kind of link is hidden, and showing or hiding it. */
@@ -142,6 +145,13 @@ export function mountFilterChips(deps: FilterChipsDependencies): FilterChips {
       if (!within(el("link-kinds")) && !within(el("links-filter"))) deps.setLinksMenuOpen?.(false);
     }, { capture: true });
   }
+  // `#3506 mobile-search-unread-only`. Unread only, and the cards
+  // are filtered by the same act at once, as Links filters them: with
+  // nothing typed this is the unread listing itself.
+  listen(el("search-unread-only"), "click", () => {
+    deps.setUnreadOnly?.(!deps.unreadOnly?.());
+    if (deps.sideColumnUp()) deps.refilterSideCards();
+  });
   // `#251 author-filter`. Everyone, Mine, Theirs, in turn.
   listen(el("author-filter"), "click", () => deps.cycleAuthorFilter());
   // `#212 link-filter`. And each kind of link under it, a toggle of its own.

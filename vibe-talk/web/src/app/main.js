@@ -2776,6 +2776,7 @@ const doneAct = createDoneAct({
   // strike in the same turn — the event the row itself moves on.
   // `#2265`: with the ids the act moved, so every summary citing them restyles.
   onReadStateChanged: (ids) => refreshDiscussStrikes(ids),
+  unreadOnly: () => unreadOnly(),
   doneHeldHere: (ids) => doneHeldHere(ids), doneSettlesHere: () => doneSettlesHere(),
   followDoneEverywhere: (ids, column) => followDoneEverywhere(/** @type {any} */ (ids), /** @type {any} */ (column)),
   guardQuietly: (fn) => guardQuietly(fn), heldDonePart: (held, ids) => heldDonePart(/** @type {any} */ (held), /** @type {any} */ (ids)),
@@ -3559,6 +3560,8 @@ const searchRows = createSearchRows({
   selectionView: () => selection().view,
   authorChoosing: () => authorChoosing(),
   authorPasses,
+  // `#3506 mobile-search-unread-only`: the one read rule, owned far below.
+  rowIsRead: (row) => rowIsRead(row),
   authorEmptySentence: (a, b, c) => authorEmptySentence(a, b, c),
   gatheredParent,
   putRepliesBack,
@@ -3591,6 +3594,9 @@ const searchRows = createSearchRows({
   floatingClearance: (area) => floatingClearance(area),
   bucketOn: (id) => bucketOnFor(id),
   foldCounts: () => foldCounts(),
+  // `#3506`: the long count's line moves the room at both lists' head, held
+  // by the older walks' own hold (mounted below; only asked once a search runs).
+  holdingHeadChange: (mutate) => olderWalks.holdingHeadChange(mutate),
   placeInlineReply: () => placeInlineReply(),
   placeRowsInPlaceAgain: () => placeRowsInPlaceAgain(),
   replyDocked: () => replyState.docked,
@@ -3631,7 +3637,7 @@ const {
   listEmptied, drawSeams, seamsAfterMidnight, openSearchGap, inOpenedGap,
   rowsChosen, rowDay, markSearchHits: markSearchHitsPass, messageMatches, threadsWithHits, rowMatches,
   linkTerms, threadsWithLinkHits, threadsWithLinks, rowLinkMatch, rowHasLink,
-  sayCardCount, openedGaps, placeSeam, seamDrawn, setEntireThreads, entireThreads, renderSearchScope, placedCardFilter,
+  sayCardCount, openedGaps, placeSeam, seamDrawn, setEntireThreads, entireThreads, setUnreadOnly: setUnreadOnlyState, unreadOnly, renderSearchScope, placedCardFilter,
 } = searchRows;
 // The search's passes, as the client debug mode's spans (`#2276`): the typing-fast pass inside the key,
 // and the full pass (the settled one runs it, under `search-settled`).
@@ -3869,6 +3875,9 @@ const searchOpenControl = createSearchOpenControl({
   setEntireThreads: (on) => { setEntireThreads(on); el("search-entire-threads").setAttribute("aria-pressed", String(on)); },
   closeLabelsPanel: () => { labelsFilterRef?.setOpen(false); },
   setAuthorFilter: (author) => setAuthorFilter(author),
+  // `#3506`: closing the bar takes Unread only away with the rest. Rowlinks
+  // owns the act and is composed below, so the call lands then.
+  setUnreadOnly: (on) => setUnreadOnly(on),
   hidingRead: () => hidingRead(),
   holdingReader,
   renderControlBar: () => renderControlBar(),
@@ -3943,6 +3952,8 @@ const rowLinksOwner = createRowLinks({
   searchOpen: () => searchField.open(),
   linksOn: () => searchField.links(),
   setLinks: (on) => searchField.setLinks(on),
+  unreadOn: () => unreadOnly(),
+  setUnread: (on) => setUnreadOnlyState(on),
   linksUrlsOnly: () => searchField.linksUrlsOnly(),
   setLinksUrlsOnly: (on) => searchField.setLinksUrlsOnly(on),
   linksIncludeText: () => searchField.linksIncludeText(),
@@ -3961,7 +3972,7 @@ const rowLinksOwner = createRowLinks({
 });
 const {
   authorFilters, showRowLinks, shownLinkCount, takeDownRowLinks, heldLinks, showingLinks, filterPlace,
-  setLinksOnly, authorChoosing, setAuthorFilter, cycleAuthorFilter, authorEmptySentence,
+  setLinksOnly, setUnreadOnly, authorChoosing, setAuthorFilter, cycleAuthorFilter, authorEmptySentence,
   setLinkKindShown, setLinksRaw, renderLinkKinds, renderLinkKindCounts, hiddenKindNames,
 } = rowLinksOwner;
 
@@ -8233,6 +8244,7 @@ const cardRuns = createCardRuns({
   threadsWithHits: (node) => threadsWithHits(/** @type {any} */ (node)),
   openedCardGaps: (create) => openedCardGaps(create),
   hidingRead: () => hidingRead(),
+  unreadOnly: () => unreadOnly(),
   rowMatches: (row, node, text) => rowMatches(row, /** @type {any} */ (node), text),
   markReplyMatch: (row, inReplies) => markReplyMatch(row, inReplies),
   markSearchHits: (row, terms) => markSearchHits(row, /** @type {any} */ (terms)),
@@ -8975,7 +8987,7 @@ const timelineView = createTimelineView({
   restoreSelectionIn: (area, selection) => restoreTextSelectionIn(area, selection),
   combineOn: () => combineSwitch.on(), columns, sideShowing, openThreadRootId,
   isOpenThreadRoot, readRunWords, placeInReadRun, runDaysOf, renderReplyLinks, leftEl, isPinnedId,
-  cardRunKey, cardRunRows, screensScreen: () => screens.screen(), searchField, authorChosen: () => authorFilters.chosen(), searchTyped, stillToDo, cardsDrawnForget: () => cardsDrawn.forget(), renderSideColumn, keepSelection,
+  cardRunKey, cardRunRows, screensScreen: () => screens.screen(), searchField, authorChosen: () => authorFilters.chosen(), unreadOnly: () => unreadOnly(), searchTyped, stillToDo, cardsDrawnForget: () => cardsDrawn.forget(), renderSideColumn, keepSelection,
   syncCanonDismissed, olderTriggerPx: OLDER_TRIGGER_PX, threadPresence, openThreadName,
   captureScroll, restoreScroll, screensView: () => screens.view(), renderJumpNewest,
   nudge: (area, delta) => scrollKeeping.nudge(area, delta),
@@ -9013,6 +9025,7 @@ const olderWalks = mountOlderWalks({
   el, leftEl, selection, selectedChannelId, channelContextKey, viewKey, olderPages,
   channelStore, providerFacts, readModes, searchField, searchIdentity, searchTyped,
   filterKey, linkKindsHidden: () => linkKinds.hidden(), authorChoosing,
+  unreadOnly: () => unreadOnly(), stillToDo: (message, done) => stillToDo(message, done), readWritten: (id) => readLedger.written(id),
   pinsOnly: () => pinsView().only, readRunsSuspended, screensView: () => screens.view(),
   screensScreen: () => screens.screen(), rowDay, threadPresenceAny: () => threadPresence.any(),
   endFilterWalk, readerActed, pullFingerDown: () => pullToRefresh.fingerDown(), sideCardsShown,
@@ -9061,7 +9074,7 @@ el("transcripts-back").addEventListener("click", () => transcriptsView.closeDay(
  */
 const cardGaps = createCardGaps({
   leftEl, selectedChannelId, searchKey, rowShown, placeSeam, gapWords, cardGapWords,
-  keepingCardPlace, filterSideCards, applySearch, searchField, searchTyped, cardThread, idsOf,
+  keepingCardPlace, filterSideCards, applySearch, searchField, searchTyped, unreadOnly: () => unreadOnly(), cardThread, idsOf,
   openedCards: (key, create) => openedGaps.cards(key, create),
 });
 const { openedCardGaps, unpackBlocks, drawUnpackGaps, openUnpackGap, drawCardGaps, openCardGap, markReplyMatch } = cardGaps;
@@ -11770,6 +11783,8 @@ const filterChips = mountFilterChips({
   setSearchOpen: (open) => setSearchOpen(open),
   linksOnly: () => searchField.links(),
   setLinksOnly: (on) => setLinksOnly(on),
+  unreadOnly: () => unreadOnly(),
+  setUnreadOnly: (on) => setUnreadOnly(on),
   cycleAuthorFilter: () => cycleAuthorFilter(),
   linkKindHidden: (kind) => linkKinds.hidden().has(kind),
   setLinkKindShown: (kind, shown) => setLinkKindShown(kind, shown),

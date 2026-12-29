@@ -16,7 +16,7 @@ import { cycleView, PAGE_CODE, SETTINGS, ACKNOWLEDGED, ALICE, BOTTOM_SLACK_PX, B
   floatingLine, focusName, focused, foldButton, forwardPage, freshMessageData, freshMessagePage,
   gate, gatherChip, holdChannelReads, holdCountsRead, inboxChannel, inboxId, inboxOnMain,
   joiningChannel, json, jumpSaysArrived, keptAt, keyboardPage, keyboardPageAtTop, litIds, litRows,
-  longMessage, markupHolds, mdBoxes, mediaBody, message, messageCacheStatus, messageRows, mouseTo,
+  longMessage, markupHolds, mdBoxes, message, messageCacheStatus, messageRows, mouseTo,
   newPage, olderReads, outgoingRetry, outgoingRows, pagedChannel, passing, pickThread, pinChip,
   pinItem, pinnedIds, pinnedPlacePage, placeChannel, placeRow, pollOnce, press, pressHere,
   proposedDuringACall, quotePage, reReadChannel, readChannel, readModeSaid, readRunLineOf,
@@ -5496,28 +5496,33 @@ test("`#251 author-filter`: the author filter sits left of Links, only while the
   }
   assert.match(cssBlock("#author-filter .author-icon"), /display:\s*none/, "every state's icon is drawn at once");
   // The same square as Links, drawn by the same rules, abutting Links.
+  // The drawing rule is the first of each: `#3506`'s chrome rooms also
+  // stand on the hung discs, Links not among them, and a room draws nothing.
   for (const selector of ["#author-filter", "#author-filter::before", "#author-filter .icon"]) {
-    assert.deepStrictEqual(cssRules(CSS, selector), cssRules(CSS, selector.replace("author", "links")).slice(0, 1),
+    assert.deepStrictEqual(cssRules(CSS, selector).slice(0, 1), cssRules(CSS, selector.replace("author", "links")).slice(0, 1),
       `${selector} is not drawn by the rule that draws Links`);
   }
   assert.match(cssBlock("#author-filter + #links-filter"), /margin-left:\s*calc\(-1 \* var\(--bar-gap\)\)/);
-  // ...except on a narrow phone, where a third square on the line would take the field's room: there it
+  // ...except in a narrow column, where a third square on the line would take the field's room: there it
   // hangs under the bar's left end, and the list STARTS below it — its top edge moved down to the
-  // disc's foot and the room at its head given back — so a scrolled list runs under nothing.
-  const narrow = mediaBody("(max-width: 400px)");
-  assert.match(narrow, /#screen-main\[data-searching\] #author-filter\s*\{[^}]*position:\s*absolute[^}]*top:\s*calc\(100% \+ 1px \+ var\(--kinds-gap\)\)/,
-    "on a narrow phone the author filter does not hang under the bar");
-  const inset = /#screen-main\[data-searching\] #scroll-area\s*\{([^}]*)\}/.exec(narrow);
-  assert.ok(inset, "on a narrow phone the list is not placed under the author filter");
-  assert.match(inset[1], /--hang-foot:\s*calc\(var\(--float-line\) \+ var\(--search-bar\) \/ 2 \+ var\(--kinds-gap\) \+ var\(--toggle-hit\)\)/,
+  // disc's foot and the room at its head given back — so a scrolled list runs under nothing. Narrow is
+  // the column the bar stands in (`#3506`), measured, so two columns and a tablet hang it with a phone.
+  const narrow = CSS;
+  assert.match(narrow, /#screen-main\[data-search-hung\]\[data-searching\] #author-filter\s*\{[^}]*position:\s*absolute[^}]*top:\s*calc\(100% \+ 1px \+ var\(--search-kinds-room\) \+ var\(--kinds-gap\)\)/,
+    "in a narrow column the author filter does not hang under the bar and its Links menu");
+  const inset = /#screen-main\[data-search-hung\]\[data-searching\] #scroll-area\s*\{([^}]*)\}/.exec(narrow);
+  assert.ok(inset, "in a narrow column the list is not placed under the author filter");
+  assert.match(inset[1], /--hang-foot: calc\(var\(--float-line\) \+ var\(--search-bar\) \/ 2 \+ var\(--search-bar-extra\) \+ var\(--search-kinds-room\) \+ var\(--search-disc-room\)\)/,
     "the list's top is not the author filter's foot");
   assert.match(inset[1], /margin-top:\s*var\(--hang-foot\)/, "the list does not start below the author filter");
   assert.match(inset[1], /padding-top:\s*0\.35rem/, "the room at the list's head is not given back, so every row moves");
   assert.match(inset[1], /mask-image:\s*linear-gradient\(to bottom, transparent 0, #000 0\.35rem\)/,
     "the fade under the header reaches into the first row");
-  const kindsInset = /#screen-main\[data-searching\]\[data-link-kinds\] #scroll-area\s*\{([^}]*)\}/.exec(narrow);
-  assert.ok(kindsInset && /2 \* \(var\(--kinds-gap\) \+ var\(--toggle-hit\)\)/.test(kindsInset[1]) &&
-    /padding-top:\s*0\.35rem/.test(kindsInset[1]), "with the kinds of link up the list does not start under the disc below them");
+  // `#3506`: one hang rule sums the stack, so the kinds need no inset of
+  // their own to drift from it — the disc's room and the menu's are both
+  // in the formula above, each nought where it doesn't stand.
+  assert.equal(/#screen-main\[data-search-hung\]\[data-searching\]\[data-link-kinds\] #scroll-area/.test(narrow), false,
+    "a second hang formula restates the stack");
   assert.match(cssBlock("#author-filter[aria-pressed=\"true\"]"), /color: var\(--accent\)/, "a filtering state does not say so");
 
   const page = newPage();
@@ -5658,8 +5663,8 @@ test("`#251 author-filter`: Mine with nothing typed is every message of the owne
   assert.equal(page.el("search-empty").textContent, "None of the messages loaded so far are yours.");
   // THE CONTROL: without the author test in the pass, Mine filters nothing.
   const unwired = newPage(new Map(), await brokenModule([{ file: "src/view/channel/searchrows.ts",
-    find: "    return (!links || shown > 0 || threadLinkHit) && deps.authorPasses(row, author, mine);",
-    replace: "    return (!links || shown > 0 || threadLinkHit);" }]));
+    find: "    return (!links || shown > 0 || threadLinkHit) && deps.authorPasses(row, author, mine) &&",
+    replace: "    return (!links || shown > 0 || threadLinkHit) &&" }]));
   await signIn(unwired);
   await showDiscord(unwired, authorChannel());
   await chooseAuthor(unwired, "mine");
@@ -5987,7 +5992,7 @@ test("`#2489`: on a desk the Labels button's word stands on the gold pill Pinned
   assert.match(cssBlock("#labels-button .icon"), /position: relative/, "the pin and the chevron sink under the pill");
   assert.match(cssBlock("#labels-button .labels-filter-word"), /position: relative/,
     "the word is unpositioned: the pill paints over it, and a desk reads an empty gold pill with Pinned in force");
-  // A phone keeps its pin square: the word and the chevron are not drawn there at all.
-  assert.match(cssBlockIn("(max-width: 480px)", "#labels-button .labels-filter-word"), /display: none/,
-    "a phone's Labels button is no longer the pin square");
+  // A narrow column keeps its pin square: the word and the chevron are not drawn there at all.
+  assert.match(cssBlock("#screen-main[data-search-rows] #labels-button .labels-filter-word"), /display: none/,
+    "a narrow column's Labels button is no longer the pin square");
 });

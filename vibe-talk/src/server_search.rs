@@ -358,6 +358,37 @@ pub async fn search(
             messages,
         )
         .await;
+        // `#3506 mobile-search-unread-only`: which of these hits
+        // the reader has dismissed, for the page's Unread only. Asked over
+        // the prepared messages the answer hands out, transcripts included,
+        // and cut to them as a timeline cuts its marks to its page. The
+        // caller is lowered to a reader's, test credential apart: searching
+        // the copy isn't a read of the channel, so this answer's own
+        // messages are answered as if decided now rather than recorded as
+        // a read. That's narrower than recording nothing, and the
+        // difference matters here: `dismissed_within` settles whatever
+        // sightings the live hub had already queued before it reads the
+        // marks, and settling that queue does record the marks it decides.
+        // A search can therefore be the thing that brings queued own-read
+        // decisions into the store, although it adds no sighting of its own
+        // to them. A configured
+        // store that can't answer refuses the search whole, as classification
+        // does above — guessing none would stand every old read hit as unread.
+        let read_caller = if caller == Scope::TestRead {
+            caller
+        } else {
+            Scope::Read
+        };
+        scopes[index].dismissed = Some(
+            crate::ops::dismissed_within(
+                state,
+                read_caller,
+                &channels[index].id,
+                &messages,
+                classifications[index].as_ref(),
+            )
+            .await?,
+        );
         prepared.extend(
             marks
                 .into_iter()
@@ -548,6 +579,10 @@ fn scope_of(
                 dropped_ms: outcome.dropped_ms,
                 resume_below_ms: outcome.resume_below_ms,
                 stale_serve: searched.stale_serve,
+                // `#3506`: searched, so the answer can prove its hits'
+                // read state; `search` fills this once the merge has
+                // decided which hits the answer actually hands out.
+                dismissed: Some(Vec::new()),
             }
         }
     }

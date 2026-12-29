@@ -371,6 +371,29 @@
                 </svg>
               </button>
               <!--
+                `#3506 mobile-search-unread-only` (owner UI P0 179). Unread only:
+                the bar keeps only what you haven't dealt with, with nothing typed as well as
+                with words, and a message has to pass it along with every other filter here.
+                The cards' old Unread only (`#259`) went with the read mode and Hide read went
+                after it (`#1168`), so nothing on a phone could ask this; Fold read steps
+                aside while a search chooses rows, which is exactly when the question matters.
+                It stands after the calendar, so Whose, Links, Labels and the glass keep the
+                adjacency the owner set, and over the channel only, since a call turn has no
+                read state. A filled dot beside the lines, the unread mark every list here
+                already uses; on, the accent disc the bar's other toggles wear, and a press
+                leaves a chip naming where it landed (`#520`), because an icon alone is
+                forgotten. Closing the bar turns it off with the rest.
+              -->
+              <button id="search-unread-only" class="icon-button" type="button" aria-pressed="false" aria-label="Unread only" title="Unread only: show only what you haven't dealt with." hidden>
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="4.5" cy="12" r="2.4" fill="currentColor" stroke="none" />
+                  <path d="M10 6.5h10" />
+                  <path d="M10 12h10" />
+                  <path d="M10 17.5h6.5" />
+                </svg>
+                <span id="search-unread-chip" class="chip author-chip" role="status" hidden>Unread only</span>
+              </button>
+              <!--
                 `#1852 vibe-talk-search-whole-threads-toggle`. Whole threads, a fixed-width toggle
                 icon on this bar with the others (it stood as an "Entire threads" chip in the
                 results bucket row since `#1825`; the owner asked for it here, as one control).
@@ -3843,6 +3866,21 @@
                 <em>10/30 03:23 PM</em>; hovering it (or a long press) says the whole day.
               </p>
               <p class="hint">
+                <strong>Unread only.</strong> The filled dot beside the lines, just after the
+                calendar in the search bar, keeps only what you haven't dealt with: with nothing
+                typed, the unread messages and thread cards among what's loaded, and with words
+                typed, the unread ones that match. A thread whose first message you've read still
+                stands while its replies are waiting. It works with every other filter in the bar
+                rather than instead of them, and older hits the server finds obey it too, in this
+                channel and in the others, because the server says which of its hits you've
+                already dismissed. One answer carries fifty hits, chosen before read state is
+                asked about, so an unread hit behind fifty newer read ones isn't in it yet: the
+                server details at the foot of the list and <em>More from the server</em> there
+                are how that hit arrives. Each press leaves a small chip under the button naming where it
+                landed, and closing the search bar turns it off with the rest, so a list is never
+                quietly missing everything read behind a control that isn't on screen.
+              </p>
+              <p class="hint">
                 <strong>Yours, or theirs.</strong> The speech bubble left of Links in the search bar
                 shows only your messages — with nothing typed, every prompt you wrote among the
                 messages loaded — then only everyone else's, people and agents alike, then everyone's
@@ -3850,7 +3888,7 @@
                 yours, on the right. Resting on the bubble (or focusing it) says whose messages it is
                 showing, and each press leaves a small chip under it — <em>My messages</em>, <em>Their
                 messages</em> or <em>Both</em> — naming the state it landed on. A message has to pass every filter in the bar: the search text,
-                Links, Pinned and whose it is. On a chat service with threads Fold read steps aside
+                Links, Pinned, Unread only and whose it is. On a chat service with threads Fold read steps aside
                 while one of them is on, so your own messages show even when
                 they count as read; on one without, read messages still count, and with your own
                 messages counted as read they sit in the folded runs.

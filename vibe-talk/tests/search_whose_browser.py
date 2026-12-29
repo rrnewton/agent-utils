@@ -151,13 +151,16 @@ def walk(page: Page, label: str, touch: bool, shots: Path | None, width: int = 1
                 page.screenshot(path=str(shots / f"{label}-search-whose-tooltip.png"))
             page.mouse.move(10, 10)
         # ...and reaching it with the keyboard raises it too (Tab from the field, as a reader's
-        # would: `#2425`'s calendar stands first of the toggles, then `#1852`'s Whole-threads
-        # toggle, so one Tab lands on the calendar, the next on Whole threads, the next on the
-        # author filter).
+        # would: `#2425`'s calendar stands first of the toggles, then `#3506`'s Unread only and
+        # `#1852`'s Whole-threads toggle, so one Tab lands on the calendar, the next on Unread
+        # only, the next on Whole threads, the next on the author filter).
         page.focus("#search-field")
         page.keyboard.press("Tab")
         until(page, "() => document.activeElement && document.activeElement.id === 'search-dates'",
               f"{label}: tabbing from the field did not land on the calendar")
+        page.keyboard.press("Tab")
+        until(page, "() => document.activeElement && document.activeElement.id === 'search-unread-only'",
+              f"{label}: tabbing on from the calendar did not land on Unread only")
         page.keyboard.press("Tab")
         until(page, "() => document.activeElement && document.activeElement.id === 'search-entire-threads'",
               f"{label}: tabbing on from the calendar did not land on the Whole-threads toggle")

@@ -12354,7 +12354,6 @@ pub async fn dismissed_within(
     messages: &[Message],
     classification: Option<&crate::classification::Classification>,
 ) -> Result<Vec<MessageId>, OpError> {
-    let marks = dismissal_marks_or_none(state, channel).await?;
     let owned;
     let classification = match classification {
         Some(classification) => classification,
@@ -12367,8 +12366,20 @@ pub async fn dismissed_within(
     };
     // Classified before settling, and the fresh decisions are filtered
     // by the same view below, so a system id can't re-enter by id.
+    //
+    // Settled before the store's marks are read, too (`#3506
+    // mobile-search-unread-only`). Settling first decides whatever the live
+    // hub has queued, and where that queue holds these very messages — a
+    // channel the server has just filled in the background, which is how a
+    // search meets an old own message no read has met — it records their
+    // marks and leaves nothing undecided for `settle` to answer. Marks read
+    // first therefore missed them from both sides, and the answer called
+    // the owner's own messages waiting. Reading the marks after keeps the
+    // fresh decisions exempt from the timing filter below, since `with_own`
+    // joins them to whatever that filter left.
     let mut own =
         crate::own_read::settle(state, caller, channel, messages, Some(classification)).await;
+    let marks = dismissal_marks_or_none(state, channel).await?;
     own.retain(|id| {
         messages
             .iter()

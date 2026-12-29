@@ -322,8 +322,8 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
 
   /**
    * Where the floating line over the head of the list ends, in viewport pixels: the bottom of the
-   * freshness pill or of the search glass beside it, whichever is lower, or the list's own top when
-   * neither is up. A row put any higher than this is under them.
+   * freshness pill, of the search bar, or of the chrome hanging under that bar, whichever is lower,
+   * or the list's own top when none is up. A row put any higher than this is under them.
    */
   function floatingClearance(area: Element): number {
     let clear = area.getBoundingClientRect().top;
@@ -335,7 +335,12 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
     // them; taking their bottoms keeps the one head clearance true if a banner
     // ever floats. `#2720`'s dismissed-state marker is likewise in flow in the
     // banner's slot, so it is covered by the scroller-top term and needs no id here.
-    for (const id of ["channel-freshness", "search-float", "connection-banner", "summarizer-health-banner"]) {
+    // `#3506`: the bucket panel and the Links menu stand in that stack
+    // too. The list's own top edge moves below the discs and the menu,
+    // but the panel floats over the head room below them, so a landing
+    // priced from the bar alone put its row under the chips.
+    for (const id of ["channel-freshness", "search-float", "link-kinds", "search-bucket-row",
+      "connection-banner", "summarizer-health-banner"]) {
       const node = deps.el(id);
       if (node.hidden) continue;
       const box = node.getBoundingClientRect();

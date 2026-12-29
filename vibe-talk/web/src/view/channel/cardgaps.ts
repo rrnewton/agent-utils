@@ -24,6 +24,8 @@ export interface CardGapsDependencies {
   applySearch(): void;
   searchField: { open(): boolean; query(): string };
   searchTyped(query: string): boolean;
+  /** `#3506`: Unread only chooses cards with nothing typed. Optional for doubles. */
+  unreadOnly?(): boolean;
   cardThread(row: Element): string | null;
   idsOf(row: Element | null | undefined): string[];
 }
@@ -186,7 +188,10 @@ function openUnpackGap(row: HTMLElement, below: boolean): HTMLElement | null {
 
 function drawCardGaps(list: HTMLElement): void {
   if (!list) return;
-  const searching = searchField.open() && searchTyped(searchField.query());
+  // `#3506`: Unread only leaves runs of read threads among the cards with
+  // nothing typed, and they get the same line a search's runs get, tappable
+  // the same way, rather than vanishing without a count.
+  const searching = searchField.open() && (searchTyped(searchField.query()) || Boolean(deps.unreadOnly?.()));
   if (!searching) {
     // No grouping to do: only lines a closed search left behind come down, and on most passes
     // there are none — an attribute each, asked on the way past.

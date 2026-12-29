@@ -140,6 +140,10 @@ export interface SearchRowsDependencies {
   selectionView(): string;
   authorChoosing(): string;
   authorPasses(row: Element, author: string, mine?: boolean): boolean;
+  /** `#3506 mobile-search-unread-only`: whether a message row is read, by the one rule the
+   * read modes share (`rowIsRead` over `stillToDo`, unread replies included). Optional for doubles,
+   * which then judge no row read. */
+  rowIsRead?(row: Element): boolean;
   authorEmptySentence(author: string, typed: boolean, pinned: boolean): string;
   gatheredParent(): unknown;
   putRepliesBack(): void;
@@ -178,6 +182,8 @@ export interface SearchRowsDependencies {
     counts: Map<string, number>; total: number;
     loadedSelected: number; freshSelected: number; outsideSelected?: number;
   } | null;
+  /** `#3506`: a change to the room at the lists' head, both scrollers held. Optional for doubles. */
+  holdingHeadChange?(mutate: () => void): void;
   /** `#2251`: whether the Transcripts screen is up (its scope words are its own). Optional for doubles. */
   transcriptsOpen?(): boolean;
   /** `#2283`: a pass just dressed the rows (search-hidden among them) — the lit cards
@@ -231,7 +237,7 @@ export interface SearchRows {
   applySearchFast(): void;
   searchInAll(): unknown;
   renderSearchInAll(): void;
-  renderSearchCount(typed: boolean, links: boolean, author?: boolean): void;
+  renderSearchCount(typed: boolean, links: boolean, author?: boolean, unread?: boolean): void;
   refreshSearchCount(): void;
   listEmptied(): boolean;
   drawSeams(list: HTMLElement): void;
@@ -251,6 +257,10 @@ export interface SearchRows {
   /** `#1825`, on the search bar since `#1852`: "Whole threads" — a thread with any hit shows whole. Off by default. */
   setEntireThreads(on: boolean): void;
   entireThreads(): boolean;
+  /** `#3506 mobile-search-unread-only`: Unread only — the bar keeps only rows and cards
+   * that aren't read. Off by default, and it goes with the bar as the other filters do. */
+  setUnreadOnly(on: boolean): void;
+  unreadOnly(): boolean;
   /** `#1895 vibe-talk-link-search-semantics`: the query's folded terms while Links is on, else null. */
   linkTerms(): string[] | null;
   /** `#1895`: threads holding a held message whose link address or name holds every term. */
@@ -472,6 +482,39 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
   // The one parsed query drives it, so a plain word and a `label:` search
   // (group-expanded in `applySearch`) behave the same.
   let entireThreadsOn = false;
+  // `#3506 mobile-search-unread-only` (owner UI P0 179): Unread
+  // only, on the search bar. The cards' old Unread only (`#259`) went with
+  // the read mode (`#432`), and Hide read went after it (`#1168`), so a
+  // phone search for a busy word brought back everything already dealt
+  // with. This is a filter of the bar's own, not a read mode back again:
+  // it stands only while the bar is open, it ANDs with the words and every
+  // other filter here, and closing the bar takes it away with the rest.
+  let unreadOnlyOn = false;
+
+  /**
+   * Whether `row` of list `id` is still unread, by the page's one rule. A
+   * thread card answers for its thread (`data-thread-read`, which
+   * `threadIsRead` draws), a message row for its messages
+   * (`deps.rowIsRead`, so a Main root with unread replies isn't read). A
+   * row that stands for no message — a call turn, a notice, a send still
+   * on its way, and a waiting card, which holds no messages of its own —
+   * has no read state to fail: `rowIsRead` already answers that it isn't
+   * read, so this doesn't walk the row's messages a second time to learn
+   * the same thing. The call's own list isn't the channel's, so the toggle
+   * (which only stands over the channel) never empties a transcript it was
+   * left on over.
+   *
+   * A keystroke pays this only for a row the words already matched
+   * (`passesPageFilters` asks it last), and it reads no layout and no text:
+   * a card's own attribute, or the row's messages against the dismissal set
+   * with two flag checks each. The typing-fast walk holds it to that over
+   * 800 rows, where every routine row matches.
+   */
+  function rowUnread(row: Element, id: string): boolean {
+    if (id === "transcript") return true;
+    if (row.hasAttribute("data-thread-read")) return false;
+    return !deps.rowIsRead || !deps.rowIsRead(row);
+  }
   // `#2258`: the search key + row the thread-view parking already parked
   // this search; a later pass (the server ask, the answer) never parks it
   // again, because an intervening redraw's scroll restore undoes the
@@ -639,6 +682,11 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
           const folded = (row as SearchRow).foldedSearch ?? text;
           hit = terms.every((term) => searchTermMatches(folded, term));
         }
+        // `#3506`: read state is already on the row, so Unread only costs
+        // this pass no read of a message's words and no layout: a read row
+        // a keystroke would otherwise show through stays away, and the
+        // settled pass only has the words left to settle.
+        if (hit && unreadOnlyOn && searchField.open() && !rowUnread(row, id)) hit = false;
         hide(row as SearchRow, !hit);
         if (hit) standing += 1;
       }
@@ -700,6 +748,10 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     links: boolean;
     author: string;
     linkThreads: Set<string> | null;
+    /** `#3506`: Unread only, for a loaded row. A far card's read state isn't this page's to
+     * judge — its window never held the message — so `placedCardFilter` leaves it off and
+     * the server's own dismissals judge the hit where it's counted (olderwalks). */
+    unread: boolean;
   }
 
   /**
@@ -710,13 +762,14 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
    * growth never gives way to a row the filter hides (liaison 1206).
    */
   function passesPageFilters(row: Element, id: string, shown: number, filters: PageFilters, mine?: boolean): boolean {
-    const { links, author, linkThreads } = filters;
+    const { links, author, linkThreads, unread } = filters;
     // A thread card stands for its thread, and a root in Main for its thread's
     // replies; in a thread or flat list every message answers for itself.
     const threadLinkHit = linkThreads !== null && (id === "thread-list"
       ? linkThreads.has(String(row.getAttribute("data-context-id")))
       : id === "discord-log" && deps.selectionView() === "main" && rowHeadsHitThread(row, linkThreads));
-    return (!links || shown > 0 || threadLinkHit) && deps.authorPasses(row, author, mine);
+    return (!links || shown > 0 || threadLinkHit) && deps.authorPasses(row, author, mine) &&
+      (!unread || rowUnread(row, id));
   }
 
   /**
@@ -732,7 +785,7 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     if (!links && author === "everyone") return null;
     if ((links && !deps.shownLinkCount) || (author !== "everyone" && !deps.cardIsMine)) return null;
     const parsed = searchParsed(searchField.query());
-    const filters: PageFilters = { links, author, linkThreads: null };
+    const filters: PageFilters = { links, author, linkThreads: null, unread: false };
     const matchNode = parsed.node !== null ? deps.expandLabelQuery(parsed.node) : null;
     return (row: Element) => {
       // A far hit answers for itself: any link in the default mode (hidden kinds
@@ -754,7 +807,7 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     // pass — a new task, after a redraw or an arrival — always runs.
     const stampKey = [
       deps.searchKey(), deps.viewKey(), deps.side(), String(deps.selectedChannelId()),
-      deps.selectionView(), deps.pinsOnly(), entireThreadsOn, searchField.marked(),
+      deps.selectionView(), deps.pinsOnly(), entireThreadsOn, unreadOnlyOn, searchField.marked(),
       deps.bucketOn ? ["main", "threads", "transcripts", "thread"].map((id) => String(deps.bucketOn!(id))).join() : "",
       deps.heldMessages().length,
     ].join("|");
@@ -780,10 +833,15 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     // threads holding a link, so cards and roots are judged by their threads.
     const linkThreads = links ? threadsWithLinks() : null;
     const author = deps.authorChoosing();
-    const filters: PageFilters = { links, author, linkThreads };
-    if (deps.gatheredParent() !== null && (typed || links || deps.pinsOnly() || author !== "everyone")) deps.putRepliesBack();
+    const unread = searchField.open() && unreadOnlyOn;
+    const filters: PageFilters = { links, author, linkThreads, unread };
+    if (deps.gatheredParent() !== null && (typed || links || unread || deps.pinsOnly() || author !== "everyone")) deps.putRepliesBack();
     const scope = searchScope();
     let matched = 0;
+    // `#3506`: what the words and filters chose before the bucket chips had
+    // their say, so an emptied list isn't blamed on Unread only when a
+    // deselected chip is what took the last row away.
+    let chosen = 0;
     let loaded = 0;
     const buckets = { main: 0, threads: 0, transcripts: 0 };
     const tally = {
@@ -861,6 +919,7 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
             if (said) tally.matching.set(link.kind, (tally.matching.get(link.kind) || 0) + 1);
           }
           if (hit) matched += weight;
+          if (matchedRow) chosen += weight;
           if (matchedRow) {
             // `#2200`: the loaded half of the fold, per disjoint bucket,
             // tallied BEFORE the bucket gate: an off bucket's chip still
@@ -892,10 +951,27 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     }
     const pinned = deps.pinsOnly() && deps.view() === "discord";
     deps.setSearched({ matched, loaded, tally, pinned, buckets });
-    renderSearchCount(typed, links, author !== "everyone");
+    renderSearchCount(typed, links, author !== "everyone", unread);
     if (deps.view() === "discord") deps.renderOlderControl();
     if (!deps.side()) renderSearchInAll();
     if (!deps.side()) deps.scheduleServerSearch();
+    // `#3506`: an emptied list under Unread only says so in the toggle's own
+    // words, the other filters standing with it named too, because "none
+    // match" alone would leave the reader to guess which filter emptied it.
+    // The author filter over the cards is the one exception: it hides every
+    // card whatever its read state, so its own explanation stays the true one.
+    // A deselected bucket chip is the other: rows the filters chose are
+    // standing behind a chip that says how many it holds, so the chips
+    // already explain the empty list and no sentence blames the toggle.
+    if (unread && matched === 0 && loaded > 0 &&
+      !(author !== "everyone" && deps.view() === "discord" && deps.selectionView() === "threads")) {
+      const sentence = chosen > 0 ? "" : unreadEmptySentence(typed, links, author, pinned);
+      el("search-empty").textContent = sentence;
+      el("search-empty").hidden = sentence === "";
+      if (deps.replyDocked()) deps.placeInlineReply();
+      else deps.placeRowsInPlaceAgain();
+      return;
+    }
     if (pinned) {
       const sentence = pinnedEmptySentence(loaded, matched, typed, links ? tally : null, author);
       el("search-empty").textContent = sentence;
@@ -984,7 +1060,43 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     return said;
   }
 
-  function renderSearchCount(typed: boolean, links: boolean, author: boolean = false): void {
+  /**
+   * `#3506`: the count, and the line its long form takes, written together.
+   *
+   * The long form gets its own line under the field in a two-row column
+   * (`#2200`), so the bar grows when the server's older hits land and
+   * shrinks when they go. Nothing used to price that line: the bucket
+   * panel, the hung discs and the list's head all stood where the
+   * two-row bar had left them, and a 600px typed search drew the bar
+   * 12px into the panel. The screen names the line now
+   * (`data-search-count-line`, 09-to-do-view.css sizes every piece of
+   * chrome under the bar from it), and a change to it goes through the
+   * head hold both scrollers share, so counts landing move no reader
+   * (`#1899`, `#2256`). Words alone never take that path: this render
+   * runs per settled pass, and only the line arriving or going is a
+   * change of room.
+   */
+  function writeSearchCount(text: string, long: boolean): void {
+    const countEl = el("search-count");
+    const screen = el("screen-main");
+    const line = long && text !== "";
+    const mutate = (): void => {
+      const form = line ? "found" : "";
+      if (countEl.getAttribute("data-form") !== form) countEl.setAttribute("data-form", form);
+      if (screen.hasAttribute("data-search-count-line") !== line) {
+        screen.toggleAttribute("data-search-count-line", line);
+      }
+      // Written only on change: an unchanged assignment still invalidates.
+      setTextIfChanged(countEl as never, text);
+    };
+    if (screen.hasAttribute("data-search-count-line") !== line && deps.holdingHeadChange) {
+      deps.holdingHeadChange(mutate);
+    } else {
+      mutate();
+    }
+  }
+
+  function renderSearchCount(typed: boolean, links: boolean, author: boolean = false, unread: boolean = false): void {
     if (deps.threadListOnScreen()) {
       sayCardCount();
       return;
@@ -1023,7 +1135,7 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     }
     const matched = counted.reduce((sum, one) => sum + one.matched, 0);
     const loaded = counted.reduce((sum, one) => sum + one.loaded, 0);
-    const filtering = typed || links || author;
+    const filtering = typed || links || author || unread;
     // `#2200`: while the bucket fold stands, the first number is the sum
     // of the SELECTED chips, and the number of result cards the selected
     // buckets stand in the timeline. When the server brought hits beyond
@@ -1034,17 +1146,13 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     const fold = deps.foldCounts ? deps.foldCounts() : null;
     // The long form ("N found (L loaded, M older)") gets its own line
     // under the field on a phone (liaison, #2200); the short form keeps
-    // its corner. The stylesheet keys on this attribute.
-    const countEl = el("search-count");
+    // its corner.
     // `#2251`: in a thread view with an outside chip turned on, the line
     // says how much of the count is this thread's and how much came from
     // elsewhere — those cards are not "older", they are another scope's.
     const outside = fold !== null ? fold.outsideSelected || 0 : 0;
-    const form = fold !== null && (fold.freshSelected > 0 || outside > 0) ? "found" : "";
-    if (countEl.getAttribute("data-form") !== form) countEl.setAttribute("data-form", form);
-    // Written only on change: this render runs per settled pass and again
-    // per server answer, and an unchanged assignment still invalidates.
-    setTextIfChanged(countEl as never, left.pinned
+    const long = filtering && !left.pinned && fold !== null && (fold.freshSelected > 0 || outside > 0);
+    writeSearchCount(left.pinned
       ? (!filtering ? `${loaded} pinned` : `${matched} of ${loaded} pinned`)
       : (!filtering ? "" : fold !== null
         ? (outside > 0
@@ -1053,25 +1161,40 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
           // `#2435`: a zero part is dropped ("4 found (4 older)"); "0 loaded" read as results gone.
           ? `${fold.total} found (${fold.loadedSelected > 0 ? `${fold.loadedSelected} loaded, ` : ""}${fold.freshSelected} older)`
           : `${fold.total} of ${loaded} loaded`)
-        : `${matched} of ${loaded} loaded`));
+        : `${matched} of ${loaded} loaded`), long);
   }
 
   function refreshSearchCount(): void {
     renderSearchCount(searchField.open() && searchTyped(searchField.query()), searchField.open() && searchField.links(),
-      deps.authorChoosing() !== "everyone");
+      deps.authorChoosing() !== "everyone", searchField.open() && unreadOnlyOn);
   }
 
   function sayCardCount(): void {
-    const typed = searchField.open() && searchTyped(searchField.query());
+    // `#3506`: Unread only chooses cards with nothing typed, so the count
+    // stands for it as it stands for words.
+    const choosing = searchField.open() && (searchTyped(searchField.query()) || unreadOnlyOn);
     const { cards, shown } = deps.cardCount();
-    const countEl = el("search-count");
     // `#3508 mobile-thread-list-blank`: the cards' count is the short form,
     // and it says so. A search carried here from All kept the long form's
     // mark (`data-form="found"`, `#2200`), so "1 of 3 threads" took a line
     // of its own under the field and the search bar grew a third row into
     // the bucket panel below it.
-    if (countEl.getAttribute("data-form")) countEl.setAttribute("data-form", "");
-    setTextIfChanged(countEl as never, typed ? `${shown} of ${cards} thread${cards === 1 ? "" : "s"}` : "");
+    writeSearchCount(choosing ? `${shown} of ${cards} thread${cards === 1 ? "" : "s"}` : "", false);
+  }
+
+  /**
+   * `#3506`: what an emptied list says under Unread only. The other filters
+   * standing with it are named, and the loaded set is named too, since the
+   * server's older hits can still be standing below this sentence.
+   */
+  function unreadEmptySentence(typed: boolean, links: boolean, author: string, pinned: boolean): string {
+    if (deps.view() === "discord" && deps.selectionView() === "threads" && !pinned) {
+      return typed ? "No unread threads loaded so far match that search." : "No unread threads among the threads loaded so far.";
+    }
+    const whose = author === "mine" ? " of yours" : author === "theirs" ? " from anyone else" : "";
+    const what = `unread ${pinned ? "pinned " : ""}messages${whose}${links ? " with a link" : ""}`;
+    const where = pinned ? " in this channel" : " loaded so far";
+    return typed ? `No ${what}${where} match that search.` : `No ${what}${where}.`;
   }
 
   function pinnedEmptySentence(loaded: number, matched: number, searching: boolean, tally: SearchCount["tally"] | null = null, author: string = "everyone"): string {
@@ -1530,6 +1653,8 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     linkTerms, threadsWithLinkHits, threadsWithLinks, rowLinkMatch, rowHasLink,
     setEntireThreads: (on: boolean) => { entireThreadsOn = on; },
     entireThreads: () => entireThreadsOn,
+    setUnreadOnly: (on: boolean) => { unreadOnlyOn = on; },
+    unreadOnly: () => unreadOnlyOn,
     sayCardCount, openedGaps, renderSearchScope, placedCardFilter,
     placeSeam: (row: Element, seam: unknown, below: boolean) => placeSeam(row as never, seam as never, below),
     seamDrawn: (row: Element, seam: unknown, below: boolean) => seamDrawn(row as never, seam as never, below),

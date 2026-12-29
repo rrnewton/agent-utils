@@ -83,19 +83,27 @@
      field's room for its text once a fourth toggle stands on the bar. */
   max-width: min(8.25ch, 64px);
   color: var(--muted);
-  font-size: 0.7rem;
+  /* `#3506`: the type is capped in px beside the width. Uncapped, three
+     short lines at 150% type stood taller than the 44px row they share
+     with the field, so the bar grew by an amount no head room could
+     price; capped, the third line still fits that row, and the long
+     form's own line is a height the sheet can name exactly. */
+  font-size: min(0.7rem, 12.5px);
   font-variant-numeric: tabular-nums;
   line-height: 1.15;
   text-align: center;
 }
 
-/* `#1852`: on a line under 340px (a zoomed tiny phone) the count leaves the
-   visual bar — it stays in the DOM as the bar's status line — so the field
-   keeps its room for a query's text beside four toggles and the glass. */
-@media (max-width: 340px) {
-  .search-count {
-    display: none;
-  }
+/* `#1852`: in a cramped column (a zoomed tiny phone, a dragged split) the
+   count leaves the visual bar — it stays in the DOM as the bar's status
+   line — so the field keeps its room for a query's text beside the toggles
+   and the glass, and the calendar takes the field's row instead of pushing
+   the X onto a third. `#3506`: the column says so (`data-search-cramped`,
+   rowlinks.ts), never the window. This was the last window query deciding
+   the bar's shape, and a 1000px window with a 300px Main column is exactly
+   what it couldn't see. */
+#screen-main[data-search-cramped] .search-count {
+  display: none;
 }
 
 /* The statement a reader gets instead of a blank list. Centred and given room, because it is the

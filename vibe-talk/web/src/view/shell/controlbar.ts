@@ -260,6 +260,10 @@ export function createControlBar(deps: ControlBarDependencies): ControlBar {
     // `#1852 vibe-talk-search-whole-threads-toggle`. Whole threads beside Pinned while the bar is
     // open, and over the channel only: it widens a hit to its thread, and the call has no threads.
     deps.el("search-entire-threads").hidden = deps.el("search-field").hidden || deps.view() !== "discord";
+    // `#3506 mobile-search-unread-only`. Unread only beside the
+    // calendar while the bar is open, and over the channel only: a call
+    // turn and a document have no read state for it to ask about.
+    deps.el("search-unread-only").hidden = deps.el("search-field").hidden || deps.view() !== "discord";
     // `#212 link-filter`. The kinds of link under it go with it.
     deps.renderLinkKinds();
     // The bar used to yield the header row to an open search field when the reader had moved it up

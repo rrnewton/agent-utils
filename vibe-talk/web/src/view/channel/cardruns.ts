@@ -40,6 +40,8 @@ export interface CardRunsDependencies {
   threadsWithHits(node: unknown): ReadonlySet<string> | null;
   openedCardGaps(create: boolean): { ids: ReadonlySet<string>; threads: ReadonlySet<string> } | null;
   hidingRead(): boolean;
+  /** `#3506`: Unread only on the search bar. Optional for doubles, which then choose no card by it. */
+  unreadOnly?(): boolean;
   rowMatches(row: HTMLElement, node: unknown, text: string | null): boolean;
   markReplyMatch(row: HTMLElement, inReplies: boolean): void;
   markSearchHits(row: HTMLElement, terms: readonly string[]): void;
@@ -134,6 +136,12 @@ export function createCardRuns(deps: CardRunsDependencies): CardRuns {
     // The matcher itself already requires the link in the matched message
     // (and scopes words to URLs in that mode); no term rescue bypasses dates.
     const linkGate = (row: HTMLElement, textHit: boolean): boolean => textHit && (!links || deps.rowHasLink(row));
+    // `#3506`: Unread only chooses the cards as it chooses the rows — a card
+    // by its thread, a Main or unpacked row by its own messages. A run the
+    // reader opened from its unmatched line still stands, as it does under
+    // every other filter here.
+    const unreadOnly = deps.searchOpen() && Boolean(deps.unreadOnly?.());
+    const rowFresh = (row: HTMLElement): boolean => !unreadOnly || !deps.rowIsRead(row);
     const allRows = [...deps.leftById("side-cards").children] as HTMLElement[];
     const rows = allRows.filter((row) => row.hasAttribute("data-card"));
     const replyHits = typed ? deps.threadsWithHits(node) : null;
@@ -155,7 +163,8 @@ export function createCardRuns(deps: CardRunsDependencies): CardRuns {
       const inReplies = !own && replyHits !== null && replyHits.has(String(row.getAttribute("data-id")));
       // `#1895`: under Links the card is chosen by its thread's links alone.
       const linkHit = linkThreads !== null && linkThreads.has(String(row.getAttribute("data-id")));
-      const said = links ? ((linkHit && (own || inReplies)) || revealed) : (own || inReplies || revealed);
+      const chosen = (links ? linkHit && (own || inReplies) : (own || inReplies)) && (!unreadOnly || fresh);
+      const said = chosen || revealed;
       if (row.hidden === kept) row.hidden = !kept;
       setClassWord(row, "search-hidden", !said);
       deps.markReplyMatch(row, inReplies);
@@ -163,7 +172,7 @@ export function createCardRuns(deps: CardRunsDependencies): CardRuns {
       // words, whatever its replies matched.
       deps.markSearchHits(row, own || inReplies || linkHit ? marking : []);
       if (fresh) unread += 1;
-      if (kept && (links ? linkHit && (own || inReplies) : (own || inReplies))) shown += 1;
+      if (kept && chosen) shown += 1;
       cardShown.set(String(row.getAttribute("data-id")), kept && said);
     }
     // `#419 threads-view-main-messages`. Main's messages among the cards: the read mode chose them as they
@@ -173,7 +182,7 @@ export function createCardRuns(deps: CardRunsDependencies): CardRuns {
       if (!row.hasAttribute("data-main-row")) continue;
       const revealed = openedCards !== null && deps.inOpenedGap(row, openedCards.ids);
       const kept = row.getAttribute("data-read-run") !== "member" || revealed;
-      const matched = linkGate(row, !typed || deps.rowMatches(row, node, row.getAttribute("data-search") || ""));
+      const matched = linkGate(row, !typed || deps.rowMatches(row, node, row.getAttribute("data-search") || "")) && rowFresh(row);
       const said = matched || revealed;
       if (row.hidden === kept) row.hidden = !kept;
       setClassWord(row, "search-hidden", !said);
@@ -191,7 +200,7 @@ export function createCardRuns(deps: CardRunsDependencies): CardRuns {
       // `#606 server-side-search`. Unpacked under a search, a thread shows only its hits, its other
       // messages folded into lines between them (`drawUnpackGaps`), until the reader opens one.
       const hit = (openedCards !== null && deps.inOpenedGap(row, openedCards.ids)) ||
-        linkGate(row, !typed || deps.rowMatches(row, node, row.getAttribute("data-search")));
+        (linkGate(row, !typed || deps.rowMatches(row, node, row.getAttribute("data-search"))) && rowFresh(row));
       setClassWord(row, "search-hidden", !hit);
       deps.markSearchHits(row, typed && hit ? marking : []);
     }
@@ -217,6 +226,13 @@ export function createCardRuns(deps: CardRunsDependencies): CardRuns {
   function sideListState(cards: number, unread: number, shown: number): string {
     if (cards === 0) return "No threads in this channel yet.";
     if (shown > 0) return "";
+    // `#3506`: Unread only emptied the cards, with Links beside it or not.
+    if (deps.searchOpen() && deps.unreadOnly?.()) {
+      const linked = deps.linkTerms() !== null ? " with a link" : "";
+      return deps.searchNode() !== null
+        ? `No unread threads${linked} loaded so far match that search.`
+        : `No unread threads${linked} among the threads loaded so far.`;
+    }
     // `#1895`: Links chose the cards, and none held what it asked for.
     if (deps.linkTerms() !== null) {
       return deps.searchNode() !== null ? "No threads with a link match that search." : "No threads with links in the messages loaded so far.";

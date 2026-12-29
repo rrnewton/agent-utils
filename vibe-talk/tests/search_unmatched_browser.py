@@ -483,8 +483,20 @@ def walk_through(walk: Walk, api: GapApi) -> None:
     # Wait on the fold landing, not on a render race.
     walk.until("() => document.getElementById('search-count').textContent === '5 found (4 loaded, 1 older)'",
                "the count does not speak for the thread")
-    # `#2200`: the first result stands fully below the chip panel in the
-    # thread view too (header plus search plus chips).
+    # `#2200`, as `#3506` priced the stack: the row the entry landed on
+    # stands fully below the chip panel in the thread view too (header
+    # plus search plus discs plus chips), and so does the first result
+    # once the list is at its top. The older far card above the root
+    # isn't in the frame at the landing, which is what a landing on the
+    # root means; asking it to clear the panel there only held while the
+    # chrome was underpriced enough that the list never scrolled.
+    walk.check(page.evaluate("""() => {
+      const panel = document.getElementById('search-bucket-row').getBoundingClientRect();
+      const root = document.querySelector('#discord-log > li[data-id="201"]');
+      return Boolean(root) && root.getBoundingClientRect().top >= panel.bottom - 1;
+    }"""), "the landed root in the thread sits under the chip panel")
+    page.evaluate("() => { document.getElementById('scroll-area').scrollTop = 0; }")
+    walk.settled()
     walk.check(page.evaluate("""() => {
       const panel = document.getElementById('search-bucket-row').getBoundingClientRect();
       const first = [...document.querySelectorAll('#discord-log > li[data-id]')]

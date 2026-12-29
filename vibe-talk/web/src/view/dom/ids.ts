@@ -709,6 +709,8 @@ export interface ElementById {
   "search-scope": HTMLParagraphElement;
   "search-screen-sep": HTMLDivElement;
   "search-toggle": HTMLButtonElement;
+  "search-unread-chip": HTMLSpanElement;
+  "search-unread-only": HTMLButtonElement;
   "selection-chip": HTMLButtonElement;
   "selection-chip-dismiss": HTMLButtonElement;
   "selection-chip-row": HTMLDivElement;

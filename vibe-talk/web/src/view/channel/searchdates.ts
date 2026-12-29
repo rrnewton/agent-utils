@@ -239,7 +239,7 @@ export function createSearchDates(deps: SearchDatesDependencies): SearchDates {
     const focused = typeof document !== "undefined" ? document.activeElement : null;
     if (focused !== el("search-field")) return false;
     if (el("labels-button").hasAttribute("data-active-label")) return false;
-    return !pressed("links-filter") && !pressed("author-filter");
+    return !pressed("links-filter") && !pressed("author-filter") && !pressed("search-unread-only");
   }
 
   function sync(): void {

@@ -343,6 +343,8 @@ export interface TimelineViewDependencies {
   keepSelection(): void;
   searchField: { open(): boolean; links(): boolean; query(): string };
   authorChosen(): string;
+  /** `#3506`: Unread only on the search bar. Optional for doubles. */
+  unreadOnly?(): boolean;
   searchTyped(query: string): boolean;
   stillToDo(message: Message, done?: ReadonlySet<string>): boolean;
   screenBelongsToToken(): boolean;
@@ -3659,7 +3661,11 @@ function rowIsRead(row: Element): boolean {
 /** Is `row` the root of the thread on screen? By identity, never by position: older replies may not be loaded. */
 
 function readRunsSuspended() {
-  return searchField.open() && (searchField.links() || authorFilters.chosen() !== "everyone" || searchTyped(searchField.query()));
+  // `#3506`: Unread only chooses rows too, so Fold read steps aside for it
+  // as it does for the words — a read run's line over rows the toggle hid
+  // would count messages nobody can open, and the step back owes a search
+  // further back while it stands.
+  return searchField.open() && (searchField.links() || Boolean(deps.unreadOnly?.()) || authorFilters.chosen() !== "everyone" || searchTyped(searchField.query()));
 }
 
 /**
