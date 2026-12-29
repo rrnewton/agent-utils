@@ -37,6 +37,12 @@ fi
 [ -e "$root/gone" ] && { echo 'ssh: connect to host cloud.example.net port 22: Connection refused' >&2; exit 255; }
 unset AGENT_TEAMS_HOST AGENT_TEAMS_STATE_DIR XDG_CONFIG_HOME XDG_STATE_HOME AGENT_TEAMS_AGENTCTL
 export HOME="$root/cloud"
+# The machine's own path, with none of the host's per-user
+# directories: the remote look asks `command -v agentctl` first,
+# so a leaked PATH lends the cloud an agentctl the fixture just
+# removed. A system agentctl remains the named residual
+# (#3497 machine-agentctl-probe).
+export PATH="$HOME/.local/bin:/usr/bin:/bin"
 cd "$HOME"
 if [ "$config" = none ]; then
   public=$(cut -d' ' -f2 "$key.pub")
@@ -103,6 +109,10 @@ impl World {
         let place = world.root.display().to_string();
         world.program("bin/ssh", &SSH.replace("@ROOT@", &place));
         world.program("bin/systemctl", &SYSTEMCTL.replace("@ROOT@", &place));
+        // A host agentctl of our own, first on the home path: the
+        // machine's path has to stay its own even on a clean host,
+        // so a leak can't hide where nothing is installed.
+        world.program("bin/agentctl", "#!/bin/sh\nexit 1\n");
         // No agentctl may run for real; both sides get one that refuses.
         world.program("fake-agentctl", "#!/bin/sh\nexit 1\n");
         world.program("cloud/.local/bin/agentctl", "#!/bin/sh\nexit 1\n");
