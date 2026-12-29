@@ -1161,8 +1161,11 @@ pub(crate) fn run_window(
         }
         // A continuation: a fresh reading and the same chain, before its own W1b.
         at = ctx.clock.now();
-        if let Err(kind) = chain_ok(t0, quiesced_at, captured_at, at, deadline, policy) {
-            let _ = kind;
+        // The monotonic clock must leave room too: a wall clock that stepped back during the
+        // call can make the wall chain look fine when the window is spent.
+        let mono_left = policy.quiesce + policy.export - (ctx.mono.now() - mono_open);
+        let chain = chain_ok(t0, quiesced_at, captured_at, at, deadline, policy);
+        if chain.is_err() || mono_left < policy.min_export_window {
             // W2w: no attempt exists; the window closes spent.
             close_window(row, ClosedAs::Spent, policy, report);
             commit(ctx, row)?;

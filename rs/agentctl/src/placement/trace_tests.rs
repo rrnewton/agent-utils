@@ -4047,3 +4047,142 @@ fn the_lane_handle_follows_no_link_planted_inside_a_lane_root() {
         .lane_writes("/work/outputs/fine.txt", 16)
         .is_ok());
 }
+
+// ---------- delta review 2: the call's deadline is debited, a killed call lands part ----------
+
+/// The window leaves exactly `min_export_window` on the monotonic clock when the call is made.
+fn leave_only_the_minimum_window(lab: &mut Lab) {
+    let policy = lab.policy();
+    lab.p.backend.faults.capture_takes = policy.quiesce + policy.export - policy.min_export_window;
+    lab.p.backend.channel.clocks =
+        vec![lab.p.backend.mono.clone(), lab.p.backend.node_clock.clone()];
+}
+
+#[test]
+fn a_stall_before_the_call_is_debited_from_its_limit_and_a_call_killed_before_the_door_ran_lands_nothing(
+) {
+    let policy = PlacementPolicy::proposal();
+    // The CLI stalls 300 s after the lane was captured with only the minimum window left: the
+    // client's limit runs from before the stall, so it kills the call at 60 s, before the door
+    // did anything. The monotonic clock ends at the deadline, not 240 s past it.
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    lab.lane_works();
+    leave_only_the_minimum_window(&mut lab);
+    lab.p.backend.channel.stall_before_call = 300;
+    to_teardown(&mut lab);
+    let before = lab.p.backend.mono.now();
+    lab.advance(policy.poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.attempts[0].answer, AttemptAnswer::InDoubt);
+    assert_eq!(
+        export.attempts[0].reason.as_ref().unwrap().kind,
+        "client-timeout"
+    );
+    assert!(
+        lab.p.backend.channel.limits[0] <= policy.min_export_window,
+        "the call was made under what the window had left: {:?}",
+        lab.p.backend.channel.limits
+    );
+    assert!(
+        lab.p.backend.mono.now() - before <= policy.poll_interval + policy.quiesce + policy.export,
+        "the stall did not carry the clock past the deadline"
+    );
+    assert!(
+        !lab.p.backend.channel.framed(&operation_id(INC, 1)),
+        "the door never ran"
+    );
+    assert_eq!(lab.p.backend.channel.puts, 0);
+    assert_ne!(export.state, ExportState::Exported);
+    assert!(
+        lab.lane_bytes() > 0,
+        "nothing was deleted on a call that never landed"
+    );
+
+    // A stall of 301 s used to be read as a clock-bound refusal by the door; the client had
+    // already killed the call.
+    let mut lab = Lab::new();
+    let _ = lab.est();
+    lab.lane_works();
+    leave_only_the_minimum_window(&mut lab);
+    lab.p.backend.channel.stall_before_call = 301;
+    to_teardown(&mut lab);
+    lab.advance(policy.poll_interval);
+    let attempt = lab.node().sections.export.attempts[0].clone();
+    assert_eq!(attempt.answer, AttemptAnswer::InDoubt);
+    assert_eq!(attempt.reason.unwrap().kind, "client-timeout");
+}
+
+#[test]
+fn a_call_killed_part_way_lands_part_of_an_operation_and_the_harvest_finds_that() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.establish_with(with_evidence).expect("establishes");
+    lab.host().write_file("/work/outputs/result.txt", 128);
+    leave_only_the_minimum_window(&mut lab);
+    // Three declared outputs; the call needs twice the 60 s it has, so a third of the work, one
+    // output, is done when the client kills it.
+    lab.p.backend.channel.export_takes = 2 * policy.min_export_window;
+    to_teardown(&mut lab);
+    lab.advance(policy.poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.attempts[0].answer, AttemptAnswer::InDoubt);
+    let op = operation_id(INC, 1);
+    assert!(lab.p.backend.channel.framed(&op), "the door had begun");
+    let declaration: Declaration = load(&lab.p.backend.store(), DECLARATION).unwrap();
+    let auth = super::super::export::auth_from(
+        &super::super::nodefiles::load::<super::super::nodefiles::Credential>(
+            &lab.p.backend.store(),
+            super::super::nodefiles::NODE_CREDENTIAL,
+        )
+        .unwrap(),
+    );
+    let held = lab.p.backend.channel.export_status(&auth, &op).unwrap();
+    assert_eq!(held.status, ReceiptStatus::Partial, "part of the operation");
+    assert_eq!(held.exported.len(), 1, "one output landed before the kill");
+    assert_eq!(held.remaining.len(), 2);
+    assert!(!held.teardown_allowed);
+    assert_eq!(declaration.outputs.len(), 3);
+    assert_ne!(
+        export.state,
+        ExportState::Exported,
+        "nothing is deleted on it"
+    );
+    assert!(lab.lane_bytes() > 0);
+    // The harvest copy of that listing is what a coordinator reads once the node is gone.
+    lab.p.backend.platform_expires();
+    let reading = lab
+        .p
+        .census_pass(INC)
+        .expect("row")
+        .export_reconciliation
+        .expect("a reading");
+    assert_eq!(reading.channel_holds, ChannelHolds::Some);
+    assert_eq!(reading.objects.len(), 1);
+    assert!(!reading.missing.is_empty());
+}
+
+#[test]
+fn a_continuation_needs_monotonic_time_left_whatever_the_wall_chain_says() {
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    lab.p.backend.channel.force_spent = 1;
+    // The spent answer comes back after the monotonic clock has run nearly to the deadline while
+    // the wall clock stood still, so the wall chain still looks whole: only the monotonic
+    // clock knows the window is spent.
+    lab.p.backend.channel.export_takes =
+        policy.quiesce + policy.export - policy.min_export_window + 1;
+    lab.p.backend.channel.clocks = vec![lab.p.backend.mono.clone()];
+    to_teardown(&mut lab);
+    lab.advance(policy.poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.attempts.len(), 1, "no continuation was sent");
+    assert_eq!(lab.p.backend.channel.calls, 1);
+    assert_eq!(
+        export.window.as_ref().unwrap().closed_as,
+        Some(ClosedAs::Spent),
+        "W2w closed the window"
+    );
+}

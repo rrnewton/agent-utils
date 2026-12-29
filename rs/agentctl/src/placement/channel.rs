@@ -831,8 +831,18 @@ impl FakeChannel {
         request: &ExportRequest,
         limit: Secs,
     ) -> Result<ExportReceipt, ChannelError> {
+        // The client's limit runs from before the stall, so the stall is debited from it first.
+        // A stall that eats the whole limit is a call the client killed before the door ran: the
+        // clocks moved by the limit and nothing was framed or landed.
+        let stall = self.stall_before_call;
+        if stall > 0 && stall >= limit {
+            for clock in &self.clocks {
+                clock.advance(limit.max(0));
+            }
+            return Err(ChannelError::Abandoned);
+        }
         for clock in &self.clocks {
-            clock.advance(self.stall_before_call);
+            clock.advance(stall);
         }
         // The CLI's own bound comes first, before the store is touched.
         if (request.at - (self.clock.now() + self.skew)).abs() > AT_BOUND {
@@ -842,8 +852,12 @@ impl FakeChannel {
         self.requests.push((request.clone(), auth.clone()));
         // The call takes `export_takes` on every clock, or until the client's limit when that
         // comes first: it is killed there, with whatever it had done left done.
-        let spent = self.export_takes.min(limit.max(0));
-        self.ran_past_limit = self.export_takes > limit;
+        let work_left = (limit - stall).max(0);
+        let spent = self.export_takes.min(work_left);
+        self.ran_past_limit = self.export_takes > work_left;
+        // A call killed part-way had landed part of its work: the share of the outputs that the
+        // time it had covers, in declaration order, and no more.
+        let land_cap = self.ran_past_limit.then_some((spent, self.export_takes));
         for clock in &self.clocks {
             clock.advance(spent);
         }
@@ -912,7 +926,7 @@ impl FakeChannel {
                 }],
             ));
         }
-        let receipt = self.collect(auth, assignment_id, request, &declared);
+        let receipt = self.collect(auth, assignment_id, request, &declared, land_cap);
         self.ops.push((
             request.op.clone(),
             OpRecord {
@@ -1018,7 +1032,17 @@ impl FakeChannel {
         assignment_id: &str,
         request: &ExportRequest,
         declared: &[DeclaredOutput],
+        killed_at: Option<(Secs, Secs)>,
     ) -> ExportReceipt {
+        // A killed call lands `declared * done / takes` entries (rounded down) and then nothing.
+        let cap = killed_at.map(|(done, takes)| {
+            if takes > 0 {
+                declared.len() * usize::try_from(done.max(0)).unwrap_or(0)
+                    / usize::try_from(takes).unwrap_or(usize::MAX).max(1)
+            } else {
+                0
+            }
+        });
         let request_refusal = |name: &str, detail: &str| RefusedEntry {
             output_id: None,
             name: name.to_owned(),
@@ -1047,6 +1071,9 @@ impl FakeChannel {
         let mut landed = 0usize;
         let mut bundle_seen = false;
         for output in declared {
+            if cap.is_some_and(|cap| exported.len() >= cap) {
+                break;
+            }
             let facts = self.files.facts(&request.slot_root, &output.path);
             if facts.as_ref().is_some_and(|facts| facts.escapes) {
                 refused.push(RefusedEntry {
@@ -1188,7 +1215,19 @@ impl FakeChannel {
             };
             refused.push(request_refusal("rescue-missing", detail));
         }
-        let status = if refused.is_empty() {
+        // A killed call recorded no refusals and settled no rescue: what it holds is what landed.
+        let (accepted_empty, refused) = if cap.is_some() {
+            (false, Vec::new())
+        } else {
+            (accepted_empty, refused)
+        };
+        let status = if cap.is_some() {
+            if exported.is_empty() {
+                ReceiptStatus::Refused
+            } else {
+                ReceiptStatus::Partial
+            }
+        } else if refused.is_empty() {
             ReceiptStatus::Exported
         } else if exported.is_empty() && !accepted_empty {
             ReceiptStatus::Refused
