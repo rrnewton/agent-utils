@@ -5442,7 +5442,9 @@ async fn a_trivial_or_malformed_rewrite_leaves_the_draft_standing_through_the_ha
                 "after quiesce — waiting until the cache writer has filed everything it was handed",
                 "after quiesce today",
             ),
-            "target_unglossed",
+            // Dating a claim is changing it, so the refusal names
+            // that rather than the term nobody glossed.
+            "claim_changed",
         ),
         (
             "a lost section",
@@ -5496,6 +5498,24 @@ async fn a_trivial_or_malformed_rewrite_leaves_the_draft_standing_through_the_ha
             GLOSSED_QUIESCE.replace("a reload after", "a reload % after"),
             "claim_changed",
         ),
+        // The third delta review's core, which a list of hedges
+        // couldn't hold: a verb nobody listed in front of `to`, and
+        // an adverb nobody listed at all.
+        (
+            "fail to survive",
+            GLOSSED_QUIESCE.replace("Bookmarks survive", "Bookmarks fail to survive"),
+            "claim_changed",
+        ),
+        (
+            "seem to survive",
+            GLOSSED_QUIESCE.replace("Bookmarks survive", "Bookmarks seem to survive"),
+            "claim_changed",
+        ),
+        (
+            "hardly survive",
+            GLOSSED_QUIESCE.replace("Bookmarks survive", "Bookmarks hardly survive"),
+            "claim_changed",
+        ),
     ];
     for (why, rewrite, reason) in cases {
         let (state, summarizer, dir, ids) =
@@ -5543,7 +5563,17 @@ async fn a_trivial_or_malformed_rewrite_leaves_the_draft_standing_through_the_ha
             text.contains("Bookmarks survive a reload after quiesce"),
             "{why}: the draft's own claim stands in {text}"
         );
-        for flipped in ["do not survive", "vanish", "999", "probably", "Most", "%"] {
+        for flipped in [
+            "do not survive",
+            "vanish",
+            "999",
+            "probably",
+            "Most",
+            "%",
+            "fail to",
+            "seem to",
+            "hardly",
+        ] {
             assert!(!text.contains(flipped), "{why}: {flipped} in {text}");
         }
         assert_eq!(

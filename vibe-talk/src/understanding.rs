@@ -247,7 +247,26 @@ pub const RECORD_VERSION: u32 = 9;
 /// rather than closed by a longer list, so the label and bare counts
 /// aren't the `v14` counts and no series pools them. No field
 /// changes, so the record shape and export schema stay put.
-pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v15";
+///
+/// `v16` (`#3464 daily-repair-pass`) closes the repair families shape
+/// and position can close, because `v13`'s list of hedges missed the
+/// classes it was told to close and a repair that said bookmarks
+/// fail to survive, seemed to survive or grew -5 percent still filed
+/// as repaired. The claim's words stay as the draft wrote them apart
+/// from case, `-ly` and marks past the gloss's glue answer by shape,
+/// a word in front of `to`, beside a number or in front of a colon
+/// has to be one the draft or packet held, and conditions, dates,
+/// ordinals and plural magnitudes join the genuinely closed classes
+/// with inflections travelling on the fold. Up to three foreign words
+/// can still narrow, attribute or add a short claim beside an honest
+/// gloss, and the gloss can still spend the draft's grammar where it
+/// re-supplies a token, so what counts as repaired moved without
+/// becoming a judgement of sense. The prompt fingerprint doesn't
+/// cover any of this — it holds the summary system prompt alone,
+/// which 0.47.9 already named — so this bump is the whole of what
+/// keeps the series apart. No field changes, so the record shape,
+/// export schema and reference shapes stay put.
+pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v16";
 /// The aggregate export's own schema name (`#3457`). A report
 /// generator refuses a schema it doesn't know rather than formatting
 /// counts whose meaning moved under it. `v2` is the drafts too large
@@ -2154,6 +2173,7 @@ pub fn export_window(
             "No target and no alert stand on these numbers yet. A few weeks of quiet and busy days kept apart come first.",
             "Term names stay in the authenticated glossary panel and the local text report. Whether they may also appear in a private report is still the owner's decision, so this export doesn't carry them.",
             "Candidates are glossary terms in the shown bodies plus what the model reported unknown, so pidgin outside the kept register still isn't a candidate, though its label shapes get counts of their own.",
+            "A repaired term passed the sentence check; it isn't a judgement that the gloss means the right thing. The check keeps the draft's claim in its order and counts what a gloss adds by shape, position and closed class, but up to three foreign words can still narrow or attribute a claim or stand a short one beside it, definition words can attach in the wrong sense, and a gloss that re-supplies a word can cover the claim trading its own. Free paraphrase pays the other way, so a refusal can be an incidental word rather than a changed claim.",
             "Reference shapes count spellings, not meanings, and shape can't tell every family apart. A label doing an ordinary thing (Python 3 ships, row 7 blocked lanes), one behind a separator or a lone capital, and Windows 11 read as misses, while a bare imperative, a collective subject and a two-letter initial can invent a label; an issue standing where a stylesheet's next comma layer would is missed, and a wrapped declaration or a Tailwind colour can leak one. The extractor's corpus aims at those seams and prices both sides, so its fixture counts aren't an estimate of live precision.",
         ]
         .iter()

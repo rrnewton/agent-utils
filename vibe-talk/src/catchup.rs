@@ -617,8 +617,11 @@ pub fn merge_prompt(chunk_answers: &[String], total: usize) -> String {
 /// the server checks afterward, because a prompt that allowed a
 /// rewrite the check refuses would waste the one call: only a
 /// sentence that uses a term to explain may change, even there the
-/// claim's own words and citations stay in their order with no
-/// negation or number the definitions don't carry, and the term's
+/// claim's every word, mark and citation stays in its order, and
+/// what the gloss adds answers to the draft and the definitions —
+/// shape and position beside the closed classes, which is why the
+/// prompt asks for the definition's own words rather than listing
+/// categories a model won't read `can` or `just` into. The term's
 /// first use in prose has to carry its definition's own words or
 /// leave plain words from that definition behind. A heading naming
 /// the term doesn't count where prose follows, which the prompt says
@@ -631,9 +634,16 @@ pub const DAILY_REPAIR_SYSTEM_PROMPT: &str = concat!(
     "the definitions don't give you. Copy the draft exactly, sentence for sentence and ",
     "line for line, except where a sentence uses one of the terms to explain; those ",
     "sentences are the only ones that may change, and even there the claim's every ",
-    "word, mark and citation stays in its order, grammar and punctuation included, ",
-    "with no hedge, quantity, negation, number, unit or meaning-bearing mark the ",
-    "definitions don't carry. Where the draft first uses a term to explain in ",
+    "word, mark and citation stays as the draft wrote it and in its order, grammar ",
+    "and punctuation included; don't normalise its quotes, dashes or emphasis, and ",
+    "don't adjust its tense or its articles around a replacement. Write each gloss ",
+    "with its definition's own words, apart from the small glue that joins it to the ",
+    "sentence. The server counts what you add against the draft and the definitions ",
+    "— adverbs, conditions, dates, quantities, negations, numbers, signs, marks ",
+    "beyond ordinary punctuation, and any word you put in front of 'to', beside a ",
+    "number or in front of a colon — so an ordinary word of your own, 'can' or 'just' ",
+    "or 'still' or 'all' included, can refuse an otherwise honest gloss. Where the ",
+    "draft first uses a term to explain in ",
     "prose — a heading naming it doesn't count where prose follows, and where no ",
     "prose uses it the heading itself takes the gloss — work what it means into ",
     "that sentence in plain English, keeping the definition's key words and ",
@@ -3187,9 +3197,14 @@ mod tests {
         // The prompt promises what the check asks for, so a model that
         // follows it doesn't spend the one call on a refusal.
         for wanted in [
-            "every word, mark and citation stays in its order",
+            "every word, mark and citation stays as the draft wrote it",
             "grammar and punctuation included",
-            "no hedge, quantity, negation, number, unit or meaning-bearing mark",
+            "don't normalise its quotes, dashes or emphasis",
+            "Write each gloss with its definition's own words",
+            "apart from the small glue that joins it to the sentence",
+            "adverbs, conditions, dates, quantities, negations, numbers, signs",
+            "in front of 'to', beside a number or in front of a colon",
+            "'can' or 'just' or 'still' or 'all' included",
             "first uses a term to explain in prose",
             "a heading naming it doesn't count where prose follows",
             "the heading itself takes the gloss",

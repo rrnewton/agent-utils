@@ -729,11 +729,15 @@ enabled = true
 # carries the draft and a bounded packet of definitions, never the messages again, and
 # the server checks the rewrite sentence by sentence -- sections, ordered citations,
 # every sentence without a target copied exactly, the draft's every word, mark and
-# citation kept in their order inside a changed sentence, grammar and punctuation
-# included, with no hedge, quantity, negation, number, unit or meaning-bearing mark
-# its definitions
-# don't carry, and each target glossed with its definition's substance or replaced by
-# plain words where the reader first meets it -- before it replaces the draft. A draft
+# citation kept as it wrote them and in their order inside a changed sentence, and
+# what a gloss adds counted against the draft and the definitions by shape, by the
+# position it stands in and by closed class, with each target glossed with its
+# definition's substance or replaced by plain words where the reader first meets
+# it -- before it replaces the draft. That check doesn't judge sense. A few foreign
+# words can still narrow or attribute a claim or stand a short one beside an honest
+# gloss, and a gloss that re-supplies a word can cover the claim trading its own,
+# while a gloss paraphrased in words of its own often refuses on an incidental one
+# and leaves the draft standing. A draft
 # too large to check is counted as one, since a check that never ran holds no terms of
 # its own. Undefined terms get marked dangling rather than a call, since the model has
 # nothing true to add.
