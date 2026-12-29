@@ -1011,6 +1011,26 @@ record, slot claim, or brief, and the Rust edition's `delegate` and
 `start --takes-reports` are the way to split the team instead. See "The
 coordinator, the control tree, and the direct-report cap" below.
 
+Past that check, an interactive start asks whether the backend could
+launch the harness at all, in both editions (#3402). A Herdr executable
+that isn't there refuses by name, and so does a Muse pane harness
+nothing resolves, before any slot query, workspace probe, pane or
+record — and, in the Rust edition, before any settings render — so
+`list` and `doctor` don't trip over a lane nothing could have started.
+Herdr starts its native Claude Code and Codex kinds by name, so their
+binaries aren't the preflight's business, and only presence is proved:
+a server that isn't answering still fails the launch, and that record
+stays, because a tab may exist. A harness agentctl launches itself
+resolves from an `AGENTCTL_<KIND>_BIN` override first, for any harness,
+then from `PATH`, then from the fixed install locations a unit with a
+bare `PATH` depends on, with the named home before the account home. A
+`PATH` entry counts only where it's absolute and its directory isn't
+group- or other-writable, and the binary itself must be a regular,
+executable file nobody else can rewrite, so the working directory
+can't choose a harness and neither can somebody who can plant one. An
+entry that fails either check is skipped rather than refused, because
+the next entry or the fixed locations may hold the real install.
+
 ### One orientation for a fresh conversation
 
 A brief doesn't need to teach the shared rules, because agentctl puts a
@@ -5314,7 +5334,19 @@ be proven, and exits 0, 1, or 2; `--json` prints schema
 `agentctl-tabs-check/v1`. `agentctl status NAME` and `agentctl list` carry
 the same state as a `tab_hygiene` object (state on, off, pinned-off, or
 unknown; via watch, timer, foreground, or none) and print one stderr warning naming
-`agentctl tabs enable` while the state is off. `team verify` delegates its
+`agentctl tabs enable` while the state is off. A host with no
+`systemctl`, no foreground watch and no pin is the one exception, in
+both editions (#3402): detection attempts no probe at all, and those
+ordinary commands carry no object and print no warning, because
+there's no runner anybody configured, only a tool that isn't there.
+A pin, a foreground watch, or a `systemctl` that's there and failing
+each keep their object, since each is a fact about the registry, and
+`tabs check` still names the missing tool as its unproven reason
+(`systemctl is not installed, so no systemd runner can be probed`),
+without the absent program's path. A Rust start keeps the automatic
+timer's warning on that host too, because a degraded timer is a
+visible state; the Python edition installs no runner, so it has no
+such warning to carry. `team verify` delegates its
 `tab-hygiene` check to the same evaluator, a `watch.json` that stands
 there unreadable or damaged included, which fails that row by name and
 judges no live tab under defaults while the other checks still stand
@@ -5358,7 +5390,9 @@ running inside `agent-watch.service` writes none either: it is the
 keeper. Exactly one runner still applies: a live foreground watch beside
 an active keeper or timer is the both-runners problem, fixed by stopping
 one. With no record and no `systemctl`, the check stays unproven and its
-fix names this option.
+fix names this option, while `status` and `list` stay silent about
+gardening until a pin or a foreground record gives them a fact about
+the registry to report (#3402).
 
 Who keeps each Herdr invariant (#2791
 agentctl-headless-viewer-heal):

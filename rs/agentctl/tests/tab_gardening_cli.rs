@@ -446,7 +446,11 @@ fn coordinator_set_reports_the_degraded_timer_and_a_pin_stays_silent() {
 /// control socket that doesn't exist yet. An absent Herdr and an
 /// absent `systemctl` are therefore both safe, which is exactly the
 /// host the hook has to degrade on, and an unproven runner degrades
-/// it before any census could call Herdr. The effort and the
+/// it before any census could call Herdr. An absent `systemctl` isn't
+/// probed at all (#3402), and the start is where that still speaks:
+/// `list` and `status` stay silent about gardening on this host,
+/// while the automatic timer's warning names the missing tool,
+/// because a degraded timer is a visible state. The effort and the
 /// permission bypass aren't optional: a start that declares neither
 /// refuses before it records anything.
 #[test]
@@ -517,16 +521,22 @@ fn start_registers_the_agent_and_reports_the_degraded_timer() {
     );
 
     // A fresh registry has the duty on and no pin, so the hook ran,
-    // couldn't probe a runner through a `systemctl` that isn't
-    // there, and said so in the report and on stderr. The absent
-    // program's own path in the detail is what proves the probe
-    // happened, rather than some other degradation standing in.
+    // found no `systemctl` to probe with, and said so in the report
+    // and on stderr (#3402). The missing tool named in the detail is
+    // what proves this degradation rather than some other one
+    // standing in, and it's named without the absent program's path,
+    // since no probe ran to learn one from. The coordinator test
+    // above is the other half: a `systemctl` that's there and failing
+    // records its probes and degrades in the bus failure's own words.
     let default = &document["tab_hygiene_default"];
     assert_eq!(default["state"], "degraded", "{document}");
     let detail = default["detail"].as_str().expect("degraded detail");
     assert!(detail.contains("tab gardening"), "{document}");
-    assert!(detail.contains("cannot be probed"), "{document}");
-    assert!(detail.contains("absent-systemctl"), "{document}");
+    assert!(
+        detail.contains("systemctl is not installed, so no systemd runner can be probed"),
+        "{document}"
+    );
+    assert!(!detail.contains("absent-systemctl"), "{document}");
     assert!(
         default["fix"]
             .as_str()
@@ -566,7 +576,7 @@ fn status_check_and_disable_each_warn_about_the_config_once() {
         r#"{"schema":"agentctl-restore/v1","duties":{"tab_hygiene":true},"future_sentinel":1}"#,
     )
     .expect("write restore config");
-    let run = |arguments: &[&str]| {
+    let run_with = |arguments: &[&str], systemctl: Option<PathBuf>| {
         // The scratch environment the hook tests use (no explicit
         // backend, no layout migration, every XDG root in the
         // scratch), with the automatic timer itself off: none of
@@ -577,6 +587,12 @@ fn status_check_and_disable_each_warn_about_the_config_once() {
             .env("AGENTCTL_TABS_DEFAULT_TIMER", "0")
             .env("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
             .env_remove("AGENTCTL_CHAT_BRIDGE");
+        if let Some(systemctl) = systemctl {
+            command.env("AGENTCTL_SYSTEMCTL", systemctl).env(
+                "AGENTCTL_TEST_SYSTEMCTL_LOG",
+                scratch.root.join("systemctl.log"),
+            );
+        }
         let output = command.output().expect("run agentctl");
         (
             output.status.code().expect("exit code"),
@@ -584,6 +600,7 @@ fn status_check_and_disable_each_warn_about_the_config_once() {
             String::from_utf8_lossy(&output.stderr).into_owned(),
         )
     };
+    let run = |arguments: &[&str]| run_with(arguments, None);
     let once = |what: &str, stderr: &str| {
         for needle in [
             "watch settings (duties) are in",
@@ -601,8 +618,8 @@ fn status_check_and_disable_each_warn_about_the_config_once() {
     // answers the reads. This is the `chdir_help_json.rs` stand-in
     // for the coordinator record above, written where the scratch
     // command already points `--herdr-bin`; `systemctl` stays
-    // absent, so gardening reads unknown and no off warning joins
-    // the two config warnings.
+    // absent, so status says nothing about gardening at all (#3402)
+    // and no off warning joins the two config warnings.
     let herdr = scratch.root.join("absent-herdr");
     fs::write(
         &herdr,
@@ -627,18 +644,55 @@ fn status_check_and_disable_each_warn_about_the_config_once() {
     assert_eq!(code, 0, "{stdout} {stderr}");
     let document = json(&stdout);
     assert_eq!(document["name"], "coordinator", "{document}");
-    assert_eq!(document["tab_hygiene"]["state"], "unknown", "{document}");
+    assert!(document.get("tab_hygiene").is_none(), "{document}");
+    assert!(!stderr.contains("tab hygiene"), "{stderr}");
     once("status", &stderr);
+
+    // The same status with a `systemctl` that's there and failing
+    // (#3402): the recording shim is what proves detection tells the
+    // two hosts apart, since the probes really happen when the tool
+    // exists, and the object stays, naming the failure somebody may
+    // need to see. The loud load still happens once.
+    let (code, stdout, stderr) =
+        run_with(&["status", "coordinator"], Some(scratch.fake_systemctl()));
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let document = json(&stdout);
+    assert_eq!(document["tab_hygiene"]["state"], "unknown", "{document}");
+    assert_eq!(
+        document["tab_hygiene"]["detail"],
+        "the keeper unit cannot be probed: \
+         Failed to connect to bus: No such file or directory",
+        "{document}"
+    );
+    once("status with a failing systemctl", &stderr);
+    let probes = fs::read_to_string(scratch.root.join("systemctl.log")).expect("probe log");
+    let probes: Vec<&str> = probes.lines().collect();
+    assert_eq!(probes.len(), 4, "{probes:?}");
+    assert!(
+        probes
+            .iter()
+            .all(|line| line.contains("is-active") || line.contains("is-enabled")),
+        "{probes:?}"
+    );
 
     // Check and disable need no Herdr, and leaving the stand-in in
     // place would let the census half-prove tabs instead.
     fs::remove_file(&herdr).expect("remove stand-in herdr");
     let (code, stdout, stderr) = run(&["tabs", "check", "--json"]);
     assert_eq!(code, 2, "{stdout} {stderr}");
+    let document = json(&stdout);
+    assert_eq!(document["schema"], "agentctl-tabs-check/v1", "{stdout}");
+    // Asking about gardening by name gets the whole answer (#3402):
+    // the check names the missing tool status stayed silent about.
+    let runner = document["unproven"]
+        .as_array()
+        .expect("unproven rows")
+        .iter()
+        .find(|row| row["name"] == "runner-unproven")
+        .expect("runner row");
     assert_eq!(
-        json(&stdout)["schema"],
-        "agentctl-tabs-check/v1",
-        "{stdout}"
+        runner["evidence"], "systemctl is not installed, so no systemd runner can be probed",
+        "{document}"
     );
     once("tabs check", &stderr);
 

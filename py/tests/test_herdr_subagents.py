@@ -1145,6 +1145,39 @@ def test_launch_only_v2_record_is_read_and_rewritten_without_flat_duplicates(
         assert duplicate not in stored
 
 
+def test_an_explicit_pin_reads_the_same_in_every_record_shape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3402: a nested record keeps its pin in extensions, where the
+    # document alone wouldn't show it, so the row names it at the top
+    # level exactly as the Rust edition does. An explicit false is a
+    # pin somebody set, not an absence; a value that isn't a boolean
+    # names no pin; and the stored record doesn't move.
+    manager, _fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness="codex")
+    path = manager.registry / "agents" / "worker" / "agent.json"
+    flat = json.loads(path.read_text(encoding="utf-8"))
+    for pinned in (True, False):
+        nested = _nested_v2_record(flat)
+        nested["extensions"] = {"pinned": pinned}
+        path.write_text(json.dumps(nested), encoding="utf-8")
+        assert manager.status("worker")["pinned"] is pinned
+        assert manager.list()[0]["pinned"] is pinned
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        assert stored["extensions"] == {"pinned": pinned}
+        assert "pinned" not in stored
+    nested = _nested_v2_record(flat)
+    nested["extensions"] = {"pinned": "yes"}
+    path.write_text(json.dumps(nested), encoding="utf-8")
+    assert "pinned" not in manager.status("worker")
+    nested["extensions"] = {}
+    path.write_text(json.dumps(nested), encoding="utf-8")
+    assert "pinned" not in manager.status("worker")
+    flat["pinned"] = True
+    path.write_text(json.dumps(flat), encoding="utf-8")
+    assert manager.status("worker")["pinned"] is True
+
+
 def test_launch_only_v3_record_decodes_nested_goal_and_native_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

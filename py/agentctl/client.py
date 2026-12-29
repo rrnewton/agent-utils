@@ -1731,6 +1731,83 @@ def _validated_executable(candidate: str, name: str) -> str:
     return resolved
 
 
+def _os_error(error: OSError) -> str:
+    """An OS error in the Rust edition's words (`... (os error 2)`)."""
+    reason = error.strerror or str(error)
+    return f"{reason} (os error {error.errno})" if error.errno is not None else reason
+
+
+def _safe_harness_file(path: str) -> bool:
+    """Whether `path` is a harness agentctl may launch: a regular
+    file, executable, and writable by nobody but its owner. Every
+    route to a harness takes this check, so PATH can't name a weaker
+    binary than the fixed locations could."""
+    try:
+        metadata = os.stat(path)
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(metadata.st_mode)
+        and bool(metadata.st_mode & 0o111)
+        and not metadata.st_mode & 0o022
+    )
+
+
+def _resolve_harness_executable_from(
+    kind: str,
+    path: str | None,
+    home: str | None,
+    account: str | None,
+    system: Sequence[str],
+) -> str | None:
+    """Harness resolution past the explicit override, with the
+    environment handed in so a test can name its own PATH and homes
+    instead of the host's (#3402, the Rust function of this name).
+
+    A PATH entry counts only when it's absolute and its directory
+    isn't group- or other-writable. PATH itself is the caller's
+    choice, which is the trust a shell already gives it, but a
+    relative entry would let the working directory choose the harness
+    and a writable directory would let somebody else plant one, and
+    neither is a choice the caller visibly made. An entry that fails
+    either check is skipped rather than refused, because the next
+    entry or the fixed locations may hold the real install. `$HOME`'s
+    own bin directories come before the account home's, so an
+    environment that names its home isn't answered from somewhere
+    else; the account home stays last for a unit that sets no HOME.
+    """
+    candidates: list[str] = []
+    if path is not None:
+        for directory in path.split(os.pathsep):
+            try:
+                metadata = os.stat(directory)
+            except OSError:
+                continue
+            if (
+                os.path.isabs(directory)
+                and stat.S_ISDIR(metadata.st_mode)
+                and not metadata.st_mode & 0o022
+            ):
+                candidates.append(os.path.join(directory, kind))
+    candidates.extend(os.path.join(directory, kind) for directory in system)
+    for named_home in (home, account):
+        if named_home is None:
+            continue
+        for relative in (".local/bin", "bin", ".cargo/bin"):
+            candidate = os.path.join(named_home, relative, kind)
+            if candidate not in candidates:
+                candidates.append(candidate)
+    found = next((candidate for candidate in candidates if _safe_harness_file(candidate)), None)
+    if found is None:
+        return None
+    resolved = os.path.realpath(found)
+    try:
+        os.stat(resolved)
+    except OSError:
+        return None
+    return resolved
+
+
 class HerdrClient:
     """Command-level access to a Herdr session, with everything narrowed to concrete types."""
 
@@ -2243,35 +2320,97 @@ class HerdrClient:
         return f"{trust}observed: {pane} ({verdict}); {naming}; screen: {screen}"
 
     def _harness_executable(self, kind: str) -> str:
-        if not kind or any(
+        if not kind or not (
+            kind[0].isascii() and kind[0].islower()
+        ) or any(
             not (character.isascii() and (character.islower() or character.isdigit() or character == "-"))
             for character in kind
         ):
             raise HerdrUnavailable(
                 "custom harness name must contain lowercase ASCII letters, digits, or hyphens"
             )
-        configured = self._environ.get("AGENTCTL_MUSE_BIN") if kind == "muse" else None
+        # An operator may name any harness's fixed install location
+        # with `AGENTCTL_<KIND>_BIN` (kind uppercased, `-` as `_`);
+        # a root-slot relay launches harnesses itself, so it needs
+        # the same override Herdr's custom-pane path has long had for
+        # Muse.
+        override_name = f"AGENTCTL_{kind.upper().replace('-', '_')}_BIN"
+        configured = self._environ.get(override_name)
         if configured is not None:
             if not os.path.isabs(configured):
-                raise HerdrUnavailable("AGENTCTL_MUSE_BIN must be an absolute path")
-            return _validated_executable(configured, kind)
-        home = self._account_home()
-        candidates = (
-            os.path.join("/usr/local/bin", kind),
-            os.path.join("/usr/bin", kind),
-            os.path.join(home, ".local", "bin", kind),
-            os.path.join(home, "bin", kind),
-            os.path.join(home, ".cargo", "bin", kind),
+                raise HerdrUnavailable(f"{override_name} must be an absolute path")
+            try:
+                os.stat(configured)
+            except OSError as error:
+                raise HerdrUnavailable(
+                    f"cannot inspect {kind} executable {configured}: {_os_error(error)}"
+                ) from error
+            resolved = os.path.realpath(configured)
+            try:
+                metadata = os.stat(resolved)
+            except OSError as error:
+                raise HerdrUnavailable(
+                    f"cannot inspect {kind} executable {resolved}: {_os_error(error)}"
+                ) from error
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or not metadata.st_mode & 0o111
+                or metadata.st_mode & 0o022
+            ):
+                raise HerdrUnavailable(
+                    f"refusing unsafe {kind} executable: {resolved}")
+            return resolved
+        # PATH decides next, as it already does for a headless
+        # harness and for a bare Herdr name in the Rust edition
+        # (#3402). A harness somebody installed with npm, volta or a
+        # package manager lives wherever their shell finds it, and
+        # ignoring that left agentctl launching a different binary
+        # from the one the same shell would run -- or, in a clean
+        # environment, reaching past an empty HOME to the host's real
+        # harness. The fixed locations stay as the fallback, so a
+        # timer or a unit whose PATH names nothing still resolves
+        # exactly what it resolved before.
+        home = self._environ.get("HOME")
+        if home is not None and not os.path.isabs(home):
+            home = None
+        try:
+            account: str | None = self._account_home()
+        except HerdrUnavailable:
+            account = None
+        resolved_from = _resolve_harness_executable_from(
+            kind,
+            self._environ.get("PATH"),
+            home,
+            account,
+            ("/usr/local/bin", "/usr/bin"),
         )
-        candidate = next(
-            (path for path in candidates if os.path.isfile(path) and os.access(path, os.X_OK)),
-            "",
-        )
-        if not candidate:
+        if resolved_from is None:
             raise HerdrUnavailable(
-                f"custom harness executable {kind!r} was not found in fixed install locations"
+                f"custom harness executable {_quoted(kind)} was not found on PATH or in fixed "
+                f"install locations; install it on PATH or set {override_name}"
             )
-        return _validated_executable(candidate, kind)
+        return resolved_from
+
+    def preflight_launch(self, harness: str) -> None:
+        """Whether this backend could launch `harness` at all, asked
+        before a start writes anything (#3402).
+
+        A Herdr executable that isn't there refuses by name, and so
+        does a pane harness nothing resolves: Herdr starts its native
+        kinds by name, so their binaries are its business, while a
+        Muse pane is agentctl's to resolve and learning that nothing
+        resolves it after the record and tab exist helps nobody. Only
+        presence is proved, through the same resolver the launch
+        itself uses. A server that isn't answering still fails the
+        launch, and that record is worth keeping, because a tab may
+        exist. An injected runner is a protocol fake, so it answers
+        yes, as the Rust edition's test doubles do.
+        """
+        if not self._resolve_executable:
+            return
+        self._executable()
+        if harness == "muse":
+            self._harness_executable(harness)
 
     def pretrust_muse_hooks(
         self, environment: Sequence[str] = (), *, cwd: str | None = None,

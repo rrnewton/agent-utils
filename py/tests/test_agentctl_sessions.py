@@ -59,6 +59,105 @@ def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Sessions, Fa
     return sessions, fake, calls
 
 
+def test_a_missing_backend_or_harness_refuses_before_anything_stands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3402: the launch preflight both editions run. A Herdr that
+    # isn't there and a Muse nothing resolves each refuse by name
+    # before a slot query, a Herdr call or a record, so list and
+    # doctor don't trip over a lane nothing could have started. A
+    # Herdr that's there and isn't answering is the other case: the
+    # launch starts, fails, and keeps its record for inspection.
+    from agentctl import subagents as subagents_mod
+
+    monkeypatch.delenv("HERDR_WORKSPACE_ID", raising=False)
+
+    def forbidden_slot(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("a slot was queried before the preflight")
+
+    monkeypatch.setattr(subagents_mod, "_slot_shell_command", forbidden_slot)
+    log = tmp_path / "herdr.log"
+    herdr = tmp_path / "herdr"
+    herdr.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> {log}\n'
+        "echo 'herdr server is not answering' >&2\n"
+        "exit 1\n", encoding="utf-8")
+    herdr.chmod(0o700)
+    muse = tmp_path / "muse"
+    muse.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    muse.chmod(0o700)
+
+    def sessions_for(label: str, herdr_bin: Path, **environ: str) -> Sessions:
+        root = tmp_path / label
+        root.mkdir()
+        return Sessions(
+            HerdrClient(herdr_bin=str(herdr_bin), environ=environ),
+            root / "registry")
+
+    absent_herdr = sessions_for("absent-herdr", tmp_path / "no-herdr")
+    with pytest.raises(AgentDeliveryError) as raised:
+        absent_herdr.start_session(
+            "worker", cwd=str(tmp_path / "absent-herdr"), harness="codex",
+            slot="lane", workspace_id="w1")
+    assert "no-herdr" in str(raised.value), raised.value
+    assert raised.value.exit_code == 75
+    assert not (absent_herdr.registry / "agents" / "worker").exists()
+
+    missing_muse = sessions_for(
+        "missing-muse", herdr,
+        AGENTCTL_MUSE_BIN=str(tmp_path / "no-muse"))
+    with pytest.raises(AgentDeliveryError) as raised:
+        missing_muse.start_session(
+            "worker", cwd=str(tmp_path / "missing-muse"), harness="muse",
+            slot="lane", workspace_id="w1")
+    assert str(raised.value) == (
+        f"cannot inspect muse executable {tmp_path / 'no-muse'}: "
+        "No such file or directory (os error 2)")
+    assert not (missing_muse.registry / "agents" / "worker").exists()
+    assert not log.exists(), "Herdr was called before the preflight refused"
+
+    unanswered = sessions_for("unanswered", herdr, AGENTCTL_MUSE_BIN=str(muse))
+    with pytest.raises(AgentDeliveryError, match="record and any created"):
+        unanswered.start_session(
+            "worker", cwd=str(tmp_path / "unanswered"), harness="muse",
+            workspace_id="w1")
+    record = unanswered.get("worker")
+    assert record.lifecycle == "launch_failed"
+    assert log.read_text().splitlines(), "the launch never reached Herdr"
+
+
+def test_a_bare_revive_of_a_stopped_lane_names_the_archived_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3402: stop archived the record, so a bare revive names the
+    # flag that restores it instead of calling the lane unknown.
+    # The archived revive itself is the Rust edition's, and the hint
+    # says so; a name with no archive keeps the plain answer, and
+    # the hint restores nothing by itself, dry run included.
+    monkeypatch.delenv("HERDR_WORKSPACE_ID", raising=False)
+    registry = tmp_path / "registry"
+    registry.mkdir(mode=0o700)
+    sessions = Sessions(HerdrClient(herdr_bin=str(tmp_path / "absent-herdr")), registry)
+    archive = registry / "archive" / "worker-0123456789abcdef"
+    archive.mkdir(parents=True, mode=0o700)
+    (archive / "agent.json").write_text("{}", encoding="utf-8")
+    for dry_run in (False, True):
+        with pytest.raises(AgentDeliveryError) as raised:
+            sessions.revive("worker", dry_run=dry_run)
+        assert (
+            "has no live record, but stop archived one: run "
+            "`agentctl revive worker --archived` with the Rust edition"
+        ) in str(raised.value), raised.value
+        assert "restore the newest archived generation" in str(raised.value)
+    assert archive.is_dir()
+    assert not (registry / "agents" / "worker").exists()
+    with pytest.raises(AgentDeliveryError) as raised:
+        sessions.revive("nobody")
+    assert str(raised.value) == (
+        "unknown agent 'nobody'; use list to inspect the registry")
+
+
 def test_claude_conversation_is_saved_before_launch_without_a_herdr_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3129,10 +3228,48 @@ def test_capabilities_and_profiles_gain_a_schema_only_under_json(
     assert json.loads(out)["registry"] == token_bearing
 
 
+def test_list_and_status_say_nothing_about_gardening_without_systemctl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # #3402 through the CLI both commands share: an absent systemctl,
+    # no foreground watch and no pin means no tab_hygiene object and
+    # no warning, while a systemctl that's there and failing keeps
+    # the object in the Rust edition's words.
+    _sessions, _fake = _json_agent(tmp_path, monkeypatch)
+    monkeypatch.setenv("AGENTCTL_SYSTEMCTL", str(tmp_path / "absent-systemctl"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    for arguments in (["status", "worker"], ["list"]):
+        code, out, err = _cli_capture(capsys, arguments)
+        assert code == 0, (arguments, out, err)
+        document = json.loads(out)
+        rows = document if isinstance(document, list) else [document]
+        assert rows and all("tab_hygiene" not in row for row in rows), rows
+        assert "tab hygiene" not in err, err
+    failing = tmp_path / "systemctl"
+    failing.write_text(
+        "#!/bin/sh\n"
+        "echo 'Failed to connect to bus: No such file or directory' >&2\n"
+        "exit 1\n", encoding="utf-8")
+    failing.chmod(0o700)
+    monkeypatch.setenv("AGENTCTL_SYSTEMCTL", str(failing))
+    monkeypatch.delenv("AGENTCTL_TEST_HARNESS", raising=False)
+    for arguments in (["status", "worker"], ["list"]):
+        code, out, _err = _cli_capture(capsys, arguments)
+        assert code == 0, (arguments, out)
+        document = json.loads(out)
+        rows = document if isinstance(document, list) else [document]
+        assert [row["tab_hygiene"]["detail"] for row in rows] == [
+            "the keeper unit cannot be probed: "
+            "Failed to connect to bus: No such file or directory"] * len(rows)
+
+
 def test_list_json_envelopes_todays_rows_and_keeps_the_incomplete_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     sessions, _fake = _json_agent(tmp_path, monkeypatch)
+    # No systemctl on this host (#3402), whatever the test host has:
+    # the rows below then carry no tab_hygiene object at all.
+    monkeypatch.setenv("AGENTCTL_SYSTEMCTL", str(tmp_path / "absent-systemctl"))
     broken = sessions.registry / "agents" / "broken"
     broken.mkdir(mode=0o700)
     (broken / "agent.json").write_text("{}", encoding="utf-8")
@@ -3148,7 +3285,7 @@ def test_list_json_envelopes_todays_rows_and_keeps_the_incomplete_exit(
     assert _pretty(out) == {
         "schema": "agentctl-list/v1", "registry": str(sessions.registry), "agents": rows}
     worker = next(row for row in rows if row["name"] == "worker")
-    assert worker["capabilities"] and worker["tab_hygiene"]
+    assert worker["capabilities"] and "tab_hygiene" not in worker
     assert sessions.get("worker").token not in out
 
     # A clean listing is the same envelope at exit 0, and --no-probe rows

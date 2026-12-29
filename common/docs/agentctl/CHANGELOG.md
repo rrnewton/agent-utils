@@ -17,15 +17,21 @@ again.
 
 ## [Unreleased]
 
+## [0.59.1] - 2026-12-29
+
+### Fixed
+
+- The Python edition now carries the interactive half of 0.59.0, which shipped in Rust alone while saying agentctl did it (#3402 suite10-typed-assignments). A pane harness resolves from an `AGENTCTL_<KIND>_BIN` override for any harness, then `PATH` under the same safety rules, then the fixed locations, in the same error words; a missing Herdr or an unresolvable Muse pane harness refuses a start by name before a slot query, workspace probe, pane or record, while a launch that really starts and then fails keeps its record; and `list` and `status` stay silent about tab gardening, with no probe attempted, where no `systemctl`, foreground watch or pin stands, though a pin, a watch, or a `systemctl` that's there and failing keeps its object. A bare revive names `revive --archived` where stop left an archive, saying to run it with the Rust edition, and an explicit record pin reads at the top level of a row in every record shape. The differentials judge the two editions alike on all of it rather than normalizing the difference away, and the Rust tab tests now prove a failing `systemctl` is really probed beside the silence.
+
 ## [0.59.0] - 2026-12-29
 
 ### Added
 
-- The typed-assignments seam the clean-environment eval asked for (#3402 suite10-typed-assignments). Agentctl resolves its harness from `PATH` before the fixed install locations, which stay as the fallback a unit with a bare `PATH` depends on, and a backend or harness that isn't there refuses a start by name before any record, pane or slot query, so `list` and `doctor` don't trip over a lane nothing could have started. A host with no `systemctl` at all launches a headless wrapper detached and says so in `wrapper_launch`, while a manager that should answer and doesn't still refuses; `--pinned` and a profile's `pinned` reach headless lanes; and a bare revive of an archived lane names `revive --archived` instead of calling the lane unknown. Real registries from three released binaries read in place, and reporting shows core work arriving unknown rather than finished.
+- The typed-assignments seam the clean-environment eval asked for, in the Rust edition (#3402 suite10-typed-assignments); 0.59.1 mirrors its interactive half in Python. The Rust edition resolves its harness from `PATH` before the fixed install locations, which stay as the fallback a unit with a bare `PATH` depends on, and a backend or harness that isn't there refuses a start by name before any record, pane or slot query, so `list` and `doctor` don't trip over a lane nothing could have started. The rest is Rust-only by mechanism, because Python's headless lanes are a turn-runner rather than a wrapper: a host with no `systemctl` at all launches a headless wrapper detached and says so in `wrapper_launch`, while a manager that should answer and doesn't still refuses, and `--pinned` and a profile's `pinned` reach headless wrapper lanes. A bare revive of an archived lane names `revive --archived` instead of calling the lane unknown. Real registries from three released binaries read in place, and reporting shows core work arriving unknown rather than finished.
 
 ### Changed
 
-- `list` and `status` say nothing about tab gardening on a host with no `systemctl`, no foreground watch and no pin. An ordinary start still carries the automatic tab timer's warning where no `systemctl` stands, since a visible degraded state beats promised silence.
+- `list` and `status` in the Rust edition say nothing about tab gardening on a host with no `systemctl`, no foreground watch and no pin. An ordinary Rust start still carries the automatic tab timer's warning where no `systemctl` stands, since a visible degraded state beats promised silence; Python installs no runner, so it has no such warning.
 
 ## [0.58.1] - 2026-12-29
 

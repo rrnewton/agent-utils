@@ -2636,21 +2636,81 @@ def _tab_hygiene_states(harness: Harness, report: Report, case: PairCase, kind: 
                 (registry / "restore.json").write_bytes(contents)
 
     try:
-        # No service manager at all (#3165): a probe that can't run
-        # names the same reason in both editions. This phase is the
-        # one place the missing program is the subject, since every
-        # other case gets the harness's fake manager.
+        # No systemctl at all (#3402): no probe is attempted, and an
+        # ordinary command says nothing about gardening -- no object
+        # in status or list, no warning -- in either edition. This
+        # phase is the one place the missing program is the subject,
+        # since every other case gets the harness's fake manager. A
+        # pin and a foreground watch are facts about this registry,
+        # so each keeps its object on the same host, and a systemctl
+        # that's there and failing keeps its object too: the recording
+        # shim is what proves the probes really happen when the tool
+        # exists, four to an edition.
         os.environ["AGENTCTL_SYSTEMCTL"] = "/nonexistent/agentctl-differential-systemctl"
-        python, _ = _pair(harness, report, case, f"{label}/tab-hygiene-no-systemctl-status",
+        for command in (("status", "worker"), ("list",)):
+            outcomes = _pair(harness, report, case,
+                             f"{label}/tab-hygiene-no-systemctl-{command[0]}",
+                             (*command, *_COMMON))
+            documents = [_json(outcome) for outcome in outcomes]
+            rows = [row for document in documents
+                    for row in ([document] if isinstance(document, dict)
+                                else document if isinstance(document, list) else [])]
+            report.require(
+                f"{label}/tab-hygiene-no-systemctl-{command[0]}-silent",
+                bool(rows)
+                and all(isinstance(row, dict) and "tab_hygiene" not in row for row in rows)
+                and all("tab hygiene" not in outcome.stderr for outcome in outcomes),
+                f"missing systemctl didn't stay silent alike: {outcomes!r}")
+        for registry in registries:
+            (registry / "tab-hygiene.pin").write_text("manual layout\n")
+        python, _ = _pair(harness, report, case, f"{label}/tab-hygiene-no-systemctl-pin",
                           ("status", "worker", *_COMMON))
         hygiene = status_of(python)
-        report.require(f"{label}/tab-hygiene-no-systemctl",
+        report.require(f"{label}/tab-hygiene-no-systemctl-pinned",
+                       hygiene.get("state") == "pinned-off"
+                       and hygiene.get("pin_reason") == "manual layout",
+                       f"a pin went silent without systemctl: {hygiene!r}")
+        for registry in registries:
+            (registry / "tab-hygiene.pin").unlink()
+        own_start = Path(f"/proc/{os.getpid()}/stat").read_text().rpartition(")")[2].split()[19]
+        checked_at = time.time()
+        for registry in registries:
+            (registry / "tab-hygiene-foreground.json").write_text(json.dumps({
+                "schema": "agentctl-tab-hygiene-foreground/v1",
+                "pid": os.getpid(), "pid_start": own_start, "boot_id": boot,
+                "checked_at": checked_at, "interval_seconds": 60.0,
+            }))
+        python, _ = _pair(harness, report, case,
+                          f"{label}/tab-hygiene-no-systemctl-foreground",
+                          ("status", "worker", *_COMMON))
+        hygiene = status_of(python)
+        report.require(f"{label}/tab-hygiene-no-systemctl-foreground-on",
+                       hygiene.get("state") == "on" and hygiene.get("via") == "foreground",
+                       f"a foreground watch went silent without systemctl: {hygiene!r}")
+        for registry in registries:
+            (registry / "tab-hygiene-foreground.json").unlink()
+        probe_log = scratch / "systemctl.log"
+        failing = scratch / "failing-systemctl"
+        failing.write_text(
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$*" >> {probe_log}\n'
+            "echo 'Failed to connect to bus: No such file or directory' >&2\n"
+            "exit 1\n")
+        failing.chmod(0o700)
+        os.environ["AGENTCTL_SYSTEMCTL"] = str(failing)
+        python, _ = _pair(harness, report, case, f"{label}/tab-hygiene-failing-systemctl",
+                          ("status", "worker", *_COMMON))
+        hygiene = status_of(python)
+        probes = probe_log.read_text().splitlines() if probe_log.exists() else []
+        report.require(f"{label}/tab-hygiene-failing-systemctl-unknown",
                        hygiene.get("state") == "unknown" and hygiene.get("via") == "none"
                        and hygiene.get("detail") == (
-                           "the keeper unit cannot be probed: cannot run "
-                           "/nonexistent/agentctl-differential-systemctl: "
-                           "No such file or directory (os error 2)"),
-                       f"missing systemctl not unknown alike: {hygiene!r}")
+                           "the keeper unit cannot be probed: "
+                           "Failed to connect to bus: No such file or directory")
+                       and len(probes) == 8
+                       and all("is-active" in probe or "is-enabled" in probe
+                               for probe in probes),
+                       f"a failing systemctl wasn't probed alike: {hygiene!r} {probes!r}")
         os.environ["AGENTCTL_SYSTEMCTL"] = str(script)
         # Off: no runner active.
         mode_file.write_text("off")
@@ -4173,18 +4233,65 @@ def _workspace_policy(harness: Harness, report: Report) -> None:
         "start", "worker", "--cwd", "<ROOT>", "--workspace-id", "w1",
         "--harness", "muse", *_COMMON,
     )))
+    # The launch preflight (#3402): a pane harness nothing resolves
+    # refuses by name in both editions before a slot query, a Herdr
+    # call or a record, so the dead record that used to poison list
+    # and doctor never stands. The launches below that really start
+    # and then fail keep theirs, which is the distinction the
+    # preflight draws.
     report.require("primary/custom/missing-executable",
                    all(outcome.returncode == 75
-                   and "cannot inspect muse executable" in outcome.stderr
+                   and "cannot inspect muse executable <ROOT>/missing-muse: "
+                       "No such file or directory (os error 2)" in outcome.stderr
                        for outcome in outcomes),
-                   f"missing custom executable was not refused: {outcomes!r}")
-    stopped = harness.invoke(missing, ("stop", "worker", *_COMMON))
-    report.require("primary/custom/missing-executable-retained",
-                   all(outcome.returncode == 69 for outcome in stopped)
-                   and all((root / "registry/agents/worker/agent.json").is_file()
-                           and not _state(root).get("closed")
-                           for root in (missing.python_root, missing.rust_root)),
-                   f"unobserved missing-executable launch was incorrectly retired: {stopped!r}")
+                   f"missing custom executable was not refused alike: {outcomes!r}")
+    report.require("primary/custom/missing-executable-stood-nothing",
+                   all(not (root / "registry/agents/worker").exists()
+                       and not _state(root).get("calls")
+                       and not _state(root).get("closed")
+                       for root in (missing.python_root, missing.rust_root)),
+                   "a missing harness left a record or a Herdr call behind")
+    _pair(harness, report, missing, "primary/custom/missing-executable-stop",
+          ("stop", "worker", *_COMMON), expected=75)
+    listed, _ = _pair(harness, report, missing,
+                      "primary/custom/missing-executable-list", ("list", *_COMMON))
+    report.require("primary/custom/missing-executable-list-empty",
+                   _json(listed) == [],
+                   f"list tripped over a lane nothing started: {listed!r}")
+    diagnosed, _ = _pair(harness, report, missing,
+                         "primary/custom/missing-executable-doctor", ("doctor", *_COMMON))
+    document = _json(diagnosed)
+    report.require("primary/custom/missing-executable-doctor-clean",
+                   isinstance(document, dict) and document.get("clean") is True
+                   and document.get("records") == [],
+                   f"doctor tripped over a lane nothing started: {diagnosed!r}")
+    _pair(harness, report, missing, "primary/custom/missing-executable-status",
+          ("status", "worker", *_COMMON), expected=75)
+    # A bare revive of a stopped lane (#3402): stop archived the
+    # record, so both editions name --archived instead of calling the
+    # lane unknown -- Python says which edition runs that flag, since
+    # the archived revive itself is Rust's -- and neither restores
+    # anything by naming it. The registry a stop leaves has its agents
+    # directory, which is what makes the absence proved.
+    for root in (missing.python_root, missing.rust_root):
+        (root / "registry/agents").mkdir(parents=True, mode=0o700, exist_ok=True)
+        archive = root / "registry/archive/worker-0123456789abcdef"
+        archive.mkdir(parents=True, mode=0o700)
+        (archive / "agent.json").write_text("{}", encoding="utf-8")
+    for arguments in (("revive", "worker"), ("revive", "worker", "--dry-run")):
+        outcomes = harness.invoke(missing, (*arguments, *_COMMON))
+        phase = "dry-run" if "--dry-run" in arguments else "real"
+        report.require(
+            f"primary/custom/revive-archived-hint-{phase}",
+            all(outcome.returncode == 75
+                and "has no live record, but stop archived one" in outcome.stderr
+                and "`agentctl revive worker --archived`" in outcome.stderr
+                and "restore the newest archived generation" in outcome.stderr
+                for outcome in outcomes)
+            and all((root / "registry/archive/worker-0123456789abcdef").is_dir()
+                    and not (root / "registry/agents/worker").exists()
+                    for root in (missing.python_root, missing.rust_root)),
+            f"a bare revive didn't name the archived flag alike: {outcomes!r}")
 
     wrong_process = harness.case(
         "primary-custom-wrong-process", {"wrong_custom_process": True}

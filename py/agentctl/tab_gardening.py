@@ -4,7 +4,10 @@ Runner detection by the exact keeper and timer unit names plus the
 watch health file, judged into the per-registry `tab_hygiene`
 object status and list carry: state on, off, pinned-off, or
 unknown, with the runner that gardens the registry, its last
-completed pass, and the enable fix while off.
+completed pass, and the enable fix while off. A host with no
+`systemctl`, no foreground watch and no pin is silence for those
+ordinary commands (#3402); whoever asks about gardening itself
+still gets the whole judgement, missing tool named.
 """
 
 from __future__ import annotations
@@ -12,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import time
 import unicodedata
@@ -46,6 +50,30 @@ def _systemctl_program() -> str:
     if "AGENTCTL_TEST_HARNESS" in os.environ:
         return "/nonexistent/agentctl-test-harness-refusal"
     return "systemctl"
+
+
+def _program_missing(program: str) -> bool:
+    """Whether `program` resolves to no executable (#3402), as the
+    Rust edition judges it: a path where it stands, and a bare name
+    on PATH, exactly as spawning it would judge both. A missing tool
+    and a tool that ran and failed aren't the same fact, since an
+    ordinary command owes the first no line at all while the second
+    may be exactly what somebody needs to see."""
+
+    def executable(path: str) -> bool:
+        try:
+            metadata = os.stat(path)
+        except OSError:
+            return False
+        return stat.S_ISREG(metadata.st_mode) and bool(metadata.st_mode & 0o111)
+
+    if "/" in program:
+        return not executable(program)
+    path = os.environ.get("PATH")
+    return path is None or not any(
+        executable(os.path.join(directory, program))
+        for directory in path.split(os.pathsep)
+    )
 
 
 def _run(argv: list[str]) -> tuple[int | None, str, str]:
@@ -615,19 +643,30 @@ def _foreground_liveness_problem(record: dict[str, object], boot_id: str | None)
     return None
 
 
-def tab_hygiene_status(registry: Path) -> dict[str, object]:
-    """The per-registry `tab_hygiene` object status and list carry."""
+def _tab_hygiene_judgement(
+    registry: Path,
+) -> tuple[dict[str, object], bool]:
+    """The per-registry `tab_hygiene` object, beside whether an
+    absent `systemctl` is the whole of it (#3402)."""
     now = time.time()
     boot_id = _boot_id()
-    keeper, keeper_unknown = _is_active(KEEPER_UNIT)
     timer_name = _timer_unit(registry)
-    timer, timer_unknown = _is_active(timer_name)
+    # No systemctl means no unit probe can run, so none is attempted:
+    # four spawns that can only fail would tax every list and status
+    # on a host that never had systemd (#3402).
+    if _program_missing(_systemctl_program()):
+        keeper = timer = "tool-missing"
+        keeper_unknown = timer_unknown = ""
+        keeper_enabled = timer_enabled = None
+    else:
+        keeper, keeper_unknown = _is_active(KEEPER_UNIT)
+        timer, timer_unknown = _is_active(timer_name)
+        # Boot presence (#2878 M3): systemd enablement plus the
+        # restore.json listing, probed like the Rust detection.
+        keeper_enabled = _is_enabled(KEEPER_UNIT)
+        timer_enabled = _is_enabled(timer_name)
     keeper_active = keeper == "active"
     timer_active = timer == "active"
-    # Boot presence (#2878 M3): systemd enablement plus the
-    # restore.json listing, probed like the Rust detection.
-    keeper_enabled = _is_enabled(KEEPER_UNIT)
-    timer_enabled = _is_enabled(timer_name)
     _ok, restore_document = _read_json(registry / "restore.json")
     restore_units: list[str] = []
     if isinstance(restore_document, dict):
@@ -728,7 +767,7 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
         detail: str,
         problem: str | None = None,
         fix: str | None = None,
-    ) -> dict[str, object]:
+    ) -> tuple[dict[str, object], bool]:
         # An on verdict carrying a proven problem surfaces it in
         # the detail and names its remedy as the fix (#2878 M3),
         # mirroring the Rust status object.
@@ -741,6 +780,12 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
                 if state == "off"
                 else None
             )
+        absent_tool_only = (
+            keeper == "tool-missing"
+            and timer == "tool-missing"
+            and foreground is None
+            and state == "unknown"
+        )
         return {
             "state": state,
             "via": via,
@@ -750,7 +795,7 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
             "last_pass": last_pass,
             "fix": fix_value,
             "detail": detail,
-        }
+        }, absent_tool_only
 
     if pin_reason is not None:
         if keeper_ours:
@@ -908,11 +953,13 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
             f"a foreground agentctl watch (pid {foreground['pid']}) is running "
             "and its last pass is fresh with tab_hygiene on",
         )
-    if keeper == "unknown" or timer == "unknown":
+    if keeper in ("unknown", "tool-missing") or timer in ("unknown", "tool-missing"):
         if keeper == "unknown":
             reason = f"the keeper unit cannot be probed: {keeper_unknown}"
-        else:
+        elif timer == "unknown":
             reason = f"the timer unit cannot be probed: {timer_unknown}"
+        else:
+            reason = "systemctl is not installed, so no systemd runner can be probed"
         return verdict("unknown", "none", None, reason)
     if keeper_active and keeper_serves is False:
         return verdict(
@@ -922,3 +969,28 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
             f"{KEEPER_UNIT} serves another registry and no timer is active",
         )
     return verdict("off", "none", None, "no keeper or timer is active")
+
+
+def tab_hygiene_status(registry: Path) -> dict[str, object]:
+    """The whole per-registry `tab_hygiene` judgement (#2878).
+
+    Asking by name gets the whole answer, an absent `systemctl`
+    included: the Rust edition's `tabs check` judges these same
+    facts and names the missing tool as its unproven reason, and
+    this edition has no tabs command of its own.
+    """
+    return _tab_hygiene_judgement(registry)[0]
+
+
+def ordinary_tab_hygiene_status(registry: Path) -> dict[str, object] | None:
+    """The `tab_hygiene` object an ordinary command carries, when it
+    carries one (#3402).
+
+    `list` and `status` say nothing about gardening on a host with no
+    `systemctl`, no foreground watch and no pin: there is no runner
+    anybody configured, only a tool that isn't there. A pin, a
+    foreground watch, or a probe that ran and failed all keep their
+    object, because each of those is a fact about this registry.
+    """
+    status, absent_tool_only = _tab_hygiene_judgement(registry)
+    return None if absent_tool_only else status

@@ -170,6 +170,54 @@ def _identity_matches(device: int, inode: int, identity: tuple[int | None, int])
     return inode == expected_inode and (expected_device is None or device == expected_device)
 
 
+def _newest_archive(archive: Path, name: str) -> Path | None:
+    """Newest `archive/<name>-<token>` directory for `name`, by
+    modification time (#741), as the Rust edition chooses it."""
+    try:
+        entries = list(archive.iterdir())
+    except OSError:
+        return None
+    best: tuple[float, Path] | None = None
+    for path in entries:
+        if not path.is_dir() or not path.name.startswith(f"{name}-"):
+            continue
+        try:
+            modified = path.stat().st_mtime
+        except OSError:
+            continue
+        if best is None or modified > best[0]:
+            best = (modified, path)
+    return None if best is None else best[1]
+
+
+def _refuse_absent(manager: ManagedAgents, name: str) -> None:
+    """Name the archived revive where stop left one (#3402).
+
+    A stopped lane's record is right there in the archive, so
+    "unknown agent" alone sends somebody looking for a command
+    agentctl already knows. The flag stays explicit, because stop
+    was deliberate and a bare revive in a loop shouldn't resurrect
+    what an operator retired; naming it costs nothing. The archived
+    revive itself is the Rust edition's, so the hint says which
+    edition to run it with rather than naming a flag this one
+    doesn't have. Only a proved absence earns either answer: a
+    directory that stands there unreadable still fails its own read.
+    """
+    if os.path.lexists(manager._directory(name)):
+        return
+    # A registry that isn't there proves no absence, exactly as a
+    # load judges it; the Rust edition says the same of an agents
+    # directory it can't read.
+    agent._validate_private_directory(str(manager.registry), "agent registry")
+    if _newest_archive(manager.registry / "archive", name) is not None:
+        raise AgentDeliveryError(
+            f"agent {name!r} has no live record, but stop archived one: "
+            f"run `agentctl revive {name} --archived` with the Rust edition "
+            "of agentctl to restore the newest archived generation")
+    raise AgentDeliveryError(
+        f"unknown agent {name!r}; use list to inspect the registry")
+
+
 def _read_record(manager: ManagedAgents, path: Path, name: str, *, identity: tuple[int | None, int] | None = None,
                  digest: str | None = None, registry_scan: bool = False,
                  ) -> tuple[AgentRecord, bytes, tuple[int, int]]:
@@ -1361,6 +1409,7 @@ def plan(manager: ManagedAgents, name: str, *, expected_token: str | None = None
         result["transaction_phase"] = journal["phase"]
         _note_owed_switch_journal(manager, record, result)
         return result
+    _refuse_absent(manager, name)
     record, content, identity = _read_record(manager, manager._directory(name), name)
     if expected_token is not None and not token_matches(expected_token, record.token):
         raise AgentDeliveryError("agent was replaced before revive")
@@ -3002,6 +3051,7 @@ def revive(manager: ManagedAgents, name: str, *, dry_run: bool = False, expected
         # revive has no journal yet to own a pin with.
         if (reason := manager._journal_write_pin(name)) is not None:
             raise AgentDeliveryError(f"revive refused: {reason}; nothing was changed")
+        _refuse_absent(manager, name)
         old, content, identity = _read_record(manager, manager._directory(name), name)
         manager._refuse_pinned_record("revive", old)
         if expected_token is not None and not token_matches(expected_token, old.token):

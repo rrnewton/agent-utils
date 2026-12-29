@@ -1683,8 +1683,91 @@ def test_custom_muse_launch_rejects_bare_prompt_without_idle_footer() -> None:
 
 def test_custom_harness_missing_executable_is_a_refusal() -> None:
     client = HerdrClient(herdr_bin="fixture-herdr", run=Runner({}))
-    with pytest.raises(HerdrUnavailable, match="not found"):
+    with pytest.raises(HerdrUnavailable) as raised:
         client._harness_executable("definitely-not-installed-agentctl-harness")
+    # The Rust edition's words exactly (#3402), override name included.
+    assert str(raised.value) == (
+        'custom harness executable "definitely-not-installed-agentctl-harness" '
+        "was not found on PATH or in fixed install locations; install it on "
+        "PATH or set AGENTCTL_DEFINITELY_NOT_INSTALLED_AGENTCTL_HARNESS_BIN"
+    )
+
+
+def test_harness_resolution_takes_path_then_the_fixed_locations(
+    tmp_path: Path,
+) -> None:
+    # #3402, mirroring the Rust test of the same name: PATH names the
+    # harness, the fixed locations remain the fallback a unit with a
+    # bare PATH depends on, and neither a relative entry nor a
+    # directory somebody else can write to gets to choose one.
+    def install(directory: Path, mode: int = 0o755) -> Path:
+        directory.mkdir(parents=True)
+        directory.chmod(0o755)
+        binary = directory / "claude"
+        binary.write_text("#!/bin/sh\n", encoding="utf-8")
+        binary.chmod(mode)
+        return binary.resolve()
+
+    on_path = install(tmp_path / "bin")
+    system = install(tmp_path / "usr/bin")
+    home = install(tmp_path / "home/.local/bin")
+    account = install(tmp_path / "account/.local/bin")
+
+    def resolve(path: str | None) -> str | None:
+        return client_module._resolve_harness_executable_from(
+            "claude", path, str(tmp_path / "home"), str(tmp_path / "account"),
+            (str(tmp_path / "usr/bin"),),
+        )
+
+    # The harness the shell would run is the one agentctl launches.
+    assert resolve(str(tmp_path / "bin")) == str(on_path)
+    # A relative entry can't let the working directory choose.
+    assert resolve("bin:.") == str(system)
+    assert resolve(None) == str(system)  # no PATH keeps today's answer
+    # A directory somebody else can plant a binary in is skipped, and
+    # so is a harness somebody else can rewrite.
+    (tmp_path / "bin").chmod(0o777)
+    assert resolve(str(tmp_path / "bin")) == str(system)
+    (tmp_path / "bin").chmod(0o755)
+    (tmp_path / "bin/claude").chmod(0o777)
+    assert resolve(str(tmp_path / "bin")) == str(system)
+    # With nothing on PATH or in the system directories, the named
+    # home answers before the account home does.
+    (tmp_path / "usr/bin/claude").unlink()
+    assert resolve(None) == str(home)
+    (tmp_path / "home/.local/bin/claude").unlink()
+    # A unit that sets no HOME still finds its install.
+    assert resolve(None) == str(account)
+
+    # Through the client itself: an override names any harness, not
+    # only Muse, and PATH answers where no override stands. The
+    # kind is one no fixed location can hold, so PATH is the proof.
+    (tmp_path / "bin/claude").chmod(0o755)
+    override = HerdrClient(
+        herdr_bin="fixture-herdr", run=Runner({}),
+        environ={"AGENTCTL_CLAUDE_BIN": str(tmp_path / "bin/claude"),
+                 "PATH": str(tmp_path / "usr/bin")},
+    )
+    assert override._harness_executable("claude") == str(on_path)
+    named = tmp_path / "bin/definitely-not-installed-agentctl-harness"
+    named.write_text("#!/bin/sh\n", encoding="utf-8")
+    named.chmod(0o755)
+    from_path = HerdrClient(
+        herdr_bin="fixture-herdr", run=Runner({}),
+        environ={"PATH": str(tmp_path / "bin"), "HOME": str(tmp_path / "home")},
+    )
+    assert from_path._harness_executable(
+        "definitely-not-installed-agentctl-harness") == str(named.resolve())
+    missing = HerdrClient(
+        herdr_bin="fixture-herdr", run=Runner({}),
+        environ={"AGENTCTL_MUSE_BIN": str(tmp_path / "missing-muse")},
+    )
+    with pytest.raises(HerdrUnavailable) as raised:
+        missing._harness_executable("muse")
+    assert str(raised.value) == (
+        f"cannot inspect muse executable {tmp_path / 'missing-muse'}: "
+        "No such file or directory (os error 2)"
+    )
 
 
 def test_custom_muse_explicit_executable_is_absolute_and_validated(tmp_path: Path) -> None:

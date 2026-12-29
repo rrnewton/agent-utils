@@ -728,7 +728,7 @@ def parser() -> argparse.ArgumentParser:
         help="report as --archived-native-sessions, showing full session ids instead of truncated fingerprints")
     _json_argument(doctor, "the report with schema agentctl-doctor/v1, or "
                    "agentctl-doctor-archived-native-sessions/v1 for an archived-session report")
-    list_command = command("list", "List every registered session, including unavailable and failed launches, in the owner ordering: lead, coordinators by transitive report count, thread-pinned workers, then other workers. Every row carries the registry tab_hygiene object (state on, off, pinned-off, or unknown; via watch, timer, or none); when gardening is off, one stderr warning names agentctl tabs enable. Every row also carries unchecked_bridges (#3085), the journal-bearing bridges the ordering could not judge; where no row stands, stderr names each one. A probed interactive Claude Code, Codex or Muse row reports the latest model its transcript tail names (#2838) as resolved_model and effective_model, in the row only; model_source still names the declared model's source, and unreadable, timed-out, unprobed, headless and unknown rows keep the stored fields.", "agentctl list")
+    list_command = command("list", "List every registered session, including unavailable and failed launches, in the owner ordering: lead, coordinators by transitive report count, thread-pinned workers, then other workers. Every row carries the registry tab_hygiene object (state on, off, pinned-off, or unknown; via watch, timer, foreground, or none), except on a host with no systemctl, no foreground watch and no pin, where an ordinary command says nothing about gardening -- no object and no warning (#3402); a pin, a foreground watch, or a systemctl that is there and failing keeps its object. When gardening is off, one stderr warning names agentctl tabs enable. Every row also carries unchecked_bridges (#3085), the journal-bearing bridges the ordering could not judge; where no row stands, stderr names each one. A probed interactive Claude Code, Codex or Muse row reports the latest model its transcript tail names (#2838) as resolved_model and effective_model, in the row only; model_source still names the declared model's source, and unreadable, timed-out, unprobed, headless and unknown rows keep the stored fields.", "agentctl list")
     list_command.add_argument("--show-argv", action="store_true",
         help="show full launch argument values in each row's launch spec (default: flag names only, values elided)")
     list_command.add_argument("--no-probe", action="store_true",
@@ -738,7 +738,7 @@ def parser() -> argparse.ArgumentParser:
     capabilities = command("capabilities",
         "Show the adapters and services available in this installation.", "agentctl capabilities")
     _json_argument(capabilities, "the same object with schema agentctl-capabilities/v1")
-    status_command = command("status", "Inspect saved identity, runtime state, and supported operations. The report carries the registry tab_hygiene object (state on, off, pinned-off, or unknown; via watch, timer, or none); when gardening is off, one stderr warning names agentctl tabs enable. A probed interactive Claude Code, Codex or Muse row reports the latest model its transcript tail names (#2838) as resolved_model and effective_model, in the row only; model_source still names the declared model's source, and unreadable, timed-out, unprobed, headless and unknown rows keep the stored fields.", "agentctl status reviewer", named=True)
+    status_command = command("status", "Inspect saved identity, runtime state, and supported operations. The report carries the registry tab_hygiene object (state on, off, pinned-off, or unknown; via watch, timer, foreground, or none), except on a host with no systemctl, no foreground watch and no pin, where an ordinary command says nothing about gardening -- no object and no warning (#3402); a pin, a foreground watch, or a systemctl that is there and failing keeps its object. When gardening is off, one stderr warning names agentctl tabs enable. A probed interactive Claude Code, Codex or Muse row reports the latest model its transcript tail names (#2838) as resolved_model and effective_model, in the row only; model_source still names the declared model's source, and unreadable, timed-out, unprobed, headless and unknown rows keep the stored fields.", "agentctl status reviewer", named=True)
     status_command.add_argument("--show-argv", action="store_true",
         help="show full launch argument values in the launch spec (default: flag names only, values elided)")
     status_command.add_argument("--message", metavar="MESSAGE_ID",
@@ -1855,12 +1855,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = sessions.list(show_argv=args.show_argv, no_probe=args.no_probe)
             # Per-registry gardening state (#2878), mirroring the Rust
             # edition's object and off warning exactly.
-            from agentctl.tab_gardening import OFF_WARNING, tab_hygiene_status
-            hygiene = tab_hygiene_status(sessions.registry)
-            if hygiene["state"] == "off":
-                print(OFF_WARNING, file=sys.stderr)
-            for row in result:
-                row["tab_hygiene"] = hygiene
+            from agentctl.tab_gardening import OFF_WARNING, ordinary_tab_hygiene_status
+            hygiene = ordinary_tab_hygiene_status(sessions.registry)
+            if hygiene is not None:
+                if hygiene["state"] == "off":
+                    print(OFF_WARNING, file=sys.stderr)
+                for row in result:
+                    row["tab_hygiene"] = hygiene
             if not result:
                 # No row stands to carry the ordering facts (#3085).
                 for bridge in sessions.unchecked_bridges:
@@ -1896,11 +1897,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(json.dumps(_shown(document, args), indent=2, sort_keys=True))
                 return code
             result = sessions.status(name, show_argv=args.show_argv)
-            from agentctl.tab_gardening import OFF_WARNING, tab_hygiene_status
-            hygiene = tab_hygiene_status(sessions.registry)
-            if hygiene["state"] == "off":
-                print(OFF_WARNING, file=sys.stderr)
-            result["tab_hygiene"] = hygiene
+            from agentctl.tab_gardening import OFF_WARNING, ordinary_tab_hygiene_status
+            hygiene = ordinary_tab_hygiene_status(sessions.registry)
+            if hygiene is not None:
+                if hygiene["state"] == "off":
+                    print(OFF_WARNING, file=sys.stderr)
+                result["tab_hygiene"] = hygiene
             if args.json:
                 # The row's own schema names the record's storage, and the
                 # versioned document's schema has to name the document:

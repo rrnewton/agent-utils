@@ -2462,6 +2462,18 @@ class AgentRecord:
         return value if isinstance(value, str) else None
 
     @property
+    def pinned_explicit(self) -> bool | None:
+        """The explicit pinned flag (#917), when the record carries
+        one: the flat record's, or a nested row's extensions. Only a
+        boolean is a pin, as the Rust reader judges it."""
+        if self._nested_storage is not None:
+            extensions = self._nested_storage.get("extensions")
+            value = extensions.get("pinned") if isinstance(extensions, dict) else None
+        else:
+            value = self._unknown.get("pinned")
+        return value if type(value) is bool else None
+
+    @property
     def viewer_tab(self) -> str | None:
         """The Herdr tab viewing this agent (#3091), when one is named:
         a headless console lives here, never in ``pane_id``."""
@@ -8710,8 +8722,11 @@ class ManagedAgents:
         ``slot_checkout_alias`` in a userns box -- and ``slot_isolation``
         None uses the project's configured isolation.
 
-        Failed launches retain their record and terminal for diagnosis. Stop the
-        named agent after inspecting it to archive its artifacts and release its name.
+        A backend or pane harness that isn't there refuses before any
+        record stands (#3402). A launch that starts and then fails
+        retains its record and terminal for diagnosis; stop the named
+        agent after inspecting it to archive its artifacts and release
+        its name.
         """
         _name(name)
         self._refuse_reserved_name(name, "start")
@@ -8791,6 +8806,21 @@ class ManagedAgents:
         # slot, pane, record, or brief effect; the authoritative check
         # runs again under the cap lock below.
         self._check_direct_report_cap(name)
+        # #3402: a backend or harness that isn't there refuses before
+        # any slot query, workspace probe, pane or record, in the
+        # Rust edition's order past the cap preflight. This edition
+        # renders no settings file, so there's no render to precede.
+        # Retaining a record earns its keep when a launch may have
+        # created a tab; here nothing could have started, and the
+        # retained record only poisoned list and doctor until somebody
+        # found the dead-record command. A client that doesn't model
+        # a backend answers yes, as the Rust test doubles do.
+        preflight_launch = getattr(self.client, "preflight_launch", None)
+        if preflight_launch is not None:
+            try:
+                preflight_launch(harness)
+            except HerdrRunError as exc:
+                raise AgentDeliveryError(str(exc)) from exc
         project_workspace = self._project_workspace()
         if project_workspace is not None and workspace_id is not None:
             actual_label = self.client.workspace_label(workspace_id)
@@ -11454,6 +11484,11 @@ class ManagedAgents:
             result["resolved_model"] = record.resolved_model
         if record.purpose is not None:
             result["purpose"] = record.purpose
+        # An explicit pin reads the same in every mode and record
+        # shape (#3402); a nested record keeps it in extensions,
+        # where the document alone wouldn't show it.
+        if record.pinned_explicit is not None:
+            result["pinned"] = record.pinned_explicit
         # #1604: the stored key is only the reason; the row names the slot
         # and the current remedy, and only while the agent runs.
         result.pop(SLOT_OWNER_OWED, None)

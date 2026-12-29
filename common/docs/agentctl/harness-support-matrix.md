@@ -3939,6 +3939,35 @@ differential lockstep for the interactive core, but it is not identical:
   `receipt` field keeps the old `agentctl receipt NAME ID` spelling in
   both editions, as printed exact commands do, so the cross differential
   compares that field exactly rather than normalizing it.
+- The #3402 clean-environment seam is mirrored for the interactive
+  core, within what this edition starts. A pane harness resolves from
+  an `AGENTCTL_<KIND>_BIN` override for any harness, then `PATH` —
+  absolute entries only, and a directory or binary somebody else can
+  write to is skipped rather than refused — then the fixed locations,
+  the named home before the account home; that reaches the Muse pane
+  and the root-slot relay's Claude Code and Codex alike, in the Rust
+  edition's error words. A Herdr executable that isn't there, or a Muse
+  pane harness nothing resolves, refuses a start by name before a slot
+  query, a workspace probe, a pane or a record; Herdr starts its native
+  Claude Code and Codex kinds by name, so their binaries aren't the
+  preflight's business in either edition, and a launch that really
+  starts and then fails keeps its record in both. This edition renders
+  no settings file, has no tmux interactive backend and finds a bare
+  Herdr name in the fixed locations rather than on `PATH`, so those
+  halves stay Rust's. `list` and `status` say nothing about tab
+  gardening — no object, no warning, no probe attempted — on a host
+  with no `systemctl`, no foreground watch and no pin, while a pin, a
+  foreground watch, or a `systemctl` that's there and failing keeps its
+  object; `tabs check` and the automatic timer's start warning are
+  Rust's, since this edition installs no runner. A bare revive, dry run
+  included, names `revive --archived` where stop left an archive and
+  says to run it with the Rust edition, and an explicit record pin reads
+  at the top level of a status or list row in every record shape, a
+  nested record's `extensions` included. The headless halves don't
+  reach this edition at all: the detached wrapper where no `systemctl`
+  stands, `wrapper_launch`, `--pinned` and a profile's `pinned` on a
+  wrapper lane, the console tab and the stop note all belong to the
+  Rust wrapper above, not to the turn-runner.
 - Where the two editions disagree, this matrix records the Rust
   edition, and the disagreement itself is a cell to fix, not a detail
   to omit.

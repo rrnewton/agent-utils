@@ -8,7 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from agentctl.tab_gardening import OFF_WARNING, tab_hygiene_status
+from agentctl import tab_gardening
+from agentctl.tab_gardening import (
+    OFF_WARNING,
+    ordinary_tab_hygiene_status,
+    tab_hygiene_status,
+)
 
 
 def _fake_systemctl(
@@ -132,16 +137,69 @@ def test_duty_off_in_watch_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert status["duty_tab_hygiene"] is False
 
 
-def test_missing_systemctl_is_unknown_not_off(
+def test_missing_systemctl_is_silent_until_somebody_asks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # #3402: no systemctl means no probe is even attempted, list and
+    # status carry no object, and whoever asks about gardening itself
+    # still gets the missing tool named, in the Rust edition's words
+    # and without the absent program's path. A pin is a fact about
+    # this registry, so it still speaks on the same host (the
+    # foreground watch has its own test below).
     registry = _registry(tmp_path)
     monkeypatch.setenv("AGENTCTL_SYSTEMCTL", str(tmp_path / "absent-systemctl"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+    def forbidden(argv: list[str]) -> tuple[int | None, str, str]:
+        raise AssertionError(f"an absent systemctl was probed: {argv}")
+
+    monkeypatch.setattr(tab_gardening, "_run", forbidden)
     status = tab_hygiene_status(registry)
     assert status["state"] == "unknown"
+    assert status["via"] == "none"
+    assert status["detail"] == (
+        "systemctl is not installed, so no systemd runner can be probed"
+    )
     assert status["fix"] is None
+    assert ordinary_tab_hygiene_status(registry) is None
+    (registry / "tab-hygiene.pin").write_text("manual layout\n")
+    pinned = ordinary_tab_hygiene_status(registry)
+    assert pinned is not None
+    assert (pinned["state"], pinned["via"]) == ("pinned-off", "none")
+    assert pinned["pin_reason"] == "manual layout"
     assert os.path.basename(str(registry)) == ".agentctl"
+
+
+def test_a_failing_systemctl_is_probed_and_keeps_its_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The other half of #3402: a systemctl that's there and failing
+    # isn't an absent tool. The shim records every invocation, so the
+    # probes really happen, and the ordinary object names the failure
+    # a person may need to see.
+    registry = _registry(tmp_path)
+    log = tmp_path / "systemctl.log"
+    script = tmp_path / "systemctl"
+    script.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> {log}\n'
+        "echo 'Failed to connect to bus: No such file or directory' >&2\n"
+        "exit 1\n"
+    )
+    script.chmod(0o700)
+    monkeypatch.setenv("AGENTCTL_SYSTEMCTL", str(script))
+    monkeypatch.delenv("AGENTCTL_TEST_HARNESS", raising=False)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    status = ordinary_tab_hygiene_status(registry)
+    assert status is not None
+    assert (status["state"], status["via"]) == ("unknown", "none")
+    assert status["detail"] == (
+        "the keeper unit cannot be probed: "
+        "Failed to connect to bus: No such file or directory"
+    )
+    probes = log.read_text().splitlines()
+    assert len(probes) == 4, probes
+    assert {line.split()[1] for line in probes} == {"is-active", "is-enabled"}
 
 
 def _boot() -> str:
@@ -521,6 +579,9 @@ def test_foreground_runner_without_systemctl(
     status = tab_hygiene_status(registry)
     assert (status["state"], status["via"], status["unit"]) == ("on", "foreground", None), status
     assert status["fix"] is None
+    # A foreground watch keeps the ordinary object on a host with no
+    # systemctl (#3402); only the absent tool alone is silence.
+    assert ordinary_tab_hygiene_status(registry) == status
     for kwargs, expect in (
         ({"checked_at": time.time() - 1000}, "stale"),
         ({"start": "1"}, "another process"),

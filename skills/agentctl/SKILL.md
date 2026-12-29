@@ -259,7 +259,9 @@ Use the installed command as the authority:
   warns rather than failing the start where a pin, an existing runner, a host without systemd or
   an unsafe census stands; `AGENTCTL_TABS_DEFAULT_TIMER=0` turns that off. `agentctl adv ops tabs check` proves
   the tab invariants read-only, and `status`/`list` carry the `tab_hygiene` state — when they warn
-  it is off, run `tabs enable`)
+  it is off, run `tabs enable`. A host with no `systemctl`, no foreground watch and no pin carries
+  no object and no warning in either edition, so silence there isn't a clean bill: `tabs check`
+  names the missing tool, and a Rust start still warns that the automatic timer degraded)
 - `agentctl userguide`
 
 **Every agent launch and every agent inspection goes through agentctl.** Do not
