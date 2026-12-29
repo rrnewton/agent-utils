@@ -533,6 +533,8 @@ pub(crate) struct FakeChannel {
     pub(crate) omit: BTreeSet<String>,
     /// Every request that reached the door, in order, with the credential it ran under.
     pub(crate) requests: Vec<(ExportRequest, Auth)>,
+    /// The sentence the door says about bytes it did not collect, when it is not the usual one.
+    pub(crate) undeclared_text: Option<String>,
 }
 
 impl FakeChannel {
@@ -572,6 +574,7 @@ impl FakeChannel {
             lie_hash: false,
             omit: BTreeSet::new(),
             requests: Vec::new(),
+            undeclared_text: None,
         }
     }
 
@@ -609,6 +612,14 @@ impl FakeChannel {
         self.assignments
             .get(assignment_id)
             .map(|assignment| assignment.declared.clone())
+    }
+
+    /// Drop the coordinator lanes the store was seeded with, so that no actor is authorized: the
+    /// door then answers every call with `actor-not-authorized`.
+    pub(crate) fn unauthorize_every_actor(&mut self) {
+        if let Some((_, lanes)) = self.seeded.as_mut() {
+            lanes.clear();
+        }
     }
 
     /// The coordinator lanes the store was seeded with, when it was seeded.
@@ -769,7 +780,10 @@ impl FakeChannel {
             refused,
             empty_rescue: None,
             deadline: Some(request.deadline()),
-            undeclared: UNDECLARED.to_owned(),
+            undeclared: self
+                .undeclared_text
+                .clone()
+                .unwrap_or_else(|| UNDECLARED.to_owned()),
             cold_storage: COLD_SENTENCE.to_owned(),
         }
     }
@@ -1192,7 +1206,10 @@ impl FakeChannel {
                 .then(|| request.empty_rescue.clone())
                 .flatten(),
             deadline: Some(request.deadline()),
-            undeclared: UNDECLARED.to_owned(),
+            undeclared: self
+                .undeclared_text
+                .clone()
+                .unwrap_or_else(|| UNDECLARED.to_owned()),
             cold_storage: COLD_SENTENCE.to_owned(),
         }
     }

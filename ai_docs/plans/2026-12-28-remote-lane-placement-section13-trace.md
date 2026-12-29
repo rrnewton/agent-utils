@@ -10,7 +10,7 @@ the design's name is wider or differently cut than the tests, which are named in
 and together assert every clause of it; no test was renamed. A name that reaches a real backend
 carries a named limit (L1 to L3 below) beside the tests that prove its fake-side clauses.
 
-236 names: 201 verbatim, 35 mapped; 5 of them carry a named limit.
+236 names: 202 verbatim, 34 mapped; 5 of them carry a named limit.
 
 This table is checked by a test: `the_section13_table_names_every_design_name_and_cites_only_real_tests`
 (in `trace_tests.rs`) reads this file and the design, and fails when a design name is missing from
@@ -155,7 +155,7 @@ fake exercises; each is a thing only a real node or a real service can show.
 | 116 | `a_window_with_too_little_left_calls_nothing` | verbatim | `a_window_with_too_little_left_calls_nothing` (export_tests) |  |
 | 117 | `a_hung_requiesce_capture_or_call_is_abandoned_at_its_limit_the_child_is_killed_and_the_lock_released` | verbatim | `a_hung_requiesce_capture_or_call_is_abandoned_at_its_limit_the_child_is_killed_and_the_lock_released` (trace_tests) | L1 |
 | 118 | `a_hung_delete_or_verify_is_abandoned_at_its_budget_and_retried` | verbatim | `a_hung_delete_or_verify_is_abandoned_at_its_budget_and_retried` (trace_tests) | L1 |
-| 119 | `the_wall_clock_stepping_back_cannot_stretch_the_lock_hold` | mapped | `the_wall_clock_stepping_back_cannot_stretch_the_window` (export_tests), `a_hung_delete_or_verify_is_abandoned_at_its_budget_and_retried` (trace_tests), `a_hung_requiesce_capture_or_call_is_abandoned_at_its_limit_the_child_is_killed_and_the_lock_released` (trace_tests) | L1 |
+| 119 | `the_wall_clock_stepping_back_cannot_stretch_the_lock_hold` | verbatim | `the_wall_clock_stepping_back_cannot_stretch_the_lock_hold` (trace_tests), `the_wall_clock_stepping_back_cannot_stretch_the_window` (export_tests), `a_hung_delete_or_verify_is_abandoned_at_its_budget_and_retried` (trace_tests) | L1 |
 | 120 | `the_operation_id_fits_the_owners_bound_and_the_prefix_matches_only_its_incarnation` | verbatim | `the_operation_id_fits_the_owners_bound_and_the_prefix_matches_only_its_incarnation` (export_tests) |  |
 | 121 | `at_exactly_300_seconds_is_accepted_and_beyond_it_closes_the_attempt_not_called_with_the_id_unspent_and_absent_from_the_listing` | mapped | `at_exactly_300_seconds_is_accepted_and_beyond_it_is_refused_with_the_id_unspent_and_absent_from_the_listing` (channel_tests), `a_clock_bound_refusal_closes_the_attempt_not_called_with_the_id_unspent_and_feeds_the_refusal_counter` (export_tests) |  |
 | 122 | `the_clock_check_precedes_the_spent_id_check` | verbatim | `the_clock_check_precedes_the_spent_id_check` (channel_tests) |  |
@@ -221,7 +221,7 @@ fake exercises; each is a thing only a real node or a real service can show.
 | 182 | `declaration_invalid_refuses_duplicate_ids_or_paths_a_missing_or_second_bundle_a_forbidden_kind_a_path_outside_the_outputs_allocation_and_a_handoff_that_is_not_large_evidence` | mapped | `declaration_invalid_refuses_through_the_adapter_before_any_verb` (adapter_tests), `declared_outputs_are_validated_by_kind_id_path_and_handoff` (geometry) |  |
 | 183 | `the_check_reads_the_destination_scheme_and_never_the_cold_storage_sentence` | verbatim | `the_check_reads_the_destination_scheme_and_never_the_cold_storage_sentence` (trace_tests) |  |
 | 184 | `a_remote_declaration_refuses_a_coordination_text_output` | mapped | `declaration_invalid_refuses_through_the_adapter_before_any_verb` (adapter_tests), `declared_outputs_are_validated_by_kind_id_path_and_handoff` (geometry) |  |
-| 185 | `the_journal_prefix_comes_from_configuration_at_establish_and_the_read_uses_the_recorded_pair` | mapped | `the_journal_address_is_pinned_at_establish_and_a_changed_policy_does_not_redirect_the_read` (adapter_tests), `the_read_uses_the_recorded_destination_and_prefix_not_the_current_configuration` (reconcile_tests) |  |
+| 185 | `the_journal_prefix_comes_from_configuration_at_establish_and_the_read_uses_the_recorded_pair` | mapped | `a_configured_journal_prefix_is_what_establish_pins_and_the_harvest_writes_under` (harvest_tests), `the_journal_address_is_pinned_at_establish_and_a_changed_policy_does_not_redirect_the_read` (adapter_tests), `the_read_uses_the_recorded_destination_and_prefix_not_the_current_configuration` (reconcile_tests) |  |
 | 186 | `a_missing_name_or_a_differing_hash_is_a_partial_with_its_detail` | verbatim | `a_missing_name_or_a_differing_hash_is_a_partial_with_its_detail` (trace_tests) |  |
 | 187 | `answer_kinds_set_export_state_rescue_and_undeclared_as_the_table_says` | verbatim | `answer_kinds_set_export_state_rescue_and_undeclared_as_the_table_says` (trace_tests) |  |
 | 188 | `receipts_only_grow_and_delete_never_rests_on_them` | verbatim | `receipts_only_grow_and_delete_never_rests_on_them` (trace_tests) |  |

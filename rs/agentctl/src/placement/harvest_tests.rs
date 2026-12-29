@@ -84,6 +84,37 @@ fn the_harvest_writes_a_locked_snapshot_under_the_pinned_prefix_after_the_window
 }
 
 #[test]
+fn a_configured_journal_prefix_is_what_establish_pins_and_the_harvest_writes_under() {
+    let mut lab = Lab::new();
+    lab.p.policy.journal_prefix = "custom/journal-root/".to_owned();
+    let _ = lab.est();
+    lab.lane_works();
+    let pinned = lab.row().export.journal.clone();
+    assert_eq!(pinned.prefix, format!("custom/journal-root/{INC}/"));
+    assert_eq!(
+        lab.node().sections.export.journal,
+        pinned,
+        "the node holds the pair the coordinator recorded"
+    );
+    let harvest_credential: super::super::nodefiles::HarvestCredential =
+        super::super::nodefiles::load(
+            &lab.p.backend.store(),
+            super::super::nodefiles::HARVEST_CREDENTIAL,
+        )
+        .expect("the harvest credential");
+    assert_eq!(harvest_credential.prefix, pinned.prefix);
+    assert_eq!(harvest_credential.destination, pinned.destination);
+    lab.advance(lab.policy().lane_lease + HOUR);
+    let found = copies(&lab);
+    assert_eq!(found.len(), 1);
+    assert!(
+        found[0].0.starts_with(&pinned.prefix),
+        "the copy lands under the configured prefix: {}",
+        found[0].0
+    );
+}
+
+#[test]
 fn a_failed_harvest_is_retried_every_fire_including_after_torn_down_and_never_gates_delete() {
     let mut lab = Lab::new();
     let policy = lab.policy();
