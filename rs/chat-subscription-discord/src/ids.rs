@@ -10,6 +10,9 @@
 
 use std::fmt;
 
+/// Discord's snowflake epoch: 2015-01-01T00:00:00.000Z in Unix milliseconds.
+pub const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+
 /// One Discord snowflake identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Snowflake(u64);
@@ -42,6 +45,18 @@ impl Snowflake {
     #[must_use]
     pub const fn get(self) -> u64 {
         self.0
+    }
+
+    /// Creation timestamp encoded in the top 42 bits of this Discord snowflake (Unix ms).
+    #[must_use]
+    pub const fn timestamp_ms(self) -> u64 {
+        (self.0 >> 22).saturating_add(DISCORD_EPOCH_MS)
+    }
+
+    /// Smallest snowflake representing `unix_ms` (zero worker/process/increment bits).
+    #[must_use]
+    pub const fn from_timestamp_ms(unix_ms: u64) -> Self {
+        Self(unix_ms.saturating_sub(DISCORD_EPOCH_MS) << 22)
     }
 }
 

@@ -255,7 +255,9 @@ pub const PROTOCOL_VERSION: u16 = 1;
 /// Stable wire-protocol identity recorded by plugin manifests.
 pub const PROTOCOL_NAME: &str = "agentctl-chat-subscription";
 /// Maximum serialized payload bytes in one frame, excluding its four-byte length prefix.
-pub const MAX_FRAME_BYTES: usize = 1_048_576;
+/// Sized to hold a worst-case core batch carrying a 256 KiB JSON-escaped provider cursor
+/// plus a full batch payload (#732).
+pub const MAX_FRAME_BYTES: usize = 4 * 1_024 * 1_024;
 // Each event's fixed field names, punctuation, tags, boolean/null value, and separating comma fit
 // conservatively within 256 bytes; all variable JSON values are counted by MAX_BATCH_BYTES.
 const MAX_WIRE_EVENT_FIXED_BYTES: usize = 256;
@@ -263,10 +265,12 @@ const MAX_WIRE_EVENT_FIXED_BYTES: usize = 256;
 // smaller than this deliberately auditable allowance.
 const MAX_WIRE_BATCH_FIXED_BYTES: usize = 1_024;
 const MAX_JSON_ESCAPED_TOKEN_BYTES: usize = 2 + 6 * chat_subscription::MAX_TOKEN_BYTES;
+const MAX_JSON_ESCAPED_CURSOR_BYTES: usize = 2 + 6 * chat_subscription::MAX_CURSOR_BYTES;
 /// Conservative upper bound for any process frame made from a core-valid delivery batch.
 pub const MAX_CORE_BATCH_FRAME_BYTES: usize = chat_subscription::MAX_BATCH_BYTES
     + chat_subscription::MAX_BATCH_EVENTS * MAX_WIRE_EVENT_FIXED_BYTES
-    + 2 * MAX_JSON_ESCAPED_TOKEN_BYTES
+    + MAX_JSON_ESCAPED_CURSOR_BYTES
+    + MAX_JSON_ESCAPED_TOKEN_BYTES
     + MAX_WIRE_BATCH_FIXED_BYTES;
 const _: () = assert!(MAX_CORE_BATCH_FRAME_BYTES <= MAX_FRAME_BYTES);
 
@@ -3747,7 +3751,7 @@ mod tests {
         let item = SubscriptionItem::Batch(
             DeliveryBatch::new(
                 EventSequence::new(u64::MAX).expect("maximum sequence"),
-                ProviderCursor::new("\0".repeat(chat_subscription::MAX_TOKEN_BYTES))
+                ProviderCursor::new("\0".repeat(chat_subscription::MAX_CURSOR_BYTES))
                     .expect("maximum escaped cursor"),
                 DeliveryId::new("\0".repeat(chat_subscription::MAX_TOKEN_BYTES))
                     .expect("maximum escaped delivery"),
@@ -3832,7 +3836,7 @@ mod tests {
         );
         let batch = DeliveryBatch::new(
             EventSequence::new(u64::MAX).expect("maximum sequence"),
-            ProviderCursor::new("\0".repeat(chat_subscription::MAX_TOKEN_BYTES))
+            ProviderCursor::new("\0".repeat(chat_subscription::MAX_CURSOR_BYTES))
                 .expect("maximum escaped cursor"),
             DeliveryId::new("\0".repeat(chat_subscription::MAX_TOKEN_BYTES))
                 .expect("maximum escaped delivery"),

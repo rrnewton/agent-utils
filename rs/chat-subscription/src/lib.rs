@@ -25,8 +25,12 @@ use std::io::{self, Write};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
-/// Maximum UTF-8 size of a replay cursor or live delivery receipt.
+/// Maximum UTF-8 size of a live delivery receipt or other short token.
 pub const MAX_TOKEN_BYTES: usize = 8_192;
+/// Maximum UTF-8 size of a durable replay cursor (`ProviderCursor`): 256 KiB, sized for
+/// multi-thread provider cursors (e.g. Discord active threads at ~40 bytes/thread -> 6,500+
+/// threads) while IDs and live delivery receipts keep [`MAX_TOKEN_BYTES`] (8 KiB) (#732).
+pub const MAX_CURSOR_BYTES: usize = 256 * 1_024;
 /// Maximum UTF-8 size of a normalized message body: 160 KiB, every Slack message (40,000
 /// characters of up to 4 bytes each) whole. It was 32,000 bytes, and a longer owner message
 /// reached the bridge with its tail cut (#2439 chat-never-truncate, S4). One message still fits a
@@ -226,7 +230,7 @@ bounded_string!(
     ProviderCursor,
     "An opaque durable replay position supplied on the next subscription.",
     "provider cursor",
-    MAX_TOKEN_BYTES
+    MAX_CURSOR_BYTES
 );
 bounded_string!(
     DeliveryId,
@@ -2621,6 +2625,8 @@ mod tests {
     fn cursor_and_receipt_have_separate_nominal_types_and_limits() {
         assert!(ProviderCursor::new("").is_err());
         assert!(DeliveryId::new("x".repeat(MAX_TOKEN_BYTES + 1)).is_err());
+        assert!(ProviderCursor::new("x".repeat(MAX_CURSOR_BYTES)).is_ok());
+        assert!(ProviderCursor::new("x".repeat(MAX_CURSOR_BYTES + 1)).is_err());
         let cursor = ProviderCursor::new("same bytes").expect("cursor");
         let receipt = DeliveryId::new("same bytes").expect("receipt");
         assert_eq!(cursor.as_str(), receipt.as_str());

@@ -17,6 +17,12 @@ again.
 
 ## [Unreleased]
 
+## [0.57.2] - 2026-12-29
+
+### Fixed
+
+- Give provider replay cursors (`ProviderCursor`) their own 256 KiB bound (`MAX_CURSOR_BYTES`) while keeping `MAX_TOKEN_BYTES` at 8 KiB for IDs and delivery tokens, raise plugin frame and durable checkpoint/intent/receipt/mismatch record bounds to match, prune Discord threads idle beyond their `auto_archive_duration` from the cursor while still delivering later messages there, and stop resetting `provider-health.json` on bare `subscribe()` so first-poll failures surface in `chat health` and alarm the coordinator within minutes (#732).
+
 ## [0.57.1] - 2026-12-29
 
 ### Fixed

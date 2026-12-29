@@ -419,10 +419,17 @@ impl ChatSubscriptionCancellation for Cancel {
     }
 }
 
+fn system_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// The Discord backend.
 pub struct DiscordBackend {
     factory: TransportFactory,
     cancel: Arc<CancelState>,
+    now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl DiscordBackend {
@@ -432,7 +439,16 @@ impl DiscordBackend {
         Self {
             factory,
             cancel: Arc::new(CancelState::default()),
+            now_ms: Arc::new(system_unix_ms),
         }
+    }
+
+    /// Override the wall-clock Unix-millisecond source used for thread auto-archive idle
+    /// pruning (tests and deterministic fixtures).
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.now_ms = clock;
+        self
     }
 
     /// The production backend: `curl` with the configured token source.
@@ -603,6 +619,7 @@ impl ChatSubscriptionBackend for DiscordBackend {
             roots: HashMap::new(),
             root_order: VecDeque::new(),
             cancel: Arc::clone(&self.cancel),
+            now_ms: Arc::clone(&self.now_ms),
         }))
     }
 }
@@ -736,6 +753,7 @@ struct DiscordDriver {
     roots: HashMap<Snowflake, Snowflake>,
     root_order: VecDeque<Snowflake>,
     cancel: Arc<CancelState>,
+    now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl DiscordDriver {
@@ -937,19 +955,37 @@ impl DiscordDriver {
                 .collect();
             self.cursor.retain(|physical, _| held.contains(physical));
         }
+        let now_ms = (self.now_ms)();
         for (parent, thread) in active {
             let Some(last) = thread.last_message_id else {
                 continue;
             };
+            let idle_cutoff_ms = thread
+                .auto_archive_duration_minutes
+                .filter(|&minutes| minutes > 0)
+                .map(|minutes| now_ms.saturating_sub(minutes.saturating_mul(60_000)));
+            if let Some(cutoff_ms) = idle_cutoff_ms {
+                if last.timestamp_ms() < cutoff_ms {
+                    // Thread has been idle beyond its auto-archive duration: drop it from
+                    // the durable cursor so the cursor stays bounded (#732). If a message
+                    // arrives later, `last.timestamp_ms() >= cutoff_ms` will deliver it.
+                    self.cursor.remove(&thread.id);
+                    continue;
+                }
+            }
             if !self.cursor.contains_key(&thread.id) && self.fresh_channels.contains(&parent) {
                 self.cursor.insert(thread.id, last);
                 continue;
             }
-            let floor = self
-                .cursor
-                .get(&thread.id)
-                .or_else(|| self.cursor.get(&parent))
-                .copied();
+            let idle_floor = idle_cutoff_ms.map(Snowflake::from_timestamp_ms);
+            let floor = self.cursor.get(&thread.id).copied().or_else(|| {
+                match (self.cursor.get(&parent).copied(), idle_floor) {
+                    (Some(parent_floor), Some(cutoff)) => Some(parent_floor.max(cutoff)),
+                    (Some(parent_floor), None) => Some(parent_floor),
+                    (None, Some(cutoff)) => Some(cutoff),
+                    (None, None) => None,
+                }
+            });
             let Some(floor) = floor else {
                 // No held position anywhere: the thread starts at its newest message,
                 // as a fresh channel's baseline starts at its own.
