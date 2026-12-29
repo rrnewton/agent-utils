@@ -14,6 +14,7 @@ pub(crate) mod channel;
 pub(crate) mod clock;
 pub(crate) mod fake;
 pub(crate) mod fakehost;
+pub(crate) mod geometry;
 pub(crate) mod host;
 pub(crate) mod lease;
 pub(crate) mod nodefiles;
