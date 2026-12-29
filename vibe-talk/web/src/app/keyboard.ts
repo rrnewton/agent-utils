@@ -173,7 +173,8 @@ export interface KeyboardCompositionDependencies<
   selectedChannelId(): string;
   markRowDone(ids: string[], row: HTMLElement): Promise<unknown>;
   doneSaved(ids: string[]): Promise<boolean>;
-  markReadInService(channel: string, id: string, threadId: string | null): Promise<ReadMark>;
+  markReadInService(channel: string, id: string, threadId: string | null, stands: () => boolean): Promise<ReadMark>;
+  captureCredential(): () => boolean;
   doneReadWords(mark: ReadMark, also: string): string;
   serviceReadWords(mark: ReadMark, also: string): string;
   localReadWords(wasDone: boolean, also: string): string;
@@ -632,7 +633,8 @@ export function createKeyboardComposition<
       const thread = deps.rowMessages(row).find((message) => String(message.id) === id)?.thread;
       return thread && typeof thread.id === "string" ? thread.id : null;
     },
-    markReadInService: (channel, id, threadId) => deps.markReadInService(channel, id, threadId),
+    markReadInService: (channel, id, threadId, stands) => deps.markReadInService(channel, id, threadId, stands),
+    captureCredential: () => deps.captureCredential(),
     doneReadWords: (mark, also) => deps.doneReadWords(mark, also),
     serviceReadWords: (mark, also) => deps.serviceReadWords(mark, also),
     localReadWords: (wasDone, also) => deps.localReadWords(wasDone, also),

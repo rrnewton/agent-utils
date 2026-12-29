@@ -33,6 +33,15 @@ export interface ReadLedger {
   writeSettled(ids: readonly string[], done?: boolean): void;
   /** Message `id`'s read state is the page's own as of `epoch`, with no write on its way. */
   seed(id: string, epoch: number): void;
+  /**
+   * The credential went (`#3469` fold): no write of its is on its way for this
+   * ledger, and no Done it settled holds a later read off. Without this a
+   * stale Done whose bookkeeping rightly skipped the cleared maps left its
+   * messages pending for good, so no read under the next credential ever
+   * spoke for them again. The epoch itself only moves on, as ever, so a
+   * payload sent before the forget still can't speak over what follows.
+   */
+  forget(): void;
 }
 
 /** A ledger at epoch 0, with nothing written. */
@@ -102,6 +111,12 @@ export function createReadLedger(): ReadLedger {
     },
     seed(id, epoch) {
       localReadWrites.set(id, { pending: 0, from: epoch });
+    },
+    forget() {
+      readStateEpoch += 1;
+      localReadWrites.clear();
+      unconfirmedDone.clear();
+      newestObserved = Number.NEGATIVE_INFINITY;
     },
   };
 }

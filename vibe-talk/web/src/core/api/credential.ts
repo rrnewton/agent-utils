@@ -4,11 +4,25 @@
 // answer for the credential as well: a directory read, a pinned page, a search, a
 // transcript window or a buffered stream frame started before a revocation could
 // still land after it, fold into what the clear had just emptied, and write the
-// device cache again. Every authenticated transport therefore captures this
+// device cache again. Every bearer transport therefore captures this
 // generation as it goes out — the central client, both streams, and the speech
 // fetch, which carries bytes and can't go through the client — and an answer whose
 // generation has moved is nobody's, success, failure, refusal and dropped
-// connection alike.
+// connection alike. Three things aren't bearer transports, and this
+// generation doesn't reach them as they travel. A prepared speech ticket is a
+// capability the server checks on its own, with a ten-minute life there
+// (`TICKET_TTL`), so a ticket minted before a credential went can still be
+// played until it expires — a residual the forget can only answer by dropping
+// the tickets it knows about — and the voice socket opens at an address a
+// bearer request minted, then carries no token of this page's at all. Pairing
+// redemption is the third, and the one an earlier wording of this paragraph
+// claimed by accident (`#3469` fold review): it carries no token to capture,
+// since the single-use code in its body is the credential, and it's a direct
+// `fetch` for exactly that reason. What it returns enters through Save, which
+// forgets and adopts like any other replacement.
+
+import { is } from "../../contract/index.ts";
+import type { ApiErrorBody } from "../../contract/index.ts";
 
 /** One request's credential, taken as the request goes out. */
 export interface CredentialCapture {
@@ -63,16 +77,34 @@ export function classifyRefusal(status: number, code: string | null | undefined)
   return null;
 }
 
-/** The server's error code in a refusal body, where the body is one of its own. */
-export function refusalCodeOf(text: string): string | null {
+/**
+ * The server's error body in a refusal, where the body is one of its own.
+ *
+ * The whole contract body, as the REST client requires it: a stream used to
+ * take any JSON object with a string `error`, and speech parsed its own the
+ * same way, so a gateway's JSON spelling `unauthenticated` — and nothing
+ * else of this server's — could wipe the page through a stream or a speech
+ * fetch where the client would have kept every row. Every bearer transport
+ * that reads a refusal outside the client comes through here now; speech
+ * takes the body, because it owes the reader the detail, and a stream takes
+ * the code alone (`refusalCodeOf`). What remains is narrower and worth
+ * naming: a gateway that spells the whole `ApiErrorBody`, code and detail
+ * both, is indistinguishable from this server here, because nothing in the
+ * body is signed.
+ */
+export function refusalBodyOf(text: string): ApiErrorBody | null {
   try {
     const payload: unknown = text ? JSON.parse(text) : null;
-    if (!payload || typeof payload !== "object") return null;
-    const code = (payload as { error?: unknown }).error;
-    return typeof code === "string" && code !== "" ? code : null;
+    return is("ApiErrorBody", payload) ? payload : null;
   } catch (_error) {
     return null;
   }
+}
+
+/** The server's error code in a refusal body (`refusalBodyOf`), or null. */
+export function refusalCodeOf(text: string): string | null {
+  const body = refusalBodyOf(text);
+  return body && body.error !== "" ? body.error : null;
 }
 
 /**
@@ -95,16 +127,48 @@ export function isCredentialStale(error: unknown): boolean {
     (error as { credentialStale?: unknown }).credentialStale === true);
 }
 
-/** The credential every transport captures, and the one place a refusal ends it. */
+/** The credential every bearer transport captures, and the one place a refusal ends it. */
 export interface CredentialSession {
-  /** The credential standing now, for one request about to go out. */
-  capture(): CredentialCapture;
+  /**
+   * The credential standing now, for one request about to go out — or null,
+   * where the request must not go out at all.
+   *
+   * The session remembers the token it last saw, which is what lets a capture
+   * notice another tab's replacement with nothing in flight: comparing an old
+   * capture couldn't, so a stream reconnecting after a swap attached with the
+   * new token while the old rows and device cache stood. Null answers three
+   * cases. Noticing a replacement just ran the forget, and the noticing
+   * request is the last thing the old credential does rather than the first
+   * thing the new one does — a settings write that noticed would otherwise
+   * send a body it built from the old archive under the replacement, and a
+   * stream would attach once before its generation check discarded the body.
+   * An empty token has nothing to send. And a token the server already refused
+   * outright stays down until the reader saves one again, so no stray timer
+   * can spend a whole clear on a 401 the page has already taken. Recovery
+   * belongs to the forget in every case, never to the request that noticed.
+   */
+  capture(): CredentialCapture | null;
   /** Whether `capture` still describes the credential the page holds. */
   stands(capture: CredentialCapture): boolean;
+  /**
+   * Look at storage again, for the page's `storage` listener (`#3469` fold):
+   * another tab changed something, and where the token is what moved, the
+   * replacement is noticed now rather than at the next request or frame.
+   * Answers whether a replacement was noticed and forgotten.
+   */
+  recheck(): boolean;
   /**
    * End the generation standing now, before anything it read is cleared: a
    * replacement token, a sign-out, or the forget itself. An answer already on
    * the wire then can't rebuild what the clear takes away.
+   *
+   * The token held now becomes the one last seen, because the screen-identity
+   * check reaches the forget with another tab's replacement already in
+   * storage and no capture has noticed it yet: without this, the first capture
+   * behind that clear would spot the same replacement and run the whole forget
+   * a second time. A refusal standing isn't cleared here, though. The forget a
+   * refusal caused invalidates on its way through, and a refused token that
+   * revived itself inside its own clear is exactly what standing it down is for.
    */
   invalidate(): void;
   /**
@@ -119,10 +183,29 @@ export interface CredentialSession {
   /** Whether the token held now is one the server has already refused outright. */
   refused(): boolean;
   /**
-   * The reader asked for this credential again — Save, or a pairing — so the
-   * timers a refusal stood down may run behind the proof sign-in makes.
+   * The reader changed storage here to `expected` — Save stored a token, a
+   * pairing did, or sign-out removed one — so that's what's seen, and no
+   * refusal stands against it.
+   *
+   * A local change is adopted rather than noticed. Save has already forgotten
+   * what the old token read before it stored the replacement, and sign-out
+   * forgets before it removes the token, so spotting either as another tab's
+   * replacement would run the clear again behind the act that just ran it.
+   * Clearing the refusal is the other half: saving the same token again is
+   * the reader asking for it again, and the timers its refusal stood down may
+   * run behind the proof sign-in makes.
+   *
+   * Naming the change is what closes the window behind it (`#3469` core
+   * review). Storage is another process's to write between Save's readback
+   * and this call, and adopting whatever stood then took that tab's token on
+   * with no clear at all — worst on a same-token Save, where no forget had
+   * run and the old rows stood for the new proof to apply a config over. A
+   * plain `recheck` in front wouldn't do, since it would spot this page's own
+   * replacement first. One reading here decides instead: the change named is
+   * adopted, and anything else is noticed as the replacement it is, or left
+   * alone where storage has simply come back to what was seen.
    */
-  revive(): void;
+  adopt(expected: string): void;
   /** A request under `capture` was answered: a token the server takes again isn't refused. */
   noteAnswered(capture: CredentialCapture): void;
 }
@@ -148,24 +231,51 @@ export function createCredentialSession(
       return "";
     }
   };
-  const stands = (capture: CredentialCapture): boolean => {
-    if (capture.generation !== generation) return false;
-    if (capture.token === held()) return true;
-    // Another tab replaced the token, and this page wasn't told. The first
-    // answer or frame that notices ends the generation and forgets what the
-    // old token read, since discarding that one frame alone would leave its
-    // rows and cache standing under a credential that never read them.
+  /**
+   * The token this session last saw in storage, starting with the one held as
+   * it was made. Every capture reads storage afresh — nothing caches the
+   * token — so this one remembered string is the whole of what noticing
+   * another tab needs.
+   */
+  let seen = held();
+  /**
+   * Another tab replaced the token, or signed out, where storage no longer
+   * holds what this session last saw. The generation ends and what the old
+   * token read is forgotten here, once, whichever path notices first: a
+   * capture about to go out, an answer or frame asking whether it still
+   * stands, or the storage listener. Discarding the noticing frame alone
+   * would leave rows and a device cache standing under a credential that
+   * never read them, and the refusal goes with the token it was about.
+   */
+  const noticeReplacement = (now: string = held()): boolean => {
+    if (now === seen) return false;
+    seen = now;
     generation += 1;
     refusedToken = null;
     forget("replaced");
-    return false;
+    return true;
+  };
+  const stands = (capture: CredentialCapture): boolean => {
+    // A generation already ended notices nothing. The forget that ended it
+    // owns what happens next — a local save stores its replacement and adopts
+    // it in the same act — and a late answer spotting that token as another
+    // tab's would clear the page a second time.
+    if (capture.generation !== generation) return false;
+    if (noticeReplacement()) return false;
+    return capture.token === seen;
   };
 
   return {
-    capture: () => ({ generation, token: token() }),
+    capture() {
+      if (noticeReplacement()) return null;
+      if (seen === "" || refusedToken === seen) return null;
+      return { generation, token: seen };
+    },
     stands,
+    recheck: noticeReplacement,
     invalidate() {
       generation += 1;
+      seen = held();
     },
     refuse(capture, status, code) {
       if (!stands(capture)) return null;
@@ -177,7 +287,13 @@ export function createCredentialSession(
       return kind;
     },
     refused: () => refusedToken !== null && refusedToken !== "" && refusedToken === held(),
-    revive() {
+    adopt(expected) {
+      const now = held();
+      if (now !== expected) {
+        noticeReplacement(now);
+        return;
+      }
+      seen = now;
       refusedToken = null;
     },
     noteAnswered(capture) {

@@ -23,6 +23,13 @@ export interface PageVisibilityDependencies {
   awayMs(at: number): number;
   /** A send whose wait ran out while the reader was away goes now. */
   resumeOutgoingRetries(): void;
+  /**
+   * A proof is owed or armed (`#3469` fold, core review): another tab
+   * replaced the token while the page was hidden, or a transient failure's
+   * retry is waiting. A hidden page doesn't read in a pocket, so either one
+   * waits for this return and goes now rather than a further wait after it.
+   */
+  recoverCredential?(): void;
   /** What the stream delivered while the page was hidden, or null. */
   catchUpHiddenArrivals(): string | null;
   /** Whether reply arrows are owed a measure. */
@@ -54,7 +61,7 @@ export interface PageVisibilityDependencies {
   /** When replay began. */
   replayStarted(): unknown;
   /** Read the channel again, keeping the reader's place. */
-  loadDiscordVisible(): Promise<void>;
+  loadDiscordVisible(): Promise<boolean>;
   /** Read the side column again. */
   readSideColumn(reason: string, since: unknown): Promise<void>;
   /** Bring the live stream back from what it held. */
@@ -88,6 +95,11 @@ export function createPageVisibility(deps: PageVisibilityDependencies): PageVisi
     const visibleAt = deps.now();
     deps.noteVisibleAt(visibleAt);
     const away = deps.awayMs(visibleAt);
+    // Before anything resumes: where a replacement is owed its proof, the
+    // forget has already stopped the stream and the poll and taken what
+    // arrived while hidden, so the resumes below find nothing of the old
+    // credential's to take up, and sign-in reads for itself.
+    deps.recoverCredential?.();
     // `#195 send-resilience`. A phone holds a hidden page's timers; a send whose wait ran out
     // while the reader was away goes now, not a further wait after they are back.
     deps.resumeOutgoingRetries();
@@ -116,8 +128,7 @@ export function createPageVisibility(deps: PageVisibilityDependencies): PageVisi
         if (owed === "mutation") deps.refreshAfterLiveMutation();
         else {
           const since = deps.replayStarted();
-          await deps.loadDiscordVisible();
-          await deps.readSideColumn("visible", since);
+          if (await deps.loadDiscordVisible()) await deps.readSideColumn("visible", since);
         }
       })();
       deps.resumePolling("fresh");

@@ -23,7 +23,7 @@ import { cycleView, BASE_CSS, BOTTOM_SLACK_PX, CHANNEL, CODER, COLLAPSE_OVER_CHA
   startTalking, takesASide, tallChannel, test, threadBadge, threadButton, threadData, threadOptions,
   threadPage, timelineAnswer, turnSummariesOn, turnTodoOn, unreadChip, viewOf, wavHeader, whoOf,
   withLiveChannel, chooseMode, chooseReadMode, enterChannel, enterDocs, enterVoice,
-  readChannel, serveByChannel, untilDeepLink} from "./fixture.mjs";
+  readChannel, serveByChannel, untilDeepLink, TOKEN_STORAGE_KEY, storageChanged, recoverCredential} from "./fixture.mjs";
 
 // Device speech is selected by the backend; cloud audio remains covered by the existing tests.
 const DEVICE_SPEECH = { backend: "browser", label: "Device voice", playback: "browser", local_only: true, pacing: { min: 50, max: 200, step: 1, own_max: 200 } };
@@ -9436,6 +9436,74 @@ test("`#3505 reader-exact-resume`: Voice and another channel shelve the reader h
   assert.notEqual(page.el("read-aloud-label").text(), "Resume", "a stale place cued hours later");
   assert.equal([...page.storage.keys()].some((key) => String(key).includes("reader-place")), false,
     "the stale record stayed for a later reading to cue");
+});
+
+test("`#3469` fold beside `#3505`: the real forget takes a shelved reader out of both storages, and the replacement can shelve its own", async () => {
+  // A stop clears the kept place only where a message read is standing or
+  // pending, and a shelved reader is precisely the read with nothing
+  // standing. Its ids, digest and exact place therefore stood in memory and
+  // in both storages after the credential went; the identity check kept the
+  // replacement from cueing it, and latched the restore done in the process.
+  const messages = [message({ id: "1000000000000000001", channel_id: CHANNEL.id, content: RESUME_SENTENCES.join(" ") })];
+  const elsewhere = [message({ id: "1000000000000000009", channel_id: OTHER_CHANNEL.id, content: "Build noise nobody read." })];
+  const page = devicePage();
+  page.channels = [{ ...CHANNEL }, { ...OTHER_CHANNEL }];
+  serveByChannel(page, { [CHANNEL.id]: messages, [OTHER_CHANNEL.id]: elsewhere });
+  await signIn(page);
+  const rows = await inReadingMode(page, []);
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  page.deviceSpeech.utterances[0].end();
+  await page.settle();
+  page.deviceSpeech.utterances[1].end();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[2],
+    "the premise: the read isn't on its third sentence");
+
+  // Another channel shelves it held, with nothing playing or pending.
+  await readChannel(page, OTHER_CHANNEL.id);
+  assert.equal(page.pure("readAloudOwner().nowPlaying"), null,
+    "fixture: a read is still standing, so an ordinary stop could clear its place");
+  assert.equal(page.pure("readAloudOwner().pendingRead"), null);
+  const places = () => [page.storage, page.session]
+    .map((store) => [...store.keys()].filter((key) => String(key).includes("reader-place")));
+  assert.ok(places().every((keys) => keys.length === 1),
+    `fixture: the shelve didn't keep the place in both storages: ${JSON.stringify(places())}`);
+  const spoken = page.deviceSpeech.utterances.length;
+
+  // Another tab's replacement, through the page's one forget rather than the
+  // speech owner called by hand.
+  page.storage.set(TOKEN_STORAGE_KEY, "write-token-rrrrrrrrrrrrrrrr");
+  await storageChanged(page);
+  assert.deepStrictEqual(places(), [[], []],
+    "the forget left the shelved reader in a storage");
+  await recoverCredential(page);
+  await readChannel(page, CHANNEL.id);
+  await page.settle();
+  assert.notEqual(page.el("read-aloud-label").text(), "Resume",
+    "the old credential's shelved reader cued under the replacement");
+  assert.equal(page.deviceSpeech.utterances.length, spoken, "the return spoke on its own");
+  assert.deepStrictEqual(places(), [[], []],
+    "a landing put the old reader's place back");
+
+  // The latches went back with the place, so the replacement's own reader
+  // shelves and cues on its own voice and channel reading rather than
+  // inheriting a restore the old mismatch could have latched done.
+  page.pure("setReadingMode(true)");
+  await page.settle();
+  await rowWithId(page, "1000000000000000001").dispatch("click", {});
+  await page.settle();
+  page.deviceSpeech.utterances.at(-1).end();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[1],
+    "fixture: the replacement's read isn't on its second sentence");
+  await readChannel(page, OTHER_CHANNEL.id);
+  await readChannel(page, CHANNEL.id);
+  await untilDeepLink(page, () => page.el("read-aloud-label").text() === "Resume");
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, RESUME_SENTENCES[1],
+    "the replacement's own shelved reader didn't cue where it left off");
 });
 
 test("`#3505 reader-exact-resume`: Main and All keep the reader held, and an edited message cues at its start", async () => {

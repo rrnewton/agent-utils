@@ -2287,7 +2287,7 @@ async function withScriptedReader(api, run, options = {}) {
   const reader = mod.createDocumentsReader({
     intoView: (element, block, inline) => { if (element && typeof element.scrollIntoView === "function") element.scrollIntoView(inline === undefined ? { block } : { block, inline }); },
     api, byId: (id) => els[id], readDocument: () => {}, onBack: () => {},
-    onStatus: (text) => statuses.push(text), fetchPollMs: options.fetchPollMs,
+    onStatus: (text) => statuses.push(text), fetchPollMs: options.fetchPollMs, wait: options.wait,
   });
   const savedDocument = globalThis.document;
   globalThis.document = { createElement: (tag) => readerEl(tag), createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }) };
@@ -5896,25 +5896,46 @@ test("documents forget: the behind-fetch poll stops asking, and a late flight ev
     polls += 1;
     return { document: { ...heldRow("doc-a"), fetching: true }, content: "# Doc A\n\nHeld words.\n", outline: [] };
   };
+  // The waits are this test's to settle (`#3469` fold). It used to sleep a
+  // real 40 ms to prove the poll started and 60 ms to prove it stopped, so
+  // on a hot machine the first sleep could expire before the poll ran at
+  // all and the test failed on its own premise — and no amount of sleeping
+  // proves the negative anyway. Holding each wait does: the one standing
+  // across the forget is settled by hand, and what it asks is counted.
+  const waits = [];
+  const wait = (ms) => new Promise((resolve) => { waits.push({ ms, resolve }); });
   await withScriptedReader(api, async ({ reader, els, statuses }) => {
     await reader.open("doc-a");
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    assert.ok(polls > 0, "the poll never started, so stopping it proves nothing");
+    await settle();
+    assert.equal(waits.length, 1, "fixture: the behind fetch armed no poll");
+    assert.equal(waits[0].ms, 1000, "the poll's own interval");
+    waits.shift().resolve();
+    await settle();
+    assert.equal(polls, 1, "the poll didn't ask when its wait ended");
+    assert.equal(waits.length, 1, "fixture: the poll didn't wait again, so it wasn't turning");
+    waits.shift().resolve();
+    await settle();
+    assert.equal(polls, 2, "the poll asked once and stopped on its own");
     assert.match(els["doc-body"].innerHTML + els["doc-body"].textContent, /Held words|Fetching/);
+
     reader.forget();
     const asked = polls;
     const said = statuses.length;
-    // The flight's own event, and enough intervals for the poll to have
-    // re-asked several times over had its flag not been set.
+    // The flight's own event first, then the wait that was standing across
+    // the forget: settling it is exactly the moment the poll would have
+    // re-asked had its flag not been set.
     reader.takeDocumentEvent({ key: "doc-a", stored: true, version: "v2", fetched_ms: 2 });
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(waits.length, 1, "fixture: no wait stood across the forget");
+    waits.shift().resolve();
+    await settle();
     assert.equal(polls, asked, "the poll went on asking after the forget");
+    assert.equal(waits.length, 0, "the poll waited again after the forget");
     assert.equal(reader.current(), null, "currentDoc survived the forget as it survives a close");
     assert.equal(els["doc-body"].children.length, 0, "the body stood after the forget");
     assert.equal(els["doc-body"].innerHTML, "", "the document's markup stood after the forget");
     assert.equal(els["doc-title"].textContent, "", "the title stood after the forget");
     assert.equal(statuses.length, said, "a late flight announced something");
-  }, { fetchPollMs: 5 });
+  }, { wait });
 });
 
 test("documents forget: the open document and the list go, the reader's stars, bookmark and search words stand (#3469)", async () => {
@@ -5983,5 +6004,76 @@ test("documents forget: the open document and the list go, the reader's stars, b
       "the bookmark went with the credential");
     assert.equal(byId("docs-search-field").value, "alpha", "the typed search words went");
     assert.equal(byId("docs-search-fulltext").checked, true, "the search mode went");
+  });
+});
+
+test("documents forget: a discussion reply on the wire posts nothing more, whichever request was held (#3469 surfaces review)", async () => {
+  // The composer's closure, which the Documents forget can't take back.
+  // Each request here answers whole after the forget, which is the
+  // position a real one is in when its answer returns after the client's
+  // last check; a request still travelling throws stale in the client
+  // and never reaches the epoch check this proves. Discussion policy is
+  // the sharp case, since one Send is a read, perhaps a root, another
+  // read and only then the reply.
+  const root = { id: "root-1", content: "Discussion of document doc-a title", thread_id: null };
+  const react = async (view, reads, replies) => {
+    await view.show();
+    await view.show("doc-a");
+    view.readAloud();
+    reads[0].onReact(0, "Doc A");
+    assert.equal(replies.length, 1, "fixture: React opened no reply");
+    return { sending: replies[0].send("the quoted words plus mine")
+      .then(() => null, (error) => error) };
+  };
+
+  // Held on the first read, with a root standing when it answers: the
+  // reply itself is what mustn't go out.
+  const reading = deferredCheck();
+  const readCalls = [];
+  await withDocumentsView({
+    listRows: [MENTION_ROW], policy: "discussion",
+    onApi: async (path) => {
+      if (!String(path).includes("/page?")) return undefined;
+      readCalls.push(String(path));
+      return reading.promise;
+    },
+  }, async ({ view, reads, replies, posts }) => {
+    const { sending } = await react(view, reads, replies);
+    await settle();
+    assert.equal(readCalls.length, 1, "fixture: the send never looked for its root");
+    view.forget();
+    reading.resolve({ messages: [root] });
+    const error = await sending;
+    assert.equal(error?.credentialStale, true,
+      "the send returned as though the forgotten document had been answered");
+    assert.deepEqual(posts, [], "a reply on the wire posted under whatever credential came next");
+  });
+
+  // Held on the root's own post instead: the read behind it and the reply
+  // after that are both still to come, and neither may.
+  const rooting = deferredCheck();
+  const calls = [];
+  await withDocumentsView({
+    listRows: [MENTION_ROW], policy: "discussion",
+    onApi: async (path, callOptions) => {
+      if (String(path).includes("/page?")) { calls.push("page"); return { messages: [] }; }
+      if (String(path).endsWith("/reply")) {
+        calls.push(String(callOptions?.body?.text ?? ""));
+        return rooting.promise;
+      }
+      return undefined;
+    },
+  }, async ({ view, reads, replies, posts }) => {
+    const { sending } = await react(view, reads, replies);
+    await settle();
+    assert.deepEqual(calls, ["page", "Discussion of document doc-a title"],
+      "fixture: the send isn't held on its root");
+    view.forget();
+    rooting.resolve({ posted: { id: "root-1" } });
+    const error = await sending;
+    assert.equal(error?.credentialStale, true);
+    assert.deepEqual(calls, ["page", "Discussion of document doc-a title"],
+      "the send read again or posted its reply after the forget");
+    assert.deepEqual(posts, []);
   });
 });

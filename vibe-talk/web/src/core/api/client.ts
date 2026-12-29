@@ -28,7 +28,7 @@ import type {
  */
 export type ApiRequestError = Error & {
   network?: boolean;
-  /** A 401 or 403, for the words a reader gets; `refusal` below is what the code proved. */
+  /** A refusal this server's code named (`refusal` below), never a status alone. */
   refused?: boolean;
   /** The server's code judged (`#3469` review): the token gone, or one route out of its scope. */
   refusal?: RefusalKind;
@@ -242,8 +242,7 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
       (!options || options.applySystemToggle !== false) && deps.systemReads !== undefined &&
       isSystemReadPath(path);
     if (!flagged) {
-      asking();
-      return requestOnce(path, options);
+      return requestOnce(path, options, asking);
     }
     const systemReads = deps.systemReads as () => SystemReadsState;
     const bound = options?.signal ? bounds.get(options.signal) : undefined;
@@ -252,8 +251,7 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
       const sent = systemReads();
       const stale = (): boolean =>
         systemReads().epoch !== sent.epoch && !(options && options.signal && options.signal.aborted);
-      asking();
-      const attempt = (): Promise<unknown> => requestOnce(withSystemFlag(path, sent.shown), options);
+      const attempt = (): Promise<unknown> => requestOnce(withSystemFlag(path, sent.shown), options, asking);
       try {
         const payload = await (bound ? bound.attempt(reissued, attempt) : attempt());
         if (!stale()) return payload;
@@ -264,12 +262,38 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
     }
   }
 
-  async function requestOnce(path: string, options?: ApiRequestOptions): Promise<unknown> {
+  async function requestOnce(
+    path: string,
+    options: ApiRequestOptions | undefined,
+    asking: () => void,
+  ): Promise<unknown> {
     // `#3469` review: the credential this attempt belongs to, taken before the wire
     // and asked after every wait on it. The header sends the capture's token rather
     // than a second reading, so the request can't carry one credential while its
     // answer is judged by another.
     const capture = credential.capture();
+    if (!capture) {
+      // Nothing goes out (`#3469` fold): the capture just noticed another tab's
+      // replacement and forgot what the old token read, or storage holds no
+      // token, or it holds the one the server already refused outright. The
+      // noticing request must not travel — its body and its route were chosen
+      // under the old credential, whatever token the header would carry now —
+      // and a refused one meeting its 401 again would spend a whole clear on
+      // every stray timer. Stale, so callers that retry, re-issue or word a
+      // failure leave it alone; a refusal still standing is named as one
+      // besides, because a watch that stops on a refused token would otherwise
+      // keep turning its timer against a request that never leaves.
+      const error = credentialStaleError() as ApiRequestError;
+      if (credential.refused()) {
+        error.refusal = "invalid";
+        error.refused = true;
+      }
+      throw error;
+    }
+    // Only a request that really goes out is counted as one. `asking` moves the
+    // page's read order and its poll holds, and a capture that stood the request
+    // down sent nothing for either to describe.
+    asking();
     const stands = (): void => {
       if (!credential.stands(capture)) throw credentialStaleError();
     };
@@ -284,10 +308,14 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
       headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(options.body);
     }
-    let response: HttpResponse;
-    try {
-      response = await ports.http.fetch(path, init);
-    } catch (cause) {
+    /**
+     * A connection that dropped, wherever in the request it dropped. The body
+     * takes the same guard as the fetch (`#3469` fold): neither wait's failure
+     * describes the server where the credential moved meanwhile, and a request
+     * this page itself aborted leaves as an abort in both places rather than
+     * as a network failure in one of them.
+     */
+    const transportFailure = (cause: unknown): never => {
       // A superseded credential's dropped connection says nothing about the server
       // the page is reading now, so it neither marks it offline nor reaches a caller.
       stands();
@@ -307,6 +335,12 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
       error.cause = cause;
       error.network = true;
       throw error;
+    };
+    let response: HttpResponse;
+    try {
+      response = await ports.http.fetch(path, init);
+    } catch (cause) {
+      response = transportFailure(cause);
     }
     stands();
     // Any answer at all — even an HTTP error — is the server reachable (`#2730`).
@@ -322,7 +356,17 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
         if (Number.isFinite(at) && at > 0) retryAfterMs = at;
       }
     } catch (_error) { /* no header to honour */ }
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (cause) {
+      // A body that drops mid-read used to escape raw (`#3469` fold), carrying
+      // neither `credentialStale` nor `refusal`, so the toggle read it as an
+      // ordinary failure from the other state and asked again under a token the
+      // page had just refused or replaced. Guarded as the fetch is, it answers
+      // stale exactly where the credential moved, and the toggle leaves it alone.
+      text = transportFailure(cause);
+    }
     // The body is a wait like any other: a slow one can outlive the credential that
     // asked for it, and its rows are exactly what the forget just took away.
     stands();
@@ -343,10 +387,6 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
       const detail = body && body.detail ? body.detail : "(no detail)";
       const code = body && body.error ? body.error : "error";
       const error: ApiRequestError = new Error(`HTTP ${response.status} ${code}: ${detail}`);
-      // Only these two mean "your token is wrong". Everything else means the server is unhappy for
-      // a reason that signing in again will not fix, and bouncing the owner back to the sign-in
-      // screen for those would be a lie about which thing is broken.
-      error.refused = response.status === 401 || response.status === 403;
       // The code says which refusal this is (`#3469` review), and only the session
       // acts on it: an invalid token ends its generation and forgets what it read,
       // whatever the method, while a scoped 403 — Discuss under a read token, the
@@ -355,6 +395,13 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
       // a gateway's 401 can't clear the page either.
       const refusal = credential.refuse(capture, response.status, body ? code : null);
       if (refusal) error.refusal = refusal;
+      // Coded only, the same judgement (`#3469` fold). `refused` used to go by
+      // status alone, so a gateway's uncoded 401 on client-config cleared
+      // nothing — rightly — and still bounced the reader to the sign-in form and
+      // stopped the poll, blaming the token for a proxy. Only a refusal this
+      // server named means "your token is wrong" or out of its scope; everything
+      // else is a server unhappy for a reason signing in again won't fix.
+      error.refused = refusal !== null;
       // THE MACHINE-READABLE HALF, kept rather than folded into the sentence. The server answers
       // with a taxonomy — `summarizer_not_configured` is a fact about the DEPLOYMENT, while
       // `summarizer_error` is a fact about one attempt — and a caller that has to tell those apart

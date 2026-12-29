@@ -10,7 +10,7 @@ export { OWN_POST_GRACE_MS, createOwnPosts } from "./own.ts";
 export type { OwnPosts, OwnPostsDependencies } from "./own.ts";
 export { outgoingFromSaved, savedWire } from "./saved.ts";
 export type { OutgoingEntry, OutgoingPart, OutgoingWire } from "./saved.ts";
-export { QUICK_DRAFTS_KEY, createChannelDrafts } from "./drafts.ts";
+export { DISCUSS_DRAFTS_KEY, QUICK_DRAFTS_KEY, createChannelDrafts } from "./drafts.ts";
 export { createMentionPicks } from "./mentionpicks.ts";
 export type { MentionPicksDependencies, MentionPicksStore } from "./mentionpicks.ts";
 export { createOutboxPump, createSendNumbers } from "./pump.ts";

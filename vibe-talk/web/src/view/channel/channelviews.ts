@@ -168,7 +168,7 @@ export interface ChannelViewsDependencies {
   toPosition(area: HTMLElement, top: number): void;
   renderJumpNewest(): void;
   threadCards(threads: readonly ThreadSummary[]): HTMLElement[];
-  loadDiscordTimeline(options: unknown): Promise<void>;
+  loadDiscordTimeline(options: unknown): Promise<boolean>;
   api(path: string, options: unknown): Promise<unknown>;
   deviceStorage(): unknown;
   tokenScope(): string;

@@ -9,7 +9,7 @@ import { isNoise, isSystemMessage } from "../../present/rows/index.ts";
 import { childByClass } from "../../view/dom/index.ts";
 import { createFollowPause, createStartScrollWatch, followBand, followBehavior, followDelta, inFollowBand, inTallPort, SCROLL_KEYS, tallFollowDelta, topAlignDelta } from "./followscroll.ts";
 import type { Message } from "../../contract/index.ts";
-import { credentialStaleError } from "../../core/api/index.ts";
+import { credentialStaleError, refusalBodyOf } from "../../core/api/index.ts";
 import type { ApiRequestOptions, CredentialSession } from "../../core/api/index.ts";
 import type { DeviceSettings, ReadAudioSource } from "../../core/settings/index.ts";
 import type { PreparedBlock, PreparedEntry, ReadReason, ReaderPlaceRecord, SpeechMoment } from "../../core/speech/index.ts";
@@ -1485,6 +1485,40 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   }
 
   /**
+   * Wait for the voice catalogue, answering whether the preparation that
+   * waited is still the standing credential's (`#3469` fold).
+   *
+   * The credential is captured before the wait and asked about after it.
+   * Both prepare paths used to capture their generation only once the
+   * catalogue landed, so a batch parked here across a forget woke up under
+   * the new generation and minted tickets for the old screen's ids quite
+   * legitimately — the catalogue fetch swallows its own stale error, so it
+   * didn't save the batch either. `preparedGeneration` isn't the thing to
+   * capture early, though: the catalogue landing restores the saved voice,
+   * and changing the voice forgets prepared speech, so a batch that took
+   * that generation first would abort itself every time a saved voice came
+   * back. The credential judges whose ids these are without caring what the
+   * voice did meanwhile. A session that captures nothing has already stood
+   * the work down — a replacement it just noticed, no token, or a refused
+   * one — so there's nothing to wait for.
+   *
+   * Nothing to wait for answers synchronously, which the callers keep: a
+   * batch turning Read on has to go out in that same act, since the first
+   * message's autoplay cancels the batch for its own row a moment later
+   * and would leave the rest of the screen unprepared.
+   */
+  function catalogueWait(): boolean | Promise<boolean> {
+    const session = deps.credential?.();
+    const capture = session?.capture();
+    if (session && !capture) return false;
+    if (!(readAudioSource === "wit" && catalogue)) return true;
+    return (async () => {
+      while (readAudioSource === "wit" && catalogue) await catalogue;
+      return !session || Boolean(capture && session.stands(capture));
+    })();
+  }
+
+  /**
    * Prepare exactly these messages, one request per thread they belong to, and keep their tickets.
    *
    * The requests go up to [`PREPARE_GROUPS_AT_ONCE`] at a time, started in the order their
@@ -1500,7 +1534,9 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * @param {AbortSignal | null} [signal] stops it between requests, and closes those in flight.
    */
   async function requestPreparedSpeech(channel: string, ids: string[], signal: AbortSignal | null = null) {
-    while (readAudioSource === "wit" && catalogue) await catalogue;
+    let ours = catalogueWait();
+    if (typeof ours !== "boolean") ours = await ours;
+    if (!ours) return;
     if (signal?.aborted) return;
     // A tap, unlike the background batch, has no AbortSignal. A reply
     // to an earlier voice or pace must not repopulate the cleared cache.
@@ -1553,7 +1589,11 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * as a channel ticket's is (`requestPreparedSpeech`, `#290 speech-ticket-refresh`).
    */
   async function prepareDocumentSpeech(key: string): Promise<PreparedEntry> {
-    while (readAudioSource === "wit" && catalogue) await catalogue;
+    let ours = catalogueWait();
+    if (typeof ours !== "boolean") ours = await ours;
+    // Stale rather than a sentence about settings: the document went with
+    // the credential, and nobody should word a failure over that clear.
+    if (!ours) throw credentialStaleError();
     const generation = preparedGeneration;
     const requestedAt = speechDeadlineNow();
     const batch = await deps.api(
@@ -2200,6 +2240,9 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // invalid token met here ends what it read and a scoped one keeps it.
     const session = deps.credential?.();
     const capture = session?.capture();
+    // A session that captured nothing stood this fetch down (`#3469` fold):
+    // a replacement it just noticed, no token, or a refused one.
+    if (session && !capture) throw credentialStaleError();
     const stands = (): void => {
       if (session && capture && !session.stands(capture)) throw credentialStaleError();
     };
@@ -2216,22 +2259,36 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     stands();
     if (!response.ok) {
       // The FAILURE body is JSON even though the success body is audio, so the reason survives.
+      // The shared refusal body judges it (`#3469` fold): speech used to parse
+      // its own and take any string `error`, so a gateway spelling
+      // `unauthenticated` without the rest of this server's body could wipe
+      // the page here where the client would have kept every row.
       let detail = `HTTP ${response.status}`;
       let code: string | null = null;
       try {
-        const payload = JSON.parse(await response.text());
-        if (payload && payload.detail) {
-          detail = payload.detail;
+        const body = refusalBodyOf(await response.text());
+        if (body) {
+          if (body.detail) detail = body.detail;
+          code = body.error !== "" ? body.error : null;
         }
-        if (payload && typeof payload.error === "string") code = payload.error;
       } catch (_error) {
-        // A non-JSON failure body is not worth a second failure; the status still says something.
+        // A failure body that can't be read is not worth a second failure; the status still says something.
       }
       stands();
       if (session && capture) session.refuse(capture, response.status, code);
       throw new Error(detail);
     }
-    const bytes = await response.blob();
+    let bytes;
+    try {
+      bytes = await response.blob();
+    } catch (error) {
+      // The body takes the fetch's guard (`#3469` fold), as the client's
+      // does. A connection that dropped mid-body used to escape raw, with
+      // neither `credentialStale` nor a refusal on it, so a read the forget
+      // had already stopped still put a failure banner up.
+      stands();
+      throw error;
+    }
     stands();
     if (session && capture) session.noteAnswered(capture);
     return bytes;
@@ -5656,6 +5713,13 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       const begun = startPlayer(at);
       if (begun && typeof begun.catch === "function") {
         begun.catch(() => {
+          // This read's ticket first (`#3469` surfaces review), as every
+          // event beside it already asks. A player the forget paused can
+          // reject long after a replacement started reading something
+          // else, and the device tail or the stop below was then that
+          // read's to suffer — a document payload left standing as
+          // `nowPlaying` included, though nothing could actually speak.
+          if (ticket !== readingTicket) return;
           // `#563 read-aloud-fallback-chain`: the device voice is the
           // chain's last resort when the configured order ends with it.
           if (deviceTail(at)) return;
@@ -6083,12 +6147,14 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         pendingRead = null;
         setReadState("failed");
         deps.eachColumn(deps.renderChannelRows);
+        // BOTH places, and this one is why it is caught here at all: `guardQuietly` puts the reason in
+        // the standing error panel, which is right for a background failure and wrong for a tap. The
+        // reader touched a specific message and is waiting to hear it; the answer belongs on the line
+        // under their thumb as well. Rethrown, so the panel still gets it. Inside the ticket check
+        // (`#3469` fold): a read another tap replaced, or one the forget already stopped, isn't
+        // anybody's failure to word, and the line used to stand over whatever came next.
+        deps.setStatus(`could not read that message aloud: ${(error as Error).message}`);
       }
-      // BOTH places, and this one is why it is caught here at all: `guardQuietly` puts the reason in
-      // the standing error panel, which is right for a background failure and wrong for a tap. The
-      // reader touched a specific message and is waiting to hear it; the answer belongs on the line
-      // under their thumb as well. Rethrown, so the panel still gets it.
-      deps.setStatus(`could not read that message aloud: ${(error as Error).message}`);
       throw error;
     }
     }
@@ -6339,13 +6405,51 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   setReadState,
   stopReading,
   /**
-   * The credential went (`#3469` review). Stopping isn't enough on its own: a
-   * prepared ticket is a capability URL for a row that token read, and a
-   * standing document payload holds its whole text, so both go with the read.
+   * The credential went (`#3469` review, widened in its fold). Stopping
+   * isn't enough on its own: a prepared ticket is a capability URL for a
+   * row that token read, and a standing document payload holds its whole
+   * text, so both go with the read.
+   *
+   * Preparation is cancelled rather than its tickets merely cleared, since
+   * clearing the map alone left `preparedGeneration` where it was. One
+   * worker's group threw stale while the others — rejection stops nobody —
+   * shifted the next group and minted tickets for the old screen's ids
+   * under the replacement, then put them back into the map just cleared.
+   * `forgetPreparedSpeech` moves the generation the workers check before
+   * and after every group and aborts the background batch besides. What the
+   * page can't do is revoke anything on the server: a ticket minted before
+   * the credential went stays playable there for its ten minutes
+   * (`TICKET_TTL`), a named residual, because binding tickets to a
+   * credential is server work with its own questions about rotation.
+   *
+   * The device-voice offer goes too, both slots of it. Browser speech needs
+   * no token at all, so the standing button read a whole document from the
+   * payload in memory after a sign-out. Only the button hides, though: the
+   * forget often runs inside the refusal the caller is about to report, and
+   * clearing the error here would erase the words that report is made of.
+   *
+   * A shelved reader goes whole, too (`#3505` beside `#3469`). The stop only
+   * clears the kept place where a message read is standing or pending, since
+   * a stop with nothing standing mustn't erase a place the page hasn't judged
+   * yet — and the ordinary accident the shelve exists for leaves exactly
+   * nothing standing, with its message ids, digest and exact place in memory
+   * and in both storages. The identity check would keep another credential
+   * from cueing it, but retention isn't the forget's to leave behind. The
+   * restore latches go back with it: a place the replacement legitimately
+   * keeps has to wait for its own voice and its own channel reading, and a
+   * `readerRestoreDone` the old credential's mismatch latched mustn't lose
+   * it if the same token comes back in this page.
    */
   forgetSpeech() {
     stopReading();
-    preparedSpeech.clear();
+    clearReaderPlace();
+    readerRestoreDone = false;
+    readerChannelReadLanded = false;
+    readVoiceKnown = false;
+    forgetPreparedSpeech();
+    deviceRetryParts = null;
+    deviceRetryDocument = null;
+    deps.el("read-on-device").hidden = true;
     pendingDocument = null;
     standingDocument = null;
     readingMode = false;

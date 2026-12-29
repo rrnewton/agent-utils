@@ -264,6 +264,12 @@ export interface Quoting {
   placeQuickReply(): void;
   /** Close the quick reply, keeping what was written for the same words. */
   closeQuickReply(): void;
+  /**
+   * The credential went (`#3469` fold): the box closed and emptied, whichever
+   * reply rode in it, the held selection and the list hold let go. The draft
+   * stays, because unsent words are the reader's.
+   */
+  forget(): void;
   /** A tap outside the box: what was written goes back under its message, open and shown; nothing written, it closes. True where it put a reply down. */
   putDownQuickReply(): boolean;
   /** `#1315 floating-reply-dock`. The dock icon: the draft, its quote and its Post to main choice go into the reply in the stream, focused; the box closes. */
@@ -639,7 +645,14 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
    * the same words, focused, the caret at its end. The chip's press and the Draft chip both come here.
    */
   function openQuickReplyFor(row: QuotedRow, message: Message, quote: string, box: Box | null): void {
-    if (quickReply) closeQuickReply();
+    // `#3469` surfaces follow-up: one record behind the box, kept here
+    // rather than by the page's outside-tap handler. This used to close
+    // only a standing quick reply, so a quoted reply opened over a
+    // Documents one left both standing — the document's draft lost where
+    // this box overwrote its words, then the standing words kept under
+    // each key when the box finally closed. Closing first keeps each
+    // draft under its own key, in this direction as in the other.
+    if (quickReply || documentReply) closeQuickReply();
     const channel = String(deps.selectedChannelId() || "");
     const key = quickReplyKey(channel, String(message.id), quote);
     // Where it posts, decided here (`#3470 vibe-talk-system-messages`): this is
@@ -658,6 +671,10 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
     // on open, draft or none, so the destination is chosen each time.
     deps.byId("quick-reply-to-main").checked = false;
     setHiddenIfChanged(deps.byId("quick-reply-to-main-row"), !(route.thread || route.into));
+    // A Documents reply hides the dock, and nothing else brought it back,
+    // so the box it handed over had no way down into the stream.
+    const dock = deps.byId("quick-reply-dock");
+    if (dock) dock.hidden = false;
     setTextIfChanged(deps.byId("quick-reply-state"), "");
     setHiddenIfChanged(form, false);
     placeQuickReply();
@@ -670,6 +687,7 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
 
   /** `#2006`. Open the box for a Documents React (see the interface). */
   function openDocumentReply(quote: string, box: Box | null, context: string, send: (text: string) => Promise<void>, channel = ""): void {
+    // The other direction of the same exclusivity (`openQuickReplyFor`).
     if (quickReply || documentReply) closeQuickReply();
     const key = quickReplyKey("document", quote, quote);
     documentReply = { quote, box, context, send, key, channel };
@@ -722,22 +740,66 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
     form.style.top = `${Math.round(documentTopFromRect(band, top))}px`;
   }
 
-  /** Close the quick reply, keeping what was written for the same words (`quickReplyDrafts`). */
+  /**
+   * Close the quick reply, keeping what was written for the same words
+   * (`quickReplyDrafts`). Both records, whichever stand (`#3469` surfaces
+   * review): this used to close a Documents reply and return. The openers
+   * keep the two exclusive themselves now, and closing still doesn't trust
+   * that, since the forget shouldn't be the place that assumes it; no
+   * record survives it either way.
+   */
   function closeQuickReply(): void {
+    if (!documentReply && !quickReply) return;
+    const written = deps.byId("quick-reply-text").value;
     if (documentReply) {
-      keepQuickDraft(documentReply.key, "", deps.byId("quick-reply-text").value);
+      keepQuickDraft(documentReply.key, "", written);
       documentReply = null;
-      deps.closed();
-      setHiddenIfChanged(deps.byId("quick-reply"), true);
-      deps.byId("quick-reply-text").blur();
-      return;
     }
-    if (!quickReply) return;
-    keepQuickDraft(quickReply.key, quickReply.channel, deps.byId("quick-reply-text").value);
-    quickReply = null;
+    if (quickReply) {
+      keepQuickDraft(quickReply.key, quickReply.channel, written);
+      quickReply = null;
+    }
     deps.closed();
     setHiddenIfChanged(deps.byId("quick-reply"), true);
     deps.byId("quick-reply-text").blur();
+  }
+
+  /**
+   * The credential went (`#3469` fold), and the floating box goes with it.
+   * Only the docked reply was forgotten before, so a quick reply kept the
+   * whole message, its detached row, the visible quote and the route opening
+   * decided, with nothing guarding Send — the record itself is the guard,
+   * and it stood. After a replacement, Send posted a quote of the old
+   * credential's message under the new one and marked that message read
+   * besides. Closing first is what takes the record down, a Documents reply
+   * riding in the same box included, since its `send` is a closure over the
+   * document it quoted and the Documents forget can't reach it.
+   *
+   * Closing alone isn't the forget, though. It leaves the quote, the state
+   * line and the written words sitting in hidden DOM, Post to main as it was
+   * ticked, a held selection with its timer, and a `min-height` pinning a
+   * list the clear just emptied, so each of those is put away here — the DOM
+   * whether the box stood open or not, because a box closed before the
+   * credential went holds just as much of it.
+   *
+   * The draft stays. Unsent words are the reader's, as they are for the
+   * docked reply, and a rotated token shouldn't cost them a reply they were
+   * writing. The limit is worth naming plainly: a kept draft's key carries
+   * the quoted words (`quickReplyKey` is the channel, the message and the
+   * quote itself), so the quote survives in device storage inside that key,
+   * exactly as a docked draft keeps its quote block. What's gone is the box,
+   * the record Send acted on, and everything the page drew — not every copy
+   * of the words.
+   */
+  function forget(): void {
+    closeQuickReply();
+    setHiddenIfChanged(deps.byId("quick-reply"), true);
+    setTextIfChanged(deps.byId("quick-reply-quote"), "");
+    setTextIfChanged(deps.byId("quick-reply-state"), "");
+    deps.byId("quick-reply-text").value = "";
+    deps.byId("quick-reply-to-main").checked = false;
+    holdQuote(null);
+    releaseQuickReplyHold();
   }
 
   /**
@@ -802,10 +864,16 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
         await doc.send(convertMentions(`${quoteBlock(doc.quote)}${written.trim()}`, deps.mentionPicksFor(doc.key)).text);
         deps.mentionPicksDelete(doc.key);
       } catch (error) {
-        setTextIfChanged(deps.byId("quick-reply-state"),
-          error instanceof Error ? error.message : "The reply could not be sent.");
+        // The box this send belonged to may have gone while it was on the
+        // wire — forgotten with its credential, or closed and another
+        // opened — and its failure isn't the standing box's to say.
+        if (documentReply === doc) {
+          setTextIfChanged(deps.byId("quick-reply-state"),
+            error instanceof Error ? error.message : "The reply could not be sent.");
+        }
         return;
       }
+      if (documentReply !== doc) return;
       deps.byId("quick-reply-text").value = "";
       closeQuickReply();
       if (typeof deps.resumeAfterSend === "function") deps.resumeAfterSend();
@@ -928,7 +996,7 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
     quickReplyOpenKey: () => (quickReply ? quickReply.key : documentReply ? documentReply.key : null), placeQuickReply,
     quickReplyKey: (channel: string, id: string, quote: string) => quickReplyKey(channel, id, quote),
     quickReplyChannel: () => (quickReply ? quickReply.channel : documentReply ? documentReply.channel || null : null),
-    closeQuickReply, putDownQuickReply, dockQuickReply, sendQuickReply, noteQuickReplyInput, openQuickDraft, openSentenceReply, openDocumentReply, openFloatedReply,
+    closeQuickReply, forget, putDownQuickReply, dockQuickReply, sendQuickReply, noteQuickReplyInput, openQuickDraft, openSentenceReply, openDocumentReply, openFloatedReply,
     quickDraftLive: (key) => Boolean((quickReplyDrafts.get(key) || "").trim()),
     quickDraftMessage: (key) => keyParts(key).id,
   };

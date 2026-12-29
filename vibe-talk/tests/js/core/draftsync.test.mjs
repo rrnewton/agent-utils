@@ -64,7 +64,13 @@ function fakeDevice(server, deviceId, label, autosync = true) {
   const timers = new Map();
   let nextHandle = 0;
   const saved = [];
+  // `#3469` fold: the device's credential, moved by a test as a forget moves it.
+  const credential = { generation: 0, live: true };
   const sync = createDraftSync({
+    captureCredential: () => {
+      const generation = credential.generation;
+      return () => credential.live && credential.generation === generation;
+    },
     transport: server.transport,
     deviceId: () => deviceId,
     deviceLabel: () => label,
@@ -85,6 +91,7 @@ function fakeDevice(server, deviceId, label, autosync = true) {
     sync,
     saved,
     timers,
+    credential,
     runTimers() {
       const due = [...timers.values()];
       timers.clear();
@@ -178,4 +185,140 @@ test("#2859: mention picks ride with the synced draft, and a refused sync keeps 
   const retried = (await laptop.sync.fetchChannel("c1"))[0];
   assert.equal(retried.text, "ask @Bo again");
   assert.deepStrictEqual(retried.mentions, [{ id: "U2", name: "Bo" }], "the retry lost the picks");
+});
+
+test("#3469 fold: pending draft words don't cross a credential, however the sync was waiting", async () => {
+  let generation = 0;
+  let live = true;
+  const puts = [];
+  const saved = [];
+  const timers = new Map();
+  let next = 0;
+  let hold = null;
+  let failing = false;
+  const sync = createDraftSync({
+    captureCredential: () => { const at = generation; return () => live && generation === at; },
+    transport: {
+      getDrafts: async () => ({ drafts: [] }),
+      putDraft: async (channel, body) => {
+        puts.push([channel, body.text, generation]);
+        if (hold) await hold;
+        if (failing) throw new Error("draft sync is not available yet");
+        return { draft: null, replaced: null };
+      },
+      deleteDraft: async (channel, body) => { puts.push([channel, "DELETE", generation]); return {}; },
+    },
+    deviceId: () => "device-a", deviceLabel: () => "phone", autosync: () => true,
+    schedule: (run, ms) => { timers.set(++next, run); return next; },
+    cancel: (handle) => timers.delete(handle),
+    onSaved: () => saved.push("saved"),
+  });
+  const key = (channel) => ({ channel, thread: "", scope: "main" });
+
+  // A debounce the forget cancels, and typing again under the replacement.
+  sync.noteTyped(key("c1"), "typed under the first token");
+  generation += 1;
+  sync.forget();
+  assert.equal(timers.size, 0, "the forget left a debounce armed");
+  await sync.flushPending();
+  assert.deepStrictEqual(puts, [], "a pending sync crossed the credential");
+  sync.noteTyped(key("c1"), "typed under the first token");
+  for (const run of [...timers.values()]) run();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepStrictEqual(puts, [["c1", "typed under the first token", 1]],
+    "typing again didn't sync the same words under the replacement");
+
+  // A flush walking its snapshot: the first sync is held on the wire, the
+  // credential goes, and the second entry isn't sent when the first lands.
+  puts.length = 0; saved.length = 0;
+  let release;
+  hold = new Promise((resolve) => { release = resolve; });
+  sync.noteTyped(key("c2"), "first in the flush");
+  sync.noteTyped(key("c3"), "second in the flush");
+  for (const handle of [...timers.keys()]) timers.delete(handle);
+  const flushing = sync.flushPending();
+  await new Promise((resolve) => setImmediate(resolve));
+  generation += 1;
+  sync.forget();
+  release();
+  await flushing;
+  assert.deepStrictEqual(puts.map((one) => one[0]), ["c2"],
+    "the flush's snapshot sent an entry the forget had emptied");
+  assert.deepStrictEqual(saved, [], "a stale landing said the draft was saved");
+  hold = null;
+
+  // The transport gate's trap: the config is unapplied, the sync throws, and
+  // the catch mustn't keep the words for the next online flush.
+  puts.length = 0;
+  failing = true;
+  sync.noteTyped(key("c4"), "kept by a catch-all once");
+  generation += 1;
+  await sync.flushPending();
+  failing = false;
+  await sync.flushPending();
+  assert.deepStrictEqual(puts, [], "words a failed sync kept went out under the replacement");
+
+  // A failure that lands after the credential went, rather than before it.
+  let releaseFailure;
+  hold = new Promise((resolve) => { releaseFailure = resolve; });
+  failing = true;
+  const saving = sync.saveNow(key("c5"), "in flight when it went");
+  await new Promise((resolve) => setImmediate(resolve));
+  generation += 1;
+  sync.forget();
+  releaseFailure();
+  await saving;
+  hold = null; failing = false; puts.length = 0;
+  await sync.flushPending();
+  assert.deepStrictEqual(puts, [], "an in-flight failure put itself back as pending");
+
+  // Nowhere to land: no pending words, no Save, and no DELETE either.
+  live = false;
+  sync.noteTyped(key("c6"), "typed with no token");
+  await sync.saveNow(key("c6"), "typed with no token");
+  await sync.clear(key("c6"));
+  live = true;
+  await sync.flushPending();
+  assert.deepStrictEqual(puts, [], "a draft with nowhere to land was sent anyway");
+});
+
+test("#3469 fold: a sync cleared while it was on the wire doesn't put its words back", async () => {
+  const server = fakeServer();
+  const phone = fakeDevice(server, "device-a", "phone");
+  const puts = [];
+  let release;
+  let answer;
+  server.transport.putDraft = async (channel, body) => {
+    puts.push([channel, body.text]);
+    await new Promise((resolve) => { release = resolve; });
+    if (answer === "fail") throw new Error("offline");
+    return { draft: null, replaced: null };
+  };
+
+  // Sent while its sync was in flight, and the sync then failed. The catch
+  // used to read a missing pending entry as room to keep the words, and the
+  // next online flush PUT a draft the reader had already sent.
+  answer = "fail";
+  const failing = phone.sync.saveNow(KEY, "words the reader then sent");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepStrictEqual(puts, [["c1", "words the reader then sent"]], "fixture: nothing was on the wire");
+  await phone.sync.clear(KEY);
+  release();
+  await failing;
+  await phone.sync.flushPending();
+  assert.equal(puts.length, 1, "the cleared draft was put back as pending and sent again");
+  assert.equal(server.rows.size, 0);
+
+  // The same clear, with the sync landing instead: nothing says "saved"
+  // over words that went. What the server took first is the wire's business,
+  // named where the sync lands.
+  answer = "land";
+  const landing = phone.sync.saveNow(KEY, "discarded while saving");
+  await new Promise((resolve) => setImmediate(resolve));
+  await phone.sync.clear(KEY);
+  release();
+  await landing;
+  await phone.sync.flushPending();
+  assert.deepStrictEqual(phone.saved, [], "a cleared draft was reported saved");
+  assert.equal(puts.length, 2, "the landing left something pending to flush");
 });

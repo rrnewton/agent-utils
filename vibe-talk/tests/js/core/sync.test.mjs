@@ -519,6 +519,47 @@ test("`#624 voice-page-modularity`: a burst of live edits is one re-read, one ar
   await launched;
 });
 
+test("`#3469` fold: a refresh asked for while the old generation's loop was leaving still runs", async () => {
+  const { createMutationRefresh } = SYNC;
+  const timers = [];
+  let busy = false;
+  let reads = 0;
+  let release = null;
+  const launches = [];
+  const refresh = createMutationRefresh({
+    clock: { setTimeout: (run, ms) => { timers.push({ run, ms }); return timers.length; }, clearTimeout: () => {} },
+    busy: () => busy,
+    read: () => { reads += 1; return new Promise((resolve) => { release = resolve; }); },
+    launch: (run) => { launches.push(run()); },
+  });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  // The wedge: a mutation arriving while the old loop was reading set `needed`
+  // and returned, the loop then left on its generation, and nobody looked at
+  // the flag again.
+  refresh.request();
+  await settle();
+  assert.equal(reads, 1);
+  refresh.forget();
+  refresh.request();
+  release();
+  await settle();
+  assert.equal(reads, 2, "the refresh owed under the next credential never ran");
+  release();
+  await Promise.all(launches);
+  // The busy wait answers to the generation too, rather than spinning behind
+  // a read whose answer nobody will use.
+  busy = true;
+  refresh.request();
+  await settle();
+  assert.deepEqual(timers.map((t) => t.ms), [50]);
+  refresh.forget();
+  timers.shift().run();
+  await settle();
+  assert.deepEqual([reads, timers.length], [2, 0],
+    "a forgotten loop kept waiting, or read after all");
+  await Promise.all(launches);
+});
+
 test("`#624 voice-page-modularity`: one channel read on the wire, the view it is for, and one joined read queued per column", () => {
   const { createChannelReads } = SYNC;
   const reads = createChannelReads();
@@ -1198,6 +1239,32 @@ test("`#3469` review: both streams are credential transports — a 401 forgets, 
     await settle();
     assert.equal(gone.forgets(), 1, `${name}: the 401 didn't end the credential`);
     assert.equal(gone.opened.length, 1, `${name}: a refused stream retried`);
+    // A start under the refused token attaches nothing and spends no clear
+    // (`#3469` fold): refused is where the loop ends, where a throw would read
+    // as a dropped connection and retry it every five seconds.
+    start(gone.stream);
+    await settle();
+    gone.fire();
+    await settle();
+    assert.deepEqual([gone.opened.length, gone.forgets()], [1, 1],
+      `${name}: a refused token attached, or spent another clear`);
+
+    // Another tab swapped the token while the stream was down, with nothing in
+    // flight for an old capture to compare. The reconnect used to attach with
+    // the replacement while the old rows stood; now the capture notices, the
+    // forget runs, and the noticing attach never goes out.
+    const swapped = harness(make);
+    start(swapped.stream);
+    swapped.waiting[0].resolve(bodyOf([]));
+    await settle();
+    swapped.replace("new-token");
+    swapped.fire();
+    await settle();
+    assert.deepEqual([swapped.opened.length, swapped.forgets()], [1, 1],
+      `${name}: the reconnect attached over the old credential's rows`);
+    start(swapped.stream);
+    assert.equal(swapped.opened.length, 2, `${name}: recovery couldn't attach`);
+    assert.equal(swapped.opened[1][1].Authorization, "Bearer new-token");
 
     // The test credential outside its allowlist: nothing forgotten, nothing
     // retried, and not remembered as a server without the stream — a later

@@ -15,6 +15,22 @@ const CHANNEL_DRAFTS_KEY = "vibe-talk.channel-drafts";
  */
 const QUICK_DRAFTS_KEY = "vibe-talk.quick-reply-drafts";
 
+/**
+ * `#3469` fold. The Discuss follow-up's words, by channel and thread. They
+ * had no device home at all — the synced draft was their only copy, and the
+ * box simply carried whatever the last scope left in it — so standing a
+ * pending sync down with its credential would have been losing them. Now the
+ * device copy is the draft here as it is everywhere else, and the panel
+ * restores the scope's own words when it opens.
+ *
+ * A named residual (`#3469` fold review): the Drafts list doesn't know
+ * about this key, so a Discuss question can now sit here indefinitely
+ * where nothing shows it until the reader reopens that scope. Showing
+ * it needs a kind of its own and honest wording, which is its own
+ * change rather than part of giving the words a home.
+ */
+const DISCUSS_DRAFTS_KEY = "vibe-talk.discuss-drafts";
+
 /** What the owner asks of the page. */
 export interface ChannelDraftsDependencies {
   readonly storage: StoragePort;
@@ -83,4 +99,4 @@ export function createChannelDrafts(deps: ChannelDraftsDependencies): ChannelDra
 }
 
 // What the page and the tests use of it.
-export { QUICK_DRAFTS_KEY };
+export { DISCUSS_DRAFTS_KEY, QUICK_DRAFTS_KEY };

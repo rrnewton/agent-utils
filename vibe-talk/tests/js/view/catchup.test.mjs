@@ -4193,3 +4193,45 @@ test("catchup forget: a preview retry timed before it asks nothing when it fires
     assert.equal(fx.els["discuss-scope"].textContent, "");
   } finally { fx.restore(); }
 });
+
+test("catchup: a follow-up landing after the panel closes clears its question, and a forgotten one keeps it (#3469 fold review)", async () => {
+  // Closing moves the generation, and the clear used to sit behind
+  // that check: the sent question stayed in the device copy and came
+  // back on the next open looking unsent, box still read-only beside
+  // it. Only the credential gets a say about the copy now.
+  const run = async (between) => {
+    const fx = fixture();
+    const cleared = [];
+    let release;
+    fx.deps.onFollowupCleared = (scope, text) => cleared.push([scope.channelId, text]);
+    fx.deps.catchupFollowup = (channelId, scope, text) => {
+      fx.calls.followups.push({ channelId, scope, text });
+      return new Promise((resolve) => { release = () => resolve({ you: { speaker: "you", text, text_html: "", at_ms: 1 }, agent: { speaker: "agent", text: "a", text_html: "", at_ms: 1 }, stamp: null }); });
+    };
+    try {
+      const view = createDiscussView(fx.deps);
+      view.mountControls(); view.open(); await flush();
+      click(fx.els["discuss-summarize"]); await flush();
+      fx.els["discuss-followup"].value = "and the deploy?";
+      click(fx.els["discuss-send"]);
+      assert.equal(fx.calls.followups.length, 1, "fixture: nothing was sent");
+      between(view);
+      release(); await flush();
+      return { fx, cleared };
+    } finally { fx.restore(); }
+  };
+
+  const closed = await run((view) => view.close());
+  assert.deepEqual(closed.cleared, [["chan-1", "and the deploy?"]],
+    "a question that landed after the close stayed in the device copy");
+  assert.equal(closed.fx.els["discuss-followup"].readOnly, false,
+    "the box stayed read-only for the next open");
+  assert.equal(closed.fx.els["discuss-send"].disabled, false);
+  assert.equal(closed.fx.els["discuss-send"].textContent, "Send");
+
+  // The credential going is the other way round: the words are the
+  // reader's, and a landing nobody may use doesn't take them.
+  const forgotten = await run((view) => view.forget());
+  assert.deepEqual(forgotten.cleared, [],
+    "a forgotten follow-up cleared the reader's words");
+});

@@ -20,8 +20,39 @@ export interface SignInDependencies {
   applyClientConfig(config: ClientConfigLike): void;
   /** The page's one credential forget, every surface (`#3469` review). */
   forgetMessages(): void;
-  /** The reader asked for this credential again, so its timers may run behind the proof. */
-  reviveCredential?(): void;
+  /**
+   * The reader changed storage here to `expected`, so the session adopts that
+   * rather than noticing it as another tab's, and no refusal stands (`#3469`
+   * fold). Naming it matters: another tab can write between a readback and
+   * this call, and adopting whatever stood then took its token on without
+   * the clear its replacement was owed.
+   */
+  adoptCredential?(expected: string): void;
+  /**
+   * Claim the channel screen for the token held now (`#3469` fold). The forget
+   * a save runs first claims it for the token going away, since that's what's
+   * in storage then, so the first read behind a proved replacement found the
+   * mismatch and ran the whole clear again.
+   */
+  claimScreen?(): void;
+  /**
+   * Capture the credential this act belongs to, as a closure answering whether
+   * it still stands (`#3469` fold). Plain, because this view may not name the
+   * package that owns the session.
+   */
+  captureCredential?(): () => boolean;
+  /**
+   * A proved token reads for the panes still standing where the reader left
+   * them (`#3469` fold): Documents shown again, a standing Transcripts index
+   * reopened. Lists, not the open document or the day's place.
+   */
+  recoverStandingPanes?(): void;
+  /**
+   * Client-config didn't answer and refused nothing (`#3469` core review):
+   * recovery asks again on its own timer. The channel poll can't own this,
+   * since its timer dies wherever the channel isn't the view on screen.
+   */
+  retrySignInLater?(): void;
   showError(text: string): void;
   setStatus(text: string): void;
   refusalSentence(error: { message: string; status?: unknown }): string;
@@ -85,11 +116,62 @@ export function createSignIn(deps: SignInDependencies): SignIn {
   /** Whichever of the two sentences this browser has earned. */
   const noTokenSentence = (): string => (deps.signedOutByRename() ? NO_TOKEN_AFTER_RENAME : NO_TOKEN_YET);
 
-  async function signIn(): Promise<boolean> {
+  /**
+   * The proof on the wire, and whether a newer credential is owed one behind
+   * it (`#3469` core review).
+   *
+   * Nothing guarded this, so a poll, a recovery timer and a Save could each
+   * read client-config and apply it in whatever order the answers landed.
+   * Joining the standing proof is right only while its credential stands,
+   * though: a Save that replaced the token mid-proof would otherwise be
+   * handed the old answer's false and nobody would prove the replacement.
+   * A caller that finds the flight stood down marks it to run again instead,
+   * and every caller gets the newest proof's answer.
+   */
+  let inFlight: { stands: (() => boolean) | undefined; promise: Promise<boolean> } | null = null;
+  let again = false;
+
+  function signIn(): Promise<boolean> {
+    if (inFlight) {
+      if (inFlight.stands && !inFlight.stands()) again = true;
+      return inFlight.promise;
+    }
+    const flight: { stands: (() => boolean) | undefined; promise: Promise<boolean> } =
+      { stands: undefined, promise: Promise.resolve(false) };
+    inFlight = flight;
+    flight.promise = (async () => {
+      try {
+        let answered = false;
+        do {
+          again = false;
+          // Whose proof this is, taken before client-config goes out (`#3469`
+          // fold). The client's own last check and this landing aren't one
+          // step, so a forget already queued between them could clear the
+          // page and then have a config read under the old credential applied
+          // over it — stream started, scope and channels taken as the new
+          // token's. The guard above reads the same capture, which is why
+          // it's taken here rather than inside the proof.
+          flight.stands = deps.token() ? deps.captureCredential?.() : undefined;
+          answered = await signInOnce(flight.stands);
+        } while (again);
+        return answered;
+      } finally {
+        inFlight = null;
+        again = false;
+      }
+    })();
+    return flight.promise;
+  }
+
+  async function signInOnce(stands: (() => boolean) | undefined): Promise<boolean> {
     if (!deps.token()) {
       deps.showScreen("signin");
       return false;
     }
+    // A capture that stands down at once (a refused token, a replacement just
+    // noticed) proves nothing: the forget's recovery, or the reader's next
+    // Save, owns the next proof.
+    if (stands && !stands()) return false;
     let config: ClientConfigLike | null = null;
     try {
       config = await deps.config();
@@ -98,6 +180,15 @@ export function createSignIn(deps: SignInDependencies): SignIn {
       // A newer credential owns the page now; this proof describes neither it nor
       // the server, so it neither signs anyone out nor arms a poll behind it.
       if (failure.credentialStale) return false;
+      // The same check the success path makes (`#3469` core review), because a
+      // forget queued between the client's last check and this catch is just
+      // as able to have a transient failure show the main screen, arm a poll
+      // and word a status for a credential nobody holds. An invalid refusal
+      // is the one exception: refusing it is what moved the generation, so
+      // its capture never stands here, and the reader is still owed the words
+      // saying why the page emptied. A scoped refusal ended nothing, so it
+      // takes the ordinary check.
+      if (stands && !stands() && failure.refusal !== "invalid") return false;
       if (failure.refused) {
         // An invalid token's reads are already gone — the central forget ran before
         // this error reached sign-in (`#3469` review) — and a scoped 403 here kept
@@ -119,11 +210,17 @@ export function createSignIn(deps: SignInDependencies): SignIn {
       // Saved rows stay up, and say they are saved rather than current.
       if (deps.loadFreshAt()) deps.setChannelFreshness(failure.network ? "offline" : "failed");
       // The token was not refused, and no stream will attach until `/client-config` answers: the
-      // reopen's read goes now, and the poll it arms is what asks again. `#189 restore-ui-state`.
-      // `#3207`: with no saved shell nothing was owed and no read armed that poll, so arm it here.
+      // reopen's read goes now. `#189 restore-ui-state`. Recovery owns asking
+      // again (`#3469` core review), on its own timer and whatever view is up,
+      // because the poll below dies the moment the channel isn't on screen and
+      // a transient failure in Documents or Voice was the last attempt anyone
+      // made. `#3207`: with no saved shell nothing was owed and no read armed
+      // that poll, so arm it here all the same, for the channel's own sake.
+      deps.retrySignInLater?.();
       if (!deps.payReopenRead()) deps.schedulePoll();
       return true;
     }
+    if (stands && !stands()) return false;
     const drawn = { key: deps.channelContextKey(), threading: deps.threading() };
     deps.applyClientConfig(config as ClientConfigLike);
     deps.reconcileChannelSnapshot(drawn);
@@ -143,6 +240,11 @@ export function createSignIn(deps: SignInDependencies): SignIn {
     // `#457 settings-server-side`. The token is proven, so the settings sync may read with it:
     // it could not start at load, where a saved token is only a claim `/client-config` tests.
     deps.startSettingsSync();
+    // The panes the forget emptied where they stood. Sign-in shows the main
+    // screen and reads the channel, but Documents restarts only on a showing
+    // and Transcripts kept its flag with no rows, so both sat empty until the
+    // reader left and came back.
+    deps.recoverStandingPanes?.();
     // `#468 send-dedupe`. What this page left unconfirmed, asked of the server once per load.
     deps.settleUnconfirmedSends();
     return true;
@@ -178,13 +280,20 @@ export function createSignIn(deps: SignInDependencies): SignIn {
       );
       return;
     }
+    // Adopted and claimed together, once the readback proved storage holds it.
+    // Storing the token before the forget would have let every owner reading
+    // it during the clear see a credential nobody had proved; claiming here
+    // says exactly what's meant, that the empty screen is this token's. The
+    // value is named, since another tab can still write between the readback
+    // and here, and that token is a replacement rather than this Save's.
+    deps.adoptCredential?.(value);
+    deps.claimScreen?.();
     deps.markSave("Saved ✓", "ok", false);
     setTokenState("token saved in this browser");
     deps.setStatus("ready");
     deps.revertSaveLater(() => {
       deps.markSave(SAVE_LABEL, "", false);
     }, 2500);
-    deps.reviveCredential?.();
     // Only once the server took it: a refused token stays in the box, to be corrected, not pasted again.
     if (await signIn()) deps.field("api-token").value = "";
   }
@@ -216,6 +325,13 @@ export function createSignIn(deps: SignInDependencies): SignIn {
     deps.stopOutgoingSends();
     deps.forgetMessages();
     deps.credentialStore().forget();
+    // The same pair, for no token: without the adoption the first stray timer
+    // after a sign-out would spot a replacement and clear the page again, and
+    // the screen would still be claimed for the token just removed. No token
+    // is named for the same reason: one another tab stored meanwhile gets
+    // noticed and recovered, not adopted behind this sign-out.
+    deps.adoptCredential?.("");
+    deps.claimScreen?.();
     deps.field("api-token").value = "";
     deps.markSave(SAVE_LABEL, "", false);
     setTokenState(NO_TOKEN_YET);

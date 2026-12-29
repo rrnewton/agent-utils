@@ -68,9 +68,13 @@ export interface Bookmarks {
   /** Whether one of this page's writes of `channel`'s bookmark is on its way. */
   writing(channel: string): boolean;
   /**
-   * Forget every channel's bookmark: another credential. The writes on their way are still counted:
-   * the server keeps one bookmark whoever asks, so a read sent before one of them settles does not
-   * speak for it, whichever credential sent the read.
+   * Forget every channel's bookmark and every write counted for one: another
+   * credential (`#3469` fold). The writes used to stay counted, on the grounds
+   * that the server keeps one bookmark whoever asks, but a queued write now
+   * answers cancelled before it reaches the wire and an in-flight one's answer
+   * is nobody's, so the count only kept the next credential's reads from
+   * speaking for its own bookmark. A write is counted by its move's token, so
+   * an old write ending late can't spend a new one's count either.
    */
   forget(): void;
   /**
@@ -95,8 +99,12 @@ export interface Bookmarks {
   stage(channel: string, anchor: BookmarkAnchor | null): BookmarkMove;
   /** The revision to make a conditional write of `channel`'s on: the one held when the write goes. */
   revision(channel: string): number | null;
-  /** A write of `channel`'s ended, however it went: one fewer on its way, settled at a new epoch. */
-  writeEnded(channel: string): void;
+  /**
+   * The write of `move` ended, however it went: one fewer on its way, settled
+   * at a new epoch. Nothing where the forget already took its count, or where
+   * a newer write of the channel is the one counted now.
+   */
+  writeEnded(move: BookmarkMove): void;
   /**
    * What a write of `move` settles, with the server's `answer` (null when it failed or was cancelled):
    * the server's revision taken, and the anchor the server says where the change is still this one's,
@@ -116,19 +124,20 @@ export function createBookmarks(deps: BookmarksDependencies): Bookmarks {
    * settled at. A read sent before that, or while one is on its way, does not speak for the bookmark:
    * it answers for the state before the owner's own act. `readSpeaksFor` is the same rule for Done.
    */
-  const bookmarkWrites = new Map<string, { pending: number; from: number }>();
+  const bookmarkWrites = new Map<string, { pending: Set<object>; from: number }>();
   return {
     held: (channel) => bookmarks.get(String(channel)) || null,
     writing(channel) {
       const write = bookmarkWrites.get(channel);
-      return Boolean(write && write.pending > 0);
+      return Boolean(write && write.pending.size > 0);
     },
     forget() {
       bookmarks.clear();
+      bookmarkWrites.clear();
     },
     note(channel, said, sentEpoch) {
       const write = bookmarkWrites.get(channel);
-      if (write && (write.pending > 0 || sentEpoch < write.from)) return false;
+      if (write && (write.pending.size > 0 || sentEpoch < write.from)) return false;
       const held = bookmarks.get(channel);
       const moved = !held || !sameAnchor(held.anchor, said.anchor);
       bookmarks.set(channel, { revision: said.revision, anchor: said.anchor || null, token: null, known: true });
@@ -147,8 +156,8 @@ export function createBookmarks(deps: BookmarksDependencies): Bookmarks {
       const held = bookmarks.get(channel) || { revision: 0, anchor: null, token: null, known: false };
       const move = { channel, before: held.anchor, anchor, token: {} };
       bookmarks.set(channel, { ...held, anchor, token: move.token });
-      const write = bookmarkWrites.get(channel) || { pending: 0, from: 0 };
-      write.pending += 1;
+      const write = bookmarkWrites.get(channel) || { pending: new Set<object>(), from: 0 };
+      write.pending.add(move.token);
       deps.bumpEpoch();
       bookmarkWrites.set(channel, write);
       return move;
@@ -157,10 +166,9 @@ export function createBookmarks(deps: BookmarksDependencies): Bookmarks {
       const held = bookmarks.get(channel);
       return held ? held.revision : null;
     },
-    writeEnded(channel) {
-      const write = bookmarkWrites.get(channel);
-      if (write) {
-        write.pending = Math.max(0, write.pending - 1);
+    writeEnded(move) {
+      const write = bookmarkWrites.get(move.channel);
+      if (write && write.pending.delete(move.token)) {
         write.from = deps.bumpEpoch();
       }
     },

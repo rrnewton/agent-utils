@@ -180,7 +180,7 @@ test("#2153: a saved transcript place is checked at the storage boundary", () =>
 // `#3203 vibe-talk-transcript-pending-open`: the view over a small fake
 // DOM, its follow interval captured and fired by hand (counts and order,
 // never a wall clock).
-function transcriptFixture(dayAnswers) {
+function transcriptFixture(dayAnswers, indexAnswers = null) {
   const element = () => {
     const el = {
       children: [], listeners: {}, dataset: {}, attributes: {}, hidden: false, disabled: false,
@@ -229,7 +229,13 @@ function transcriptFixture(dayAnswers) {
     el: (id) => els[id],
     api: (path) => {
       calls.push(path);
-      if (path === "/api/v1/transcripts") return Promise.resolve({ transcripts: [rows[1]] });
+      if (path === "/api/v1/transcripts") {
+        // Scripted where a test needs the index held on the wire (`#3469`
+        // fold); the day tests just want their one row.
+        if (!indexAnswers) return Promise.resolve({ transcripts: [rows[1]] });
+        const answer = indexAnswers.length > 1 ? indexAnswers.shift() : indexAnswers[0];
+        return typeof answer === "function" ? answer(path) : Promise.resolve(answer);
+      }
       const answer = dayAnswers.length > 1 ? dayAnswers.shift() : dayAnswers[0];
       return typeof answer === "function" ? answer(path) : Promise.resolve(answer);
     },
@@ -631,4 +637,117 @@ test("#3469 review: a pending poll the toggle overtook doesn't unlock the replac
     await settleView();
     assert.deepEqual(shownChunks(fx), ["m1"], "the replacement poll's day never landed");
   } finally { fx.restore(); }
+});
+
+test("#3469 fold: a toggle during the first index read keeps the index it promises to keep", async () => {
+  // The regression the day's guard brought with it. `rereadDay` bumps the
+  // day's generation before it asks whether a day is open, and it has to:
+  // a day read can be on the wire with `openRow` still null. The index
+  // borrowed that generation, so this exact ordering discarded an index
+  // the toggle doesn't flag, and nothing re-asked.
+  const index = deferredAnswer();
+  const fx = transcriptFixture(
+    [{ messages: [dayChunk("m1", 1)], has_more: false, next_before: null }],
+    [index.answer],
+  );
+  try {
+    const opening = fx.view.open();
+    assert.deepEqual(fx.calls, ["/api/v1/transcripts"], "fixture: the index isn't on the wire");
+    fx.view.rereadDay();
+    index.resolve({ transcripts: [rows[1]] });
+    await opening;
+    assert.equal(fx.els["transcripts-list"].children.length, 1,
+      "a toggle discarded the index, and the reader got an empty one");
+    assert.equal(fx.els["transcripts-list"].textContent.includes("coordx"), true);
+    assert.deepEqual(fx.calls, ["/api/v1/transcripts"],
+      "the toggle read something of its own, or the index had to be asked twice");
+    // Loaded, too, rather than merely drawn: leaving and coming back asks
+    // nothing, and the day still opens from the kept row.
+    fx.view.close();
+    await fx.view.open();
+    assert.deepEqual(fx.calls, ["/api/v1/transcripts"]);
+    fx.els["transcripts-list"].children[0].children[0].listeners.click[0]();
+    await settleView();
+    assert.deepEqual(shownChunks(fx), ["m1"]);
+  } finally { fx.restore(); }
+});
+
+test("#3469 fold: an index landing after the reader left is kept without drawing over what's up", async () => {
+  const index = deferredAnswer();
+  const fx = transcriptFixture(
+    [{ messages: [dayChunk("m1", 1)], has_more: false, next_before: null }],
+    [index.answer],
+  );
+  try {
+    const opening = fx.view.open();
+    fx.view.close();
+    index.resolve({ transcripts: [rows[1]] });
+    await opening;
+    await settleView();
+    // Nothing drawn for a view nobody stands in, and no day carried in
+    // behind it either.
+    assert.equal(fx.els["transcripts-list"].children.length, 0,
+      "the index drew itself over whatever the reader left for");
+    assert.deepEqual(shownChunks(fx), []);
+    assert.equal(fx.intervals.length, 0, "a follow timer started for a day nobody opened");
+    // Kept, though: the next visit draws it and asks nothing.
+    await fx.view.open();
+    assert.equal(fx.els["transcripts-list"].children.length, 1,
+      "the kept index didn't draw on the next visit");
+    assert.deepEqual(fx.calls, ["/api/v1/transcripts"],
+      "coming back re-read an index the page already held");
+  } finally { fx.restore(); }
+});
+
+test("#3469 fold: forgetting transcripts takes the index, the day and the timer, and a late index marks nothing loaded", async () => {
+  const fx = transcriptFixture(
+    [{ messages: [dayChunk("m4", 4)], has_more: true, next_before: "cur-1" },
+      { messages: [dayChunk("spare", 9)], has_more: false, next_before: null }],
+    [{ transcripts: [rows[1]] }, { transcripts: [rows[2]] }],
+  );
+  try {
+    await openListedDay(fx);
+    assert.deepEqual(shownChunks(fx), ["m4"]);
+    assert.equal(fx.interval().stopped, false, "fixture: no follow timer stands to stop");
+
+    fx.view.forget();
+
+    assert.equal(fx.interval().stopped, true, "the follow timer survived the forget");
+    assert.equal(fx.view.dayOpen(), false);
+    assert.deepEqual([fx.els["transcripts-list"].children.length, shownChunks(fx),
+      fx.els["transcripts-title"].textContent, fx.els["transcripts-day"].hidden,
+      fx.els["transcripts-list"].hidden], [0, [], "", true, false],
+      "the index or the day stood in the DOM after the forget");
+    const calls = fx.calls.length;
+    await fx.tick();
+    await fx.view.loadOlder();
+    assert.equal(fx.calls.length, calls, "the forgotten view kept reading on its own");
+    // `loaded` went with the rows, so standing in the view reads the new
+    // credential's index rather than drawing an empty one it believes in.
+    await fx.view.open();
+    assert.equal(fx.calls.filter((path) => path === "/api/v1/transcripts").length, 2);
+    assert.equal(fx.els["transcripts-list"].textContent.includes("lane-a"), true,
+      "the old index came back instead of the new answer");
+  } finally { fx.restore(); }
+
+  // An index on the wire across the forget is the other half, and it's what
+  // the index's own generation is for besides the toggle.
+  const late = deferredAnswer();
+  const second = transcriptFixture(
+    [{ messages: [], has_more: false, next_before: null }],
+    [late.answer, { transcripts: [rows[2]] }],
+  );
+  try {
+    const opening = second.view.open();
+    second.view.forget();
+    late.resolve({ transcripts: [rows[1]] });
+    await opening;
+    await settleView();
+    assert.equal(second.els["transcripts-list"].children.length, 0,
+      "an index read with the old credential landed over the clear");
+    await second.view.open();
+    assert.equal(second.calls.filter((path) => path === "/api/v1/transcripts").length, 2,
+      "the late index marked itself loaded, so nothing read the new one");
+    assert.equal(second.els["transcripts-list"].textContent.includes("lane-a"), true);
+  } finally { second.restore(); }
 });

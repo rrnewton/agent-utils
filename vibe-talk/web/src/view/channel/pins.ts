@@ -41,7 +41,9 @@ export interface PinSyncDependencies {
    * Pin message `id` in `channel`, or unpin it with null, in the order writes are queued in. `request`
    * builds the pin's body, called as the write's turn comes, so it reads the message as it is then.
    */
-  write(channel: string, id: string, request: (() => object) | null): Promise<PinChangeResponse>;
+  write(channel: string, id: string, request: (() => object) | null, stands: () => boolean): Promise<PinChangeResponse>;
+  /** Capture the credential an act belongs to (`#3469` fold); required. */
+  captureCredential(): () => boolean;
   /** Draw every row's pin, and the filter's list, again (`renderPins`). */
   drawn(): void;
   /** Run `run` with its failures caught quietly (`guardQuietly`). */
@@ -112,17 +114,19 @@ export function createPinSync(deps: PinSyncDependencies): PinSync {
   }
 
   async function loadPins(): Promise<void> {
+    const stands = deps.captureCredential();
+    if (!stands()) return;
     const channel = deps.channel();
     if (!channel) return;
     if (deps.pins.channel() !== channel) deps.forget(channel);
     const read = deps.pins.startRead(channel);
     try {
       const payload = await deps.read(channel);
-      if (!deps.pins.isCurrent(read) || deps.channel() !== channel) return;
+      if (!stands() || !deps.pins.isCurrent(read) || deps.channel() !== channel) return;
       applyPinsList(payload);
     } catch (error) {
       // A gone credential's answer isn't a pins failure to say over nothing.
-      if ((error as Refusal).credentialStale || (error as Refusal).refusal === "invalid") return;
+      if (!stands() || (error as Refusal).credentialStale || (error as Refusal).refusal === "invalid") return;
       if (!deps.pins.isCurrent(read) || deps.channel() !== channel) return;
       // SAID, by the filter that would have shown them; a channel read is not failed for it.
       const refusal = error as Refusal;
@@ -132,7 +136,7 @@ export function createPinSync(deps: PinSyncDependencies): PinSync {
       deps.pins.endRead(read);
     }
     // A read that landed meanwhile named a revision this list is not at: read once more.
-    if (read.noted !== null && read.noted !== deps.pins.revision() && deps.channel() === channel) await loadPins();
+    if (stands() && read.noted !== null && read.noted !== deps.pins.revision() && deps.channel() === channel) await loadPins();
   }
 
   /** Take a list the server sent as the truth, with this page's unanswered changes laid over it. */
@@ -221,6 +225,11 @@ export function createPinSync(deps: PinSyncDependencies): PinSync {
     },
     load: loadPins,
     async toggle(messages) {
+      // Before the optimistic stage, as a Done's (`#3469` fold): a pin with
+      // nowhere to land doesn't draw itself and then discover the queue
+      // won't take it.
+      const stands = deps.captureCredential();
+      if (!stands()) return;
       const channel = deps.channel();
       if (!channel || messages.length === 0) return;
       if (deps.pins.channel() !== channel) deps.forget(channel);
@@ -239,9 +248,18 @@ export function createPinSync(deps: PinSyncDependencies): PinSync {
       let answered = 0;
       try {
         for (const message of messages) {
+          // At the top of every iteration (`#3469` fold). The forget emptied
+          // the store and unbound its channel, so the channel check below
+          // used to take the continue and the loop went on to enqueue the
+          // next message under the replacement.
+          if (!stands()) return;
           const id = String(message.id);
           // In the queue the archive writes use, so a run of taps reaches the server in order.
-          const answer = await deps.write(channel, id, pinning ? () => pinRequest(message) : null);
+          const answer = await deps.write(channel, id, pinning ? () => pinRequest(message) : null, stands);
+          // And before the answer lands: a replacement read may have rebound
+          // the same channel meanwhile, in which case this pin, its evictions
+          // and its revision belong to a list that is no longer this page's.
+          if (!stands()) return;
           answered += 1;
           if (deps.pins.channel() !== channel) continue;
           // At the bound the server unpinned the oldest pin to make room, and named it.
@@ -256,7 +274,7 @@ export function createPinSync(deps: PinSyncDependencies): PinSync {
         // so a rollback would put the old pins back and the loop's next write
         // would go out under a credential nobody proved. The stale error ends
         // the run where it stands.
-        if ((error as Refusal).credentialStale || (error as Refusal).refusal === "invalid") return;
+        if (!stands() || (error as Refusal).credentialStale || (error as Refusal).refusal === "invalid") return;
         if (deps.pins.channel() === channel) {
           // Back to what it was — for the messages the server did not answer for. Any it did are
           // its truth now, and the list is read again to be sure of them.
@@ -273,7 +291,7 @@ export function createPinSync(deps: PinSyncDependencies): PinSync {
           : `That message was not ${act}: ${refusal.detail || refusal.message}`);
         return;
       }
-      if (deps.pins.channel() !== channel) return;
+      if (!stands() || deps.pins.channel() !== channel) return;
       deps.drawn();
       // The list's revision has moved; read it again unless this change is all that moved it.
       noteRevision(revision);
@@ -307,7 +325,8 @@ export interface PinnedMessagesDependencies {
   currentChannelId(): string | null;
   activePins(): PinsView;
   readPins(channel: string): Promise<unknown>;
-  writePin(channel: string, id: string, request: (() => object) | null): Promise<unknown>;
+  writePin(channel: string, id: string, request: (() => object) | null, stands: () => boolean): Promise<unknown>;
+  captureCredential(): () => boolean;
   guard(run: () => Promise<void>): void;
   /** The chat service a channel is read through (`chatServiceOf`, `#3471`). */
   serviceOf(channel: string): string;
@@ -384,7 +403,8 @@ export function createPinnedMessages(deps: PinnedMessagesDependencies): PinnedMe
     channel: () => currentChannelId(),
     forget: (channel: string) => forgetPins(channel),
     read: (channel: string) => deps.readPins(channel) as never,
-    write: (channel: string, id: string, request: (() => object) | null) => deps.writePin(channel, id, request) as never,
+    write: (channel: string, id: string, request: (() => object) | null, stands: () => boolean) => deps.writePin(channel, id, request, stands) as never,
+    captureCredential: () => deps.captureCredential(),
     drawn: () => renderPins(),
     guard: (run: () => Promise<void>) => deps.guard(run),
     online: () => deps.online(),

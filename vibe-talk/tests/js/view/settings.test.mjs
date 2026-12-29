@@ -745,6 +745,234 @@ test("`#624 voice-page-modularity`: sign-in shows the main screen on a network f
   assert.ok(down.log.includes("screen:main") && down.log.includes("reopen-read"), "a network failure bounced to sign-in");
 });
 
+/** Sign-in over a held client-config wire and a generation the test can move. */
+function heldSignIn() {
+  const { createSignIn } = VIEW_SETTINGS;
+  const log = [];
+  const wire = [];
+  const field = { value: "" };
+  let token = "A";
+  let generation = 0;
+  const sign = createSignIn({
+    el: () => ({ set textContent(v) { log.push(`state:${v}`); } }),
+    field: () => field, token: () => token, signedOutByRename: () => false,
+    config: () => new Promise((resolve, reject) => wire.push({ token, resolve, reject })),
+    applyClientConfig: () => log.push("config"),
+    forgetMessages: () => { generation += 1; log.push("forget"); },
+    adoptCredential: (expected) => log.push(`adopt:${expected}`),
+    claimScreen: () => log.push("claim"),
+    captureCredential: () => { const mine = generation; return () => mine === generation; },
+    recoverStandingPanes: () => log.push("panes"),
+    retrySignInLater: () => log.push("retry"),
+    showError: (t) => log.push(`error:${t}`),
+    setStatus: (t) => log.push(`status:${t}`), refusalSentence: (e) => `refused:${e.message}`,
+    showScreen: (n) => log.push(`screen:${n}`), loadFreshAt: () => null,
+    setChannelFreshness: (s) => log.push(`fresh:${s}`),
+    payReopenRead: () => { log.push("reopen-read"); return false; },
+    schedulePoll: () => log.push("poll"),
+    channelContextKey: () => "k", threading: () => false,
+    reconcileChannelSnapshot: () => log.push("reconcile"), clearError: () => {},
+    reopenSavedView: () => log.push("reopen"), setState: (s) => log.push(`set:${s}`),
+    voiceTranscript: () => ({ loadStoredConversation: () => log.push("stored") }),
+    startSettingsSync: () => log.push("sync"), settleUnconfirmedSends: () => log.push("settle"),
+    credentialStore: () => ({ keep: (value) => { token = value; }, forget: () => { token = ""; } }),
+    stopOutgoingSends: () => {}, markSave: () => {}, revertSaveLater: () => {},
+    settingsSync: () => ({ forget() {} }),
+    deepLinks: { signOut() {}, noteWritten() {} }, clearLinkedMark() {}, forgetLinkJumps() {},
+    backHistory: () => null, location: () => null, stopChannelStream: () => {},
+  });
+  return { sign, log, wire, field, move: () => { generation += 1; } };
+}
+
+test("`#3469` core review: sign-in's catch rechecks its credential, an invalid refusal keeps its words, and one proof runs at a time", async () => {
+  // A forget queued between the client's last check and the catch. Neither
+  // a transient failure nor a scoped refusal may show a screen, word a
+  // status or arm anything for a credential nobody holds.
+  for (const failure of [
+    Object.assign(new Error("down"), { network: true }),
+    Object.assign(new Error("scoped"), { refused: true, refusal: "scoped", status: 403 }),
+  ]) {
+    const h = heldSignIn();
+    const proof = h.sign.signIn();
+    h.move();
+    h.wire[0].reject(failure);
+    assert.equal(await proof, false);
+    assert.deepStrictEqual(h.log, [], `a stale ${failure.message} still acted: ${h.log}`);
+  }
+  // The exception: refusing an invalid token is what moved the generation,
+  // so its capture never stands in the catch, and the reader is still owed
+  // the words saying why the page emptied.
+  {
+    const h = heldSignIn();
+    const proof = h.sign.signIn();
+    h.move();
+    h.wire[0].reject(Object.assign(new Error("gone"), { refused: true, refusal: "invalid", status: 401 }));
+    assert.equal(await proof, false);
+    assert.deepStrictEqual(h.log,
+      ["error:This server refused that token: gone", "status:refused:gone", "screen:signin"]);
+  }
+  // A transient failure that stands asks recovery to retry, beside the poll
+  // the channel still wants for itself.
+  {
+    const h = heldSignIn();
+    const proof = h.sign.signIn();
+    h.wire[0].reject(Object.assign(new Error("down"), { network: true }));
+    assert.equal(await proof, true);
+    assert.deepStrictEqual(h.log.filter((one) => ["retry", "poll", "screen:main"].includes(one)),
+      ["screen:main", "retry", "poll"]);
+  }
+  // One proof at a time while its credential stands: a poll and a recovery
+  // timer arriving together read client-config once and apply it once.
+  {
+    const h = heldSignIn();
+    const one = h.sign.signIn();
+    const two = h.sign.signIn();
+    assert.deepStrictEqual(h.wire.map((one) => one.token), ["A"], "two proofs went out together");
+    h.wire[0].resolve({});
+    assert.deepStrictEqual(await Promise.all([one, two]), [true, true]);
+    assert.deepStrictEqual(h.log.filter((one) => one === "config"), ["config"]);
+  }
+  // But a Save that replaces the token mid-proof isn't handed the old
+  // answer. The flight runs again for the replacement, and Save clears its
+  // box on that proof rather than on a false nobody would follow up.
+  {
+    const h = heldSignIn();
+    const old = h.sign.signIn();
+    h.field.value = "B";
+    const saving = h.sign.saveToken();
+    assert.deepStrictEqual(h.wire.map((one) => one.token), ["A"],
+      "the replacement's proof started beside the old one");
+    h.wire[0].resolve({});
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepStrictEqual(h.wire.map((one) => one.token), ["A", "B"],
+      "nobody proved the replacement");
+    h.wire[1].resolve({});
+    assert.equal(await old, true, "the first caller didn't get the newest proof's answer");
+    await saving;
+    assert.equal(h.field.value, "", "Save kept a token the server took");
+    assert.deepStrictEqual(h.log.filter((one) => one === "config" || one.startsWith("adopt:")),
+      ["adopt:B", "config"], "the old config applied, or the new one didn't");
+  }
+});
+
+test("`#3469` core review: recovery retries sign-in on its own timer until a config applies, and a hidden page doesn't read", async () => {
+  const { createCredentialRecovery, CREDENTIAL_RECOVERY_RETRY_MS } = VIEW_SETTINGS;
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  // No view anywhere in these dependencies, which is the point: the poll
+  // died off-channel, and this timer can't tell Documents from Voice.
+  const make = () => {
+    const state = { token: "B", refused: false, applied: false, hidden: false, answers: [], calls: 0 };
+    const timers = new Map();
+    let next = 1;
+    const recovery = createCredentialRecovery({
+      token: () => state.token, refused: () => state.refused,
+      configApplied: () => state.applied, hidden: () => state.hidden,
+      signIn: () => { state.calls += 1; return state.answers.shift() ?? Promise.resolve(true); },
+      setTimeout: (run, ms) => { const id = next++; timers.set(id, { run, ms }); return id; },
+      clearTimeout: (id) => timers.delete(id),
+    });
+    const fire = async () => {
+      const [id, timer] = [...timers][0] ?? [];
+      assert.ok(timer, "no recovery timer was armed");
+      timers.delete(id);
+      timer.run();
+      await flush();
+      return timer.ms;
+    };
+    return { state, timers, recovery, fire, armed: () => [...timers.values()].map((one) => one.ms) };
+  };
+
+  // A replacement is proved at once, coalesced, and a server that didn't
+  // answer gets another attempt each retry wait until its config applies.
+  {
+    const h = make();
+    h.recovery.schedule();
+    h.recovery.schedule();
+    assert.deepStrictEqual(h.armed(), [0], "a storage event and the request behind it armed twice");
+    assert.equal(await h.fire(), 0);
+    assert.deepStrictEqual([h.state.calls, h.armed()], [1, [CREDENTIAL_RECOVERY_RETRY_MS]],
+      "a transient failure wasn't retried on recovery's own timer");
+    assert.equal(await h.fire(), CREDENTIAL_RECOVERY_RETRY_MS);
+    assert.deepStrictEqual([h.state.calls, h.armed()], [2, [CREDENTIAL_RECOVERY_RETRY_MS]]);
+    h.state.answers.push(Promise.resolve(true).then((one) => { h.state.applied = true; return one; }));
+    await h.fire();
+    assert.deepStrictEqual([h.state.calls, h.armed()], [3, []], "an applied config kept the retry going");
+    h.recovery.retryLater();
+    h.recovery.schedule();
+    assert.deepStrictEqual(h.armed(), [], "a proved page armed another proof");
+  }
+  // A boot, a Save or a poll that failed outside an attempt gets the same
+  // timer, and a newer replacement doesn't inherit its wait.
+  {
+    const h = make();
+    h.recovery.retryLater();
+    h.recovery.retryLater();
+    assert.deepStrictEqual(h.armed(), [CREDENTIAL_RECOVERY_RETRY_MS]);
+    h.recovery.schedule();
+    assert.deepStrictEqual(h.armed(), [0], "the replacement waited out an older credential's retry");
+  }
+  // Refusals stop it: sign-in's false covers a scoped one the session doesn't
+  // call refused, and a token refused outright or gone isn't asked about.
+  for (const stop of ["scoped", "refused", "gone"]) {
+    const h = make();
+    if (stop === "scoped") h.state.answers.push(Promise.resolve(false));
+    h.recovery.schedule();
+    if (stop === "refused") h.state.refused = true;
+    if (stop === "gone") h.state.token = "";
+    await h.fire();
+    assert.deepStrictEqual([h.state.calls, h.armed()], [stop === "scoped" ? 1 : 0, []],
+      `recovery kept asking after ${stop}`);
+  }
+  // Hidden, it doesn't read at all: a replacement noticed in a pocket and a
+  // retry that comes due there are both owed to the return, and a retry still
+  // armed on return goes now rather than a further wait after it.
+  {
+    const h = make();
+    h.state.hidden = true;
+    h.recovery.schedule();
+    assert.deepStrictEqual([h.state.calls, h.armed()], [0, []], "a hidden page read");
+    h.state.hidden = false;
+    h.recovery.onReturn();
+    await flush();
+    assert.deepStrictEqual([h.state.calls, h.armed()], [1, [CREDENTIAL_RECOVERY_RETRY_MS]],
+      "the return didn't pay what was owed");
+    h.state.hidden = true;
+    await h.fire();
+    assert.deepStrictEqual([h.state.calls, h.armed()], [1, []], "a retry read in a pocket");
+    h.state.hidden = false;
+    h.recovery.onReturn();
+    await flush();
+    assert.equal(h.state.calls, 2);
+    assert.deepStrictEqual(h.armed(), [CREDENTIAL_RECOVERY_RETRY_MS]);
+    h.recovery.onReturn();
+    await flush();
+    assert.equal(h.state.calls, 3, "an armed retry waited out the reader's return");
+  }
+  // A replacement arriving on the wire is proved next, not behind a retry,
+  // and a sign-out leaves nothing armed or owed.
+  {
+    const h = make();
+    let release;
+    h.state.answers.push(new Promise((resolve) => { release = resolve; }));
+    h.recovery.schedule();
+    const [id, timer] = [...h.timers][0];
+    h.timers.delete(id);
+    timer.run();
+    await flush();
+    assert.equal(h.state.calls, 1);
+    h.recovery.schedule();
+    release(false);
+    await flush();
+    assert.deepStrictEqual([h.state.calls, h.armed()], [2, [CREDENTIAL_RECOVERY_RETRY_MS]],
+      "the newer credential wasn't proved behind the old attempt");
+    h.recovery.stop();
+    assert.deepStrictEqual(h.armed(), []);
+    h.recovery.onReturn();
+    await flush();
+    assert.equal(h.state.calls, 2, "a sign-out left a proof owed");
+  }
+});
+
 test("`#624 voice-page-modularity`: the settings sync glue makes neither owner until first use, and starts only through its view", () => {
   const { createSettingsSyncGlue } = VIEW_SETTINGS;
   const log = [];

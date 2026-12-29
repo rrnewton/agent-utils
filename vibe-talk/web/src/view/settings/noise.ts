@@ -6,12 +6,12 @@
 export interface NoiseRulesDependencies {
   lookup(id: string): HTMLElement;
   request(path: string, options: { method: string; body: unknown }): Promise<unknown>;
-  guard(run: () => Promise<void>): () => void;
+  guard(run: () => Promise<unknown>): () => void;
   status(text: string): void;
   tally(): { readonly matched: number; readonly total: number };
   selectedChannel(): string | null;
   /** The existing mutation read, keeping the reader's place. Its guard is applied by the editor. */
-  reloadChannel(): Promise<void>;
+  reloadChannel(): Promise<boolean>;
 }
 
 /** The editor's named commands; its rules are private. */

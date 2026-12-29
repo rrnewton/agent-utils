@@ -4,6 +4,7 @@ import { postKey, sentWhere, sentNotes, proposalFate, restoredSpeaker, oldestFir
 import type { PendingPost, PendingPostResponse, SentRecord, VoiceSend, VibeTalkV1ServerFrame } from "../../contract/index.ts";
 import * as VibeTalkContract from "../../contract/index.ts";
 import type { ApiRequestOptions, ApiRequestError } from "../../core/api/index.ts";
+import { credentialStaleError } from "../../core/api/index.ts";
 import type { Boundary, Recap } from "../../core/call/index.ts";
 import type { MessageLinkRef } from "../../foundation/index.ts";
 import type { ElementById } from "../dom/index.ts";
@@ -21,7 +22,7 @@ export interface Outcome { kind: string; proposal?: PendingPost | null; reason?:
 export interface SpokenYesTurn { text: string; card: string | null; turn: number | null; at: number; cardFrom: {handle: string; words: number} | null; }
 export interface SpokenYesHeard { turns: SpokenYesTurn[]; sinceUser: {text: string}[]; interposed: boolean; cut: boolean; done: boolean; answerAt: number; playEnd: number; turn: number | null; replies: Set<string>; }
 export interface YesHold { key: string; li: HTMLElement | null; state: "tentative" | "accepted" | "committing" | "sent" | "released"; serial: number | null; conversationId: string | null; timer: Timer | null; kept: boolean; }
-interface HeardReport { inFlight: boolean; next: string | null; sent: string; }
+interface HeardReport { inFlight: boolean; next: string | null; nextStands: (() => boolean) | null; sent: string; }
 type RefusedReason = "ended" | "withdrawn" | "hint" | "earlier_draft" | "replaced_session" | "interrupted" | "mismatch" | "no_question" | "interposed" | "mention" | "symbols" | "early" | "echo" | "echo_cancellation_off" | "typed_call" | "typed_yes" | "expired" | "token" | "busy" | "heard_more" | "said_more" | "changed" | "typed" | "gone";
 export interface VoiceTranscriptDependencies<Column extends object> {
   /** Bring an element into view through the scroll owner (`#1251 scroll-single-owner`). */
@@ -29,6 +30,10 @@ export interface VoiceTranscriptDependencies<Column extends object> {
   /** `#2230`: what a confirmed card posted is the reader's own send (`OwnPosts.noteConfirmed`). */
   noteConfirmedSent?(ids: readonly string[]): void;
   session: CallSession;
+  /** Capture the credential an act belongs to (`#3469` fold); required, as everywhere. */
+  captureCredential(): () => boolean;
+  /** The call owner's share of the forget (`#3469` fold): its timer, its socket, its device copy. */
+  forgetCallCredentialWork(): void;
   el<K extends string>(id: K): K extends keyof ElementById ? ElementById[K] : HTMLElement;
   leftEl(id: string): HTMLElement;
   api(path: string, options?: ApiRequestOptions): Promise<TranscriptAnswer>;
@@ -171,8 +176,70 @@ let recordingBroken: boolean = false;
 /** How many times one record is attempted before it is kept for the next flush. */
 const RECORD_ATTEMPTS = 3;
 
-/** Records a transient failure could not file yet, in the order they were said. */
-let unrecorded: Array<{ conversationId: string; record: Record<string, unknown> }> = [];
+/** Records a transient failure could not file yet, in the order they were said, each with its credential. */
+let unrecorded: Array<{ conversationId: string; record: Record<string, unknown>; stands: () => boolean }> = [];
+
+/**
+ * A live call whose credential went (`#3469` fold), by its socket and by
+ * every conversation it was filed under.
+ *
+ * The call itself still isn't torn down, which the changelog already names:
+ * the socket carries no token of this page's, and hanging up on the owner
+ * because a token rotated would be the worse act. Its recording is another
+ * matter. The next spoken turn of a conversation the old credential opened
+ * mustn't be filed under the replacement simply because it captured late,
+ * so recording stands down for that call and the next one — a new socket, a
+ * new conversation — starts clean. The socket covers a call cut off before
+ * the service named its conversation, and the conversations cover the
+ * names outliving it: a start marker, late text after a hang-up, and the
+ * conversation the next call would otherwise have resumed from. A call
+ * with no working session isn't the residual, though, and the call owner
+ * ends that one in the forget itself (`forgetCallCredentialWork`).
+ */
+let stoodDownSocket: unknown = null;
+const stoodDownConversations = new Set<string>();
+
+/** Whether recording for `conversationId` (or the call standing) was stood down. */
+function recordingStoodDown(conversationId?: string | null): boolean {
+  if (conversationId && stoodDownConversations.has(conversationId)) return true;
+  // The call standing, where the conversation asked about is its own (or
+  // nobody named one). Its capture comes first, because it covers the
+  // calls the socket can't: one the forget met before any socket existed,
+  // and one already torn down, whose late text or ending line still asks.
+  const thisCall = conversationId === undefined || conversationId === null ||
+    conversationId === deps.session.conversationId;
+  if (thisCall && deps.session.stands && !deps.session.stands()) return true;
+  return thisCall && stoodDownSocket !== null && deps.session.socket === stoodDownSocket;
+}
+
+/**
+ * The credential new work for the call standing may run under, or null
+ * where that call stood down (`#3469` fold).
+ *
+ * Every watch and recap the call starts comes through here rather than
+ * capturing where it starts. A late capture is the bug itself: a call
+ * whose socket opened before the forget reaches `session_started` after
+ * it, and the proposal watch, the replay frame and the recap poll each
+ * found the replacement simply standing there and went to work for the
+ * old conversation under it. The call's own capture answers false from
+ * the forget onwards, so none of them starts, while the call itself —
+ * the named residual — goes on talking.
+ */
+function callCredential(): (() => boolean) | null {
+  if (recordingStoodDown()) return null;
+  const stands = deps.session.stands ?? deps.captureCredential();
+  return stands() && !recordingStoodDown() ? stands : null;
+}
+
+/**
+ * The credential a record may be filed under, or null where this call's
+ * recording stood down or the capture itself has nowhere to land.
+ */
+function recordingCredential(conversationId?: string | null): (() => boolean) | null {
+  if (recordingStoodDown(conversationId)) return null;
+  const stands = deps.captureCredential();
+  return stands() && !recordingStoodDown(conversationId) ? stands : null;
+}
 
 
 /**
@@ -350,8 +417,13 @@ function noteConversationEnded(cause: string = "ended") {
   // `teardown`, which clears the session — and only when a conversation was really open, so a
   // failed mint cannot point the next call at a conversation that has no turns. Nor can a call
   // that opened and recorded nothing, one that dropped at once: it is not a conversation the
-  // server holds. `#270 voice-transcript-markers`.
-  if (deps.session.conversationId && deps.session.recordedAny) {
+  // server holds. `#270 voice-transcript-markers`. Nor can a call whose credential went
+  // (`#3469` fold): the forget cleared the resume the page held, and this line used to put
+  // the stood-down conversation straight back, so the next call read its replay and armed
+  // its recap under the replacement. That call starts fresh, which is what the seam below
+  // then says; a stored load under the new credential is what may name a resume again.
+  if (deps.session.conversationId && deps.session.recordedAny &&
+      !recordingStoodDown(deps.session.conversationId)) {
     deps.resumeConversationId = deps.session.conversationId;
   }
   // The next conversation's start marker says how this one ended.
@@ -637,6 +709,11 @@ function offerReplayAtSessionStart(message: VibeTalkV1ServerFrame) {
   const resume = deps.session.pendingResume;
   if (!resume || message.type !== "session_started") return;
   deps.session.pendingResume = null;
+  // A socket that opened before the forget can reach `session_started`
+  // after it (`#3469` fold). The call goes on, but the record the old
+  // credential read doesn't go down it, no recap is asked about, and no
+  // start marker waits for a conversation nothing will file.
+  if (!callCredential()) return;
   const listed = Array.isArray(message.capabilities) && message.capabilities.includes("replay");
   const armed = typeof resume.profileRecap === "number" ? resume.profileRecap : null;
   if (listed) {
@@ -672,6 +749,7 @@ function offerReplayAtSessionStart(message: VibeTalkV1ServerFrame) {
  * @param {unknown} resume what the server's replay route answered
  */
 function sendReplayFrame(resume: Resume): void  {
+  if (!callCredential()) return;
   const count = (value: unknown) => Math.min(MARKER_NUMBER_MAX, Math.max(0, Math.round(Number(value) || 0)));
   deps.sendVibeTalkFrame({
     type: "replay",
@@ -695,7 +773,9 @@ function sendReplayFrame(resume: Resume): void  {
  * @param {VibeTalkV1ServerFrame} message the `replay_ack`
  */
 function noteReplayAck(message: VibeTalkV1ServerFrame): void  {
-  if (message.type !== "replay_ack" || deps.session.recapAck !== "waiting") return;
+  // The forget already ended the wait, and an ack for a frame the old
+  // credential sent settles nothing under the replacement.
+  if (message.type !== "replay_ack" || deps.session.recapAck !== "waiting" || !callCredential()) return;
   if (deps.session.recap && deps.session.recap!.reconnected) {
     if (message.accepted === true) {
       deps.session.recapAck = "accepted";
@@ -798,10 +878,20 @@ const PROFILE_RECAP_ANSWER_WAIT_MS = 8000;
  * @param {"resume" | "reconnect"} reason a new call resuming, or a call being carried on
  * @returns {Promise<{armed: {profileRecap: number, included: number, dropped: number, words: number | null} | null, why: "empty" | "too_long" | "failed" | "unavailable" | null, dropped: number}>}
  */
-async function armProfileRecap(conversationId: string, reason: "resume" | "reconnect") {
+async function armProfileRecap(conversationId: string, reason: "resume" | "reconnect", asked?: () => boolean) {
+  // The call's capture, or the attempt's where a reconnect hands one in,
+  // and never a fresh one (`#3469` fold). The conversation is judged too:
+  // a resume naming a stood-down conversation arms nothing however the
+  // call standing got here, which is the door behind the forget clearing
+  // `resumeConversationId` rather than a second copy of it.
+  const stands = asked ?? callCredential();
+  if (!stands || !stands() || recordingStoodDown(conversationId) || !callCredential()) {
+    return { armed: null, why: "failed" as const, dropped: 0 };
+  }
   const count = (value: unknown) => Math.min(MARKER_NUMBER_MAX, Math.max(0, Math.round(Number(value) || 0)));
   try {
     const answer = await deps.api("/api/v1/voice-recap", { method: "POST", body: { conversation_id: conversationId, reason } });
+    if (!stands()) return { armed: null, why: "failed" as const, dropped: 0 };
     if (answer && answer.armed === true && typeof answer.id === "number") {
       deps.session.armedRecap = answer.id;
       return {
@@ -819,6 +909,7 @@ async function armProfileRecap(conversationId: string, reason: "resume" | "recon
     return { armed: null, why: dropped > 0 ? "too_long" : "empty", dropped };
   } catch (caught) {
   const error = caught as ApiRequestError;
+    if (!stands()) return { armed: null, why: "failed" as const, dropped: 0 };
     if (error && error.status === 409) {
       deps.addDetail("this server no longer hands a recap over in the voice service's instructions");
       return { armed: null, why: "unavailable", dropped: 0 };
@@ -837,10 +928,14 @@ async function armProfileRecap(conversationId: string, reason: "resume" | "recon
  *
  * @param {unknown} resume what `fetchResume` answered
  */
-async function armRecapForCall(resume: Resume) {
+async function armRecapForCall(resume: Resume, asked?: () => boolean) {
   const conversationId = deps.resumeConversationId;
-  if (!conversationId) return null;
-  const armed = await armProfileRecap(conversationId, "resume");
+  if (!conversationId || recordingStoodDown(conversationId)) return null;
+  const armed = await armProfileRecap(conversationId, "resume", asked);
+  // What Settings says about the attempt is this function's own landing,
+  // so it takes the same check the request did.
+  if (asked && !asked()) return null;
+  if (!callCredential()) return null;
   if (armed.armed) {
     deps.resumeLast = {
       ...deps.resumeLast,
@@ -867,7 +962,11 @@ async function armRecapForCall(resume: Resume) {
  * @param {boolean} last whether this is the page's last word, which takes it back unless served
  * @returns {Promise<string | null>}
  */
-async function askAboutRecap(id: number, last: boolean) {
+async function askAboutRecap(id: number, last: boolean, stands: () => boolean) {
+  // Stale is its own answer (`#3469` fold), never null: null reads as
+  // unanswered, and the watch would poll on to a deadline and finish with a
+  // DELETE under whatever credential stood then.
+  if (!stands()) return "credential-stale";
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), PROFILE_RECAP_ASK_TIMEOUT_MS) : null;
   try {
@@ -875,9 +974,11 @@ async function askAboutRecap(id: number, last: boolean) {
     const options: {method?: string, signal?: AbortSignal} = last ? { method: "DELETE" } : {};
     if (controller) options.signal = controller.signal;
     const answer = await deps.api(`/api/v1/voice-recap/${id}`, options);
+    if (!stands()) return "credential-stale";
     return answer && typeof answer.state === "string" ? answer.state : null;
   } catch (caught) {
   const error = caught as ApiRequestError;
+    if (!stands() || error.credentialStale) return "credential-stale";
     deps.addDetail(`the page could not ask whether the voice service took the recap: ${error.message}`);
     return null;
   } finally {
@@ -898,9 +999,11 @@ async function askAboutRecap(id: number, last: boolean) {
  * @param {(served: boolean | null) => void} [abandoned]
  */
 function watchProfileRecap(id: number, settle: (served: boolean | null) => void, abandoned: (served: boolean | null) => void = () => {}) {
+  const stands = callCredential();
+  if (!stands) return;
   const socket = deps.session.socket;
   const deadline = Date.now() + PROFILE_RECAP_WAIT_MS;
-  deps.session.profileRecap = { id, timer: null, abandoned };
+  deps.session.profileRecap = { id, timer: null, abandoned, stands };
   const ours = () => deps.session.socket === socket && deps.session.profileRecap !== null && deps.session.profileRecap.id === id;
   const finish = (/** @type {boolean | null} */ served: boolean | null) => {
     deps.session.profileRecap = null;
@@ -913,7 +1016,17 @@ function watchProfileRecap(id: number, settle: (served: boolean | null) => void,
     const watch = /** @type {{id: number, timer: ReturnType<typeof setTimeout> | null}} */ (deps.session.profileRecap!);
     watch.timer = null;
     const last = Date.now() >= deadline;
-    const state = await askAboutRecap(id, last);
+    const state = await askAboutRecap(id, last, stands);
+    if (state === "credential-stale" || !stands()) {
+      // No settle: the forget ended the replay wait and stood recording
+      // down, and a recap verdict drawn now would describe a call whose
+      // credential is gone. The watch lets go where it's still this one's.
+      if (ours()) {
+        deps.session.profileRecap = null;
+        if (deps.session.armedRecap === id) deps.session.armedRecap = null;
+      }
+      return;
+    }
     if (!ours()) return;
     if (state === "served") return finish(true);
     if (last && state === null && !retried) {
@@ -930,8 +1043,12 @@ function watchProfileRecap(id: number, settle: (served: boolean | null) => void,
 
 
 /** Take back armed recap `id`, unasked for an answer: the call no longer needs it. */
-function withdrawProfileRecap(id: number) {
+function withdrawProfileRecap(id: number, asked?: () => boolean) {
   if (deps.session.armedRecap === id) deps.session.armedRecap = null;
+  // A DELETE is a write like any other: a stood-down call's recap is left
+  // for the server's own minute, as the forget leaves the one it met.
+  const stands = asked ?? callCredential();
+  if (!stands || !stands() || !callCredential()) return;
   deps.api(`/api/v1/voice-recap/${id}`, { method: "DELETE" }).catch(() => {});
 }
 
@@ -947,8 +1064,10 @@ function abandonWatchedRecap() {
   deps.session.profileRecap = null;
   if (deps.session.armedRecap === watch.id) deps.session.armedRecap = null;
   if (watch.timer !== null) clearTimeout(watch.timer);
-  void askAboutRecap(watch.id, true).then((state) =>
-    watch.abandoned(state === "served" ? true : state === null || state === "unknown" ? null : false));
+  void askAboutRecap(watch.id, true, watch.stands).then((state) => {
+    if (state === "credential-stale") return;
+    watch.abandoned(state === "served" ? true : state === null || state === "unknown" ? null : false);
+  });
   return true;
 }
 
@@ -1104,6 +1223,11 @@ function expectStartMarker(conversationId: string | null, recap: Recap, previous
  * @param {string | null} previous the conversation filed under until now
  */
 function noteConversationNamed(previous: string | null) {
+  // A call stood down before the service named it keeps its stand-down
+  // under the name it was just given, reconnects included.
+  if (stoodDownSocket !== null && deps.session.socket === stoodDownSocket && deps.session.conversationId) {
+    stoodDownConversations.add(deps.session.conversationId);
+  }
   if (deps.session.sessionStarts <= 1) {
     expectStartMarker(deps.session.conversationId, deps.session.recap || recapFor(null, null), lastEndCause);
     return;
@@ -1165,7 +1289,7 @@ function noteReplacedV1Session() {
  * Something is about to be filed in `conversationId`. A conversation's first record is preceded by
  * its start marker, and from then on this call has recorded something.
  */
-function fileStartMarker(conversationId: string) {
+function fileStartMarker(conversationId: string, stands: () => boolean) {
   if (conversationId === deps.session.conversationId) deps.session.recordedAny = true;
   const start = startMarkers.get(conversationId);
   if (!start) return;
@@ -1190,7 +1314,7 @@ function fileStartMarker(conversationId: string) {
     const marker: Record<string, unknown> = { kind: "conversation_start", recap };
     if (start.previous_end) marker.previous_end = start.previous_end;
     return { speaker: "marker", text: "", marker };
-  });
+  }, stands);
 }
 
 
@@ -1387,6 +1511,10 @@ const POST_REFUSALS: Record<string, string> = {
 
 function startPostWatch() {
   if (deps.tokenScope !== "write" || postWatch.running) return;
+  // The call's own capture (`callCredential`): a socket opening into a
+  // replacement mustn't start polling for the old conversation's drafts.
+  const stands = callCredential();
+  if (!stands) return;
   resetSpokenYes();
   // `#264 voice-send-approval`. Read once, as the call starts, because that is when the agent was
   // handed its instructions: one told to post at once asks nothing, so no yes is judged in this call.
@@ -1398,17 +1526,22 @@ function startPostWatch() {
   // `#270 voice-transcript-markers`. This call's window on the send memory opens at its first read.
   postWatch.window = { conversationId: null, from: null, to: null };
   postWatch.windows.push(postWatch.window);
-  void watchPostProposals(postWatch.generation);
+  void watchPostProposals(postWatch.generation, stands);
 }
 
 
-function stopPostWatch() {
-  // First, and silently: the call is over, so there is nobody to tell about a yes it interrupted.
+/** The loop itself, however the watch ends: no spoken yes, no generation to come back to, no poll. */
+function endPostWatchLoop(): void {
   resetSpokenYes();
   postWatch.running = false;
   postWatch.generation += 1;
   if (postWatch.controller) postWatch.controller.abort();
   postWatch.controller = null;
+}
+
+function stopPostWatch() {
+  // First, and silently: the call is over, so there is nobody to tell about a yes it interrupted.
+  endPostWatchLoop();
   // The card is NOT taken down here. What becomes of it depends on how the call ended, which only
   // `noteConversationEnded` knows: a Hang up retires it, and a call the owner did not end keeps it,
   // tap only — `resetSpokenYes` above has made it ineligible for a yes — until it lapses. `#269
@@ -1419,8 +1552,41 @@ function stopPostWatch() {
   postWatch.window = null;
   if (window) {
     window.conversationId = deps.session.conversationId;
-    void finalSendsRead(window);
+    // The call's capture, not the teardown's: the forget nulls the window,
+    // so this is the door behind that rather than the only one.
+    void finalSendsRead(window, deps.session.stands ?? deps.captureCredential());
   }
+}
+
+/**
+ * The credential went, and the proposal watch stops its own way (`#3469`
+ * fold). `stopPostWatch` can't be called here, because it starts a final
+ * sends read, and that read draws cards and files records for a call whose
+ * credential is gone. This variant reads nothing: the loop's generation
+ * moves, its long poll aborts, the window closes at the server's clock as
+ * near as this page can say, and the card comes down, since its handle is a
+ * write waiting for a tap. The handle stays ignored, so the next call's
+ * watch doesn't offer the old call's draft again, and the send cursor resets
+ * so that watch's first read only learns where the numbering is rather than
+ * drawing and filing the old call's sends.
+ */
+function forgetPostWatch(): void {
+  endPostWatchLoop();
+  if (postWatch.window) {
+    postWatch.window.to = postWatch.lastNowMs + (Date.now() - postWatch.lastNowAt);
+    postWatch.window = null;
+  }
+  if (postWatch.shown) postWatch.ignored = postWatch.shown.handle;
+  postWatch.dropped = false;
+  postWatch.received = null;
+  postWatch.sentThrough = null;
+  postWatch.sentInstance = null;
+  postWatch.windows = [];
+  postWatch.shownSerials.clear();
+  if (postWatch.tick !== null) { clearTimeout(postWatch.tick); postWatch.tick = null; }
+  if (postWatch.hold !== null) { clearTimeout(postWatch.hold); postWatch.hold = null; }
+  if (postWatch.roomTimer !== null) { clearTimeout(postWatch.roomTimer); postWatch.roomTimer = null; }
+  showPostProposal(null);
 }
 
 
@@ -1571,13 +1737,18 @@ function drawSentFromMemory(send: VoiceSend, instance: string) {
 
 
 /** The window's last read: what settled before it closed, and when it did. */
-async function finalSendsRead(window: CallWindow) {
+async function finalSendsRead(window: CallWindow, stands: () => boolean) {
   if (!transcriptRecordsSupported || postWatch.sentThrough === null) {
+    window.to = postWatch.lastNowMs + (Date.now() - postWatch.lastNowAt);
+    return;
+  }
+  if (!stands()) {
     window.to = postWatch.lastNowMs + (Date.now() - postWatch.lastNowAt);
     return;
   }
   try {
     const answer = await deps.apiDecoded("PendingPostResponse", postWatchPath(0));
+    if (!stands()) return;
     window.to = typeof answer.now_ms === "number"
       ? answer.now_ms
       : postWatch.lastNowMs + (Date.now() - postWatch.lastNowAt);
@@ -1591,21 +1762,22 @@ async function finalSendsRead(window: CallWindow) {
 
 
 /** One read of the send memory outside a call, for a commit whose answer was lost. */
-async function readSendsOnce() {
-  if (!transcriptRecordsSupported || postWatch.sentThrough === null || postWatch.running) return;
+async function readSendsOnce(stands: () => boolean) {
+  if (!stands() || !transcriptRecordsSupported || postWatch.sentThrough === null || postWatch.running) return;
   try {
-    noteSendMemory(await deps.apiDecoded("PendingPostResponse", postWatchPath(0)));
+    const answer = await deps.apiDecoded("PendingPostResponse", postWatchPath(0));
+    if (stands()) noteSendMemory(answer);
   } catch (_error) {
     // Nothing more to do: the card the commit left is still there for the owner to read.
   }
 }
 
 
-async function watchPostProposals(generation: number) {
+async function watchPostProposals(generation: number, stands: () => boolean) {
   // The first read does not wait, so a proposal already pending when the call opened is shown now.
   let waitSeconds = 0;
   let first = true;
-  while (postWatch.generation === generation) {
+  while (postWatch.generation === generation && stands()) {
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     postWatch.controller = controller;
     const path = postWatchPath(waitSeconds);
@@ -1613,7 +1785,7 @@ async function watchPostProposals(generation: number) {
       const answer = await deps.apiDecoded(
         "PendingPostResponse", path, controller ? { signal: controller.signal } : undefined
       );
-      if (postWatch.generation !== generation) return;
+      if (postWatch.generation !== generation || !stands()) return;
       noteSendMemory(answer);
       const proposal = answer.proposal;
       postWatch.received = proposal ? proposal.serial : null;
@@ -1635,6 +1807,15 @@ async function watchPostProposals(generation: number) {
     } catch (caught) {
   const error = caught as ApiRequestError;
       if (postWatch.generation !== generation) return;
+      // A stale answer ends the watch rather than sleeping and asking again
+      // under the replacement (`#3469` fold), which would draw new proposals
+      // into the old call's window and file records from what it read. The
+      // capture is asked as well as the mark, for a direct refusal and for a
+      // forget queued in the microtask after the client's last check.
+      if (!stands() || error.credentialStale) {
+        postWatch.running = false;
+        return;
+      }
       // A token that cannot see proposals will not start seeing them by asking again.
       if (error.refused) {
         postWatch.running = false;
@@ -2162,6 +2343,8 @@ async function sendPostProposal() {
  * @param {"ui" | "speaker_turn"} confirmedBy
  */
 async function commitShownProposal(proposal: PendingPost, confirmedBy: "ui" | "speaker_turn") {
+  const stands = deps.captureCredential();
+  if (!stands()) return { kind: "unknown", proposal };
   postWatch.busy = true;
   deps.el("post-confirm-send").disabled = true;
   deps.el("post-confirm-cancel").disabled = true;
@@ -2178,7 +2361,11 @@ async function commitShownProposal(proposal: PendingPost, confirmedBy: "ui" | "s
         confirmed_by: confirmedBy,
       },
     });
-    if (answer && answer.error === "partially_posted") {
+    if (!stands()) {
+      // It may have posted, and nobody here can say: unknown, with no card
+      // drawn, no error over the clear and no recheck behind it.
+      outcome = { kind: "unknown", proposal };
+    } else if (answer && answer.error === "partially_posted") {
       // A failed first part is reported the same way, as a partial send of nothing — unless its
       // answer was lost, when it may be in the channel: that is not confirmed, never "refused".
       // `#270 voice-transcript-markers`.
@@ -2213,16 +2400,19 @@ async function commitShownProposal(proposal: PendingPost, confirmedBy: "ui" | "s
       outcome = { kind: "unknown", proposal };
       // The send memory knows what it posted: asked once, a moment from now, when no call's watch
       // is reading it already. `#270 voice-transcript-markers`.
-      setTimeout(() => void readSendsOnce(), SEND_MEMORY_RECHECK_MS);
+      setTimeout(() => void readSendsOnce(stands), SEND_MEMORY_RECHECK_MS);
     }
   } catch (caught) {
   const error = caught as ApiRequestError;
+    if (!stands() || error.credentialStale) {
+      outcome = { kind: "unknown", proposal };
+    } else {
     // A request that never arrived spent nothing, so the card stays for another try. Anything the
     // server answered spent the proposal, whatever the answer was.
     if (!error.network) settlePostCard(proposal);
     // A commit whose answer was lost may have posted all the same, and the send memory would say
     // so: asked once, a moment from now, when no call's watch is reading it already.
-    if (error.network) setTimeout(() => void readSendsOnce(), SEND_MEMORY_RECHECK_MS);
+    if (error.network) setTimeout(() => void readSendsOnce(stands), SEND_MEMORY_RECHECK_MS);
     if (confirmedBy === "ui") {
       deps.showError(POST_REFUSALS[error.code!] || error.message);
     } else {
@@ -2235,6 +2425,7 @@ async function commitShownProposal(proposal: PendingPost, confirmedBy: "ui" | "s
           proposal,
           reason: SPOKEN_COMMIT_REFUSALS[error.code!] || "the server refused it",
         };
+    }
   } finally {
     postWatch.busy = false;
     if (postWatch.shown) showPostProposal(postWatch.shown);
@@ -2257,10 +2448,13 @@ async function cancelPostProposal(options?: {spoken?: boolean} | Event) {
   // no is not a tap and is never held, and nor is a tap that stops a spoken yes settling on this
   // card: the card asked for that one (`renderPostCancel`). `#269 approval-card-inline`.
   if (!spoken && postWatch.hold !== null && !yesSettlingOn(proposal)) return;
+  const stands = deps.captureCredential();
+  if (!stands()) return false;
   const stoppedYes = spokenYesYieldsToTap();
   postWatch.busy = true;
   try {
     await deps.api("/api/v1/post-proposals/cancel", { method: "POST", body: { handle: proposal.handle } });
+    if (!stands()) return false;
     // `#270 voice-transcript-markers`. Withdrawn, on the server's word: the draft's "Not sent" line,
     // kept, where the card was — and where the focus goes if it was on the card. A spoken no draws
     // its own (`reportSpokenOutcome`), after the "no" it answers.
@@ -2270,6 +2464,7 @@ async function cancelPostProposal(options?: {spoken?: boolean} | Event) {
     if (!spoken) tellAgentAboutTap({ kind: "withdrawn", proposal });
   } catch (caught) {
   const error = caught as ApiRequestError;
+    if (!stands() || error.credentialStale) return false;
     // Already settled is still "not sent from this card" — the watch shows whatever came next.
     // What that was is not this tap's to say, so it leaves no mark: a send arrives from the send
     // memory, a lapse from the proposal's fate. `#270 voice-transcript-markers`.
@@ -2589,20 +2784,23 @@ async function openSentMessage(detail: RecordDetail) {
  */
 function recordSent(sendSeq: number, conversationId: string | null, key: string) {
   if (!transcriptRecordsSupported || sentClaimed.has(sendSeq)) return;
+  const stands = recordingCredential(conversationId);
+  if (!stands) return;
   sentClaimed.add(sendSeq);
   recordInScreenOrder(() => {
-    void recordRecord(conversationId, { speaker: "sent", text: "", send: sendSeq }).then((result) => {
+    void recordRecord(conversationId, { speaker: "sent", text: "", send: sendSeq }, stands).then((result) => {
+      if (!stands()) return;
       const drawn = postWatch.sentDrawn.get(key);
       if (!drawn) return;
       if (result && result.turn) correctSentCard(key, result.turn);
       else if (!result || result.refused !== "send_recorded") markNotKept(drawn.li);
     });
-  });
+  }, stands);
 }
 
 
-/** Steps waiting for the live turns drawn above them to be stored first. */
-let recordsAfterLive: Array<() => void> = [];
+/** Steps waiting for the live turns drawn above them, each with its act's credential. */
+let recordsAfterLive: Array<{ stands: () => boolean; step: () => void }> = [];
 
 
 /** Whether a live turn of the vibe-talk-v1 protocol is on screen and not yet stored. */
@@ -2618,9 +2816,9 @@ function liveTurnsUnstored() {
  * Run a record step now, or once every live turn drawn above it is stored, so the record holds
  * [read-back][yes][One moment.][card] in the order the screen does.
  */
-function recordInScreenOrder(step: () => void) {
-  if (liveTurnsUnstored()) recordsAfterLive.push(step);
-  else step();
+function recordInScreenOrder(step: () => void, stands: () => boolean) {
+  if (liveTurnsUnstored()) recordsAfterLive.push({ stands, step });
+  else if (stands()) step();
 }
 
 
@@ -2629,7 +2827,7 @@ function flushRecordsAfterLive() {
   if (recordsAfterLive.length === 0 || liveTurnsUnstored()) return;
   const steps = recordsAfterLive;
   recordsAfterLive = [];
-  for (const step of steps) step();
+  for (const held of steps) if (held.stands()) held.step();
 }
 
 
@@ -2638,8 +2836,16 @@ function postOnce(conversationId: string, record: Record<string, unknown>) {
   return deps.api(`/api/v1/conversations/${conversationId}/turns`, { method: "POST", body: record });
 }
 
-/** Whether a failed POST may succeed later: no answer at all, or a server-side failure. */
+/**
+ * Whether a failed POST may succeed later: no answer at all, or a server-side
+ * failure. A stale answer and any coded refusal are neither (`#3469` fold).
+ * The stale error has no status, so a status-only test counted it transient,
+ * and the retry at once captured whatever credential stood then — a revoked
+ * token meeting its 401 again, an empty bearer after sign-out, or the old
+ * call's record accepted under the replacement.
+ */
 function transientFailure(error: ApiRequestError): boolean {
+  if (!error || error.credentialStale || error.refusal) return false;
   const status = Number(error.status) || 0;
   return status === 0 || status >= 500;
 }
@@ -2649,11 +2855,13 @@ function transientFailure(error: ApiRequestError): boolean {
  * and a transient failure that outlasts the attempts both throw, for the caller to tell
  * apart by status.
  */
-async function postWithRetry(conversationId: string, record: Record<string, unknown>) {
+async function postWithRetry(conversationId: string, record: Record<string, unknown>, stands: () => boolean) {
   let lastError: unknown = null;
   for (let attempt = 0; attempt < RECORD_ATTEMPTS; attempt += 1) {
+    if (!stands()) throw credentialStaleError();
     try {
       const answer = await postOnce(conversationId, record);
+      if (!stands()) throw credentialStaleError();
       if (recordingBroken) {
         recordingBroken = false;
         setStorageState("Recording again: the store answered, and what it missed is being filed.");
@@ -2685,19 +2893,23 @@ async function flushUnrecorded(): Promise<void> {
   const held = unrecorded;
   unrecorded = [];
   for (const entry of held) {
+    // Its own closure, not the flusher's: clearing the list mid-flush can't
+    // shorten this snapshot, and a new call's first turn mustn't carry the
+    // old call's backlog in with it.
+    if (!entry.stands()) continue;
     try {
       const answer = await postOnce(entry.conversationId, entry.record);
-      if (answer && answer.turn) noteStored(entry.conversationId, answer.turn);
+      if (entry.stands() && answer && answer.turn) noteStored(entry.conversationId, answer.turn);
     } catch (caught) {
-      if (transientFailure(caught as ApiRequestError)) unrecorded.push(entry);
+      if (entry.stands() && transientFailure(caught as ApiRequestError)) unrecorded.push(entry);
     }
   }
   if (unrecorded.length === 0 && recordingBroken) recordingBroken = false;
 }
 
 /** Keep one record a transient failure could not file, bounded so a dead store cannot grow it for ever. */
-function keepUnrecorded(conversationId: string, record: Record<string, unknown>) {
-  unrecorded.push({ conversationId, record });
+function keepUnrecorded(conversationId: string, record: Record<string, unknown>, stands: () => boolean) {
+  unrecorded.push({ conversationId, record, stands });
   if (unrecorded.length > 500) unrecorded.splice(0, unrecorded.length - 500);
 }
 
@@ -2713,11 +2925,13 @@ function keepUnrecorded(conversationId: string, record: Record<string, unknown>)
  * @param {string | null} conversationId
  * @param {Record<string, unknown>} body
  */
-function recordRecord(conversationId: string | null, body: Record<string, unknown>) {
+function recordRecord(conversationId: string | null, body: Record<string, unknown>, stands?: () => boolean) {
   if (!transcriptRecordsSupported || !conversationId) return Promise.resolve(null);
+  const credential = stands ?? recordingCredential(conversationId);
+  if (!credential || !credential()) return Promise.resolve(null);
   // A conversation's first record is its start marker, a send or a draft not sent included.
-  fileStartMarker(conversationId);
-  return postRecord(conversationId, body);
+  fileStartMarker(conversationId, credential);
+  return postRecord(conversationId, body, credential);
 }
 
 
@@ -2728,15 +2942,18 @@ function recordRecord(conversationId: string | null, body: Record<string, unknow
  * @param {Record<string, unknown> | (() => Record<string, unknown>)} body the record, or what writes
  *   it as the request goes: a start marker held for an answer says what the answer was
  */
-function postRecord(conversationId: string, body: Record<string, unknown> | (() => Record<string, unknown>)) {
+function postRecord(conversationId: string, body: Record<string, unknown> | (() => Record<string, unknown>), stands: () => boolean) {
   const done = recordQueue.then(async () => {
+    if (!stands()) return null;
     await flushUnrecorded();
+    if (!stands()) return null;
     const record = typeof body === "function" ? body() : body;
     try {
-      const answer = await postWithRetry(conversationId, record);
-      return answer && answer.turn ? { turn: answer.turn } : null;
+      const answer = await postWithRetry(conversationId, record, stands);
+      return stands() && answer && answer.turn ? { turn: answer.turn } : null;
     } catch (caught) {
   const error = caught as ApiRequestError;
+      if (!stands() || error.credentialStale) return null;
       const status = Number(error.status) || 0;
       if (status === 404 || status === 409) return { refused: String(error.code || status) };
       if (status >= 400 && status < 500) {
@@ -2745,7 +2962,7 @@ function postRecord(conversationId: string, body: Record<string, unknown> | (() 
       }
       // A transient failure keeps the record and says so once; the next record flushes it.
       // `#1303 voice-transcript-share`: never a permanent not-recording state.
-      keepUnrecorded(conversationId, record);
+      keepUnrecorded(conversationId, record, stands);
       noteRecordingBehind(error);
       return null;
     }
@@ -2819,8 +3036,11 @@ function noteNotSent(why: "withdrawn" | "declined" | "lapsed" | "ended", proposa
     tellAgentOfLapse(proposal);
   }
   if (transcriptRecordsSupported && where) {
-    const marker = { kind: "not_sent", why, serial: proposal.serial };
-    recordInScreenOrder(() => void recordRecord(where, { speaker: "marker", text: "", marker }));
+    const stands = recordingCredential(where);
+    if (stands) {
+      const marker = { kind: "not_sent", why, serial: proposal.serial };
+      recordInScreenOrder(() => void recordRecord(where, { speaker: "marker", text: "", marker }, stands), stands);
+    }
   }
   return li;
 }
@@ -2843,18 +3063,21 @@ function noteCardTakenDown(answer: PendingPostResponse, next: PendingPost | null
 function lapseKeptCard(proposal: PendingPost) {
   if (postWatch.shown !== proposal || postWatch.running || postWatch.busy) return;
   showPostProposal(null);
-  setTimeout(() => void readLapsedFate(proposal), POST_FATE_RECHECK_MS);
+  const stands = deps.captureCredential();
+  setTimeout(() => void readLapsedFate(proposal, stands), POST_FATE_RECHECK_MS);
 }
 
 
 /** @param {PendingPost} proposal */
-async function readLapsedFate(proposal: PendingPost) {
+async function readLapsedFate(proposal: PendingPost, stands: () => boolean) {
+  if (!stands()) return;
   let answer;
   try {
     answer = await deps.apiDecoded("PendingPostResponse", postWatchPath(0));
   } catch (_error) {
     return; // Nothing more to say: the card has gone, and a lapse is not drawn on a guess.
   }
+  if (!stands()) return;
   noteSendMemory(answer);
   if (proposalFate(answer, proposal) === "expired") noteNotSent("lapsed", proposal);
 }
@@ -4216,18 +4439,23 @@ const heardReports: Map<string, HeardReport> = new Map();
 function reportHeard(key: string, text: string): void  {
   const whole = String(text || "").trim();
   if (!whole || pageTurnInFlight()) return;
+  // The call's recording gate, heard words included: a stood-down call's
+  // words aren't told to the server under the replacement either.
+  const stands = recordingCredential(deps.session.conversationId);
+  if (!stands) return;
   const said = whole.length <= HEARD_TEXT_MAX ? whole
     : `${whole.slice(0, HEARD_HEAD)} … ${whole.slice(whole.length - (HEARD_TEXT_MAX - HEARD_HEAD - 3))}`;
   const full = `${HEARD_PAGE}:${heardEpoch}:${key}`;
   let report = heardReports.get(full);
   if (!report) {
-    report = { inFlight: false, next: null, sent: "" };
+    report = { inFlight: false, next: null, nextStands: null, sent: "" };
     heardReports.set(full, report);
     // The server keeps the last few minutes; the page need not remember more turns than that.
     while (heardReports.size > 64) heardReports.delete(heardReports.keys().next().value!);
   }
   if (said === report.sent || said === report.next) return;
   report.next = said;
+  report.nextStands = stands;
   if (!report.inFlight) flushHeard(full, report);
 }
 
@@ -4235,11 +4463,17 @@ function reportHeard(key: string, text: string): void  {
 /** Send the turn's newest text, and again when it grew while that request was out. */
 function flushHeard(key: string, report: HeardReport) {
   const text = report.next;
-  if (text === null) return;
+  const stands = report.nextStands;
+  if (text === null || !stands) return;
   report.next = null;
+  report.nextStands = null;
+  // Checked here rather than trusted from the finally below (`#3469` fold):
+  // text that grew while a stale request was out used to go again under the
+  // new credential the moment that request settled.
+  if (!stands()) return;
   report.inFlight = true;
   deps.api("/api/v1/voice-heard", { method: "POST", body: { key, text } })
-    .then(() => { report.sent = text; }, () => {})
+    .then(() => { if (stands()) report.sent = text; }, () => {})
     .finally(() => {
       report.inFlight = false;
       if (report.next !== null) flushHeard(key, report);
@@ -4272,13 +4506,17 @@ function recordTurn(who: string, text: string, options: {answerOf?: YesHold | nu
   // Captured now: by the time this turn reaches the front of the queue the session may have moved
   // on, and a turn belongs to the conversation it was spoken in.
   const conversationId = deps.session.conversationId;
+  const stands = recordingCredential(conversationId);
+  if (!stands) return;
   const hold = options.answerOf || null;
   // `#270 voice-transcript-markers`. A conversation's first record is its start marker.
-  fileStartMarker(conversationId);
+  fileStartMarker(conversationId, stands);
   recordQueue = recordQueue.then(async () => {
+    if (!stands()) return;
     // What an outage left behind goes first, in the order it was said. `#1303
     // voice-transcript-share`: a failure no longer stops the queue at all.
     await flushUnrecorded();
+    if (!stands()) return;
     /** @type {{speaker: string, text: string, answer?: number}} */
     const body: {speaker: string, text: string, answer?: number} = { speaker, text };
     // `#270 voice-transcript-markers`. A spoken yes the page acted on is filed as the answer to the
@@ -4291,13 +4529,14 @@ function recordTurn(who: string, text: string, options: {answerOf?: YesHold | nu
       body.answer = hold.serial;
     }
     try {
-      await postWithRetry(conversationId, body);
+      await postWithRetry(conversationId, body, stands);
     } catch (caught) {
       const error = caught as ApiRequestError;
+      if (!stands() || error.credentialStale) return;
       if (transientFailure(error)) {
         // Kept, and flushed ahead of the next turn; this call is still the one the next
         // call resumes from (`#270 voice-transcript-markers`).
-        keepUnrecorded(conversationId, body);
+        keepUnrecorded(conversationId, body, stands);
         deps.session.recordedAny = true;
         noteRecordingBehind(error);
       } else {
@@ -4510,6 +4749,21 @@ function forgetTranscriptWalk() {
  */
 let restoredStoredConversation = false;
 
+/**
+ * The first stored load while it is still reading, by its capture (`#3469`
+ * fold). The once-flag above is set before the first request, which is
+ * what keeps two sign-ins from appending the record twice — but a forget
+ * landing inside that read used to leave it set over no rows at all, so
+ * the recovery's sign-in never loaded the replacement's record and the
+ * Voice view sat empty until a reload. The forget takes the flag back
+ * only where a load stands here: one that already landed keeps it,
+ * because its rows are the call's words the clear deliberately leaves,
+ * and loading again would append another record underneath them. The
+ * capture is the identity, so the old load settling late can't clear the
+ * note the new one left.
+ */
+let storedConversationLoad: (() => boolean) | null = null;
+
 
 /** Stored turns this page already has on screen or has filed itself, by server identity. `#1303 voice-transcript-share`. */
 const seenStoredKeys: Set<string> = new Set();
@@ -4540,6 +4794,8 @@ let transcriptRefreshInFlight = false;
  * @returns how many turns arrived
  */
 async function refreshStoredConversation(): Promise<number> {
+  const stands = deps.captureCredential();
+  if (!stands()) return 0;
   if (!restoredStoredConversation) {
     await loadStoredConversation();
     return 0;
@@ -4548,6 +4804,7 @@ async function refreshStoredConversation(): Promise<number> {
   transcriptRefreshInFlight = true;
   try {
     const payload = await deps.api(`/api/v1/transcript?limit=${TRANSCRIPT_PAGE_LIMIT}${recordsQuery()}`);
+    if (!stands()) return 0;
     const turns = oldestFirst<TranscriptTurn>(payload);
     const fresh = turns.filter((turn) => !seenStoredKeys.has(storedKey(turn.conversation_id, turn)));
     if (fresh.length === 0) return 0;
@@ -4593,6 +4850,8 @@ function armRefreshOnOpen(): void {
 }
 
 async function loadStoredConversation() {
+  const stands = deps.captureCredential();
+  if (!stands()) return;
   armRefreshOnOpen();
   if (restoredStoredConversation) {
     return;
@@ -4607,11 +4866,22 @@ async function loadStoredConversation() {
     return;
   }
   restoredStoredConversation = true;
+  storedConversationLoad = stands;
+  try {
+    await readStoredConversation(stands);
+  } finally {
+    if (storedConversationLoad === stands) storedConversationLoad = null;
+  }
+}
+
+
+/** The first stored load itself, run only while {@link storedConversationLoad} names it. */
+async function readStoredConversation(stands: () => boolean) {
   // `#330 voice-long-turn-drop`. A turn a page that did not come back was in the middle of is filed
   // first, so the record read below holds it where it was said.
   try {
     const recovered = await deps.recoverUnsettledTurns();
-    if (recovered > 0) {
+    if (recovered > 0 && stands()) {
       deps.addDetail(`filed ${recovered} turn${recovered === 1 ? "" : "s"} an earlier page was still saying when the app closed`);
     }
   } catch (_error) {
@@ -4621,14 +4891,16 @@ async function loadStoredConversation() {
   // conversations are stored, which is the standing sentence in Settings; and which one a new
   // call would resume from, because `#46 conversation-replay` resumes A conversation and there is
   // no such thing as resuming "the last forty turns".
+  if (!stands()) return;
   let listing = null;
   try {
     listing = await deps.api("/api/v1/conversations");
   } catch (caught) {
   const error = caught as ApiRequestError;
-    setStorageState(`No stored conversations available: ${error.message}`);
+    if (stands()) setStorageState(`No stored conversations available: ${error.message}`);
     return;
   }
+  if (!stands()) return;
   const conversations = (listing && listing.conversations) || [];
   if (conversations.length === 0) {
     setStorageState("Nothing stored yet. This screen is recorded from the next call onwards.");
@@ -4639,9 +4911,10 @@ async function loadStoredConversation() {
     payload = await deps.api(`/api/v1/transcript?limit=${TRANSCRIPT_PAGE_LIMIT}${recordsQuery()}`);
   } catch (caught) {
   const error = caught as ApiRequestError;
-    setStorageState(`Could not read the stored transcript: ${error.message}`);
+    if (stands()) setStorageState(`Could not read the stored transcript: ${error.message}`);
     return;
   }
+  if (!stands()) return;
   const turns = oldestFirst<TranscriptTurn>(payload);
   transcriptMoreAbove = deps.normaliseHasMore(payload.has_more);
   transcriptOlderCursor = payload.next_before || null;
@@ -4674,7 +4947,8 @@ async function loadStoredConversation() {
  * trigger fires on every scroll event and a phone produces a great many of those.
  */
 async function loadOlderTurns() {
-  if (transcriptMoreAbove !== true || !transcriptOlderCursor || transcriptFetchInFlight) {
+  const stands = deps.captureCredential();
+  if (!stands() || transcriptMoreAbove !== true || !transcriptOlderCursor || transcriptFetchInFlight) {
     return;
   }
   transcriptFetchInFlight = true;
@@ -4685,6 +4959,7 @@ async function loadOlderTurns() {
         `&before=${encodeURIComponent(transcriptOlderCursor)}${recordsQuery()}`
     );
     const turns = oldestFirst<TranscriptTurn>(payload);
+    if (!stands()) return;
     // The step is OVER before the anchored mutation, so that every consequence of it — the rows,
     // the boundary and the chip's final state — is one change of height rather than three.
     transcriptMoreAbove = deps.normaliseHasMore(payload.has_more);
@@ -4719,7 +4994,7 @@ async function loadOlderTurns() {
   const error = caught as ApiRequestError;
     // Said in Settings rather than on the call screen, for the same reason a failed recording is:
     // the owner may be in a car, and a step back that did not happen has cost them nothing.
-    setStorageState(`Could not read further back: ${error.message}`);
+    if (stands()) setStorageState(`Could not read further back: ${error.message}`);
   } finally {
     // The success path has already done both and doing them again is a no-op. This is for the
     // FAILURE path, where the step must stop reporting itself in flight.
@@ -4743,6 +5018,8 @@ function maybeLoadOlderTurns() {
 
 /** Erase every stored conversation. Leaves the screen exactly as it is, and says so. */
 async function forgetConversations() {
+  const stands = deps.captureCredential();
+  if (!stands()) return;
   if (deps.tokenScope === "read") {
     // The server would refuse it; say so without asking and earning the 403.
     setStorageState(`Nothing was erased: ${READ_SCOPE_STORAGE_STATE}`);
@@ -4750,6 +5027,7 @@ async function forgetConversations() {
   }
   try {
     const result = await deps.api("/api/v1/conversations", { method: "DELETE" });
+    if (!stands()) return;
     const count = (result && result.forgotten) || 0;
     setStorageState(
       `Erased ${count} stored conversation${count === 1 ? "" : "s"}. The lines still on the ` +
@@ -4757,8 +5035,64 @@ async function forgetConversations() {
     );
   } catch (caught) {
   const error = caught as ApiRequestError;
-    setStorageState(`Nothing was erased: ${error.message}`);
+    if (stands()) setStorageState(`Nothing was erased: ${error.message}`);
   }
+}
+
+/**
+ * The credential went (`#3469` fold): this call's recording stands down,
+ * both watches stop without a final read, and everything queued for the
+ * wire goes. A call with a working session keeps its words on screen and
+ * goes on talking, as the changelog names; what stops is filing, telling
+ * the server what was heard, polling for proposals and asking about a
+ * recap, none of which may continue under a credential that didn't open
+ * the conversation. A recap armed and unsettled is let go rather than
+ * withdrawn, since withdrawing it is a DELETE and the server's own minute
+ * will lapse it.
+ *
+ * Standing down what already exists was only half of it, though. The
+ * lifecycle could start more afterwards — a start parked on the
+ * microphone, a reconnect's jittered timer, a socket reaching
+ * `session_started` — so the call's own capture answers at each of those
+ * doors, the resume the page held goes here, and the call owner then takes
+ * its share: the timer cleared, this page's unsettled copy deleted, and a
+ * call with no working session ended rather than carried on under the
+ * replacement. This owner goes first, so that teardown meets no window,
+ * no armed recap and nothing queued to make a last read from.
+ */
+function forgetCredentialWork(): void {
+  if (deps.session.socket) stoodDownSocket = deps.session.socket;
+  // Named whether or not a socket stands: a call torn down a moment ago
+  // still has late text and an ending line that can ask about it.
+  if (deps.session.conversationId) stoodDownConversations.add(deps.session.conversationId);
+  // The next call starts clean. The resume a stored load or an earlier
+  // call named was read with the old credential, and the last attempt
+  // Settings reports was its attempt too; only a load under the new one
+  // may name either again.
+  deps.resumeConversationId = null;
+  deps.resumeLast = deps.blankResumeLast();
+  deps.renderResumeState();
+  // Nor does a hand-over already fetched wait for a session to start.
+  deps.session.pendingResume = null;
+  deps.session.recapAck = null;
+  if (storedConversationLoad) {
+    storedConversationLoad = null;
+    restoredStoredConversation = false;
+  }
+  unrecorded = [];
+  recordsAfterLive = [];
+  heardReports.clear();
+  recordingBroken = false;
+  startMarkers.clear();
+  startAwaitingAnswer = null;
+  recordQueue = Promise.resolve();
+  endReplayAnswerWait();
+  const watch = deps.session.profileRecap;
+  if (watch && watch.timer !== null) clearTimeout(watch.timer);
+  deps.session.profileRecap = null;
+  deps.session.armedRecap = null;
+  forgetPostWatch();
+  deps.forgetCallCredentialWork();
 }
 return { initializeHeardPage,
 POST_CARD_STATUS,
@@ -4835,7 +5169,7 @@ loadStoredConversation,
 refreshStoredConversation,
 loadOlderTurns,
 maybeLoadOlderTurns,
-forgetConversations
+forgetConversations, forgetCredentialWork, recordingCredential, recordingStoodDown
 };
 }
 

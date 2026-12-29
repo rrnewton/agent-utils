@@ -132,13 +132,19 @@ export interface DoneActDependencies {
   undoLabel(dismissal: Dismissal | null): string;
   undoName(text: string): string;
   voiceTranscript(): { CLEAR_ARMED_MS: number };
-  writeInBatches(route: string, ids: string[], landed: string[]): Promise<string[]>;
+  writeInBatches(route: string, ids: string[], landed: string[], stands: () => boolean): Promise<string[]>;
+  /**
+   * Capture the credential an act belongs to, as the act starts (`#3469`
+   * fold). Required: an optional capture with a permissive default would
+   * leave every double, and any host that forgot it, writing unguarded.
+   */
+  captureCredential(): () => boolean;
   channelStore(): { current(): { channel: string; dismissed: Set<string>; messages?: unknown[]; threads?: unknown[] } };
   providerFacts: { threading(): boolean };
   columnWork(): { active(): { done: DoneState }; side(): boolean };
   columns(): { side: { mode: string } };
   readModes(): { hiding(): boolean; mode(): string };
-  readLedger(): { writtenIds(): Iterable<string> };
+  readLedger(): { writtenIds(): Iterable<string>; forget(): void };
   /**
    * `#1820 vibe-talk-summary-strikethrough-live`. The page's read set changed
    * here — a Done, a put back, or server read state a read just brought — in
@@ -175,9 +181,16 @@ export interface DoneAct {
   refreshAfterInboxChange(ids?: readonly string[]): Promise<void>;
   renderDoneChange(ids?: readonly string[]): void;
   putBackRowsOff(listed: Element[], taken: Set<string>): void;
-  queueInboxWrite<T>(task: () => Promise<T>): Promise<T>;
+  queueInboxWrite<T>(stands: () => boolean, task: () => Promise<T>): Promise<T>;
   inboxWriteOwner(): string;
-  inboxPost(route: string, body: unknown): Promise<DonePayload>;
+  inboxPost(route: string, body: unknown, stands: () => boolean): Promise<DonePayload>;
+  /**
+   * The credential went (`#3469` fold): the Undo offer, the write counts and
+   * the saving waits go, sleeping retries wake to find themselves stale, and
+   * a fresh queue means new work doesn't wait behind a dead chain. The checks
+   * are the boundary; this is for promptness and for what a check can't see.
+   */
+  forgetWork(): void;
   sendLeftOverInboxWrites(): void;
   noteInboxWrite(ids: Ids): void;
   settleInboxWrite(ids: Ids, done: boolean, saved: Set<string>, sent?: boolean): Set<string>;
@@ -216,6 +229,21 @@ export function freshDoneState(): DoneState {
 
 /** Done's act over `deps`. */
 export function createDoneAct(deps: DoneActDependencies): DoneAct {
+  /** The mark the credential session leaves, made here where this view may not name it. */
+  function credentialStaleError(): Error & { credentialStale: true } {
+    const error = new Error("the credential changed while the write was waiting") as
+      Error & { credentialStale: true };
+    error.name = "AbortError";
+    error.credentialStale = true;
+    return error;
+  }
+  /**
+   * Which credential's work the maps below count. The forget clears them and
+   * moves this, so an old act ending late — an in-flight request, a task
+   * still chained in the dead queue — can tell its bookkeeping is already
+   * done and must not spend a new act's count for the same message.
+   */
+  let workGeneration = 0;
   /**
    * Which LOADED messages the reader has archived, as the server reported them.
    *
@@ -754,6 +782,17 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
    * `listed` is on the list itself. Such a read, the Done not yet taken, also listed the message again,
    * and drew its row Done: that row is drawn again as it is now.
    *
+   * Dead since `#1168 read-toggle-two-way`, and worth saying rather
+   * than leaving a reviewer to stage it (`#3469` fold review).
+   * `hiding()` always answers false now — the cycle never offers
+   * Hide, `setReadMode` turns one into Fold, and a saved Hide loads
+   * as Fold — so `listed` is always null and no call below reaches
+   * this. It stands with the rest of the Hide plumbing for whoever
+   * takes that out whole. The credential guard in the catch earns
+   * its keep regardless, since it skips the whole rollback: the
+   * archived set, the mirrors, the redraw and the device save behind
+   * it are all live, and the Fold test's control shows the save.
+   *
    * @param {Element[]} listed
    * @param {Set<string>} taken
    */
@@ -797,15 +836,86 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
   // Keep writes ordered while every visible result happens immediately. This prevents a quick run
   // of Done taps from occupying every provider-adapter worker even against an older server. The queue
   // is web/src/foundation's (`createSerialQueue`, `#624 voice-page-modularity`), made where its tail stood.
-  const inboxWrites = createSerialQueue();
+  let inboxWrites = createSerialQueue();
+  /** Retries sleeping between attempts, by what wakes them (`forgetWork`). */
+  const sleepingRetries = new Set<() => void>();
 
   /**
-   * @template T
-   * @param {() => Promise<T>} task
-   * @returns {Promise<T>}
+   * One write in order, where the credential its act captured still stands
+   * when its turn comes (`#3469` fold).
+   *
+   * The queue holds only a promise tail, so there's nothing to clear that
+   * reaches closures already chained with `.then`: each task has to ask for
+   * itself. The closure comes from where the act started, never from here,
+   * because a capture taken at the wire is the bug itself — a pin loop's
+   * second message and a Done that awaited a redraw would both happily adopt
+   * the replacement.
+   *
+   * A task already stale as it arrives joins no queue at all
+   * (`#3469` fold review). An Undo's bookmark slide goes in a
+   * `finally` behind its restore, so the forget can land in between:
+   * queued anyway, it joined the fresh queue behind whatever the
+   * replacement had on the wire, and the Undo promise hung for as
+   * long as that write did, all to be told it was cancelled.
    */
-  function queueInboxWrite<T>(task: () => Promise<T>): Promise<T> {
-    return inboxWrites.run(task) as Promise<T>;
+  function queueInboxWrite<T>(stands: () => boolean, task: () => Promise<T>): Promise<T> {
+    if (!stands()) return Promise.reject(credentialStaleError());
+    return inboxWrites.run(async () => {
+      if (!stands()) throw credentialStaleError();
+      return task();
+    }) as Promise<T>;
+  }
+
+  /**
+   * The credential went, and its queued work goes with it for promptness
+   * (`#3469` fold). The checks at every boundary are what stop a write
+   * crossing; this takes down what no check reaches. The Undo offer carries
+   * the message's opening words in its label and offers a restore, so it
+   * goes whole. The counts and saving waits go, their waiters settled rather
+   * than left hanging behind a request nobody will use, and the read ledger
+   * forgets its pending writes with them or no later read would ever speak
+   * for those messages again. Sleeping retries wake now to find themselves
+   * stale, and the queue starts fresh, since replacing the tail can't cancel
+   * the dead chain but new work shouldn't wait half a minute behind it.
+   * In-flight requests can't be cancelled — the client takes no signal for
+   * them — and they'll come back stale to catches that draw nothing.
+   *
+   * That leaves an ordering residual, and the fresh queue is what makes
+   * it reachable (`#3469` fold review). New work doesn't wait behind the
+   * dead chain, so it can reach the server ahead of a request already
+   * on the wire under the old credential: a slow restore sent just
+   * before the forget can land after the replacement's Done of the
+   * same message and undo it there, with the next read drawing the
+   * result. Nothing here can order two requests the server may take in
+   * either order, and holding new work behind a request nobody will
+   * use would trade a rare lost Done for a routine wait of up to half a
+   * minute. An abort signal on these writes would narrow it to the
+   * requests the server had already taken, which is where it belongs.
+   *
+   * The Done flash goes with the work, timers and all, since it's kept
+   * by message id and the replacement's channel can hold the same id
+   * already Done. The status line's words are the cosmetic that stays:
+   * the forget runs inside refusals whose own sentence the reader is
+   * owed, so it isn't this owner's to blank, and recovery or the next
+   * act writes over whatever it left.
+   */
+  function forgetWork(): void {
+    workGeneration += 1;
+    deps.lastDismissal().set(null);
+    disarmBacklog();
+    inboxWritesOnTheWay.clear();
+    doneSaving.clear();
+    deps.readLedger().forget();
+    inboxWrites = createSerialQueue();
+    const settlers = [...doneSavingSettlers];
+    doneSavingSettlers.clear();
+    for (const settle of settlers) settle();
+    const sleepers = [...sleepingRetries];
+    sleepingRetries.clear();
+    for (const wake of sleepers) wake();
+    for (const group of doneFlashGroups.values()) clearTimeout(group.timer);
+    doneFlashGroups.clear();
+    doneFlashing.clear();
   }
 
   // --- Done and its put back, kept until the server has them ---------------------------------------
@@ -843,11 +953,22 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
    * @param {string} route
    * @param {unknown} body
    */
-  async function inboxPost(route: string, body: DismissBody) {
+  async function inboxPost(route: string, body: DismissBody, stands: () => boolean) {
     let waited = false;
     try {
       const answer = await deps.retryingWrite(() => deps.api(route, { method: "POST", body }), {
-        wait: (ms: number) => new Promise<void>((resolve) => { deps.clockOnUse().setTimeout(resolve as () => void, ms); }),
+        stands,
+        // A sleeper the forget can wake, timer and all: a bare timeout left a
+        // dead retry holding its queue for as long as half a minute.
+        wait: (ms: number) => new Promise<void>((resolve) => {
+          const wake = () => {
+            sleepingRetries.delete(wake);
+            deps.clockOnUse().clearTimeout(timer);
+            resolve();
+          };
+          const timer = deps.clockOnUse().setTimeout(wake, ms);
+          sleepingRetries.add(wake);
+        }),
         waiting: () => {
           // Still here, and still sending: another page open on the device leaves these writes to this one.
           deps.inboxLedger().beat();
@@ -856,7 +977,7 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
         },
       });
       // Answered after the server had gone quiet: the writes a page that went meanwhile left can go too.
-      if (waited) sendLeftOverInboxWrites();
+      if (waited && stands()) sendLeftOverInboxWrites();
       return answer;
     } finally {
       if (waited && deps.statusSays(INBOX_WAITING_WORDS)) deps.dismissStatus();
@@ -869,12 +990,17 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
    * is kept until answered, as a write made here is. Only this credential's, and none older than a day.
    */
   function sendLeftOverInboxWrites() {
+    // Before the ledger is asked: it hands a gone page's writes over once, and
+    // a capture that just noticed another tab's replacement has already run
+    // the forget that cleared them. A refused token takes nothing either.
+    const stands = deps.captureCredential();
+    if (!stands()) return;
     for (const left of deps.inboxLedger().takeLeftOver(inboxWriteOwner())) {
       const kept = deps.inboxLedger().add(left.kind, left.channel, left.messages, left.owner, left.at);
       const route = `/api/v1/channels/${encodeURIComponent(left.channel)}/${left.kind}`;
-      queueInboxWrite(() => deps.writeInBatches(route, [...left.messages], []))
+      queueInboxWrite(stands, () => deps.writeInBatches(route, [...left.messages], [], stands))
         .then(() => {
-          if (String(deps.selectedChannelId()) === left.channel) deps.refreshAfterLiveMutation();
+          if (stands() && String(deps.selectedChannelId()) === left.channel) deps.refreshAfterLiveMutation();
         }, () => {})
         .finally(() => deps.inboxLedger().settle(kept));
     }
@@ -970,6 +1096,8 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
    * @type {Map<string, Promise<void>>}
    */
   const doneSaving = new Map();
+  /** What settles each saving wait still standing, so the forget can end them all. */
+  const doneSavingSettlers = new Set<() => void>();
 
   /**
    * Note `ids`' Done, or put back, as on its way (`doneSaving`), and answer what to call once it has
@@ -994,13 +1122,16 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
     const before = [...new Set(ids.map((id: string) => doneSaving.get(id)).filter(Boolean))];
     for (const id of ids) doneSaving.set(id, saving);
     const end = () => {
+      doneSavingSettlers.delete(finish);
       for (const id of ids) if (doneSaving.get(id) === saving) doneSaving.delete(id);
       settle();
     };
-    return () => {
+    const finish = () => {
       if (before.length === 0) end();
       else Promise.all(before).then(end);
     };
+    doneSavingSettlers.add(finish);
+    return finish;
   }
 
   /**
@@ -1031,6 +1162,15 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
    * when it fails, and remembered with it for Undo.
    */
   async function dismissMessages(body: DismissBody, bump?: { channel: unknown; to: unknown } | null, options: DoneOptions = {}) {
+    // Whose act this is, before anything is read or drawn (`#3469` fold). A
+    // capture already dead — no token, a refused one, a replacement it just
+    // noticed and forgot — has nowhere to land, so the honest thing is to
+    // draw no optimistic change at all rather than grey a row, offer an Undo
+    // and then discover the write can't go. The caller that flashed the row
+    // takes its flash back on this throw, as it does for any failure.
+    const credentialStands = deps.captureCredential();
+    if (!credentialStands()) throw credentialStaleError();
+    const work = workGeneration;
     const channel = deps.selectedChannelId();
     // In time order, as the server resolves `through`: gathered replies (`#215 reply-coalesce`) are
     // above rows older than they are, and are not "before" them.
@@ -1132,33 +1272,56 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
       // wait for the server, and a failure is said by the error line. It used to say "Saving" until answered.
       deps.setStatus(saidAtOnce);
       await refreshAfterInboxChange(requested);
+      // The redraw was a wait like any other: a forget during it deleted the
+      // ledger whole, and adding here would keep this write under the new
+      // owner's fingerprint for the next page to send.
+      if (!credentialStands()) throw credentialStaleError();
       renderTodoControls();
       kept = deps.inboxLedger().add("dismiss", channel, requested, inboxWriteOwner());
-      const writing = queueInboxWrite(async () => {
+      const writing = queueInboxWrite(credentialStands, async () => {
         const route = `/api/v1/channels/${encodeURIComponent(channel)}/dismiss`;
         if (!body.messages || requested.length <= DISMISS_BATCH) {
           // The filtered ids, never the caller's own list; a `through` body
           // goes as it stands, boundary and all.
-          return inboxPost(route, body.messages ? { ...body, messages: requested } : body);
+          return inboxPost(route, body.messages ? { ...body, messages: requested } : body, credentialStands);
         }
         // `#202 read-through-here`: "through here" over a long list names more ids than one request
         // may carry, so it goes in batches, and the undo covers all of them.
-        return { messages: await deps.writeInBatches(route, requested, landed) };
+        return { messages: await deps.writeInBatches(route, requested, landed, credentialStands) };
       });
       sent = true;
       // Queued straight behind the Done, and sent only where the Done stands: the write
       // succeeding isn't that any more, since the server may store nothing for an id it
       // classes as its own (`slideOk`, decided in the reconciliation below).
       if (staged) {
-        deps.guardQuietly(() => deps.sendBookmark(staged, { conditional: true, after: slideOk }))();
+        deps.guardQuietly(() => deps.sendBookmark(staged, { conditional: true, after: slideOk, stands: credentialStands }))();
       }
       payload = (await writing) as DonePayload;
+      // Inside the try, so a success whose credential went in the microtask
+      // after the client's last check takes the same quiet path as a failure:
+      // no rows back, no Undo restated, no controls redrawn below.
+      if (!credentialStands()) throw credentialStaleError();
     } catch (error) {
       // First, whatever else the refusal does: the bookmark task holds the serial inbox
       // queue while it waits for this verdict.
       slide(false);
       // `#892 voice-page-optimistic-done`. What was said at once is taken back, if nothing was said since.
       if (deps.statusSays(saidAtOnce)) deps.dismissStatus();
+      if (!credentialStands()) {
+        // Bookkeeping only (`#3469` fold). Asking the capture rather than the
+        // error's mark is what makes the direct 401 fall out with the stale
+        // one, since the refusal ran the whole forget inside the request and
+        // only then threw an ordinary-looking failure at a screen it had just
+        // cleared. Where the forget ran, it already did this bookkeeping, and
+        // doing it again could spend a new act's count for the same message;
+        // the finally still settles the ledger and the saving wait either way.
+        if (work === workGeneration) {
+          settleInboxWrite(requested, true, new Set(landed), sent);
+          if (held) deps.settleHeldDone(held, false);
+          if (!sent && move) deps.guardQuietly(() => deps.sendBookmark(move, { conditional: true, after: Promise.resolve(false), stands: credentialStands }))();
+        }
+        throw error;
+      }
       // Only what the server did not take is taken back: the batches before the one that failed are
       // Done there, so they stay Done here, and are what Undo puts back. The bookmark's move, sent only
       // after the whole write, is taken back, which leaves the line above them all.
@@ -1174,7 +1337,7 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
       }
       // A move staged before a slip that came ahead of the write: taken back as a refused Done's is.
       const unsent = sent ? null : move;
-      if (unsent) deps.guardQuietly(() => deps.sendBookmark(unsent, { conditional: true, after: Promise.resolve(false) }))();
+      if (unsent) deps.guardQuietly(() => deps.sendBookmark(unsent, { conditional: true, after: Promise.resolve(false), stands: credentialStands }))();
       if (offered()) deps.lastDismissal().set(landed.length > 0 ? { channel, messages: landed.slice(), bump: null, at } : previousDismissal);
       // Taken back in the column it was made in, and in the other. `#229 desktop-two-column`.
       deps.inColumn(column, () => {
@@ -1273,6 +1436,8 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
 
   /** Move the source provider's monotone read cursor without changing local Done/archive state. */
   async function markReadUpstream(messageId: unknown) {
+    const credentialStands = deps.captureCredential();
+    if (!credentialStands()) throw credentialStaleError();
     const channel = deps.selectedChannelId();
     const payload = await deps.api(
       `/api/v1/channels/${encodeURIComponent(channel)}/upstream-read`,
@@ -1282,6 +1447,7 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
           ...(deps.threadForMessageId(messageId) ? { thread_id: deps.threadForMessageId(messageId) } : {}) },
       }
     );
+    if (!credentialStands()) return;
     deps.setStatus(
       String(payload.upstream_read_notice || "") ||
         "The source chat service marked messages read through this one."
@@ -1298,6 +1464,10 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
    * stop being true of it.
    */
   async function restoreMessages(ids: Ids) {
+    // As a Done's: an act with nowhere to land draws nothing (`#3469` fold).
+    const credentialStands = deps.captureCredential();
+    if (!credentialStands()) throw credentialStaleError();
+    const work = workGeneration;
     const channel = deps.selectedChannelId();
     const restored = ids.map(String);
     const removed = restored.filter((id: string) => doneState().archived.has(id));
@@ -1352,14 +1522,16 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
       // the error line.
       deps.setStatus(saidBack);
       await refreshAfterInboxChange(restored);
+      if (!credentialStands()) throw credentialStaleError();
       renderTodoControls();
       kept = deps.inboxLedger().add("restore", channel, restored, inboxWriteOwner());
       // In batches the server accepts, as the dismissal that made them went: the undo of a long Done
       // through here names more ids than one request may carry. `#240 reading-bookmark`.
-      const writing = queueInboxWrite(() => deps.writeInBatches(`/api/v1/channels/${encodeURIComponent(channel)}/restore`,
-        restored, landed));
+      const writing = queueInboxWrite(credentialStands, () => deps.writeInBatches(`/api/v1/channels/${encodeURIComponent(channel)}/restore`,
+        restored, landed, credentialStands));
       sent = true;
       await writing;
+      if (!credentialStands()) throw credentialStaleError();
       // Settled before the read below, which then speaks for these messages.
       settleInboxWrite(restored, false, new Set(restored));
       deps.settleHeldDone(held, true);
@@ -1369,6 +1541,17 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
     } catch (error) {
       // `#892 voice-page-optimistic-done`. What was said at once is taken back, if nothing was said since.
       if (deps.statusSays(saidBack)) deps.dismissStatus();
+      if (!credentialStands()) {
+        // Bookkeeping only, as a Done's (`#3469` fold). This is also the
+        // null-offer case: a restore that captured no Undo offer used to find
+        // the forget's nulled chip equal to its own and restore the previous
+        // offer over the clear, so nulling the chip alone was never enough.
+        if (work === workGeneration && !settled) {
+          settleInboxWrite(restored, false, new Set(landed), sent);
+          if (held) deps.settleHeldDone(held, false);
+        }
+        throw error;
+      }
       // Only what the server did not put back is Done again: the batches before the one that failed
       // are back there, so they stay back here, and are no longer the last dismissal's. A read of the
       // to-do list that failed after every batch landed takes nothing back.
@@ -1445,7 +1628,7 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
     freshDoneState, doneState, noteArchived, dismissalName, drawUndoLabel, renderTodoControls,
     backlogIsArmed, disarmBacklog, armBacklog, toggleArchived, markRowDone,
     forgetDoneFlash, drawDoneFlash, drawDoneFlashes, unflashIds, unflashDone, flashDone,
-    refreshAfterInboxChange, renderDoneChange, putBackRowsOff, queueInboxWrite, inboxWriteOwner,
+    refreshAfterInboxChange, renderDoneChange, putBackRowsOff, queueInboxWrite, inboxWriteOwner, forgetWork,
     inboxPost, sendLeftOverInboxWrites, noteInboxWrite, settleInboxWrite, noteDoneSaving,
     doneSaved, dismissMessages, dealtWithWords, markReadUpstream, restoreMessages, mirrorArchived,
     doneSaving, DONE_FLASH_HOLD_MS, DONE_FLASH_FADE_MS, INBOX_WAITING_WORDS,

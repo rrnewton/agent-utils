@@ -164,6 +164,12 @@ export function createChannelFollow(deps: ChannelFollowDependencies): ChannelFol
     // new request, and the frames behind an open belong to the credential that
     // opened it however long the stream then stands.
     const capture = credential.capture();
+    // No attach at all (`#3469` fold): the capture just noticed another tab's
+    // replacement — the forget ran, and its recovery owns the next stream — or
+    // there's no token, or the server already refused the one held. Refused is
+    // the answer the loop above ends on, where a throw would read as a dropped
+    // connection and retry a token nobody should send every five seconds.
+    if (!capture) return "refused";
     const headers: Record<string, string> = { Authorization: `Bearer ${capture.token}` };
     if (liveLastEventId) {
       // The one thing that makes a reconnect neither duplicate nor drop: the server replays what

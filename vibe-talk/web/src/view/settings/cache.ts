@@ -58,6 +58,12 @@ export interface ServerCache {
   ask(act: "erase"): void;
   /** The answer to the question: its own button sends; Keep sends nothing and goes back where it asked. */
   answer(yes: boolean): Promise<void>;
+  /**
+   * The credential went (`#3469` surfaces follow-up): the erase question
+   * goes with it. The status itself stays, which is the named residual in
+   * `forgetCredential`.
+   */
+  forget(): void;
 }
 
 /** No status reported, nothing asked or sent. Made where the page keeps the server's settings. */
@@ -164,6 +170,18 @@ export function mountServerCache(deps: ServerCacheDependencies): ServerCache {
         return;
       }
       await send(act);
+    },
+    forget() {
+      // This box arms no timer, so it looked safe beside the ones that do,
+      // and its question stood until client-config next applied. A
+      // recovery that fails offline applies none, which left a destructive
+      // confirmation the reader could still answer under a token nothing
+      // had proved. Drawn again beside the record, since a question still
+      // on screen over a disarmed press doesn't say what a tap does; the
+      // status stays as the named residual it was, because what a
+      // deployment fact is isn't this question's to settle.
+      serverCacheAsking = null;
+      render();
     },
   };
 }

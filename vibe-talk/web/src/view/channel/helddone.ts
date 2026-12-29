@@ -18,7 +18,7 @@ export interface HeldDoneDependencies {
   selection(): { view: string };
   pinsView(): { only: boolean };
   stillToDo(message: Message, done: Set<string>): boolean;
-  inboxPost(route: string, body: unknown): Promise<{ messages?: unknown[] } | null | undefined>;
+  inboxPost(route: string, body: unknown, stands: () => boolean): Promise<{ messages?: unknown[] } | null | undefined>;
 }
 
 /** Marking held messages Done, settling the write, and sending it in batches. */
@@ -27,7 +27,7 @@ export interface HeldDone {
   doneSettlesHere(): boolean;
   settleHeldDone(mark: HeldDoneMark, ok: boolean): void;
   heldDonePart(mark: HeldDoneMark, ids: string[]): HeldDoneMark;
-  writeInBatches(route: string, ids: string[], landed: string[]): Promise<string[]>;
+  writeInBatches(route: string, ids: string[], landed: string[], stands: () => boolean): Promise<string[]>;
 }
 
 /** The held Done marking and settling over `deps`. */
@@ -100,11 +100,13 @@ export function createHeldDone(deps: HeldDoneDependencies): HeldDone {
    * the server says it stored.
    *
    */
-  async function writeInBatches(route: string, ids: string[], landed: string[]): Promise<string[]> {
+  async function writeInBatches(route: string, ids: string[], landed: string[], stands: () => boolean): Promise<string[]> {
     const stored = [];
     for (let start = 0; start < ids.length; start += DISMISS_BATCH) {
       const batch = ids.slice(start, start + DISMISS_BATCH);
-      const part = await deps.inboxPost(route, { messages: batch });
+      // The act's closure rides every batch, so the retry loop's top check
+      // also stands the second batch down (`#3469` fold).
+      const part = await deps.inboxPost(route, { messages: batch }, stands);
       // `#3469`: what landed is what the server says it stored, not the batch
       // it was sent. A later batch failing would otherwise leave an id the
       // server dropped — infrastructure it could class and this page couldn't

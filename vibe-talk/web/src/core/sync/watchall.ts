@@ -126,6 +126,9 @@ export function createWatchAll<A extends Abortable>(deps: WatchAllDependencies<A
    */
   async function readWatchAll(generation: number): Promise<"unsupported" | "reset" | "ended" | "refused"> {
     const capture = credential.capture();
+    // As the channel stream's: a replacement just noticed, no token, or a
+    // refused one attaches nothing, and the loop ends on refused.
+    if (!capture) return "refused";
     const headers: Record<string, string> = { Authorization: `Bearer ${capture.token}` };
     if (watchAllLastEventId) headers["Last-Event-ID"] = watchAllLastEventId;
     const resumed = Boolean(watchAllLastEventId);

@@ -374,6 +374,7 @@ test("`#624 voice-page-modularity`: pins are read only for a revision not held, 
   let list = { channel_id: "C1", revision: 3, limit: 50, pins: [] };
   const guarded = [];
   const sync = createPinSync({
+    captureCredential: () => () => true,
     pins,
     channel: () => "C1",
     forget: (channel) => pins.forget(channel),
@@ -1770,9 +1771,15 @@ test("`#624 voice-page-modularity`: the cards keep what they drew only under the
   assert.equal(drawn.redraw("s2", "w1"), true, "under the same whole, what was drawn is kept");
   assert.equal(drawn.kept().threads.get("t1"), "card");
   assert.equal(drawn.redraw("s3", "w2"), false, "under another whole it is not");
+  drawn.setCount(4, 1);
   drawn.forget();
   assert.equal(drawn.changed("s3"), true, "forgotten: the next pass draws whatever it is");
   assert.equal(drawn.redraw("s3", "w1"), false, "and keeps nothing");
+  // Retention, not only reuse (`#3469` fold): retrying the whole the cards
+  // were drawn under can't bring an element back, because the forget took
+  // what the last pass drew rather than only the signature over it.
+  assert.deepStrictEqual([drawn.kept().whole, drawn.kept().threads.size, drawn.kept().main.size],
+    ["", 0, 0], "every thread's card stayed in memory for nobody");
   assert.deepStrictEqual(drawn.count(), { cards: 0, shown: 0 });
   drawn.setCount(5, 2);
   assert.deepStrictEqual(drawn.count(), { cards: 5, shown: 2 });
@@ -3946,7 +3953,8 @@ test("`#624 voice-page-modularity`: a sent reply marks what it answers Done on t
     doneArchived: () => new Set(),
     inboxLedger: () => ({ add: (...args) => { log.push(["add", ...args.slice(0, 3)]); return "kept"; }, settle: (kept) => log.push(["settle", kept]) }),
     inboxWriteOwner: () => "owner",
-    queueInboxWrite: async (act) => { await act(); },
+    queueInboxWrite: async (_stands, act) => act(),
+    captureCredential: () => () => true,
     inboxPost: async (path, body) => { log.push(["post", path, body]); },
     toggleArchived: async () => { log.push(["toggle"]); },
     bookmarkAnchor: () => null,
@@ -4780,7 +4788,8 @@ test("`#624 voice-page-modularity`: Done's state, saving wait and refused-write 
     columnWork: () => ({ active: () => ({ done: a }), side: () => false }),
     columns: () => ({ side: { mode: "thread" } }),
     readModes: () => ({ hiding: () => false, mode: () => "show" }),
-    readLedger: () => ({ writtenIds: () => [] }),
+    readLedger: () => ({ writtenIds: () => [], forget: noop }),
+    captureCredential: () => () => true,
     lastDismissal: () => ({ current: () => null, set: noop }),
     inboxLedger: () => ({ add: () => 1, settle: noop, beat: noop, takeLeftOver: () => [] }),
   });
@@ -4839,7 +4848,8 @@ test("#1820 vibe-talk-summary-strikethrough-live: Done, put back and landed read
     columnWork: () => ({ active: () => ({ done: state }), side: () => false }),
     columns: () => ({ side: { mode: "thread" } }),
     readModes: () => ({ hiding: () => false, mode: () => "show" }),
-    readLedger: () => ({ writtenIds: () => [] }),
+    readLedger: () => ({ writtenIds: () => [], forget: noop }),
+    captureCredential: () => () => true,
     lastDismissal: () => ({ current: () => null, set: noop }),
     inboxLedger: () => ({ add: () => 1, settle: noop, beat: noop, takeLeftOver: () => [] }),
     onReadStateChanged: () => { notices += 1; },
@@ -6087,6 +6097,7 @@ test("`#624 voice-page-modularity`: the right column's thread — selected, clos
     endRepliesWalk: () => {}, forgetRepliesNote: () => {}, clearSideSearchNote: () => {},
     rememberCardPlace: () => log.push("remember-place"), activeIsSide: () => false,
     resetSideRecords: () => log.push("reset-records"), forgetCards: () => {},
+    nameSideRegion: (name) => log.push(["name-region", name]),
     sideColumnUp: () => true, threadListShown: () => false,
     loadSideDiscord: async (options) => { log.push(["load", options]); },
     channelContextKey: () => "ctx", activeColumn: () => "side-col",
@@ -6299,6 +6310,7 @@ test("`#624` channel rows: the render pass runs its acts in order, held where th
   };
   const record = (name) => () => calls.push(name);
   const rows = createChannelRows({
+    captureCredential: () => () => true,
     byId: (id) => lists[id],
     side: () => false,
     quickReplyHolds: () => false,
@@ -6352,6 +6364,7 @@ test("`#2276` channel rows: with the debug hooks the dress loop is one span, its
   const lists = { "discord-log": { children: [rowAt(1), rowAt(2), rowAt(3)] }, "pinned-log": { children: [rowAt(4)] }, "settings-channel": { value: "c1" } };
   const nothing = () => {};
   const rows = createChannelRows({
+    captureCredential: () => () => true,
     byId: (id) => lists[id], side: () => true, quickReplyHolds: () => false, filterChanging: () => false, currentFilterHold: () => null,
     holdingRows: (act) => act(), syncPinnedList: nothing, arrangeChannelRows: nothing, selectedChannelId: () => "c1",
     answeredBy: () => new Set(), noteAuthor: () => false, keepSeenAuthors: nothing, settingsChannelValue: () => "c1",
@@ -8240,4 +8253,254 @@ test("`#3469` review: the folds blank every summary they drew and both notes, an
   } finally {
     Object.assign(globalThis, was);
   }
+});
+
+test("`#3469` fold: a multi-message pin loop stops at the credential it captured", async () => {
+  const { createPinSync } = CHANNEL_VIEW;
+  const { createPins } = await moduleForTests("src/core/annotations/index.ts");
+  const pins = createPins();
+  let generation = 0;
+  const writes = [];
+  const said = [];
+  let drawn = 0;
+  let hold = null;
+  const sync = createPinSync({
+    captureCredential: () => { const at = generation; return () => generation === at; },
+    pins,
+    channel: () => "C1",
+    forget: (channel) => pins.forget(channel),
+    read: async () => ({ channel_id: "C1", revision: 3, limit: 50, pins: [] }),
+    write: async (channel, id, request, stands) => {
+      // The page's queue in miniature.
+      if (!stands()) throw Object.assign(new Error("stale"), { credentialStale: true });
+      writes.push(id);
+      if (hold) await hold;
+      return { revision: 9, pin: { message_id: id, ...request(), content_html: "", truncated: false, pinned_at_ms: 1 }, unpinned: [] };
+    },
+    drawn: () => { drawn += 1; },
+    guard: (run) => run(),
+    online: () => true,
+    status: (text) => said.push(text),
+    service: () => "Slack",
+    now: () => 1000,
+  });
+  const message = (id) => ({ id, author: "Ada", author_id: "U1", content: id, timestamp: "2026-11-02T00:00:00Z" });
+  pins.forget("C1");
+
+  // The first write is on the wire when the credential goes, and the
+  // replacement's read rebinds the same channel meanwhile. The channel check
+  // alone would have taken the answer and gone on to the next message.
+  let release;
+  hold = new Promise((resolve) => { release = resolve; });
+  const toggling = sync.toggle([message("M1"), message("M2"), message("M3")]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepStrictEqual(writes, ["M1"], "fixture: the loop wasn't waiting on its first write");
+  generation += 1;
+  pins.forget("C1");
+  const drawnBefore = drawn;
+  release();
+  await toggling;
+  assert.deepStrictEqual(writes, ["M1"],
+    "the pin loop enqueued the next message under the replacement");
+  assert.equal(pins.isPinned("C1", "M1"), false,
+    "a stale pin answer landed in the replacement's list");
+  assert.equal(drawn, drawnBefore, "a stale pin redrew the rows");
+  assert.deepStrictEqual(said, [], "a stale pin said something");
+
+  // The replacement's own tap still pins.
+  await sync.toggle([message("M4")]);
+  assert.deepStrictEqual(writes, ["M1", "M4"], "a live tap didn't pin");
+});
+
+test("`#3469` fold: forgetting the floating reply takes a Documents reply, the held selection with it", async () => {
+  await withReplyWindow(async () => {
+    const page = await replyRoutePage();
+    const sent = [];
+    // A Documents reply is the one the Documents forget can't reach: its
+    // send is a closure over the document it quoted.
+    page.quoting.openDocumentReply("the words only that token read", null, "Notes",
+      async (text) => { sent.push(text); }, "C1");
+    page.element("quick-reply-text").value = "my unsent words";
+    page.element("quick-reply-to-main").checked = true;
+    const row = page.element("held-row");
+    row.messages = [{ id: "m1" }];
+    row.replyButton = page.element("held-button");
+    const timer = setTimeout(() => {}, 60000);
+    timer.unref?.();
+    page.quoting.holdQuote({ row, button: row.replyButton, text: "held words", timer });
+    assert.equal(page.quoting.quickReplyOpen(), true, "fixture: no box stands");
+
+    // The clearing itself (`#3469` surfaces review). This used to assert a
+    // 60-second timer hadn't fired by the next line, which a forget that
+    // left it armed would have passed just as well.
+    const realClear = globalThis.clearTimeout;
+    const cleared = [];
+    globalThis.clearTimeout = (one) => { cleared.push(one); return realClear(one); };
+    try {
+      page.quoting.forget();
+    } finally {
+      globalThis.clearTimeout = realClear;
+    }
+
+    assert.equal(page.quoting.quickReplyOpen(), false);
+    assert.equal(page.quoting.held(), null, "the held selection stood");
+    assert.ok(cleared.includes(timer), "the held selection's timer wasn't cleared");
+    assert.deepStrictEqual([page.element("quick-reply").hidden,
+      page.element("quick-reply-quote").textContent,
+      page.element("quick-reply-state").textContent,
+      page.element("quick-reply-text").value,
+      page.element("quick-reply-to-main").checked],
+      [true, "", "", "", false], "the hidden DOM still held the document");
+    // Words back in the box first, as on the page: an empty box answers
+    // "nothing to send" whether the record went or not.
+    page.element("quick-reply-text").value = "words typed after the forget";
+    await page.quoting.sendQuickReply();
+    assert.deepStrictEqual(sent, [], "Send posted through the forgotten document's closure");
+    assert.deepStrictEqual(page.queued, []);
+
+    // A box closed before the credential went holds just as much, so the
+    // forget empties the DOM whether anything stood open or not.
+    page.quoting.openDocumentReply("closed words", null, "Notes", async () => {}, "C1");
+    page.element("quick-reply-text").value = "closed draft";
+    page.quoting.closeQuickReply();
+    assert.equal(page.element("quick-reply-quote").textContent, "closed words",
+      "fixture: closing already emptied it, so the forget has nothing to prove");
+    page.quoting.forget();
+    assert.deepStrictEqual([page.element("quick-reply-quote").textContent,
+      page.element("quick-reply-state").textContent, page.element("quick-reply-text").value],
+      ["", "", ""]);
+  });
+});
+
+test("`#3469` surfaces review: the forget takes whichever reply record stands, and a document reply on the wire touches no later box", async () => {
+  await withReplyWindow(async () => {
+    // A quoted reply opened over a Documents one, through the owner's own
+    // openers. The owner keeps the two exclusive itself now (the test
+    // below), and closing still takes both records down rather than
+    // trusting that, so no record survives this either way.
+    const page = await replyRoutePage();
+    const sent = [];
+    page.quoting.openDocumentReply("the document's words", null, "Notes",
+      async (text) => { sent.push(text); }, "C1");
+    const message = { id: "m1", author: "ada" };
+    page.canon().messages = [message];
+    const row = { messages: [message], parentNode: null,
+      getBoundingClientRect: () => ({ top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }) };
+    page.quoting.openSentenceReply(row, "m1", "the message's words", null);
+    assert.equal(page.quoting.quickReplyOpen(), true, "fixture: no box stands");
+    assert.equal(page.element("quick-reply-quote").textContent, "the message's words",
+      "fixture: the quoted reply didn't open over the document's");
+
+    page.quoting.forget();
+
+    assert.equal(page.quoting.quickReplyOpen(), false,
+      "one record stood behind the box the forget emptied");
+    assert.equal(page.quoting.quickReplyOpenKey(), null);
+    page.element("quick-reply-text").value = "words typed after the forget";
+    await page.quoting.sendQuickReply();
+    assert.deepStrictEqual(sent, [], "Send posted through the document's closure");
+    assert.deepStrictEqual(page.queued, [], "Send queued the quoted reply that stood beside it");
+
+    // A document reply already on the wire when the credential goes, on
+    // both endings. Its send is held here, which is the position a real
+    // one is in when the answer returns after the client's last check:
+    // the closure settles whole, and only the box's identity keeps it
+    // from closing or wording the box that came next.
+    for (const ending of ["answered", "refused"]) {
+      const flying = await replyRoutePage();
+      let settle;
+      flying.quoting.openDocumentReply("the old document", null, "Notes",
+        () => new Promise((resolve, reject) => { settle = { resolve, reject }; }), "C1");
+      flying.element("quick-reply-text").value = "my answer to the old one";
+      const sending = flying.quoting.sendQuickReply();
+      assert.ok(settle, `fixture: the ${ending} send never went out`);
+      flying.quoting.forget();
+      flying.quoting.openDocumentReply("the replacement's document", null, "Notes",
+        async () => {}, "C1");
+      flying.element("quick-reply-text").value = "words under the replacement";
+      if (ending === "answered") settle.resolve();
+      else settle.reject(new Error("the credential changed while the request was on the wire"));
+      await sending;
+      assert.equal(flying.quoting.quickReplyOpen(), true,
+        `${ending}: a send on the wire closed the replacement's box`);
+      assert.deepStrictEqual([flying.element("quick-reply-quote").textContent,
+        flying.element("quick-reply-state").textContent,
+        flying.element("quick-reply-text").value],
+        ["the replacement's document", "Notes", "words under the replacement"],
+        `${ending}: a send on the wire worded or emptied the replacement's box`);
+    }
+  });
+});
+
+test("`#3469` surfaces follow-up: Quoting's openers keep one record behind the box, each draft under its own key", async () => {
+  await withReplyWindow(async () => {
+    // Every quoted opener — the chip, a draft, React, a floated reply —
+    // comes through `openQuickReplyFor`, and the Documents React through
+    // its own, so the two directions here are the whole surface. The
+    // page's outside-tap handler used to be what kept them apart, which
+    // left the owner able to stand both records behind the one box and
+    // kept the standing words under each key when it closed.
+    const page = await replyRoutePage();
+    const sent = [];
+    const message = { id: "m1", author: "ada" };
+    page.canon().messages = [message];
+    const row = { messages: [message], parentNode: null,
+      getBoundingClientRect: () => ({ top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }) };
+    const openDocument = () => page.quoting.openDocumentReply("the document's words", null, "Notes",
+      async (text) => { sent.push(text); }, "C1");
+    const openQuoted = () => page.quoting.openSentenceReply(row, "m1", "the message's words", null);
+
+    openDocument();
+    page.element("quick-reply-text").value = "words for the document";
+    assert.equal(page.element("quick-reply-dock").hidden, true,
+      "fixture: a Documents reply offers the dock");
+    openQuoted();
+    assert.equal(page.quoting.quickReplyOpenKey(),
+      page.quoting.quickReplyKey("C1", "m1", "the message's words"));
+    assert.deepStrictEqual([page.element("quick-reply-quote").textContent,
+      page.element("quick-reply-text").value,
+      page.element("quick-reply-dock").hidden],
+      ["the message's words", "", false],
+      "the quoted reply inherited the document's words, or its missing dock");
+    page.element("quick-reply-text").value = "words for the message";
+
+    // Back to the document: its own draft, not the message's, which is
+    // what standing both records behind one box used to blur on close.
+    openDocument();
+    assert.equal(page.quoting.quickReplyOpenKey(),
+      page.quoting.quickReplyKey("document", "the document's words", "the document's words"));
+    assert.deepStrictEqual([page.element("quick-reply-text").value,
+      page.element("quick-reply-dock").hidden], ["words for the document", true],
+      "the document's draft wasn't kept under its own key");
+    openQuoted();
+    assert.equal(page.element("quick-reply-text").value, "words for the message",
+      "the quoted draft wasn't kept under its own key");
+
+    // Send acts on the record the reader sees, and only that one.
+    await page.quoting.sendQuickReply();
+    assert.deepStrictEqual(sent, [], "Send posted through the document's closure");
+    assert.equal(page.queued.length, 1, "the quoted reply didn't send");
+    assert.equal(page.quoting.quickReplyOpen(), false,
+      "a record stood behind the box Send closed");
+
+    // The other direction, on a fresh owner: a Documents React over a
+    // quoted reply, sent through the document alone.
+    const other = await replyRoutePage();
+    const posted = [];
+    other.canon().messages = [message];
+    other.quoting.openSentenceReply(row, "m1", "the message's words", null);
+    other.element("quick-reply-text").value = "words for the message";
+    other.quoting.openDocumentReply("the document's words", null, "Notes",
+      async (text) => { posted.push(text); }, "C1");
+    assert.equal(other.element("quick-reply-text").value, "",
+      "the Documents reply inherited the message's words");
+    other.element("quick-reply-text").value = "words for the document";
+    await other.quoting.sendQuickReply();
+    assert.equal(posted.length, 1, "the Documents reply didn't send");
+    assert.deepStrictEqual(other.queued, [], "Send queued the quoted reply that stood beside it");
+    assert.equal(other.quoting.quickReplyOpen(), false);
+    // The quoted draft is still where its key keeps it.
+    other.quoting.openSentenceReply(row, "m1", "the message's words", null);
+    assert.equal(other.element("quick-reply-text").value, "words for the message");
+  });
 });

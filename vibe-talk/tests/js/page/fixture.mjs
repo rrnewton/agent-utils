@@ -2611,6 +2611,8 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     addChannelLost: null,
     /** `#2797`. Make the next channel-list read (`GET /api/v1/channels`) fail with this HTTP status. */
     channelListFailure: null,
+    /** `#3469`. While set, a promise every channel-list read waits for before it answers. */
+    channelListHold: null,
     /** Whether the provider can move its own read cursor. Default false, like production. */
     upstreamReadMarkSupported: false,
     /**
@@ -2724,6 +2726,8 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     timelineCalls: [],
     /** Every request the page made, as `METHOD path`, so a test can count what did NOT happen. */
     requests: [],
+    /** The same requests with the credential each carried (`#3469` fold), as `{request, authorization}`. */
+    requestAuth: [],
     /** `#605 server-side-search`. Every search of the server's copy the page sent, and the answer to each. */
     serverSearchCalls: [],
     serverSearch: async () => json(200, { hits: [], scopes: [], upstream: "none", untrusted_content_notice: "third-party text" }),
@@ -2957,8 +2961,15 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
      */
     readAloud: { backend: "provider", label: "Voice provider", playback: "audio", local_only: false,
       pacing: { min: 50, max: 200, step: 1, own_max: 200 } },
-    /** `#552 wit-tts-provider`: the catalogue `/read-aloud/voices` lists, by name; empty unless a test names voices. */
+    /**
+     * `#552 wit-tts-provider`. The catalogue `GET /api/v1/read-aloud/voices`
+     * answers, as `VoiceInfo` rows, and a promise it waits for first while
+     * one stands (`#3469` fold). Empty by default, as a provider with no
+     * catalogue answers; nothing asked for it at all before a Wit backend
+     * needed staging, which is why the route is only this.
+     */
     witVoices: [],
+    witVoicesHold: null,
     /** The conversational provider description comes from the backend trait. */
     voiceProviderName: "Example voice provider",
     /**
@@ -3315,6 +3326,12 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     summaryMs: 850,
     /** Set to a status to make every read-aloud fail that way. */
     speakStatus: 0,
+    /**
+     * `#3469` fold. The whole answer a read-aloud gets, where a test needs a
+     * body this server wouldn't send — a gateway's refusal, or audio whose
+     * body drops part way. Null, `speakStatus` and the audio below answer.
+     */
+    speakAnswer: null,
     /** Every player the page built, so a test can end one and see what follows. */
     players: [],
     revokedUrls: [],
@@ -4087,6 +4104,8 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       if (signal && signal.aborted) return Promise.reject(aborted());
       const answered = (async () => {
       page.requests.push(`${(options && options.method) || "GET"} ${path}`);
+      page.requestAuth.push({ request: page.requests.at(-1),
+        authorization: (options && options.headers && options.headers.Authorization) || null });
       // `#2730`: the whole connection dropped — every request fails as a fetch does.
       if (page.networkDown) throw new TypeError("Failed to fetch");
       if (/^\/api\/v1\/channels\/[^/]+\/(timeline|page|todo)(\?|$)/.test(String(path)) &&
@@ -4216,8 +4235,14 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         return json(204, null);
       }
       if (String(path) === "/api/v1/read-aloud/voices") {
-        return json(200, { voices: page.witVoices.map((name) => ({ name })),
-          default: { name: page.witVoices[0] || "", standing: page.witVoices.length ? "listed" : "unset" } });
+        // One catalogue route for both callers: a test may name voices or
+        // give whole `VoiceInfo` rows, and the hold parks a preparation
+        // on the catalogue the way `#3469`'s fold needs.
+        if (page.witVoicesHold) await page.witVoicesHold;
+        const voices = page.witVoices.map((voice) =>
+          typeof voice === "string" ? { name: voice } : voice);
+        return json(200, { backend: page.readAloud.backend, voices,
+          default: { name: voices[0]?.name || "", standing: voices.length ? "listed" : "unset" } });
       }
       if (String(path).startsWith("/api/v1/client-config")) {
         return page.clientConfig(path, options);
@@ -4355,6 +4380,7 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       }
       if (String(path) === "/api/v1/channels" && (!options || !options.method || options.method === "GET")) {
         page.channelListReads += 1;
+        if (page.channelListHold) await page.channelListHold;
         if (page.channelListFailure) {
           const status = page.channelListFailure;
           page.channelListFailure = null;
@@ -4562,6 +4588,7 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       if (wantsSpeech) {
         page.speakCalls.push(wantsSpeech[1]);
         page.speakPaths.push(String(path));
+        if (page.speakAnswer) return page.speakAnswer(String(path));
         if (page.speakStatus) {
           return json(page.speakStatus, {
             error: "elevenlabs_not_configured",
@@ -6402,6 +6429,11 @@ const TUNING_BANDS = {
   // long enough that a pause to think is one write, short enough that picking
   // up another device a moment later finds the words there.
   DRAFT_AUTOSYNC_IDLE_MS: [500, 30000, "typing idle before a composer draft syncs to the owner's server"],
+  // `#3469` core review. A recovery whose server didn't answer asks again:
+  // short enough that an emptied pane isn't what the reader studies for a
+  // poll's whole cadence, long enough that every open page doesn't keep a
+  // server that's down busy.
+  CREDENTIAL_RECOVERY_RETRY_MS: [3000, 45000, "the wait before sign-in asks again after a transient recovery failure"],
   // `#1816 vibe-talk-search-history-up-arrow`. Search terms kept for Up and Down to recall:
   // enough for a sitting's back-and-forth, few enough that the device holds nothing much.
   SEARCH_HISTORY_LIMIT: [10, 500, "search terms kept for Up and Down in the search box"],
@@ -9847,6 +9879,38 @@ async function openBrowser(page) {
 const MESSAGE_CACHE_KEY = "vibe-talk.voice.message-cache";
 const TOKEN_STORAGE_KEY = "vibe-talk.token";
 const savedCache = (page) => JSON.parse(page.storage.get(MESSAGE_CACHE_KEY) || "null");
+
+/** Another tab changed storage, as the browser reports it here: the key is nobody's business. */
+async function storageChanged(page) {
+  const listeners = page.windowListenersFor("storage");
+  assert.ok(listeners.length > 0, "fixture: the page registered no storage listener");
+  for (const fn of listeners) await fn({ key: null });
+  await page.settle();
+}
+
+/** The recovery a forget scheduled, and what its sign-in starts (`#3469` fold). */
+async function recoverCredential(page) {
+  page.expireTimers(0);
+  await page.settle();
+  await page.settle();
+  await page.settle();
+}
+
+/** Every request from `from` that carried `token`, as `METHOD path`. */
+const requestsUnder = (page, token, from = 0) => page.requestAuth.slice(from)
+  .filter((one) => one.authorization === `Bearer ${token}`).map((one) => one.request);
+
+/**
+ * The whole wire from `from`, each request with the credential it
+ * carried (`#3469` fold review). A negative built on `requestsUnder`
+ * alone can't see the two ways it most needs to fail — the old token
+ * going out again, and an empty bearer — because both are exactly
+ * what that filter drops, and a speech ticket carries no bearer at
+ * all. Where a test claims nothing of a kind reached the server, it
+ * reads this and says so about every request, not one token's share.
+ */
+const wireFrom = (page, from = 0) => page.requestAuth.slice(from)
+  .map((one) => `${one.request} [${one.authorization ?? "no bearer"}]`);
 const savedScopes = (page) => (savedCache(page) || { scopes: {} }).scopes;
 /** The device keeps ONE entry per channel: its store in timeline mode, its page in legacy mode. */
 const scopeKey = (channel) => String(channel);
@@ -10309,7 +10373,13 @@ async function forwardPage(options = {}, arrange = null, script = SCRIPT) {
 const TIMELINE_RECONCILE_MS = sourceConstant("TIMELINE_RECONCILE_MS");
 
 const pollOnce = async (page) => {
-  page.expireTimers(DISCORD_POLL_MS);
+  // A poll has to have been armed (`#3469` fold review). `expireTimers`
+  // fires an exact delay and answers how many it found, and this used
+  // to drop that answer — so the sharpest tests, the ones whose claim
+  // is that sign-in or a recovery re-armed the poll, passed just as
+  // well with nothing armed and nothing read.
+  assert.ok(page.expireTimers(DISCORD_POLL_MS) >= 1,
+    "fixture: no channel poll was armed, so polling once would have proved nothing");
   await page.settle();
   await page.settle();
 };
@@ -12204,7 +12274,7 @@ export { ACKNOWLEDGED, ALIAS_NOTICE, ALICE, BASE_CSS, BIG, BIG_ROOT, BOTTOM_SLAC
   replyAndSend, replyArrowOf, replyBoxAt, replyButton, replyColumnsPage, replyDismissals, replyHint,
   replyInStream, replyQuietly, resumeFrame, retryWait, retryingFirst, row, rowHoldingId, rowMore,
   rowMoreButton, rowMoreMenu, rowOf, rowOnScreen, rowShowing, rowState, rowStates, rowWithId,
-  ruledRows, runId, runThread, said, savedCache, savedDismissed, savedOutgoing, savedScopes,
+  ruledRows, runId, runThread, said, savedCache, storageChanged, recoverCredential, requestsUnder, wireFrom, savedDismissed, savedOutgoing, savedScopes,
   savedUiState, scaleOf, scatteredPage, scatteredThread, scopeKey, scopedData, scopedPage,
   scriptFolds, scrollToGap, seamChip, seamDetail, seamLabel, seamRecapDetail, search, searchDay,
   searchHistory, searchLanguage, searchMoment, secondOfSpeech, selectedId, sendBehind, sendChannel,

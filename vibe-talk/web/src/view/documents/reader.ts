@@ -117,6 +117,13 @@ export interface DocumentsReaderDependencies {
    */
   /** How often a behind fetch's flag is polled where no event lands (`#2852`); a test's shorter one. */
   fetchPollMs?: number;
+  /**
+   * Wait `ms` between polls. The page leaves this out and gets its own timer;
+   * a test hands one in and settles each wait itself, since a negative —
+   * the poll asked nothing after a forget — can't be proved by sleeping
+   * real milliseconds on a hot machine (`#3469` fold).
+   */
+  wait?(ms: number): Promise<void>;
   star?: {
     isStarred(key: string): boolean;
     toggle(key: string): unknown;
@@ -2704,15 +2711,14 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
    */
   async function pollFetch(path: string, done: { over: boolean }, firstDelay: boolean): Promise<FetchOutcome> {
     const interval = deps.fetchPollMs ?? 1_000;
+    const wait = deps.wait ?? ((ms: number) => new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      (timer as unknown as { unref?: () => void }).unref?.();
+    }));
     const until = Date.now() + 340_000;
     let delay = firstDelay;
     while (true) {
-      if (delay) {
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, interval);
-          (timer as unknown as { unref?: () => void }).unref?.();
-        });
-      }
+      if (delay) await wait(interval);
       delay = true;
       if (done.over) return { stored: false, detail: null };
       let answer: DocumentAnswer;

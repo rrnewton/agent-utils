@@ -683,22 +683,27 @@ test("`#3359 vibe-talk-mode-popup`: a Settings label jumps to the filtered chann
       "Transcripts over the list: the cards in sight aren't filtered to the label");
   }
 
-  // Over sign-in there's no channel to jump to, whatever labels list an
-  // earlier visit left drawn: the press stays in Settings and opens no
-  // bar inside a main screen nobody signed in to.
+  // Over sign-in there's no channel to jump to, and since `#3469`
+  // there's no label to jump with either: the client sends nothing
+  // without a token, where this used to read the labels with an empty
+  // bearer and then refuse the press. The guard behind the press
+  // still stands for a list a forget somehow left drawn; what a
+  // reader can reach is what's staged here.
   {
     const page = newPage();
     const messages = backlog(2);
     messages[0].labels = ["kvm"];
     page.messages = messages;
     await page.settle();
+    const from = page.requests.length;
     await press(page, page.el("screen-signin"), ",", { ctrlKey: true });
     await page.settle();
     await page.settle();
     assert.equal(page.screen(), "settings", "fixture: Settings didn't open over sign-in");
-    assert.ok(labelButton(page), "fixture: no label stands in Settings over sign-in");
-    await labelButton(page).click();
-    await page.settle();
+    assert.equal(labelButton(page), undefined,
+      "Settings over sign-in offered labels nobody had a token to read");
+    assert.deepStrictEqual(page.requests.slice(from).filter((one) => one.includes("/labels")), [],
+      "the labels were read without a token");
     assert.equal(page.screen(), "settings", "a label over sign-in showed the main screen");
     assert.equal(page.el("search-field").hidden, true, "a label over sign-in opened the channel's bar");
     assert.equal(page.el("screen-main").getAttribute("data-searching"), null,

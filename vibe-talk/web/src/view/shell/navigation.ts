@@ -367,7 +367,7 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
   channels(): readonly { id: unknown }[];
   chooseChannel(id: string): void;
   toggleModePopup(): void;
-  loadDiscord(options: NavReadOptions): Promise<void>;
+  loadDiscord(options: NavReadOptions): Promise<boolean>;
   readSideColumn(reason: string, since: number): Promise<void>;
   scheduleDiscordPoll(): void;
   putDockedReplyAway(): void;
@@ -2283,15 +2283,26 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
   /** Read the channel just entered, and keep reading it while it stays on screen. */
   function readEnteredChannel(keepPosition: boolean): Promise<void> {
     return deps.guardQuietly(async () => {
+      let refused = false;
       try {
         // A return finds the channel's store as it was left, so it asks only for what changed.
         const since = deps.readsStarted();
-        await deps.loadDiscord(keepPosition ? { keepPosition: true, reason: "visible" } : { reason: "enter" });
+        const read = await deps.loadDiscord(keepPosition ? { keepPosition: true, reason: "visible" } : { reason: "enter" });
+        // The screen wasn't the token's: the forget's recovery owns the next
+        // read, side column and poll included (`#3469` fold).
+        if (!read) { refused = true; return; }
         // ...and the right column's thread, or its list of threads. `#229 desktop-two-column`.
         await deps.readSideColumn(keepPosition ? "visible" : "enter", since);
+      } catch (error) {
+        // As the poll's own refusal (`#3469` fold): a credential the read just
+        // lost stopped the poll in its forget, and arming it here would undo
+        // that stop behind the clear. A scoped failure still polls.
+        const failure = error as { refusal?: unknown; credentialStale?: unknown } | null;
+        if (failure && (failure.refusal === "invalid" || failure.credentialStale)) refused = true;
+        throw error;
       } finally {
-        // Armed after a failure too: offline is exactly when the reader needs the page to try again.
-        if (deps.screens().view() === "discord") {
+        // Armed after an ordinary failure too: offline is exactly when the reader needs the page to try again.
+        if (deps.screens().view() === "discord" && !refused) {
           deps.scheduleDiscordPoll();
         }
       }
@@ -2379,7 +2390,8 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     // A stream follows ONE channel, and a cursor from the old one means nothing in the new one —
     // the same reason the walk-back cursor is dropped two lines above.
     deps.startChannelStream(deps.selectedChannelId());
-    return deps.loadDiscord(saved && deps.screens().view() === "discord" ? { keepPosition: true, reason: "enter" } : { reason: "enter" });
+    // Nothing reads behind this one, so its answer isn't this caller's.
+    return deps.loadDiscord(saved && deps.screens().view() === "discord" ? { keepPosition: true, reason: "enter" } : { reason: "enter" }).then(() => {});
   }
 
   function showView(name: string): void {

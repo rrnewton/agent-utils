@@ -4,6 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
 
 import { moduleForTests } from "../../../web/build.mjs";
 
@@ -319,8 +320,76 @@ test("`#3469` review: the code separates a gone token from a scoped refusal", ()
   }
 });
 
+test("`#3469` fold: every refusal code the page's HTTP server answers is one the page classifies", () => {
+  const { classifyRefusal, refusalCodeOf } = SERVER_API;
+  // The hand-copied list above can't notice a code added on the server, and a
+  // scoped code the page doesn't know reads as no refusal at all: a stream
+  // retries it forever and settings sync keeps asking. So discover them from
+  // the page's HTTP server itself — every module under src/http, not the one
+  // file the first scan read (`#3469` surfaces review), since the bearer
+  // layer and the voice socket answer refusals of their own and a 403 in a
+  // module added beside them wouldn't have been seen at all. They reuse
+  // `AuthError` today, whose codes the api sites name. MCP isn't here: the
+  // page never speaks it, and its bland 401 carries no code of this
+  // contract's. A site either spells its code beside the status, or maps
+  // `OpError` variants to one, whose codes live with the error; anything
+  // else fails loud rather than going undiscovered, a numeric status
+  // included. A `_tests.rs` module isn't a site at all: mod.rs declares it
+  // `#[cfg(test)]`, so the status it names is one it asserts the server
+  // answered, not one it answers — `#3510`'s render-stamp tests assert the
+  // bearer layer's 401 that way, and that refusal's code stands at its own
+  // site in api.rs.
+  const http = new URL("../../../src/http/", import.meta.url);
+  const modules = readdirSync(http, { recursive: true })
+    .filter((name) => String(name).endsWith(".rs") && !String(name).endsWith("_tests.rs"))
+    .map((name) => [`src/http/${name}`,
+      readFileSync(new URL(String(name), http), "utf8")]);
+  assert.ok(modules.some(([name]) => name === "src/http/api.rs")
+    && modules.some(([name]) => name === "src/http/bearer_layer.rs"),
+    `the scan isn't looking at the page's HTTP server: ${modules.map(([name]) => name)}`);
+  const ops = readFileSync(new URL("../../../src/ops.rs", import.meta.url), "utf8");
+  const sites = modules.flatMap(([name, source]) =>
+    [...source.matchAll(/StatusCode::(UNAUTHORIZED|FORBIDDEN)/g)]
+      .map((site) => ({ name, source, site })));
+  assert.ok(sites.length > 0,
+    "the scan found no 401 or 403 under src/http; it is looking in the wrong place");
+  for (const [name, source] of modules) {
+    assert.doesNotMatch(source, /StatusCode::(?:from_u16|from)\s*\(\s*(?:401|403)\b/,
+      `a numeric refusal status in ${name} is a shape this scan can't read`);
+  }
+  const discovered = [];
+  for (const { name, source, site } of sites) {
+    const status = site[1] === "UNAUTHORIZED" ? 401 : 403;
+    const after = source.slice(site.index + site[0].length);
+    const literal = /^\s*,\s*"([a-z_]+)"/.exec(after);
+    const line = source.slice(source.lastIndexOf("\n", site.index) + 1,
+      source.indexOf("\n", site.index));
+    const codes = literal ? [literal[1]] : [...line.matchAll(/OpError::(\w+)/g)].map((variant) => {
+      const code = new RegExp(`Self::${variant[1]} => "([a-z_]+)"`).exec(ops);
+      assert.ok(code, `OpError::${variant[1]} answers ${status} and ops.rs names no code for it`);
+      return code[1];
+    });
+    assert.ok(codes.length > 0,
+      `a ${status} in ${name} names its code in a shape this scan can't read: ${line.trim()}`);
+    for (const code of codes) discovered.push([status, code]);
+  }
+  assert.ok(discovered.length >= sites.length, "the scan discovered fewer codes than sites");
+  for (const [status, code] of discovered) {
+    assert.equal(classifyRefusal(status, code), status === 401 ? "invalid" : "scoped",
+      `${status} ${code} is a code this server answers and the page doesn't classify`);
+  }
+  // The whole contract body, as the REST client requires it. A gateway
+  // spelling only the code names nothing; one spelling the whole body is the
+  // residual `refusalCodeOf` names, and this is where it shows.
+  assert.equal(refusalCodeOf(JSON.stringify({ error: "unauthenticated" })), null,
+    "a gateway's JSON spelling only the code wiped the page through a stream");
+  assert.equal(refusalCodeOf(JSON.stringify({ error: "unauthenticated", detail: "gone" })),
+    "unauthenticated");
+  assert.equal(refusalCodeOf("not json"), null);
+});
+
 /** A client whose answers land when the test says, over a credential the test holds. */
-function credentialClient() {
+function credentialClient(state = null) {
   const { createApi, createCredentialSession } = SERVER_API;
   const wire = [];
   const events = [];
@@ -338,7 +407,8 @@ function credentialClient() {
     cancellation: { create: () => null },
   }, { token: () => held, credential, credentialInvalid: () => { forgets += 1; },
     asking: () => {},
-    noteReachable: () => events.push("reachable"), noteUnreachable: () => events.push("unreachable") });
+    noteReachable: () => events.push("reachable"), noteUnreachable: () => events.push("unreachable"),
+    ...(state === null ? {} : { systemReads: () => ({ ...state }) }) });
   return { api, wire, events, credential, forgets: () => forgets,
     replace: (token) => { held = token; } };
 }
@@ -354,8 +424,13 @@ test("`#3469` review: a late answer of a gone credential reaches nobody, and an 
   const rows = client.api.request("/api/v1/channels/c/timeline");
   const write = client.api.request("/api/v1/settings", { method: "PUT", body: {} });
   const refused = client.api.request("/api/v1/client-config");
+  // Sent before the refusal, deliberately (`#3469` fold). This used to go out
+  // afterwards, which is exactly what a standing-down client won't do now;
+  // what's under test here is an old request still travelling when the reader
+  // saves its replacement.
+  const late = client.api.request("/api/v1/channels/c/timeline");
   assert.deepEqual(client.wire.map((one) => one.init.headers.Authorization),
-    ["Bearer old-token", "Bearer old-token", "Bearer old-token"]);
+    ["Bearer old-token", "Bearer old-token", "Bearer old-token", "Bearer old-token"]);
   client.wire[2].resolve(invalid());
   await assert.rejects(refused, (error) => error.refusal === "invalid");
   assert.equal(client.forgets(), 1);
@@ -369,10 +444,9 @@ test("`#3469` review: a late answer of a gone credential reaches nobody, and an 
 
   // The reader saves a replacement while an old request still travels. Its 401
   // describes the token nobody holds, so it clears nothing the new one read.
-  const late = client.api.request("/api/v1/channels/c/timeline");
   client.credential.invalidate();
   client.replace("new-token");
-  client.credential.revive();
+  client.credential.adopt("new-token");
   const fresh = client.api.request("/api/v1/channels/c/timeline");
   assert.equal(client.wire[4].init.headers.Authorization, "Bearer new-token");
   client.wire[4].resolve(answer(200, { messages: ["new row"] }));
@@ -401,8 +475,139 @@ test("`#3469` review: a scoped refusal keeps the generation, and a gateway's 401
   }
   const gateway = client.api.request("/api/v1/channels/c/timeline");
   client.wire.at(-1).resolve(answer(401, { message: "proxy authentication" }));
-  await assert.rejects(gateway, (error) => error.refused === true && error.refusal === undefined);
+  // Not refused, coded only (`#3469` fold): status alone bounced the reader
+  // to the sign-in form for a proxy and stopped the poll behind it.
+  await assert.rejects(gateway, (error) => error.refused === false && error.refusal === undefined);
   assert.equal(client.forgets(), 0);
+});
+
+test("`#3469` fold: the session remembers what it last saw, and a local change is adopted rather than noticed", () => {
+  const { createCredentialSession } = SERVER_API;
+  let held = "old-token";
+  const forgets = [];
+  const session = createCredentialSession(() => held, (why) => forgets.push(why));
+  assert.equal(session.capture().token, "old-token");
+  // Another tab, with nothing in flight. The noticing capture stands down and
+  // the forget runs once; the next capture is the replacement's own.
+  held = "new-token";
+  assert.equal(session.capture(), null, "the noticing request went out");
+  assert.deepEqual(forgets, ["replaced"]);
+  assert.equal(session.capture().token, "new-token");
+  // The storage listener's way in, and only once per change.
+  held = "third-token";
+  assert.equal(session.recheck(), true);
+  assert.equal(session.recheck(), false, "one replacement was forgotten twice");
+  assert.deepEqual(forgets, ["replaced", "replaced"]);
+  // The screen-identity check reaches the forget with the replacement already
+  // held, so `invalidate` adopts it and no second clear follows.
+  held = "fourth-token";
+  session.invalidate();
+  assert.equal(session.capture().token, "fourth-token");
+  assert.equal(forgets.length, 2, "an invalidated replacement was noticed again");
+  // A refusal stands through its own forget, and a Save of the same token is
+  // what lifts it.
+  const capture = session.capture();
+  assert.equal(session.refuse(capture, 401, "unauthenticated"), "invalid");
+  session.invalidate();
+  assert.deepEqual([session.refused(), session.capture()], [true, null],
+    "a refused token revived itself inside its own clear");
+  session.adopt("fourth-token");
+  assert.equal(session.capture().token, "fourth-token");
+  // Another tab writes in the window behind a same-token Save, where no
+  // forget had run (`#3469` core review). Adopting whatever stood took its
+  // token on with the old rows standing; naming the Save's value lets the
+  // session notice the replacement and clear for it instead.
+  held = "fifth-token";
+  session.adopt("fourth-token");
+  assert.deepEqual(forgets, ["replaced", "replaced", "invalid", "replaced"],
+    "an unnoticed replacement was adopted behind Save");
+  assert.equal(session.capture().token, "fifth-token");
+  // And behind a sign-out: a token stored meanwhile is recovered rather
+  // than adopted as no token at all.
+  held = "sixth-token";
+  session.adopt("");
+  assert.equal(forgets.at(-1), "replaced");
+  assert.equal(session.capture().token, "sixth-token");
+  // Another tab signing out, and storage the browser refuses altogether.
+  held = "";
+  assert.equal(session.recheck(), true);
+  assert.equal(session.capture(), null, "an empty token went out");
+  const refusedStorage = createCredentialSession(() => { throw new Error("SecurityError"); }, () => {});
+  assert.equal(refusedStorage.capture(), null, "a capture threw where storage is refused");
+});
+
+test("`#3469` fold: a refused token and a noticing request send nothing, and neither spends a clear", async () => {
+  const client = credentialClient();
+  const refused = client.api.request("/api/v1/client-config");
+  client.wire[0].resolve(invalid());
+  await assert.rejects(refused, (error) => error.refusal === "invalid");
+  assert.equal(client.forgets(), 1);
+  // Every stray timer used to meet the same 401 here and run the whole forget
+  // again, because its fresh capture's generation was current. The error is
+  // stale and a named refusal both, so a watch that stops on one stops.
+  await assert.rejects(client.api.request("/api/v1/channels/c/timeline"),
+    (error) => error.credentialStale === true && error.refusal === "invalid" && error.refused === true);
+  await assert.rejects(client.api.request("/api/v1/client-settings", { method: "PUT", body: {} }),
+    (error) => error.credentialStale === true);
+  assert.deepEqual([client.wire.length, client.forgets()], [1, 1],
+    "a refused token reached the wire, or spent another clear");
+
+  // The settings write that notices another tab's replacement. Its body was
+  // built from an archive agreed under the old token, so it must not travel
+  // under the new one; the forget's recovery makes the next request.
+  const swapped = credentialClient();
+  swapped.replace("new-token");
+  await assert.rejects(
+    swapped.api.request("/api/v1/client-settings", { method: "PUT", body: { set: [] } }),
+    (error) => error.credentialStale === true && error.refusal === undefined);
+  assert.deepEqual([swapped.wire.length, swapped.forgets()], [0, 1],
+    "the noticing write went out under the replacement");
+  const recovery = swapped.api.request("/api/v1/client-config");
+  assert.equal(swapped.wire[0].init.headers.Authorization, "Bearer new-token");
+  swapped.wire[0].resolve(answer(200, { ok: true }));
+  assert.deepEqual(await recovery, { ok: true });
+});
+
+test("`#3469` fold: a body that drops after the credential moved answers stale, and the toggle doesn't ask again", async () => {
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  // The toggle moved too, which is the part that used to bite: a raw error
+  // read as an ordinary failure from the other state, so the same read went
+  // again under a token the page had just replaced.
+  const state = { shown: true, epoch: 0 };
+  const client = credentialClient(state);
+  const read = client.api.request("/api/v1/channels/c/timeline?view=flat");
+  client.wire[0].resolve({ ok: true, status: 200, text: async () => {
+    client.replace("new-token");
+    Object.assign(state, { shown: false, epoch: 1 });
+    throw new TypeError("Failed to fetch");
+  } });
+  await assert.rejects(read, (error) => error.credentialStale === true && error.network !== true);
+  assert.deepEqual([client.wire.length, client.forgets()], [1, 1],
+    "the toggle re-issued a read whose body dropped across a credential change");
+
+  // An ordinary mid-body drop is still an ordinary failure: the toggle asks
+  // again, and an abort during the body leaves as an abort, as one during the
+  // fetch does.
+  const ordinaryState = { shown: true, epoch: 0 };
+  const ordinary = credentialClient(ordinaryState);
+  const again = ordinary.api.request("/api/v1/channels/c/timeline?view=flat");
+  ordinary.wire[0].resolve({ ok: true, status: 200, text: async () => {
+    Object.assign(ordinaryState, { shown: false, epoch: 1 });
+    throw new TypeError("Failed to fetch");
+  } });
+  await settle();
+  assert.equal(ordinary.wire.length, 2, "an ordinary dropped body wasn't asked again");
+  ordinary.wire[1].resolve(answer(200, { n: "fresh" }));
+  assert.deepEqual(await again, { n: "fresh" });
+  const signal = { aborted: false };
+  const stopped = ordinary.api.request("/api/v1/pins", { signal });
+  ordinary.wire[2].resolve({ ok: true, status: 200, text: async () => {
+    signal.aborted = true;
+    throw new TypeError("Failed to fetch");
+  } });
+  await assert.rejects(stopped,
+    (error) => error.name === "AbortError" && error.network !== true && error.credentialStale !== true,
+    "a body this page aborted came back as a network failure");
 });
 
 /**

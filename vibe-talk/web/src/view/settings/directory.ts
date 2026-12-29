@@ -491,11 +491,26 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
   async function settleFromServer(entry: DirectoryEntry, failure: AddFailure): Promise<void> {
     const resets = channelDirectory.resets;
     let listRead = true;
+    let list: unknown = null;
     try {
-      deps.adoptChannelList(await deps.request("/api/v1/channels"));
+      list = await deps.request("/api/v1/channels");
     } catch (_error) {
       listRead = false;
     }
+    // `#3469` surfaces review: whose work this is, asked between the two
+    // requests and before anything is adopted. The catch used to swallow
+    // whatever the list read threw and read the directory anyway, so a
+    // token another tab swapped while the first read travelled got a fresh
+    // directory read under the unproven replacement — entries drawn and
+    // all, since the check after the load only stopped what came next. A
+    // refused token was quieter: the client stood the load down, and its
+    // failure path left an owed request and a failure sentence over the
+    // clear. A reset landing in the microtask after the client's last
+    // check is the same crossing on the success path, which is why the
+    // list isn't adopted inside the try either.
+    if (resets !== channelDirectory.resets) return;
+    if (listRead) deps.adoptChannelList(list);
+    if (resets !== channelDirectory.resets) return;
     await load(false);
     if (resets !== channelDirectory.resets) return;
     const fresh = channelDirectory.entries.find((one) => one.source === entry.source);
@@ -580,13 +595,21 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
       return;
     }
     channelDirectory.adding.delete(entry.source);
+    // `#3469` surfaces review: the same order the settle path takes. This
+    // used to clear the hide and adopt the list before asking whose list
+    // it still was, so a forget landing in the microtask after the
+    // client's last check got the old credential's channel list adopted
+    // over it. The price is the service switch, which resets Browse too:
+    // an add answered after one no longer adopts its list or clears a
+    // stale hide here, so the next client-config carries the list and a
+    // hide that landed after a removal can still keep the channel under
+    // Hidden until the reader puts it back.
+    if (resets !== channelDirectory.resets) return render();
     // `#3418`: a browsed add does what Put back does, as Help says, so it clears a hide that
     // landed after another device removed the channel. Before the list is adopted, and
     // whoever is looking by now, because the channel is back on the server's list either way.
     if (payload.channel && payload.channel.id) deps.pickerHidden.set(String(payload.channel.id), false);
-    // The server's list is the truth whoever is looking; the rest is this list's, if it still is.
     deps.adoptChannelList(payload);
-    if (resets !== channelDirectory.resets) return render();
     channelDirectory.addedHere.add(entry.source);
     entry.tracked = true;
     entry.channel_id = payload.channel && payload.channel.id ? String(payload.channel.id) : null;

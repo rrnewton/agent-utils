@@ -40,8 +40,10 @@ export interface SentReadDependencies {
   doneArchived(): Set<string>;
   inboxLedger(): { add(kind: string, channel: string, ids: string[], owner: unknown): unknown; settle(kept: unknown): void };
   inboxWriteOwner(): unknown;
-  queueInboxWrite(act: () => Promise<unknown>): Promise<unknown>;
-  inboxPost(path: string, body: unknown): Promise<unknown>;
+  queueInboxWrite(stands: () => boolean, act: () => Promise<unknown>): Promise<unknown>;
+  inboxPost(path: string, body: unknown, stands: () => boolean): Promise<unknown>;
+  /** Capture the credential an act belongs to (`#3469` fold); required. */
+  captureCredential(): () => boolean;
   toggleArchived(ids: readonly string[], row: HTMLElement | null, options?: { answered?: boolean }): Promise<void>;
   bookmarkAnchor(channel: string): unknown;
   setStatus(text: string): void;
@@ -64,12 +66,12 @@ export interface SentRead {
   doneWhereNotDrawn(id: string): boolean;
   answeredDone(id: string, found?: { column: unknown; row: HTMLElement } | null): boolean;
   doneHeldHere(ids: readonly string[]): boolean;
-  markAnsweredDone(channel: string, id: string): Promise<boolean>;
+  markAnsweredDone(channel: string, id: string, stands?: () => boolean): Promise<boolean>;
   channelMarksUpstream(channel: string): boolean;
   rootThisStarts(channel: string, thread: string | null): string | null;
   channelIsOneThread(channel: string): boolean;
   serviceMarkNotAsked(outcome: unknown): string | null;
-  markReadInService(channel: string, id: string, threadId: string | null): Promise<ServiceMark>;
+  markReadInService(channel: string, id: string, threadId: string | null, stands?: () => boolean): Promise<ServiceMark>;
   markSentRead(entry: { channel: string; marksRead: unknown; marksReadThread?: string | null }): Promise<void>;
 }
 
@@ -208,13 +210,16 @@ export function createSentRead(deps: SentReadDependencies): SentRead {
    * @param {string} id
    * @returns {Promise<boolean>}
    */
-  async function markAnsweredDone(channel: string, id: string): Promise<boolean> {
+  async function markAnsweredDone(channel: string, id: string, stands: () => boolean = deps.captureCredential()): Promise<boolean> {
+    // Nowhere to land is not a saved Done, so nothing asks the chat service.
+    if (!stands()) return false;
     if (channel !== String(deps.selectedChannelId())) {
       // Kept until answered, and sent again while unheard, as every Done is (`#892 voice-page-optimistic-done`).
       const kept = deps.inboxLedger().add("dismiss", channel, [String(id)], deps.inboxWriteOwner());
       let payload: { messages?: unknown[] } | null;
       try {
-        payload = await deps.queueInboxWrite(() => deps.inboxPost(`/api/v1/channels/${encodeURIComponent(channel)}/dismiss`, { messages: [id] })) as { messages?: unknown[] } | null;
+        payload = await deps.queueInboxWrite(stands, () => deps.inboxPost(`/api/v1/channels/${encodeURIComponent(channel)}/dismiss`, { messages: [id] }, stands)) as { messages?: unknown[] } | null;
+        if (!stands()) return false;
       } finally {
         deps.inboxLedger().settle(kept);
       }
@@ -252,6 +257,7 @@ export function createSentRead(deps: SentReadDependencies): SentRead {
     // here classes it locally, since the server owns the classification.
     await deps.inColumn(found ? found.column : deps.mainColumn(),
       () => deps.toggleArchived(ids, found ? found.row : null, { answered: true }));
+    if (!stands()) return false;
     // `#240 reading-bookmark`. Send said where the way back is, and the Done's own words took the line.
     if (deps.bookmarkAnchor(channel)) deps.setStatus("b goes back to your bookmark.");
     // `#327 done-races-remaining`. Its own Done is saved, but Undo may have been pressed while it was:
@@ -364,9 +370,12 @@ export function createSentRead(deps: SentReadDependencies): SentRead {
    *   it had marked this message or a later one and asked the service nothing; `why`, the reason it is
    *   not marked, where there is one to say.
    */
-  async function markReadInService(channel: string, id: string, threadId: string | null): Promise<ServiceMark> {
+  async function markReadInService(channel: string, id: string, threadId: string | null, stands?: () => boolean): Promise<ServiceMark> {
     const service = deps.chatServiceOf(channel);
     const none = { service, asked: false, marked: false, already: false, why: "" };
+    // The service's marker can't be moved back, so an act whose credential
+    // went while its Done saved doesn't ask under the replacement.
+    if (stands && !stands()) return none;
     if (!channelMarksUpstream(channel)) return none;
     if (channelIsOneThread(channel)) return { ...none, why: serviceMarkNotAsked("thread_channel") || "" };
     try {
@@ -397,9 +406,13 @@ export function createSentRead(deps: SentReadDependencies): SentRead {
    * @param {{channel: string, marksRead: string, marksReadThread?: string | null}} entry
    */
   async function markSentRead(entry: { channel: string; marksRead: unknown; marksReadThread?: string | null }): Promise<void> {
+    // One capture for the whole chain, Done and service marker alike.
+    const stands = deps.captureCredential();
     const id = String(entry.marksRead);
-    if (!(await markAnsweredDone(entry.channel, id))) return;
-    const mark = await markReadInService(entry.channel, id, entry.marksReadThread || null);
+    if (!(await markAnsweredDone(entry.channel, id, stands))) return;
+    if (!stands()) return;
+    const mark = await markReadInService(entry.channel, id, entry.marksReadThread || null, stands);
+    if (!stands()) return;
     // Nothing asked: the Done's own words already say it was not marked in the chat service.
     if (!mark.asked) return;
     // Said over the Done's own words, which say it was not marked in the chat service. Only for the

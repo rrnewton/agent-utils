@@ -23,8 +23,8 @@ export interface LiveStreamDependencies {
   channelStore: ChannelStore;
   selectedChannelId(): string;
   providerFacts: { threading(): boolean };
-  loadDiscord(options?: TimelineReadOptions): Promise<void>;
-  refreshQuietly(fn: () => Promise<void>): () => Promise<void>;
+  loadDiscord(options?: TimelineReadOptions): Promise<boolean>;
+  refreshQuietly(fn: () => Promise<unknown>): () => Promise<unknown>;
   setStatus(text: string): void;
   noteLiveEvent(channel: unknown, fromTail: boolean): void;
   contractIs(name: string, value: unknown): boolean;
@@ -358,6 +358,9 @@ function onStreamFrame(frame: LiveFrame): void {
   }
   receiveLiveMessage(payload.message, payload.self_posted, payload.replayed, payload.from_tail);
   // `#468 send-dedupe`. This server's copy of a post it made for one of this page's keys.
+  // The ask is plain on purpose (`#3469` fold): an entry a credential forget
+  // marked ask-only carries that mark itself, so this echo learns what
+  // landed and arms no remainder, without this door knowing the history.
   if (payload.self_posted && typeof payload.client_key === "string") {
     noteOutgoingEcho(payload.client_key);
     settleFromServer(payload.client_key);

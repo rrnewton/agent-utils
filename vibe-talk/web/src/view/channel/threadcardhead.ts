@@ -81,6 +81,8 @@ export interface ThreadCardHead {
   threadCardPressed(card: HTMLElement, event: Event): void;
   setThreadCardFolded(folded: boolean): void;
   paintSideThreadCard(tally?: ReplyTally): void;
+  /** Empty both cards and what they were drawn from (`#3469` fold). The fold choice stays: it's the reader's. */
+  forget(): void;
 }
 
 /** Make the thread card head. */
@@ -258,6 +260,47 @@ export function createThreadCardHead(deps: ThreadCardHeadDependencies): ThreadCa
     deps.scheduleColumnLinks();
   }
 
+  /**
+   * Empty both cards, hidden or not (`#3469` fold). Leaving a thread only
+   * ever hid its heading, and a paint with no choice returns rather than
+   * clearing, so the root's formatted words stayed in the DOM whole — again
+   * in the button's tooltip, with the age and its full-date tooltip, the
+   * binding marker, the counts and `data-thread` beside them, and the text
+   * a third time inside the signature below. The toggle shares this with
+   * the credential, since hiding a system thread the reader stands in
+   * returns them to the list over exactly that card.
+   *
+   * The shell's own skeleton stands, emptied, because the next paint fills
+   * these elements by id; clearing the signature is what makes that paint
+   * write, so a thread still open after a toggle comes back rather than
+   * looking already drawn. Nothing here hides or shows a card, either —
+   * where the reader stands is the navigation's to say, and it says it
+   * after the forget.
+   */
+  function forget(): void {
+    threadCardsDrawn.clear();
+    for (const [id] of THREAD_CARD_LISTS) {
+      const card = deps.leftById(id);
+      for (const attribute of ["data-thread", "data-summarised-card", "data-thread-state",
+        "data-binding", "data-system", "data-split-card", "data-card-clamp", "data-summary-pending"]) {
+        card.removeAttribute(attribute);
+      }
+      card.style.removeProperty("--thread-hue");
+      const button = deps.leftById(`${id}-text`);
+      button.replaceChildren();
+      button.removeAttribute("title");
+      for (const part of ["age", "binding", "count"]) {
+        const node = deps.leftById(`${id}-${part}`);
+        node.replaceChildren();
+        node.removeAttribute("title");
+        node.removeAttribute("data-binding-state");
+        // As the shell has them: the binding and the count wait hidden
+        // until a paint has something for them, and the age doesn't.
+        node.hidden = part !== "age";
+      }
+    }
+  }
+
   /** The right column's card at the top of its thread, as the rows now stand, after a pass over either column's rows. */
   function paintSideThreadCard(tally: ReplyTally = deps.replyTally()): void {
     if (!deps.sideShowing()) return;
@@ -275,5 +318,6 @@ export function createThreadCardHead(deps: ThreadCardHeadDependencies): ThreadCa
     threadCardPressed,
     setThreadCardFolded,
     paintSideThreadCard,
+    forget,
   };
 }

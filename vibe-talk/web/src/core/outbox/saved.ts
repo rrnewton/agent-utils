@@ -56,6 +56,14 @@ export interface OutgoingEntry {
   keyedOnly: boolean;
   /** The server said a remainder cannot be resent as the same request (`#2614`). */
   retryPoisoned?: boolean;
+  /**
+   * A credential forget marked this entry ask-only (`#3469` fold): the page may
+   * ask what became of it, and nothing automatic may post it or write behind
+   * it, until the reader's own Retry or Edit takes it back. Saved like
+   * `keyedOnly`, because the credential changed whether or not this page
+   * stayed open to remember it.
+   */
+  askOnly?: boolean;
   mayHavePosted: boolean;
   continueIn: string | null;
   wire: OutgoingWire | null;
@@ -140,6 +148,9 @@ export function outgoingFromSaved(saved: unknown, now: () => number): OutgoingEn
     // Absent from an entry saved before keys were sent: its attempts went without one.
     keyedOnly: held.keyedOnly === true,
     retryPoisoned: held.retryPoisoned === true,
+    // Absent from an entry saved before a forget could mark one, and from
+    // every entry no forget ever met: its load's settle keeps its old behaviour.
+    askOnly: held.askOnly === true,
     // `#193 compose-draft-loss`. See `editableSend`.
     mayHavePosted: held.mayHavePosted === true || savedState === "unconfirmed" || attempted,
     // `#263 post-split-per-provider`: where the rest of a post cut in parts goes.

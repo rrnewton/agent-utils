@@ -161,8 +161,8 @@ export interface DiscussPanelDependencies {
   enterSends?(): boolean;
   /** `#1840`: the follow-up box's words as typed, for cross-device sync. */
   onFollowupTyped?(text: string, scope: DiscussScope): void;
-  /** `#1840`: a follow-up went out; its synced draft is done. */
-  onFollowupCleared?(scope: DiscussScope): void;
+  /** `#1840`: a follow-up went out; its synced draft is done. `text` is what was sent, so words typed since aren't taken with it. */
+  onFollowupCleared?(scope: DiscussScope, text: string): void;
   /** `#1840`: the panel opened on a scope; offer its synced draft. */
   onDiscussOpened?(scope: DiscussScope): void;
   /** A request started or settled, so the page can disable its entry points too. */
@@ -2482,6 +2482,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     if (text === "") return;
     generation += 1;
     const asked = generation;
+    const epoch = credentialEpoch;
     const scope = lastScope;
     setPending(true);
     // `#3319`: acknowledge on the press itself. The model call can take
@@ -2502,15 +2503,25 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     }
     void deps.catchupFollowup(scope.channelId, scope, text).then(
       () => {
-        if (setPending(false, asked)) { send.disabled = false; send.textContent = "Send"; box.readOnly = false; }
+        // The controls come back where nothing newer owns them, closed
+        // panel included: a close cleared the pending owner, so the
+        // owner check alone left the box read-only on the next open.
+        if (setPending(false, asked) || !pending) { send.disabled = false; send.textContent = "Send"; box.readOnly = false; }
+        if (epoch !== credentialEpoch) return;
+        // The device copy goes whatever the panel did meanwhile
+        // (`#3469` fold review). Closing moves the generation, and the
+        // clear used to sit behind that check, so a question that
+        // landed after the panel closed came back on the next open
+        // looking unsent. Only the credential gets a say here; the
+        // drawing below still answers to the generation.
+        deps.onFollowupCleared?.(scope, text);
         if (asked !== generation || !isOpen()) return;
         box.value = "";
-        deps.onFollowupCleared?.(scope);
         sayStatus("Answered below.");
         recordFor(scope, true);
       },
       (error: unknown) => {
-        if (setPending(false, asked)) { send.disabled = false; send.textContent = "Send"; box.readOnly = false; }
+        if (setPending(false, asked) || !pending) { send.disabled = false; send.textContent = "Send"; box.readOnly = false; }
         if (asked !== generation || !isOpen()) return;
         sayError(error instanceof Error ? error.message : String(error));
         deps.byId("discuss-retry").hidden = true;
@@ -3390,6 +3401,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         // No panel in this host yet: the open below says so, as before.
       }
       setOpen(true);
+      deps.onDiscussOpened?.(scope);
       // Focus home on open, as the other panels put it: Close, without scrolling.
       const closer = maybe("discuss-close") as (HTMLElement & { focus?: (options?: unknown) => void }) | null;
       if (closer && typeof closer.focus === "function") closer.focus({ preventScroll: true });
@@ -3426,6 +3438,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       stopOwnReading();
       if (pending) setPending(false);
       showStashedScope(scope);
+      deps.onDiscussOpened?.(scope);
       previewFor(scope);
       recordFor(scope);
     },

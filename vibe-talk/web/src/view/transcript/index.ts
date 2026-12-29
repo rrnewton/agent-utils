@@ -131,6 +131,16 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
   // after counts for nothing - it neither renders nor moves the
   // scroller the reader has since taken to another view.
   let generation = 0;
+  // The index's own (`#3469` fold), because the day's generation says
+  // something the index isn't part of. `rereadDay` bumps that one before it
+  // asks whether a day is open — it has to, since a day read can be on the
+  // wire with `openRow` still null, and returning early would leave that
+  // window current under a cursor from the other flag. Borrowing it for the
+  // index meant a toggle during the first index read discarded an index the
+  // toggle is documented to keep, and nothing re-asked, so the reader got
+  // an empty index until they left and came back. Only `refresh` and
+  // `forget` move this one.
+  let indexGeneration = 0;
   let olderBound = false;
   // `#3203`: a day whose class is not known yet, how many interval
   // re-reads it has had, and where it was headed — a search target to
@@ -551,13 +561,20 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
   }
 
   async function refresh(): Promise<void> {
-    // The index answers to the generation too (`#3469` review): it had no guard at
-    // all, so a slow index could land after a forget and mark itself loaded.
-    const gen = generation;
+    // The index answers to a generation too (`#3469` review): it had no guard
+    // at all, so a slow index could land after a forget and mark itself
+    // loaded. Its own, taken afresh here (`#3469` fold), which also settles
+    // two refreshes racing — the later ask is the one whose answer stands,
+    // whatever order they land in.
+    const gen = ++indexGeneration;
     const answer = await deps.api("/api/v1/transcripts") as { transcripts?: TranscriptThread[] };
-    if (gen !== generation) return;
+    if (gen !== indexGeneration) return;
     rows = answer.transcripts || [];
     loaded = true;
+    // Kept without drawing where the reader has left. The index is true
+    // whoever is looking at it, and the next visit draws it; rendering now
+    // would touch a scroller and a log another view has since taken.
+    if (!active) return;
     if (openRow) renderDay();
     else renderList();
   }
@@ -607,6 +624,9 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
     async openAt(hit) {
       const threadId = hit.thread ? String(hit.thread.id) : "";
       if (!loaded) await refresh();
+      // The index landing after the reader left is kept, but it doesn't
+      // carry this hit into a day nobody is looking at.
+      if (!active) return;
       const row = rows.find(
         (one) => String(one.channel.id) === String(hit.channel_id) && one.thread_id === threadId,
       ) || rows.find((one) => String(one.channel.id) === String(hit.channel_id));
@@ -668,6 +688,10 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
     },
     forget() {
       generation += 1;
+      // The one other mover of the index's generation: an index on the wire
+      // was read with the credential that went, so it can't land and mark
+      // itself loaded over the clear.
+      indexGeneration += 1;
       clearDay();
       openRow = null;
       rows = [];
@@ -688,7 +712,7 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
       // a search hit does, then putting the chunk at its saved offset
       // instead of centring it.
       await this.open();
-      if (!place || place.thread === "") return;
+      if (!active || !place || place.thread === "") return;
       const row = rows.find(
         (one) => String(one.channel.id) === place.channel && one.thread_id === place.thread,
       );

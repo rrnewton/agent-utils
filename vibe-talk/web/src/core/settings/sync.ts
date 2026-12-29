@@ -183,8 +183,30 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
    * so a load cannot overwrite another device's newer choice with this one's not-yet-checked copy. */
   let settingsSyncReady = false;
 
-  /** Whether a push or read is on the wire now, so the timer never stacks a second one on it. */
-  let settingsSyncBusy = false;
+  /**
+   * Which credential this sync is keeping settings for (`#3469` core review),
+   * moved by every `forget` and captured as a pass or refresh starts.
+   *
+   * The client's own last `stands()` and this landing aren't one step, so a
+   * forget already queued between them used to clear the archive and then
+   * watch the old first read repopulate it, mark the sync ready, scope its
+   * record to the replacement and send its seed under that token — after
+   * which recovery saw nothing to ask. Every await here checks the epoch it
+   * started in, the catch included, and a pass that lost it lands nothing,
+   * words nothing and clears nothing it no longer owns. Sync-local rather
+   * than the session's generation, because `forget` is the only act that
+   * can stand a pass down, and it needs no wiring to say so.
+   */
+  let settingsSyncEpoch = 0;
+
+  /**
+   * The epoch whose push or read is on the wire now, so the timer never stacks
+   * a second one on it. `forget` clears it with the epoch's move: leaving the
+   * old pass busy until its `finally` would make the replacement's `start`
+   * return early and ask nothing at all. A stale pass ending beside the new
+   * one then finds another epoch here and leaves the flag to its owner.
+   */
+  let settingsSyncBusyAt: number | null = null;
 
   /** False once the server has said it has no such route or no store: settings stay local, unsynced
    * and unretried, rather than asking a question with a permanent answer every second and a half. */
@@ -198,10 +220,12 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
   let settingsSyncProven = false;
 
   /**
-   * This device's values as the sync first saw them, taken in `start` before the first read goes
-   * out. A key that moves after that and before the read lands is a change in flight, protected
-   * like any other; one that never moved is a migration candidate, and the server's held value
-   * rightly wins over it.
+   * The line a change crosses while no credential stands proven: taken in
+   * `start` where no forget set one, and otherwise only as a proven sync
+   * becomes unproven (`forget` says why). A key that moves after that and
+   * before the next read lands is a change in flight, protected like any
+   * other; one that never moved is a migration candidate, and the server's
+   * held value rightly wins over it.
    */
   const settingsAtStart = new Map<string, string | null>();
 
@@ -398,11 +422,15 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
   }
 
   async function syncSettingsOnce(): Promise<void> {
-    if (settingsSyncBusy || !settingsSyncSupported || !settingsSyncProven || !deps.token()) return;
-    settingsSyncBusy = true;
+    if (settingsSyncBusyAt !== null || !settingsSyncSupported || !settingsSyncProven || !deps.token()) return;
+    // Whose pass this is, asked after every await below (`#3469` core review).
+    const epoch = settingsSyncEpoch;
+    const stands = (): boolean => epoch === settingsSyncEpoch;
+    settingsSyncBusyAt = epoch;
     try {
       if (!settingsSyncReady) {
         const held = await deps.decoded("ClientSettings", "/api/v1/client-settings");
+        if (!stands()) return;
         takeServerSettings(held.settings, true);
         settingsSyncReady = true;
         recordAtLoad = null;
@@ -425,11 +453,14 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
               method: "PUT",
               body: { set: [], seed },
             });
+            if (!stands()) return;
             // The whole document back: a seed another device beat this one to arrives here as
             // that device's value, and replaces the stale local copy it outraced.
             takePushAnswer(answer.settings);
           } finally {
-            sentInFlight.clear();
+            // Only its own: a stale pass ending beside the replacement's
+            // seed would otherwise take the values that seed still needs.
+            if (stands()) sentInFlight.clear();
           }
         }
         deps.status("");
@@ -460,6 +491,7 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
         settingsPassesSinceRead += 1;
         if (settingsPassesSinceRead >= SETTINGS_REREAD_PASSES) {
           const held = await deps.decoded("ClientSettings", "/api/v1/client-settings");
+          if (!stands()) return;
           takeServerSettings(held.settings, true);
         }
         deps.status(tooLarge
@@ -474,17 +506,20 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
           method: "PUT",
           body: { set, seed: [] },
         });
+        if (!stands()) return;
         takePushAnswer(answer.settings);
       } finally {
-        sentInFlight.clear();
+        if (stands()) sentInFlight.clear();
       }
       deps.status("");
     } catch (error) {
-      // The credential went while this pass was on the wire (`#3469` review). The
-      // forget has already un-proved the sync, so the timer's passes ask nothing
-      // until sign-in proves a token again; a 401 used to miss the permanent case
-      // below and retry its PUT every pass, running the whole clear each time.
-      if (!settingsSyncProven) return;
+      // The credential went while this pass was on the wire (`#3469` review,
+      // core review). The epoch, not proven: a replacement may already stand
+      // proven by the time a slow old pass fails, and its 404 would mark the
+      // new server unsupported and word the new token's status. The forget
+      // un-proved the sync on its way through either way, so the timer asks
+      // nothing until sign-in proves a token again.
+      if (!stands()) return;
       if (settingsSyncRefused(error)) {
         settingsSyncSupported = false;
         deps.status((error as { refusal?: unknown } | null)?.refusal === "scoped"
@@ -495,20 +530,25 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
       deps.status(
         "Settings are kept on this device for now — saving to the server will retry.");
     } finally {
-      settingsSyncBusy = false;
+      if (settingsSyncBusyAt === epoch) settingsSyncBusyAt = null;
     }
   }
 
   async function refreshServerSettings(): Promise<void> {
-    if (settingsSyncBusy || !settingsSyncSupported || !settingsSyncReady || !settingsSyncProven || !deps.token()) return;
-    settingsSyncBusy = true;
+    if (settingsSyncBusyAt !== null || !settingsSyncSupported || !settingsSyncReady || !settingsSyncProven || !deps.token()) return;
+    const epoch = settingsSyncEpoch;
+    settingsSyncBusyAt = epoch;
     try {
       const held = await deps.decoded("ClientSettings", "/api/v1/client-settings");
+      if (epoch !== settingsSyncEpoch) return;
       takeServerSettings(held.settings, true);
     } catch (_error) {
-      // The timer's next pass and the stream both carry this; a failed re-read says nothing new.
+      // The timer's next pass and the stream both carry this; a failed re-read
+      // says nothing new, and a stale one (`#3469` core review) isn't this
+      // credential's failure to carry at all.
+      if (epoch !== settingsSyncEpoch) return;
     } finally {
-      settingsSyncBusy = false;
+      if (settingsSyncBusyAt === epoch) settingsSyncBusyAt = null;
     }
   }
 
@@ -519,11 +559,49 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
       settingsSyncSupported = supported;
     },
     forget() {
+      const wasProven = settingsSyncProven;
+      // The epoch first (`#3469` core review), so a pass whose answer is
+      // already queued behind this clear finds itself stale, and busy and
+      // the sent values go with it: recovery may ask at once, and a frame
+      // under the next token isn't judged against a dead pass's push.
+      settingsSyncEpoch += 1;
+      settingsSyncBusyAt = null;
+      sentInFlight.clear();
       settingsSyncProven = false;
       settingsSyncReady = false;
       settingsSyncSupported = false;
+      // The snapshot belongs to the proven-to-unproven transition, and
+      // nothing touches it while unproven (`#3469` fold, core review).
+      // Every forget retaking it protected only a same-token re-save: on the
+      // normal path Save forgets again before storing a replacement, so a
+      // preference moved after the refusal became its own snapshot and the
+      // server's older value won. A first forget before any proof sets the
+      // line too, since a token refused at boot was never proven and a
+      // change made on the sign-in screen still deserves one.
+      //
+      // A key already in flight keeps what was agreed as its line, not the
+      // local value, or a change made less than one pass before the forget
+      // would equal its own snapshot in exactly the same way. The exception
+      // is a seed candidate — absent from the server at no stamp, and unmoved
+      // since the last line, as a read-scope token leaves one — because a
+      // stale device copy nobody chose shouldn't beat the replacement's. A
+      // key nothing was agreed for yet — the first read still on the wire —
+      // keeps the line `start` took for the same reason.
+      if (wasProven || settingsAtStart.size === 0) {
+        const line = new Map<string, string | null>();
+        for (const key of SYNCED_SETTING_KEYS) {
+          const local = localSettingValue(key);
+          const agreed = syncedArchive.get(key);
+          const seedCandidate = agreed?.value === null && agreed.updatedMs === 0 &&
+            local === settingsAtStart.get(key);
+          line.set(key, agreed && local !== agreed.value && !seedCandidate ? agreed.value
+            : !agreed && settingsAtStart.has(key) ? settingsAtStart.get(key) ?? null
+            : local);
+        }
+        settingsAtStart.clear();
+        for (const [key, value] of line) settingsAtStart.set(key, value);
+      }
       syncedArchive.clear();
-      settingsAtStart.clear();
       // `#2577`: the record was agreed under this credential; the next one starts without it.
       recordAtLoad = null;
       try {
@@ -539,7 +617,11 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
         return false;
       }
       settingsSyncStarted = true;
-      for (const key of SYNCED_SETTING_KEYS) settingsAtStart.set(key, localSettingValue(key));
+      // Only where no forget already took one: a credential can go before the
+      // sync ever started, and that snapshot is still the line.
+      if (settingsAtStart.size === 0) {
+        for (const key of SYNCED_SETTING_KEYS) settingsAtStart.set(key, localSettingValue(key));
+      }
       // `#2577`: the record found at load counts only if it is this server's and this account's. Any other — another
       // server's, another token's, an older page's, or unreadable — is ignored and cleared, never applied.
       const scope = recordScope();
@@ -600,7 +682,15 @@ function settingsSyncRefused(error: unknown): boolean {
   // never take as written: asking again in two seconds gets the same answer forever.
   // An invalid token isn't here, because the credential forget un-proves the sync
   // before this is asked, and the next proven token deserves its own answer.
-  const failed = error as { status?: unknown; code?: unknown } | null | undefined;
-  return !!failed && (failed.status === 404 || failed.status === 400 || failed.status === 403 ||
-    failed.code === "storage_not_configured");
+  //
+  // A 403 counts only where this server's own code named it scoped (`#3469`
+  // fold). A gateway's uncoded 403 says nothing about the credential or the
+  // route, and it used to disable sync until the next client-config happened
+  // to turn it back on. A 400 and a 404 stay deployment facts without a code,
+  // because neither is a judgement of the token: an older server without the
+  // route answers 404 with whatever body it has, and a 400 refuses the write
+  // as written, which the next pass would write again word for word.
+  const failed = error as { status?: unknown; code?: unknown; refusal?: unknown } | null | undefined;
+  return !!failed && (failed.status === 404 || failed.status === 400 ||
+    failed.refusal === "scoped" || failed.code === "storage_not_configured");
 }

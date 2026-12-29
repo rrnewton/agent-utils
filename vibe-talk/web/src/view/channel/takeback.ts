@@ -23,6 +23,8 @@ export interface TakeBackEntry {
   detail?: string;
   postedCount?: number;
   mayHavePosted?: boolean;
+  /** A credential forget marked it ask-only (`#3469` fold); the copy and `fromSaved` both carry it. */
+  askOnly?: boolean;
   retriesUsed?: number;
   confirmAsks?: number;
   confirmUnsettled?: number;
@@ -153,6 +155,9 @@ export function createSendTakeBack<Column = unknown>(deps: SendTakeBackDependenc
    * Edit: a failed send's unsent text back in the box it was written in, and out of the outbox. Written
    * into that box's draft store first, and taken out of the outbox only once the store holds it, so
    * there is no moment at which neither holds it; where the store refuses it, nothing moves.
+   * Dropping the entry is also how Edit clears an ask-only mark (`#3469`
+   * fold): the draft keeps the words and picks, not the old send, so sending
+   * them again is the reader's new send under the token standing then.
    */
   async function editOutgoingMessage(id: string): Promise<void> {
     const entry = deps.outbox.get(id);
@@ -305,7 +310,10 @@ export function createSendTakeBack<Column = unknown>(deps: SendTakeBackDependenc
         entry.confirmUnsettled = hold.confirmUnsettled;
         entry.confirmOwn = hold.confirmOwn;
         // The hold keeps the nature it was armed with (`#2730`): its own timer fires it whatever
-        // the connection is then observed to be, so no `online` event is waited for.
+        // the connection is then observed to be, so no `online` event is waited for. It doesn't
+        // need the ask-only flag named here (`#3469` fold): `fromSaved` read the entry's own mark
+        // back, and dispatch's hold inherits it from the entry, where a flag this shape had to
+        // remember is exactly what Undo once dropped.
         deps.restoreHold(entry, { at: hold.at, offline: hold.offline, unsent: hold.unsent, confirmOnly: hold.confirmOnly });
       }
     }

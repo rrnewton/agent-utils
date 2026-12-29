@@ -79,6 +79,8 @@ export interface SideThreadActsDependencies {
   activeIsSide(): boolean;
   resetSideRecords(): void;
   forgetCards(): void;
+  /** Name the right column's scroller (`nameSideRegion`), up or not. */
+  nameSideRegion(name: string): void;
   sideColumnUp(): boolean;
   threadListShown(): boolean;
   // Reading the right column behind its rows.
@@ -255,6 +257,12 @@ export function createSideThreadActs(deps: SideThreadActsDependencies): SideThre
     deps.leftById("side-loading").hidden = true;
     deps.forgetCards();
     deps.leftById("side-cards").replaceChildren();
+    // The region's name goes with the thread (`#3469` surfaces review).
+    // Only a render renamed it before, and that render returns early where
+    // the column isn't up, so a phone-width forget left "Thread: <name>"
+    // in hidden DOM beside a card the forget had emptied properly. A
+    // thread a reopen selects below names it again through its own render.
+    deps.nameSideRegion("Thread list");
     if (!deps.sideColumnUp() || !reopen) {
       deps.setSideMode("list");
       if (deps.sideColumnUp()) deps.openSideCards();

@@ -486,14 +486,27 @@ export function createOpeningView(deps: OpeningViewDependencies): OpeningView {
   }
 
   /**
-   * Owe the channel's first read when sign-in lands on it by default (`#1781
-   * vibe-talk-first-run-welcome-channel-default`): the reopen above may already be settled
-   * (a deep link's apply, a channel choice), and no switch will enter the channel to read it.
-   * Nothing is owed once a read has gone on the wire. Paid by `payReopenRead`, as a reopen's is.
+   * Owe the channel its read when a sign-in lands on it (`#1781
+   * vibe-talk-first-run-welcome-channel-default`, `#3469` fold): the reopen above may
+   * already be settled (a deep link's apply, a channel choice, a load long since), and no
+   * switch will enter the channel to read it. Paid by `payReopenRead`, as a reopen's is.
+   *
+   * Unconditional, where this used to refuse once any timeline read had gone out. That
+   * guard read as "the channel has been read", but a credential forget empties the channel
+   * without moving the counter back, so saving a replacement on a threaded channel proved
+   * the token, started the stream and left the page empty with nothing scheduled to read
+   * it — a plain channel's reads never move the counter, which is why only threaded ones
+   * sat blank. At boot the debt is the one the reopen already owed, replaced rather than
+   * doubled, since `owe` keeps one count. The poll can tell a threaded read
+   * went out, because the counter moved, but a plain channel's never does,
+   * so a poll that signed in still reads a plain Main a second time
+   * (`#3469` core review). That predates this debt and costs one read where
+   * a config first applies; closing it wants the reopen owner to count what
+   * it paid, which is a wider change than naming it here. A Save of the same token re-reads
+   * the channel, which is what a reader pressing Save again is asking for.
    */
   function oweChannelRead(): void {
     if (deps.screens().view() !== "discord" || !deps.selectedChannelId()) return;
-    if (Number(deps.replayStarted()) > 0) return;
     deps.reopenReadOwed().owe(deps.replayStarted());
   }
 

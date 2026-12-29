@@ -26,7 +26,7 @@ test("`#624 voice-page-modularity`: the reading bookmark's owner, from the modul
   const move = store.stage("c", b);
   assert.deepStrictEqual([store.held("c").anchor, store.writing("c"), epoch], [b, true, 1]);
   assert.equal(store.note("c", { revision: 4, anchor: a }, 5), false, "a read taken while a write was on its way");
-  store.writeEnded("c");
+  store.writeEnded(move);
   assert.deepStrictEqual([store.writing("c"), epoch], [false, 2]);
   assert.equal(store.note("c", { revision: 4, anchor: a }, 1), false, "a read sent before the write settled was taken");
   // Settled by the server's answer, still this move's: its revision and its anchor.
@@ -34,7 +34,7 @@ test("`#624 voice-page-modularity`: the reading bookmark's owner, from the modul
   assert.equal(store.held("c").revision, 5);
   // A failed write is taken back.
   const failed = store.stage("c", null);
-  store.writeEnded("c");
+  store.writeEnded(failed);
   assert.deepStrictEqual(store.settle(failed, null), { mine: true, before: null, after: b });
   // A saved copy shows only where nothing newer is held; forgetting the credential forgets them all.
   store.restoreSaved("c", { revision: 1, anchor: a });
@@ -155,7 +155,11 @@ test("`#624 voice-page-modularity`: a bookmark write goes in order, conditional 
   let refuse = null;
   const writes = createBookmarkWrites({
     bookmarks,
-    queue: (write) => write(),
+    queue: async (stands, write) => {
+      if (!stands()) throw Object.assign(new Error("stale"), { credentialStale: true });
+      return write();
+    },
+    captureCredential: () => () => true,
     put: async (channel, body) => {
       calls.push(["PUT", channel, body]);
       if (refuse) throw refuse;
@@ -192,4 +196,85 @@ test("`#624 voice-page-modularity`: a bookmark write goes in order, conditional 
   refuse = { status: 500, detail: "again" };
   assert.equal(await writes.send(bookmarks.stage("C1", { ...anchor, message_id: "M4" }), { quiet: true }), "failed");
   assert.ok(!said.some((line) => line.startsWith("The bookmark")), "a quiet write says nothing");
+});
+
+test("`#3469` fold: a bookmark write that crosses a credential answers cancelled and settles nothing", async () => {
+  const { createBookmarks, createBookmarkWrites, sameAnchor } = ANNOTATIONS;
+  const bookmarks = createBookmarks({ bumpEpoch: () => {} });
+  let generation = 0;
+  const calls = [];
+  const said = [];
+  let hold = null;
+  let queued = null;
+  const writes = createBookmarkWrites({
+    bookmarks,
+    // The page's queue in miniature: a task asks its own capture when its turn comes.
+    queue: async (stands, write) => {
+      if (queued) await queued;
+      if (!stands()) throw Object.assign(new Error("stale"), { credentialStale: true });
+      return write();
+    },
+    captureCredential: () => { const at = generation; return () => generation === at; },
+    put: async (channel, body) => {
+      calls.push(["PUT", channel, body]);
+      if (hold) await hold;
+      return { bookmark: { revision: 8, anchor: { message_id: body.message_id, timestamp: body.timestamp, place: body.place, thread_id: null } }, bookmark_notice: "" };
+    },
+    remove: async () => ({ bookmark: { revision: 3, anchor: null }, bookmark_notice: "" }),
+    isAnswer: (body) => Boolean(body && body.bookmark),
+    channel: () => "C1",
+    anchor: (channel) => bookmarks.held(channel)?.anchor ?? null,
+    same: sameAnchor,
+    redraw: () => said.push("redraw"),
+    save: () => said.push("save"),
+    status: (text) => said.push(text),
+    error: (text) => said.push(`error: ${text}`),
+  });
+  const anchor = (id) => ({ message_id: id, timestamp: "2026-11-02T00:00:00Z", place: "above", thread_id: null });
+  bookmarks.note("C1", { revision: 2, anchor: anchor("M0") }, 0);
+
+  // A conditional slide whose Done was still saving when the credential went.
+  // The forget cleared the store, so reading the revision here would have made
+  // it an unconditional PUT of an old anchor.
+  let verdict;
+  const slide = writes.send(bookmarks.stage("C1", anchor("M1")),
+    { conditional: true, after: new Promise((resolve) => { verdict = resolve; }) });
+  generation += 1;
+  bookmarks.forget();
+  verdict(true);
+  assert.equal(await slide, "cancelled");
+  assert.deepStrictEqual(calls, [], "a conditional slide went out unconditional after the forget");
+
+  // Queued behind other work when it went: cancelled, and this command doesn't throw.
+  let releaseQueue;
+  queued = new Promise((resolve) => { releaseQueue = resolve; });
+  const behind = writes.send(bookmarks.stage("C1", anchor("M2")));
+  generation += 1;
+  bookmarks.forget();
+  releaseQueue();
+  assert.equal(await behind, "cancelled");
+  queued = null;
+
+  // On the wire when it went, with the replacement's read rebinding the same
+  // channel meanwhile. The answer mustn't write its revision over the new list,
+  // and the old write ending late mustn't spend a new write's count.
+  let release;
+  hold = new Promise((resolve) => { release = resolve; });
+  const flying = writes.send(bookmarks.stage("C1", anchor("M3")));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 1, "fixture: the write wasn't on the wire");
+  generation += 1;
+  bookmarks.forget();
+  bookmarks.note("C1", { revision: 4, anchor: anchor("M9") }, 0);
+  const fresh = bookmarks.stage("C1", anchor("M10"));
+  said.length = 0;
+  release();
+  assert.equal(await flying, "cancelled");
+  hold = null;
+  assert.equal(bookmarks.held("C1").revision, 4,
+    "a stale answer wrote its revision over the replacement's bookmark");
+  assert.equal(bookmarks.writing("C1"), true,
+    "an old write ending late spent the new write's count, so a read could speak for it");
+  assert.deepStrictEqual(said, [], "a stale bookmark drew, saved or said something");
+  assert.equal(await writes.send(fresh), "saved", "the replacement's own bookmark didn't save");
 });

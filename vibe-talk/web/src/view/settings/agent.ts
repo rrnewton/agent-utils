@@ -64,6 +64,12 @@ export interface AgentSettings {
   handOverPrompt(initiation: AgentPromptInitiation, handed: SessionPrompt | null | undefined): AgentPromptHandover;
   /** A render failure is reported and cannot stop the call from opening. */
   renderAfterHandOver(): void;
+  /**
+   * The credential went (`#3469` surfaces review): Restore's armed
+   * confirmation goes with it. The answers themselves stay, which is the
+   * named residual in `forgetCredential`.
+   */
+  forget(): void;
   /** Retire the pending Restore confirmation timer without drawing. */
   dispose(): void;
 }
@@ -420,6 +426,19 @@ export function mountAgentSettings(deps: AgentSettingsDependencies): AgentSettin
     restoreSystemPrompt: restoreVoiceSystemPrompt,
     handOverPrompt: handOverAgentPrompt,
     renderAfterHandOver,
+    forget() {
+      // A confirmation armed under the old credential shouldn't take its
+      // second press under the next one, exactly as own-read's doesn't:
+      // the second press here deletes the owner's copy of the prompt.
+      // Redrawn beside the timer, since a button still asking "Delete
+      // your copy?" over a disarmed press doesn't say what a tap does.
+      // The switch, the prompt boxes and the last call's report stay as
+      // the named residual they were — several redraw from client-config,
+      // and what a deployment fact is isn't this timer's question.
+      if (restoreArmedTimer !== null) deps.clearTimeout(restoreArmedTimer);
+      restoreArmedTimer = null;
+      renderVoicePrompt();
+    },
     dispose() {
       if (restoreArmedTimer !== null) deps.clearTimeout(restoreArmedTimer);
       restoreArmedTimer = null;

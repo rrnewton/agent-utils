@@ -57,6 +57,8 @@ export interface ChannelHistoryBox {
   save(): Promise<void>;
   /** "Read older messages next": the server reads this channel's older history before any other's. */
   prioritize(): Promise<void>;
+  /** The credential went (`#3469` fold): the recheck timer, the held answer and what's drawn of it. */
+  forget(): void;
 }
 
 /** Nothing read, no read waiting. Made once, where the page wires its Settings. */
@@ -70,6 +72,12 @@ export function mountChannelHistory(deps: ChannelHistoryDependencies): ChannelHi
   let channelHistoryReads = 0;
   /** The next read of the box's channel, while Settings shows it. */
   let channelHistoryTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * Which credential the writes on the wire belong to (`#3469` fold). The
+   * read counter can't say it, because the recheck moves that too; only
+   * `forget` moves this.
+   */
+  let generation = 0;
 
   const pickedChannel = (): string => String((deps.lookup("settings-channel") as HTMLSelectElement).value);
   const modeSelect = (): HTMLSelectElement => deps.lookup("channel-history-mode") as HTMLSelectElement;
@@ -196,6 +204,7 @@ export function mountChannelHistory(deps: ChannelHistoryDependencies): ChannelHi
       const mode = modeSelect().value as HistoryModeChoice;
       (deps.lookup("channel-history-save") as HTMLButtonElement).disabled = true;
       deps.lookup("channel-history-state").textContent = "Saving…";
+      const gen = generation;
       let view: ChannelHistoryState;
       try {
         view = await deps.decoded("ChannelHistoryState", historyPath(channel), {
@@ -203,10 +212,12 @@ export function mountChannelHistory(deps: ChannelHistoryDependencies): ChannelHi
           body: { mode },
         });
       } catch (error) {
+        if (gen !== generation) return;
         deps.lookup("channel-history-state").textContent = `Not saved: ${failureOf(error)}`;
         renderChoice();
         return;
       }
+      if (gen !== generation) return;
       channelHistoryReads += 1;
       if (channelHistory && channelHistory.channel === channel) {
         // What was saved is now what the select shows: adopt the answer as the saved choice.
@@ -220,7 +231,9 @@ export function mountChannelHistory(deps: ChannelHistoryDependencies): ChannelHi
       if (!offered(channel)) return;
       (deps.lookup("channel-history-prioritize") as HTMLButtonElement).disabled = true;
       deps.lookup("channel-history-state").textContent = "Asking the server…";
+      const gen = generation;
       let view: ChannelHistoryState | null = null;
+      let failure = "";
       try {
         view = await deps.decoded(
           "ChannelHistoryState",
@@ -228,8 +241,13 @@ export function mountChannelHistory(deps: ChannelHistoryDependencies): ChannelHi
           { method: "POST" }
         );
       } catch (error) {
-        deps.lookup("channel-history-state").textContent = `Not asked: ${failureOf(error)}`;
+        failure = `Not asked: ${failureOf(error)}`;
       }
+      // Forgotten while the press was on the wire: adopting it would draw
+      // the old answer and start its recheck again, which is the timer the
+      // forget stopped.
+      if (gen !== generation) return;
+      if (failure) deps.lookup("channel-history-state").textContent = failure;
       (deps.lookup("channel-history-prioritize") as HTMLButtonElement).disabled = false;
       if (!view) {
         renderChoice();
@@ -238,6 +256,25 @@ export function mountChannelHistory(deps: ChannelHistoryDependencies): ChannelHi
       channelHistoryReads += 1;
       adopt(channel, view);
       deps.lookup("channel-history-state").textContent = historyPrioritizedWords(view);
+    },
+    forget() {
+      // The recheck and the counter together (`#3469` fold): stopping the
+      // timer alone would leave a read already on the wire free to land,
+      // draw the old progress and schedule the next recheck itself.
+      generation += 1;
+      stopRecheck();
+      channelHistoryReads += 1;
+      channelHistory = null;
+      deps.lookup("channel-history-state").textContent = "";
+      deps.lookup("channel-history-progress").textContent = "";
+      // The default option carries the answer in its own words ("Server
+      // default (…)"); the shell's plain label is what stands before a read.
+      deps.lookup("channel-history-default").textContent = "Server default";
+      modeSelect().value = "default";
+      (deps.lookup("channel-history-prioritize") as HTMLButtonElement).disabled = false;
+      // `refresh` renders afresh where nothing stands, so reopening
+      // Settings reads the new credential's answer.
+      renderChoice();
     },
   };
 }

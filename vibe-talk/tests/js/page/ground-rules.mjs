@@ -328,15 +328,17 @@ test("`#624 voice-page-modularity`: the requests module keeps the error taxonomy
   // `#3469` review: the code decides, whatever the method. A scoped 403 keeps
   // what the token may read, and a code this server never sends names nothing.
   const refusal = (status, code = "nope") => ({ status, text: JSON.stringify({ error: code, detail: "Not yours." }) });
-  for (const [status, method, code, refused] of [[401, "POST", "unauthenticated", 1],
-      [401, "GET", "nope", 0], [403, "GET", "forbidden", 0], [403, "POST", "channel_not_writable", 0],
-      [500, "GET", "nope", 0]]) {
+  // `refused` is the same judgement since the fold: a 401 carrying a code this
+  // server never sends isn't one, so sign-in won't blame the token for a proxy.
+  for (const [status, method, code, refused, named] of [[401, "POST", "unauthenticated", 1, true],
+      [401, "GET", "nope", 0, false], [403, "GET", "forbidden", 0, true],
+      [403, "POST", "channel_not_writable", 0, true], [500, "GET", "nope", 0, false]]) {
     const { server, record } = apiOnPorts([refusal(status, code)]);
     const error = await server.request("/api/v1/x", { method }).then(() => null, (e) => e);
     assert.ok(error, `HTTP ${status} to a ${method} succeeded`);
     assert.equal(error.message, `HTTP ${status} ${code}: Not yours.`);
     assert.deepStrictEqual([error.status, error.code, error.detail, error.refused],
-      [status, code, "Not yours.", status === 401 || status === 403]);
+      [status, code, "Not yours.", named]);
     assert.deepStrictEqual(error.body, { error: code, detail: "Not yours." });
     assert.equal(record.refused, refused, `HTTP ${status} to a ${method}: the page's copy was dropped ${record.refused} times`);
   }

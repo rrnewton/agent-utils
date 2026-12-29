@@ -17,7 +17,7 @@ import { CHANNEL, CSS_CODE, HTML_CODE, OWN, atBottomOf, atTheHead, cardRow, cycl
   changeChannelTo, inTwoColumns, jumpSaysArrived, jumpShown, scrollToGap, sideIds, threadsHistory,
   bookmarkAt, bookmarkRow, delayedReply, pinChip, pinItem, readChannel, replyButton, rowMoreButton,
   serveByChannel, SCRIPT, chooseMode, nameTranscriptDay, offline, openTranscriptDay, savedUiState,
-  storedPin, untilDeepLink } from "./fixture.mjs";
+  storedPin, untilDeepLink, brokenModule, threadData, wordsIn, TOKEN_STORAGE_KEY, storageChanged, recoverCredential as recover, requestsUnder, wireFrom, browsingPage, openBrowser } from "./fixture.mjs";
 
 // --- `#3469 system-messages-page` ----------------------------------------------------------------
 //
@@ -60,8 +60,8 @@ function weeklyData() {
 }
 
 /** A threaded channel holding `data`, on a server that understands system messages. */
-async function systemPage(data = weeklyData(), store = new Map(), arrange = null) {
-  const page = newPage(store);
+async function systemPage(data = weeklyData(), store = new Map(), arrange = null, script = SCRIPT) {
+  const page = newPage(store, script);
   page.threadingSupported = true;
   page.systemMessagesSupported = true;
   page.threads = data.threads;
@@ -1641,9 +1641,10 @@ test("`#3469 system-messages-page`: a toggle another device moved while this pag
 
 test("`#3469 system-messages-page`: a capability that arrives on a manual retry owes the channel its flagged read and its pins, with no poll in between", async () => {
   // An offline reopen spends its read before client-config
-  // has said anything, and `oweChannelRead` then refuses, so sign-in alone would
-  // leave the channel as it stands until the next poll. The late capability is
-  // the toggle moving, and it has to owe that read itself.
+  // has said anything. Sign-in owes a read unconditionally now (`#3469` fold),
+  // and the late capability — the toggle moving — owes the same one, so what's
+  // under test is that the two debts are one flagged read with its pins rather
+  // than two, or none until the next poll.
   const { page: first, data } = await shownPage();
   assert.deepStrictEqual(shownIds(first), ["9101", "9102", "9103", "9104", "9105"],
     "fixture: the first page doesn't stand shown in the threaded channel");
@@ -2156,10 +2157,16 @@ test("`#3469` review: a stream reconnect meeting the 401 ends the session, where
   assert.equal(page.streamOpens.length, opens + 1, "fixture: the stream never reconnected");
   assert.deepStrictEqual(shownIds(page), [], "the stream's 401 left the old rows standing");
   assert.equal(savedCache(page), null);
-  // Nothing retries behind it, and the poll doesn't meet the same 401 either.
+  // Nothing retries behind it, and there's no poll left to meet the
+  // same 401 either. Said of the timers themselves (`#3469` core
+  // review): this used to call `pollOnce`, which fired a delay
+  // nothing was armed at and proved nothing whatever it found.
   const calls = page.timelineCalls.length;
-  page.expireTimers(sourceConstant("LIVE_RETRY_MS"));
-  await pollOnce(page);
+  assert.equal(page.expireTimers(sourceConstant("LIVE_RETRY_MS")), 0,
+    "a stream retry stood behind the refusal");
+  assert.equal(page.expireTimers(sourceConstant("DISCORD_POLL_MS")), 0,
+    "a channel poll stood behind the refusal");
+  await page.settle();
   assert.equal(page.streamOpens.length, opens + 1, "a refused stream retried");
   assert.equal(page.timelineCalls.length, calls, "the poll went out with the refused token");
 });
@@ -2209,11 +2216,32 @@ test("`#3469` review: a revoked token takes the picker, the search, Discuss and 
   assert.equal(page.el("discuss-answer").children.length, 0, "the summary stood in Discuss");
   assert.equal(pickerPopup(page).hidden, true, "the picker stood open over nothing");
   // Reopening Pinned used to draw the kept page first, beside a failure note
-  // about the token that had just been refused.
-  page.threadPinRecords.clear();
+  // about the token that had just been refused. The fixture's records stand
+  // and the pinned route fails from here (`#3469` fold): clearing the records
+  // and reopening an unfiltered picker proved little, because a successful
+  // empty answer would have erased a kept page even if the forget hadn't.
+  // The refused token sends nothing at all now, and the route would answer
+  // 500 if anything did reach it, so no answer can do the forget's work.
+  page.pinnedThreadsFailure = { status: 500, error: "internal", detail: "the pinned list is down" };
+  const pinnedCalls = page.pinnedThreadsCalls.length;
   await openPicker(page);
+  // What the reopen drew, before any toggle (`#3469` surfaces review).
+  // This clicked the toggle first, and a kept page would have made that
+  // click turn the filter off — the same empty rows and unchanged call
+  // count the assertions below were happy with, from exactly the state
+  // they claimed to rule out.
+  assert.deepStrictEqual(pickerRowIds(page), [],
+    "the reopen drew the kept pinned page");
+  assert.equal(pickerPinnedToggle(page).getAttribute("aria-pressed"), "false",
+    "the reopen came back with the Pinned filter still on");
+  await pickerPinnedToggle(page).click();
   await page.settle();
-  assert.deepStrictEqual(pickerRowIds(page), [], "the kept pinned page came back");
+  assert.deepStrictEqual(pickerRowIds(page), [],
+    "a kept pinned page came back although no answer arrived to erase it");
+  assert.equal(page.pinnedThreadsCalls.length, pinnedCalls,
+    "the refused token reached the pinned route");
+  assert.ok(page.threadPinRecords.has(WEEKLY),
+    "fixture: the records went, so an empty server could explain the empty picker");
 
   // Settings sync stood down with the rest: its passes ask nothing until a
   // token is proved again, however many timers the page walks past.
@@ -2250,4 +2278,1465 @@ test("`#3469` review: a search answered after the revocation doesn't rebuild wha
   assert.equal(page.el("discord-log").children.length, 0,
     "a late search answer put its hit back in the cleared list");
   assert.equal(savedCache(page), null, "a late answer wrote the device cache again");
+});
+
+// --- `#3469` fold: the credential core and its recovery -----------------------------------------
+//
+// The delta review reproduced two ordinary paths broken beside the races. Saving a
+// replacement on a threaded channel left the page empty with nothing scheduled to read
+// it, and the first manual read then ran the whole forget against the new credential. A
+// stream reconnecting after another tab swapped the token attached with the new one
+// while the old rows and device cache stood, because noticing needed an old request in
+// flight. The tests below stage both exactly that way — a threaded channel whose reads
+// move the timeline counter, and a stream dropped before the swap — since a plain
+// channel and a frame on the old stream are what let them through.
+
+const configReads = (page, from = 0) =>
+  page.requests.slice(from).filter((path) => path.includes("/api/v1/client-config")).length;
+
+test("`#3469` fold: saving a replacement on a threaded channel reads it back, once, with its stream and settings", async () => {
+  const { page } = await systemPage(weeklyData(), new Map(), (p) => {
+    p.clientSettingsSupported = true;
+  });
+  await page.settle();
+  assert.deepStrictEqual(shownIds(page), ["9101", "9105"]);
+  assert.ok(page.timelineCalls.length > 0,
+    "fixture: no timeline read went out, so this channel can't tell the bug apart");
+  assert.ok(savedCache(page), "fixture: the device cache holds nothing");
+  assert.ok(page.clientSettingsCalls.length > 0, "fixture: settings sync never ran");
+
+  const standard = page.timeline;
+  page.timeline = () => json(401, { error: "unauthenticated", detail: "the token is gone" });
+  await pollOnce(page);
+  await page.settle();
+  assert.deepStrictEqual(shownIds(page), [], "fixture: the 401 didn't clear the channel");
+  assert.equal(savedCache(page), null);
+
+  // The replacement's channel, and nothing manual below: Save is the only act,
+  // and no poll or re-entry is expired to help it.
+  page.timeline = standard;
+  page.messages = [message({ id: "9201", content: "readable by the replacement" })];
+  page.threads = [];
+  const reads = page.timelineCalls.length;
+  const opens = page.streamOpens.length;
+  const settings = page.clientSettingsCalls.length;
+  const requests = page.requests.length;
+  page.el("api-token").value = "write-token-bbbbbbbbbbbbbbbb";
+  await page.el("save-token").click();
+  await page.settle();
+  await page.settle();
+  assert.deepStrictEqual(shownIds(page), ["9201"],
+    "saving the replacement left the threaded channel empty");
+  assert.equal(page.timelineCalls.length - reads, 1,
+    `the replacement took ${page.timelineCalls.length - reads} timeline reads: ${page.timelineCalls.slice(reads)}`);
+  assert.equal(configReads(page, requests), 1, "the replacement was proved more than once");
+  assert.equal(page.streamOpens.length, opens + 1, "the proved token didn't attach a stream");
+  assert.equal(page.streamOpens.at(-1).authorization, "Bearer write-token-bbbbbbbbbbbbbbbb");
+  assert.ok(page.clientSettingsCalls.length > settings,
+    "settings sync stayed silent behind a proved token");
+
+  // No second forget behind the proof. The screen was claimed for the token
+  // being saved, so a poll doesn't find a mismatch and clear the session it
+  // just proved — which is what stopped the stream and the settings before.
+  await pollOnce(page);
+  assert.equal(configReads(page, requests), 1,
+    "the poll signed in again, so something had un-proved the config");
+  const arrived = message({ id: "9202", content: "arrived on the replacement's stream" });
+  page.messages = [...page.messages, arrived];
+  await deliver(page, page.stream(), sseMessage(arrived));
+  await page.settle();
+  assert.ok(shownIds(page).includes("9202"),
+    "the stream wasn't live after the poll, so a second clear had stopped it");
+  assert.equal(page.streamOpens.length, opens + 1);
+  assert.ok(savedCache(page), "the replacement's rows never reached the device cache");
+});
+
+test("`#3469` fold: another tab's token, noticed by a reconnect and by the storage event, never inherits the rows", async () => {
+  // The reconnect first, with the stream dropped before the swap and nothing
+  // in flight. An old capture was the only thing that could notice before.
+  const { page } = await systemPage(weeklyData(), new Map(), (p) => {
+    p.clientSettingsSupported = true;
+  });
+  await page.settle();
+  assert.deepStrictEqual(shownIds(page), ["9101", "9105"]);
+  page.stream().drop();
+  await page.settle();
+  page.storage.set(TOKEN_STORAGE_KEY, "write-token-cccccccccccccccc");
+  page.messages = [message({ id: "9301", content: "readable by the other tab's token" })];
+  page.threads = [];
+  const opens = page.streamOpens.length;
+  const reads = page.timelineCalls.length;
+  const requests = page.requests.length;
+  page.expireTimers(sourceConstant("LIVE_RETRY_MS"));
+  await page.settle();
+  assert.equal(page.streamOpens.length, opens,
+    "the noticing reconnect attached with the new token over the old rows");
+  assert.deepStrictEqual(shownIds(page), [], "the old credential's rows stood");
+  assert.equal(savedCache(page), null, "the old credential's device cache stood");
+  await recover(page);
+  assert.deepStrictEqual(shownIds(page), ["9301"],
+    "recovery didn't read the channel under the replacement");
+  assert.equal(page.timelineCalls.length - reads, 1,
+    `recovery took ${page.timelineCalls.length - reads} timeline reads`);
+  assert.equal(configReads(page, requests), 1, "recovery proved the token more than once");
+  assert.equal(page.streamOpens.length, opens + 1);
+  assert.equal(page.streamOpens.at(-1).authorization, "Bearer write-token-cccccccccccccccc");
+
+  // The storage event, with the stream still up and a second notice behind the
+  // first. The clear runs once and one sign-in is scheduled for both.
+  const { page: heard } = await systemPage();
+  await heard.settle();
+  heard.storage.set(TOKEN_STORAGE_KEY, "write-token-dddddddddddddddd");
+  heard.messages = [message({ id: "9401", content: "read after the storage event" })];
+  heard.threads = [];
+  const heardOpens = heard.streamOpens.length;
+  const heardRequests = heard.requests.length;
+  await storageChanged(heard);
+  await storageChanged(heard);
+  assert.deepStrictEqual(shownIds(heard), [], "the storage event left the old rows standing");
+  assert.equal(savedCache(heard), null);
+  assert.equal(heard.streamOpens.length, heardOpens, "a stream attached before the proof");
+  await recover(heard);
+  assert.deepStrictEqual(shownIds(heard), ["9401"]);
+  assert.equal(configReads(heard, heardRequests), 1,
+    "two notices signed in twice");
+  assert.equal(heard.streamOpens.at(-1).authorization, "Bearer write-token-dddddddddddddddd");
+
+  // Another tab signing out belongs on the sign-in screen, not an empty main
+  // one, and nothing is proved behind it.
+  heard.storage.delete(TOKEN_STORAGE_KEY);
+  const before = heard.requests.length;
+  await storageChanged(heard);
+  await recover(heard);
+  assert.equal(heard.screen(), "signin", "another tab's sign-out left an empty main screen");
+  assert.deepStrictEqual(shownIds(heard), []);
+  assert.equal(configReads(heard, before), 0, "a page with no token asked for client-config");
+});
+
+test("`#3469` fold: a replacement noticed in a pocket signs in on return, and reads nothing meanwhile", async () => {
+  const { page } = await systemPage();
+  await page.settle();
+  await page.setVisibility("hidden");
+  await page.settle();
+  page.storage.set(TOKEN_STORAGE_KEY, "write-token-eeeeeeeeeeeeeeee");
+  page.messages = [message({ id: "9501", content: "waiting for the page to come back" })];
+  page.threads = [];
+  const requests = page.requests.length;
+  const opens = page.streamOpens.length;
+  await storageChanged(page);
+  page.expireTimers(0);
+  await page.settle();
+  assert.deepStrictEqual(shownIds(page), [], "the old rows stood while hidden");
+  assert.equal(configReads(page, requests), 0, "a hidden page proved a token in a pocket");
+  assert.equal(page.streamOpens.length, opens, "a hidden page attached a stream");
+  await page.setVisibility("visible");
+  await page.settle();
+  await page.settle();
+  await page.settle();
+  assert.deepStrictEqual(shownIds(page), ["9501"],
+    "coming back didn't sign in with the replacement");
+  assert.equal(configReads(page, requests), 1);
+  assert.equal(page.streamOpens.at(-1).authorization, "Bearer write-token-eeeeeeeeeeeeeeee");
+});
+
+test("`#3469` fold: the test credential's settings refusal keeps the rows and stops sync asking", async () => {
+  // `clientSettingsRefusal` was dead fixture machinery, so the one credential
+  // whose settings GET is scoped by design had no page coverage at all.
+  const { page } = await systemPage(weeklyData(), new Map(), (p) => {
+    p.clientSettingsSupported = true;
+    p.clientSettingsRefusal = [403, "test_read_route_refused"];
+  });
+  await page.settle();
+  assert.deepStrictEqual(shownIds(page), ["9101", "9105"],
+    "the test credential's settings refusal wiped the timeline it may read");
+  assert.ok(savedCache(page), "a scoped settings refusal dropped the device cache");
+  assert.deepStrictEqual(page.clientSettingsCalls.map((call) => call.method), ["GET"],
+    "fixture: the settings GET never met the refusal");
+  for (let pass = 0; pass < 4; pass += 1) {
+    page.expireTimers(SETTINGS_SYNC_MS);
+    await page.settle();
+  }
+  assert.equal(page.clientSettingsCalls.length, 1,
+    "sync kept asking a route this credential may not use");
+});
+
+test("`#3469` fold: Documents and Transcripts read their lists again where they stood", async () => {
+  // Documents, with a document open. The list comes back and the reader
+  // doesn't: its chain went with the credential that read it.
+  const { page } = await systemPage(weeklyData(), new Map(), (p) => {
+    p.documents = [{ key: "field-notes", title: "Field notes",
+      content: "# Field notes\n\nAlpha.\n", outline: ["Field notes"] }];
+  });
+  await page.settle();
+  await chooseMode(page, "docs");
+  await page.settle();
+  let card;
+  for (let tries = 0; tries < 10 && !card; tries += 1) {
+    await page.settle();
+    card = page.el("documents-list").querySelectorAll(".doc-card")[0];
+  }
+  assert.ok(card, "fixture: no document card was drawn");
+  await card.click();
+  await page.settle();
+  assert.equal(page.el("docs-reader").hidden, false, "fixture: the document didn't open");
+  page.documents = [{ key: "new-notes", title: "Replacement notes",
+    content: "# Replacement notes\n\nBeta.\n", outline: ["Replacement notes"] }];
+  page.storage.set(TOKEN_STORAGE_KEY, "write-token-ffffffffffffffff");
+  await storageChanged(page);
+  assert.equal(page.el("documents-list").querySelectorAll(".doc-card").length, 0,
+    "fixture: the forget didn't empty Documents");
+  await recover(page);
+  assert.equal(page.tab(), "docs", "recovery took the reader out of Documents");
+  assert.equal(page.el("docs-reader").hidden, true,
+    "recovery promised the open document back");
+  const titles = page.el("documents-list").querySelectorAll(".doc-card")
+    .map((one) => one.text().trim());
+  assert.ok(titles.some((title) => title.includes("Replacement notes")),
+    `Documents didn't read its list again where it stood: ${titles}`);
+
+  // Transcripts, with a day open. Its flag survived the forget with no rows
+  // behind it, and nothing called `open()` until the reader left and returned.
+  const { page: days } = await systemPage(weeklyData(), new Map(), (p) => {
+    nameTranscriptDay(p);
+  });
+  await days.settle();
+  await chooseMode(days, "transcripts");
+  await days.settle();
+  await openTranscriptDay(days);
+  days.transcripts = [{ channel: { id: CHANNEL.id }, thread_id: "trace-2", agent: "coordy",
+    team: null, day: "2026-11-16", source: "metadata" }];
+  days.storage.set(TOKEN_STORAGE_KEY, "write-token-gggggggggggggggg");
+  await storageChanged(days);
+  assert.equal(days.el("transcripts-list").children.length, 0,
+    "fixture: the forget didn't empty the index");
+  await recover(days);
+  assert.equal(days.el("transcripts-view").hidden, false,
+    "recovery closed Transcripts instead of reopening it");
+  assert.equal(days.el("transcripts-day").hidden, true,
+    "recovery promised the day's place back");
+  assert.equal(days.el("transcripts-list").children.length, 1,
+    "the standing index didn't read itself again");
+  assert.match(days.el("transcripts-list").text(), /coordy|2026-11-16/,
+    "the index that came back isn't the replacement's");
+});
+
+// --- `#3469` fold: the queued writes -------------------------------------------------------------
+//
+// The credential core stopped a request crossing a change, and left everything that
+// waits before asking. A Done queue holds only a promise tail, a retry sleeps as long
+// as half a minute, a draft's catch-all kept its words, and a call's records counted
+// a stale answer transient. Each journey below puts work in exactly one of those
+// waits, changes the token in another tab, and reads what reached the wire under the
+// replacement — the only place the difference is visible.
+
+const TOKEN_B = "write-token-bbbbbbbbbbbbbbbb";
+const DRAFT_IDLE_MS = sourceConstant("DRAFT_AUTOSYNC_IDLE_MS");
+
+/**
+ * The one timer `act` armed at `ms`, by id (`#3469` fold review).
+ * `expireTimers` fires an exact delay, so expiring a delay nothing
+ * was armed at proves nothing — the Discuss test expired 60,000 ms
+ * against a 3,000 ms debounce and would have passed with the
+ * debounce still standing. Other work shares these delays, so the
+ * timer is named around the act that armed it, as the Settings test
+ * below already does, and a test then says that timer is gone or
+ * fires the delay knowing the timer stood there.
+ */
+const armedBy = async (page, ms, act) => {
+  const before = new Set(page.timers.keys());
+  await act();
+  const ids = [...page.timers].filter(([id, timer]) => !before.has(id) && timer.ms === ms)
+    .map(([id]) => id);
+  assert.equal(ids.length, 1, `fixture: the act armed ${ids.length} timers at ${ms} ms, not one`);
+  return ids[0];
+};
+
+test("`#3469` core review: a transient recovery failure in Documents asks again on recovery's own timer", async () => {
+  // The poll's timer dies off-channel, so this used to be the last
+  // attempt anyone made: Documents sat emptied until the reader
+  // navigated or saved again. No navigation happens below.
+  const { page } = await systemPage(weeklyData(), new Map(), (p) => {
+    p.documents = [{ key: "field-notes", title: "Field notes",
+      content: "# Field notes\n\nAlpha.\n", outline: ["Field notes"] }];
+  });
+  await page.settle();
+  await chooseMode(page, "docs");
+  await page.settle();
+  assert.equal(page.tab(), "docs", "fixture: Documents isn't the view on screen");
+  page.documents = [{ key: "new-notes", title: "Replacement notes",
+    content: "# Replacement notes\n\nBeta.\n", outline: ["Replacement notes"] }];
+  const config = page.clientConfig;
+  let failures = 0;
+  page.clientConfig = async (...args) => {
+    failures += 1;
+    if (failures === 1) throw new TypeError("Failed to fetch");
+    return config(...args);
+  };
+  page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+  await storageChanged(page);
+  const retry = await armedBy(page, sourceConstant("CREDENTIAL_RECOVERY_RETRY_MS"),
+    () => recover(page));
+  assert.equal(failures, 1, "fixture: recovery didn't meet its transient failure");
+  assert.equal(page.el("documents-list").querySelectorAll(".doc-card").length, 0,
+    "fixture: Documents came back without the retry");
+  assert.ok(page.timers.has(retry), "the retry recovery armed went before it could fire");
+  assert.ok(page.expireTimers(sourceConstant("CREDENTIAL_RECOVERY_RETRY_MS")) >= 1);
+  for (let i = 0; i < 6; i += 1) await page.settle();
+  assert.equal(page.tab(), "docs", "the retry took the reader out of Documents");
+  const titles = page.el("documents-list").querySelectorAll(".doc-card")
+    .map((one) => one.text().trim());
+  assert.ok(titles.some((title) => title.includes("Replacement notes")),
+    `Documents never recovered on its own: ${titles}`);
+  assert.equal([...page.timers.values()]
+      .filter((timer) => timer.ms === sourceConstant("CREDENTIAL_RECOVERY_RETRY_MS")).length, 0,
+    "an applied config kept the retry armed");
+});
+
+test("`#3469` fold: Done, pin and bookmark work queued behind a held write never goes out under the replacement", async () => {
+  const page = newPage();
+  page.servePinsRevision = true;
+  page.serveBookmark = true;
+  await signIn(page);
+  await showDiscord(page, [1, 2, 3, 4, 5].map((id) =>
+    message({ id: String(id), content: `message ${id} with words of its own` })));
+  await page.settle();
+  // The first Done is held on the wire; everything after it is queued behind it.
+  let release = null;
+  page.inboxWriteHook = async (kind) => (kind === "dismiss" && release === null
+    ? new Promise((resolve) => { release = () => resolve(null); })
+    : null);
+  const first = doneButton(rowWithId(page, "1")).click();
+  await page.settle();
+  assert.ok(release, "fixture: the first Done wasn't held on the wire");
+  const second = doneButton(rowWithId(page, "2")).click();
+  await page.settle();
+  await tapPin(page, rowWithId(page, "3"));
+  // A bookmark of the reader's own, staged behind the held write too.
+  // This test claimed one before the fold review and never made it:
+  // the fixture's anchor was null, no Done here stands under a line,
+  // so no slide was ever queued and the bookmark half passed on an
+  // empty list it had done nothing to earn.
+  await bookmarkRow(page, "4");
+  assert.deepStrictEqual(bookmarkAt(page), { id: "4", place: "above" },
+    "fixture: the line wasn't staged, so no bookmark write is queued");
+  assert.deepStrictEqual(page.bookmarkCalls, [],
+    "fixture: the bookmark went out ahead of the write holding the queue");
+  assert.deepStrictEqual(page.dismissCalls, [{ messages: ["1"] }],
+    "fixture: the second Done wasn't queued behind the first");
+  assert.deepStrictEqual(page.pinCalls, [], "fixture: the pin wasn't queued either");
+  assert.equal(page.el("undo-dismiss").hidden, false, "fixture: no Undo chip stood");
+
+  page.messages = [message({ id: "9", content: "the replacement's channel" })];
+  page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+  const from = page.requests.length;
+  await storageChanged(page);
+  assert.equal(page.el("undo-dismiss").hidden, true,
+    "the Undo chip stood over the clear with the old message's words in it");
+  await page.el("undo-dismiss").click();
+  await page.settle();
+  assert.deepStrictEqual(page.restoreCalls, [], "the gone Undo still restored something");
+  await recover(page);
+  assert.deepStrictEqual(shownIds(page), ["9"], "fixture: recovery didn't read the channel");
+
+  // New work doesn't wait behind the dead chain, whose first request is still held.
+  await doneButton(rowWithId(page, "9")).click();
+  await page.settle();
+  assert.deepStrictEqual(page.dismissCalls.at(-1), { messages: ["9"] },
+    "the replacement's Done waited behind a dead queue");
+  release();
+  await first.catch(() => {});
+  await second.catch(() => {});
+  for (let i = 0; i < 4; i += 1) await page.settle();
+  assert.deepStrictEqual(page.dismissCalls, [{ messages: ["1"] }, { messages: ["9"] }],
+    "a queued Done went out under the replacement, or the held one drew over the clear");
+  assert.deepStrictEqual(page.pinCalls, [], "a queued pin went out under the replacement");
+  assert.deepStrictEqual(page.bookmarkCalls, [],
+    "a queued bookmark went out under the replacement");
+  // The whole wire, not the replacement's share of it: an old token
+  // going out again and an empty bearer are both what a filter by
+  // token drops, and either would be this bug.
+  const writes = wireFrom(page, from)
+    .filter((request) => /^(POST|PUT|DELETE) /.test(request) && /dismiss|restore|pins|bookmark/.test(request));
+  assert.equal(writes.length, 1,
+    `more than the replacement's own Done reached the wire: ${writes}`);
+  assert.ok(writes[0].includes(`Bearer ${TOKEN_B}`),
+    `the one write that went didn't carry the replacement: ${writes}`);
+  assert.equal(rowWithId(page, "9").getAttribute("data-archived"), "true",
+    "the old queue's late answers took the replacement's Done back");
+});
+
+test("`#3469` fold review: a stale bookmark slide joins no queue, so its Undo doesn't hang behind the replacement's write", async () => {
+  // The slide goes in a `finally` behind the restore, which is
+  // exactly the wait a credential can go during. Queued anyway, it
+  // joined the fresh queue behind whatever the replacement had on
+  // the wire, and the Undo hung for as long as that write did.
+  const page = newPage();
+  page.serveBookmark = true;
+  await signIn(page);
+  await showDiscord(page, [1, 2, 3, 4].map((id) =>
+    message({ id: String(id), content: `message ${id} with words of its own` })));
+  await page.settle();
+  await bookmarkRow(page, "2");
+  await doneButton(rowWithId(page, "2")).click();
+  await page.settle();
+  assert.deepStrictEqual(bookmarkAt(page), { id: "3", place: "above" },
+    "fixture: the Done under the line staged no slide for the Undo to take back");
+  assert.equal(page.el("undo-dismiss").hidden, false, "fixture: no Undo stood");
+
+  let releaseRestore = null;
+  page.inboxWriteHook = async (kind) => (kind === "restore" && releaseRestore === null
+    ? new Promise((resolve) => { releaseRestore = () => resolve(null); })
+    : null);
+  let undoSettled = false;
+  const undo = page.el("undo-dismiss").click().then(() => { undoSettled = true; });
+  await page.settle();
+  assert.ok(releaseRestore, "fixture: the restore wasn't held on the wire");
+  const bookmarkCalls = page.bookmarkCalls.length;
+
+  page.messages = [message({ id: "9", content: "the replacement's channel" })];
+  page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+  const from = page.requests.length;
+  await storageChanged(page);
+  await recover(page);
+  assert.deepStrictEqual(shownIds(page), ["9"], "fixture: recovery didn't read the channel");
+  // The replacement's own write, held: the queue the stale slide
+  // would have joined, with nothing to let it through.
+  let releaseDone = null;
+  page.inboxWriteHook = async (kind) => (kind === "dismiss" && releaseDone === null
+    ? new Promise((resolve) => { releaseDone = () => resolve(null); })
+    : null);
+  const done = doneButton(rowWithId(page, "9")).click();
+  await page.settle();
+  assert.ok(releaseDone, "fixture: the replacement's Done wasn't held");
+
+  releaseRestore();
+  for (let i = 0; i < 6; i += 1) await page.settle();
+  assert.equal(undoSettled, true,
+    "the stale slide joined the fresh queue and hung its Undo behind a held write");
+  assert.equal(page.bookmarkCalls.length, bookmarkCalls,
+    "the stale slide reached the server");
+  assert.deepStrictEqual(wireFrom(page, from)
+      .filter((request) => /^(PUT|DELETE) .*bookmark/.test(request)), [],
+    "a bookmark write reached the wire under some credential");
+  releaseDone();
+  await done.catch(() => {});
+  await undo;
+});
+
+test("`#3469` fold: a Done meeting the 401 itself draws nothing back, and its retry doesn't wake under the replacement (negative control: the catch rolling back anyway)", async () => {
+  // The direct refusal first. It runs the whole forget inside the request and only
+  // then throws an ordinary-looking failure, so a catch asking the error's mark
+  // rather than its own capture would rollback and redraw over the clear.
+  const refusedDone = async (script) => {
+    const page = newPage(new Map(), script);
+    await signIn(page);
+    await showDiscord(page, [1, 2].map((id) => message({ id: String(id), content: `message ${id}` })));
+    // Fold read on a channel without threads, which is where a rollback redraws
+    // the whole list rather than one row. Hide read isn't a mode the cycle reaches
+    // any more, and `putBackRowsOff` is dead with it since `#1168` — the cycle
+    // never offers Hide, `setReadMode` turns one into Fold, a saved Hide loads
+    // as Fold — so no honest press stages that branch, here or anywhere. What
+    // the guard still skips is live, though: the archived set, the mirrors,
+    // the redraw and the device save behind it.
+    await readModeTo(page, "Fold read");
+    page.inboxWriteHook = async () => json(401, { error: "unauthenticated", detail: "the token is gone" });
+    await doneButton(rowWithId(page, "1")).click();
+    for (let i = 0; i < 4; i += 1) await page.settle();
+    return page;
+  };
+  const page = await refusedDone(SCRIPT);
+  assert.deepStrictEqual(shownIds(page), [], "a refused Done drew its rows back over the clear");
+  assert.equal(page.el("undo-dismiss").hidden, true, "a refused Done restated its Undo");
+  assert.equal(savedCache(page), null, "a refused Done saved the cleared scope to the device");
+
+  // THE CONTROL, because two of those three can't fail on their own
+  // (`#3469` fold review): the clear emptied the list and the chip, and
+  // a rollback over an empty store redraws nothing and offers the null
+  // offer it captured. The device save is the assertion carrying this
+  // test, so the catch without its credential branch has to fail it.
+  const control = await refusedDone(await brokenModule([{ file: "src/view/channel/doneact.ts",
+    find: "      if (!credentialStands()) {\n        // Bookkeeping only (`#3469` fold).",
+    replace: "      if (false) {\n        // Bookkeeping only (`#3469` fold)." }]));
+  assert.notEqual(savedCache(control), null,
+    "the control saved nothing either, so this test cannot see the rollback it claims to stop");
+
+  // A transient failure that lands before the forget, which is the timing hole: the
+  // loop sleeps, and its next attempt used to capture whatever stood when it woke.
+  const sleeping = newPage();
+  await signIn(sleeping);
+  await showDiscord(sleeping, [1, 2].map((id) => message({ id: String(id), content: `message ${id}` })));
+  let attempts = 0;
+  sleeping.inboxWriteHook = async () => {
+    attempts += 1;
+    return attempts === 1 ? json(503, { error: "unavailable", detail: "try again" }) : null;
+  };
+  let pressed;
+  const retryTimer = await armedBy(sleeping, sourceConstant("INBOX_RETRY_FIRST_MS"), async () => {
+    pressed = doneButton(rowWithId(sleeping, "1")).click();
+    await sleeping.settle();
+  });
+  assert.equal(attempts, 1, "fixture: the Done didn't meet its transient failure");
+  sleeping.messages = [message({ id: "9", content: "the replacement's channel" })];
+  sleeping.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+  await storageChanged(sleeping);
+  assert.equal(sleeping.timers.has(retryTimer), false,
+    "the retry's own timer stood after the forget was meant to wake it");
+  await recover(sleeping);
+  await pressed.catch(() => {});
+  for (let i = 0; i < 4; i += 1) await sleeping.settle();
+  assert.equal(attempts, 1, "a sleeping Done retry sent under the replacement");
+  assert.deepStrictEqual(sleeping.dismissCalls, [{ messages: ["1"] }]);
+  assert.deepStrictEqual(shownIds(sleeping), ["9"]);
+  await doneButton(rowWithId(sleeping, "9")).click();
+  await sleeping.settle();
+  assert.deepStrictEqual(sleeping.dismissCalls.at(-1), { messages: ["9"] },
+    "new work waited behind the sleeper");
+});
+
+test("`#3469` fold: draft words stay on the device, and only typing again syncs them", async () => {
+  const page = newPage();
+  await signIn(page);
+  await showDiscord(page, [message({ id: "1", content: "history" })]);
+  await page.settle();
+  const box = page.el("channel-compose-text");
+  const debounce = await armedBy(page, DRAFT_IDLE_MS,
+    () => box.setValue("half a message, typed under the first token"));
+  assert.deepStrictEqual(page.draftPuts, [], "fixture: the debounce already fired");
+  const fromForget = page.requests.length;
+  page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+  await storageChanged(page);
+  assert.equal(page.timers.has(debounce), false,
+    "the debounce typing armed stood after the forget");
+  await recover(page);
+  for (let i = 0; i < 4; i += 1) await page.settle();
+  assert.deepStrictEqual(page.draftPuts, [],
+    "pending draft words were PUT under the replacement");
+  assert.deepStrictEqual(wireFrom(page, fromForget)
+      .filter((request) => /^(PUT|DELETE) .*\/drafts/.test(request)), [],
+    "a draft write reached the wire under some credential");
+  assert.equal(box.value, "half a message, typed under the first token",
+    "the forget took the reader's words with the pending sync");
+  // Deliberately, by typing: the same words go under the token standing now.
+  const from = page.requests.length;
+  await armedBy(page, DRAFT_IDLE_MS,
+    () => box.setValue("half a message, typed under the first token, finished"));
+  assert.ok(page.expireTimers(DRAFT_IDLE_MS) >= 1, "the new debounce wasn't there to fire");
+  await page.settle();
+  assert.equal(page.draftPuts.length, 1, "typing again didn't sync the draft");
+  assert.ok(requestsUnder(page, TOKEN_B, from).some((request) => request.startsWith("PUT ") && request.includes("/drafts")),
+    "the sync that did go didn't carry the replacement");
+});
+
+test("`#3469` fold: a channel read that stood down doesn't read the side column behind it (negative control: the poll ignoring its answer)", async () => {
+  const run = async (script) => {
+    const { page } = await systemPage(weeklyData(), new Map(), null, script);
+    await twoColumns(page);
+    await page.settle();
+    // Another tab swapped the token and this page hasn't heard the storage event, so
+    // the poll's own screen check is what notices. It used to answer a plain promise,
+    // and the side column read the cleared side under the unproven replacement before
+    // recovery's zero timer fired.
+    page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+    const from = page.requests.length;
+    await pollOnce(page);
+    return { page, from, under: wireFrom(page, from) };
+  };
+  const { page, from, under } = await run(SCRIPT);
+  // The whole wire: nothing under the unproven replacement, nothing
+  // under the old token either, and no empty bearer.
+  assert.deepStrictEqual(under, [], "the side column read under a token nobody had proved");
+  assert.deepStrictEqual(shownIds(page), [], "fixture: the poll didn't run the forget");
+  await recover(page);
+  assert.ok(requestsUnder(page, TOKEN_B, from).length > 0,
+    "recovery didn't read anything, so this can't tell the bug apart");
+
+  // THE CONTROL: the poll taking the read's answer for nothing, as it did before.
+  const control = await run(await brokenModule([{ file: "src/view/channel/refresh.ts",
+    find: "      if (!refused && since === beforeSignIn) refused = !(await loadDiscord({ keepPosition: true, reason: \"poll\" }));\n",
+    replace: "      if (!refused && since === beforeSignIn) await loadDiscord({ keepPosition: true, reason: \"poll\" });\n" }]));
+  assert.ok(control.under.length > 0,
+    "the control read nothing under the replacement either, so this test cannot see the defect");
+});
+
+test("`#3469` fold: Discuss words have a device home, so standing their sync down doesn't lose them", async () => {
+  const page = newPage();
+  page.discussAvailable = true;
+  page.discussSummary = { text: "Nothing much happened.", textHtml: "<p>Nothing much happened.</p>",
+    createdMs: 1800000000000 };
+  await signIn(page);
+  await showDiscord(page, [message({ id: "1", content: "history" })]);
+  await page.settle();
+  await page.el("discuss-open").click();
+  await page.settle();
+  const box = page.el("discuss-followup");
+  const debounce = await armedBy(page, DRAFT_IDLE_MS,
+    () => box.setValue("a follow-up nobody has sent yet"));
+  assert.deepStrictEqual(page.draftPuts, [], "fixture: the debounce already fired");
+  assert.ok((page.storage.get("vibe-talk.discuss-drafts") || "").includes("a follow-up"),
+    "fixture: typing didn't reach the device copy");
+  const fromForget = page.requests.length;
+  page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+  await storageChanged(page);
+  assert.equal(page.timers.has(debounce), false,
+    "the debounce typing armed stood after the forget");
+  await recover(page);
+  for (let i = 0; i < 4; i += 1) await page.settle();
+  assert.deepStrictEqual(page.draftPuts, [], "Discuss words were PUT under the replacement");
+  assert.deepStrictEqual(wireFrom(page, fromForget)
+      .filter((request) => /^(PUT|DELETE) .*\/drafts/.test(request)), [],
+    "a draft write reached the wire under some credential");
+  // Reopening restores this scope's own words from the device. They had no home
+  // at all before — the synced draft was their only copy, and the box carried
+  // whatever the last scope left in it.
+  await page.el("discuss-open").click();
+  await page.settle();
+  assert.equal(box.value, "a follow-up nobody has sent yet",
+    "reopening Discuss didn't give the reader their words back");
+  await armedBy(page, DRAFT_IDLE_MS,
+    () => box.setValue("a follow-up nobody has sent yet, finished"));
+  assert.ok(page.expireTimers(DRAFT_IDLE_MS) >= 1, "the new debounce wasn't there to fire");
+  await page.settle();
+  assert.equal(page.draftPuts.length, 1, "typing again didn't sync the Discuss draft");
+  assert.equal(page.draftPuts[0].scope, "discuss");
+});
+
+test("`#3469` fold review: adopting the other device's Discuss draft saves it on this one", async () => {
+  // Use put the words in the box and nowhere else, and the device
+  // copy the fold added then outranked them: the next open restored
+  // the older words over the ones just chosen.
+  const page = newPage();
+  page.discussAvailable = true;
+  page.discussSummary = { text: "Nothing much happened.", textHtml: "<p>Nothing much happened.</p>",
+    createdMs: 1800000000000 };
+  await signIn(page);
+  await showDiscord(page, [message({ id: "1", content: "history" })]);
+  await page.settle();
+  await page.el("discuss-open").click();
+  await page.settle();
+  const box = page.el("discuss-followup");
+  await box.setValue("the older words on this device");
+  // Another device's draft for this scope, offered on the next open.
+  // The offer fetch remembers a scope it just read, so the clock
+  // moves past that before reopening.
+  page.syncedDrafts.set(`${CHANNEL.id}\n\ndiscuss`, {
+    channel_id: CHANNEL.id, thread_id: "", scope: "discuss",
+    text: "the question as the phone left it", device_id: "somebody-elses-device",
+    device_label: "Mobile", updated_ms: 1800000001000, version: 1,
+  });
+  page.setClock(page.clock() + 61_000);
+  await page.el("discuss-close").click();
+  await page.settle();
+  await page.el("discuss-open").click();
+  await page.settle();
+  await page.settle();
+  assert.equal(page.el("discuss-draft-offer").hidden, false,
+    "fixture: the other device's draft wasn't offered");
+  await page.el("discuss-draft-use").click();
+  assert.equal(box.value, "the question as the phone left it");
+  assert.ok((page.storage.get("vibe-talk.discuss-drafts") || "").includes("as the phone left it"),
+    "adopting the draft didn't save it on this device");
+  await page.el("discuss-close").click();
+  await page.settle();
+  await page.el("discuss-open").click();
+  await page.settle();
+  assert.equal(box.value, "the question as the phone left it",
+    "reopening restored the older words over the adopted ones");
+});
+
+// --- `#3469` fold: the standing surfaces ---------------------------------------------------
+//
+// Speech, the floating reply, the hidden DOM and Settings' timers were the
+// surfaces the forget still didn't reach. Each test below stages the surface
+// the way a reader leaves it standing — groups in flight with more queued, a
+// tap parked on the voice catalogue, a quoted reply with words in it, a
+// thread heading up, Settings with every timer armed — because asserting a
+// helper cleared a map is exactly what let these through.
+
+/** The poll meets the 401 the client refuses the token on, as a revocation does. */
+async function revoke(page) {
+  const refused = () => json(401, { error: "unauthenticated", detail: "token revoked" });
+  page.timeline = refused;
+  page.channelPage = refused;
+  await pollOnce(page);
+  await page.settle();
+}
+
+test("`#3469` fold: a credential change aborts the background speech batch, and its queued groups are never minted", async () => {
+  // The abort half, and only that (`#3469` surfaces review). Every worker
+  // here carries the batch's signal, so each one exits by exception at the
+  // forget itself and releasing the holds afterwards can't tell whether
+  // the prepared generation moved at all. The tap below is where that
+  // generation is the one guard.
+  const page = newPage();
+  const data = manyThreads(6);
+  data.messages.forEach((m) => { m.content = longMessage(m.id); });
+  page.threadingSupported = true;
+  page.threads = data.threads;
+  const releases = [];
+  page.prepareHold = () => new Promise((resolve) => { releases.push(resolve); });
+  page.enableAbort();
+  await signIn(page);
+  await showDiscord(page, data.messages);
+  await page.el("channel-view-flat").click();
+  await page.settle();
+  page.pure("setReadingMode(true)");
+  await page.settle();
+  // Six threads, a few groups held on the wire and the rest queued behind
+  // them, whatever the bound starts at once.
+  assert.ok(page.prepareCalls.length > 0 && page.prepareCalls.length < 6,
+    `fixture: ${page.prepareCalls.length} of 6 groups in flight, so none may be queued`);
+  const inFlight = page.prepareCalls.length;
+  assert.ok(page.prepareSignals.every((signal) => signal && !signal.aborted));
+
+  // Another tab's replacement, recovered whole: the sharpest case, since a
+  // refused token couldn't have minted the queued groups anyway.
+  page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+  page.messages = [message({ id: "9601", content: "readable by the replacement" })];
+  page.threads = [];
+  await storageChanged(page);
+  assert.ok(page.prepareSignals.every((signal) => signal.aborted),
+    "the forget cleared the ticket map and left the batch running");
+  await recover(page);
+  assert.deepStrictEqual(shownIds(page), ["9601"], "fixture: recovery didn't read the channel");
+  for (const release of releases.splice(0)) release();
+  await page.settle();
+  await page.settle();
+  assert.equal(page.prepareCalls.length, inFlight,
+    `a queued group was minted for the old screen under the replacement: ${JSON.stringify(page.prepareCalls.slice(inFlight))}`);
+});
+
+test("`#3469` surfaces review: a tap's un-signalled workers mint no queued group after the forget (negative control: the generation standing still)", async () => {
+  // A long post its client split six ways. Each half arrives as a
+  // potential root of its own, so the page draws one combined row while
+  // preparation groups them as six threads — which is how a tap, whose
+  // row ordinarily sits in one thread, gets workers in flight with more
+  // queued behind them. The tap carries no abort signal, so nothing here
+  // exits by exception: the answers return whole, and only the prepared
+  // generation stops a worker shifting the next group.
+  //
+  // The forget is the speech owner's own, without the credential moving
+  // beside it. A real credential change makes the held requests throw
+  // stale in the client, and a worker that throws never shifts anything
+  // whatever the generation did; the case the generation exists for is
+  // the forget landing after the client's last check, where the answer
+  // returns exactly as it does here. The batch test above is what proves
+  // a credential change reaches this forget.
+  const tapped = async (script) => {
+    const page = newPage(new Map(), script);
+    page.threadingSupported = true;
+    page.threads = [];
+    const releases = [];
+    page.prepareHold = () => new Promise((resolve) => { releases.push(resolve); });
+    page.enableAbort();
+    await signIn(page);
+    const halves = Array.from({ length: 6 }, (_one, i) => message({
+      id: String(9651 + i), content: longMessage(String(9651 + i)),
+      timestamp: new Date(Date.UTC(2026, 7, 19, 12, 0, i)).toISOString(),
+      thread: { id: `spaces/A/threads/split${i}`, root_message_id: String(9651 + i),
+        is_root: true, reply_count: 0, reply_count_exact: true },
+    }));
+    const rows = await inReadingMode(page, halves);
+    const batch = page.prepareCalls.length;
+    assert.equal(rows[0].getAttribute("data-ids"), halves.map((one) => one.id).join(" "),
+      "fixture: the split post isn't one combined row, so a tap on it queues nothing");
+    await rows[0].dispatch("click", {});
+    await page.settle();
+    const tapCalls = page.prepareCalls.slice(batch);
+    assert.ok(tapCalls.length > 0 && tapCalls.length < 6,
+      `fixture: ${tapCalls.length} of the tap's 6 groups in flight, so none may be queued`);
+    assert.deepStrictEqual(page.prepareSignals.slice(batch), tapCalls.map(() => null),
+      "fixture: the tap's workers carry a signal, so the abort would decide this instead");
+    page.pure("readAloudOwner().forgetSpeech()");
+    for (const release of releases.splice(0)) release();
+    await page.settle();
+    await page.settle();
+    return { page, releases, batch, inFlight: batch + tapCalls.length };
+  };
+
+  const { page, inFlight } = await tapped(SCRIPT);
+  assert.equal(page.prepareCalls.length, inFlight,
+    `a queued group was minted for the forgotten screen: ${JSON.stringify(page.prepareCalls.slice(inFlight))}`);
+  assert.equal(page.players.length, 0, "the forgotten tap built a player");
+
+  // THE CONTROL: forgetting prepared speech without moving its
+  // generation, which is the shape the batch test can't see. The workers
+  // whose answers returned whole carry on down the queue.
+  const control = await tapped(await brokenModule([{ file: "src/view/voice/read-aloud.ts",
+    find: "  function forgetPreparedSpeech() {\n    preparedGeneration += 1;\n",
+    replace: "  function forgetPreparedSpeech() {\n" }]));
+  assert.ok(control.page.prepareCalls.length > control.inFlight,
+    "the control minted nothing either, so this test cannot see the generation it claims to prove");
+  for (const release of control.releases.splice(0)) release();
+  await control.page.settle();
+});
+
+test("`#3469` fold: a tap parked on the voice catalogue prepares nothing for the old credential, and an ordinary one still reads", async () => {
+  // The catalogue wait captures the credential, never the prepared
+  // generation. The control is why: the catalogue landing restores the
+  // saved voice, changing the voice forgets prepared speech, and a tap that
+  // had captured that generation first would abort itself every time.
+  const witPage = async () => {
+    const page = newPage(new Map([["vibe-talk.voice.wit-voice", "wit$remi"]]));
+    page.readAloud = { backend: "wit", label: "Wit.ai voice", playback: "audio", local_only: false,
+      pacing: { min: 50, max: 200, step: 1, own_max: 200 } };
+    page.witVoices = [{ name: "wit$remi", locale: "en_US" }, { name: "wit$clara", locale: "en_US" }];
+    let release;
+    page.witVoicesHold = new Promise((resolve) => { release = resolve; });
+    page.enableAbort();
+    await signIn(page);
+    const rows = await inReadingMode(page, [
+      message({ id: "9701", content: longMessage("9701") }),
+      message({ id: "9702", content: longMessage("9702") }),
+    ]);
+    assert.ok(page.requests.some((one) => one.includes("/api/v1/read-aloud/voices")),
+      "fixture: the catalogue was never asked for");
+    assert.deepStrictEqual(page.prepareCalls, [], "fixture: a preparation didn't wait for the catalogue");
+    // The tap's own preparation, which carries no abort signal: the batch
+    // behind it was cancelled for the tap, as it always is.
+    await rows[0].dispatch("click", {});
+    await page.settle();
+    assert.deepStrictEqual(page.prepareCalls, [], "fixture: the tap isn't parked on the catalogue");
+    return { page, releaseCatalogue: release };
+  };
+
+  const ordinary = await witPage();
+  ordinary.releaseCatalogue();
+  await ordinary.page.settle();
+  await ordinary.page.settle();
+  assert.ok(ordinary.page.prepareCalls.some((call) => call.ids.includes("9701") && call.voice === "wit$remi"),
+    `the saved voice coming back aborted an ordinary tap: ${JSON.stringify(ordinary.page.prepareCalls)}`);
+  assert.equal(ordinary.page.players.length, 1, "the ordinary tap never read");
+
+  const { page, releaseCatalogue } = await witPage();
+  page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+  page.messages = [message({ id: "9801", content: "readable by the replacement" })];
+  await storageChanged(page);
+  await recover(page);
+  assert.deepStrictEqual(shownIds(page), ["9801"], "fixture: recovery didn't read the channel");
+  releaseCatalogue();
+  await page.settle();
+  await page.settle();
+  await page.settle();
+  assert.deepStrictEqual(page.prepareCalls, [],
+    `a tap parked across the forget minted the old screen's tickets under the replacement: ${JSON.stringify(page.prepareCalls)}`);
+  assert.equal(page.players.length, 0, "the forgotten tap built a player");
+});
+
+test("`#3469` fold: the device-voice offer goes with a sign-out, slot and button, and a revocation keeps its error", async () => {
+  // Browser speech needs no token, so the standing button read a whole
+  // document out of memory after a sign-out. The button alone isn't the
+  // proof — signing out clears the error first, which hid it already — so
+  // the click is: a slot still standing would speak.
+  const failedDocument = async () => {
+    const page = newPage();
+    page.enableDeviceSpeech();
+    page.prepareFails = true;
+    await signIn(page);
+    await showDiscord(page, [message({ id: "9901", content: "the channel" })]);
+    await page.pure(`readAloudOwner().readDocument(${JSON.stringify({
+      key: "doc-old", title: "The old document", texts: ["The words only that token read."],
+    })})`);
+    await page.settle();
+    assert.equal(page.el("read-on-device").hidden, false,
+      "fixture: no device-voice offer stands to take down");
+    assert.equal(page.deviceSpeech.utterances.length, 0);
+    return page;
+  };
+
+  const signedOut = await failedDocument();
+  await signedOut.el("forget-token").click();
+  assert.equal(signedOut.el("read-on-device").hidden, true);
+  await signedOut.el("read-on-device").click();
+  await signedOut.settle();
+  assert.equal(signedOut.deviceSpeech.utterances.length, 0,
+    "the device voice read the forgotten document from memory");
+
+  // A revocation owes the reader its error, and the forget often runs
+  // inside the refusal being reported: only the button goes.
+  const page = await failedDocument();
+  assert.ok(page.el("error").textContent.length > 0, "fixture: the failed prepare said nothing");
+  await revoke(page);
+  assert.equal(page.el("read-on-device").hidden, true,
+    "the device-voice button stood over a refused token");
+  assert.match(page.el("error").textContent, /401/, "the forget erased the refusal the caller reported");
+  await page.el("read-on-device").click();
+  await page.settle();
+  assert.equal(page.deviceSpeech.utterances.length, 0);
+});
+
+test("`#3469` fold: the floating reply closes whole, Send posts nothing, and the reader's draft stays", async () => {
+  const page = newPage();
+  const data = threadData();
+  data.messages[3] = { ...data.messages[3], content: "the second run took nine minutes to finish" };
+  data.threads[1] = { ...data.threads[1], root: data.messages[3] };
+  page.threadingSupported = true;
+  page.threads = data.threads;
+  await signIn(page);
+  await showDiscord(page, data.messages);
+  const row = rowWithId(page, "203");
+  assert.ok(row, "fixture: the threaded row isn't drawn");
+  await page.selectText(wordsIn(row), null, "nine minutes");
+  const chip = page.el("selection-chip");
+  assert.equal(chip.hidden, false, "fixture: the selection offered no reply");
+  await chip.click();
+  assert.equal(page.el("quick-reply").hidden, false);
+  assert.match(page.el("quick-reply-quote").textContent, /nine minutes/);
+  page.el("quick-reply-text").value = "my unsent words";
+  await page.el("quick-reply-text").dispatch("input", {});
+  page.el("quick-reply-to-main").checked = true;
+  page.el("quick-reply-state").textContent = "an earlier sentence";
+  assert.ok(page.el("discord-log").style.minHeight,
+    "fixture: the box pinned no list, so releasing one proves nothing");
+
+  await revoke(page);
+
+  assert.deepStrictEqual([page.el("quick-reply").hidden,
+    page.el("quick-reply-quote").textContent, page.el("quick-reply-state").textContent,
+    page.el("quick-reply-text").value, page.el("quick-reply-to-main").checked, chip.hidden],
+    [true, "", "", "", false, true],
+    "the box, its quote or its tick stood after the revocation");
+  assert.equal(page.el("discord-log").style.minHeight, "",
+    "a min-height went on pinning a list the clear had emptied");
+  // The words back in the box before Send (`#3469` surfaces review): the
+  // forget empties the text too, so a Send over an empty box gets
+  // "nothing to send" from a record that survived whole, which is no
+  // proof the record went. `repliesPosted` is the wire that matters —
+  // the filter this replaced looked for `/replies`, and the send route
+  // is `/reply?ack=accepted`, so even a posted reply wouldn't have
+  // matched it.
+  page.el("quick-reply-text").value = "words typed after the forget";
+  const from = page.requests.length;
+  await page.el("quick-reply-send").click();
+  await page.settle();
+  assert.deepStrictEqual(page.repliesPosted, [],
+    "Send posted a quote of the refused token's message");
+  assert.deepStrictEqual(page.requests.slice(from).filter((one) => /^(POST|PUT) /.test(one)), [],
+    "Send posted a quote of the refused token's message, or marked it read");
+  assert.deepStrictEqual(JSON.parse(page.storage.get("vibe-talk.outgoing-messages") || "[]"), [],
+    "Send queued the forgotten reply for whatever token came next");
+  // The draft is the reader's, and it stays. Its key carries the quoted
+  // words, which is the named limit: what's gone is the box and the record
+  // Send acted on, not every copy of the words.
+  const drafts = page.storage.get("vibe-talk.quick-reply-drafts") || "";
+  assert.match(drafts, /my unsent words/, "a rotated token cost the reader their draft");
+  assert.match(drafts, /nine minutes/, "fixture: the draft's key carries no quote to name");
+
+  // A replacement is where a standing record would have done its damage.
+  page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+  page.messages = [message({ id: "9902", content: "readable by the replacement" })];
+  page.threads = [];
+  const beforeRecovery = page.requests.length;
+  await storageChanged(page);
+  await recover(page);
+  // Words in the box again, for the reason above: this is the press a
+  // standing record would have turned into a post under the new token.
+  page.el("quick-reply-text").value = "words typed under the replacement";
+  await page.el("quick-reply-send").click();
+  await page.settle();
+  await page.settle();
+  assert.deepStrictEqual(page.repliesPosted, [],
+    "the forgotten reply posted under the replacement");
+  assert.deepStrictEqual(wireFrom(page, beforeRecovery)
+      .filter((request) => /\/reply\?|\/dismiss|\/read\b/.test(request)), [],
+    `the forgotten reply reached the wire under the replacement: ${wireFrom(page, beforeRecovery)}`);
+});
+
+test("`#3469` fold: a thread heading is emptied rather than hidden, and a thread still open repaints", async () => {
+  const data = weeklyData();
+  const ordinary = { id: "thread-a", root_message_id: "9105", is_root: true, reply_count: 1,
+    reply_count_exact: true };
+  data.messages[4] = { ...data.messages[4], thread: ordinary };
+  data.messages.push(message({ id: "9107", content: "and the queue is empty again",
+    thread: { ...ordinary, is_root: false } }));
+  data.threads.push({ id: "thread-a", root: data.messages[4], title: "the deploy finished cleanly",
+    reply_count: 1, reply_count_exact: true, updated_at: data.messages[5].timestamp });
+  const { page } = await shownPage(data);
+  // The toggle has the same bug as the credential: hiding a system thread
+  // the reader stands in returns them to the list over a card still holding
+  // its root whole, tooltip and counts included.
+  await pickThread(page, "main");
+  await threadBadge(rowWithId(page, "9102")).click();
+  await page.settle();
+  const up = headerCard(page, "thread-card");
+  assert.equal(up.thread, WEEKLY, "fixture: no thread heading stands to empty");
+  assert.ok(up.text && up.title && up.age, `fixture: the card is already thin: ${JSON.stringify(up)}`);
+  await moveToggle(page, false);
+  const card = headerCard(page, "thread-card");
+  assert.deepStrictEqual([page.el("thread-heading").hidden, card.thread, card.text, card.title,
+    card.age, card.count, card.state, card.hue,
+    page.el("thread-card").getAttribute("data-system"),
+    page.el("thread-card-count").children.length, page.el("thread-card-binding").textContent],
+    [true, null, null, null, "", "", null, "", null, 0, ""],
+    "the heading was hidden with the root still in it");
+
+  // Clearing the signature beside the words is what makes this work: a
+  // thread still open after a toggle would otherwise look already drawn and
+  // stand blank.
+  await threadBadge(rowWithId(page, "9105")).click();
+  await page.settle();
+  const before = headerCard(page, "thread-card");
+  assert.equal(before.thread, "thread-a", "fixture: the ordinary thread didn't open");
+  assert.ok(before.text, "fixture: the ordinary thread drew no heading");
+  await moveToggle(page, true);
+  const after = headerCard(page, "thread-card");
+  assert.equal(after.thread, "thread-a");
+  assert.equal(after.text, before.text, "a thread still open stood blank after the toggle");
+  assert.ok(after.title && after.age);
+
+  // And the credential, through the same shared half.
+  await revoke(page);
+  const gone = headerCard(page, "thread-card");
+  assert.deepStrictEqual([gone.thread, gone.text, gone.title, gone.age, gone.count],
+    [null, null, null, "", ""], "the root stood in hidden DOM after the revocation");
+});
+
+test("`#3469` surfaces review: the side column's card empties and repaints, and its region keeps no thread's name on a phone", async () => {
+  // The right column follows the left's code through `paintSideThreadCard`,
+  // and nothing staged it. Its scroller's name didn't follow at all where
+  // the column wasn't up, because only a render renamed the region and
+  // that render returns early there.
+  const data = weeklyData();
+  const ordinary = { id: "thread-a", root_message_id: "9105", is_root: true, reply_count: 1,
+    reply_count_exact: true };
+  data.messages[4] = { ...data.messages[4], thread: ordinary };
+  data.messages.push(message({ id: "9107", content: "and the queue is empty again",
+    thread: { ...ordinary, is_root: false } }));
+  data.threads.push({ id: "thread-a", root: data.messages[4], title: "the deploy finished cleanly",
+    reply_count: 1, reply_count_exact: true, updated_at: data.messages[5].timestamp });
+  const { page } = await shownPage(data);
+  await twoColumns(page);
+  await threadBadge(rowWithId(page, "9102")).click();
+  await page.settle();
+  const up = headerCard(page);
+  assert.equal(up.thread, WEEKLY, "fixture: the weekly thread isn't on the right");
+  assert.ok(up.text && up.title && up.age, `fixture: the side card is already thin: ${JSON.stringify(up)}`);
+  assert.match(page.el("side-scroll").getAttribute("aria-label"), /^Thread: /,
+    "fixture: the region doesn't name the thread, so losing the name proves nothing");
+
+  await moveToggle(page, false);
+  const card = headerCard(page);
+  assert.deepStrictEqual([card.thread, card.text, card.title, card.age, card.count,
+    card.state, card.hue, page.el("side-thread-card").getAttribute("data-system"),
+    page.el("side-thread-card-count").children.length],
+    [null, null, null, "", "", null, "", null, 0],
+    "the side card kept the root the toggle took away");
+  assert.equal(page.el("side-scroll").getAttribute("aria-label"), "Thread list");
+
+  // An ordinary thread still open on the right repaints after a toggle,
+  // signature and system chip included, as the left column's does.
+  await threadBadge(rowWithId(page, "9105")).click();
+  await page.settle();
+  const before = headerCard(page);
+  assert.equal(before.thread, "thread-a", "fixture: the ordinary thread didn't open on the right");
+  assert.ok(before.text, "fixture: the ordinary thread drew no side card");
+  await moveToggle(page, true);
+  const after = headerCard(page);
+  assert.equal(after.thread, "thread-a");
+  assert.equal(after.text, before.text, "a side thread still open stood blank after the toggle");
+  assert.ok(after.title && after.age);
+
+  // The phone, where the column isn't up and no render renames anything.
+  await page.setDesk(false);
+  await page.settle();
+  assert.equal(inTwoColumns(page), false, "fixture: the side column is still up");
+  assert.match(page.el("side-scroll").getAttribute("aria-label"), /^Thread: /,
+    "fixture: narrowing already renamed the region, so the forget has nothing to prove");
+  await revoke(page);
+  const gone = headerCard(page);
+  assert.deepStrictEqual([gone.thread, gone.text, gone.title, gone.age, gone.count],
+    [null, null, null, "", ""], "the side root stood in hidden DOM after the revocation");
+  assert.equal(page.el("side-scroll").getAttribute("aria-label"), "Thread list",
+    "the side scroller kept the thread's name on a phone");
+});
+
+test("`#3469` fold: Settings' timers stop on a refusal, and reopening reads the new credential's answers", async () => {
+  const page = newPage();
+  page.channelRegistrationSupported = true;
+  page.channelDiscoverySupported = true;
+  page.messageCache = messageCacheStatus();
+  page.upstreamClearSupported = true;
+  page.upstreamClear.set(CHANNEL.id, { provider_name: page.chatProviderName, supported: true,
+    mode: "on", failures: 0, pending: false });
+  page.history.set(CHANNEL.id, { channel_id: CHANNEL.id, server_mode: "full", mode: "full",
+    settable: true, messages: 12400, walking: true, complete: false, cycle_pages: 140,
+    queue_position: 0, now_ms: Date.UTC(2026, 9, 27, 22, 0) });
+  // A listing the server hasn't finished, which Browse repolls.
+  page.directoryAnswers = [{ entries: [], next_cursor: null, truncated: false, pending: true }];
+  page.upstreamClearNow = (held) => ({ outcome: "waiting", state: held });
+  // Off at first sight, so Apply has the reader's own message to mark.
+  page.storage.set("vibe-talk.voice.mark-own-read", "0");
+  // A prompt of the owner's own, so Restore can arm its destructive press.
+  page.voicePrompt = { ...page.voicePrompt, system_prompt: "My own prompt",
+    system_prompt_edited: true };
+  await signIn(page);
+  await showDiscord(page, [
+    message({ id: "9903", content: "mine, so own-read has something to mark", ...OWN }),
+    message({ id: "9904", content: "somebody else's" }),
+  ]);
+  // Each timer by its own id, taken around the act that armed it: other work
+  // shares these delays, so a count at a delay would judge that too.
+  const armed = async (ms, act) => {
+    const before = new Set(page.timers.keys());
+    await act();
+    await page.settle();
+    await page.settle();
+    return [...page.timers].filter(([id, timer]) => !before.has(id) && timer.ms === ms)
+      .map(([id]) => id);
+  };
+  const HISTORY_MS = sourceConstant("CHANNEL_HISTORY_QUEUED_RECHECK_MS");
+  const historyTimer = await armed(HISTORY_MS, () => page.el("open-settings").click());
+  const DIRECTORY_MS = sourceConstant("DIRECTORY_TICK_MS");
+  const directoryTimer = await armed(DIRECTORY_MS, () => page.el("open-browse-channels").click());
+  const UPSTREAM_MS = sourceConstant("UPSTREAM_CLEAR_RECHECK_MS");
+  const upstreamTimer = await armed(UPSTREAM_MS, () => page.el("upstream-clear-push").click());
+  // Own-read's receipt, with a fresh confirmation armed beside it.
+  await page.el("own-read-apply").click();
+  await page.el("own-read-apply").click();
+  await page.settle();
+  await page.el("own-read-apply").click();
+  // Restore's confirmation beside them (`#3469` surfaces review): the
+  // comment naming agent settings a box that arms no timer was wrong,
+  // and this press is the one that deletes the prompt.
+  const restoreTimer = await armed(sourceConstant("CLEAR_ARMED_MS"),
+    () => page.el("restore-voice-system-prompt").click());
+  assert.equal(page.el("restore-voice-system-prompt").textContent, "Delete your copy?",
+    "fixture: Restore didn't arm");
+
+  assert.ok(page.el("channel-history-progress").textContent.length > 0,
+    "fixture: History read nothing");
+  assert.equal(page.el("own-read-undo").hidden, false, "fixture: no own-read receipt stands");
+  for (const [name, ids] of [["History", historyTimer], ["Browse", directoryTimer],
+      ["Clear unread", upstreamTimer], ["Restore", restoreTimer]]) {
+    assert.equal(ids.length, 1, `fixture: ${name} armed ${ids.length} timers, not one`);
+    assert.ok(page.timers.has(ids[0]), `fixture: ${name}'s timer went before the refusal`);
+  }
+  const settingsRequests = () => page.requests.filter((one) =>
+    /channel-directory|upstream-clear|\/history|own-read/.test(one)).length;
+
+  const routes = { timeline: page.timeline, channelPage: page.channelPage };
+  await revoke(page);
+
+  // The timers themselves, not only the requests: a refused token sends
+  // nothing now, so an unchanged request count alone would pass with every
+  // timer still turning against it.
+  assert.deepStrictEqual([historyTimer, directoryTimer, upstreamTimer, restoreTimer]
+      .map(([id]) => page.timers.has(id)),
+    [false, false, false, false], "a Settings timer survived the refusal");
+  assert.equal(page.el("restore-voice-system-prompt").textContent, "Restore the shipped prompt",
+    "Restore stayed armed for the next credential");
+  const asked = settingsRequests();
+  for (const ms of [DIRECTORY_MS, UPSTREAM_MS, HISTORY_MS, sourceConstant("CHANNEL_HISTORY_RECHECK_MS")]) {
+    page.expireTimers(ms);
+  }
+  await page.settle();
+  assert.equal(settingsRequests(), asked, "Settings asked something after the refusal");
+  assert.deepStrictEqual([page.el("channel-directory-list").children.length,
+    page.el("upstream-clear-state").textContent, page.el("upstream-clear-mode").value,
+    page.el("channel-history-progress").textContent, page.el("channel-history-mode").value,
+    page.el("channel-history-default").textContent, page.el("own-read-undo").hidden,
+    page.el("own-read-state").textContent],
+    [0, "", "off", "", "default", "Server default", true, ""],
+    "a Settings answer stood in the DOM after the refusal");
+  assert.equal(page.el("own-read-apply").textContent, "Apply to existing messages",
+    "the confirmation stayed armed for the next credential");
+  await page.el("own-read-undo").click();
+  await page.settle();
+  assert.equal(settingsRequests(), asked, "the forgotten receipt restored something");
+
+  // Reopening under a replacement reads its answers rather than drawing the
+  // ones the forget took. The channel routes go back to the fixture's own.
+  page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+  page.messages = [message({ id: "9905", content: "readable by the replacement" })];
+  page.upstreamClear.get(CHANNEL.id).mode = "dry_run";
+  page.history.set(CHANNEL.id, { ...page.history.get(CHANNEL.id), messages: 431, queue_position: undefined });
+  page.directory = [{ source: "room/new", name: "The replacement's room", channel_id: null }];
+  Object.assign(page, routes);
+  await storageChanged(page);
+  await recover(page);
+  const beforeReopen = settingsRequests();
+  await page.el("open-settings").click();
+  await page.settle();
+  await page.settle();
+  assert.ok(settingsRequests() > beforeReopen, "reopening Settings read nothing");
+  assert.equal(page.el("upstream-clear-mode").value, "dry_run",
+    "Clear unread drew the old credential's answer");
+  assert.match(page.el("channel-history-progress").textContent, /431/,
+    "History drew the old credential's answer");
+  // Browse too (`#3469` surfaces review), which nothing reopened before:
+  // the pending listing the forget stopped isn't resumed, and opening
+  // the panel reads the replacement's directory.
+  const directoryCalls = page.directoryCalls.length;
+  await page.el("open-browse-channels").click();
+  await page.settle();
+  assert.equal(page.directoryCalls.length, directoryCalls + 1,
+    "reopening Browse read nothing, or resumed the forgotten listing beside a fresh read");
+  assert.deepStrictEqual(page.el("channel-directory-list").children
+      .map((row) => row.children[0].textContent), ["The replacement's room"],
+    "Browse drew the old credential's entries");
+  // And Restore's press, under the replacement: it arms, it doesn't act.
+  await page.el("restore-voice-system-prompt").click();
+  await page.settle();
+  assert.deepStrictEqual(page.voicePromptCalls, [],
+    "the press the old credential armed deleted the prompt under the replacement");
+  assert.equal(page.el("restore-voice-system-prompt").textContent, "Delete your copy?",
+    "fixture: the press didn't arm afresh");
+});
+
+test("`#3469` surfaces review: Browse's settle path reads and adopts nothing across a credential change", async () => {
+  // A conflict whose channel-list read is held on the wire, which is the
+  // interval the settle path left open: it caught whatever that read
+  // threw and read the directory anyway, before asking whose work it was.
+  const directoryButton = (page, name) => {
+    const row = page.el("channel-directory-list").children
+      .find((one) => one.children[0].textContent === name);
+    assert.ok(row, `fixture: no Browse row for ${name}`);
+    return row.children.find((kid) => kid.tagName === "button");
+  };
+  const pickerHas = (page, id) => page.el("discord-channel").children
+    .some((option) => String(option.value) === String(id));
+  const settling = async () => {
+    const page = browsingPage();
+    page.addChannelConflict = true;
+    page.addChannelConflictListed = true;
+    await openBrowser(page);
+    let release;
+    page.channelListHold = new Promise((resolve) => { release = resolve; });
+    const pressed = directoryButton(page, "Room 00").click();
+    await page.settle();
+    assert.equal(page.channelListReads, 1,
+      "fixture: the settle path never asked for the channel list");
+    return { page, pressed, calls: page.directoryCalls.length,
+      release: () => { page.channelListHold = null; release(); } };
+  };
+
+  // Another tab's replacement, before recovery's zero timer can prove it.
+  // The client throws the held read stale, and the directory read behind
+  // it used to go out under the unproven token and draw its entries.
+  const swapped = await settling();
+  swapped.page.messages = [message({ id: "9912", content: "readable by the replacement" })];
+  swapped.page.directory = [{ source: "room/new", name: "The replacement's room", channel_id: null }];
+  swapped.page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+  await storageChanged(swapped.page);
+  const from = swapped.page.requests.length;
+  swapped.release();
+  await swapped.pressed;
+  await swapped.page.settle();
+  assert.deepStrictEqual(wireFrom(swapped.page, from), [],
+    "the settle path read the directory under a token nobody had proved");
+  assert.equal(swapped.page.directoryCalls.length, swapped.calls);
+  assert.deepStrictEqual([swapped.page.el("channel-directory-list").children.length,
+    swapped.page.el("channel-directory-state").textContent,
+    swapped.page.el("channel-directory-add-state").textContent], [0, "", ""],
+    "the settle path drew entries or a sentence over the clear");
+  // Recovery, then Browse afresh: the replacement's own directory, read
+  // once, rather than anything the held settle left owing.
+  await recover(swapped.page);
+  await swapped.page.el("open-settings").click();
+  await swapped.page.settle();
+  await swapped.page.el("open-browse-channels").click();
+  await swapped.page.settle();
+  assert.equal(swapped.page.directoryCalls.length, swapped.calls + 1,
+    "reopening Browse didn't read exactly once");
+  assert.deepStrictEqual(swapped.page.el("channel-directory-list").children
+      .map((row) => row.children[0].textContent), ["The replacement's room"]);
+
+  // A refused token is quieter and still wrong: the load stands down in
+  // the client, and its failure path used to leave an owed request and a
+  // failure sentence over the clear.
+  const refused = await settling();
+  await revoke(refused.page);
+  refused.release();
+  await refused.pressed;
+  await refused.page.settle();
+  assert.equal(refused.page.directoryCalls.length, refused.calls);
+  assert.deepStrictEqual([refused.page.el("channel-directory-list").children.length,
+    refused.page.el("channel-directory-state").textContent,
+    refused.page.el("channel-directory-add-state").textContent,
+    refused.page.el("channel-directory-retry").hidden], [0, "", "", true],
+    "a refused token left a failure sentence or a retry over the clear");
+
+  // The microtask the client can't cover, on both success paths. A real
+  // credential change makes the held request throw stale, so the only way
+  // an answer returns whole to a reset Browse is the forget landing
+  // after the client's last check and before the caller resumes.
+  // Resetting Browse without moving the credential puts the caller in
+  // exactly that position, and `resets` is the one guard left.
+  const late = await settling();
+  late.page.pure("channelDirectoryBox.reset()");
+  late.release();
+  await late.pressed;
+  await late.page.settle();
+  assert.equal(late.page.directoryCalls.length, late.calls,
+    "the settle path read the directory for a list that had gone");
+  assert.ok(!pickerHas(late.page, late.page.registeredChannelId),
+    "the settle path adopted the old channel list over the reset");
+
+  const added = browsingPage();
+  await openBrowser(added);
+  let answer;
+  added.addChannelHold = new Promise((resolve) => { answer = resolve; });
+  const adding = directoryButton(added, "Release Train").click();
+  await added.settle();
+  assert.equal(added.addChannelCalls.length, 1, "fixture: the add isn't on the wire");
+  added.pure("channelDirectoryBox.reset()");
+  added.addChannelHold = null;
+  answer();
+  await adding;
+  await added.settle();
+  assert.ok(!pickerHas(added, added.registeredChannelId),
+    "an answered add adopted the old credential's channel list over the reset");
+  assert.deepStrictEqual([added.el("channel-directory-list").children.length,
+    added.el("channel-directory-add-state").textContent], [0, ""]);
+});
+
+test("`#3469` surfaces follow-up: a refusal reaches the channel box and the cache question, neither of which arms a timer", async () => {
+  // The page's one forget, not the boxes called by hand: the unit tests
+  // hold each request in its gap, and this is what proves the hooks are
+  // wired beside the other Settings boxes. The channel box had no
+  // generation at all, and the cache box's question stood until
+  // client-config next applied.
+  const page = newPage();
+  page.messageCache = messageCacheStatus();
+  await signIn(page);
+  await page.el("open-settings").click();
+  await page.settle();
+  await page.el("message-cache-erase").click();
+  assert.equal(page.el("message-cache-confirm").hidden, false,
+    "fixture: Erase asked nothing");
+  await page.el("open-add-channel").click();
+  page.el("new-channel-id").value = "1110000000000000002";
+  page.el("new-channel-label").value = "second team";
+  let answer;
+  page.addChannelHold = new Promise((resolve) => { answer = resolve; });
+  const adding = page.el("add-channel").click();
+  await page.settle();
+  assert.equal(page.addChannelCalls.length, 1, "fixture: the add isn't on the wire");
+  assert.match(page.el("add-channel-state").textContent, /Checking/,
+    "fixture: the box isn't saying the add is travelling");
+  const listReads = page.channelListReads;
+
+  await revoke(page);
+
+  assert.equal(page.el("message-cache-confirm").hidden, true,
+    "the destructive question stood over the refusal");
+  assert.equal(page.el("add-channel-state").textContent, "",
+    "a travelling add's line stood for work nothing will finish");
+  // The answer the old credential was offered, taken now.
+  await page.el("message-cache-confirm-yes").click();
+  await page.settle();
+  assert.deepStrictEqual(page.messageCacheCalls, [],
+    "a question asked under the refused token erased the cache");
+  // And the add itself, answered after the refusal: the client throws it
+  // stale, which the box used to word as an ordinary failure over the
+  // clear, beside a picker it had no business rebuilding.
+  page.addChannelHold = null;
+  answer();
+  await adding;
+  await page.settle();
+  assert.equal(page.el("add-channel-state").textContent, "",
+    "an add on the wire said something over the refusal");
+  assert.equal(page.channelListReads, listReads, "the forgotten add read the list again");
+  assert.ok(!page.el("discord-channel").children
+    .some((option) => String(option.value) === "1110000000000000002"),
+    "the forgotten add put its channel in the picker");
+});
+
+test("`#3469` fold: speech reads a refusal the shared way, and a body that drops after the forget says nothing", async () => {
+  const tapPage = async () => {
+    const page = newPage();
+    page.prepareFails = true;
+    await signIn(page);
+    const rows = await inReadingMode(page, [message({ id: "9911", content: longMessage("9911") })]);
+    return { page, row: rows[0] };
+  };
+  // A gateway spelling the code without the rest of this server's body. The
+  // client kept every row for this, and speech used to wipe the page.
+  const gateway = await tapPage();
+  gateway.page.speakAnswer = () => ({
+    ok: false, status: 401, text: async () => JSON.stringify({ error: "unauthenticated" }),
+  });
+  await gateway.row.dispatch("click", {});
+  await gateway.page.settle();
+  await gateway.page.settle();
+  assert.deepStrictEqual(gateway.page.speakCalls, ["9911"], "fixture: the tap never fetched speech");
+  assert.deepStrictEqual(shownIds(gateway.page), ["9911"],
+    "a gateway's JSON wiped the page through a speech fetch");
+  assert.match(gateway.page.el("status").textContent, /could not read that message aloud: HTTP 401/);
+
+  // The audio body itself, dropped after the credential went. The fetch was
+  // guarded and the body wasn't, so the raw failure reached the error panel
+  // over a read the forget had already stopped.
+  const { page, row } = await tapPage();
+  let drop;
+  page.speakAnswer = () => ({
+    ok: true, status: 200,
+    blob: () => new Promise((_resolve, reject) => { drop = reject; }),
+  });
+  await row.dispatch("click", {});
+  await page.settle();
+  assert.deepStrictEqual(page.speakCalls, ["9911"], "fixture: no speech body is on the wire");
+  await revoke(page);
+  assert.match(page.el("error").textContent, /401/);
+  const status = page.el("status").textContent;
+  drop(new TypeError("Failed to fetch"));
+  await page.settle();
+  await page.settle();
+  assert.match(page.el("error").textContent, /401/,
+    "a dropped speech body put its own failure over the refusal");
+  assert.equal(page.el("status").textContent, status,
+    "a read the forget stopped worded a failure on the status line");
+});
+
+test("`#3469` surfaces review: a player the forget paused can't stop the replacement's read by rejecting late", async () => {
+  // A split post read in parts, its second part's `play()` held where a
+  // browser may answer it whenever it likes. Every event beside that
+  // catch asked for the read's ticket; the catch didn't, so the device
+  // tail or the stop was whatever read had come next's to suffer.
+  const page = newPage();
+  page.threadingSupported = true;
+  page.threads = [];
+  page.prepareFails = true;
+  await signIn(page);
+  const halves = [0, 1].map((i) => message({
+    id: String(9921 + i), content: longMessage(String(9921 + i)),
+    timestamp: new Date(Date.UTC(2026, 7, 19, 12, 0, i)).toISOString(),
+    thread: { id: `spaces/A/threads/play${i}`, root_message_id: String(9921 + i),
+      is_root: true, reply_count: 0, reply_count_exact: true },
+  }));
+  const rows = await inReadingMode(page, halves);
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  await page.settle();
+  assert.equal(page.players.length, 2,
+    `fixture: ${page.players.length} players for a two-part read`);
+  let refuse;
+  page.players[1].play = () => new Promise((_resolve, reject) => { refuse = reject; });
+  await page.players[0].end();
+  await page.settle();
+  assert.ok(refuse, "fixture: the second part was never started");
+
+  page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+  page.messages = [message({ id: "9923", content: longMessage("9923") })];
+  page.threads = [];
+  await storageChanged(page);
+  await recover(page);
+  assert.deepStrictEqual(shownIds(page), ["9923"], "fixture: recovery didn't read the channel");
+  page.pure("setReadingMode(true)");
+  await page.settle();
+  await rowWithId(page, "9923").dispatch("click", {});
+  await page.settle();
+  await page.settle();
+  const current = page.players.at(-1);
+  assert.equal(page.pure("readAloudOwner().nowPlaying?.id"), "9923",
+    "fixture: the replacement isn't reading");
+  assert.equal(current.paused, false);
+
+  refuse(new Error("the play() request was interrupted by a call to pause()"));
+  await page.settle();
+  await page.settle();
+  assert.equal(page.pure("readAloudOwner().nowPlaying?.id"), "9923",
+    "a player the forget paused stopped the replacement's read");
+  assert.equal(current.paused, false, "the replacement's player was paused by the old read");
+  assert.doesNotMatch(page.el("status").textContent, /could not be played/,
+    "the old read worded its failure over the replacement's");
 });

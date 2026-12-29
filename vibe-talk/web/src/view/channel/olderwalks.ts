@@ -2884,6 +2884,10 @@ function renderOlderControl() {
     farMeasures.clear();
     foldCache = null;
     identityCache = null;
+    // Retention rather than reuse (`#3469` fold): its key carries the search
+    // ticket the forget above just moved, so it wouldn't be served again,
+    // but the grouped messages themselves stayed in memory.
+    bucketHitsCache = null;
     threadSearchStart = null;
     hideBucketChips();
     if (how === "credential") return;

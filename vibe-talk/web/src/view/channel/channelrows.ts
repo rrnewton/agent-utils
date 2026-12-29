@@ -118,6 +118,8 @@ export interface ChannelRowsDependencies extends ChannelRenderPassDependencies {
   scheduleBackSync(): void;
   guardQuietly<T>(fn: () => T): (...args: unknown[]) => Promise<unknown>;
   markReadUpstream(id: string): Promise<unknown>;
+  /** Capture the credential an act belongs to (`#3469` fold); required. */
+  captureCredential(): () => boolean;
   storedSlackOpen(): string;
   isPinnedId(id: unknown): boolean;
   togglePin(messages: Message[]): Promise<unknown>;
@@ -1013,6 +1015,8 @@ export function createChannelRows(deps: ChannelRowsDependencies): ChannelRows {
   }
 
   async function markReadThroughHere(row: HTMLElement, upstreamId: string): Promise<void> {
+    const stands = deps.captureCredential();
+    if (!stands()) return;
     const thread = row.getAttribute("data-unpack-thread");
     const main = row.hasAttribute("data-main-row");
     const rows = [...((row.parentNode || el("discord-log")) as HTMLElement).children]
@@ -1054,9 +1058,11 @@ export function createChannelRows(deps: ChannelRowsDependencies): ChannelRows {
         }
         return;
       }
+      if (!stands()) return;
       await deps.markReadUpstream(upstreamId);
       upstream = true;
     }
+    if (!stands()) return;
     deps.setStatus(upstream ? `Marked ${count} read here and in ${service}.` : `Marked ${count} read.`);
   }
 

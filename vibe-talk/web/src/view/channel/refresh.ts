@@ -65,7 +65,7 @@ export interface ChannelRefreshDependencies {
   columnWork: { active(): TimelineColumn };
   columns: { main: TimelineColumn; side: TimelineColumn };
   inColumn<T>(column: TimelineColumn, fn: () => T): T;
-  loadDiscord(options?: TimelineReadOptions): Promise<void>;
+  loadDiscord(options?: TimelineReadOptions): Promise<boolean>;
   loadTimeline(options?: TimelineReadOptions): Promise<void>;
   foldLateTimelinePage(payload: TimelineResponse, read: TimelineAbandonedRead): void;
   renderChannelLoading(on: boolean, quiet?: boolean, background?: boolean): void;
@@ -222,9 +222,11 @@ function pollDiscord(): void {
       const beforeSignIn = replayLedger.started();
       refused = !serverFacts.configApplied() && !(await signIn());
       const since = replayLedger.started();
-      // `#3207`: sign-in's reopen read goes at once now; where it went, it is
-      // this poll's read, not one beside it.
-      if (!refused && since === beforeSignIn) await loadDiscord({ keepPosition: true, reason: "poll" });
+      // `#3207`: sign-in's reopen read goes at once now, and the ledger moving
+      // is how this poll knows a threaded one went. Only timeline reads move
+      // it (`#3469` core review), so a plain channel still gets read again
+      // below, as it did before the debt became unconditional.
+      if (!refused && since === beforeSignIn) refused = !(await loadDiscord({ keepPosition: true, reason: "poll" }));
       // `#229 desktop-two-column`. And the right column's thread, or its list of threads: another
       // view, one delta, never Main's again — nor the thread's again, when it was selected under
       // Main's read and read for that (`#231 two-column-polish`).

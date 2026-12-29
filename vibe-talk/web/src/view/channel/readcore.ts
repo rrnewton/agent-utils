@@ -478,7 +478,8 @@ export interface TimelineView {
    * nothing. Hidden, the store takes it and nothing paints. True where it applied.
    */
   applyLiveMutation(edit: Message | null, removedId: string | null, channel: string, fromTail: boolean, hidden: boolean): boolean;
-  loadDiscord(options?: TimelineReadOptions): Promise<void>;
+  /** False only where the screen wasn't the token's and the read stood down (`#3469` fold). */
+  loadDiscord(options?: TimelineReadOptions): Promise<boolean>;
   placeReplyTarget(entry: { replyTo?: unknown; channel?: string }): Promise<string | null>;
   loadOlder(signal?: CancelSignal): Promise<void> | null;
   maybeLoadOlder(): void;
@@ -3202,18 +3203,28 @@ function heldRowAfter(position: { anchorId?: string | null; anchorTop?: number; 
  *   arrived. `readAs` is only the word the read sends the server (`readReasonOf`), and decides nothing.
  */
 
-async function loadDiscord(options?: TimelineReadOptions): Promise<void> {
-  screenBelongsToToken();
-  if (providerFacts.threading()) return loadTimeline(options);
+async function loadDiscord(options?: TimelineReadOptions): Promise<boolean> {
+  // The answer matters (`#3469` fold). A mismatch just ran the whole credential
+  // forget, so reading on would ask under a token nobody has proved — and,
+  // before the screen was claimed for a saved replacement, it was how a manual
+  // read cleared a session sign-in had just proved and then read behind the
+  // clear. It answers false for exactly that, because leaving quietly wasn't
+  // safe where every caller stood: one reading the side column in the same
+  // continuation read the cleared side under the unproven replacement before
+  // recovery's zero timer fired, the screen having been claimed for that
+  // token by the clear itself. Every other way out answers true, a queued or
+  // held read included, since the credential stands and the side is its to read.
+  if (!screenBelongsToToken()) return false;
+  if (providerFacts.threading()) { await loadTimeline(options); return true; }
   // `remote-ops-audit` W7. As for a timeline read (`loadTimeline`).
   const holdKey = abandonedReads.holdKey();
-  if (abandonedReads.held(holdKey, options)) return;
+  if (abandonedReads.held(holdKey, options)) return true;
   const generation = ++loadState().generation;
   const keepPosition = Boolean(options && options.keepPosition);
   const channel = selectedChannelId();
   if (!channel) {
     setStatus(deps.noChannelWords);
-    return;
+    return true;
   }
   // Not a timeline read: no view's read is out (`channelReads.readContext`). `#3205`: its
   // holder's identity is the channel, so switching channel preempts it and a poll does not.
@@ -3225,7 +3236,7 @@ async function loadDiscord(options?: TimelineReadOptions): Promise<void> {
   };
   if (!channelReads.claim(null, hold)) {
     if (!channelReads.preempt?.(column, String(channel), options)) queueDiscordLoad(options);
-    return;
+    return true;
   }
   const area = el("scroll-area");
   const position = channelReadPosition(area);
@@ -3255,17 +3266,17 @@ async function loadDiscord(options?: TimelineReadOptions): Promise<void> {
         if (late && typeof late === "object") readLedger.noteSent(late, sent);
         drawChannelPage(late, area, landedReadPosition(area, true, false));
       }), hold.cancellation);
-    if (hold.preempted) return;
+    if (hold.preempted) return true;
     // When it was sent, for `noteBookmark`: a bookmark write settled since speaks over it.
     if (payload && typeof payload === "object") readLedger.noteSent(payload, sent);
     if (!currentDiscordLoad(generation, channel, false)) {
-      return;
+      return true;
     }
     renderChannelLoading(false);
     // Where the reader is now, not where they were when the read went out. `#280 scroll-stability`.
     drawChannelPage(payload, area, landedReadPosition(area, keepPosition, position.wasAtNewest));
   } catch (error) {
-    if (hold.preempted) return;
+    if (hold.preempted) return true;
     if (currentDiscordLoad(generation, channel, false)) {
       noteChannelReadFailure(error);
       // `#3505`: the reading settled, though it brought nothing — an offline reopen still
@@ -3276,6 +3287,7 @@ async function loadDiscord(options?: TimelineReadOptions): Promise<void> {
   } finally {
     await finishDiscordLoad(column);
   }
+  return true;
 }
 
 /**

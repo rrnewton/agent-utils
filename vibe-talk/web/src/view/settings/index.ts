@@ -69,6 +69,8 @@ export type { HealthBanner, HealthBannerDependencies, HealthBannerPosting } from
 export type { ClientConfig, ClientConfigDependencies, ClientConfigLike, ReadAloudConfigTarget } from "./clientconfig.ts";
 export { SAVE_LABEL, createSignIn } from "./signin.ts";
 export type { SignIn, SignInDependencies } from "./signin.ts";
+export { CREDENTIAL_RECOVERY_RETRY_MS, createCredentialRecovery } from "./credentialrecovery.ts";
+export type { CredentialRecovery, CredentialRecoveryDependencies } from "./credentialrecovery.ts";
 export { createSettingsSyncGlue } from "./syncglue.ts";
 export type { SettingsSyncGlue, SettingsSyncGlueDependencies, SettingsSyncLike, SettingsSyncViewLike } from "./syncglue.ts";
 export { mountHelpScreen } from "./helpscreen.ts";

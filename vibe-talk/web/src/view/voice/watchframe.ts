@@ -109,6 +109,9 @@ export function createWatchFrame(deps: WatchFrameDependencies): WatchFrameOwner 
     }
     if (!is("LiveMessageEvent", payload)) return undefined;
     if (payload.self_posted) deps.noteSelfAuthor(payload.message.author_id);
+    // Plain, as the channel stream's echo is (`#3469` fold): the entry
+    // carries any ask-only mark itself, so this ask can't post a remainder
+    // a credential forget left to the reader.
     if (payload.self_posted && typeof payload.client_key === "string") deps.settleFromServer(payload.client_key);
     deps.voiceCall().relayToAgent(payload.message, payload.self_posted, payload.replayed, {
       fromTail: payload.from_tail === true,

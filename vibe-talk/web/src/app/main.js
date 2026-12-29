@@ -45,6 +45,7 @@ import {DISCORD_POLL_MS,
   createWatchAll,
   isCursorRefusal,} from "../core/sync/index.ts";
 import {DISMISSED_SENDS_DAYS,
+  DISCUSS_DRAFTS_KEY,
   QUICK_DRAFTS_KEY,
   createChannelDrafts,
   createDraftLedger,
@@ -123,6 +124,7 @@ import {CANNED_PROMPTS,
   createSettingsSyncGlue,
   createStoredScreen,
   createSignIn,
+  createCredentialRecovery,
   mountChannelDirectory,
   mountChannelHistory,
   mountChannelSettings,
@@ -414,6 +416,27 @@ const serverAccess = createServerAccess({
   systemReads: () => ({ shown: systemShown(), epoch: systemEpoch }),
 });
 const { browserPorts, deviceStorage, deviceStorageOnUse, clockOnUse, windowStorage, deviceSettings, credentialStore, token, signedOutByRename, credential, theServer, api, apiDecoded, within, actorFor } = serverAccess;
+
+/**
+ * The credential one act belongs to, captured as the act starts, as a closure
+ * answering whether it still stands (`#3469` fold).
+ *
+ * The central client judges each request, but it can't answer for the work
+ * around one: a loop that issues its next request, a queue that reaches the
+ * wire half a minute later, or a continuation that puts captured rows back
+ * all ask whose work they are only if they took this at the start. Capturing
+ * at the wire instead is the bug itself, since by then the replacement token
+ * is simply what's held and a body built under the old credential travels
+ * under the new one. A capture the session stood down — a replacement it just
+ * noticed and forgot, no token, or a refused one — answers false from the
+ * first ask, so an act with nowhere to land doesn't start.
+ *
+ * @returns {() => boolean} whether the credential captured now still stands
+ */
+function captureCredential() {
+  const capture = credential().capture();
+  return () => capture !== null && credential().stands(capture);
+}
 
 // `#2577 settings-reload-loses-change`. The synced settings as this load found them, and this device's record of
 // what it last agreed with the server, taken here, before the sign-in reads any stored value as this page reads it:
@@ -868,6 +891,9 @@ function voiceCall() {
     get noteUserTextForSpokenYes() { return voiceTranscript().noteUserTextForSpokenYes; },
     get line() { return voiceTranscript().line; },
     get recordTurn() { return voiceTranscript().recordTurn; },
+    get recordingCredential() { return voiceTranscript().recordingCredential; },
+    get recordingStoodDown() { return voiceTranscript().recordingStoodDown; },
+    get captureCredential() { return captureCredential; },
     get reportHeard() { return voiceTranscript().reportHeard; },
     get heardTyped() { return voiceTranscript().heardTyped; },
     set heardTyped(value) { voiceTranscript().heardTyped = value; },
@@ -999,6 +1025,8 @@ function voiceTranscript() {
   intoView: (element, block, inline) => scrollKeeping.intoView(element, block, inline),
   noteConfirmedSent: (ids) => ownPosts.noteConfirmed(ids),
     get session() { return voiceCall().session; },
+    get captureCredential() { return captureCredential; },
+    get forgetCallCredentialWork() { return voiceCall().forgetCredentialWork; },
     get el() { return el; },
     get leftEl() { return leftEl; },
     get api() { return api; },
@@ -1707,16 +1735,44 @@ const discussView = createDiscussView({
   restoreMessages: (ids) => restoreMessages(ids),
   onFollowupTyped: (text, scope) => {
     discussDraftKey = { channel: scope.channelId, thread: String(scope.threadId ?? ""), scope: "discuss" };
+    // The device copy first, at every keystroke (`#3469` fold), so the sync
+    // standing down with a credential never takes the words with it.
+    const home = discussDraftHome(discussDraftKey);
+    if (text.trim()) discussDrafts.set(home, text); else discussDrafts.delete(home);
+    discussDrafts.save();
     draftSync.noteTyped(discussDraftKey, text);
   },
-  onFollowupCleared: (scope) => {
-    el("discuss-draft-offer").hidden = true;
-    discussDraftOffer = null;
-    void draftSync.clear({ channel: scope.channelId, thread: String(scope.threadId ?? ""), scope: "discuss" });
+  onFollowupCleared: (scope, text) => {
+    const key = { channel: scope.channelId, thread: String(scope.threadId ?? ""), scope: /** @type {"discuss"} */ ("discuss") };
+    // Only the words that went (`#3469` fold review): a landing after
+    // the panel closed clears its own question, and a device copy the
+    // reader has moved on from isn't that question any more. The
+    // offer bar belongs to the scope on screen, so a late landing for
+    // another scope leaves it alone too.
+    const kept = discussDrafts.get(discussDraftHome(key));
+    if (kept !== undefined && kept.trim() !== text) return;
+    if (discussDraftKey && discussDraftHome(discussDraftKey) === discussDraftHome(key)) {
+      el("discuss-draft-offer").hidden = true;
+      discussDraftOffer = null;
+    }
+    discussDrafts.delete(discussDraftHome(key));
+    discussDrafts.save();
+    void draftSync.clear(key);
   },
   onDiscussOpened: (scope) => {
     discussDraftKey = { channel: scope.channelId, thread: String(scope.threadId ?? ""), scope: "discuss" };
-    void offerSyncedDraft(discussDraftKey, el("discuss-followup"), el("discuss-draft-offer"), el("discuss-draft-offer-text"), () => {});
+    // This scope's own words, never the last scope's left in the box. Typed
+    // words are saved as they're typed, so restoring here loses nothing
+    // where the scope hasn't moved.
+    const box = el("discuss-followup");
+    const home = discussDraftHome(discussDraftKey);
+    box.value = discussDrafts.get(home) ?? "";
+    el("discuss-draft-offer").hidden = true;
+    discussDraftOffer = null;
+    void offerSyncedDraft(discussDraftKey, box, el("discuss-draft-offer"), el("discuss-draft-offer-text"), (text) => {
+      if (text.trim()) discussDrafts.set(home, text); else discussDrafts.delete(home);
+      discussDrafts.save();
+    });
   },
   // `#1388` landing 1: the strike reads the page's read (Done) set — the
   // Done marks made here at once, and the store's folded dismissals.
@@ -2056,6 +2112,14 @@ const quickDrafts = createChannelDrafts({ storage: deviceStorageOnUse(), makeRoo
 /** `#2858`: thread titles by channel box key, on the device beside the drafts; never synced. */
 const threadTitles = createChannelDrafts({ storage: deviceStorageOnUse(), makeRoom: () => messageCache.dropMessageCache(), key: "vibe-talk.thread-titles" });
 
+/** `#3469` fold. The Discuss follow-up's words on this device, by channel and thread. */
+const discussDrafts = createChannelDrafts({ storage: deviceStorageOnUse(), makeRoom: () => messageCache.dropMessageCache(), key: DISCUSS_DRAFTS_KEY });
+
+/** Where a Discuss scope's words live on this device. */
+function discussDraftHome(key) {
+  return `${key.channel}\n${key.thread}`;
+}
+
 /**
  * `#2859 vibe-talk-composer-at-autocomplete`. Which people each box has picked to mention, by
  * the key its draft is kept under, on the device beside the drafts (web/src/core/outbox
@@ -2086,7 +2150,11 @@ const draftSync = createDraftSync({
   // As the offer is: no draft traffic before the token is proven, and none
   // on a read-scope sign-in — drafts are the owner's unsent words and the
   // server refuses a reader for them. A refused call is kept as pending
-  // words and flushed once the page may sync.
+  // words and flushed once the page may sync, while the credential they were
+  // typed under stands (`#3469` fold): this gate used to be the trap, since
+  // the forget unapplied the config, the sync threw here, and its catch kept
+  // the words pending for the replacement to PUT.
+  captureCredential,
   transport: {
     getDrafts: async (channel) => {
       if (!serverFacts.configApplied() || serverFacts.tokenScope() !== "write") throw new Error("draft sync is not available yet");
@@ -2143,15 +2211,27 @@ let discussDraftKey = /** @type {import("../core/outbox/index.ts").SyncedDraftKe
 let lastOfferFetch = { id: "", at: 0 };
 
 /** Fetch the channel's synced drafts and offer the one for `key`, if any. */
-async function offerSyncedDraft(key, box, offerBar, offerText, remember, attempts = 40) {
-  if (!key.channel) return;
+async function offerSyncedDraft(key, box, offerBar, offerText, remember, attempts = 40, stands = captureCredential()) {
+  // The box has to still be this key's (`#3469` fold review). The
+  // credential was checked and the scope wasn't, so a fetch — or one
+  // of the retries below — settling after the reader moved channel,
+  // thread or Discuss scope adopted the old scope's words into the
+  // new scope's box, and `remember` then saved them there. The scope
+  // the reader moved to makes its own call.
+  const sameKey = (other) => Boolean(other) && other.channel === key.channel &&
+    other.thread === key.thread && other.scope === key.scope;
+  const inScope = () => sameKey(key.scope === "discuss" ? discussDraftKey : mainDraftKey());
+  if (!key.channel || !stands() || !inScope()) return;
   // Nothing is read before /client-config has proved the token: a refused
   // reopen is sign-in's story to tell, and a draft read must not race it.
   // The restore can run first, so an unproven page asks again shortly; a
-  // refused token never proves, and the asking simply runs out.
+  // refused token never proves, and the asking simply runs out. One capture
+  // rides every retry (`#3469` fold): twenty seconds of asking used to be
+  // twenty seconds in which to adopt a replacement and put its draft, or its
+  // offer, into a box the forget had just cleared.
   if (!serverFacts.configApplied() || serverFacts.tokenScope() !== "write") {
     if (attempts > 0) {
-      setTimeout(() => void offerSyncedDraft(key, box, offerBar, offerText, remember, attempts - 1), 500);
+      setTimeout(() => void offerSyncedDraft(key, box, offerBar, offerText, remember, attempts - 1, stands), 500);
     }
     return;
   }
@@ -2167,6 +2247,7 @@ async function offerSyncedDraft(key, box, offerBar, offerText, remember, attempt
   } catch {
     return; // Offline or refused: the device copy stands, nothing is offered.
   }
+  if (!stands() || !inScope()) return;
   const remote = drafts.find((draft) => draft.thread_id === key.thread && draft.scope === key.scope) ?? null;
   const decision = decideDraftOffer(remote, box.value, draftSyncDeviceId());
   if (decision.kind === "adopt") {
@@ -2837,9 +2918,10 @@ const doneAct = createDoneAct({
   timeOf: (m, field) => timeOf(m, field),
   token: () => token(), tokenFingerprint: (t) => tokenFingerprint(t),
   undoLabel: (d) => undoLabel(d), undoName: (text) => undoName(text),
-  voiceTranscript: () => voiceTranscript(), writeInBatches: (route, ids, landed) => writeInBatches(route, ids, landed),
+  voiceTranscript: () => voiceTranscript(), writeInBatches: (route, ids, landed, stands) => writeInBatches(route, ids, landed, stands),
+  captureCredential,
 });
-const { doneState, noteArchived, dismissalName, drawUndoLabel, renderTodoControls, backlogIsArmed, disarmBacklog, armBacklog, toggleArchived, markRowDone, forgetDoneFlash, drawDoneFlash, drawDoneFlashes, unflashIds, unflashDone, flashDone, refreshAfterInboxChange, renderDoneChange, putBackRowsOff, queueInboxWrite, inboxWriteOwner, inboxPost, sendLeftOverInboxWrites, noteInboxWrite, settleInboxWrite, noteDoneSaving, doneSaved, dismissMessages, dealtWithWords, markReadUpstream, restoreMessages, mirrorArchived, doneSaving } = doneAct;
+const { doneState, noteArchived, dismissalName, drawUndoLabel, renderTodoControls, backlogIsArmed, disarmBacklog, armBacklog, toggleArchived, markRowDone, forgetDoneFlash, drawDoneFlash, drawDoneFlashes, unflashIds, unflashDone, flashDone, refreshAfterInboxChange, renderDoneChange, putBackRowsOff, queueInboxWrite, inboxWriteOwner, forgetWork: forgetDoneWork, inboxPost, sendLeftOverInboxWrites, noteInboxWrite, settleInboxWrite, noteDoneSaving, doneSaved, dismissMessages, dealtWithWords, markReadUpstream, restoreMessages, mirrorArchived, doneSaving } = doneAct;
 
 /** @typedef {import("../core/channels/index.ts").ReplyTally} ReplyTally */
 /** Reply counts and the way down to them: web/src/view/channel's now (`createReplyCounts`, `#624`). */
@@ -2893,8 +2975,9 @@ const sentRead = createSentRead({
   doneArchived: () => doneState().archived,
   inboxLedger: () => inboxLedger,
   inboxWriteOwner: () => inboxWriteOwner(),
-  queueInboxWrite: (act) => queueInboxWrite(act),
-  inboxPost: (path, body) => inboxPost(path, /** @type {any} */ (body)),
+  queueInboxWrite: (stands, act) => queueInboxWrite(stands, act),
+  inboxPost: (path, body, stands) => inboxPost(path, /** @type {any} */ (body), stands),
+  captureCredential,
   toggleArchived: (ids, row, options) => toggleArchived(ids, row, options),
   bookmarkAnchor: (channel) => bookmarkAnchor(channel),
   setStatus: (text) => setStatus(text),
@@ -4357,7 +4440,8 @@ const keyboard = createKeyboardComposition({
   selectedChannelId: () => selectedChannelId(),
   markRowDone: (ids, row) => markRowDone(ids, row),
   doneSaved: (ids) => doneSaved(ids),
-  markReadInService: (channel, id, threadId) => markReadInService(channel, id, threadId),
+  markReadInService: (channel, id, threadId, stands) => markReadInService(channel, id, threadId, stands),
+  captureCredential,
   doneReadWords: (mark, also) => doneReadWords(mark, also),
   serviceReadWords: (mark, also) => serviceReadWords(mark, also),
   localReadWords: (wasDone, also) => localReadWords(wasDone, also),
@@ -5463,6 +5547,7 @@ const pageVisibility = createPageVisibility({
   noteVisibleAt: (at) => { voiceCall().visibleAt = at; },
   awayMs: (at) => awayClock.show(at),
   resumeOutgoingRetries: () => resumeOutgoingRetries(),
+  recoverCredential: () => recoverCredentialOnReturn(),
   catchUpHiddenArrivals: () => catchUpHiddenArrivals(),
   replyArrowsOwed: () => Boolean(replyArrows().owed),
   measureReplyArrows: () => clientDebug.span("reply-arrows", () => measureReplyArrows()),
@@ -6202,7 +6287,7 @@ const heldDone = createHeldDone({
   readLedger, providerFacts, channelStore,
   selectedChannelId: () => selectedChannelId(), selection: () => selection(),
   pinsView: () => pinsView(), stillToDo: (message, done) => stillToDo(message, done),
-  inboxPost: (route, body) => inboxPost(route, /** @type {any} */ (body)),
+  inboxPost: (route, body, stands) => inboxPost(route, /** @type {any} */ (body), stands),
 });
 const { markHeldDone, doneSettlesHere, settleHeldDone, heldDonePart, writeInBatches } = heldDone;
 
@@ -6701,7 +6786,8 @@ const readingBookmark = createReadingBookmark({
   leftById: (id) => /** @type {any} */ (leftEl(id)),
   bumpEpoch: () => readLedger.bump(),
   deviceStorage: deviceStorageOnUse,
-  queueWrite: (write) => queueInboxWrite(write),
+  queueWrite: (stands, write) => queueInboxWrite(stands, write),
+  captureCredential,
   putBookmark: (channel, body) => apiDecoded("BookmarkResponse", `/api/v1/channels/${encodeURIComponent(channel)}/bookmark`,
     { method: "PUT", body }),
   removeBookmark: (channel, revision) => {
@@ -7033,16 +7119,17 @@ function applySystemToggle(read) {
   // for a channel client-config then replaces is dropped on return by its own check.
   if (channel) ensurePins();
   if (!read || !channel) {
-    // A late capability owes the channel its read itself (`#3469` review). Sign-in
-    // doesn't always: an offline reopen may already have spent its read, after which
-    // `oweChannelRead` refuses, and a manual Save-token retry would leave the page
-    // blank until the next poll: a load with the switch on clears the restored covers a
-    // threaded channel drew from, and a plain channel whose rows this cleared can sit
-    // the same way once any timeline read has gone out in the session. Owing again replaces any older
+    // A late capability owes the channel its read itself (`#3469` review).
+    // Sign-in owes one unconditionally now (`#3469` fold), but this can also
+    // arrive on a client-config nobody signed in through — the delivery
+    // interval, a Recheck — and a load with the switch on clears the restored
+    // covers a threaded channel drew from either way. Owing again replaces any older
     // debt with the count standing now, so a spent read can't invalidate it and an
     // untouched debt stays the one read it was; `payReopenRead` reads the entered
-    // channel and its side column, and the poll sees the ledger move rather than
-    // reading Main twice. Covers are already gone, so the reason can't make it a delta.
+    // channel and its side column. The poll sees the ledger move only where
+    // that read was a timeline one (`#3469` core review), so a plain Main can
+    // still be read a second time behind it. Covers are already gone, so the
+    // reason can't make it a delta.
     if (!read && channel) reopenReadOwed.owe(replayLedger.started());
     return;
   }
@@ -7050,8 +7137,7 @@ function applySystemToggle(read) {
   // under the other, and the replay it would send is the old state's news.
   startChannelStream(channel);
   guardQuietly(async () => {
-    await timelineView.loadDiscord({ keepPosition: true, reason: "reset" });
-    await readSideColumn("reset");
+    if (await timelineView.loadDiscord({ keepPosition: true, reason: "reset" })) await readSideColumn("reset");
   })();
 }
 
@@ -7087,6 +7173,12 @@ function forgetReadSurfaces(how, shown = false, gone = new Set()) {
   unpackReadQueue.forget();
   unpackWatch.stop();
   cardsDrawn.forget();
+  // Both thread headings emptied, not merely hidden (`#3469` fold). This is
+  // the shared half because the toggle has the same bug: hiding a system
+  // thread the reader stands in returns them to the list over a card still
+  // holding its root whole. A thread still open repaints below the toggle,
+  // since the signature went with the words.
+  threadCardHead.forget();
   if (how === "toggle") postFactoLabelsRef?.forgetRevisions();
   channelReads.payCursor();
   for (const column of [columns.main, columns.side]) {
@@ -7118,6 +7210,57 @@ function forgetReadSurfaces(how, shown = false, gone = new Set()) {
 }
 
 /**
+ * Proving another tab's replacement, and the panes a proved token reads for
+ * (`#3469` fold, core review): one owner in
+ * web/src/view/settings/credentialrecovery.ts, which says why the channel
+ * poll can't own the retry and what a hidden page owes instead. Sign-in is
+ * read as it's called, since its owner stands further down this file.
+ */
+const credentialRecovery = createCredentialRecovery({
+  token: () => token(),
+  refused: () => credential().refused(),
+  configApplied: () => serverFacts.configApplied(),
+  hidden: () => document.hidden,
+  signIn: () => signIn(),
+  setTimeout: (run, ms) => setTimeout(run, ms),
+  clearTimeout: (timer) => clearTimeout(timer),
+});
+/** A forget emptied the standing panes, and no proved token has read for them since. */
+let standingPanesForgotten = false;
+
+function scheduleCredentialRecovery() {
+  credentialRecovery.schedule();
+}
+
+/** The page is back: a proof a hidden page owed, or had armed, goes now. */
+function recoverCredentialOnReturn() {
+  credentialRecovery.onReturn();
+}
+
+/**
+ * The panes a forget emptied where they stood, read again under a proved
+ * token (`#3469` fold). Lists come back, not the reader's place in them:
+ * Documents' chain and the transcript day went with the credential that read
+ * them, and promising either back would promise what the clear took away.
+ * Discuss isn't here, deliberately — its sync refuses to aim a forgotten
+ * panel at anything until the next open, and the panel is closed anyway.
+ */
+function recoverStandingPanes() {
+  if (!standingPanesForgotten) return;
+  standingPanesForgotten = false;
+  // A Documents deep link is the reopen's, document and all, and sign-in has
+  // just shown it; showing the list over that would take the document away.
+  if (screens.view() === "docs" && documentsQueryValue("v") !== "docs") {
+    void documentsView.show();
+  }
+  if (transcriptsViewActive) {
+    // The index afresh, since the forget left it unloaded. A failure leaves
+    // the empty list standing, as opening it by hand would.
+    void transcriptsView.open().catch(() => {});
+  }
+}
+
+/**
  * The credential went — refused outright, replaced, or signed out — and
  * everything it read goes with it (`#3469` review). This is the one owner for
  * all three, because they differ only in what the caller does next: a refusal
@@ -7140,10 +7283,16 @@ function forgetReadSurfaces(how, shown = false, gone = new Set()) {
  * bookmarks, stars, coverage, folds, search words and every device or synced
  * preference: a rotated token on their own device shouldn't cost them their
  * bookmarks. What's cleared is what the server told this credential, in memory
- * and in the DOM, hidden DOM included.
+ * and in the DOM, the hidden thread cards and the cleared reply box included.
+ * That claim has edges, and they're named where they stand below rather than
+ * left for a reader to find: the core channel directory and client-config's
+ * deployment facts wait for sign-in to restate them, a few Settings answers
+ * that arm nothing stay beside them, the status line keeps a refusal's own
+ * sentence, and a kept draft keeps the words it quotes.
  */
 function forgetCredential(why) {
   credential().invalidate();
+  standingPanesForgotten = true;
   stopChannelStream();
   stopWatchAll();
   stopDiscordPolling();
@@ -7153,7 +7302,54 @@ function forgetCredential(why) {
   readHolds.forget();
   mutationRefresh.forget();
   // Before the lists go: stopping sends redraws outgoing rows as it works.
+  // It also marks every entry not sent ask-only, and the dismissed sends
+  // take the same mark in the same act, since they weren't in the outbox
+  // for it to reach (`#3469` fold).
   stopOutgoingSends();
+  dismissedSends.markAskOnly();
+  // The queued writes (`#3469` fold), in the activity block with the rest of
+  // what acts on its own. Their checks at every boundary are what stop a
+  // write crossing; these hooks take down what no check reaches — the Undo
+  // offer and its chip's words, the counts a new act mustn't inherit, retries
+  // sleeping in a dead queue, a proposal card whose handle is a write waiting
+  // for a tap — and they keep new work from waiting behind any of it. The
+  // unconfirmed sends are owed an ask at the next proved token, an ask only.
+  forgetDoneWork();
+  forgetBookmarks();
+  draftSync.forget();
+  // Only where a call owner already stands: the lazy accessor would build one
+  // on a page that never had a call, for a forget with nothing to stand down.
+  if (pageVoiceTranscript) pageVoiceTranscript.forgetCredentialWork();
+  unconfirmedSends.forget();
+  // Settings' own timers (`#3469` fold), here with the rest of the activity
+  // rather than with the surfaces. Browse repolls a pending listing and
+  // retries an add, Clear unread asks about a waiting press every few
+  // seconds and History rechecks its channel, and each of them read its
+  // answer separately from client-config, so naming the channel directory
+  // a residual never covered them. Their answers go in the same act, which
+  // is what makes reopening Settings read the new credential's. The answers
+  // the other boxes hold — the cache box, identities, agent settings — stay,
+  // a named residual: several redraw from client-config, and clearing them
+  // is a bigger question about what a deployment fact is than stopping a
+  // stray timer. Agent settings do arm one, though, whatever this comment
+  // said before (`#3469` surfaces review): Restore's confirmation, whose
+  // second press deletes the owner's copy of the prompt, so the armed press
+  // goes here even where the answers don't. The channel box and the cache
+  // box arm none, and neither was safe for it (`#3469` surfaces follow-up).
+  // The channel box had no generation at all, so an add, a Remove or a Put
+  // back already on the wire adopted the old credential's whole list over
+  // the clear, and a lost answer read that list again under the unproven
+  // replacement; its generation is the credential's alone, so a service
+  // switch costs the list nothing there, unlike Browse. The cache box's
+  // erase question stood until client-config next applied, which a
+  // recovery that fails offline never does.
+  ownReadApply.forget();
+  channelSettings.forget();
+  channelDirectoryBox.reset();
+  upstreamClearBox.forget();
+  channelHistoryBox.forget();
+  agentSettings.forget();
+  serverCacheBox.forget();
   settingsSync().forget();
   serverFacts.forgetCredential();
   forgetReadSurfaces("credential");
@@ -7169,6 +7365,11 @@ function forgetCredential(why) {
   transcriptsChannelPlace = null;
   threadPresence.forget();
   documentsView.forget();
+  // The floating reply (`#3469` fold), whichever reply rode in it: the
+  // docked one the channel's clear already put away wasn't the only box,
+  // and a Documents reply's send is a closure the Documents forget above
+  // can't reach. Its draft stays, as the docked one's does.
+  quoteOwner.forget();
   discussView.forget();
   readAloudOwner().forgetSpeech();
   // Another device's draft was read with this token; the local draft behind it
@@ -7182,13 +7383,27 @@ function forgetCredential(why) {
   // The channel's share last among the reads: it drops the device cache, clears
   // the screen and opens the channel view again over nothing.
   forgetMessages();
+  // The rebuild above doesn't redraw the Done controls, so the Undo chip
+  // would stand over the clear with the old message's opening words in it,
+  // offering a restore of an offer that no longer exists.
+  eachColumn(renderTodoControls);
   renderChannelNavigation();
   renderThreadSelect();
   syncUnreadReplies();
-  // A token another tab saved is unproven here, not refused: the poll proves
-  // it before it reads, as it does for a page that opened offline, rather
-  // than leaving an empty page with nothing behind it.
-  if (why === "replaced" && token()) scheduleDiscordPoll();
+  // A token another tab saved is unproven here, not refused, so it gets its
+  // proof at once (above) rather than an empty page with a poll behind it.
+  // No token at all is another tab signing out, and the page belongs on the
+  // sign-in screen rather than an empty main one. The local paths can't reach
+  // either branch: an invalid token is still present, and a local sign-out or
+  // save forgets before it changes storage, then shows what it should itself.
+  if (why === "replaced") {
+    if (token()) scheduleCredentialRecovery();
+    else {
+      credentialRecovery.stop();
+      setTokenState(noTokenSentence());
+      showScreen("signin");
+    }
+  }
 }
 
 /** The reader moved the switch here (`#3469`); Settings says what it did. */
@@ -7376,6 +7591,7 @@ const channelRows = createChannelRows({
   scheduleBackSync,
   guardQuietly,
   markReadUpstream,
+  captureCredential,
   storedSlackOpen: () => deviceSettings().get(DEVICE_SETTINGS.slackOpen),
   isPinnedId: (id) => isPinnedId(id),
   filterToLabel: (label, row) => filterToLabel(label, row),
@@ -8005,7 +8221,8 @@ const pinnedMessagesOwner = createPinnedMessages({
   currentChannelId,
   activePins: () => columnWork.active().pins,
   readPins: (channel) => apiDecoded("PinsResponse", `/api/v1/channels/${encodeURIComponent(channel)}/pins`),
-  writePin: (channel, id, request) => queueInboxWrite(() => apiDecoded("PinChangeResponse",
+  captureCredential,
+  writePin: (channel, id, request, stands) => queueInboxWrite(stands, () => apiDecoded("PinChangeResponse",
     `/api/v1/channels/${encodeURIComponent(channel)}/pins/${encodeURIComponent(id)}`,
     request ? { method: "PUT", body: request() } : { method: "DELETE" })),
   guard: (run) => guardQuietly(run)(),
@@ -9134,6 +9351,7 @@ const sideThreadActs = createSideThreadActs({
     columns.side.gather = freshGatherState();
   },
   forgetCards: () => cardsDrawn.forget(),
+  nameSideRegion: (name) => nameSideRegion(name),
   sideColumnUp: () => sideColumnUp(),
   threadListShown: () => layoutShown.threadList(),
   loadSideDiscord: (options) => timelineView.loadDiscord(/** @type {any} */ (options)),
@@ -9666,9 +9884,7 @@ const mutationRefresh = createMutationRefresh({
   busy: () => channelReads.busy(),
   read: async () => {
     const since = replayLedger.started();
-    await timelineView.loadDiscord({ keepPosition: true, reason: "mutation" });
-
-
+    if (!(await timelineView.loadDiscord({ keepPosition: true, reason: "mutation" }))) return;
     // An edit may be in the thread on the right. `#229 desktop-two-column`.
     await readSideColumn("mutation", since);
   },
@@ -9768,7 +9984,7 @@ const { persist: persistOutgoingMessages, load: loadOutgoingMessages, observe: o
  */
 const unconfirmedSends = createUnconfirmedSends({
   ids: () => outbox.ids(),
-  settle: (id) => settleFromServer(id),
+  settle: (id, askOnly) => settleFromServer(id, askOnly),
 });
 /**
  * Sending what the outbox holds (web/src/core/outbox `createOutboxDispatch`,
@@ -9965,6 +10181,15 @@ el("discuss-save-draft").addEventListener("click", () => {
 el("discuss-draft-use").addEventListener("click", () => {
   if (!discussDraftOffer) return;
   el("discuss-followup").value = discussDraftOffer.text;
+  // The device copy too (`#3469` fold review), as the main composer's
+  // Use does through `rememberChannelDraft`: the box alone meant the
+  // next open restored the older words over the ones just chosen.
+  if (discussDraftKey) {
+    const home = discussDraftHome(discussDraftKey);
+    if (discussDraftOffer.text.trim()) discussDrafts.set(home, discussDraftOffer.text);
+    else discussDrafts.delete(home);
+    discussDrafts.save();
+  }
   el("discuss-draft-offer").hidden = true;
   discussDraftOffer = null;
 });
@@ -10381,8 +10606,15 @@ const welcome = createWelcome({
     }
   },
   checkAgain: async () => {
+    // A whole config, so it takes sign-in's capture (`#3469` core review):
+    // a forget queued behind the client's last check must not have the old
+    // credential's channels, scope and stream applied over its clear.
+    const stands = captureCredential();
+    if (!stands()) return false;
     try {
-      applyClientConfig(await readClientConfig());
+      const config = await readClientConfig();
+      if (!stands()) return false;
+      applyClientConfig(config);
       return channelDirectory.channels().length > 0;
     } catch (_error) {
       return false;
@@ -10407,7 +10639,11 @@ const { signIn, saveToken, forgetToken, setTokenState, noTokenSentence } = creat
   config: () => readClientConfig(),
   applyClientConfig: (config) => { applyClientConfig(config); discussView.sync(); readAloudOwner().tryRestoreReader(); },
   forgetMessages: () => forgetCredential(),
-  reviveCredential: () => credential().revive(),
+  adoptCredential: (expected) => credential().adopt(expected),
+  claimScreen: () => screenIdentity.claim(tokenFingerprint(token())),
+  captureCredential: () => captureCredential(),
+  recoverStandingPanes: () => recoverStandingPanes(),
+  retrySignInLater: () => credentialRecovery.retryLater(),
   showError: (text) => showError(text),
   setStatus: (text) => setStatus(text),
   refusalSentence: (error) => refusalSentence(error),
@@ -10423,7 +10659,8 @@ const { signIn, saveToken, forgetToken, setTokenState, noTokenSentence } = creat
   reopenSavedView: () => {
     reopenSavedView();
     // `#1781 vibe-talk-first-run-welcome-channel-default`. Sign-in lands on the Channel by
-    // default: owe its first read (the reopen may already be settled), and a genuine first
+    // default: owe its read (the reopen may already be settled, and a forget may have
+    // emptied it since any read went out), and a genuine first
     // run meets the Welcome once the main screen is up.
     oweChannelRead();
     restoreTranscriptsOnce();
@@ -11356,6 +11593,7 @@ application.track(mountKeptSends({
   forgetDismissedSends: () => forgetDismissedSends(),
 }));
 channelDrafts.load();
+discussDrafts.load();
 threadTitles.load();
 mentionPicks.load();
 // `#819 voice-page-quoted-reply-and-draft-chip`. The quick replies' drafts, and where every draft is.
@@ -12349,3 +12587,16 @@ if (typeof setInterval === "function") setInterval(async () => {
   if (!token() || document.hidden || credential().refused()) return;
   try { renderPushDelivery(await readClientConfig()); } catch (_error) { /* the next read says */ }
 }, 30_000);
+// Another tab changed storage (`#3469` fold). A capture would notice a
+// replaced token at the next request anyway, but a page with its stream down
+// and its poll stopped may make no request for a long while, and the reader
+// would be looking at the old credential's rows meanwhile. The event's key
+// is ignored deliberately: the token's key is private to the settings
+// package, the check is one read and a string compare, and a
+// `localStorage.clear()` sends a null key that a keyed listener would miss.
+// A storage event never fires in the tab that made the change, so a local
+// save can't trip it. Here at the end, where every owner the forget touches
+// already exists.
+if (typeof window.addEventListener === "function") {
+  window.addEventListener("storage", () => { credential().recheck(); });
+}

@@ -137,7 +137,7 @@ export interface DiscussViewDependencies {
   /** `#1840`: the follow-up box's words as typed, for cross-device sync. */
   onFollowupTyped?(text: string, scope: DiscussScope): void;
   /** `#1840`: a follow-up went out; its synced draft is done. */
-  onFollowupCleared?(scope: DiscussScope): void;
+  onFollowupCleared?(scope: DiscussScope, text: string): void;
   /** `#1840`: the panel opened on a scope; offer its synced draft. */
   onDiscussOpened?(scope: DiscussScope): void;
   /** The channel on screen: the parent channel even in a thread. */
@@ -570,7 +570,7 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
     isOwnNow: (id: string) => deps.isOwnNow?.(id) ?? false,
     enterSends: () => deps.enterSends?.() ?? true,
     onFollowupTyped: (text, scope) => deps.onFollowupTyped?.(text, scope),
-    onFollowupCleared: (scope) => deps.onFollowupCleared?.(scope),
+    onFollowupCleared: (scope, text) => deps.onFollowupCleared?.(scope, text),
     onDiscussOpened: (scope) => deps.onDiscussOpened?.(scope),
     onBusy(on) {
       busy = on;

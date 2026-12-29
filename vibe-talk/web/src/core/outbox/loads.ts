@@ -52,7 +52,7 @@ export interface OutboxLoads {
   load(): void;
   observe(messages: readonly { id: unknown; channel_id: unknown }[]): void;
   noteEcho(id: string): void;
-  settleFromServer(id: string): void;
+  settleFromServer(id: string, askOnly?: boolean): void;
   receiptRetires(entry: LiveOutgoingEntry, drawn: ReadonlySet<string>): boolean;
   armSentReceipt(entry: LiveOutgoingEntry, due?: number): void;
 }
@@ -101,6 +101,19 @@ function loadOutgoingMessages(): void {
     // the next message waits for a Retry of its own, and what stood behind it still waits behind
     // it, so one tap drains the rest.
     for (const entry of queued) {
+      // Not an ask-only one (`#3469` fold). What was queued when the page
+      // closed was an ask waiting its turn — the saved copy keeps the entry's
+      // flag but not that attempt's marker — and restoring it to the queue
+      // would hand a later pump a post nobody decided on. One that may have
+      // posted comes back unconfirmed, so this load's settle asks about it
+      // and only asks; the rest stay the reader's, as a queue with nothing
+      // ahead of it does. An entry no forget met keeps the queue above.
+      if (entry.askOnly) {
+        Object.assign(entry, entry.mayHavePosted
+          ? { state: "unconfirmed", phase: "", detail: "This page closed before delivery was confirmed." }
+          : { state: "failed", phase: "" });
+        continue;
+      }
       Object.assign(entry, { state: "sending", phase: "queued", detail: "" });
       if (outgoingBlocker(entry)) {
         deps.noteQueuedUnder(entry.id);
@@ -145,9 +158,19 @@ function noteOutgoingEcho(id: string): void {
   deps.onChange();
 }
 
-function settleFromServer(id: string): void {
+function settleFromServer(id: string, askOnly = false): void {
   const entry = outbox.get(id);
-  if (!entry || entry.state !== "unconfirmed" || !IDEMPOTENCY_KEY.test(entry.id) || outgoingRetries.has(id) ||
+  if (!entry) return;
+  // `#3469` fold. The limit is the entry's, not this call's: the forget
+  // marked it, so the stream echoes and holds that ask plainly later meet
+  // the same entry and get the same answer. A forget's settle also marks
+  // whatever it meets, settleable or not, since an entry that reached the
+  // outbox after the forget stopped the sends wasn't there to mark then.
+  if (askOnly && entry.state !== "sent" && !entry.askOnly) {
+    entry.askOnly = true;
+    persistOutgoingMessages();
+  }
+  if (entry.state !== "unconfirmed" || !IDEMPOTENCY_KEY.test(entry.id) || outgoingRetries.has(id) ||
       !currentCredential()) return;
   entry.resolveOnly = { detail: entry.detail };
   entry.state = "sending";

@@ -65,6 +65,12 @@ export interface DraftSyncDependencies {
   cancel(handle: unknown): void;
   /** A sync landed; `replaced` names the different words it replaced, if any. */
   onSaved(key: SyncedDraftKey, replaced: SyncedDraft | null): void;
+  /**
+   * Capture the credential an act belongs to, as a closure answering whether
+   * it still stands (`#3469` fold). Required, since an optional one with a
+   * permissive default is exactly how a unit stays unguarded.
+   */
+  captureCredential(): () => boolean;
 }
 
 /** How long typing must sit idle before it syncs by itself. */
@@ -105,11 +111,26 @@ export interface DraftSync {
   fetchChannel(channel: string): Promise<SyncedDraft[]>;
   /** Retry what a failed sync kept, latest words per scope only. */
   flushPending(): Promise<void>;
+  /**
+   * The credential went (`#3469` fold): every debounce cancelled and pending
+   * sync emptied, with nothing sent. The words themselves aren't this
+   * owner's to drop — the device copy behind every scope is the draft, and
+   * the reader syncs it again deliberately by typing or pressing Save.
+   */
+  forget(): void;
 }
 
 /** The sync over `deps`; one pending latest text per scope, nothing more. */
 export function createDraftSync(deps: DraftSyncDependencies): DraftSync {
-  const pending = new Map<string, { key: SyncedDraftKey; text: string; picks: MentionPick[] }>();
+  // Each entry carries the credential its words were typed under (`#3469`
+  // fold). Clearing this map alone couldn't be the boundary: a flush walks a
+  // snapshot of it, and a sync already on the wire put itself back in its
+  // catch-all. The transport gate worked against the page too, since the
+  // forget made the config unapplied, the call threw "not available yet",
+  // and the catch kept the words pending for the next online flush to PUT
+  // under the replacement.
+  interface Pending { key: SyncedDraftKey; text: string; picks: MentionPick[]; stands: () => boolean }
+  const pending = new Map<string, Pending>();
   const timers = new Map<string, unknown>();
   const idOf = (key: SyncedDraftKey): string =>
     `${key.channel}\n${key.thread}\n${key.scope}`;
@@ -122,15 +143,23 @@ export function createDraftSync(deps: DraftSyncDependencies): DraftSync {
     }
   }
 
-  async function sync(key: SyncedDraftKey, text: string, picks: MentionPick[]): Promise<void> {
+  async function sync(entry: Pending): Promise<void> {
+    const { key, text, picks, stands } = entry;
     const id = idOf(key);
+    // Not this scope's pending words any more — a newer keystroke, a clear,
+    // or the credential forget replaced them while a flush held its snapshot.
+    if (pending.get(id) !== entry) return;
+    if (!stands()) {
+      pending.delete(id);
+      return;
+    }
     try {
       if (!text.trim()) {
         await deps.transport.deleteDraft(key.channel, {
           thread_id: key.thread || undefined,
           scope: key.scope,
         });
-        pending.delete(id);
+        if (pending.get(id) === entry) pending.delete(id);
         return;
       }
       const answer = await deps.transport.putDraft(key.channel, {
@@ -141,17 +170,39 @@ export function createDraftSync(deps: DraftSyncDependencies): DraftSync {
         device_id: deps.deviceId(),
         device_label: deps.deviceLabel(),
       });
+      // The client's last check and this landing aren't one step, so a forget
+      // queued between them still keeps "Draft saved" off the cleared page.
+      if (!stands()) {
+        if (pending.get(id) === entry) pending.delete(id);
+        return;
+      }
+      // Deleted during the flight — cleared on sending, or the box emptied:
+      // nothing is pending any more, so this landing doesn't say "saved"
+      // over words that went. The request itself couldn't be cancelled, and
+      // whether the server took it before or after a clear's DELETE is the
+      // wire's ordering, which stays a residual here.
+      if (!pending.has(id)) return;
       // A newer keystroke during the flight keeps its own pending words.
-      if (pending.get(id)?.text === text) pending.delete(id);
+      if (pending.get(id) === entry) pending.delete(id);
       deps.onSaved(key, answer.replaced);
     } catch {
-      // Offline or refused: the device copy is the draft; retry later.
-      pending.set(id, { key, text, picks });
+      // Offline or refused: the device copy is the draft; retry later, but
+      // only while the credential these words were typed under stands, and
+      // only where they're still this scope's pending words. A clear during
+      // the flight deleted them, and a missing entry was once put back here
+      // for the next flush to PUT again, resurrecting a draft the reader had
+      // just sent or discarded; a newer keystroke replaced them likewise.
+      if (!stands()) {
+        if (pending.get(id) === entry) pending.delete(id);
+        return;
+      }
+      if (pending.get(id) === entry) pending.set(id, entry);
     }
   }
 
   return {
     noteTyped(key, text, picks = []) {
+      const stands = deps.captureCredential();
       const id = idOf(key);
       cancelTimer(id);
       // Blank words are no draft: nothing to sync, and no timer left armed
@@ -160,27 +211,41 @@ export function createDraftSync(deps: DraftSyncDependencies): DraftSync {
         pending.delete(id);
         return;
       }
-      pending.set(id, { key, text, picks: mentionPicksOf([...picks]) });
+      // Nowhere to land: no token, a refused one, or a replacement this
+      // capture just noticed and forgot. The device copy holds the words.
+      if (!stands()) {
+        pending.delete(id);
+        return;
+      }
+      pending.set(id, { key, text, picks: mentionPicksOf([...picks]), stands });
       if (!deps.autosync()) return;
       timers.set(
         id,
         deps.schedule(() => {
           timers.delete(id);
           const held = pending.get(id);
-          if (held) void sync(held.key, held.text, held.picks);
+          if (held) void sync(held);
         }, DRAFT_AUTOSYNC_IDLE_MS),
       );
     },
     saveNow(key, text, picks = []) {
+      const stands = deps.captureCredential();
       cancelTimer(idOf(key));
-      const held = mentionPicksOf([...picks]);
-      pending.set(idOf(key), { key, text, picks: held });
-      return sync(key, text, held);
+      if (!stands()) {
+        pending.delete(idOf(key));
+        return Promise.resolve();
+      }
+      const entry = { key, text, picks: mentionPicksOf([...picks]), stands };
+      pending.set(idOf(key), entry);
+      return sync(entry);
     },
     async clear(key) {
+      const stands = deps.captureCredential();
       const id = idOf(key);
       cancelTimer(id);
       pending.delete(id);
+      // A DELETE is a write like any other: one with nowhere to land isn't sent.
+      if (!stands()) return;
       try {
         await deps.transport.deleteDraft(key.channel, {
           thread_id: key.thread || undefined,
@@ -196,8 +261,12 @@ export function createDraftSync(deps: DraftSyncDependencies): DraftSync {
     },
     async flushPending() {
       for (const held of [...pending.values()]) {
-        await sync(held.key, held.text, held.picks);
+        await sync(held);
       }
+    },
+    forget() {
+      for (const id of [...timers.keys()]) cancelTimer(id);
+      pending.clear();
     },
   };
 }

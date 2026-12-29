@@ -61,6 +61,31 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
   let settingsService: string | null = null;
 
   /**
+   * Which credential the work on the wire belongs to (`#3469` surfaces
+   * follow-up). Only `forget` moves it, and every act below asks again
+   * after every await — before it adopts a list, writes a sentence, or
+   * issues the request that follows. This box had no counter at all while
+   * Browse beside it had one, so a forget landing in the microtask after
+   * the client's last check still got the old credential's whole channel
+   * list adopted over the clear, the device cache and both pickers with
+   * it, and an add whose answer was lost read that list again under the
+   * unproven replacement.
+   *
+   * A service switch doesn't move it, and that's the difference from
+   * Browse worth naming. Browse's counter is its reset, which a switch
+   * moves too, so an add answered after one adopts no list there. These
+   * answers carry the server's whole list under the same token whichever
+   * service Settings is showing, the lost answer's re-read names no
+   * service, an add named its service in its body (`#3471`) and every
+   * other write names its channel in its path, so a switch in any of
+   * these gaps costs the list nothing. What it doesn't change
+   * either: an answered add or Put back still points Settings at its
+   * channel, which brings a reader who moved meanwhile back to the
+   * service the act was made for, as it always has.
+   */
+  let generation = 0;
+
+  /**
    * The Service picker's entry for the channels of no service the server describes (an added channel
    * whose bridge is no longer configured), shown only while there are some: every channel on the bar
    * can be reached from Settings, to be renamed or looked at.
@@ -330,18 +355,36 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
     deps.folds().renderAll();
   }
 
+  /**
+   * Read the channel the selection moved to, where an adopted list moved
+   * it and the act is still this credential's (`#3469` surfaces follow-up).
+   * Asked again here rather than trusted from before the adoption, since
+   * this is the next request, and a refusal the forget overtook is the
+   * forget's news rather than a banner.
+   */
+  async function readMovedSelection(gen: number, previousChannel: string) {
+    if (gen !== generation || deps.selectedChannelId() === previousChannel) return;
+    try {
+      await deps.changeSelectedChannel();
+    } catch (caught) {
+      if (gen === generation) throw caught;
+    }
+  }
+
   /** Put a hidden configured channel back on the list, and point the channel box at it. */
   async function showChannelAgain(channel: ChannelInfo) {
     const said = el("remove-channel-state");
+    const gen = generation;
     let payload: ChannelAnswer | null = null;
     try {
       payload = await deps.request(`/api/v1/channels/${encodeURIComponent(channel.id)}/hidden`, {
         method: "DELETE",
       });
     } catch (caught) {
-      said.textContent = (caught as { message: string }).message;
+      if (gen === generation) said.textContent = (caught as { message: string }).message;
       return;
     }
+    if (gen !== generation) return;
     const previousChannel = deps.selectedChannelId();
     // `#3418`: from both ends, since the removing device's clear may never have landed.
     deps.pickerHidden.set(String(channel.id), false);
@@ -349,7 +392,7 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
     pointSettingsAt(channel.id);
     renderChannelBox();
     said.textContent = `Put back. "${deps.channelName(channel)}" is on the server's list again.`;
-    if (deps.selectedChannelId() !== previousChannel) await deps.changeSelectedChannel();
+    await readMovedSelection(gen, previousChannel);
   }
 
   /** Add the channel named in the form, and put the answer where it can be read. */
@@ -380,6 +423,7 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
     // `#2797`. Whether the picker had the channel before Add, so a lost answer read again is not
     // taken for this add's success.
     const listedBefore = !byLink && deps.directory.known(id) !== null;
+    const gen = generation;
     try {
       payload = await deps.request("/api/v1/channels", {
         method: "POST",
@@ -391,15 +435,31 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
       // which — a second explanation written here could only be vaguer. `#2797
       // vibe-talk-channel-add-state`: led by what the reader most needs to know, that the channel was
       // NOT added, and without the status line's code; the form keeps what was typed, so Add tries again.
+      // `#3469` surfaces follow-up: whose add this is, asked between the
+      // two requests. The catch used to swallow whatever the POST threw
+      // and read the list anyway, so a token another tab swapped while
+      // the add travelled got a fresh list read under the unproven
+      // replacement, and the pickers rebuilt from it.
+      if (gen !== generation) return;
       const failure = caught as AddFailure;
       // An answer that never came back whole may hide an add the server finished: the list is read
       // again, so the pickers show what is there, and a channel that is says so.
       if (addOutcomeUnknown(failure)) {
+        let list: ChannelAnswer | null = null;
+        let listRead = true;
         try {
-          deps.adoptChannelList(await deps.request("/api/v1/channels", { method: "GET" }));
+          list = await deps.request("/api/v1/channels", { method: "GET" });
         } catch (_error) {
           // Still unreachable: the words below already say to check the list.
+          listRead = false;
         }
+        // And again before anything is adopted, as Browse's settle does:
+        // a forget in the microtask after the client's last check is the
+        // same crossing on the success path, and a refused re-read still
+        // had the failure sentence below to write over the clear.
+        if (gen !== generation) return;
+        if (listRead) deps.adoptChannelList(list);
+        if (gen !== generation) return;
         const there = !byLink && !listedBefore ? deps.directory.known(id) : null;
         if (there) {
           // `#3418`: as the answered add does below, since a hide that landed after another
@@ -418,6 +478,10 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
       said.textContent = addFailureWords(failure, label, service);
       return;
     }
+    // `#3469` surfaces follow-up: the answered add takes the settle's
+    // order, so the hide isn't cleared and the list isn't adopted for a
+    // credential that went while the POST travelled.
+    if (gen !== generation) return;
     // Redrawn from the answer rather than from a re-read: the server hands back the whole list
     // precisely so the two pickers and the editor cannot disagree about what exists.
     const addedId = String((payload.channel && payload.channel.id) || id);
@@ -447,13 +511,17 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
       return;
     }
     const said = el("remove-channel-state");
+    const gen = generation;
     let payload: ChannelAnswer | null = null;
     try {
       payload = await deps.request(`/api/v1/channels/${encodeURIComponent(id)}`, { method: "DELETE" });
     } catch (caught) {
-      said.textContent = (caught as { message: string }).message;
+      if (gen === generation) said.textContent = (caught as { message: string }).message;
       return;
     }
+    // `#3469` surfaces follow-up: before the scopes go and the list is
+    // adopted, since both are the old credential's answer at work.
+    if (gen !== generation) return;
     const previousChannel = deps.selectedChannelId();
     // `#3418`. A removed channel carries no hide choice with it, so putting it back later
     // doesn't quietly keep it out of the picker.
@@ -472,7 +540,7 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
         : `Removed. "${deps.channelName(channel)}" is off this server's list, so search ` +
           "and the command line no longer see it. Its configuration file still names it, " +
           "so it can be put back below.";
-    if (deps.selectedChannelId() !== previousChannel) await deps.changeSelectedChannel();
+    await readMovedSelection(gen, previousChannel);
   }
 
   /**
@@ -644,25 +712,40 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
     return `/api/v1/channels/${encodeURIComponent(channel)}/alias`;
   }
 
-  async function saveAlias() {
+  /**
+   * One rename act, whichever button asked (`#3469` surfaces follow-up).
+   * There's no list to adopt here, and the shape is still the same: the
+   * answer replaces the channel and saves it to the device cache, so a
+   * credential that went while it travelled gets neither, and a refusal
+   * the forget overtook isn't a banner — the client's own check already
+   * passed, so nothing marks that one stale.
+   */
+  async function changeAlias(options: { method: string; body?: unknown }, said: string) {
     if (!deps.directory.known(el("settings-channel").value)) {
       return;
     }
-    const payload = await deps.request(aliasPath(), {
+    const gen = generation;
+    let payload: ChannelAnswer;
+    try {
+      payload = await deps.request(aliasPath(), options);
+    } catch (caught) {
+      if (gen === generation) throw caught;
+      return;
+    }
+    if (gen !== generation) return;
+    adoptChannel(payload);
+    deps.setStatus(said);
+  }
+
+  async function saveAlias() {
+    await changeAlias({
       method: "PUT",
       body: { alias: el("channel-alias").value },
-    });
-    adoptChannel(payload);
-    deps.setStatus("Saved. This app calls it that from now on.");
+    }, "Saved. This app calls it that from now on.");
   }
 
   async function clearChannelAlias() {
-    if (!deps.directory.known(el("settings-channel").value)) {
-      return;
-    }
-    const payload = await deps.request(aliasPath(), { method: "DELETE" });
-    adoptChannel(payload);
-    deps.setStatus("Cleared. The configured label is back.");
+    await changeAlias({ method: "DELETE" }, "Cleared. The configured label is back.");
   }
 
 
@@ -737,6 +820,21 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
     saveAlias,
     clearChannelAlias,
     fillSettingsSelect,
+    /**
+     * The credential went (`#3469` surfaces follow-up): the generation
+     * moves first, so an add, a Remove, a Put back or a rename already on
+     * the wire can't adopt its answer, issue the request behind it, or
+     * write its sentence below. The box's own lines go with it, since a
+     * travelling add's "Checking…" left standing is a claim about work
+     * nothing will finish; what the reader typed, the service they chose
+     * and the panel they opened are theirs, and stay for the next token.
+     */
+    forget() {
+      generation += 1;
+      el("add-channel-state").textContent = "";
+      el("remove-channel-state").textContent = "";
+      el("alias-note").textContent = "";
+    },
     service: () => settingsService,
   };
 }

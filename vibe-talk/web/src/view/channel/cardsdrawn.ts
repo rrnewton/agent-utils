@@ -26,7 +26,10 @@ export interface CardsDrawn<Thread, Run> {
    * the signatures do not say has changed).
    */
   redraw(signature: string, whole: string): boolean;
-  /** The cards are to be drawn anew at the next pass, whatever its signature. */
+  /**
+   * The cards are to be drawn anew at the next pass, whatever its signature,
+   * and what the last pass drew isn't kept meanwhile.
+   */
   forget(): void;
   /** What the last pass drew. */
   kept(): KeptCards<Thread, Run>;
@@ -72,7 +75,16 @@ export function createCardsDrawn<Thread, Run>(): CardsDrawn<Thread, Run> {
       return keep;
     },
     forget() {
+      // The elements go with the signature (`#3469` fold). Reuse already
+      // stopped here, since `redraw` answers false once nothing stands
+      // drawn and the only readers of `kept()` sit behind that answer, so
+      // every thread's card, its unpacked rows and Main's runs were being
+      // held for nobody until the next pass overwrote them — through a
+      // credential forget that claimed the hidden DOM went too. The count
+      // describes those cards, so it goes the same way.
       drawnFrom = "";
+      keptCards = { whole: "", threads: new Map(), main: new Map() };
+      counted = { cards: 0, shown: 0 };
     },
     kept: () => keptCards,
     keep(drawn) {
