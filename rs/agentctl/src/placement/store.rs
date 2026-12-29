@@ -50,11 +50,6 @@ impl SyncLog {
         self.0.lock().expect("the sync log is not poisoned").clone()
     }
 
-    /// Forget what happened so far.
-    pub(crate) fn clear(&self) {
-        self.0.lock().expect("the sync log is not poisoned").clear();
-    }
-
     /// The first event that breaks the order, or none: `file X` is followed by `rename X` or
     /// `link X`, which is followed by `dir D`, with nothing between (or by `drop X`, a temporary
     /// name given up); `unlink X` is followed by
