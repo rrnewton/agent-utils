@@ -4360,14 +4360,20 @@ fn a_lease_the_lane_rewrote_is_tamper_before_the_next_fire_and_the_chain_is_neve
     lab.advance(lab.policy().poll_interval);
     let head = lab.node().chain_head;
     forge_the_lease(&lab);
-    lab.advance(2 * lab.policy().poll_interval);
+    // A fire that sees the forged lease (the scheduler may skip idle fires, so the test fires
+    // the reaper itself, twice).
+    for _ in 0..2 {
+        lab.p.backend.tick_now();
+        lab.advance(lab.policy().poll_interval);
+    }
     assert_eq!(
         lab.node().chain_head,
         head,
         "the head is not silently rehashed over the lease the lane wrote"
     );
+    assert!(lab.node().chain_broken, "the reaper recorded the break");
     assert!(lab.p.census_pass(INC).unwrap().tamper);
-    lab.advance(3 * lab.policy().poll_interval);
+    lab.p.backend.tick_now();
     assert_eq!(lab.node().chain_head, head, "and no later fire repairs it");
     assert!(
         lab.p.census_pass(INC).unwrap().tamper,
