@@ -188,6 +188,10 @@ fn a_call_that_crosses_h_follows_the_answer_table() {
     // The crossing call's own answer was a refusal, and its entries are what the row lists.
     let crossing = export.attempts.last().unwrap();
     assert_eq!(crossing.answer, AttemptAnswer::Refused);
+    assert!(
+        crossing.window_start < horizon,
+        "the window that was refused began before H, and its call ended after it"
+    );
     assert!(export.receipts.is_empty(), "a refusal receipts nothing");
     assert!(
         !export.remaining.is_empty() && export.remaining.iter().all(|r| r.name == "down"),
@@ -223,6 +227,10 @@ fn a_call_that_crosses_h_follows_the_answer_table() {
     assert!(lab.p.backend.node_clock.now() >= horizon);
     let crossing = node.sections.export.attempts.last().unwrap();
     assert_eq!(crossing.answer, AttemptAnswer::Partial);
+    assert!(
+        crossing.window_start < horizon,
+        "the window that came back partial began before H, and its call ended after it"
+    );
     assert_eq!(node.sections.export.state, ExportState::Stranded);
     assert_eq!(node.sections.export.receipts.len(), 1);
     assert_eq!(
@@ -595,18 +603,30 @@ fn covers_is_set_only_by_w0_and_w2_and_a_crash_between_w2_and_the_harvest_leaves
         to_teardown(&mut lab);
         lab.p.backend.faults.store_writes_before_failure = Some(writes);
         lab.advance(policy.poll_interval);
-        let export = lab.node().sections.export;
+        let node = lab.node();
         (
-            export.harvest.covers,
-            export.window.and_then(|w| w.closed_as),
+            node.sections.export.harvest.covers,
+            node.sections.export.window.and_then(|w| w.closed_as),
+            node.sections.observation.node_revision,
         )
     };
-    let (at_w2, window_then) = after_writes(3);
-    let (at_w2w, window_after) = after_writes(4);
+    let (at_w2, window_then, revision_at_w2) = after_writes(3);
+    let (at_w2w, window_after, revision_at_w2w) = after_writes(4);
     assert_eq!(window_then, None, "W2w had not been written");
     assert_eq!(window_after, Some(ClosedAs::Spent), "W2w had");
     assert!(at_w2.is_some());
+    // The tick stopped right after W2, whose write is the last one: its own revision, exactly,
+    // as W0's `covers` is exactly W0's.
+    assert_eq!(
+        at_w2,
+        Some(revision_at_w2),
+        "W2 sets `covers` to the revision it writes"
+    );
     assert_eq!(at_w2w, at_w2, "W2w did not advance `covers`");
+    assert!(
+        revision_at_w2w > revision_at_w2,
+        "though W2w did write a revision of its own"
+    );
 }
 
 // ---- budgets and failures inside a window ----
@@ -1603,9 +1623,30 @@ fn the_rescue_and_the_evidence_cover_every_local_ref_and_the_stash() {
             },
         ),
         (
+            "more untracked bytes",
+            GitState {
+                untracked_bytes: 128,
+                ..clean.clone()
+            },
+        ),
+        (
             "another ref",
             GitState {
                 refs: vec!["refs/heads/side".to_owned()],
+                ..clean.clone()
+            },
+        ),
+        (
+            "a different ref",
+            GitState {
+                refs: vec!["refs/heads/other".to_owned()],
+                ..clean.clone()
+            },
+        ),
+        (
+            "two refs, the same one among them",
+            GitState {
+                refs: vec!["refs/heads/side".to_owned(), "refs/heads/other".to_owned()],
                 ..clean.clone()
             },
         ),
@@ -2989,13 +3030,25 @@ fn move_clocks(lab: &mut Lab, secs: Secs) {
     lab.p.backend.node_clock.advance(secs);
 }
 
-/// The single fire at the horizon, with `writes` durable writes allowed in it. With `leftover`
-/// the fire before it died inside a window that a spent answer had left open, so the fire at the
-/// horizon begins with W0 closing that window and goes on to open its own.
+/// What the window in the fire at the horizon is made to do.
+#[derive(Clone, Copy, PartialEq)]
+enum HorizonWindow {
+    /// The door refuses it: W1, W1b and the refused answer's own write.
+    Refused,
+    /// The fire before it died inside a window that a spent answer had left open, so the fire at
+    /// the horizon begins with W0 closing that window and goes on to open its own (refused).
+    LeftoverThenRefused,
+    /// The door answers spent and the monotonic clock has run too far for a continuation: W1,
+    /// W1b, W2 and then W2w, which closes the window without an attempt.
+    SpentThenW2w,
+}
+
+/// The single fire at the horizon, with `writes` durable writes allowed in it.
 fn fire_at_the_horizon_with(
     writes: usize,
-    leftover: bool,
+    mode: HorizonWindow,
 ) -> (Lab, super::super::reaper::TickReport) {
+    let leftover = mode == HorizonWindow::LeftoverThenRefused;
     let mut lab = Lab::new();
     // A window is due on every fire, the one at the horizon included, so the fire has writes
     // of its own before step (6).
@@ -3026,6 +3079,14 @@ fn fire_at_the_horizon_with(
     } else {
         refuse_until_before_horizon(&mut lab, 1)
     };
+    if mode == HorizonWindow::SpentThenW2w {
+        let policy = lab.policy();
+        lab.p.backend.channel.refuse_all = None;
+        lab.p.backend.channel.force_spent = 1;
+        lab.p.backend.channel.export_takes =
+            policy.quiesce + policy.export - policy.min_export_window + 1;
+        lab.p.backend.channel.clocks = vec![lab.p.backend.mono.clone()];
+    }
     let now = lab.p.backend.node_clock.now();
     move_clocks(&mut lab, horizon - now);
     lab.p.backend.faults.store_writes_before_failure = Some(writes);
@@ -3039,12 +3100,18 @@ fn a_failed_write_ends_the_tick_before_step_6() {
     // 2, ... durable writes in the fire that reaches the horizon, with a window due in it. A
     // failed write before step 6 stops the tick short of it; a failed final save leaves the label
     // in memory and off the disk; the label is on the disk only when every write succeeded.
-    // Once in a plain fire at the horizon, and once in a fire that begins with W0 closing a window
-    // the one before it died in (so W0, the window's own writes and W2w are among the writes).
-    for leftover in [false, true] {
+    // Three fires at the horizon: one whose window the door refuses (W1, W1b and the refused
+    // answer's write), one that begins with W0 closing a window the fire before it died in, and
+    // one whose window is answered spent with no time left for a continuation, so that W2 and
+    // W2w are among the writes.
+    for mode in [
+        HorizonWindow::Refused,
+        HorizonWindow::LeftoverThenRefused,
+        HorizonWindow::SpentThenW2w,
+    ] {
         let (mut before_six, mut final_save, mut whole) = (Vec::new(), Vec::new(), Vec::new());
         for writes in 0..24 {
-            let (lab, report) = fire_at_the_horizon_with(writes, leftover);
+            let (lab, report) = fire_at_the_horizon_with(writes, mode);
             let on_disk = lab.node().sections.export.state == ExportState::Stranded;
             let ran_step_six = report.actions.contains(&Action::Stranded);
             match (
@@ -3061,7 +3128,19 @@ fn a_failed_write_ends_the_tick_before_step_6() {
                 }
                 (false, true) => {
                     assert!(on_disk, "{writes} writes were enough");
-                    if leftover {
+                    if mode == HorizonWindow::SpentThenW2w {
+                        assert_eq!(
+                            lab.node()
+                                .sections
+                                .export
+                                .window
+                                .as_ref()
+                                .and_then(|w| w.closed_as),
+                            Some(ClosedAs::Spent),
+                            "{writes} writes: W2w closed the window before step 6"
+                        );
+                    }
+                    if mode == HorizonWindow::LeftoverThenRefused {
                         // W0 came first: it closed the window left open, then the fire opened
                         // its own.
                         let closed = report
@@ -3880,25 +3959,28 @@ fn a_hung_call_is_abandoned_at_its_monotonic_limit_and_only_that_much_time_passe
 
 #[test]
 fn the_limit_the_call_is_made_under_is_what_is_left_on_the_monotonic_clock() {
-    let mut lab = Lab::new();
-    let policy = lab.policy();
-    let _ = lab.est();
-    lab.lane_works();
-    dirty(&lab, 2);
-    // Time spent in each step, and a wall clock that jumped forward (but not back) in the capture:
-    // the wall clock must not shorten or lengthen what the call is allowed.
-    lab.p.backend.faults.quiesce_takes = 11;
-    lab.p.backend.faults.bundle_takes = 70;
-    lab.p.backend.faults.capture_takes = 13;
-    lab.p.backend.faults.capture_wall_step = 40;
-    to_teardown(&mut lab);
-    lab.advance(policy.poll_interval);
-    let limits = lab.p.backend.channel.limits.clone();
-    assert_eq!(
-        limits,
-        vec![policy.quiesce + policy.export - (11 + 70 + 13)],
-        "the monotonic seconds the window had left when the call began"
-    );
+    // Time spent in each step (a long bundle build among them), and a wall clock that jumps in
+    // the capture: forward, or back by less than the time the steps before it spent so that the
+    // wall chain still holds. Neither may shorten or lengthen what the call is allowed.
+    for step in [40, -30] {
+        let mut lab = Lab::new();
+        let policy = lab.policy();
+        let _ = lab.est();
+        lab.lane_works();
+        dirty(&lab, 2);
+        lab.p.backend.faults.quiesce_takes = 11;
+        lab.p.backend.faults.bundle_takes = 70;
+        lab.p.backend.faults.capture_takes = 13;
+        lab.p.backend.faults.capture_wall_step = step;
+        to_teardown(&mut lab);
+        lab.advance(policy.poll_interval);
+        let limits = lab.p.backend.channel.limits.clone();
+        assert_eq!(
+            limits,
+            vec![policy.quiesce + policy.export - (11 + 70 + 13)],
+            "the monotonic seconds the window had left when the call began (wall step {step})"
+        );
+    }
 }
 
 // ---------- geometry: the declaration is the plan, path by path ----------
@@ -4677,4 +4759,83 @@ fn the_census_sum_is_refused_while_a_row_file_cannot_be_read_and_never_taken_ove
         Err(vec!["inc-x".to_owned()]),
         "a sum over the rows that happen to read would look complete and not be"
     );
+}
+
+#[test]
+fn a_rescue_already_present_is_left_alone_by_a_later_partial_or_refused_answer() {
+    // The cases of the answer table that say "unchanged" start from a rescue that was already
+    // judged, not only from none: clearing it would pass the cases that start empty.
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.establish_with(with_evidence).expect("establishes");
+    lab.host().write_file("/work/outputs/result.txt", 128);
+    dirty(&lab, 1);
+    lab.p.backend.channel.stop_after = Some(2);
+    to_teardown(&mut lab);
+    lab.advance(policy.poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.state, ExportState::Partial);
+    assert_eq!(
+        export.rescue,
+        Some(RescueState::Present),
+        "the bundle landed in a partial answer"
+    );
+    // A later answer with a failed check on another output: partial, and the rescue is not
+    // cleared by it.
+    lab.p.backend.channel.stop_after = None;
+    lab.p.backend.channel.lie_hash = true;
+    lab.advance(policy.poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.state, ExportState::Partial);
+    assert_eq!(
+        export.rescue,
+        Some(RescueState::Present),
+        "a partial answer with a failed check leaves the judged rescue alone"
+    );
+    // A later refusal for another reason: refused, and the rescue is still not cleared.
+    lab.p.backend.channel.lie_hash = false;
+    lab.p.backend.channel.refuse_all = Some("down".to_owned());
+    lab.advance(policy.poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.state, ExportState::Refused);
+    assert_eq!(
+        export.rescue,
+        Some(RescueState::Present),
+        "refused for another reason: unchanged"
+    );
+}
+
+#[test]
+fn a_window_of_several_calls_updates_the_ask_counters_once_through_real_ticks() {
+    // `close_window` called directly shows one close per call of the helper; this is the real
+    // thing: a window whose door answers spent twice, the second time with no monotonic time
+    // left for a continuation, so it closes with two attempts and two calls.
+    let mut lab = Lab::new();
+    let policy = lab.policy();
+    let _ = lab.est();
+    lab.lane_works();
+    lab.p.backend.channel.force_spent = 5;
+    lab.p.backend.channel.export_takes =
+        (policy.quiesce + policy.export - policy.min_export_window) / 2 + 1;
+    lab.p.backend.channel.clocks = vec![lab.p.backend.mono.clone()];
+    to_teardown(&mut lab);
+    lab.advance(policy.poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.attempts.len(), 2, "two calls in the one window");
+    assert_eq!(lab.p.backend.channel.calls, 2);
+    assert_eq!(export.window.as_ref().unwrap().calls, 2);
+    assert_eq!(
+        export.window.as_ref().unwrap().closed_as,
+        Some(ClosedAs::Spent)
+    );
+    assert_eq!(
+        export.asks.spent.windows, 1,
+        "one window, however many calls it held"
+    );
+    assert_eq!(export.asks.refusal.count, 0);
+    // The next window is a second one, and the counter says two.
+    lab.advance(policy.poll_interval);
+    let export = lab.node().sections.export;
+    assert_eq!(export.asks.spent.windows, 2);
+    assert_eq!(export.attempts.len(), 4);
 }
