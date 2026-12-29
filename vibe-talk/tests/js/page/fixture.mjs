@@ -3133,6 +3133,9 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     copyBodies: new Map(),
     /** `#3510`: every rendered-bodies ask, as `{channel, body}`, in order. */
     renderedBodiesCalls: [],
+    /** Hold a rendered-bodies ANSWER after this server has made it (`#3469`), as `holdPinAnswers` does. */
+    holdRenderedBodies: false,
+    pendingRenderedBodies: [],
     /** How many times the page read the list. */
     pinReads: 0,
     /** Every pin write, as `{method, id, body}`, in order. */
@@ -4739,10 +4742,12 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         const body = options && options.body ? JSON.parse(options.body) : null;
         page.renderedBodiesCalls.push({ channel: decodeURIComponent(bodiesRoute[1]), body });
         const ids = [...new Set(((body && body.message_ids) || []).map(String))];
-        return json(200, { channel_id: decodeURIComponent(bodiesRoute[1]),
+        const answered = json(200, { channel_id: decodeURIComponent(bodiesRoute[1]),
           render_stamp: page.renderStamp,
           bodies: ids.filter((id) => page.copyBodies.has(id))
             .map((id) => ({ message_id: id, heading: null, ...page.copyBodies.get(id) })) });
+        if (page.holdRenderedBodies) await new Promise((resolve) => page.pendingRenderedBodies.push(resolve));
+        return answered;
       }
       // `#2279 vibe-talk-post-facto-labels`. The menu labels, as the server keeps them: a PUT or
       // DELETE naming one label in its body, answered with the message's labels as served now

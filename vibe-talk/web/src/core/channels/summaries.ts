@@ -79,6 +79,7 @@ export interface SummariesDependencies {
   failuresReported(count: number, why: string): void;
   /** Ask about the rows on screen again, now (`requestVisibleSummaries`). */
   askAgain(): void;
+  captureCredential?(): () => boolean;
 }
 
 /** The summaries' commands and questions. */
@@ -226,13 +227,15 @@ export function createSummaries(deps: SummariesDependencies): Summaries {
    * sent later, from whichever column is current then, and on a two-column desk the other column's
    * thread would be the wrong one (`threadForMessageId` reads the current column).
    */
-  function queueSummary(id: string, also: readonly string[], key: string): void {
+  function queueSummary(id: string, also: readonly string[], key: string, stands: () => boolean): void {
     summaryQueue.push({ id, also, key, channel: deps.channel(), thread: deps.threadOf(id) });
-    pumpSummaries();
+    pumpSummaries(stands);
   }
 
   /** Send queued requests while there is room. One the mode or the channel has left behind is forgotten. */
-  function pumpSummaries(): void {
+  const capture = (): (() => boolean) => deps.captureCredential?.() ?? (() => true);
+  function pumpSummaries(stands: () => boolean = capture()): void {
+    if (!stands()) return;
     while (summariesInFlight < SUMMARY_IN_FLIGHT && summaryQueue.length > 0) {
       const next = summaryQueue.shift() as (typeof summaryQueue)[number];
       if (!summaryMode || next.channel !== deps.channel()) {
@@ -241,14 +244,17 @@ export function createSummaries(deps: SummariesDependencies): Summaries {
       }
       summariesInFlight += 1;
       const mine = generation;
-      fetchSummary(next.id, next.also, next.key, next.channel, next.thread, mine).finally(() => {
+      fetchSummary(next.id, next.also, next.key, next.channel, next.thread, mine, stands).finally(() => {
         // A request the forget left behind frees no room and pumps nothing
         // (`#3469` review): the count was reset with the cache, and the queue
         // standing now belongs to whoever asked since.
-        if (mine !== generation) return;
+        if (mine !== generation || !stands()) return;
         summariesInFlight -= 1;
-        pumpSummaries();
+        pumpSummaries(stands);
       });
+      // Starting a fetch captures synchronously (`#3469`); a forget
+      // nested in one send stops the pump queueing the rest.
+      if (!stands()) return;
     }
   }
 
@@ -272,7 +278,7 @@ export function createSummaries(deps: SummariesDependencies): Summaries {
   }
 
   async function fetchSummary(id: string, alsoIds: readonly string[], key: string, channel: string,
-    thread: string | null, mine: number): Promise<void> {
+    thread: string | null, mine: number, stands: () => boolean): Promise<void> {
     if (!channel) {
       // Never asked, so not left asked: the row is asked about when a channel is there.
       summariesAsked.delete(key);
@@ -283,7 +289,7 @@ export function createSummaries(deps: SummariesDependencies): Summaries {
       payload = await deps.fetch(channel, id, alsoIds, thread);
     } catch (thrown) {
       // A superseded credential's refusal is nobody's failure (`#3469` review).
-      if (mine !== generation) return;
+      if (mine !== generation || !stands()) return;
       const error = thrown as SummaryRefusal;
       // `#564 message-summary-toggle`. The server holds the owner's setting off: not a failure, and
       // asked again once this page's write of it lands.
@@ -294,11 +300,14 @@ export function createSummaries(deps: SummariesDependencies): Summaries {
       // The CODE, not the sentence. `summarizer_not_configured` is a fact about the deployment and
       // `summarizer_error` is a fact about this attempt; the two are told apart on the machine
       // string the server sends for exactly that purpose, never on the prose beside it.
-      summaryFailed(key, error.message, error.code, error.detail);
+      summaryFailed(key, error.message, error.code, error.detail, stands);
       return;
     }
-    if (mine !== generation) return;
+    if (mine !== generation || !stands()) return;
     summaryRecheckAnswered();
+    // Asking again starts fetches, whose captures can forget nested
+    // here (`#3469`); this answer doesn't then land behind the clear.
+    if (!stands()) return;
     if (payload && payload.backend) {
       summaryBackend = payload.backend as string;
     }
@@ -321,7 +330,7 @@ export function createSummaries(deps: SummariesDependencies): Summaries {
     // "below threshold" would quietly file every malformed answer as a decision nobody made.
     const said = payload ? payload.summary : null;
     if (typeof said !== "string" || !said) {
-      summaryFailed(key, "the server answered without a summary");
+      summaryFailed(key, "the server answered without a summary", undefined, undefined, stands);
       return;
     }
     summaries.set(key, { text: said });
@@ -346,7 +355,7 @@ export function createSummaries(deps: SummariesDependencies): Summaries {
    *
    * `failed` also marks the entry as retryable — see `setMode`.
    */
-  function summaryFailed(key: string, why?: string, code?: string, detail?: string): void {
+  function summaryFailed(key: string, why?: string, code?: string, detail?: string, stands: () => boolean = capture()): void {
     summaries.set(key, { text: null, failed: true, why: why as string, code: code as string });
     // A DEPLOYMENT-LEVEL refusal, not a row-level one: this server has no summariser configured, so
     // every other row would buy the same answer. The rows already asked about still say so — a
@@ -363,7 +372,7 @@ export function createSummaries(deps: SummariesDependencies): Summaries {
     if (summaryFailureTimer === null) {
       const mine = generation;
       summaryFailureTimer = deps.clock.setTimeout(() => {
-        if (mine === generation) reportSummaryFailures();
+        if (mine === generation && stands()) reportSummaryFailures(); else summaryFailureTimer = null;
       }, 0);
     }
   }
@@ -440,8 +449,11 @@ export function createSummaries(deps: SummariesDependencies): Summaries {
       return { entered: true, recheck };
     },
     ask(targets, limit = Infinity) {
+      const stands = capture();
+      if (!stands()) return;
       let issued = 0;
       for (const entry of targets) {
+        if (!stands()) return;
         if (issued >= limit) {
           return;
         }
@@ -454,7 +466,7 @@ export function createSummaries(deps: SummariesDependencies): Summaries {
         // scroll event — the exact thing the issue names.
         summariesAsked.add(key);
         issued += 1;
-        queueSummary(entry.id, entry.also || [], key);
+        queueSummary(entry.id, entry.also || [], key, stands);
       }
     },
     settingLanded(heldOn) {

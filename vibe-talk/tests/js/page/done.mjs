@@ -1453,9 +1453,9 @@ test("`#245 done-feedback`: a SENT reply's Done draws its moment on the row it a
 // unread counts — with no read.
 
 /** The line in `dismissMessages` that brings the views held into line, taken out for a negative control. */
-const DONE_FOLLOWS = ["      deps.followDoneEverywhere(requested, column);\n      // Before the redraw", "      // Before the redraw"];
+const DONE_FOLLOWS = ["      if (credentialStands()) deps.followDoneEverywhere(requested, column);\n      // Before the redraw", "      // Before the redraw"];
 /** ...the same in `restoreMessages`. */
-const UNDO_FOLLOWS = ["      deps.followDoneEverywhere(restored, column);\n      if (deps.lastDismissal", "      if (deps.lastDismissal"];
+const UNDO_FOLLOWS = ["      if (credentialStands()) deps.followDoneEverywhere(restored, column);\n      if (deps.lastDismissal", "      if (deps.lastDismissal"];
 /** The check that draws a held view's rows again as it is shown, where they say otherwise than its copy. */
 const HELD_REDRAWS = ["    if (!caughtUp && (held.readMode !== deps.readMode() || deps.rowsMissDone())) deps.renderCachedTimeline();",
   "    if (!caughtUp && held.readMode !== deps.readMode()) deps.renderCachedTimeline();"];
@@ -1565,9 +1565,9 @@ test("`#306 done-stale-across-views`: a Done or an Undo the server refuses is ta
   assert.equal(doneDrawn(await run("dismiss"), "201"), "false", "a Done the server refused shows in All as made");
   assert.equal(doneDrawn(await run("restore"), "201"), "true", "an Undo the server refused shows in All as made");
   // THE CONTROLS: without the failure taken back in the views held, each shows in All as made.
-  const done = await run("dismiss", await brokenDoneAct(["      deps.followDoneEverywhere(requested, column);\n      renderTodoControls();", "      renderTodoControls();"]));
+  const done = await run("dismiss", await brokenDoneAct(["      if (credentialStands()) deps.followDoneEverywhere(requested, column);\n      renderTodoControls();", "      renderTodoControls();"]));
   assert.equal(doneDrawn(done, "201"), "true", "without the take-back reaching the views held the refused Done did not show, so this test cannot see it");
-  const undo = await run("restore", await brokenDoneAct(["      deps.followDoneEverywhere(restored, column);\n      renderTodoControls();", "      renderTodoControls();"]));
+  const undo = await run("restore", await brokenDoneAct(["      if (credentialStands()) deps.followDoneEverywhere(restored, column);\n      renderTodoControls();", "      renderTodoControls();"]));
   assert.equal(doneDrawn(undo, "201"), "false", "without the take-back reaching the views held the refused Undo did not show, so this test cannot see it");
 });
 

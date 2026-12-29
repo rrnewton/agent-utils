@@ -46,6 +46,7 @@ export interface LabelsFilterDependencies {
   clearLabelQuery(): void;
   /** Run an async read with its failures caught quietly. */
   guard(run: () => Promise<void>): void;
+  captureCredential?(): () => boolean;
 }
 
 /** The drop-down's commands. */
@@ -231,6 +232,8 @@ export function createLabelsFilter(deps: LabelsFilterDependencies): LabelsFilter
   }
 
   function setOpen(open: boolean): void {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (open && !stands()) return;
     isOpen = open;
     el("labels-panel").hidden = !open;
     el("labels-button").setAttribute("aria-expanded", String(open));
@@ -239,7 +242,7 @@ export function createLabelsFilter(deps: LabelsFilterDependencies): LabelsFilter
       const mine = generation;
       deps.guard(async () => {
         await deps.refreshLabels();
-        if (mine === generation && isOpen) draw();
+        if (mine === generation && stands() && isOpen) draw();
       });
       (el("labels-filter-input") as HTMLInputElement).focus();
     }

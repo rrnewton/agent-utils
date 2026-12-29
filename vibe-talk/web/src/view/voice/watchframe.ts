@@ -39,6 +39,7 @@ export interface WatchFrameDependencies {
   onDocumentEvent?(event: unknown): void;
   noteSelfAuthor(id: unknown): void;
   settleFromServer(key: string): void;
+  captureCredential?(): () => boolean;
 }
 
 /** Following the stream of every channel, frame by frame. */
@@ -67,8 +68,11 @@ export function createWatchFrame(deps: WatchFrameDependencies): WatchFrameOwner 
    *
    */
   function onWatchAllFrame(frame: WatchFrame): "reset" | undefined {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return undefined;
     if (frame.event === "reset") {
       deps.refreshServerSettings().catch(() => {});
+      if (!stands()) return "reset";
       if (deps.voiceCall().canSendText() && deps.relayMode() !== "off") deps.voiceCall().reportUnrelayed([], "gap");
       return "reset";
     }
@@ -113,6 +117,7 @@ export function createWatchFrame(deps: WatchFrameDependencies): WatchFrameOwner 
     // carries any ask-only mark itself, so this ask can't post a remainder
     // a credential forget left to the reader.
     if (payload.self_posted && typeof payload.client_key === "string") deps.settleFromServer(payload.client_key);
+    if (!stands()) return undefined;
     deps.voiceCall().relayToAgent(payload.message, payload.self_posted, payload.replayed, {
       fromTail: payload.from_tail === true,
       resumed: deps.watchAll().resumed(),

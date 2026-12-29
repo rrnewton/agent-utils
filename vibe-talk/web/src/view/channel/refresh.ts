@@ -42,7 +42,7 @@ export interface ChannelRefreshDependencies {
   applyTimelinePage(payload: TimelineResponse, older?: boolean, saved?: boolean, delta?: boolean, rows?: readonly Message[] | null, held?: Map<string, Message> | null): Message[];
   foldTimelineDelta(payload: TimelineResponse, sent: string | null, view?: string, thread?: string | null): boolean;
   holdingScrollTools<T>(draw: () => T): T;
-  noteFreshRead(payload: TimelineResponse): void;
+  noteFreshRead(payload: TimelineResponse, stands?: () => boolean): boolean;
   saveChannelScope(): void;
   renderScrollTools(): void;
   requestVisibleSummaries(): void;
@@ -77,7 +77,8 @@ export interface ChannelRefreshDependencies {
   configApplied(): boolean;
   signIn(): Promise<boolean>;
   replayStarted(): unknown;
-  readSideColumn(reason: string, since: unknown): Promise<void>;
+  readSideColumn(reason: string, since: unknown): Promise<boolean>;
+  captureCredential?(): () => boolean;
   screensView(): string;
   discordPollMs: number;
   startChannelStream(): void;
@@ -218,9 +219,18 @@ function pollDiscord(): void {
     // is armed whatever this one did. A page that opened offline never heard `/client-config`
     // either, and it asks again first.
     let refused = false;
+    let stands: () => boolean = () => true;
     try {
       const beforeSignIn = replayLedger.started();
       refused = !serverFacts.configApplied() && !(await signIn());
+      // Captured behind the proof (`#3469`), never before it: a poll
+      // that noticed a swap here and read anyway would read under the
+      // unproved replacement, since the forget claims the screen for
+      // it. A capture that stands down ends the poll instead, and
+      // asking it in the `finally` is what notices a swap in the gap
+      // behind the last read's own check.
+      stands = deps.captureCredential?.() ?? (() => true);
+      if (!stands()) refused = true;
       const since = replayLedger.started();
       // `#3207`: sign-in's reopen read goes at once now, and the ledger moving
       // is how this poll knows a threaded one went. Only timeline reads move
@@ -230,7 +240,10 @@ function pollDiscord(): void {
       // `#229 desktop-two-column`. And the right column's thread, or its list of threads: another
       // view, one delta, never Main's again — nor the thread's again, when it was selected under
       // Main's read and read for that (`#231 two-column-polish`).
-      if (!refused) await readSideColumn("poll", since);
+      // The side read's boolean counts as Main's does (`#3469`): a
+      // side read that met the swap used to leave `refused` false,
+      // and the `finally` re-armed the timer the forget stopped.
+      if (!refused) refused = !(await readSideColumn("poll", since));
     } catch (error) {
       // `#3469` review: a refused credential ends the poll with the rest of the
       // session's activity. Arming the next one here would undo the forget's stop
@@ -240,7 +253,7 @@ function pollDiscord(): void {
       if (failure && (failure.refusal === "invalid" || failure.credentialStale)) refused = true;
       throw error;
     } finally {
-      if (screens.view() === "discord" && !refused) {
+      if (screens.view() === "discord" && !refused && stands()) {
         scheduleDiscordPoll();
       }
     }
@@ -308,6 +321,8 @@ function resumePolling(how: string): void {
  */
 
 function catchUpHiddenArrivals(): string | null {
+  const stands = deps.captureCredential?.() ?? (() => true);
+  if (!stands()) return null;
   const { mutation, arrived } = hiddenStream.takeArrivals(() => replayLedger.waiting() > 0);
   if (arrived && screens.view() === "discord" && providerFacts.threading() &&
       channelStore.current().channel === String(selectedChannelId()) && channelStore.current().views.has(viewKey())) {
@@ -332,6 +347,8 @@ function catchUpHiddenArrivals(): string | null {
       }
     });
     saveChannelScope();
+    // The save can forget (`#3469`); what's owed then is recovery's.
+    if (!stands()) return null;
   }
   return mutation ? "mutation" : arrived ? "live" : null;
 }
@@ -354,6 +371,10 @@ function catchUpHiddenArrivals(): string | null {
 // call is the call, and a lost reconstruction is not a reason to refuse to connect.
 
 function landAbandonedTimelineRead(payload: TimelineResponse, read: TimelineAbandonedRead): void {
+  // The read's own capture (`#3469`): the abandoned-read checks judge
+  // order and store identity, and an unnoticed swap moved neither.
+  const stands = read.stands ?? (deps.captureCredential?.() ?? (() => true));
+  if (!stands()) return;
   inColumn(read.column, () => {
     const delta = Boolean(read.sent && payload.delta);
     if (delta && ((payload.delta as { more: boolean }).more || !foldTimelineDelta(payload, read.sent, read.view, read.thread))) return;
@@ -363,7 +384,7 @@ function landAbandonedTimelineRead(payload: TimelineResponse, read: TimelineAban
         if (read.view === "flat") catchUpFromAll();
         syncUnreadReplies();
         followInOtherColumn();
-        saveChannelScope();
+        if (stands()) saveChannelScope();
       } else {
         foldLateTimelinePage(payload, read);
       }
@@ -371,14 +392,18 @@ function landAbandonedTimelineRead(payload: TimelineResponse, read: TimelineAban
     }
     const area = el("scroll-area");
     const at = landedReadPosition(area, true, false);
-    holdingScrollTools(() => {
+    const kept = holdingScrollTools(() => {
       const messages = applyTimelinePage(payload, false, false, delta, null, read.held);
       settleAfterRead(messages, { area, ...at });
-      noteFreshRead(payload);
+      if (!noteFreshRead(payload, stands)) return false;
       saveChannelScope();
+      if (!stands()) return false;
       renderScrollTools();
+      return true;
     });
+    if (!kept) return;
     requestVisibleSummaries();
+    if (!stands()) return;
     followInOtherColumn();
   });
 }

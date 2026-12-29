@@ -549,13 +549,16 @@ function clientDebugCountedStorage(storage) {
  * @returns {Promise<boolean>}
  */
 async function postFreezeReport(text) {
+  const stands = captureCredential();
+  if (!stands()) return false;
   const body = JSON.parse(text);
   try {
     await api("/api/v1/freeze-report", { method: "POST", body });
     return true;
   } catch (error) {
     const detailed = body && (body.debug || (Array.isArray(body.events) && body.events.some((/** @type {any} */ one) => one && one.debug)));
-    if (!detailed || /** @type {any} */ (error)?.status !== 400) return false;
+    // The retry isn't the replacement's to post (`#3469`).
+    if (!stands() || !detailed || /** @type {any} */ (error)?.status !== 400) return false;
     const { debug: _summary, ...plain } = body;
     plain.events = (plain.events || []).map((/** @type {any} */ one) => {
       const { debug: _detail, ...rest } = one;
@@ -1286,6 +1289,7 @@ const shellNavigation = createPageNavigation({
   toggleModePopup: () => documentsSelector.togglePopup(),
   loadDiscord: (options) => timelineView.loadDiscord(options),
   readSideColumn: (reason, since) => readSideColumn(reason, since),
+  captureCredential: () => captureCredential(),
   scheduleDiscordPoll: () => scheduleDiscordPoll(),
   putDockedReplyAway: () => putDockedReplyAway(),
   gatherState: () => gatherState(),
@@ -1624,6 +1628,7 @@ const documentsView = createDocumentsView({
   toPosition: (scroller, top) => scrollKeeping.toPosition(scroller, top),
   toFoot: (scroller) => scrollKeeping.toFoot(scroller),
   api: (path, options) => api(path, options),
+  captureCredential: () => captureCredential(),
   byId: (id) => el(id),
   // Per-document starred/hidden state (`#1265 documents-star-hide`): kept in
   // device storage under a synced key, so the settings sync mirrors it.
@@ -1682,6 +1687,7 @@ const documentsView = createDocumentsView({
 
 /** The mounted Discuss view. */
 const discussView = createDiscussView({
+  captureCredential: () => captureCredential(),
   clock: clockOnUse(),
   byId: (id) => el(id),
   api: (path, options) => api(path, options),
@@ -1853,6 +1859,7 @@ const glossaryView = createGlossaryView({
   jumpToMessage: (ref) => { void shellNavigation.jumpToMessageLink(ref); },
   scheduleBackSync: () => shellNavigation.scheduleBackSync(),
   storage: () => deviceStorageOnUse(),
+  captureCredential: () => captureCredential(),
 });
 
 /**
@@ -1888,6 +1895,7 @@ const documentsSelector = createViewSelector({
   settleFocus: () => settleFocus(),
   locationSearch: () => window.location.search,
   documentTarget: () => document,
+  captureCredential: () => captureCredential(),
 });
 const { chooseMajorView, documentsQueryValue, documentsDeepLinkKey } = documentsSelector;
 
@@ -2395,6 +2403,7 @@ const twoColumns = createTwoColumns({
   restoreChannelComposer: () => restoreChannelComposer(),
   selectSideThread: (id, summary) => selectSideThread(id, /** @type {any} */ (summary)),
   readerSnapshot: () => readAloudOwner().readerSnapshot(),
+  captureCredential: () => captureCredential(),
   resumeReader: (snapshot) => readAloudOwner().resumeReader(/** @type {any} */ (snapshot)),
   stopReading: () => readAloudOwner().stopReading(),
   shelveReaderCarry: (snapshot) => readAloudOwner().shelveReaderCarry(/** @type {any} */ (snapshot)),
@@ -2554,6 +2563,7 @@ const { cardsDrawn, nameSideRegion, sideCardText, cardLines, sideCardRootText, t
 /** A filter changed: the reader's message stays where it is (`createFilterPlace`, `#624`). */
 const filterPlaceOwner = createFilterPlace({
   el: (id) => el(id),
+  captureCredential: () => captureCredential(),
   activeFilter: () => columnWork.active().filter,
   activeColumn: () => columnWork.active(),
   columnSide: () => columnWork.side(),
@@ -2638,6 +2648,7 @@ let transcriptRestored = false;
 /** @type {{channel: string, mark: import("../view/channel/index.ts").ScrollMark, seen: import("../view/channel/index.ts").ReaderPlaceResult} | null} */
 let transcriptsChannelPlace = null;
 const channelViews = createChannelViews({
+  captureCredential: () => captureCredential(),
   // `#2251`: a view put up from held rows is searched again, inside the filter place-keeper.
   refilterSearch: () => {
     if (searchField.open()) keepingFilterPlace(() => applySearch());
@@ -3119,6 +3130,7 @@ const pendingReplies = createPendingReplies({
   preservingScroll: (mutate) => preservingScroll(mutate, "other"),
   scroller: () => el("scroll-area"),
   keepColumn: (act) => /** @type {() => void} */ (inThisColumn(act)),
+  captureCredential: () => captureCredential(),
 });
 
 
@@ -3488,6 +3500,7 @@ const readingJump = createReadingJump({
 
 const folding = createFolding({
   clock: clockOnUse(),
+  captureCredential: () => captureCredential(),
   collapsedLines,
   byId: el,
   leftById: leftEl,
@@ -3631,6 +3644,7 @@ const searchField = createSearchField({
 
 const searchRows = createSearchRows({
   searchField,
+  captureCredential: () => captureCredential(),
   expandLabelQuery: (node) => searchQueryExpandLabels(/** @type {any} */ (node), (slug) => labelsView.expand(slug)),
   language: {
     // `#2425`: relative days (`after:7d`) are read against the reader's own calendar day, the
@@ -4861,6 +4875,8 @@ function autoplayWork(row, leaving = []) {
  * @param {boolean} hold
  */
 async function readAutoplayThread(thread, hold) {
+  const stands = captureCredential();
+  if (!stands()) return { started: false };
   const channel = String(selectedChannelId() || "");
   readAloudOwner().stopReading();
   const opening = openThread(thread.id, thread.summary);
@@ -4868,7 +4884,7 @@ async function readAutoplayThread(thread, hold) {
   // going on, so the mode stands unless the reader leaves it while the thread opens.
   readAloudOwner().readingMode = true;
   await opening;
-  if (!channel || String(selectedChannelId() || "") !== channel || !readAloudOwner().readingMode ||
+  if (!stands() || !channel || String(selectedChannelId() || "") !== channel || !readAloudOwner().readingMode ||
       readAloudOwner().nowPlaying !== null || readAloudOwner().pendingRead !== null) return { started: false };
   const pane = autoplayThreadPane(thread.id);
   const rows = pane ? paneRows(pane) : [];
@@ -4890,6 +4906,7 @@ async function readAutoplayThread(thread, hold) {
   const ids = at < 0 ? [] : repliesOf(rows[at]).filter((message) => !ownsMessage(message))
     .map((message) => String(message.id));
   if (own.length > 0) void guardQuietly(() => dismissMessages({ messages: own }))();
+  if (!stands()) return { started: false };
   if (at < 0) {
     noteAutoplayThreadEmpty(thread.id, thread.summary);
     return { started: false, thread: thread.id, empty: true };
@@ -4911,6 +4928,8 @@ async function readAutoplayThread(thread, hold) {
  * @param {string} id
  */
 async function leaveAutoplayThread(pane, id) {
+  const stands = captureCredential();
+  if (!stands()) return false;
   const channel = String(selectedChannelId() || "");
   const drawn = autoplayThreadPane(id);
   if (drawn) {
@@ -4931,7 +4950,7 @@ async function leaveAutoplayThread(pane, id) {
   readAloudOwner().readingMode = true;
   await closing;
   autoplayPass = null;
-  return Boolean(channel) && String(selectedChannelId() || "") === channel && readAloudOwner().readingMode &&
+  return stands() && Boolean(channel) && String(selectedChannelId() || "") === channel && readAloudOwner().readingMode &&
     readAloudOwner().nowPlaying === null && readAloudOwner().pendingRead === null;
 }
 
@@ -5434,6 +5453,7 @@ const cardRefresh = createCardRefresh({
   selectedChannelId: () => selectedChannelId(),
   forgetThreadRead: (channel) => threadDirectoryReadAt.delete(channel),
   refreshThreadDirectory: () => refreshThreadDirectory(),
+  captureCredential: () => captureCredential(),
   renderThreadHeading: () => renderThreadHeading(),
   renderSideColumn: () => renderSideColumn(),
   selectionView: () => selection().view,
@@ -5566,6 +5586,7 @@ const pageVisibility = createPageVisibility({
   replayStarted: () => replayLedger.started(),
   loadDiscordVisible: () => timelineView.loadDiscord({ keepPosition: true, reason: "visible" }),
   readSideColumn: (reason, since) => readSideColumn(reason, /** @type {any} */ (since)),
+  captureCredential: () => captureCredential(),
   resumeLiveStream: (resume) => resumeLiveStream(/** @type {any} */ (resume)),
   resumePolling: (mode) => resumePolling(mode),
   now: () => Date.now(),
@@ -5886,6 +5907,7 @@ function createThreadList(deps) {
 // Main/All/Thread list in the view picker. Its own scoped search; a search
 // hit in Agent Transcripts opens its day here, at that message.
 const transcriptsView = createTranscriptsView({
+  captureCredential: () => captureCredential(),
   el: (id) => el(id),
   api: (path) => api(path),
   intoView: (element, block) => scrollKeeping.intoView(element, block),
@@ -6096,6 +6118,7 @@ const threadList = createThreadList({
   // no read noted speaks for read state as of now, whenever it was actually sent.
   fetchTimeline: (path) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => timelineReader.readTimeline(path, { signal }), null, null, null, actorFor(path)),
   clock: clockOnUse(), streamAttached: () => liveFollow.attached(),
+  captureCredential: () => captureCredential(),
   foldTimelineDelta: (p, sent, view, thread) => foldTimelineDelta(/** @type {any} */ (p), sent, view, /** @type {any} */ (thread)),
   foldTimelinePage: (p, o, view, thread) => foldTimelinePage(/** @type {any} */ (p), o, view, /** @type {any} */ (thread)),
   isCursorRefusal,
@@ -6385,9 +6408,14 @@ const freshRead = createFreshRead({
   scheduleDiscordPoll: (ms) => scheduleDiscordPoll(ms),
   setChannelFreshness: (state, staleReason) => setChannelFreshness(/** @type {any} */ (state), staleReason),
   notePinsRevision: (revision) => notePinsRevision(revision),
+  noteBookmark: (payload) => noteBookmark(payload),
+  // `#2279`: every landed read also says where the menu labels are. Its own hand (`#3469`), so the noting can ask the read's capture between the bookmark and it.
+  noteLabels: (payload) => postFactoLabelsRef?.noteRead(payload),
+  captureCredential: () => captureCredential(),
   // `#3510`: and the render stamp its bodies were drawn under, noted before the scope is
   // saved straight after, so a row a moved stamp left behind isn't saved with stale HTML.
-  noteBookmark: (payload) => { noteBookmark(payload); postFactoLabelsRef?.noteRead(payload); renderStampRef?.noteRead(payload); },
+  // Its own hand, noted last, since it starts a catch-up read of its own.
+  noteRenderStamp: (payload) => renderStampRef?.noteRead(payload),
   providerOfChannel: (id) => providerOfChannel(id),
   providerFacts, selectedChannelId: () => selectedChannelId(),
 });
@@ -6544,6 +6572,7 @@ const placing = createPlacing({
   within: (ms, fn, late, actor) => within(ms, fn, late, null, null, actor),
   actorFor: (path) => actorFor(path),
   channelReadPosition: (area) => channelReadPosition(area), catchUpFromAll: () => catchUpFromAll(),
+  captureCredential: () => captureCredential(),
 });
 const { removalRecord, noteRemoved, removedAfterRead, believeCarried, removedUpstream, placeUnplacedWaits, queuePlaceUnplaced, placeUnplaced, landPlacingRead, placeFromAnswer, placeFromPage, followPlacement } = placing;
 //
@@ -6918,6 +6947,7 @@ const ownReadSwitch = createKeptSwitch({
 /** Settings > Labels (`#1825`): browse, combine into groups, jump to the filter. */
 const labelsView = mountLabels({
   lookup: (id) => el(id),
+  captureCredential: () => captureCredential(),
   request: (path, options) => /** @type {any} */ (api(path, options)),
   // `#3359 vibe-talk-mode-popup`: the jump the comment above promises,
   // whole. Showing the main screen alone returned the reader to
@@ -6945,6 +6975,7 @@ const labelsView = mountLabels({
 
 const ownReadApply = mountOwnReadApply({
   lookup: (id) => el(id),
+  captureCredential: () => captureCredential(),
   request: (path, options) => /** @type {any} */ (api(path, options)),
   setStatus: (text) => setStatus(text),
   selectedChannel: () => selectedChannelId(),
@@ -7177,6 +7208,7 @@ function applySystemToggle(read) {
   // A fresh stream, with no cursor: a cursor the server drew under one flag can't be resumed
   // under the other, and the replay it would send is the old state's news.
   startChannelStream(channel);
+  if (heldCredential && !stands()) return;
   guardQuietly(async () => {
     if (await timelineView.loadDiscord({ keepPosition: true, reason: "reset" })) await readSideColumn("reset");
   })();
@@ -7430,6 +7462,7 @@ function forgetCredential(why) {
   cardRefresh.forget();
   labelsView.forget();
   postFactoLabelsRef?.forget();
+  renderStampRef?.forget();
   labelsFilterRef?.forget();
   messagePopouts.forget();
   transcriptPlace = null;
@@ -7839,6 +7872,7 @@ const { olderPages, olderPager, plainReach, renderChannelSeam } = olderPagesOwne
 // what came back stays olderwalks'.
 const serverSearchCopy = createServerSearchCopy({
   factories: { createServerSearch, createGathering, createRepliesWalk },
+  captureCredential: () => captureCredential(),
   clock: () => browserPorts().clock,
   byId: el,
   leftById: leftEl,
@@ -8376,6 +8410,7 @@ const noiseActs = createNoiseActs({
   guardQuietly: (fn) => guardQuietly(fn),
   refreshAfterInboxChange: () => refreshAfterInboxChange(),
   setStatus: (text) => setStatus(text),
+  captureCredential: () => captureCredential(),
 });
 const { noiseTally, markNotNoise } = noiseActs;
 
@@ -8458,6 +8493,7 @@ const replyDrafts = createReplyDrafts({ storage: deviceStorageOnUse(), makeRoom:
  *
  */
 const replySession = createReplySession({
+  captureCredential: () => captureCredential(),
   el: (id) => /** @type {any} */ (el(id)),
   leftEl: (id) => /** @type {any} */ (leftEl(id)),
   mainColumn: /** @type {any} */ (columns.main),
@@ -9018,6 +9054,7 @@ const unpackReadQueue = createUnpackReads({
     if (wanting) inColumn(/** @type {any} */ (wanting), renderChannelRows);
   },
   guard: (run) => guardQuietly(run)(),
+  captureCredential: () => captureCredential(),
 });
 
 /**
@@ -9375,6 +9412,7 @@ const sideThreadActs = createSideThreadActs({
   configApplied: () => serverFacts.configApplied(),
   guardQuietly: (run) => guardQuietly(run),
   refreshThreadDirectory: () => refreshThreadDirectory(),
+  captureCredential: () => captureCredential(),
   noteDeepLinkReaderMove: () => noteDeepLinkReaderMove(),
   selectedChannelId: () => selectedChannelId(),
   columnsShown: () => layoutShown.columns(),
@@ -9614,7 +9652,7 @@ const timelineView = createTimelineView({
   screenBelongsToToken, captureCredential: () => captureCredential(), readModes, readLedger, api: /** @type {any} */ (api), currentDiscordLoad: (generation, channel, readingTodo) => currentDiscordLoad(generation, channel, readingTodo),
   get noChannelWords() { return NO_CHANNEL_TO_READ; }, notePinsRevision, plainReach,
   // `#2279`: every landed read also says where the menu labels are, as it says where the bookmark is.
-  noteBookmark: (payload) => { noteBookmark(payload); postFactoLabelsRef?.noteRead(payload); },
+  noteBookmark: (payload) => noteBookmark(payload),
   noiseRenderCount: () => noiseSettings.renderCount(), foldedOneIds, foldedOnes, readRuns, setReadMode,
   collapseRevealed: (rows) => { for (const row of rows) { const entry = /** @type {any} */ (row).foldEntry; if (entry) setFolded(entry, true); } },
   setJumpNewest, scrollToNewest, keepFilterHold, inThisColumn: (fn) => inThisColumn(fn), pinsView, searchOffered: () => searchOffered(),
@@ -9673,7 +9711,7 @@ const olderWalks = mountOlderWalks({
   searchFurtherRunning, serverCopyOpen, gathering, repliesWalks, historyReadToStart,
   transcriptsOpen: () => transcriptsViewActive,
   openTranscriptHit: (hit) => { openTranscripts(); void transcriptsView.openAt(hit); },
-  api, channelName, channelDirectoryChannels: () => channelDirectory.channels(),
+  api, captureCredential: () => captureCredential(), channelName, channelDirectoryChannels: () => channelDirectory.channels(),
   jumpToMessageLink, messageBody, markSearchHits, searchParsed, heldMessagesById,
   // `#2251`: the filter's own matcher, for a thread view's held messages outside its thread.
   messageMatchesQuery: (message) => {
@@ -9966,6 +10004,7 @@ const mutationRefresh = createMutationRefresh({
     await readSideColumn("mutation", since);
   },
   launch: (run) => refreshQuietly(run)(),
+  captureCredential: () => captureCredential(),
 });
 /**
  * Keeping the channel on screen current (web/src/view/channel `createChannelRefresh`,
@@ -9982,7 +10021,7 @@ const channelRefresh = createChannelRefresh({
   readModesHiding: () => readModes.hiding(), refreshQuietly,
   configApplied: () => serverFacts.configApplied(), signIn: () => signIn(),
   replayStarted: () => replayLedger.started(), replayWaiting: () => replayLedger.waiting(),
-  channelContextKey, readSideColumn, screensView: () => screens.view(),
+  channelContextKey, readSideColumn, captureCredential: () => captureCredential(), screensView: () => screens.view(),
   discordPollMs: DISCORD_POLL_MS, startChannelStream,
   renderChannelNavigation, applySearch,
   el, channelStore, viewKey, channelReadPosition,
@@ -10010,7 +10049,7 @@ const liveStream = createLiveStream({
   watchAllAttached: () => watchAll.attached(),
   voiceCanSendText: () => voiceCall().canSendText(), relayMode,
   reportUnrelayed: (messages, reason) => voiceCall().reportUnrelayed(/** @type {any} */ (messages), /** @type {any} */ (reason)),
-  refreshServerSettings: async () => { await refreshServerSettings(); }, onSettingsFrame: (frame) => onSettingsFrame(frame), onOlderEvent: (event) => { timelineView.takeOlderEvent(event); threadList.takeOlderEvent(event); },
+  refreshServerSettings: async () => { await refreshServerSettings(); }, onSettingsFrame: (frame) => onSettingsFrame(frame), onOlderEvent: (event) => { const stands = captureCredential(); if (!stands()) return; timelineView.takeOlderEvent(event); if (stands()) threadList.takeOlderEvent(event); },
   onLabelsEvent: (event) => postFactoLabelsRef?.onLabelsEvent(/** @type {any} */ (event)),
   onThreadsEvent: (event) => threadList.takeThreadsEvent(event),
   onDocumentEvent: (event) => documentsView.takeDocumentEvent(event),
@@ -10027,7 +10066,7 @@ const liveStream = createLiveStream({
   loadState, renderChannelFreshness, channelReads, columns, queueDiscordLoad,
   noteStartsRead, hiddenStream: { noteMessage: () => hiddenStream.noteMessage(), noteMutation: () => hiddenStream.noteMutation() },
   followReplyStore, followPlacement, inSideThread, inColumn, el, idsOf, renderOutgoingMessages: () => renderOutgoingMessages(), ownPosts, liveEvents, entryLandingHolds, sideShowing, hiddenEmpty, listStateNewestId: (id) => { listState().newestId = id; }, scrollToNewest, setJumpNewest, renderScrollTools, requestVisibleSummaries, saveChannelScope, mutationRefresh,
-  screens, followsNewest,
+  screens, followsNewest, captureCredential: () => captureCredential(),
 });
 const { onStreamFrame: onStreamFramePass, receiveLiveMessage: receiveLiveMessagePass, heldMessage, placesHeld, settleReplays, liveFollowers, refreshAfterLiveMutation } = liveStream;
 // A live frame as the socket hands it over (a live arrival's receive inside it), as the client debug mode's spans (`#2276`).
@@ -10074,7 +10113,7 @@ const unconfirmedSends = createUnconfirmedSends({
 const outboxDispatch = createOutboxDispatch({
   store: outbox, observations: outgoingObservations, now: () => Date.now(), clock: clockOnUse(),
   cancellation: { create: () => browserPorts().cancellation.create() },
-  random: () => Math.random(), api, token, identity: () => tokenFingerprint(token()),
+  random: () => Math.random(), api, token, captureCredential: () => captureCredential(), identity: () => tokenFingerprint(token()),
   online: () => connectivity.online(),
   serverBoot: () => serverFacts.bootId(),
   visible: () => typeof document === "undefined" || document.visibilityState !== "hidden",
@@ -10413,6 +10452,7 @@ const watchFrameOwner = createWatchFrame({
   onDocumentEvent: (event) => documentsView.takeDocumentEvent(event),
   noteSelfAuthor: (id) => noteSelfAuthor(id),
   settleFromServer: (key) => settleFromServer(key),
+  captureCredential: () => captureCredential(),
 });
 const { startWatchAll, stopWatchAll, onWatchAllFrame } = watchFrameOwner;
 
@@ -10420,6 +10460,7 @@ const { startWatchAll, stopWatchAll, onWatchAllFrame } = watchFrameOwner;
 /** Settings' channel box owns its service choice, editor and hidden list (#624 voice-page-modularity). */
 const channelSettings = mountChannelSettings({
   lookup: (id) => el(id),
+  captureCredential: () => captureCredential(),
   directory: channelDirectory,
   allChannels: ALL_CHANNELS,
   undescribedService: UNDESCRIBED_SERVICE,
@@ -10456,6 +10497,7 @@ const channelSettings = mountChannelSettings({
  */
 const channelDirectoryBox = mountChannelDirectory({
   lookup: (id) => el(id),
+  captureCredential: () => captureCredential(),
   request: (path, options) => /** @type {any} */ (api(path, options)),
   known: (id) => knownChannel(id) !== null,
   showPanel: (which) => channelSettings.showChannelPanel(which),
@@ -10493,6 +10535,7 @@ const channelDirectoryBox = mountChannelDirectory({
  */
 const upstreamClearBox = mountUpstreamClear({
   lookup: (id) => el(id),
+  captureCredential: () => captureCredential(),
   decoded: (type, path, options) => apiDecoded(type, path, options),
   offered: (id) => channelSettings.upstreamClearOffered(id),
   allChannels: () => channelSettings.upstreamClearAllChannels(),
@@ -10519,6 +10562,7 @@ const upstreamClearBox = mountUpstreamClear({
  */
 const channelHistoryBox = mountChannelHistory({
   lookup: (id) => el(id),
+  captureCredential: () => captureCredential(),
   decoded: (type, path, options) => apiDecoded(type, path, options),
   allChannelsChosen: () => channelSettings.allChannelsChosen(),
   knownChannel: (id) => knownChannel(id),
@@ -12394,6 +12438,7 @@ const labelsFilter = createLabelsFilter({
   filterToLabel: (label) => filterToLabel(label),
   clearLabelQuery: () => clearLabelQuery(),
   guard: (run) => { void guardQuietly(run)(); },
+  captureCredential: () => captureCredential(),
 });
 labelsFilterRef = labelsFilter;
 application.track(labelsFilter);
@@ -12426,6 +12471,7 @@ const postFactoLabels = mountPostFactoLabels({
   narrow: () => document.documentElement.clientWidth < 700,
   visibleViewport: () => visibleBand(window),
   guard: (run) => { void guardQuietly(run)(); },
+  captureCredential: () => captureCredential(),
 });
 postFactoLabelsRef = postFactoLabels;
 // `#3510 discord-short-links`: a moved render stamp redraws the held rows a link could
@@ -12665,16 +12711,20 @@ application.start();
 // at sign-in would outlive the repair, and a tail that dies at noon would
 // never be named at all.
 el("settings-push-recheck").onclick = async () => {
-  try { renderPushDelivery(await readClientConfig()); } catch (_error) { /* the doctor keeps its facts */ }
+  const stands = captureCredential();
+  try { const config = await readClientConfig(); if (stands()) renderPushDelivery(config); } catch (_error) { /* the doctor keeps its facts */ }
 };
 el("settings-push-restart-tail").onclick = async () => {
   if (!window.confirm("Restart this server's push tail from its saved cursor?")) return;
+  const stands = captureCredential();
+  if (!stands()) return;
   await api("/api/v1/live/tail/restart", { method: "POST" }).catch(() => null);
-  setTimeout(() => el("settings-push-recheck").click(), 1500);
+  if (stands()) setTimeout(() => { if (stands()) el("settings-push-recheck").click(); }, 1500);
 };
 if (typeof setInterval === "function") setInterval(async () => {
   if (!token() || document.hidden || credential().refused()) return;
-  try { renderPushDelivery(await readClientConfig()); } catch (_error) { /* the next read says */ }
+  const stands = captureCredential();
+  try { const config = await readClientConfig(); if (stands()) renderPushDelivery(config); } catch (_error) { /* the next read says */ }
 }, 30_000);
 // Another tab changed storage (`#3469` fold). A capture would notice a
 // replaced token at the next request anyway, but a page with its stream down

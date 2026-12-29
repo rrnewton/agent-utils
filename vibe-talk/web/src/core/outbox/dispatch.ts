@@ -193,6 +193,7 @@ export interface OutboxDispatchDependencies {
   random(): number;
   api(path: string, options?: { method?: string; body?: OutgoingBody; signal?: CancelSignal }): Promise<unknown>;
   token(): string;
+  captureCredential?(): () => boolean;
   identity(): unknown;
   online(): boolean;
   /** The server process client-config last named (`boot_id`, `#2869` leg A), or null where none was named. */
@@ -263,6 +264,7 @@ interface DispatchJob {
   placing: boolean;
   cancel: (() => void) | null;
   attemptOver: boolean;
+  stands: () => boolean;
 }
 
 interface PostAnswer {
@@ -317,6 +319,13 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       return "";
     }
   }
+
+  // `#3469`: stopping only happens once a forget runs, so a job's
+  // landings, its progress ticks and its finally ask the capture the
+  // job started under beside it. Asking is what notices another
+  // tab's swap in the gap behind the client's last check, and the
+  // forget that follows stops the job properly.
+  const stopped = (job: DispatchJob): boolean => job.stopped || !job.stands();
 
   function retriesItself(entry: DispatchEntry): boolean {
     return retryDecision(entry, channelPostsOnce);
@@ -624,7 +633,8 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     // Under the credential it was queued under: a send made by one person is not made by another.
     const credential = outgoingQueuedUnder.has(entry.id) ? outgoingQueuedUnder.get(entry.id)! : currentCredential();
     const placing = needsPlacing(entry);
-    const job: DispatchJob = { credential, stopped: false, placing, cancel: null, attemptOver: false };
+    const job: DispatchJob = { credential, stopped: false, placing, cancel: null, attemptOver: false,
+      stands: deps.captureCredential?.() ?? (() => true) };
     outgoingJobs.set(entry.id, job);
     const over = () => {
       if (outgoingJobs.get(entry.id) === job) outgoingJobs.delete(entry.id);
@@ -634,7 +644,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       // otherwise resolve by id while failing an attempt that's genuinely
       // running. The pump runs either way, since a Retry queued behind a
       // stopped posting job is started by that pump and by nothing else.
-      if (!job.stopped) {
+      if (!stopped(job)) {
         // An attempt that ended with no outcome is not started again, and again: only a reply it placed
         // is still to be sent, behind whatever is ahead of it where it goes.
         if (entry.state === "sending" && !(placing && !needsPlacing(entry))) {
@@ -673,7 +683,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
    * it queued for that destination; `pumpOutgoing` posts it when its turn there comes.
    */
   async function placeOutgoingMessage(entry: DispatchEntry, job: DispatchJob): Promise<void> {
-    if (job.stopped) return;
+    if (stopped(job)) return;
     // When this attempt started: the next one's wait counts from here (`planOutgoingRetry`).
     const startedAt = now();
     try {
@@ -685,7 +695,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       try {
         thread = await deps.placeReplyTarget(entry);
       } catch (error) {
-        if (job.stopped) return;
+        if (stopped(job)) return;
         const failure = error as DispatchFailure;
         // Nothing has been posted, so this is a plain failure the reader can retry, never the
         // "unconfirmed" of a POST whose answer was lost.
@@ -711,7 +721,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         entry.detail = deps.redact(again ? cause : `${cause} Retry once the channel can be read.`);
         return;
       }
-      if (job.stopped) return;
+      if (stopped(job)) return;
       entry.threadId = thread;
       // `#3470 vibe-talk-system-messages`: placement's answer is the target's own thread
       // where it stands in one, read from the store or the channel itself, so it
@@ -724,7 +734,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       // `#3469`. Stopped, this `finally` is a no-op: the stop already
       // persisted and rendered, and clearing the phase here would clear
       // the fresh attempt's, which is placing again by now.
-      if (!job.stopped) {
+      if (!stopped(job)) {
         entry.phase = entry.state === "sending" ? "queued" : "";
         persistOutgoingMessages();
         deps.renderRows();
@@ -773,7 +783,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         }) as Promise<PostAnswer | null>,
         interruption,
       ]);
-      if (job.stopped) return null;
+      if (stopped(job)) return null;
       // `#621 send-double-check`: phase one answered; phase two via the outcome long-poll.
       if (payload && payload.state === "accepted") {
         entry.serverMs = Number.isFinite(Number(payload.server_ms)) ? Number(payload.server_ms) : now() - sendTapAt;
@@ -785,7 +795,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         askedOutcome = true;
         const ask = await askOutgoingOutcome(entry, job, body);
         const found = ask.found;
-        if (job.stopped) return null;
+        if (stopped(job)) return null;
         if (!found) {
           const late = new Error("The send timed out before delivery was confirmed.") as DispatchFailure;
           late.timedOut = true;
@@ -815,7 +825,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     } catch (error) {
       if (timer !== null) deps.clock.clearTimeout(timer);
       armed(null);
-      if (job.stopped) return null;
+      if (stopped(job)) return null;
       // `#448 send-dedupe`. The answer was lost — the page stopped waiting, the connection dropped,
       // or something in front of the server answered for it — while the post may still be landing.
       // The owner saw a long message "fail", pressed Retry, and it arrived twice. So the server is
@@ -823,7 +833,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       const ask = !askedOutcome && body.idempotency_key && answerLost(error as DispatchFailure)
         ? await askOutgoingOutcome(entry, job, body) : null;
       const found = ask ? ask.found : null;
-      if (job.stopped) return null;
+      if (stopped(job)) return null;
       if (!found) {
         // The ask proved the post never reached the server process it was sent to (`#2869` leg A):
         // the failure carries that proof, and the attempt may post again on its own.
@@ -836,7 +846,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
 
   /** Post one outbox entry whose turn it is. */
   async function dispatchOutgoingMessage(entry: DispatchEntry, job: DispatchJob): Promise<void> {
-    if (job.stopped) return;
+    if (stopped(job)) return;
     let timer: TimerHandle | null = null;
     const controller = deps.cancellation.create();
     // Whether this attempt failed in a way that could succeed later — a timeout, a lost connection,
@@ -920,7 +930,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       if (entry.resolveOnly) {
         const ask = body.idempotency_key ? await askOutgoingOutcome(entry, job, body) : { found: null, unknown: false, neverLeft: false };
         const found = ask.found;
-        if (job.stopped) return;
+        if (stopped(job)) return;
         if (!found && ask.neverLeft && !askOnly) {
           // The earlier post provably never reached the server process it was sent to
           // (`#2869` leg A): nothing was posted, so this attempt simply posts, as a fresh one.
@@ -956,7 +966,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       }
       let payload = payloadFound;
       if (!payload) payload = await postOutgoing(entry, job, body, controller, (handle) => { timer = handle; });
-      if (job.stopped) return;
+      if (stopped(job)) return;
       // `#621 send-double-check`: the outcome route says the post failed upstream, with why.
       if (payload && payload.error === "post_failed") {
         entry.state = "unconfirmed";
@@ -1078,6 +1088,9 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         if (pinned) deps.scrollToNewest(false);
         if (sidePinned) deps.scrollToNewest(true);
       }
+      // Drawing a part saves the scope, which can forget nested here
+      // (`#3469`); no Done write or thread opening follows the clear.
+      if (stopped(job)) return;
       // `#256 reply-marks-read`. Sent, so what it marks is read: what it answers, or the root of the
       // thread it starts (`#300 reply-marks-read`). Only here: a send that failed, or is unconfirmed,
       // answered nothing yet.
@@ -1087,7 +1100,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       const opened = entry.threadTitle && here ? deps.threadOf(entry.parts[0]!) : null;
       if (opened) deps.openedThread?.(entry, opened);
     } catch (error) {
-      if (job.stopped) return;
+      if (stopped(job)) return;
       const failure = error as DispatchFailure;
       entry.tickFailed = true;
       entry.upstreamTick = false;
@@ -1144,7 +1157,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       // nothing of the entry's does where the job stopped: stopping cleared
       // this attempt's flags itself, so a stopped continuation has no tidying
       // left that could justify clearing the queued Retry behind it.
-      if (!job.stopped) {
+      if (!stopped(job)) {
         entry.phase = "";
         entry.progress = null;
         entry.confirming = false;
@@ -1232,7 +1245,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     entry.confirming = true;
     renderOutgoingEverywhere();
     try {
-      while (!job.stopped && now() < until) {
+      while (!stopped(job) && now() < until) {
         const controller = deps.cancellation.create();
         let timer: TimerHandle | null = null;
         // Each ask ends: a connection gone dead under it would otherwise hold this message, and every
@@ -1261,7 +1274,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         } finally {
           if (timer !== null) deps.clock.clearTimeout(timer);
         }
-        if (job.stopped) return { found: null, unknown: false, neverLeft: false };
+        if (stopped(job)) return { found: null, unknown: false, neverLeft: false };
         if (answer && answer.state === "failed") {
           return { found: { error: "post_failed", detail: String(answer.detail || ""), timing: answer.timing || null, uncertain: true }, unknown: false, neverLeft: false };
         }
@@ -1271,7 +1284,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       return { found: null, unknown: false, neverLeft: false };
     } finally {
       // `#3469`: a stopped job touches nothing here either, the flag included.
-      if (!job.stopped) entry.confirming = false;
+      if (!stopped(job)) entry.confirming = false;
     }
   }
 
@@ -1290,11 +1303,11 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
    */
   function watchOutgoingProgress(entry: DispatchEntry, job: DispatchJob, body: OutgoingBody): void {
     const tick = () => {
-      if (job.stopped || job.attemptOver || entry.confirming) return;
+      if (stopped(job) || job.attemptOver || entry.confirming) return;
       outgoingOutcome(entry, body, 0, null).then((answer) => {
-        if (!job.stopped && !job.attemptOver && answer && answer.state === "posting") noteOutgoingProgress(entry, answer);
+        if (!stopped(job) && !job.attemptOver && answer && answer.state === "posting") noteOutgoingProgress(entry, answer);
       }, () => {}).finally(() => {
-        if (!job.stopped && !job.attemptOver) deps.clock.setTimeout(tick, OUTGOING_PROGRESS_MS);
+        if (!stopped(job) && !job.attemptOver) deps.clock.setTimeout(tick, OUTGOING_PROGRESS_MS);
       });
     };
     deps.clock.setTimeout(tick, OUTGOING_PROGRESS_MS);

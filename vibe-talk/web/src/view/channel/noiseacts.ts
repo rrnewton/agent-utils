@@ -24,6 +24,7 @@ export interface NoiseActsDependencies {
   guardQuietly(fn: () => Promise<unknown>): () => unknown;
   refreshAfterInboxChange(): Promise<unknown>;
   setStatus(text: string): void;
+  captureCredential?(): () => boolean;
 }
 
 /** Tallying noise and rescuing messages from it. */
@@ -59,19 +60,24 @@ export function createNoiseActs(deps: NoiseActsDependencies): NoiseActs {
   async function markNotNoise(ids: readonly unknown[]): Promise<void> {
     const channel = deps.selectedChannelId();
     const rescued = new Set(ids.map(String));
-    if (!channel || rescued.size === 0) return;
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands() || !channel || rescued.size === 0) return;
     await deps.api(`/api/v1/channels/${encodeURIComponent(channel)}/not-noise`, {
       method: "POST",
       body: { messages: [...rescued] },
     });
+    // No guard stood here at all (`#3469`): an unnoticed swap left the
+    // rescue clearing verdicts in the replacement's store.
+    if (!stands()) return;
     const copies: NoiseMessage[] = [...deps.channelStore.current().messages];
     // Every column's copies: the message's verdict is not one column's. `#229 desktop-two-column`.
     deps.eachColumn(() => copies.push(...deps.timelineRows().messages, ...[...deps.el("discord-log").children].flatMap(deps.rowMessages)));
     for (const message of copies) {
       if (rescued.has(String(message.id))) { message.noise = false; message.bridge_warning = false; }
     }
-    if (deps.providerFacts.threading()) deps.eachColumn(() => deps.guardQuietly(deps.refreshAfterInboxChange)());
+    if (deps.providerFacts.threading()) deps.eachColumn(() => { if (stands()) deps.guardQuietly(deps.refreshAfterInboxChange)(); });
     else await deps.refreshAfterInboxChange();
+    if (!stands()) return;
     const count = rescued.size;
     deps.setStatus(
       `${count} message${count === 1 ? "" : "s"} no longer read automatically — the rule still applies to the others.`

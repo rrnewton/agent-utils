@@ -46,6 +46,7 @@ export interface GlossaryDependencies {
   scheduleBackSync?(): void;
   /** `#2714`: device storage; the settings sync mirrors the synced key. */
   storage?(): { getItem(key: string): string | null; setItem(key: string, value: string): void };
+  captureCredential?(): () => boolean;
 }
 
 /** The glossary view's commands. */
@@ -93,6 +94,7 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
   // Every run here captures this and checks it after each answer and before
   // each further ask; the forget moves it before it clears anything.
   let generation = 0;
+  const capture = (): (() => boolean) => deps.captureCredential?.() ?? (() => true);
   let anchor: { top: number; left: number; bottom: number } | null = null;
   // `#2233`. The known term the popover shows (null while it looks up or found nothing), and what
   // opened the popover: the full-screen glossary opens at that term and gives the focus back there.
@@ -486,6 +488,8 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     const info = selectionInfo() ?? (lastRange ? selectionInfo(lastRange) : null);
     const channel = deps.selectedChannelId();
     if (!info || !channel) return;
+    const stands = capture();
+    if (!stands()) return;
     const mine = generation;
     pendingInfo = { ...info, channel };
     popoverOpener = wtf();
@@ -499,7 +503,7 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     // Forgotten while the candidate was on the wire (`#3469` review): the
     // local fallback would put the selected words straight back into the
     // popover the forget had just blanked.
-    if (mine !== generation) return;
+    if ((mine !== generation || !stands())) return;
     showPopover(term, "Define this term?", null, false);
     deps.byId("glossary-candidate").value = term;
     setHiddenIfChanged(deps.byId("glossary-candidate-row"), false);
@@ -507,18 +511,20 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
   }
   async function defineCandidate(): Promise<void> {
     const info = pendingInfo; if (!info) return;
+    const stands = capture();
+    if (!stands()) return;
     const mine = generation;
     const term = deps.byId("glossary-candidate").value.trim() || info.text;
     setHiddenIfChanged(deps.byId("glossary-candidate-row"), true);
     showPopover(term, "Looking this up…", null, false);
     try {
       const answer = (await deps.api(`/api/v1/channels/${encodeURIComponent(info.channel)}/glossary/lookup`, { method: "POST", body: { selected: term, message_id: info.messageId || null, context: info.context } })) as { state?: string; term?: string; definition?: string | null; source?: GlossaryTerm["source"]; reason?: string | null; saved?: boolean; grounding?: unknown };
-      if (mine !== generation) return;
+      if ((mine !== generation || !stands())) return;
       if (answer?.state === "found" && answer.definition) {
         showPopover(String(answer.term || term), String(answer.definition), answer.source ?? null,
           answer.saved === true, true, "", groundingOf(answer.grounding));
         await refreshTerms();
-        if (mine !== generation) return;
+        if ((mine !== generation || !stands())) return;
         const log = document.getElementById("discord-log"); if (log) linkTermsIn(log, true);
       } else if (answer?.state === "unattempted") {
         // `#3462`: the budget ran out before this term, which says nothing about whether a
@@ -530,13 +536,15 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
         setHiddenIfChanged(deps.byId("glossary-popover-ask"), false);
       }
     } catch {
-      if (mine !== generation) return;
+      if ((mine !== generation || !stands())) return;
       showPopover(term, `Couldn't define “${term}” from history.`, null, false);
       setHiddenIfChanged(deps.byId("glossary-popover-ask"), false);
     }
   }
   async function askAgent(): Promise<void> {
     const info = pendingInfo; if (!info) return;
+    const stands = capture();
+    if (!stands()) return;
     const mine = generation;
     const term = deps.byId("glossary-popover-term").textContent || info.text;
     setHiddenIfChanged(deps.byId("glossary-popover-ask"), true);
@@ -544,22 +552,22 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     try {
       const asked = Date.now();
       const posted = (await deps.api(`/api/v1/channels/${encodeURIComponent(info.channel)}/reply`, { method: "POST", body: { text: `What does “${term}” mean here? Please define it in one sentence.`, reply_to: info.messageId || null } })) as { posted?: { id?: string } };
-      if (mine !== generation) return;
+      if ((mine !== generation || !stands())) return;
       const questionId = posted?.posted?.id || null;
       showPopover(term, "Asked the coding agent. Watching for its reply…", null, false);
       const check = async (left: number): Promise<void> => {
         // The timer holds no handle to cancel (`#3469` review), so the check
         // itself stands down: before the ask, which would otherwise go out
         // fresh every fifteen seconds for ten minutes, and again behind it.
-        if (mine !== generation) return;
+        if ((mine !== generation || !stands())) return;
         let answer: { state?: string; definition?: string; source?: GlossaryTerm["source"]; grounding?: unknown };
         try {
           answer = (await deps.api(`/api/v1/channels/${encodeURIComponent(info.channel)}/glossary/extract`, { method: "POST", body: { selected: term, term, question_id: questionId, asked_ms: asked } })) as { state?: string; definition?: string; source?: GlossaryTerm["source"]; grounding?: unknown };
         } catch (error) {
-          if (mine !== generation) return;
+          if ((mine !== generation || !stands())) return;
           throw error;
         }
-        if (mine !== generation) return;
+        if ((mine !== generation || !stands())) return;
         if (answer?.state === "found" && answer.definition) {
           showPopover(term, answer.definition, answer.source ?? null, true, true, "", groundingOf(answer.grounding));
           await refreshTerms();
@@ -569,7 +577,7 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
       };
       await check(40);
     } catch {
-      if (mine !== generation) return;
+      if ((mine !== generation || !stands())) return;
       showPopover(term, "Couldn't ask the coding agent.", null, false); setHiddenIfChanged(deps.byId("glossary-popover-ask"), false);
     }
   }
@@ -672,13 +680,15 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
 
   /** Read the known terms and link them in the lists; rejects when they could not be read. */
   async function fetchTerms(): Promise<GlossaryTerm[]> {
+    const stands = capture();
+    if (!stands()) return [];
     const mine = generation;
     const channel = deps.selectedChannelId();
     const answer = (await deps.api(`/api/v1/glossary/terms?channel=${encodeURIComponent(channel)}`, { method: "GET" })) as {
       terms?: GlossaryTerm[];
     };
     // Another channel's terms, or another credential's, link nothing here.
-    if (mine !== generation || channel !== deps.selectedChannelId()) return [];
+    if ((mine !== generation || !stands()) || channel !== deps.selectedChannelId()) return [];
     const list = answer && Array.isArray(answer.terms) ? answer.terms : [];
     for (const id of ["discord-log", "pinned-log"]) {
       const root = document.getElementById(id);
@@ -723,6 +733,8 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
    * answer about a different date wearing this one's clothes.
    */
   async function loadGrounding(term: string, at: number, token: number, channel: string): Promise<void> {
+    const stands = capture();
+    if (!stands()) return;
     const mine = generation;
     let state: GroundingState;
     try {
@@ -739,7 +751,7 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
       state = { kind: "unchecked", note: "Dependencies weren't checked for this message." };
     }
     // Another credential, another channel or another popover owns the screen now.
-    if (mine !== generation || token !== popoverToken || channel !== deps.selectedChannelId()) return;
+    if ((mine !== generation || !stands()) || token !== popoverToken || channel !== deps.selectedChannelId()) return;
     if (popover().hidden) return;
     renderGrounding(state);
     placePopover();
@@ -755,6 +767,7 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     scheduleBackSync: () => deps.scheduleBackSync?.(),
     hiddenNorms,
     unhide: unhideTerm,
+    captureCredential: deps.captureCredential,
   });
 
   // Terms load lazily on first selection, never at page load: a page that
@@ -804,13 +817,15 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
   listen<MouseEvent>(deps.byId("glossary-popover-ask"), "click", () => void askAgent());
   listen<MouseEvent>(deps.byId("glossary-popover-delete"), "click", () => {
     const term = popoverTerm; const channel = deps.selectedChannelId(); if (!term || !channel) return;
+    const stands = capture();
+    if (!stands()) return;
     const mine = generation;
     void deps.api(`/api/v1/channels/${encodeURIComponent(channel)}/glossary/delete`, { method: "POST", body: { selected: term, term } }).then(async () => {
       // The refresh behind a delete is a fresh read (`#3469` review): a
       // forgotten credential's delete doesn't earn the next token one.
-      if (mine !== generation) return;
+      if ((mine !== generation || !stands())) return;
       closePopover(); await refreshTerms();
-    }, (error: unknown) => { if (mine === generation) throw error; });
+    }, (error: unknown) => { if (mine === generation && stands()) throw error; });
   });
   listen<MouseEvent>(deps.byId("glossary-popover-close"), "click", () => closePopover());
   // `#2233`. The Glossary button: the popover gives way to the full-screen glossary, at the term the

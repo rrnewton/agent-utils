@@ -19,6 +19,7 @@ import type { ListAnchor } from "./viewstate.ts";
 
 export interface DocumentsListDependencies {
   api(path: string, options?: { method?: string; body?: unknown }): Promise<unknown>;
+  captureCredential?(): () => boolean;
   byId(id: string): HTMLElement;
   /** Move the shared scroller by a measured delta, put it at a measured position, or take it to its foot, through the scroll owner (`#1251 scroll-single-owner`). */
   nudge(scroller: HTMLElement, delta: number): void;
@@ -135,6 +136,7 @@ export interface DocumentsList {
 
 /** One caller waiting on the refresh stream (`#3417`). */
 interface RefreshWaiter {
+  stands: () => boolean;
   resolve(painted: boolean): void;
   reject(error: unknown): void;
 }
@@ -146,6 +148,7 @@ interface RefreshWaiter {
  * all, where its own read failed.
  */
 interface RefreshRun {
+  stands: () => boolean;
   place?: DocumentsListPlace;
   landing?: RefreshWaiter;
   waiters: RefreshWaiter[];
@@ -446,8 +449,12 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
    * current" over a list that no longer stands — and one that returned
    * a row failure would name the file it failed on.
    */
-  function checkEpoch(asked: number): void {
-    if (asked === epoch) return;
+  const capture = (): (() => boolean) => deps.captureCredential?.() ?? (() => true);
+  function checkEpoch(asked: number, stands: () => boolean): void {
+    // The epoch only moves once a forget runs (`#3469`); asking the
+    // run's capture is what notices another tab's swap in the gap
+    // behind the client's last check.
+    if (asked === epoch && stands()) return;
     throw credentialStaleError();
   }
 
@@ -889,7 +896,8 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     // a page started just after the change captures the fresh refresh's
     // own generation, so no later guard would stop it splicing the new
     // channel's older documents onto the old window.
-    if (rowsChannel !== channelScope) return;
+    const stands = capture();
+    if (!stands() || rowsChannel !== channelScope) return;
     const oldest = rowsNow.reduce<number | null>(
       (min, row) => (row.last_mentioned_ms !== null && (min === null || row.last_mentioned_ms < min) ? row.last_mentioned_ms : min),
       null,
@@ -904,7 +912,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       // A scope change or a refresh while this page was in flight makes it
       // another list's page (`#3417`): painting it would merge the old
       // channel's older documents into the new scope.
-      if (generation !== refreshGeneration || scope !== channelScope) return;
+      if (generation !== refreshGeneration || !stands() || scope !== channelScope) return;
       const older = Array.isArray(answer?.documents) ? answer.documents : [];
       const seen = new Set(rowsNow.map((row) => row.key));
       // Older cards land ABOVE the reader: keep the card under their eye in place by the
@@ -924,7 +932,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       // A page the forget left behind doesn't free the paging a later
       // list started (`#3469` review); within one epoch nothing else
       // could have started, since this flag is what held it.
-      if (asked === epoch) loadingOlder = false;
+      if (asked === epoch && stands()) loadingOlder = false;
     }
   }
 
@@ -1210,13 +1218,13 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
    * landed without a readable entry, or `false` where it failed — the failure recorded
    * on the row and said, as a single fetch always has.
    */
-  async function fetchRowEntry(row: DocumentRow, asked: number): Promise<FetchedEntryPatch | null | false> {
+  async function fetchRowEntry(row: DocumentRow, asked: number, stands: () => boolean): Promise<FetchedEntryPatch | null | false> {
     try {
       // An explicit download or bulk run keeps its awaited shape (`#2852`):
       // its busy card, progress and count are the outcome, so it waits —
       // single-flighted on the server with any reader flight for the key.
       const answer = await deps.api(FETCH_PATH, { method: "POST", body: { key: row.key, wait: true } });
-      checkEpoch(asked);
+      checkEpoch(asked, stands);
       return fetchedPatchOf(answer, row.key);
     } catch (error) {
       // A stale answer isn't this row's failure (`#3469` review), and
@@ -1224,7 +1232,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       // would put the file's name back on the status line from a row
       // only this closure still holds. The run stops instead.
       if (credentialStale(error)) throw error;
-      checkEpoch(asked);
+      checkEpoch(asked, stands);
       // vibe-talk's own cause as it wrote it; anything else — a proxy's or
       // tunnel's error page above all — in the reader's words, which say whose
       // answer it was and never the raw parse error (`#2241`).
@@ -1238,8 +1246,8 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     }
   }
 
-  async function fetchRow(row: DocumentRow, asked: number): Promise<boolean> {
-    return (await fetchRowEntry(row, asked)) !== false;
+  async function fetchRow(row: DocumentRow, asked: number, stands: () => boolean): Promise<boolean> {
+    return (await fetchRowEntry(row, asked, stands)) !== false;
   }
 
   /** Mark `key` fetched in the drawn rows, from its fetch answer's patch where one landed. */
@@ -1256,7 +1264,8 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
   }
 
   async function fetchOnly(row: DocumentRow): Promise<void> {
-    if (busy.has(row.key) || row.fetched) return;
+    const stands = capture();
+    if (!stands() || busy.has(row.key) || row.fetched) return;
     // Hold the tapped card across every state change this tap causes
     // (`#1999`): the busy redraw, the error redraw, and the success
     // refresh (whose re-read can re-title cards and grow them) each get
@@ -1271,7 +1280,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     restoreCardPlace(place);
     let ok: boolean;
     try {
-      ok = await fetchRow(row, asked);
+      ok = await fetchRow(row, asked, stands);
     } catch (error) {
       // The forget already cleared the busy set and the card with it;
       // deleting the key here could free a later list's fetch of the
@@ -1279,7 +1288,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       if (credentialStale(error)) return;
       throw error;
     }
-    if (asked !== epoch) return;
+    if (asked !== epoch || !stands()) return;
     busy.delete(row.key);
     if (ok) {
       try {
@@ -1291,11 +1300,11 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
         // Behind a landing this re-read paints the list the reader was
         // taken to (`#3417`); the tapped card's old top isn't a place
         // in it, however the card itself came along.
-        if (era === refreshLandings) restoreCardPlace(place);
+        if (era === refreshLandings && stands()) restoreCardPlace(place);
       }
       // A retry that lands replaces the failure it retried (`#1999`): the
       // status line must not go on saying the fetched document failed.
-      if (hadError && asked === epoch) deps.onStatus?.(`Fetched ${row.file_name}.`);
+      if (hadError && asked === epoch && stands()) deps.onStatus?.(`Fetched ${row.file_name}.`);
     } else {
       render(rowsNow);
       if (era === refreshLandings) restoreCardPlace(place);
@@ -1319,17 +1328,17 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
    * can't report its error and a dead page can't reach its caller.
    * Only the read still standing throws.
    */
-  async function refreshRead(place?: DocumentsListPlace): Promise<boolean> {
+  async function refreshRead(place: DocumentsListPlace | undefined, stands: () => boolean): Promise<boolean> {
     const generation = ++refreshGeneration;
     try {
-      return await refreshReadAt(generation, place);
+      return await refreshReadAt(generation, place, stands);
     } catch (error) {
-      if (generation !== refreshGeneration) return false;
+      if (generation !== refreshGeneration || !stands()) return false;
       throw error;
     }
   }
 
-  async function refreshReadAt(generation: number, place?: DocumentsListPlace): Promise<boolean> {
+  async function refreshReadAt(generation: number, place: DocumentsListPlace | undefined, stands: () => boolean): Promise<boolean> {
     // Keep the reader's place across the redraw, as the message views do: a reader parked
     // at the bottom follows newly appended documents there (which is also how entering the
     // list at its newest end lands at the bottom); anyone else stays where they were.
@@ -1357,7 +1366,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     );
     const firstPath = listPath(heldCount >= 100 ? Math.min(500, heldCount * 2) : 100, scope);
     const answer = (await deps.api(firstPath)) as DocumentsListAnswer;
-    if (generation !== refreshGeneration) return false;
+    if (generation !== refreshGeneration || !stands()) return false;
     totalNow = typeof answer?.total === "number" ? answer.total : 0;
     let fresh: readonly DocumentRow[] = Array.isArray(answer?.documents) ? answer.documents : [];
     // `#3206 vibe-talk-paint-landed-pages`: each page paints as it lands, fresh merged over
@@ -1381,8 +1390,9 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       const more = (): boolean => oldest !== null && (oldest > heldOldest || dedupeDocumentRows(fresh).length < heldCount);
       if (more()) paintPartial();
       while (more()) {
+        if (!stands()) return false;
         const page = (await deps.api(listPath(100, scope, oldest!))) as DocumentsListAnswer;
-        if (generation !== refreshGeneration) return false;
+        if (generation !== refreshGeneration || !stands()) return false;
         const older = Array.isArray(page?.documents) ? page.documents : [];
         if (older.length === 0) break;
         const heldBefore = dedupeDocumentRows(fresh).length;
@@ -1393,6 +1403,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
         if (more()) paintPartial();
       }
     }
+    if (!stands()) return false;
     rowsChannel = scope;
     render(fresh);
     if (scroller && listOnScreen()) {
@@ -1425,11 +1436,17 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
   async function driveRefresh(first: RefreshRun): Promise<void> {
     let run = first;
     for (;;) {
+      if (!run.stands()) {
+        for (const waiter of run.waiters) waiter.resolve(false);
+        run.landing?.resolve(false);
+        if (refreshStanding === run) refreshStanding = null;
+        return;
+      }
       refreshStanding = run;
       let painted = false;
       let failure: { error: unknown } | null = null;
       try {
-        painted = await refreshRead(run.place);
+        painted = await refreshRead(run.place, run.stands);
       } catch (error) {
         failure = { error };
       }
@@ -1446,7 +1463,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
           run.landing?.reject(failure.error);
           return;
         }
-        run = { place: run.landing ? run.place : undefined, landing: run.landing, waiters: owed };
+        run = { place: run.landing ? run.place : undefined, landing: run.landing, waiters: owed, stands: owed[0]?.stands ?? run.stands };
         continue;
       }
       for (const waiter of run.waiters) waiter.resolve(painted);
@@ -1458,7 +1475,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
         refreshStanding = null;
         return;
       }
-      run = { waiters: owed };
+      run = { waiters: owed, stands: owed[0]?.stands ?? run.stands };
     }
   }
 
@@ -1467,18 +1484,20 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     if (refreshStanding !== null || refreshOwed === null) return;
     const waiters = refreshOwed;
     refreshOwed = null;
-    void driveRefresh({ waiters });
+    void driveRefresh({ waiters, stands: waiters[0]?.stands ?? capture() });
   }
 
   function refresh(place?: DocumentsListPlace, options?: { landing?: boolean }): Promise<boolean> {
+    const stands = capture();
+    if (!stands()) return Promise.resolve(false);
     return new Promise<boolean>((resolve, reject) => {
-      const waiter: RefreshWaiter = { resolve, reject };
+      const waiter: RefreshWaiter = { resolve, reject, stands };
       // A landing supersedes whatever stands, and a named place is one
       // however it was asked. What was already owed stays owed behind
       // it, since the asks that coalesced there still want their read.
       if (options?.landing || place !== undefined) {
         refreshLandings += 1;
-        void driveRefresh({ place, landing: waiter, waiters: [] });
+        void driveRefresh({ place, landing: waiter, waiters: [], stands });
         return;
       }
       if (refreshStanding !== null) {
@@ -1488,7 +1507,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       const waiters = refreshOwed ?? [];
       refreshOwed = null;
       waiters.push(waiter);
-      void driveRefresh({ waiters });
+      void driveRefresh({ waiters, stands });
     });
   }
 
@@ -1507,11 +1526,12 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     const raf = (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
     if (typeof raf !== "function") return;
     const asked = epoch;
+    const stands = capture();
     let frames = 0;
     const again = (): void => {
       frames += 1;
       // Frames owed to a forgotten list don't scroll the next one.
-      if (asked !== epoch || !listOnScreen()) return;
+      if (asked !== epoch || !stands() || !listOnScreen()) return;
       if (Math.abs(scroller.scrollTop - landedTop) <= 1 && !atBottom(scroller, 1)) {
         deps.toFoot(scroller);
         landedTop = scroller.scrollTop;
@@ -1535,7 +1555,9 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       .filter((row) => !row.fetched && !busy.has(row.key))
       .sort((a, b) => (b.last_mentioned_ms ?? 0) - (a.last_mentioned_ms ?? 0));
     const total = pending.length;
+    const stands = capture();
     const asked = epoch;
+    checkEpoch(asked, stands);
     let arrived = 0;
     let done = 0;
     let next = 0;
@@ -1544,7 +1566,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       while (true) {
         // Before the dispatch, not only after the answer: the rows
         // still pending are the forgotten credential's (`#3469` review).
-        checkEpoch(asked);
+        checkEpoch(asked, stands);
         const at = next;
         next += 1;
         if (at >= total) return;
@@ -1557,8 +1579,8 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
         busy.add(row.key);
         errors.delete(row.key);
         render(rowsNow);
-        const entry = await fetchRowEntry(row, asked);
-        checkEpoch(asked);
+        const entry = await fetchRowEntry(row, asked, stands);
+        checkEpoch(asked, stands);
         busy.delete(row.key);
         if (entry !== false) {
           patchFetched(row.key, entry);
@@ -1572,7 +1594,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     await Promise.all(
       Array.from({ length: Math.min(FETCH_CONCURRENCY, total) }, () => worker()),
     );
-    checkEpoch(asked);
+    checkEpoch(asked, stands);
     return arrived;
   }
 
@@ -1582,22 +1604,26 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     fetchSince: (cutoffMs: number, progress) =>
       fetchMany(visibleRows().filter((row) => (row.last_mentioned_ms ?? 0) >= cutoffMs), progress),
     async fetchRecent(): Promise<number> {
+      const stands = capture();
       const asked = epoch;
+      checkEpoch(asked, stands);
       const answer = (await deps.api(FETCH_RECENT_PATH, {
         method: "POST",
         body: { limit: FETCH_RECENT_LIMIT },
       })) as { attempts?: unknown } | null;
       const attempts = Array.isArray(answer?.attempts) ? answer.attempts.length : 0;
-      checkEpoch(asked);
+      checkEpoch(asked, stands);
       await refresh();
-      checkEpoch(asked);
+      checkEpoch(asked, stands);
       return attempts;
     },
     async refreshFetched(progress) {
       // Say the scope (`#1309`): fetched rows only, and among them only the
       // ones not checked within FRESH_CHECK_SKIP_MS. `total` is that checked
       // set, so progress never reads as a bare fraction of something unnamed.
+      const stands = capture();
       const asked = epoch;
+      checkEpoch(asked, stands);
       const fetchedRows = rowsNow.filter((row) => row.fetched);
       const now = Date.now();
       const toCheck: DocumentRow[] = [];
@@ -1633,11 +1659,11 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
           // counting it so would keep the pool checking the forgotten
           // credential's rows and then announce the total.
           if (credentialStale(error)) throw error;
-          checkEpoch(asked);
+          checkEpoch(asked, stands);
           current += 1;
           return;
         }
-        checkEpoch(asked);
+        checkEpoch(asked, stands);
         if (fresh?.update_available !== true) {
           freshCheckedAt.set(row.key, Date.now());
           current += 1;
@@ -1659,12 +1685,12 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
             if (typeof one.fetched_ms === "number") patch.fetched_ms = one.fetched_ms;
             if (patch.title !== undefined || patch.fetched_ms !== undefined) patches.set(row.key, patch);
           }
-          checkEpoch(asked);
+          checkEpoch(asked, stands);
           freshCheckedAt.set(row.key, Date.now());
           updated += 1;
         } catch (error) {
           if (credentialStale(error)) throw error;
-          checkEpoch(asked);
+          checkEpoch(asked, stands);
           current += 1;
         }
       }
@@ -1672,11 +1698,11 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       let nextIndex = 0;
       async function worker(): Promise<void> {
         while (nextIndex < toCheck.length) {
-          checkEpoch(asked);
+          checkEpoch(asked, stands);
           const row = toCheck[nextIndex]!;
           nextIndex += 1;
           await checkOne(row);
-          checkEpoch(asked);
+          checkEpoch(asked, stands);
           done += 1;
           progress?.(done, total);
         }
@@ -1684,7 +1710,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       await Promise.all(
         Array.from({ length: Math.min(REFRESH_CHECK_CONCURRENCY, total) }, () => worker()),
       );
-      checkEpoch(asked);
+      checkEpoch(asked, stands);
       if (updated > 0) {
         if (patches.size >= updated) {
           render(rowsNow.map((row) => {
@@ -1704,18 +1730,20 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
           await refresh();
         }
       }
-      checkEpoch(asked);
+      checkEpoch(asked, stands);
       return { updated, current, skipped };
     },
     async clearCached(): Promise<number> {
+      const stands = capture();
       const asked = epoch;
+      checkEpoch(asked, stands);
       const answer = (await deps.api("/api/v1/documents/cache", { method: "DELETE" })) as {
         cleared?: unknown;
       } | null;
       const cleared = typeof answer?.cleared === "number" ? answer.cleared : 0;
-      checkEpoch(asked);
+      checkEpoch(asked, stands);
       await refresh();
-      checkEpoch(asked);
+      checkEpoch(asked, stands);
       return cleared;
     },
     showHidden: () => showingHidden,

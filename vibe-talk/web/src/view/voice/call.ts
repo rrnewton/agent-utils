@@ -2187,7 +2187,9 @@ function wireCallSocket(socket: WebSocket, socketUrl: string, resume: Resume | n
       session.connected = true;
       deps.conversationOpen = true;
       deps.startPostWatch();
+      if (!callStands()) return;
       beginCallRelay();
+      if (!callStands()) return;
       session.conversationId = session.serverConversationId || deps.conversationIdFrom(null);
       if (resume) {
         // `#331 resume-on-websocket`. The record goes at `session_started`, and only to a session
@@ -2255,7 +2257,9 @@ function wireCallSocket(socket: WebSocket, socketUrl: string, resume: Resume | n
     session.connected = true;
     deps.conversationOpen = true;
     deps.startPostWatch();
+    if (!callStands()) return;
     beginCallRelay();
+    if (!callStands()) return;
     // A mute engaged during the CONNECT WINDOW could not be announced when it happened. The socket
     // is assigned before it is open, deliberately — that is what makes the talk control mute
     // rather than dial a second call — but `sendClientEvent` refuses a socket the page is not yet
@@ -2286,6 +2290,11 @@ function wireCallSocket(socket: WebSocket, socketUrl: string, resume: Resume | n
     // it still delivers is not the current call's: an `error` frame on it would reach `endCall`,
     // which acts on `session.socket` — the NEXT call's, once there is one — and hang that call up.
     if (session.socket !== socket) return;
+    // Deliberately no credential check here (`#3469`): a call that was
+    // working when the credential went keeps talking and drawing its
+    // words, with its recording and relay stood down. Asking would
+    // notice a swap at the first frame and then silence a call this
+    // page chose to keep.
     if (event.data instanceof ArrayBuffer) {
       if (session.protocol === "vibe-talk-v1") {
         noteReplyArriving();

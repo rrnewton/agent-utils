@@ -34,6 +34,7 @@ export interface DocumentsSearchDependencies {
   /** The list's channel scope (`#3417`): full text searches that channel alone, or every channel where null. */
   channelFilter?(): string | null;
   onStatus?(text: string): unknown;
+  captureCredential?(): () => boolean;
 }
 
 /** The Documents search's commands. */
@@ -123,6 +124,8 @@ export function createDocumentsSearch(deps: DocumentsSearchDependencies): Docume
     // `#3364`: edge spaces are part of the search, so only blankness is trimmed away.
     const text = query;
     if (text.trim() === "") return;
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     const mine = ++ticket;
     try {
       const channel = deps.channelFilter?.() ?? null;
@@ -130,11 +133,11 @@ export function createDocumentsSearch(deps: DocumentsSearchDependencies): Docume
       const answer = await deps.api(
         `/api/v1/documents/search?q=${encodeURIComponent(text)}&limit=20${scope}`,
       );
-      if (mine !== ticket) return;
+      if (mine !== ticket || !stands()) return;
       const { hits, searched, terms } = asHits(answer);
       render(hits, searched, terms);
     } catch (error) {
-      if (mine !== ticket) return;
+      if (mine !== ticket || !stands()) return;
       deps.onStatus?.(
         `Could not search the fetched documents. ${error instanceof Error ? error.message : String(error)}`,
       );

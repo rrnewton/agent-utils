@@ -722,7 +722,11 @@ def stills(browser: Browser, server: Server, folder: Path, binary: Path) -> None
                         " && document.getElementById('status').textContent"
                         " === 'system messages are shown where they stand.'",
                   f"{label}: the switch didn't take and say so")
-            page.locator("#show-system-messages").scroll_into_view_if_needed()
+            # Centred, not merely in view: the smallest scroll that satisfies
+            # the check below leaves the switch as the last line in a desktop
+            # frame, clipped by the footer, which isn't the work a still is for.
+            page.evaluate("() => document.getElementById('show-system-messages')"
+                          ".scrollIntoView({block: 'center'})")
             page.evaluate("() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
             shown = cast(Json, page.evaluate(
                 """() => { const t = document.getElementById('show-system-messages');
@@ -732,8 +736,8 @@ def stills(browser: Browser, server: Server, folder: Path, binary: Path) -> None
                     width: window.innerWidth, height: window.innerHeight}; }"""))
             check(shown["checked"] is True and shown["disabled"] is False
                   and shown["words"] == "Show system messages"
-                  and cast(float, shown["top"]) >= 0
-                  and cast(float, shown["bottom"]) <= cast(float, shown["height"])
+                  and cast(float, shown["top"]) >= 60
+                  and cast(float, shown["bottom"]) <= cast(float, shown["height"]) - 60
                   and cast(float, shown["left"]) >= 0
                   and cast(float, shown["right"]) <= cast(float, shown["width"]),
                   f"{label}: the ticked switch isn't whole in the frame: {shown}")

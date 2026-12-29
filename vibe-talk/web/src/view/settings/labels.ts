@@ -23,6 +23,7 @@ export interface LabelGroupRow {
 export interface LabelsDependencies {
   lookup(id: string): HTMLElement;
   request(path: string, options: { method: string; body?: unknown }): Promise<unknown>;
+  captureCredential?(): () => boolean;
   /** Open the search filtered to one label NAME, `#kvm` or `merge queue` (and leave Settings). */
   openLabel(label: string): void;
   guard(run: () => Promise<unknown>): () => void;
@@ -77,6 +78,7 @@ export function mountLabels(deps: LabelsDependencies): LabelsView {
   // run captures this and checks it after each answer; the forget moves it
   // before it clears anything.
   let generation = 0;
+  const capture = (): (() => boolean) => deps.captureCredential?.() ?? (() => true);
 
   const el = (id: string): HTMLElement => deps.lookup(id);
   const input = (id: string): HTMLInputElement => deps.lookup(id) as HTMLInputElement;
@@ -201,6 +203,8 @@ export function mountLabels(deps: LabelsDependencies): LabelsView {
   }
 
   async function save(): Promise<void> {
+    const stands = capture();
+    if (!stands()) return;
     const mine = generation;
     const display = input("label-group-name").value.trim().toLowerCase();
     const spellings = (el("label-group-spellings") as HTMLTextAreaElement).value
@@ -212,13 +216,13 @@ export function mountLabels(deps: LabelsDependencies): LabelsView {
         editing === null ? "/api/v1/label-groups" : `/api/v1/label-groups/${editing}`,
         { method: editing === null ? "POST" : "PUT", body: { display, spellings } },
       )) as { groups?: LabelGroupRow[] };
-      if (mine !== generation) return;
+      if ((mine !== generation || !stands())) return;
       groups = answer.groups || [];
       checked.clear();
       closeDialog();
       await refresh();
     } catch (error) {
-      if (mine !== generation) return;
+      if ((mine !== generation || !stands())) return;
       const refusal = error as { detail?: string; message?: string };
       el("label-group-state").textContent =
         refusal.detail || refusal.message || "The server did not answer.";
@@ -227,17 +231,19 @@ export function mountLabels(deps: LabelsDependencies): LabelsView {
 
   async function dissolve(): Promise<void> {
     if (editing === null) return;
+    const stands = capture();
+    if (!stands()) return;
     const mine = generation;
     try {
       const answer = (await deps.request(`/api/v1/label-groups/${editing}`, {
         method: "DELETE",
       })) as { groups?: LabelGroupRow[] };
-      if (mine !== generation) return;
+      if ((mine !== generation || !stands())) return;
       groups = answer.groups || [];
       closeDialog();
       await refresh();
     } catch (error) {
-      if (mine !== generation) return;
+      if ((mine !== generation || !stands())) return;
       const refusal = error as { detail?: string; message?: string };
       el("label-group-state").textContent =
         refusal.detail || refusal.message || "The server did not answer.";
@@ -245,6 +251,8 @@ export function mountLabels(deps: LabelsDependencies): LabelsView {
   }
 
   async function refresh(): Promise<void> {
+    const stands = capture();
+    if (!stands()) return;
     const mine = generation;
     try {
       const answer = (await deps.request("/api/v1/labels", { method: "GET" })) as {
@@ -252,7 +260,7 @@ export function mountLabels(deps: LabelsDependencies): LabelsView {
         plain?: LabelRow[];
         groups?: LabelGroupRow[];
       };
-      if (mine !== generation) return;
+      if ((mine !== generation || !stands())) return;
       const { labels: rows, groups: held } = answer;
       labels = rows || [];
       plain = answer.plain || [];
@@ -260,7 +268,7 @@ export function mountLabels(deps: LabelsDependencies): LabelsView {
       draw();
     } catch {
       // A superseded credential's refusal isn't a fact about this server.
-      if (mine !== generation) return;
+      if ((mine !== generation || !stands())) return;
       el("labels-state").textContent = "Labels could not be read from this server.";
     }
   }

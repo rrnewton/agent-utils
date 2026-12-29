@@ -2345,7 +2345,7 @@ test("`#349 channel-settings-all`: a channel whose service cannot clear unread i
 test("`#349 channel-settings-all`: the Save check is not satisfied by a page that sets only the first channel (negative control)", async () => {
   // Without this, the test above could pass on a Save that stopped after one channel.
   const broken = newPage(new Map(), await brokenModule([{ file: "src/view/settings/upstream.ts",
-    find: "    for (const id of held.ids) {\n      try {\n        const view = await deps.decoded(\"UpstreamClearState\", clearPath(id),\n          { method: \"PUT\"",
+    find: "    for (const id of held.ids) {\n      if (!stands()) return;\n      try {\n        const view = await deps.decoded(\"UpstreamClearState\", clearPath(id),\n          { method: \"PUT\"",
     replace: "    for (const id of held.ids.slice(0, 1)) {\n      try {\n        const view = await deps.decoded(\"UpstreamClearState\", clearPath(id),\n          { method: \"PUT\"" }]));
   broken.chatProviderName = "Google Chat";
   broken.upstreamClearSupported = true;

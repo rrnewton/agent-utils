@@ -65,6 +65,8 @@ export interface PostFactoLabelsDependencies {
   narrow(): boolean;
   visibleViewport(): VisibleBand;
   guard(run: () => Promise<void>): void;
+  /** `#3469`: the credential one act belongs to. Optional for doubles. */
+  captureCredential?(): () => boolean;
 }
 
 /** The glue's commands. */
@@ -111,8 +113,13 @@ export function mountPostFactoLabels(deps: PostFactoLabelsDependencies): PostFac
   // The toggle doesn't move it, as it doesn't take the states.
   let generation = 0;
 
-  function redraw(): void {
+  const capture = (): (() => boolean) => deps.captureCredential?.() ?? (() => true);
+
+  function redraw(stands: () => boolean): void {
     deps.saveChannelScope();
+    // The save asks whose screen it is, so it can run the forget
+    // nested here (`#3469`); nothing draws behind it then.
+    if (!stands()) return;
     deps.followPlacement();
     picker.refresh();
   }
@@ -138,6 +145,8 @@ export function mountPostFactoLabels(deps: PostFactoLabelsDependencies): PostFac
    * after it does), and only what is below it moves — never the follow-newest foot.
    */
   function apply(state: ServedLabelState): void {
+    const stands = capture();
+    if (!stands()) return;
     // Another channel's copy is brought current by that channel's next read (`noteRead`).
     if (String(state.channel_id) !== String(deps.selectedChannel())) return;
     const key = String(state.message_id);
@@ -145,7 +154,7 @@ export function mountPostFactoLabels(deps: PostFactoLabelsDependencies): PostFac
     const canon = deps.canon();
     if (deps.threading() && String(canon.channel) === String(state.channel_id)) {
       run(() => {
-        if (fold(canon, state)) redraw();
+        if (fold(canon, state)) redraw(stands);
       });
       return;
     }
@@ -160,7 +169,7 @@ export function mountPostFactoLabels(deps: PostFactoLabelsDependencies): PostFac
     picker.refresh();
   }
 
-  function applyList(channel: string, list: { readonly messages: readonly ServedLabelState[]; readonly revision: number }): void {
+  function applyList(channel: string, list: { readonly messages: readonly ServedLabelState[]; readonly revision: number }, stands: () => boolean): void {
     if (channel !== String(deps.selectedChannel())) return;
     const named = new Map(list.messages.map((state) => [String(state.message_id), state]));
     if (!deps.threading()) {
@@ -196,13 +205,19 @@ export function mountPostFactoLabels(deps: PostFactoLabelsDependencies): PostFac
       const next = withoutMenuLabels(held);
       if (next !== held && upsertMessage(canon, next) !== held) changed = true;
     }
-    if (changed) redraw();
+    if (changed) redraw(stands);
   }
 
   function noteRead(payload: unknown): void {
     const read = payload as { labels_revision?: unknown; channel?: { id?: unknown } } | null;
     const revision = read?.labels_revision;
     if (typeof revision !== "number") return;
+    // Before the revision stands (`#3469`): a swap nothing captured
+    // yet would otherwise leave the old read's revision filed for a
+    // channel the replacement hasn't caught up, and the catch-up
+    // landing checked only a generation that swap never moved.
+    const stands = capture();
+    if (!stands()) return;
     const channel = String(read?.channel?.id ?? deps.selectedChannel());
     const had = revisions.get(channel);
     if (had === revision) return;
@@ -212,7 +227,7 @@ export function mountPostFactoLabels(deps: PostFactoLabelsDependencies): PostFac
     const mine = generation;
     deps.guard(async () => {
       const list = await deps.readChannelLabels(channel);
-      if (mine === generation) applyList(channel, list);
+      if (mine === generation && stands()) applyList(channel, list, stands);
     });
   }
 
@@ -234,6 +249,7 @@ export function mountPostFactoLabels(deps: PostFactoLabelsDependencies): PostFac
     narrow: () => deps.narrow(),
     visibleViewport: () => deps.visibleViewport(),
     guard: (run) => deps.guard(run),
+    captureCredential: deps.captureCredential,
   });
 
   return {

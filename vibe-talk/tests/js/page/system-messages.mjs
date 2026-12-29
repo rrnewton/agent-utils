@@ -2852,9 +2852,13 @@ test("`#3469` fold: a channel read that stood down doesn't read the side column 
     "recovery didn't read anything, so this can't tell the bug apart");
 
   // THE CONTROL: the poll taking the read's answer for nothing, as it did before.
-  const control = await run(await brokenModule([{ file: "src/view/channel/refresh.ts",
-    find: "      if (!refused && since === beforeSignIn) refused = !(await loadDiscord({ keepPosition: true, reason: \"poll\" }));\n",
-    replace: "      if (!refused && since === beforeSignIn) await loadDiscord({ keepPosition: true, reason: \"poll\" });\n" }]));
+  const control = await run(await brokenModule([
+    { file: "src/view/channel/refresh.ts",
+      find: "      stands = deps.captureCredential?.() ?? (() => true);\n",
+      replace: "      stands = () => true;\n" },
+    { file: "src/view/channel/refresh.ts",
+      find: "      if (!refused && since === beforeSignIn) refused = !(await loadDiscord({ keepPosition: true, reason: \"poll\" }));\n",
+      replace: "      if (!refused && since === beforeSignIn) await loadDiscord({ keepPosition: true, reason: \"poll\" });\n" }]));
   assert.ok(control.under.length > 0,
     "the control read nothing under the replacement either, so this test cannot see the defect");
 });
@@ -3821,9 +3825,13 @@ test("`#3469` cold review: a threaded poll read held through a swap reads no sid
   // THE CONTROL: the threaded chain answering true whatever happened to its
   // credential, as it did before. The poll then reads the cleared side under the
   // replacement and arms itself again.
-  const control = await run(await brokenModule([{ file: "src/view/channel/readcore.ts",
-    find: "  if (providerFacts.threading()) { await loadTimeline(options); return stands(); }\n",
-    replace: "  if (providerFacts.threading()) { await loadTimeline(options); return true; }\n" }]), true);
+  const control = await run(await brokenModule([
+    { file: "src/view/channel/refresh.ts",
+      find: "      stands = deps.captureCredential?.() ?? (() => true);\n",
+      replace: "      stands = () => true;\n" },
+    { file: "src/view/channel/readcore.ts",
+      find: "  if (providerFacts.threading()) { await loadTimeline(options); return stands(); }\n",
+      replace: "  if (providerFacts.threading()) { await loadTimeline(options); return true; }\n" }]), true);
   assert.ok(control.after.some((request) => /view=threads.*reason=side/.test(request) &&
       request.includes(`Bearer ${TOKEN_B}`)),
     `the control read no side directory under the replacement either: ${control.after}`);

@@ -368,7 +368,8 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
   chooseChannel(id: string): void;
   toggleModePopup(): void;
   loadDiscord(options: NavReadOptions): Promise<boolean>;
-  readSideColumn(reason: string, since: number): Promise<void>;
+  readSideColumn(reason: string, since: number): Promise<boolean>;
+  captureCredential?(): () => boolean;
   scheduleDiscordPoll(): void;
   putDockedReplyAway(): void;
   gatherState(): NavGatherState;
@@ -1327,9 +1328,11 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       // again (`scheduleBackSync`); applied is only ever set past this wait.
       if (!await waitForDeepLink(() => Boolean(deps.token()) && deps.channels().length > 0 &&
           Boolean(deps.selectedChannelId()) && deps.screens().screen() === "main" && deps.screens().view() === "discord")) return;
+      const stands = deps.captureCredential?.() ?? (() => true);
+      if (!stands()) return;
       deepLinks.markApplied();
       // A reader who chose a channel or a view while that wait ran is not moved at all.
-      if (epoch !== deepLinks.epoch() || deepLinkReaderMoved()) return;
+      if ((epoch !== deepLinks.epoch() || !stands()) || deepLinkReaderMoved()) return;
       const wantedChannel = (wanted.message && wanted.message.channel) || wanted.channel;
       if (wantedChannel) {
         if (!deps.channels().some((channel) => String(channel.id) === wantedChannel)) {
@@ -1343,6 +1346,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
           deepLinks.arrive(() => changeSelectedChannel());
         }
       }
+      if (!stands()) return;
       if (deps.screens().view() !== "discord") showView("discord");
       const channel = String(deps.selectedChannelId());
       const startPlace = channelPlace();
@@ -1352,7 +1356,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       // has navigated for themselves meanwhile.
       await waitForDeepLink(() => String(deps.selectedChannelId()) !== channel ||
         (deps.readsStarted() > 0 && deps.viewsHas(deps.viewKey())));
-      if (epoch !== deepLinks.epoch() || String(deps.selectedChannelId()) !== channel) return;
+      if ((epoch !== deepLinks.epoch() || !stands()) || String(deps.selectedChannelId()) !== channel) return;
       const thread = wanted.thread || (wanted.message && wanted.message.thread) || null;
       let place: NavChannelPlace | null = null;
       if (wanted.view === "threads") {
@@ -1410,7 +1414,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
           deps.timelineRows().messages.length > 0;
         await waitForDeepLink(() => String(deps.selectedChannelId()) !== channel || drawn() ||
           (deps.viewsHas(deps.viewKey()) && !deps.readsBusy()));
-        if (epoch !== deepLinks.epoch() || String(deps.selectedChannelId()) !== channel ||
+        if ((epoch !== deepLinks.epoch() || !stands()) || String(deps.selectedChannelId()) !== channel ||
             deepLinks.readerMoves() !== moves) return;
         if (deps.viewsHas(deps.viewKey()) && deps.selection().view === "thread" &&
             String(deps.selection().threadId) === place.thread &&
@@ -1453,7 +1457,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       await waitForDeepLink(() => String(deps.selectedChannelId()) !== channel ||
         Boolean(deps.rowHolding(target)) ||
         (deps.viewsHas(deps.viewKey()) && !deps.readsBusy()));
-      if (epoch !== deepLinks.epoch() || String(deps.selectedChannelId()) !== channel) return;
+      if ((epoch !== deepLinks.epoch() || !stands()) || String(deps.selectedChannelId()) !== channel) return;
       // Chosen while the read landed: the seek would walk views the reader just left.
       if (deepLinks.readerMoves() !== movesBeforeSeek) {
         deepLinks.setFocus(null);
@@ -1462,6 +1466,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       }
       await deps.seekMessage(target, () => landOnDeepLink(target),
         () => seekOpensAll(target, thread));
+      if (!stands()) return;
       if (!deps.rowHolding(target)) {
         deepLinks.setFocus(null);
         syncDeepLinkAddress();
@@ -1584,7 +1589,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
    * it visible by landing in All. Both reuse the message-link jump and its Back level.
    */
   /** Highlight a just-opened thread's root: its first row, revealed, and lit as a linked message is unless `linked` is off (`#2815`). */
-  async function highlightThreadRoot(channel: string, notId?: string, side = false, linked = true): Promise<void> {
+  async function highlightThreadRoot(channel: string, notId?: string, side = false, linked = true, stands: () => boolean = deps.captureCredential?.() ?? (() => true)): Promise<void> {
     // The side list is named outright: the column context does not survive an await.
     const list = (): HTMLElement => {
       if (!side) return deps.visibleList();
@@ -1597,6 +1602,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       const row = firstRow();
       return Boolean(row) && (!notId || row!.getAttribute("data-id") !== notId);
     });
+    if (!stands()) return;
     const first = firstRow() || list().children[0] as HTMLElement | undefined;
     if (!first) return;
     const id = first.getAttribute("data-context-id") || deps.idsOf(first)[0];
@@ -1607,7 +1613,8 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
 
   async function jumpToShortRef(kind: string, ref: MessageLinkRef, from: Element | null = null,
     opts: { readStart?: boolean; linked?: boolean; drafts?: boolean } = {}): Promise<boolean> {
-    if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord") return false;
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands() || deps.screens().screen() !== "main" || deps.screens().view() !== "discord") return false;
     const here = String(deps.selectedChannelId() || "");
     if (kind === "thread" && ref.thread) {
       const now = ref.channel === here ? channelPlace() : null;
@@ -1627,7 +1634,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
           });
           arriveAtPlace({ screen: "main", channel: ref.channel, layout: "two", view: null, thread: null, origin: null, side: ref.thread });
           if (opts.linked !== false) deps.setStatus("Here is the linked thread.");
-          await highlightThreadRoot(ref.channel, beforeRow, true, opts.linked !== false);
+          if (stands()) await highlightThreadRoot(ref.channel, beforeRow, true, opts.linked !== false, stands);
         } finally {
           if (jump.landed === null && linkJumps.holds(jump)) {
             jump.landed = screenLevelsNow();
@@ -1640,9 +1647,9 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       // view itself, root highlighted, with the message jump's Back level.
       const spot = draftSpot(tapSpot(from), opts);
       return deps.inColumn(deps.mainColumn(), async () => {
-        const stands = await jumpFromSpot(ref, spot, opts);
-        if (stands) await highlightThreadRoot(ref.channel, undefined, false, opts.linked !== false);
-        return stands;
+        const landed = await jumpFromSpot(ref, spot, opts);
+        if (landed && stands()) await highlightThreadRoot(ref.channel, undefined, false, opts.linked !== false, stands);
+        return landed && stands();
       });
     }
     if (kind === "email" && ref.message && ref.channel === here && deps.rowHolding(ref.message)) {
@@ -1667,6 +1674,8 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
    * spot: an unrelated older message, "Back where you were".
    */
   async function jumpToHeldMessage(ref: MessageLinkRef, spot: NavLinkSpot, linked = true): Promise<boolean> {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return false;
     const target = ref.message as string;
     const under = linkJumps.top();
     // A jump still under way when this one is taken: what it had opened by now is its own.
@@ -1677,7 +1686,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     try {
       deepLinks.setFocus({ provider: String(deps.providerNameOf(ref.channel) || ref.service).toLowerCase(), channel: ref.channel, message: target, thread: ref.thread });
       // A Back while the walk is under way ends it: nothing lands over the place put back.
-      await deps.seekMessage(target, () => linkJumps.current(ticket) && landOnDeepLink(target, true, linked), () => false);
+      await deps.seekMessage(target, () => stands() && linkJumps.current(ticket) && landOnDeepLink(target, true, linked), () => false);
     } finally {
       // Landed, or given up: what is open now is the jump's, and what opens after is over it.
       if (jump.landed === null && linkJumps.holds(jump)) {
@@ -1825,11 +1834,11 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
    * included — since the seek tries arriving first and a read landing after holds the
    * landed row. A jump naming no message keeps the whole wait.
    */
-  async function linkJumpRead(channel: string, ticket: number, drawn?: () => boolean): Promise<boolean> {
+  async function linkJumpRead(channel: string, ticket: number, drawn?: () => boolean, stands: () => boolean = () => true): Promise<boolean> {
     await waitForDeepLink(() => !linkJumps.current(ticket) || String(deps.selectedChannelId()) !== channel ||
       Boolean(drawn && drawn()) ||
       (deps.readsStarted() > 0 && deps.viewsHas(deps.viewKey()) && !deps.readsBusy()));
-    return linkJumps.current(ticket) && String(deps.selectedChannelId()) === channel;
+    return stands() && linkJumps.current(ticket) && String(deps.selectedChannelId()) === channel;
   }
 
   /** Choose channel `channel` as a link's arrival, which is no choice of the reader's (`#462`). */
@@ -2054,6 +2063,8 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     /** `#2815`: false turns off a link tap's side effects (no read start, no Linked mark or status). */
     readStart?: boolean; linked?: boolean;
   } = {}): Promise<boolean> {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return false;
     const here = String(deps.selectedChannelId() || "");
     if (ref.channel === here && !ref.message && !ref.thread) {
       deps.setStatus("That link is to this channel.");
@@ -2068,10 +2079,10 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     scheduleBackSync();
     try {
       if (options.enter) await options.enter();
-      if (!linkJumps.current(ticket)) return linkJumps.holds(jump);
+      if ((!stands() || !linkJumps.current(ticket))) return linkJumps.holds(jump);
       if (ref.channel !== here) {
         arriveOnChannel(ref.channel);
-        if (!await linkJumpRead(ref.channel, ticket, ref.message ? () => Boolean(deps.rowHolding(ref.message as string)) : undefined)) return linkJumps.holds(jump);
+        if (!await linkJumpRead(ref.channel, ticket, ref.message ? () => Boolean(deps.rowHolding(ref.message as string)) : undefined, stands)) return linkJumps.holds(jump);
       }
       const channel = ref.channel;
       const now = channelPlace();
@@ -2109,7 +2120,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       }
       if (place) {
         arriveAtPlace(place);
-        if (!await linkJumpRead(channel, ticket, ref.message ? () => Boolean(deps.rowHolding(ref.message as string)) : undefined)) return linkJumps.holds(jump);
+        if (!await linkJumpRead(channel, ticket, ref.message ? () => Boolean(deps.rowHolding(ref.message as string)) : undefined, stands)) return linkJumps.holds(jump);
       }
       if (!ref.message) {
         if (options.linked !== false) {
@@ -2127,21 +2138,21 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       let landed = false;
       // A Back while the walk looks further back ends it: nothing lands over the place put back.
       await deps.seekMessage(target, () => {
-        const ok = linkJumps.current(ticket) && landOnDeepLink(target, options.center !== false, options.linked !== false);
+        const ok = stands() && linkJumps.current(ticket) && landOnDeepLink(target, options.center !== false, options.linked !== false);
         if (ok) landed = true;
         return ok;
       },
-        () => linkJumps.current(ticket) && seekOpensAll(target, ref.thread));
-      if (linkJumps.current(ticket) && !deps.rowHolding(target)) deepLinks.setFocus(null);
+        () => stands() && linkJumps.current(ticket) && seekOpensAll(target, ref.thread));
+      if (stands() && linkJumps.current(ticket) && !deps.rowHolding(target)) deepLinks.setFocus(null);
       // `#2080` landed-or-reason: no bubble landed, so say why, persistently.
-      if (linkJumps.current(ticket) && !landed && !deps.rowHolding(target)) showLinkFailure(target);
+      if (stands() && linkJumps.current(ticket) && !landed && !deps.rowHolding(target)) showLinkFailure(target);
       // `#1959 vibe-talk-reader-one-click-jump`: the landing above has
       // expanded the row and put its top on screen (revealRow re-asserts
       // while the Discuss sheet settles); now, with no second tap, start
       // reading that message from its start.
       if (options.readStart !== false && shouldStartReadingAfterJump({
         readerActive: readerWasActive, messageId: target, landed,
-        current: linkJumps.current(ticket),
+        current: stands() && linkJumps.current(ticket),
       }) && deps.startReadingMessage) {
         deps.startReadingMessage(target);
         if (deps.noteReadJump) {
@@ -2199,6 +2210,8 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
    * same height — walked back to if it is no longer in the list, as a link's message is.
    */
   async function returnToLinkSpot(spot: NavLinkSpot): Promise<void> {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     const ticket = linkJumps.nextTicket();
     // A jump from the Documents list goes back to it, at its scroll place (kept per view).
     if (spot.docs) {
@@ -2232,7 +2245,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
         await readEnteredChannel(deps.viewRestored());
       }
     } else if (deps.screens().view() !== "discord") return;
-    if (!deps.channels().some((channel) => String(channel.id) === place.channel)) return;
+    if (!stands() || !deps.channels().some((channel) => String(channel.id) === place.channel)) return;
     // `#3205`: Back's anchor drawn, in the column it will be put back in, ends either wait.
     const anchorDrawn = spot.anchor && !spot.pinned ? (): boolean => deps.inColumn(
       spot.column === "side" && deps.sideShowing() ? deps.sideColumn() : deps.mainColumn(),
@@ -2240,10 +2253,10 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
         candidate.getAttribute("data-context-id") === spot.anchor || deps.idsOf(candidate as HTMLElement).includes(String(spot.anchor)))) : undefined;
     if (String(deps.selectedChannelId()) !== place.channel) {
       arriveOnChannel(place.channel);
-      if (!await linkJumpRead(place.channel, ticket, anchorDrawn)) return;
+      if (!await linkJumpRead(place.channel, ticket, anchorDrawn, stands)) return;
     }
     arriveAtPlace(place);
-    if (!await linkJumpRead(place.channel, ticket, anchorDrawn)) return;
+    if (!await linkJumpRead(place.channel, ticket, anchorDrawn, stands)) return;
     deepLinks.setFocus(spot.focus);
     syncDeepLinkAddress();
     const column = spot.column === "side" && deps.sideShowing() ? deps.sideColumn() : deps.mainColumn();
@@ -2256,7 +2269,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     }
     if (put()) return;
     const anchor = spot.anchor;
-    await deps.inColumn(column, () => deps.seekMessage(anchor, () => linkJumps.current(ticket) && putBackOnSpot(spot),
+    await deps.inColumn(column, () => deps.seekMessage(anchor, () => stands() && linkJumps.current(ticket) && putBackOnSpot(spot),
       () => deps.threading() && deps.selection().view !== "flat" && deps.answeredElsewhere(anchor)));
   }
 
@@ -2284,6 +2297,12 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
   function readEnteredChannel(keepPosition: boolean): Promise<void> {
     return deps.guardQuietly(async () => {
       let refused = false;
+      // This entry's own capture (`#3469`), asked in the `finally`
+      // too: a capture that notices a swap here ends the entry,
+      // since reading on would read under the unproved replacement
+      // the forget just claimed the screen for.
+      const stands = deps.captureCredential?.() ?? (() => true);
+      if (!stands()) return;
       try {
         // A return finds the channel's store as it was left, so it asks only for what changed.
         const since = deps.readsStarted();
@@ -2292,7 +2311,9 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
         // read, side column and poll included (`#3469` fold).
         if (!read) { refused = true; return; }
         // ...and the right column's thread, or its list of threads. `#229 desktop-two-column`.
-        await deps.readSideColumn(keepPosition ? "visible" : "enter", since);
+        // Its boolean counts as Main's does (`#3469`): a side read that
+        // met the swap mustn't leave the `finally` re-arming the poll.
+        if (!(await deps.readSideColumn(keepPosition ? "visible" : "enter", since))) refused = true;
       } catch (error) {
         // As the poll's own refusal (`#3469` fold): a credential the read just
         // lost stopped the poll in its forget, and arming it here would undo
@@ -2302,7 +2323,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
         throw error;
       } finally {
         // Armed after an ordinary failure too: offline is exactly when the reader needs the page to try again.
-        if (deps.screens().view() === "discord" && !refused) {
+        if (deps.screens().view() === "discord" && !refused && stands()) {
           deps.scheduleDiscordPoll();
         }
       }
@@ -2324,6 +2345,12 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
   function changeSelectedChannel(): Promise<void> {
     // From the left column, whichever column the key that asked for it was in. `#229 desktop-two-column`.
     if (deps.inSide()) return deps.inColumn(deps.mainColumn(), changeSelectedChannel);
+    // One capture for the change (`#3469`): offering hues, hydrating,
+    // ensuring pins and starting the stream can each capture and
+    // forget nested here, and no later step — the stream, the first
+    // read — goes out under the unproved replacement.
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return Promise.resolve();
     // `#3505 reader-exact-resume`: a message read belongs to the channel being left, so it's
     // shelved held at its exact place before that channel's rows go — it used to play on over
     // the new channel, and its kept place was filed under whichever channel the tick found.
@@ -2373,7 +2400,9 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     deps.loadState().freshness = "fresh";
     // `#18 offline-message-cache`. The new channel as this device last saw it, until the read below
     // answers — which then merges into those rows rather than replacing them.
+    if (!stands()) return Promise.resolve();
     const saved = deps.hydrateChannelScope();
+    if (!stands()) return Promise.resolve();
     deps.renderChannelFreshness();
     if (saved) deps.scrollToNewest();
     deps.saveUiState();
@@ -2385,11 +2414,14 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     }
     // `#229 desktop-two-column`. The right column shows this channel's thread selected earlier in
     // the session, or its cards; and a channel without threads is one column.
+    if (!stands()) return Promise.resolve();
     deps.resetSideColumn(true);
     deps.renderColumns();
     // A stream follows ONE channel, and a cursor from the old one means nothing in the new one —
     // the same reason the walk-back cursor is dropped two lines above.
+    if (!stands()) return Promise.resolve();
     deps.startChannelStream(deps.selectedChannelId());
+    if (!stands()) return Promise.resolve();
     // Nothing reads behind this one, so its answer isn't this caller's.
     return deps.loadDiscord(saved && deps.screens().view() === "discord" ? { keepPosition: true, reason: "enter" } : { reason: "enter" }).then(() => {});
   }

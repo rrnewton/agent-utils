@@ -5565,7 +5565,7 @@ test("`#268 voice-call-drops`: a finished call's socket cannot end the call that
   assert.equal(page.el("hang-up").hidden, false);
 
   // THE CONTROL: without the check, the old socket's error frame hangs up the new call.
-  const control = newPage(new Map(), await brokenModule([{ file: "src/view/voice/call.ts", find: "    if (session.socket !== socket) return;\n    if (event.data instanceof ArrayBuffer) {", replace: "    if (event.data instanceof ArrayBuffer) {" }]));
+  const control = newPage(new Map(), await brokenModule([{ file: "src/view/voice/call.ts", find: "    if (session.socket !== socket) return;\n    // Deliberately", replace: "    // Deliberately" }]));
   const old = await startNeutralCall(control);
   await control.el("hang-up").click();
   await control.el("talk").click();

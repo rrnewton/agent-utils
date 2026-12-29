@@ -14,6 +14,7 @@ export interface MutationRefreshDependencies {
   read(): Promise<void>;
   /** Run the loop, its failures caught quietly (`refreshQuietly`). */
   launch(run: () => Promise<void>): void;
+  captureCredential?(): () => boolean;
 }
 
 /** The re-reads' one command. */
@@ -41,22 +42,23 @@ export function createMutationRefresh(deps: MutationRefreshDependencies): Mutati
       return;
     }
     liveMutationRefreshRunning = true;
+    const stands = deps.captureCredential?.() ?? (() => true);
     const asked = generation;
     deps.launch(async () => {
       try {
-        while (liveMutationRefreshNeeded && asked === generation) {
+        while (liveMutationRefreshNeeded && asked === generation && stands()) {
           liveMutationRefreshNeeded = false;
           // If an ordinary page read is already in flight, wait for it. It may have started before
           // the adapter applied this mutation, so treating it as the refresh could preserve a stale
           // row forever. A generation that ends meanwhile ends the wait too
           // (`#3469` fold), rather than spinning every fifty milliseconds behind
           // a read whose answer nobody will use.
-          while (deps.busy() && asked === generation) {
+          while (deps.busy() && asked === generation && stands()) {
             await new Promise<void>((resolve) => {
               deps.clock.setTimeout(resolve, 50);
             });
           }
-          if (asked !== generation) return;
+          if (asked !== generation || !stands()) return;
           await deps.read();
         }
       } finally {

@@ -67,6 +67,16 @@ export interface RenderStamp {
   flatRender(channel: string): FlatRender;
   /** The stamp a flat channel's saved rows were current at, as they're drawn back. */
   noteFlatRender(channel: string, stamp: string | undefined): void;
+  /**
+   * The credential is gone (`#3469`): the pending read, the tried stamps, the
+   * flat channels and the flight all go, and a catch-up already out stands
+   * down whole when it lands. The request itself is stale-safe through the
+   * API client, which is what left the rest easy to miss — a read noted while
+   * the catch-up was out was replayed from `pending` over the replacement's
+   * fresh store, and where the replacement's own read had carried the
+   * flight's channel and stamp, nothing had replaced that pending payload.
+   */
+  forget(): void;
 }
 
 /** Nothing noted yet. */
@@ -77,6 +87,11 @@ export function mountRenderStamp(deps: RenderStampDependencies): RenderStamp {
   const flat = new Map<string, FlatRender>();
   let inFlight: { channel: string; stamp: string } | null = null;
   let pending: unknown = null;
+  // Which credential's stamps these are (`#3469`), as the labels glue keeps
+  // its own: a catch-up checks this behind its ask and again in its
+  // `finally`, since a superseded flight must neither fold its bodies nor
+  // clear — or replay a pending read over — the replacement's flight.
+  let generation = 0;
 
   const flatRender = (channel: string): FlatRender => {
     let state = flat.get(channel);
@@ -119,9 +134,12 @@ export function mountRenderStamp(deps: RenderStampDependencies): RenderStamp {
       JSON.stringify(copy.heading) === JSON.stringify(held.heading));
 
   /** Ask for `ids` in chunks; the bodies, or null when any ask failed or the stamp moved under it. */
-  async function ask(channel: string, stamp: string, ids: string[]): Promise<Map<string, RenderedBodiesResponse["bodies"][number]> | null> {
+  async function ask(channel: string, stamp: string, ids: string[], standing: number): Promise<Map<string, RenderedBodiesResponse["bodies"][number]> | null> {
     const bodies = new Map<string, RenderedBodiesResponse["bodies"][number]>();
     for (let at = 0; at < ids.length; at += CHUNK) {
+      // A forget between chunks ends the ask here (`#3469`): the next chunk
+      // would otherwise go out under the replacement for the old rows' ids.
+      if (standing !== generation) return null;
       let answer: RenderedBodiesResponse;
       try {
         answer = await deps.readRenderedBodies(channel, ids.slice(at, at + CHUNK));
@@ -142,10 +160,15 @@ export function mountRenderStamp(deps: RenderStampDependencies): RenderStamp {
   }
 
   /** One catch-up, then whatever read landed while it was out. */
-  async function catchUp(run: () => Promise<void>): Promise<void> {
+  async function catchUp(standing: number, run: () => Promise<void>): Promise<void> {
     try {
       await run();
     } finally {
+      // A flight the forget superseded owns neither slot any more (`#3469`):
+      // clearing them here would take the replacement's flight down with it,
+      // and replaying what stands in `pending` would note a read this flight
+      // never saw.
+      if (standing !== generation) return;
       inFlight = null;
       const next = pending;
       pending = null;
@@ -180,8 +203,12 @@ export function mountRenderStamp(deps: RenderStampDependencies): RenderStamp {
     if (attempted.get(channel) === stamp) return;
     attempted.set(channel, stamp);
     inFlight = { channel, stamp };
-    void catchUp(async () => {
-      const bodies = await ask(channel, stamp, ids);
+    const standing = generation;
+    void catchUp(standing, async () => {
+      const bodies = await ask(channel, stamp, ids, standing);
+      // The credential went while the ask was out (`#3469`), whatever the
+      // client made of the request itself.
+      if (standing !== generation) return;
       // The reader moved on, or the store was opened afresh: these bodies are for rows
       // nobody here holds, and that channel's next read catches its own up.
       if (!bodies || deps.canon() !== canon || String(deps.selectedChannel()) !== channel) return;
@@ -233,8 +260,10 @@ export function mountRenderStamp(deps: RenderStampDependencies): RenderStamp {
     if (attempted.get(channel) === stamp) return;
     attempted.set(channel, stamp);
     inFlight = { channel, stamp };
-    void catchUp(async () => {
-      const bodies = await ask(channel, stamp, ids);
+    const standing = generation;
+    void catchUp(standing, async () => {
+      const bodies = await ask(channel, stamp, ids, standing);
+      if (standing !== generation) return;
       if (!bodies || deps.threading() || String(deps.selectedChannel()) !== channel) return;
       const stale = new Set<string>();
       for (const id of ids) {
@@ -278,6 +307,16 @@ export function mountRenderStamp(deps: RenderStampDependencies): RenderStamp {
       const state = flatRender(String(channel));
       state.stamp = typeof stamp === "string" ? stamp : null;
       state.stale = new Set();
+    },
+    forget() {
+      // The generation moves first, so a catch-up landing inside this clear
+      // — or any time after it — finds itself superseded rather than half
+      // forgotten.
+      generation += 1;
+      pending = null;
+      attempted.clear();
+      flat.clear();
+      inFlight = null;
     },
   };
 }

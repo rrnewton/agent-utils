@@ -2833,7 +2833,7 @@ async function withDocumentsView(options, run) {
   const replies = [];
   const rootEl = readerEl("html");
   const view = mod.createDocumentsView({
-    api, byId, root: () => rootEl,
+    api, byId, root: () => rootEl, captureCredential: options.captureCredential,
     intoView: (element, block, inline) => { if (element && typeof element.scrollIntoView === "function") element.scrollIntoView(inline === undefined ? { block } : { block, inline }); },
     nudge: (scroller, delta) => { scroller.scrollTop += delta; }, toPosition: (scroller, top) => { scroller.scrollTop = top; }, toFoot: (scroller) => { scroller.scrollTop = scroller.scrollHeight; },
     readDocument: (doc) => { reads.push(doc); },
@@ -6076,4 +6076,63 @@ test("documents forget: a discussion reply on the wire posts nothing more, which
       "the send read again or posted its reply after the forget");
     assert.deepEqual(posts, []);
   });
+});
+
+test("`#3469`: Documents' minute tick doesn't re-arm behind a forget it noticed itself", async () => {
+  // The tick is first to capture after another tab's swap, so starting
+  // its refresh runs the whole forget nested in the tick — minute poll
+  // stopped included. It used to put a fresh timer straight back, and
+  // where recovery kept failing that timer read the list under an
+  // unproved replacement every minute.
+  let token = "old";
+  let seen = "old";
+  let view = null;
+  let listReads = 0;
+  const notice = () => {
+    if (token === seen) return false;
+    seen = token;
+    view.forget();
+    return true;
+  };
+  const captureCredential = () => {
+    if (notice()) return () => false;
+    const held = seen;
+    return () => { notice(); return held === seen && token === held; };
+  };
+  const timers = [];
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  globalThis.setTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
+  globalThis.clearTimeout = () => {};
+  try {
+    await withDocumentsView({
+      captureCredential,
+      onApi: (path) => {
+        if (!String(path).startsWith("/api/v1/documents?")) return undefined;
+        listReads += 1;
+        // The central client: it captures synchronously as the read starts.
+        if (!captureCredential()()) throw new Error("stale");
+        return { documents: [], total: 0, revision: 1 };
+      },
+    }, async ({ view: shown, byId }) => {
+      view = shown;
+      byId("pane-docs").hidden = false;
+      await view.show();
+      const minute = timers.filter((timer) => timer.ms === 60_000);
+      assert.equal(minute.length, 1, "fixture: showing Documents didn't arm its minute tick");
+      const reads = listReads;
+      token = "new";
+      minute[0].fn();
+      assert.equal(timers.filter((timer) => timer.ms === 60_000).length, 1,
+        "the tick put the minute timer back behind its own forget");
+      assert.equal(listReads, reads, "the tick read the list under the unproved replacement");
+      // The next showing arms it again, as the forget says.
+      await view.show();
+      assert.equal(timers.filter((timer) => timer.ms === 60_000).length, 2,
+        "a fresh showing didn't arm the minute tick again");
+    });
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+  }
 });

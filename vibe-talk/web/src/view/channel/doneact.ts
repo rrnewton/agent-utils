@@ -996,6 +996,7 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
     const stands = deps.captureCredential();
     if (!stands()) return;
     for (const left of deps.inboxLedger().takeLeftOver(inboxWriteOwner())) {
+      if (!stands()) return;
       const kept = deps.inboxLedger().add(left.kind, left.channel, left.messages, left.owner, left.at);
       const route = `/api/v1/channels/${encodeURIComponent(left.channel)}/${left.kind}`;
       queueInboxWrite(stands, () => deps.writeInBatches(route, [...left.messages], [], stands))
@@ -1261,7 +1262,7 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
       held = deps.markHeldDone(requested, true, deps.doneSettlesHere());
       mirrored = mirrorArchived(requested, true);
       // ...and every view held out of sight, and the cards on screen. `#306 done-stale-across-views`.
-      deps.followDoneEverywhere(requested, column);
+      if (credentialStands()) deps.followDoneEverywhere(requested, column);
       // Before the redraw, so the line moves with the row it was over; and in the other column, whose own
       // redraw (`mirrorArchived`) came before it, or never came, when it draws none of these messages.
       const staged = move0 ? deps.stageBookmark(move0.channel, move0.to) : null;
@@ -1353,7 +1354,7 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
       // when it was made in the right one and that has stopped showing its thread since; and in the right
       // column when it was made in the left one and the right one shows its thread again since. The
       // other column's line above reaches neither. `#306 done-stale-across-views`.
-      deps.followDoneEverywhere(requested, column);
+      if (credentialStands()) deps.followDoneEverywhere(requested, column);
       renderTodoControls();
       // `#1820`: the take-back changed the read set again.
       deps.onReadStateChanged?.(requested);
@@ -1414,7 +1415,7 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
         }
         deps.guardQuietly(() => refreshAfterInboxChange([...back]))();
       });
-      deps.followDoneEverywhere(requested, column);
+      if (credentialStands()) deps.followDoneEverywhere(requested, column);
       deps.onReadStateChanged?.([...back]);
     }
     // What the server stored, less what was put back from its row meanwhile.
@@ -1512,7 +1513,7 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
       held = deps.markHeldDone(restored, false);
       mirrored = mirrorArchived(restored, false);
       // ...and every view held out of sight, and the cards on screen. `#306 done-stale-across-views`.
-      deps.followDoneEverywhere(restored, column);
+      if (credentialStands()) deps.followDoneEverywhere(restored, column);
       if (deps.lastDismissal().current() !== null) {
         const left = deps.lastDismissal().current()!.messages.filter((id: string) => !restored.includes(id));
         deps.lastDismissal().set(left.length === 0 ? null : { ...deps.lastDismissal().current(), messages: left });
@@ -1579,7 +1580,7 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
       // when it was made in the right one and that has stopped showing its thread since; and in the right
       // column when it was made in the left one and the right one shows its thread again since. The
       // other column's line above reaches neither. `#306 done-stale-across-views`.
-      deps.followDoneEverywhere(restored, column);
+      if (credentialStands()) deps.followDoneEverywhere(restored, column);
       renderTodoControls();
       // `#1820`: the take-back changed the read set again.
       deps.onReadStateChanged?.(restored);

@@ -19,7 +19,8 @@ export interface CardRefreshDependencies {
   /** Forget when this channel's Threads list was last read. */
   forgetThreadRead(channel: string): void;
   /** Read the Threads list again. */
-  refreshThreadDirectory(): Promise<void>;
+  refreshThreadDirectory(): Promise<boolean>;
+  captureCredential?(): () => boolean;
   /** Draw the thread heading again. */
   renderThreadHeading(): void;
   /** Draw the side column again. */
@@ -72,10 +73,16 @@ export function createCardRefresh(deps: CardRefreshDependencies): CardRefresh {
 
   async function summaryWatchFired(): Promise<void> {
     if (deps.view() !== "discord") return;
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     const mine = generation;
     deps.forgetThreadRead(String(deps.selectedChannelId()));
-    await deps.refreshThreadDirectory();
-    if (mine !== generation) return;
+    // The directory's boolean and this act's own capture both
+    // (`#3469`): the generation only moves once a forget runs, and a
+    // swap in the gap behind the directory's last check is this
+    // continuation's to notice before it redraws anything.
+    if ((await deps.refreshThreadDirectory()) === false) return;
+    if (mine !== generation || !stands()) return;
     deps.renderThreadHeading();
     deps.renderSideColumn();
     // A thread open across the window: its root row is the card's inward child or not by the card's layout.

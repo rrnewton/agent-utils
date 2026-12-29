@@ -136,6 +136,7 @@ export interface DiscussPanelDependencies {
   catchupPost(channelId: string, body: CatchupRequestBody): Promise<unknown>;
   /** GET the scope's unread preview for `channelId`; spends no model call. */
   catchupPreview(channelId: string, scope: DiscussScope): Promise<unknown>;
+  captureCredential?(): () => boolean;
   /** GET the scope's saved Discuss record for `channelId`; spends no model call. */
   catchupRecord(channelId: string, scope: DiscussScope): Promise<unknown>;
   /** POST one follow-up for `channelId`; answers the appended turns as `unknown`. */
@@ -982,6 +983,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
   const drawn = createListening();
   let mounted = false;
   let generation = 0;
+  const capture = (): (() => boolean) => deps.captureCredential?.() ?? (() => true);
   let lastScope: DiscussScope | null = null;
   let lastAnswer: CatchupAnswer | null = null;
   // `#2265`: every drawn summary bullet, current and earlier, by cited id.
@@ -1287,10 +1289,11 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     // hold the callback after a forget and a new summary, and a late
     // report mustn't light a summary it was never reading.
     const asked = credentialEpoch;
+    const stands = capture();
     const doc = {
       key: readKey, title: lastScope.label, texts, ...(kinds ? { kinds } : {}),
       onReadingBlock: (block: number | null, element?: number | null) => {
-        if (asked === credentialEpoch) onReadingBlock(block, element);
+        if (asked === credentialEpoch && stands()) onReadingBlock(block, element);
       },
     };
     void Promise.resolve(
@@ -2372,6 +2375,8 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       fetchFor(scope, null);
       return;
     }
+    const stands = capture();
+    if (!stands()) return;
     generation += 1;
     const asked = generation;
     lastScope = scope;
@@ -2385,7 +2390,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     void deps.catchupUpdate(scope.channelId, scope).then(
       (value) => {
         setPending(false, asked);
-        if (asked !== generation || !isOpen()) return;
+        if ((asked !== generation || !stands()) || !isOpen()) return;
         const answer = asCatchupAnswer(value);
         lastAnswer = answer;
         scopeAnswers.set(scopeKeyOf(scope), { scope, answer, readCreatedMs });
@@ -2400,7 +2405,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       },
       (error: unknown) => {
         setPending(false, asked);
-        if (asked !== generation || !isOpen()) return;
+        if ((asked !== generation || !stands()) || !isOpen()) return;
         // `#1787`: the old summary stands again, its terms current once more.
         if (lastAnswer !== null) drawTerms(lastAnswer);
         const refusal = discussRefusal(error);
@@ -2429,6 +2434,8 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       fetchFor(scope, null);
       return;
     }
+    const stands = capture();
+    if (!stands()) return;
     generation += 1;
     const asked = generation;
     lastScope = scope;
@@ -2441,7 +2448,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     void deps.catchupNewSummary(scope.channelId, scope).then(
       (value) => {
         setPending(false, asked);
-        if (asked !== generation || !isOpen()) return;
+        if ((asked !== generation || !stands()) || !isOpen()) return;
         const answer = asCatchupAnswer(value);
         lastAnswer = answer;
         scopeAnswers.set(scopeKeyOf(scope), { scope, answer, readCreatedMs });
@@ -2459,7 +2466,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       },
       (error: unknown) => {
         setPending(false, asked);
-        if (asked !== generation || !isOpen()) return;
+        if ((asked !== generation || !stands()) || !isOpen()) return;
         if (lastAnswer !== null) drawTerms(lastAnswer);
         const refusal = discussRefusal(error);
         if (refusal?.standing) {
@@ -2480,6 +2487,8 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     const box = deps.byId("discuss-followup") as HTMLTextAreaElement;
     const text = box.value.trim();
     if (text === "") return;
+    const stands = capture();
+    if (!stands()) return;
     generation += 1;
     const asked = generation;
     const epoch = credentialEpoch;
@@ -2507,7 +2516,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         // panel included: a close cleared the pending owner, so the
         // owner check alone left the box read-only on the next open.
         if (setPending(false, asked) || !pending) { send.disabled = false; send.textContent = "Send"; box.readOnly = false; }
-        if (epoch !== credentialEpoch) return;
+        if ((epoch !== credentialEpoch || !stands())) return;
         // The device copy goes whatever the panel did meanwhile
         // (`#3469` fold review). Closing moves the generation, and the
         // clear used to sit behind that check, so a question that
@@ -2515,14 +2524,14 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         // looking unsent. Only the credential gets a say here; the
         // drawing below still answers to the generation.
         deps.onFollowupCleared?.(scope, text);
-        if (asked !== generation || !isOpen()) return;
+        if ((asked !== generation || !stands()) || !isOpen()) return;
         box.value = "";
         sayStatus("Answered below.");
         recordFor(scope, true);
       },
       (error: unknown) => {
         if (setPending(false, asked) || !pending) { send.disabled = false; send.textContent = "Send"; box.readOnly = false; }
-        if (asked !== generation || !isOpen()) return;
+        if ((asked !== generation || !stands()) || !isOpen()) return;
         sayError(error instanceof Error ? error.message : String(error));
         deps.byId("discuss-retry").hidden = true;
       },
@@ -2531,10 +2540,12 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
 
   /** Read the saved record and draw it; reopening asks nothing of the model. */
   function recordFor(scope: DiscussScope, quiet = false): void {
+    const stands = capture();
+    if (!stands()) return;
     const asked = generation;
     void deps.catchupRecord(scope.channelId, scope).then(
       (value) => {
-        if (asked !== generation || !isOpen()) return;
+        if ((asked !== generation || !stands()) || !isOpen()) return;
         const shape = asCatchupRecord(value);
         if (shape.summary !== null) {
           lastAnswer = shape.summary;
@@ -2828,23 +2839,25 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
   }
 
   /** Read the scope's preview and offer its bound; no model is asked. */
-  function previewFor(scope: DiscussScope, attempt = 0, askedGeneration?: number, landed = false): void {
+  function previewFor(scope: DiscussScope, attempt = 0, askedGeneration?: number, landed = false, heldStands?: () => boolean): void {
     // `#3207`: `landed` is whether a preview of THIS opening has landed; a
     // first preview that timed out and retries must still reset the bound
     // (the previous scope's stands in the panel until one lands).
     // `#3202`: only the first attempt bumps the generation. A retry keeps
     // the opening's, so close, rescope and Summarize invalidate it and
     // the saved record read beside the opening is never discarded.
+    const stands = heldStands ?? capture();
+    if (!stands()) return;
     if (attempt === 0) generation += 1;
     const asked = askedGeneration ?? generation;
-    if (asked !== generation || (attempt > 0 && !isOpen())) return;
+    if ((asked !== generation || !stands()) || (attempt > 0 && !isOpen())) return;
     lastScope = scope;
     deps.byId("discuss-scope").textContent = scope.label;
     setTitle(scope);
     if (attempt === 0) sayStatus("Checking what to summarize…");
     void deps.catchupPreview(scope.channelId, scope).then(
       (value) => {
-        if (asked !== generation || !isOpen()) return;
+        if ((asked !== generation || !stands()) || !isOpen()) return;
         const preview = asCatchupPreview(value);
         previewUnread = preview.unread;
         previewWindowCount = preview.window?.count ?? preview.unread.length;
@@ -2882,7 +2895,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
             DISCUSS_PREVIEW_RETRY_MAX_MS,
             DISCUSS_PREVIEW_RETRY_BASE_MS * 2 ** attempt,
           );
-          deps.clock.setTimeout(() => { previewFor(scope, attempt + 1, asked, true); }, delay);
+          deps.clock.setTimeout(() => { previewFor(scope, attempt + 1, asked, true, stands); }, delay);
           return;
         }
         if (preview.window?.fetch_blocked === true) {
@@ -2898,7 +2911,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         drawUncovered();
       },
       (error: unknown) => {
-        if (asked !== generation || !isOpen()) return;
+        if ((asked !== generation || !stands()) || !isOpen()) return;
         // `#3207`: a timeout enters the same capped backoff as fetch_pending
         // (same cap, stated: each attempt may also spend the read bound);
         // HTTP errors stay terminal below. No clock: terminal words.
@@ -2906,7 +2919,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
             attempt < DISCUSS_PREVIEW_MAX_RETRIES) {
           const delay = Math.min(DISCUSS_PREVIEW_RETRY_MAX_MS,
             DISCUSS_PREVIEW_RETRY_BASE_MS * 2 ** attempt);
-          deps.clock.setTimeout(() => { previewFor(scope, attempt + 1, asked, landed); }, delay);
+          deps.clock.setTimeout(() => { previewFor(scope, attempt + 1, asked, landed, stands); }, delay);
           return;
         }
         if (landed) {
@@ -2934,6 +2947,8 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     const staleWasHidden = deps.byId("discuss-stale").hidden;
     readCreatedMs = 0;
     lastSinceMs = sinceMs;
+    const stands = capture();
+    if (!stands()) return;
     generation += 1;
     const asked = generation;
     lastScope = scope;
@@ -2955,7 +2970,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     void deps.catchupPost(scope.channelId, body).then(
       (value) => {
         setPending(false, asked);
-        if (asked !== generation || !isOpen()) return;
+        if ((asked !== generation || !stands()) || !isOpen()) return;
         const answer = asCatchupAnswer(value);
         lastAnswer = answer;
         scopeAnswers.set(scopeKeyOf(scope), { scope, answer, readCreatedMs });
@@ -2984,7 +2999,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       },
       (error: unknown) => {
         setPending(false, asked);
-        if (asked !== generation || !isOpen()) return;
+        if ((asked !== generation || !stands()) || !isOpen()) return;
         // `#1787`: a failed ask changes nothing — the summary it would have
         // replaced stands again whole, its terms unmarked.
         if (previous !== null) {
@@ -3020,6 +3035,8 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     if (lastAnswer === null || marking) return;
     const ids = [...lastAnswer.markable_ids];
     if (ids.length === 0) return;
+    const stands = capture();
+    if (!stands()) return;
     marking = true;
     const ticket = ++markTicket;
     const readButton = deps.byId("discuss-mark-read") as HTMLButtonElement;
@@ -3033,14 +3050,14 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       // read" over a panel that holds nothing, show the stale error,
       // restrike ids the index no longer has, and — in the `finally` —
       // clear a newer mark's flag and free its buttons.
-      () => { if (ticket === markTicket) deps.setStatus?.(read ? "Marked read." : "Marked unread."); },
+      () => { if (ticket === markTicket && stands()) deps.setStatus?.(read ? "Marked read." : "Marked unread."); },
       (error: unknown) => {
-        if (ticket === markTicket && !credentialStale(error)) {
+        if (ticket === markTicket && stands() && !credentialStale(error)) {
           deps.showError?.(error instanceof Error ? error.message : String(error));
         }
       },
     ).finally(() => {
-      if (ticket !== markTicket) return;
+      if (ticket !== markTicket || !stands()) return;
       marking = false;
       readButton.disabled = false;
       unreadButton.disabled = false;

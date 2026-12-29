@@ -26,6 +26,12 @@ export interface FreshReadDependencies {
   setChannelFreshness(state: string, staleReason?: string | null): void;
   notePinsRevision(revision: unknown): void;
   noteBookmark(payload: ReadPayload): void;
+  /** `#2279`: where the menu labels are, as the same read says. Its own hand, so it takes the same check the bookmark does (`#3469`) rather than riding inside the bookmark's. */
+  noteLabels?(payload: ReadPayload): void;
+  /** `#3510`: the render stamp the read's bodies were drawn under. Its own hand, noted last, since it starts a catch-up read of its own. */
+  noteRenderStamp?(payload: ReadPayload): void;
+  /** `#3469`: the credential one act belongs to, for a caller that holds no capture of its own. Optional for doubles. */
+  captureCredential?(): () => boolean;
   providerOfChannel(id: unknown): { threading_supported?: unknown } | null;
   providerFacts: { threading(): boolean };
   selectedChannelId(): unknown;
@@ -33,7 +39,7 @@ export interface FreshReadDependencies {
 
 /** Noting fresh reads and standing by this page's own posts. */
 export interface FreshRead {
-  noteFreshRead(payload: ReadPayload): void;
+  noteFreshRead(payload: ReadPayload, stands?: () => boolean): boolean;
   sentFromThisPage(message: { id: unknown }): boolean;
   loadOwnPosts(): void;
   ownPostStands(id: unknown): boolean;
@@ -50,7 +56,15 @@ export function createFreshRead(deps: FreshReadDependencies): FreshRead {
    * at the copy's time). The next read comes at the normal poll cadence either way
    * (`#1227 poll-storm-stale-thread`): a stale copy never makes the page ask sooner.
    */
-  function noteFreshRead(payload: ReadPayload): void {
+  function noteFreshRead(payload: ReadPayload, held?: () => boolean): boolean {
+    // `#3469`: the read's own capture where its caller holds one, since
+    // a fresh capture here would belong to the replacement where the
+    // forget already ran earlier in the landing. Asked before anything
+    // is stamped, and again after every noting that can take a capture
+    // of its own. False tells the caller its save, its timers and its
+    // summary asks aren't its to make any more.
+    const stands = held ?? (deps.captureCredential?.() ?? (() => true));
+    if (!stands()) return false;
     const decision = deps.timelineReader.freshDecision(payload);
     deps.loadState().freshAt = decision.freshAt;
     const retryWanted = deps.standInRetries.noteRead(decision.failed);
@@ -61,8 +75,24 @@ export function createFreshRead(deps: FreshReadDependencies): FreshRead {
     deps.setChannelFreshness(decision.freshness, decision.staleReason);
     // `#206 pin-message`. Every landed read, delta included, says what revision the pins are at.
     deps.notePinsRevision(payload.pins_revision);
+    // Noting a revision doesn't look like a request, but a moved one
+    // starts the pins load, whose capture runs synchronously and can
+    // run the whole forget nested here (`#3469`). The bookmark below
+    // then landed in the store the forget had just emptied, and every
+    // caller's save persisted it into the replacement's envelope.
+    if (!stands()) return false;
     // `#240 reading-bookmark`. ...and where the bookmark is, which another device may have moved.
     deps.noteBookmark(payload);
+    if (!stands()) return false;
+    // The labels noting takes the same check, and starts a catch-up
+    // read of its own where the revision moved, so the answer asks
+    // once more behind it.
+    deps.noteLabels?.(payload);
+    if (!stands()) return false;
+    // `#3510`: the stamp noting starts a catch-up read of its own, so
+    // the answer asks once more behind it.
+    deps.noteRenderStamp?.(payload);
+    return stands();
   }
 
 

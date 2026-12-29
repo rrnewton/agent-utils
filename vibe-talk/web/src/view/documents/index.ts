@@ -113,6 +113,8 @@ export interface DocumentsViewDependencies {
    * only says when the subject changed.
    */
   redrawChannelPicker?(): void;
+  /** `#3469`: the credential one act belongs to. Optional for doubles. */
+  captureCredential?(): () => boolean;
 }
 
 /** The Documents view, once mounted. */
@@ -261,6 +263,11 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
   // a channel back into a view nobody has shown again.
   let epoch = 0;
   let forgotten = false;
+  // `#3469`: the epoch only moves once a forget runs, so it can't see
+  // another tab's swap that nothing has captured yet, and it isn't
+  // asked again by itself after a call that starts a read. Acts here
+  // capture where they start and re-ask after each such call.
+  const capture = (): (() => boolean) => deps.captureCredential?.() ?? (() => true);
   // The Fetch menu's armed clear and the run that owns the button.
   // They live here rather than in `wire()` (`#3469` review): a forget
   // that only fixed the DOM would leave "Clear cached documents"
@@ -388,6 +395,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
 
   const reader = createDocumentsReader({
     api: deps.api,
+    captureCredential: deps.captureCredential,
     byId: deps.byId,
     intoView: deps.intoView,
     nudge: deps.nudge,
@@ -418,6 +426,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
   });
   const list = createDocumentsList({
     api: deps.api,
+    captureCredential: deps.captureCredential,
     byId: deps.byId,
     nudge: deps.nudge,
     toPosition: deps.toPosition,
@@ -447,6 +456,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
   });
   const search = createDocumentsSearch({
     api: deps.api,
+    captureCredential: deps.captureCredential,
     byId: deps.byId,
     onOpen: (key, terms) => {
       void openDocument(key, terms);
@@ -489,10 +499,12 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
    * error it no longer owns. Says whether this ticket's read painted.
    */
   async function refreshWithLanding(place?: DocumentsListPlace): Promise<boolean> {
+    const stands = capture();
+    if (!stands()) return false;
     const ticket = ++landingTicket;
     listLanding = true;
     try {
-      return (await list.refresh(place, { landing: true })) && ticket === landingTicket;
+      return (await list.refresh(place, { landing: true })) && ticket === landingTicket && stands();
     } finally {
       if (ticket === landingTicket) listLanding = false;
     }
@@ -500,12 +512,14 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
 
   /** Read the list afresh under its scope, landing at its newest end. */
   async function refreshFreshList(): Promise<void> {
+    const stands = capture();
+    if (!stands()) return;
     try {
       // A document opened while the rows were in flight keeps its place,
       // and the list still owes Back this landing.
-      if (await refreshWithLanding({ top: 0, follow: true }) && !readingNow) freshList = false;
+      if (await refreshWithLanding({ top: 0, follow: true }) && stands() && !readingNow) freshList = false;
     } catch (error) {
-      sayLoadFailure(error);
+      if (stands()) sayLoadFailure(error);
     }
   }
 
@@ -566,10 +580,11 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     // After the forget, until the next showing (`#3469` review): the
     // page runs its forgets in one pass and a sync may well follow
     // this view's, so the view itself refuses to write a channel back.
-    if (forgotten) return;
+    const stands = capture();
+    if (!stands() || forgotten) return;
     redrawChannelPicker();
     if (view !== "docs") return;
-    if (applyChannelScope() && entered && !readingNow && freshList) void refreshFreshList();
+    if (applyChannelScope() && stands() && entered && !readingNow && freshList) void refreshFreshList();
   }
 
   /**
@@ -580,8 +595,9 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
    * with a list to redraw.
    */
   function channelPickerFilled(view: string): void {
-    if (forgotten || redrawingPicker || view !== "docs") return;
-    if (applyChannelScope() && entered && !readingNow && freshList) void refreshFreshList();
+    const stands = capture();
+    if (!stands() || forgotten || redrawingPicker || view !== "docs") return;
+    if (applyChannelScope() && stands() && entered && !readingNow && freshList) void refreshFreshList();
   }
 
   // ---- React and the discussion jumps (`#2006`) ---------------------------------------------
@@ -714,12 +730,14 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
       ? `Replying in 'Discussion of document ${name}' — will start 'Discussion of document ${name}' in the channel that last mentioned it if it is not there yet`
       : `Replying in the thread of the last mention of this document${mention.author ? `, by ${mention.author}` : ""}`;
     const asked = epoch;
+    const stands = capture();
+    if (!stands()) return "React has nowhere to post yet: this document is still loading.";
     deps.openDocumentReply(react.text, react.box, context, async (text) => {
       // The composer owns this closure (`#3469` review), so the forget
       // can't take it back: it checks for itself, before every post,
       // rather than posting a forgotten document's mention under
       // whatever credential came next.
-      const standing = (): void => { if (asked !== epoch) throw credentialStaleError(); };
+      const standing = (): void => { if (asked !== epoch || !stands()) throw credentialStaleError(); };
       standing();
       if (policy === "discussion") {
         let root = await findDiscussionRoot(mention.channel_id);
@@ -812,6 +830,8 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
       deps.onError?.(currentRowFailed ? "This document's mentions couldn't be read, so it has no discussion to jump to." : currentRow === null ? "This document is still loading, so its mentions aren't known yet." : `${noMentionWords()}, so it has no discussion to jump to.`);
       return;
     }
+    const stands = capture();
+    if (!stands()) return;
     if (deps.reactPolicy() === "discussion") {
       const asked = epoch;
       let root: string | null;
@@ -821,10 +841,10 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
         // A lookup the forget left behind jumps nowhere and says
         // nothing (`#3469` review); it had no catch at all, so a stale
         // answer stood as an unhandled rejection naming the channel.
-        if (credentialStale(error) || asked !== epoch) return;
+        if (credentialStale(error) || asked !== epoch || !stands()) return;
         throw error;
       }
-      if (asked !== epoch) return;
+      if (asked !== epoch || !stands()) return;
       if (root === null) {
         deps.onError?.("No discussion of this document yet. The last mention is where it was talked about.", {
           actionLabel: "Jump to last mention",
@@ -923,9 +943,11 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
       void refreshFreshList();
     } else if (redraw) {
       const place = listAnchor;
+      const stands = capture();
+      if (!stands()) return;
       void refreshWithLanding(takeListPlace())
         .then((painted) => {
-          if (painted && !readingNow) list.restorePlace(place);
+          if (painted && stands() && !readingNow) list.restorePlace(place);
         })
         .catch(() => undefined);
     }
@@ -954,17 +976,21 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     deps.onLevelChange?.();
     // Stop the reading of the document being left, as reaching the list does.
     reader.close();
+    const stands = capture();
+    if (!stands()) return;
     void (async () => {
       try {
         await reader.open(previous.key);
       } catch {
         // The reader already said what happened; stay on the reader so Back works.
       }
-      if (readingNow && chain[chain.length - 1] === previous) restoreReaderPlace(previous);
+      if (stands() && readingNow && chain[chain.length - 1] === previous) restoreReaderPlace(previous);
     })();
   }
 
   async function openDocument(key: string, highlightTerms?: readonly string[]): Promise<void> {
+    const stands = capture();
+    if (!stands()) return;
     const asked = epoch;
     const current = readingNow ? chain[chain.length - 1] : undefined;
     // A new chain entry is a first open of that document in this chain
@@ -1027,7 +1053,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     // A search open lands at its match instead (`#1266 documents-search`).
     // A forget during the open leaves no document to land, and the
     // scroller belongs to whatever stands now.
-    if (opened && asked === epoch && firstOpen && highlightTerms === undefined) restoreScrollTop(0);
+    if (opened && asked === epoch && stands() && firstOpen && highlightTerms === undefined) restoreScrollTop(0);
   }
 
   function wire(): void {
@@ -1081,10 +1107,11 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     // newer run has taken the button since, the old one's progress,
     // outcome and `finally` mustn't touch it either.
     const report = (run: Promise<unknown>, done: (value: never) => string): void => {
+      const stands = capture();
       const mine = ++fetchRun;
       setBusy(true);
       run.then(
-        (value) => { if (mine === fetchRun) deps.onStatus?.(done(value as never)); },
+        (value) => { if (mine === fetchRun && stands()) deps.onStatus?.(done(value as never)); },
         (error: unknown) => {
           if (mine === fetchRun && !credentialStale(error)) {
             deps.onStatus?.(error instanceof Error ? error.message : String(error));
@@ -1097,12 +1124,14 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     const reportFetching = (
       run: (progress: (done: number, total: number) => unknown) => Promise<number>,
     ): void => {
+      const stands = capture();
+      if (!stands()) return;
       const mine = ++fetchRun;
       setBusy(true);
       run((doneCount, total) => {
-        if (mine === fetchRun && total > 0) setFetchLabel(`Fetching ${doneCount}/${total}`);
+        if (mine === fetchRun && stands() && total > 0) setFetchLabel(`Fetching ${doneCount}/${total}`);
       }).then(
-        (n) => { if (mine === fetchRun) deps.onStatus?.(`Fetched ${n} document${n === 1 ? "" : "s"}.`); },
+        (n) => { if (mine === fetchRun && stands()) deps.onStatus?.(`Fetched ${n} document${n === 1 ? "" : "s"}.`); },
         (error: unknown) => {
           if (mine === fetchRun && !credentialStale(error)) {
             deps.onStatus?.(error instanceof Error ? error.message : String(error));
@@ -1170,15 +1199,17 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
         else if (act === "refresh") {
           // The button names what the count counts (`#1309`); the list says
           // the full scope in a status sentence as the run starts.
+          const stands = capture();
+          if (!stands()) return;
           const mine = ++fetchRun;
           setBusy(true, "Checking fetched…");
           list
             .refreshFetched((doneCount, total) => {
-              if (mine === fetchRun && total > 0) setFetchLabel(`Checking ${doneCount}/${total} fetched…`);
+              if (mine === fetchRun && stands() && total > 0) setFetchLabel(`Checking ${doneCount}/${total} fetched…`);
             })
             .then(
               ({ updated, current, skipped }) => {
-                if (mine !== fetchRun) return;
+                if (mine !== fetchRun || !stands()) return;
                 deps.onStatus?.(
                   skipped > 0 && updated === 0 && current === 0
                     ? `All ${skipped} fetched document${skipped === 1 ? " was" : "s were"} checked just now.`
@@ -1242,6 +1273,8 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
 
   return {
     async show(key?: string, from?: string): Promise<void> {
+      const stands = capture();
+      if (!stands()) return;
       // A showing is what starts the view again after a forget.
       forgotten = false;
       wire();
@@ -1251,10 +1284,26 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
       channelScope.enter(from, !key && !readingNow);
       redrawChannelPicker();
       applyChannelScope();
+      // Applying the scope can search the new channel at once, and
+      // that capture can forget nested here (`#3469`).
+      if (!stands() || forgotten) return;
       // While the view stays open, keep it current (a minute's re-check).
       if (liveTimer === 0) {
         const tick = (): void => {
+          // Starting the refresh doesn't look like a request, but its
+          // read captures synchronously, so a tick that's first to
+          // notice a swap runs the whole forget nested in itself —
+          // minute poll stopped included — and then used to put a
+          // fresh timer straight back (`#3469`). Where recovery keeps
+          // failing, that timer read the list under an unproved
+          // replacement every minute. The tick asks its own capture
+          // and the epoch behind the start, and arms nothing then;
+          // the next showing arms it again, as the forget says.
+          const tickStands = capture();
+          if (!tickStands() || forgotten) { liveTimer = 0; return; }
+          const asked = epoch;
           if (!deps.byId("pane-docs").hidden) void list.refresh().catch(() => undefined);
+          if (!tickStands() || asked !== epoch || forgotten) { liveTimer = 0; return; }
           liveTimer = setTimeout(tick, 60_000) as unknown as number;
         };
         liveTimer = setTimeout(tick, 60_000) as unknown as number;
@@ -1271,7 +1320,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
         entered = true;
         toList(false);
         try {
-          if (await refreshWithLanding(takeListPlace()) && !readingNow) freshList = false;
+          if (await refreshWithLanding(takeListPlace()) && stands() && !readingNow) freshList = false;
         } catch (error) {
           sayLoadFailure(error);
         }
@@ -1322,10 +1371,12 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
       } catch (error) {
         sayLoadFailure(error);
       }
-      if (painted) list.restorePlace(place);
+      if (painted && stands()) list.restorePlace(place);
     },
     channelScope: () => channelScope.scope(),
     chooseChannelScope(value: string): void {
+      const stands = capture();
+      if (!stands()) return;
       forgotten = false;
       wire();
       if (!channelScope.choose(value)) {
@@ -1337,6 +1388,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
       // isn't left standing in a level no blur is coming to settle.
       redrawChannelPicker();
       applyChannelScope();
+      if (!stands() || forgotten) return;
       // An open document keeps its place (R12): the list behind it owes
       // a fresh landing at Back, and nothing scrolls the reader now.
       if (entered && !readingNow) void refreshFreshList();

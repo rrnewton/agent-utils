@@ -46,6 +46,7 @@ export interface GatheringDependencies {
   grew(): void;
   /** Run `fn` from a timer, reporting a failure quietly. */
   guard(fn: () => Promise<void>): void;
+  captureCredential?(): () => boolean;
 }
 
 /** The gathering's commands. */
@@ -69,21 +70,21 @@ export function createGathering(deps: GatheringDependencies): Gathering {
   let searchFurther: GatheringState = { channel: "", run: 0, state: null, timer: null, failed: "" };
   let searchFurtherRuns = 0;
 
-  function pollSearchFurther(channel: string, run: number): void {
+  function pollSearchFurther(channel: string, run: number, stands: () => boolean): void {
     searchFurther.timer = deps.clock.setTimeout(() => deps.guard(async () => {
-      if (searchFurther.run !== run) return;
+      if (searchFurther.run !== run || !stands()) return;
       const before = searchFurther.state;
       let state: ChannelHistoryState | null = null;
       try {
         state = await deps.fetchState(channel);
       } catch (error) {
-        if (searchFurther.run !== run) return;
+        if (searchFurther.run !== run || !stands()) return;
         searchFurther.failed = refusalWords(error);
         deps.render();
-        pollSearchFurther(channel, run);
+        if (searchFurther.run === run && stands()) pollSearchFurther(channel, run, stands);
         return;
       }
-      if (searchFurther.run !== run) return;
+      if (searchFurther.run !== run || !stands()) return;
       searchFurther.state = state;
       searchFurther.failed = "";
       const older = (held: ChannelHistoryState | null): number | null =>
@@ -100,8 +101,8 @@ export function createGathering(deps: GatheringDependencies): Gathering {
       // inside themselves; a poll re-armed behind that was inert, since
       // its callback compares the run, but it wrote its timer onto the
       // forgotten record.
-      if (searchFurther.run !== run) return;
-      if (!state.complete && going) pollSearchFurther(channel, run);
+      if (searchFurther.run !== run || !stands()) return;
+      if (!state.complete && going) pollSearchFurther(channel, run, stands);
       else searchFurther.timer = null;
     }), SEARCH_FURTHER_POLL_MS);
   }
@@ -109,6 +110,8 @@ export function createGathering(deps: GatheringDependencies): Gathering {
   return {
     state: () => searchFurther,
     async start(channel) {
+      const stands = deps.captureCredential?.() ?? (() => true);
+      if (!stands()) return;
       searchFurtherRuns += 1;
       const run = searchFurtherRuns;
       searchFurther = { channel, run, state: null, timer: null, failed: "" };
@@ -118,20 +121,20 @@ export function createGathering(deps: GatheringDependencies): Gathering {
       // gathering nested inside the render, and the prioritize below
       // would then ask under the replacement for a channel chosen under
       // the old credential.
-      if (searchFurther.run !== run) return;
+      if (searchFurther.run !== run || !stands()) return;
       try {
         const state = await deps.prioritize(channel);
-        if (searchFurther.run !== run) return;
+        if (searchFurther.run !== run || !stands()) return;
         searchFurther.state = state;
       } catch (error) {
-        if (searchFurther.run !== run) return;
+        if (searchFurther.run !== run || !stands()) return;
         const code = (error as Refusal | null)?.code;
         searchFurther.failed = error && (code === "history_backfill_off" || code === "history_not_cached")
           ? "the server does not gather history for this channel"
           : refusalWords(error);
       }
       deps.render();
-      if (searchFurther.run === run && !searchFurther.failed) pollSearchFurther(channel, run);
+      if (searchFurther.run === run && stands() && !searchFurther.failed) pollSearchFurther(channel, run, stands);
     },
     stop() {
       if (searchFurther.timer !== null) deps.clock.clearTimeout(searchFurther.timer);

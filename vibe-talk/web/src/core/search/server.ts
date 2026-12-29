@@ -52,6 +52,7 @@ export interface ServerSearchDependencies {
   render(): void;
   /** Run `fn`, reporting a failure quietly rather than letting it escape a timer. */
   guard(fn: () => Promise<void>): void;
+  captureCredential?(): () => boolean;
 }
 
 /** The server search's commands. */
@@ -94,6 +95,8 @@ export function createServerSearch(deps: ServerSearchDependencies): ServerSearch
   let searchAllChannels = false;
 
   async function run(more: boolean): Promise<void> {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     const state = serverSearch;
     const ticket = state.ticket;
     const path = deps.pathFor(more, state.resume);
@@ -105,10 +108,10 @@ export function createServerSearch(deps: ServerSearchDependencies): ServerSearch
     // fetch below would then go out with a path chosen under the old
     // credential, travelling under the replacement. The answer already
     // landed nothing, but the ask itself shouldn't be sent.
-    if (serverSearch.ticket !== ticket) return;
+    if (serverSearch.ticket !== ticket || !stands()) return;
     try {
       const answer = await deps.fetchAnswer(path);
-      if (serverSearch.ticket !== ticket) return;
+      if (serverSearch.ticket !== ticket || !stands()) return;
       const known = new Set(state.hits.map((hit) => `${hit.channel_id} ${hit.id}`));
       state.hits = [...state.hits, ...answer.hits.filter((hit) => !known.has(`${hit.channel_id} ${hit.id}`))];
       const knownTranscripts = new Set(state.transcriptHits.map((hit) => `${hit.channel_id} ${hit.id}`));
@@ -126,11 +129,11 @@ export function createServerSearch(deps: ServerSearchDependencies): ServerSearch
       state.resume = typeof answer.resume_below_ms === "number" ? answer.resume_below_ms : null;
       state.failed = "";
     } catch (error) {
-      if (serverSearch.ticket !== ticket) return;
+      if (serverSearch.ticket !== ticket || !stands()) return;
       const said = error as { detail?: unknown; message?: unknown } | null;
       state.failed = String((said && (said.detail || said.message)) || "the server did not answer");
     } finally {
-      if (serverSearch.ticket === ticket) {
+      if (serverSearch.ticket === ticket && stands()) {
         state.loading = false;
         deps.render();
       }

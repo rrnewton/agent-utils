@@ -121,8 +121,9 @@ function makeNavigation(state) {
     closeTranscripts: () => { state.transcripts = false; calls.push("closeTranscripts"); },
     transcriptDayOpen: () => state.transcriptDay === true,
     closeTranscriptDay: () => { state.transcriptDay = false; calls.push("closeTranscriptDay"); },
-    loadDiscord: async (options) => calls.push(["loadDiscord", options]),
-    readSideColumn: async (reason, since) => calls.push(["readSide", reason, since]),
+    loadDiscord: async (options) => { calls.push(["loadDiscord", options]); return state.loadAnswer ?? true; },
+    readSideColumn: async (reason, since) => { calls.push(["readSide", reason, since]); return state.sideAnswer ?? true; },
+    captureCredential: () => state.captureCredential?.(),
     scheduleDiscordPoll: () => calls.push("schedulePoll"),
     putDockedReplyAway: () => {}, gatherState: () => state.gather, listState: () => state.list,
     dropReplyArrowTap: () => {}, applyChannelProvider: () => {}, rememberActiveChannel: () => {},
@@ -849,4 +850,30 @@ test("`#3359 vibe-talk-mode-popup`: an arrival holds a waiting reply before its 
     nav.showChannelPlace(place({ view: "thread", thread: "T1", origin: "list" }));
     assert.deepStrictEqual(calls, ["holdReply", "listBack", ["threadFromList", "T1"], ask]);
   }
+});
+
+test("`#3469`: the entry read doesn't re-arm the poll behind a side read that lost its credential", async () => {
+  const lost = freshState();
+  lost.sideAnswer = false;
+  const first = makeNavigation(lost);
+  await first.nav.readEnteredChannel(false);
+  assert.ok(!first.calls.includes("schedulePoll"),
+    "the entry read re-armed the timer the side read's forget had stopped");
+
+  // Its own capture beside the booleans: a swap in the gap behind the
+  // side read's last check is the `finally`'s to notice.
+  const swapped = freshState();
+  let token = "old";
+  swapped.captureCredential = () => { const held = token; return () => token === held; };
+  const second = makeNavigation(swapped);
+  const readSide = second.calls;
+  swapped.sideAnswer = true;
+  const entering = second.nav.readEnteredChannel(false);
+  token = "new";
+  await entering;
+  assert.ok(!readSide.includes("schedulePoll"), "an unnoticed swap still re-armed the poll");
+
+  const whole = makeNavigation(freshState());
+  await whole.nav.readEnteredChannel(false);
+  assert.ok(whole.calls.includes("schedulePoll"), "an ordinary entry didn't arm the poll");
 });

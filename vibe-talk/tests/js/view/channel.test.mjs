@@ -7707,6 +7707,7 @@ test("`#1838`/`#3505`: two columns carry a thread's read to the right, and a rea
       columns: false, screen: "main", view: "discord", channel: "C1",
       selection: { view: "thread", threadId: "t1", thread: { id: "t1" }, origin: null },
       mode: true, busy: false, snapshot: carry, log: [], land: null, owner: null,
+      credential: 0, select: null,
     };
     const shown = {
       columns: () => state.columns, threadList: () => false, layout: () => "one",
@@ -7739,11 +7740,13 @@ test("`#1838`/`#3505`: two columns carry a thread's read to the right, and a rea
       viewOnScreen: () => null, rememberView: () => {}, settleUiState: () => {}, saveUiState: () => {},
       configApplied: () => true, hydrateChannelScope: () => {}, restoreChannelComposer: () => {},
       selectSideThread: (id, summary) => {
+        if (state.select) return state.select(id, summary);
         state.owner.sideThreads.set("C1", { id, summary });
         state.mode = false;
         return new Promise((resolve) => { state.land = resolve; });
       },
       readerSnapshot: () => state.snapshot,
+      captureCredential: () => { const standing = state.credential; return () => state.credential === standing; },
       resumeReader: (snapshot) => { state.log.push(["resume", snapshot]); return true; },
       stopReading: () => { state.log.push("stop"); state.snapshot = null; },
       shelveReaderCarry: (snapshot) => state.log.push(["shelve", snapshot]),
@@ -7814,6 +7817,38 @@ test("`#1838`/`#3505`: two columns carry a thread's read to the right, and a rea
   state.busy = true;
   await settle(state);
   assert.deepStrictEqual(state.log, ["stop", "view:main"]);
+
+  // A forget during the landing drops the carry whole (`#3469`). Left to the
+  // screen check alone, the forget's own clearing — reading mode off, the
+  // side threads gone — took the shelve branch above, and the place was
+  // stamped with the replacement's identity at save time. The second shape
+  // leaves the screen exactly where a resume wants it, so neither branch can
+  // pass on the other's clearing.
+  for (const forget of [
+    (s) => { s.credential += 1; s.mode = false; s.owner.sideThreads.clear(); },
+    (s) => { s.credential += 1; },
+  ]) {
+    state = make();
+    state.owner.enterColumns("one", null);
+    forget(state);
+    await settle(state);
+    assert.deepStrictEqual(state.log, ["stop", "view:main"],
+      `a dead capture resumed or shelved the old read: ${JSON.stringify(state.log)}`);
+  }
+
+  // The throw on the way to the read answers the same way. Standing, the
+  // capture is the read's only copy and it shelves; behind a forget nested
+  // in the select, the same throw shelves nothing and still travels.
+  state = make();
+  state.select = () => { throw new Error("the select threw"); };
+  assert.throws(() => state.owner.enterColumns("one", null), /the select threw/);
+  assert.deepStrictEqual(state.log.at(-1), ["shelve", carry],
+    "fixture: a standing throw didn't shelve, so the dead one proves nothing");
+  state = make();
+  state.select = () => { state.credential += 1; throw new Error("the select threw"); };
+  assert.throws(() => state.owner.enterColumns("one", null), /the select threw/);
+  assert.deepStrictEqual(state.log, ["stop", "view:main"],
+    `a throw behind the forget shelved the old read: ${JSON.stringify(state.log)}`);
 
   // A read in Main keeps the view switch's own rules: no capture at all.
   state = make();

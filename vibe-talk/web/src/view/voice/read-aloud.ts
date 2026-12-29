@@ -433,8 +433,9 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // outcome. Throwing them away costs one request and nothing at the vendor.
     if (readSpeed !== previous) {
       forgetPreparedSpeech();
+      const stands = capture();
       deps.guardQuietly(prepareSpeech)();
-      retakeReadAtPace();
+      if (stands()) retakeReadAtPace();
     }
   }
 
@@ -566,6 +567,12 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   let witVoice = "";
   let catalogue: Promise<void> | null = null;
   let catalogueVersion = 0;
+  const capture = (): (() => boolean) => {
+    const session = deps.credential?.();
+    if (!session) return () => true;
+    const held = session.capture();
+    return () => Boolean(held && session.stands(held));
+  };
   let preparedGeneration = 0;
   const witNames = new Set<string>();
   // `#693 voice-settings-validation`: what the server said about its own configured voice, the one
@@ -683,13 +690,15 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   }
 
   async function fetchWitVoices(version: number) {
+    const stands = capture();
+    if (!stands()) return;
     const provider = witReadAloud;
     if (!provider) return;
     const picker = deps.el("settings-wit-voice");
     picker.disabled = true;
     try {
       const answer = await deps.api("/api/v1/read-aloud/voices");
-      if (version !== catalogueVersion || witReadAloud !== provider) return;
+      if ((version !== catalogueVersion || !stands() || witReadAloud !== provider)) return;
       const voices = Array.isArray(answer && answer.voices) ? answer.voices! : [];
       witNames.clear();
       picker.replaceChildren();
@@ -716,7 +725,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       if (witNames.size > 0 || saved) sayWitVoices(Boolean(saved && !witVoice));
       else deps.el("wit-voice-state").textContent = "Wit.ai listed no voices for this app.";
     } catch (_error) {
-      if (version !== catalogueVersion || witReadAloud !== provider) return;
+      if ((version !== catalogueVersion || !stands() || witReadAloud !== provider)) return;
       witNames.clear();
       useWitVoice("");
       deps.el("wit-voice-state").textContent =
@@ -1507,14 +1516,13 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * message's autoplay cancels the batch for its own row a moment later
    * and would leave the rest of the screen unprepared.
    */
-  function catalogueWait(): boolean | Promise<boolean> {
-    const session = deps.credential?.();
-    const capture = session?.capture();
-    if (session && !capture) return false;
-    if (!(readAudioSource === "wit" && catalogue)) return true;
+  function catalogueWait(): (() => boolean) | null | Promise<(() => boolean) | null> {
+    const stands = capture();
+    if (!stands()) return null;
+    if (!(readAudioSource === "wit" && catalogue)) return stands;
     return (async () => {
       while (readAudioSource === "wit" && catalogue) await catalogue;
-      return !session || Boolean(capture && session.stands(capture));
+      return stands() ? stands : null;
     })();
   }
 
@@ -1535,8 +1543,9 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    */
   async function requestPreparedSpeech(channel: string, ids: string[], signal: AbortSignal | null = null) {
     let ours = catalogueWait();
-    if (typeof ours !== "boolean") ours = await ours;
+    if (ours instanceof Promise) ours = await ours;
     if (!ours) return;
+    const stands = ours;
     if (signal?.aborted) return;
     // A tap, unlike the background batch, has no AbortSignal. A reply
     // to an earlier voice or pace must not repopulate the cleared cache.
@@ -1559,7 +1568,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
           ...(threadId ? { thread_id: threadId } : {}) }, ...(signal ? { signal } : {}) }
       );
       // Cancelled while it was answered: its tickets may be for a pace or a screen that has gone.
-      if (signal?.aborted || generation !== preparedGeneration) return;
+      if ((signal?.aborted || generation !== preparedGeneration || !stands())) return;
       const until = preparedUntil(requestedAt, batch);
       for (const entry of (batch && batch.prepared) || []) {
         // `#376 read-aloud-blocks`. The blocks the server will read the message as, when it is more
@@ -1572,7 +1581,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     for (let at = 0; at < Math.min(PREPARE_GROUPS_AT_ONCE, queue.length); at += 1) {
       workers.push((async () => {
         for (;;) {
-          if (signal?.aborted || generation !== preparedGeneration) return;
+          if ((signal?.aborted || generation !== preparedGeneration || !stands())) return;
           const next = queue.shift();
           if (!next) return;
           await askGroup(next);
@@ -1590,10 +1599,11 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    */
   async function prepareDocumentSpeech(key: string): Promise<PreparedEntry> {
     let ours = catalogueWait();
-    if (typeof ours !== "boolean") ours = await ours;
+    if (ours instanceof Promise) ours = await ours;
     // Stale rather than a sentence about settings: the document went with
     // the credential, and nobody should word a failure over that clear.
     if (!ours) throw credentialStaleError();
+    const stands = ours;
     const generation = preparedGeneration;
     const requestedAt = speechDeadlineNow();
     const batch = await deps.api(
@@ -1601,6 +1611,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       { method: "POST", body: { speed: paceOf(),
         ...(readAudioSource === "wit" && witVoice ? { voice: witVoice } : {}) } }
     );
+    if (!stands()) throw credentialStaleError();
     if (generation !== preparedGeneration) throw new Error("The reading settings changed. Try again.");
     const until = preparedUntil(requestedAt, batch);
     const first = batch && batch.prepared ? batch.prepared[0] : null;
@@ -5547,6 +5558,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     channel?: string; deferAudio?: boolean; digest?: string | null; selectedVoice?: string;
   }) {
     const { id, parts, ticket, tapBegan, streamed, ready, objectUrls, segments, sources, hold, onEnded, kind, payload, reason } = read;
+    const stands = capture();
+    if (!stands()) return;
     let { first, heardMs } = read;
     let cuedSentence = read.sentence ?? null;
     // `#2625 vibe-talk-read-aloud-block0-asked-twice`. The re-ask cap: machinery (a resume,
@@ -5680,7 +5693,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     const guardSpeech = (at: number) => {
       const check = () => {
         const player = players[at]!;
-        if (ticket !== readingTicket || nowPlaying === null || nowPlaying!.id !== id || !player) return;
+        if ((ticket !== readingTicket || !stands()) || nowPlaying === null || nowPlaying!.id !== id || !player) return;
         if (!("heardSpeech" in player) || player.heardSpeech!()) return;
         if (nowPlaying!.paused) {
           setTimeout(check, READ_NO_SPEECH_MS);
@@ -5719,7 +5732,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
           // else, and the device tail or the stop below was then that
           // read's to suffer — a document payload left standing as
           // `nowPlaying` included, though nothing could actually speak.
-          if (ticket !== readingTicket) return;
+          if ((ticket !== readingTicket || !stands())) return;
           // `#563 read-aloud-fallback-chain`: the device voice is the
           // chain's last resort when the configured order ends with it.
           if (deviceTail(at)) return;
@@ -5737,7 +5750,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       // Only the Web Audio player hears its own samples; an `<audio>` element cannot.
       const hearsSpeech = "hearsSpeech" in audio && audio.hearsSpeech === true;
       audio.addEventListener("loadeddata", () => {
-        if (ticket !== readingTicket || loadedAt[at]! !== null) return;
+        if ((ticket !== readingTicket || !stands()) || loadedAt[at]! !== null) return;
         loadedAt[at]! = speechTimingNow();
         maybeGuardSpeech(at);
         // The next part is asked for as soon as this one has audio: on a provider with one session
@@ -5747,7 +5760,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       // `#376 read-aloud-blocks`. All of this part is scheduled: the next is scheduled to begin where
       // it ends, so the boundary is as long as the next part's audio is late, and no longer.
       audio.addEventListener("drained", () => {
-        if (ticket !== readingTicket || nowPlaying === null || nowPlaying!.id !== id) return;
+        if ((ticket !== readingTicket || !stands()) || nowPlaying === null || nowPlaying!.id !== id) return;
         // `#540 read-aloud-desktop`. The whole of this part arrived and not one sample of it was speech:
         // the voice answered with silence. Going on raced the light through every block in silence and
         // then archived the message as heard; it stops here, says so, and archives nothing.
@@ -5765,7 +5778,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         reportTiming(at);
       });
       audio.addEventListener("playing", () => {
-        if (ticket !== readingTicket) return;
+        if ((ticket !== readingTicket || !stands())) return;
         // `#2056`: a read resumed by a retry is playing again: the failure it
         // answers is reported recovered, once, under its old ticket.
         if (recovery > 0 && pendingRecoveryReport !== null) {
@@ -5801,7 +5814,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       audio.addEventListener("ended", () => {
         // Only if THIS is still the read in progress. The reader may have tapped another message
         // while this was finishing, and archiving on a stale `ended` would file away the wrong one.
-        if (ticket !== readingTicket || nowPlaying === null || nowPlaying!.id !== id) {
+        if ((ticket !== readingTicket || !stands()) || nowPlaying === null || nowPlaying!.id !== id) {
           return;
         }
         // A part heard to its end: the read is going again, and a later failure has every try.
@@ -5815,7 +5828,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         onEnded();
       });
       audio.addEventListener("error", (why: unknown, detail?: unknown) => {
-        if (ticket !== readingTicket) {
+        if ((ticket !== readingTicket || !stands())) {
           return;
         }
         // `#487 read-aloud-recovery`: the streamed player says why it failed; an `<audio>` element
@@ -5882,7 +5895,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         if (streamed && (lost || typeof why !== "string" || (reason === "refused" && said === ""))) {
           const entry = ready[segments[at]!.part]!;
           speechStreamFailure(entry && entry.url, segments[at]!.block).then((reason) => {
-            if (ticket !== readingTicket) return;
+            if ((ticket !== readingTicket || !stands())) return;
             if (reason) {
               failCloud("refused", reason, at);
               return;
@@ -6057,6 +6070,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (fresh) deps.freshReadStarted?.();
     // `#2721`: only an autoplay advance lands top-aligned.
     pendingAdvance = askedReason === "autoplay" && fresh;
+    const stands = capture();
+    if (!stands()) return;
     const ticket = readingTicket;
     // BEFORE the await, and this is the point: everything below is remote, and the reader is owed an
     // answer now rather than when ElevenLabs is finished.
@@ -6092,7 +6107,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
           { ...(from ?? { part: 0, block: null }), digest, selectedVoice });
         pendingAdvance = false;
       } catch (error) {
-        if (ticket === readingTicket) {
+        if ((ticket === readingTicket && stands())) {
           stopReading();
           setReadState("failed");
           deps.setStatus((error as Error).message);
@@ -6125,12 +6140,14 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       // sentence and cannot be stepped.
       for (let tries = 0; !streamed && tries < 2; tries += 1) {
         const answered = await prepareSpeechFor(parts);
-        if (ticket !== readingTicket) return;
+        if ((ticket !== readingTicket || !stands())) return;
         ready = parts.map((part) => preparedEntry(part));
         streamed = ready.every((entry) => entry && typeof entry.url === "string" && entry.url.length > 0);
         if (!answered) break;
       }
+      if (!stands()) return;
       deps.guardQuietly(prepareSpeech)();
+      if (!stands()) return;
     }
     // `#3505`: a deferred cue buys no audio on either route. Preparing above is free and
     // names the blocks; the whole-message blob below is the vendor's work, and Resume's
@@ -6143,7 +6160,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     try {
       blobs = await Promise.all(parts.map((part) => fetchSpeech(channel, part)));
     } catch (error) {
-      if (ticket === readingTicket) {
+      if ((ticket === readingTicket && stands())) {
         pendingRead = null;
         setReadState("failed");
         deps.eachColumn(deps.renderChannelRows);
@@ -6162,7 +6179,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // another tap, a stop, leaving the view -- has already moved the ticket on, and this audio is
     // something nobody is waiting for any more. Dropped before a player exists, because a player
     // that exists is a player that can be heard.
-    if (ticket !== readingTicket) {
+    if ((ticket !== readingTicket || !stands())) {
       return;
     }
     // The wait is over: it is being READ now, not merely asked for.
@@ -6285,6 +6302,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     }
     // `#3220`: a document is a fresh read too, and it leaves no channel offer standing under it.
     if (from === null) deps.freshReadStarted?.();
+    const stands = capture();
+    if (!stands()) return;
     const ticket = readingTicket;
     pendingRead = id;
     setReadState("working");
@@ -6304,7 +6323,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         if (readAloudPlayback !== "browser") throw new Error("This speech playback method is not supported by this page.");
         readWithBrowserSpeech(parts, id, ticket, { payload, from });
       } catch (error) {
-        if (ticket === readingTicket) {
+        if ((ticket === readingTicket && stands())) {
           stopReading();
           if (pendingDocument === payload) clearDocumentSurface(payload);
           setReadState("failed");
@@ -6323,11 +6342,11 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       try {
         entry = await prepareDocumentSpeech(key);
       } catch (error) {
-        if (ticket !== readingTicket) return;
+        if ((ticket !== readingTicket || !stands())) return;
         cloudDocumentFailed("refused", (error as Error).message, payload, from ? from.block : null, null, from ? fromPiece(from, payload.texts) : 0);
         return;
       }
-      if (ticket !== readingTicket) return;
+      if ((ticket !== readingTicket || !stands())) return;
     }
     payload.entry = entry;
     const ready: (PreparedEntry | null)[] = [entry];

@@ -39,6 +39,7 @@ export interface TranscriptMessage {
 export interface TranscriptsDependencies {
   el(id: string): HTMLElement;
   api(path: string): Promise<unknown>;
+  captureCredential?(): () => boolean;
   intoView?(element: Element, block: string): void;
   setStatus?(text: string): void;
   /** Run `fn` every `ms` until the answer is called; the follow timer. */
@@ -131,6 +132,7 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
   // after counts for nothing - it neither renders nor moves the
   // scroller the reader has since taken to another view.
   let generation = 0;
+  const capture = (): (() => boolean) => deps.captureCredential?.() ?? (() => true);
   // The index's own (`#3469` fold), because the day's generation says
   // something the index isn't part of. `rereadDay` bumps that one before it
   // asks whether a day is open — it has to, since a day read can be on the
@@ -368,12 +370,12 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
   }
 
   /** Step back, bounded, until `target` is held; false where superseded. */
-  async function walkToTarget(gen: number, row: TranscriptThread, target: string): Promise<boolean> {
+  async function walkToTarget(gen: number, row: TranscriptThread, target: string, stands: () => boolean): Promise<boolean> {
     for (let windows = 0; windows < TRANSCRIPT_TARGET_WINDOWS; windows += 1) {
       if (target === "" || chunkHeld(chunks, target) || !hasMore || nextBefore === null) break;
       const cursor = nextBefore;
       const older = await readWindow(row, cursor);
-      if (gen !== generation) return false;
+      if ((gen !== generation || !stands())) return false;
       chunks = mergeChunks(chunks, older.messages || []);
       nextBefore = older.next_before ?? null;
       hasMore = older.has_more === true && nextBefore !== null;
@@ -433,9 +435,11 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
     // that has already cleared the day hands its generation in (`rereadDay`),
     // rather than letting this bump again and make the clear's own generation
     // the stale one.
+    const stands = capture();
+    if (!stands()) return;
     const gen = given ?? ++generation;
     const answer = await readWindow(row, null);
-    if (gen !== generation) return;
+    if ((gen !== generation || !stands())) return;
     openRow = row;
     expandedSent.clear();
     adoptWindow(answer);
@@ -446,7 +450,7 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
     } else {
       endPending();
       highlightId = atMessage;
-      if (!(await walkToTarget(gen, row, atMessage))) return;
+      if (!(await walkToTarget(gen, row, atMessage, stands))) return;
     }
     renderDay();
     if (atMessage === "") toBottom();
@@ -458,24 +462,26 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
   async function loadOlder(): Promise<void> {
     if (!openRow || !hasMore || loadingOlder || nextBefore === null) return;
     loadingOlder = true;
+    const stands = capture();
+    if (!stands()) return;
     const gen = generation;
     renderDay();
     try {
       const answer = await readWindow(openRow, nextBefore);
       // Left the view (or the day) while this read was out: it counts
       // for nothing here (addendum-1 (b)).
-      if (gen !== generation) return;
+      if ((gen !== generation || !stands())) return;
       chunks = mergeChunks(chunks, answer.messages || []);
       nextBefore = answer.next_before ?? null;
       hasMore = answer.has_more === true && nextBefore !== null;
     } finally {
       // Only this generation's window unlocks the step back: an overtaken one
       // clearing the flag would let a second walk out beside its replacement.
-      if (gen === generation) loadingOlder = false;
+      if ((gen === generation && stands())) loadingOlder = false;
       // renderDay's anchor keep is measured as the new window lands,
       // so a reader who scrolled while the read was out keeps the
       // place they scrolled to, not the one the read started from.
-      if (gen === generation) {
+      if ((gen === generation && stands())) {
         renderDay();
         notePlace();
       }
@@ -486,6 +492,8 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
   async function pollPending(): Promise<void> {
     if (!active || !openRow || !classificationPending || pendingReading) return;
     const row = openRow;
+    const stands = capture();
+    if (!stands()) return;
     const gen = generation;
     pendingAttempts += 1;
     pendingReading = true;
@@ -502,7 +510,7 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
       // Only this generation's poll unlocks the next one (`#3469` review), as
       // the step back beside it already worked: clearing the flag for a day
       // the toggle replaced would let a second poll out beside its own.
-      if (gen !== generation) return;
+      if ((gen !== generation || !stands())) return;
       pendingReading = false;
       if ((error as { status?: unknown } | null)?.status === 404) {
         stop("That is not a transcript thread.");
@@ -511,7 +519,7 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
       }
       return;
     }
-    if (gen !== generation) return;
+    if ((gen !== generation || !stands())) return;
     pendingReading = false;
     if (answer.classification_pending === true) {
       if (pendingAttempts >= TRANSCRIPT_PENDING_MAX_RETRIES) {
@@ -524,7 +532,7 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
     const target = pendingTarget;
     endPending();
     adoptWindow(answer);
-    if (target && !(await walkToTarget(gen, row, target.id))) return;
+    if (target && !(await walkToTarget(gen, row, target.id, stands))) return;
     if (target && target.offset === null) highlightId = target.id;
     renderDay();
     if (target && target.offset !== null) restoreAnchor({ id: target.id, offset: target.offset });
@@ -535,9 +543,11 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
   /** Bring an open day up to its newest chunk, where it is followed. */
   async function followNew(): Promise<void> {
     if (!active || !openRow) return;
+    const stands = capture();
+    if (!stands()) return;
     const gen = generation;
     const answer = await readWindow(openRow, null);
-    if (gen !== generation || answer.classification_pending === true) return;
+    if ((gen !== generation || !stands()) || answer.classification_pending === true) return;
     const merged = mergeChunks(chunks, answer.messages || []);
     if (merged.length === chunks.length && chunks.every((chunk, at) => chunk.id === merged[at]?.id)) return;
     chunks = merged;
@@ -566,9 +576,11 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
     // loaded. Its own, taken afresh here (`#3469` fold), which also settles
     // two refreshes racing — the later ask is the one whose answer stands,
     // whatever order they land in.
+    const stands = capture();
+    if (!stands()) return;
     const gen = ++indexGeneration;
     const answer = await deps.api("/api/v1/transcripts") as { transcripts?: TranscriptThread[] };
-    if (gen !== indexGeneration) return;
+    if ((gen !== indexGeneration || !stands())) return;
     rows = answer.transcripts || [];
     loaded = true;
     // Kept without drawing where the reader has left. The index is true
@@ -593,6 +605,8 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
     active: () => active,
     dayOpen: () => active && openRow !== null,
     async open() {
+      const stands = capture();
+      if (!stands()) return;
       active = true;
       panel().hidden = false;
       if (!listening) {
@@ -603,7 +617,7 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
         olderBound = true;
         deps.el("transcripts-older").addEventListener("click", () => { void loadOlder(); });
       }
-      if (!loaded) await refresh();
+      if (!loaded) { await refresh(); if (!stands()) return; }
       else if (openRow) renderDay();
       else renderList();
       notePlace();
@@ -622,11 +636,13 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
     },
     refresh,
     async openAt(hit) {
+      const stands = capture();
+      if (!stands()) return;
       const threadId = hit.thread ? String(hit.thread.id) : "";
       if (!loaded) await refresh();
       // The index landing after the reader left is kept, but it doesn't
       // carry this hit into a day nobody is looking at.
-      if (!active) return;
+      if (!active || !stands()) return;
       const row = rows.find(
         (one) => String(one.channel.id) === String(hit.channel_id) && one.thread_id === threadId,
       ) || rows.find((one) => String(one.channel.id) === String(hit.channel_id));
@@ -661,6 +677,8 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
       // follow timer in the new generation, where a tick or a scroll up would merge new-flag
       // answers around hidden references (merging never deletes) or overwrite the new cursor
       // with an old one; a failed re-read would have kept doing that indefinitely.
+      const stands = capture();
+      if (!stands()) return;
       const gen = ++generation;
       clearDay();
       if (!openRow) return;
@@ -683,7 +701,7 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
       // just hidden, and walking the whole day for it would only say so slowly.
       void openDay(row, "", gen)
         .catch(() => {
-          if (gen === generation) deps.setStatus?.("That transcript couldn't be read again.");
+          if ((gen === generation && stands())) deps.setStatus?.("That transcript couldn't be read again.");
         });
     },
     forget() {
@@ -711,8 +729,10 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
       // stepping back a window at a time until the chunk is held, as
       // a search hit does, then putting the chunk at its saved offset
       // instead of centring it.
+      const opening = capture();
+      if (!opening()) return;
       await this.open();
-      if (!active || !place || place.thread === "") return;
+      if (!opening() || !active || !place || place.thread === "") return;
       const row = rows.find(
         (one) => String(one.channel.id) === place.channel && one.thread_id === place.thread,
       );
@@ -720,9 +740,11 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
         if (deps.setStatus) deps.setStatus("That transcript is not in the local index yet.");
         return;
       }
+      const stands = capture();
+      if (!stands()) return;
       const gen = ++generation;
       const answer = await readWindow(row, null);
-      if (gen !== generation) return;
+      if ((gen !== generation || !stands())) return;
       openRow = row;
       expandedSent.clear();
       adoptWindow(answer);
@@ -734,7 +756,7 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
         if (place.atNewest) toBottom();
       } else {
         endPending();
-        if (place.anchor && !(await walkToTarget(gen, row, place.anchor))) return;
+        if (place.anchor && !(await walkToTarget(gen, row, place.anchor, stands))) return;
         renderDay();
         if (place.atNewest) toBottom();
         else if (place.anchor) restoreAnchor({ id: place.anchor, offset: place.offset });

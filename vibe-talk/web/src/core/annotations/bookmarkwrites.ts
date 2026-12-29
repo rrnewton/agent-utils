@@ -126,6 +126,7 @@ export function createBookmarkWrites(deps: BookmarkWritesDependencies): Bookmark
           if (!deps.same(shownBefore, now) && channel === deps.channel()) deps.redraw();
           // Kept with the device's copy of the channel, for a page opened offline.
           if (channel === deps.channel()) deps.save();
+          if (!stands()) return "cancelled" as BookmarkOutcome;
           // Short, for a phone's status line; the reason a write failed goes where every failure does.
           if (outcome === "moved" && mine && !quiet) {
             deps.status("Bookmark moved on another device.");

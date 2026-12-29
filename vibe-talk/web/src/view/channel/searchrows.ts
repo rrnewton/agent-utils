@@ -170,6 +170,7 @@ export interface SearchRowsDependencies {
   renderReplyLinks(): void;
   renderOlderControl(): void;
   scheduleServerSearch(): void;
+  captureCredential?(): () => boolean;
   /** `#1913`: retire bucket chips earned by an older query (O(1), no fetch). Optional for doubles. */
   /** `#2256`: `loadedHits` is how many loaded rows the fast pass stood for the words. */
   retireStaleBuckets?(loadedHits?: number): void;
@@ -805,6 +806,8 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
   }
 
   function applySearch(): void {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     // `#2200`: a settled pass whose every input is unchanged since a pass
     // earlier in the SAME task is not run again. Place-keeping after a
     // settled pass takes the reader to the newest, whose jump-clearing
@@ -961,6 +964,9 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     if (deps.view() === "discord") deps.renderOlderControl();
     if (!deps.side()) renderSearchInAll();
     if (!deps.side()) deps.scheduleServerSearch();
+    // Scheduling can forget nested here (`#3469`); this pass's counts
+    // don't then word the emptiness of the cleared list.
+    if (!stands()) return;
     // `#3506`: an emptied list under Unread only says so in the toggle's own
     // words, the other filters standing with it named too, because "none
     // match" alone would leave the reader to guess which filter emptied it.

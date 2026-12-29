@@ -14,7 +14,7 @@ import { cycleView, CHANNEL, DISCORD_POLL_MS, OTHER_CHANNEL, CSS, GLYPHS, HOLD_M
   replyInStream, rowMore, savedScopes, json,
   rowMoreButton, rowMoreMenu, rowState, rowWithId, search, showDiscord, showLinks, sideIds, sideRow, signIn,
   sourceConstant, startTalking, statusText, storedPin, tapKind, tapPin, test, threadBadge, threadData, twoColumns,
-  turnTodoOn, unfiltered, untilDeepLink, upstreamReadButton, togglePinned, serveByChannel } from "./fixture.mjs";
+  turnTodoOn, unfiltered, untilDeepLink, upstreamReadButton, togglePinned, serveByChannel, TOKEN_STORAGE_KEY, storageChanged, recoverCredential } from "./fixture.mjs";
 
 // --- `#543 in-app-message-links` ----------------------------------------------------------------------
 //
@@ -325,6 +325,94 @@ test("`#3510 discord-short-links`: a flat channel's kept older rows redraw too, 
   assert.equal(linkIn(rowWithId(page, older.id)).text(), "✉️942",
     "a flat channel's kept row stayed external");
   assert.equal(savedScopes(page)[CHANNEL.id].renderStamp, "stamp-b");
+});
+
+test("`#3469` beside `#3510`: a pending render-stamp read doesn't replay over the replacement, and its stamp isn't spent", async () => {
+  // The catch-up request was stale-safe through the API client, and nothing
+  // else about the stamp was. A read noted while the catch-up was out stood
+  // in `pending`; where the replacement's own read carried the flight's
+  // channel and stamp, `noteRead` didn't replace it, so the old flight's
+  // `finally` replayed the old payload over the fresh store and asked again
+  // for rows the replacement had just read whole.
+  const page = newPage();
+  page.threadingSupported = true;
+  const older = externalLink("8000000000000000100");
+  const fillers = Array.from({ length: 3 }, (_unused, i) =>
+    message({ id: String(8000000000000000200 + i), content: longMessage(`filler ${i}`) }));
+  page.messages = [older, ...fillers];
+  page.renderStamp = "stamp-a";
+  const server = forwardTimeline(page);
+  await signIn(page);
+  await showDiscord(page, page.messages);
+  await page.settle();
+  assert.equal(savedScopes(page)[CHANNEL.id].renderStamp, "stamp-a");
+
+  // The stamp moves and the catch-up goes out, held on the wire. It moves
+  // again behind it, which is the read `pending` keeps.
+  page.copyBodies.set(older.id, placedBody(older));
+  page.holdRenderedBodies = true;
+  const at = (message, minutes) => new Date(Date.parse(message.timestamp) + minutes * 60000).toISOString();
+  const fresh = message({ id: "8000000000000000300", content: "posted after the first snapshot",
+    timestamp: at(fillers.at(-1), 1) });
+  server.post(fresh);
+  page.renderStamp = "stamp-b";
+  await reReadChannel(page);
+  await page.settle();
+  assert.equal(page.renderedBodiesCalls.length, 1, "fixture: no catch-up went out");
+  assert.equal(page.pendingRenderedBodies.length, 1, "fixture: the catch-up isn't held");
+  const fresher = message({ id: "8000000000000000400", content: "posted after the second",
+    timestamp: at(fresh, 1) });
+  server.post(fresher);
+  page.renderStamp = "stamp-c";
+  await reReadChannel(page);
+  await page.settle();
+  assert.equal(page.renderedBodiesCalls.length, 1,
+    "fixture: the second read asked at once, so nothing stands in pending");
+
+  // The link knowledge moves back, and another tab's token arrives. The
+  // replacement's read therefore carries the flight's own stamp — the shape
+  // that left the old pending payload exactly where it was.
+  page.renderStamp = "stamp-b";
+  page.storage.set(TOKEN_STORAGE_KEY, "write-token-ssssssssssssssss");
+  await storageChanged(page);
+  await recoverCredential(page);
+  await page.settle();
+  assert.ok(rowWithId(page, older.id), "fixture: recovery didn't read the channel");
+  assert.equal(page.renderedBodiesCalls.length, 1,
+    "the replacement's whole read needed a catch-up it shouldn't");
+  let saved = savedScopes(page)[CHANNEL.id];
+  assert.equal(saved.renderStamp, "stamp-b",
+    "the old flight kept the replacement from noting its own read");
+  assert.ok(saved.messages.find((m) => m.id === older.id).content_html.includes(STAMP_FULL),
+    "the replacement's current row lost its HTML in the saved copy");
+
+  // The old answer lands at last. Its continuation and its `finally` both
+  // stand down: no pending replay, no second ask, and the saved copy the
+  // replacement wrote is still the one standing.
+  page.holdRenderedBodies = false;
+  for (const release of page.pendingRenderedBodies.splice(0)) release();
+  await page.settle();
+  await page.settle();
+  assert.equal(page.renderedBodiesCalls.length, 1,
+    "a pending old payload asked for the replacement's rows again");
+  saved = savedScopes(page)[CHANNEL.id];
+  assert.equal(saved.renderStamp, "stamp-b", "the old flight moved the saved stamp");
+  assert.ok(saved.messages.find((m) => m.id === older.id).content_html.includes(STAMP_FULL),
+    "the old payload marked a current row stale and stripped its HTML");
+
+  // And the stamp it would have spent is still the replacement's to try:
+  // the same move to stamp-c catches the held row up for real.
+  const latest = message({ id: "8000000000000000500", content: "posted after the recovery",
+    timestamp: at(fresher, 1) });
+  server.post(latest);
+  page.renderStamp = "stamp-c";
+  await reReadChannel(page);
+  await page.settle();
+  assert.equal(page.renderedBodiesCalls.length, 2,
+    "the replacement's stamp was already spent, so its catch-up never ran");
+  assert.deepStrictEqual(page.renderedBodiesCalls[1].body.message_ids, [older.id]);
+  assert.equal(linkIn(rowWithId(page, older.id)).text(), "✉️942");
+  assert.equal(savedScopes(page)[CHANNEL.id].renderStamp, "stamp-c");
 });
 
 test("`#543 in-app-message-links`: a tap jumps to a reply — its thread opens over All and the message is landed — as ONE history entry, and Back puts the reader back in All on the message their eye was on, at the same height", async () => {

@@ -64,6 +64,7 @@ export interface ThreadHuesDependencies {
   threadOf(message: unknown): string | null;
   /** Offer `hues` for channel `channel` to the server; answers its reply, rejects where it failed. */
   post(channel: string, hues: readonly object[]): Promise<unknown>;
+  captureCredential?(): () => boolean;
 }
 
 /** The colours' commands and questions. */
@@ -270,6 +271,8 @@ export function createThreadHues(deps: ThreadHuesDependencies): ThreadHues {
 
   /** The offer itself: one POST, its colours adopted. `seed` shares it. */
   async function offerThreadHues(wanted: string, scope: string, remembered: Record<string, [number, number]>): Promise<void> {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     const generation = huesGeneration;
     const roots = new Map<string, unknown>();
     const held = deps.held();
@@ -294,7 +297,7 @@ export function createThreadHues(deps: ThreadHuesDependencies): ThreadHues {
     // colours back — first taken, so the replacement's different colour
     // for a thread was refused again — and mark the scope seeded, which
     // is the very record the forget dropped so the replacement can offer.
-    if (generation !== huesGeneration) return;
+    if (generation !== huesGeneration || !stands()) return;
     markSeededScope(scope);
     if (answer && answer.hues && typeof answer.hues === "object") {
       for (const [id, hue] of Object.entries(answer.hues as Record<string, unknown>)) {

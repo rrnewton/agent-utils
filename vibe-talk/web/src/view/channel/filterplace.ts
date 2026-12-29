@@ -154,6 +154,7 @@ export interface FilterPlaceDependencies {
    * Optional for doubles: absent, the list itself is looked at for a placed hit.
    */
   farCardsStanding?(): boolean;
+  captureCredential?(): () => boolean;
 }
 
 /** The filter-kept place, as the page calls it. */
@@ -608,6 +609,7 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
    * @returns {T}
    */
   function keepingFilterPlace<T>(change: () => T, tapped: HTMLElement | null = null, clearing = false): T {
+    const stands = deps.captureCredential?.() ?? (() => true);
     if (filterChanges.changing()) return change();
     /** @type {Array<[ColumnFields, FilterAnchor | null, boolean, boolean, FilterAnchor | null]>} */
     const kept: Array<[unknown, FilterAnchor | null, boolean, boolean, FilterAnchor | null]> = [];
@@ -647,6 +649,7 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
     // back where it stood.
     if (deps.clearTapRooms) deps.clearTapRooms();
     const place = (landed = false): void => {
+      if (!stands()) return;
       for (const [column, measured, wasEmptied, tappedRoom, found] of kept) {
         if (column === deps.sideColumn() && !deps.sideShowing()) continue;
         const anchor = cleared && found ? found : measured;
@@ -671,7 +674,7 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
       // placed nor walked back to.
       const generation = filterPlaceGeneration;
       return (result as unknown as Promise<unknown>).then((value) => {
-        if (generation === filterPlaceGeneration) place(true);
+        if (generation === filterPlaceGeneration && stands()) place(true);
         return value;
       }) as T;
     }
@@ -851,6 +854,8 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
    * scrolling while a page is read, ends the walk where it is: it never pulls them back.
    */
   async function walkToFilterAnchor(anchor: FilterAnchor): Promise<void> {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     // `#2557`: a far card standing since the walk was asked for ends it before any plain
     // older page is read; the reader is placed on the substitute instead.
     if (farCardsStanding()) {
@@ -861,7 +866,7 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
     deps.endSearchWalks();
     const walk = filterChanges.startWalk(deps.channelContextKey());
     const area = deps.el("scroll-area");
-    const current = () => filterChanges.isWalk(walk) && walk.context === deps.channelContextKey() && !deps.pinsView().only &&
+    const current = () => stands() && filterChanges.isWalk(walk) && walk.context === deps.channelContextKey() && !deps.pinsView().only &&
       deps.screen() === "main" && deps.view() === "discord";
     deps.toPosition(area, 0);
     deps.renderOlderControl();
@@ -890,7 +895,7 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
       }
     } finally {
       if (filterChanges.isWalk(walk)) {
-        const place = !scrolled && walk.context === deps.channelContextKey() && !deps.pinsView().only;
+        const place = stands() && !scrolled && walk.context === deps.channelContextKey() && !deps.pinsView().only;
         // `#3469`: the walk ending itself is no takeover, so the change
         // that started it keeps its asynchronous place.
         endFilterWalk(true);

@@ -170,6 +170,7 @@ export interface ChannelViewsDependencies {
   threadCards(threads: readonly ThreadSummary[]): HTMLElement[];
   loadDiscordTimeline(options: unknown): Promise<boolean>;
   api(path: string, options: unknown): Promise<unknown>;
+  captureCredential?(): () => boolean;
   deviceStorage(): unknown;
   tokenScope(): string;
   channelRecord(id: string): unknown;
@@ -342,6 +343,7 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
     threadOf: (message) => deps.threadOfMessage(message),
     post: (channel, hues) => deps.api(`/api/v1/channels/${encodeURIComponent(channel)}/thread-hues`,
       { method: "POST", body: { hues } }),
+    captureCredential: deps.captureCredential,
   });
 
   /** Put back `channel`'s remembered colours, after storing what was drawn of the last one. */
@@ -624,6 +626,13 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
    * another width (`leftColumnPlace`). Read here, after it, the place is not the one the reader had.
    */
   async function changeChannelView(view: string, threadId: string | null = null, summary: ThreadSummary | null = null, origin: string | null = null, before: ReaderPlaceResult | null = null, drill: DrillAnchor | null = null): Promise<void> {
+    // One capture for the switch (`#3469`): syncing pending replies,
+    // paying the entry, re-filtering the search, saving the scope and
+    // asking for older history can each capture and forget nested in
+    // this stretch, and no later step — the read behind it, or the
+    // reader snapshot taken before it — belongs to the replacement.
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     deps.noteDeepLinkReaderMove();
     // `#277 reply-in-column`. The list a reply open in this column answers a message of is going.
     if (deps.replyDocked() && deps.activeColumn() === deps.replyColumn()) deps.putDockedReplyAway();
@@ -641,6 +650,7 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
     const carry = deps.readerSnapshot && (view === "thread" || from === "thread")
       ? deps.readerSnapshot() : null;
     const finishCarry = (): void => {
+      if (!stands()) return;
       if (carry === null) {
         deps.tryRestoreReader?.();
         return;
@@ -766,6 +776,7 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
       deps.renderChannelFreshness();
       // `#2385`: the replies it lacks stand as boxes below its rows from now until the read lands.
       deps.syncPendingReplies?.();
+      if (!stands()) return;
       // A thread read behind its held rows for replies they lack is entered at its newest, where those
       // will come, unless the landing finds an unread message among the rows held.
       if (outrun) deps.scrollToNewest();
@@ -773,6 +784,7 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
       // `#2251`: Back from a searched thread keeps the search; the view it lands on is
       // searched again here, since no read follows this local switch to do it.
       deps.refilterSearch?.();
+      if (!stands()) return;
       // Switching back to a view already fetched in this page is a local
       // presentation change. The live stream and periodic poll refresh the
       // active view; a tab switch itself must not become another network wait.
@@ -794,17 +806,21 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
       deps.renderChannelFreshness();
       // `#2385`: a thread whose saved cover lacks replies its root reports shows them as boxes.
       deps.syncPendingReplies?.();
+      if (!stands()) return;
       if (!(keepPlace && keepReaderPlace(place))) deps.scrollToNewest();
       // A thread lands on its first unread, from the rows just projected. `#221 read-modes`.
       deps.payThreadEntry();
       // `#2251`: and the open search follows the view, as above.
       deps.refilterSearch?.();
+      if (!stands()) return;
       // Main is a view of its own from here, in the snapshot too. A thread drawn from All's cover is
       // saved as All's, as it always was.
       if (inherited && view === "main") deps.saveChannelScope();
+      if (!stands()) return;
       // Main drawn from All with the reader at its top — All's window held few roots, or they are
       // reading the oldest of them: arriving there asks for what is above, as scrolling there does.
       if (deps.walkCursorOwed()) deps.maybeLoadOlder();
+      if (!stands()) return;
       // A thread whose saved cover lacks replies its root reports is read behind it. `#222 unread-replies`.
       if (outrun) await readBehindSwitch();
       finishCarry();
@@ -813,6 +829,7 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
     // Covered by nothing, but the store holds some of it: up at once, and read behind it.
     if (deps.drawHeldRows(rows, came.freshAt, came.freshness)) {
       deps.syncPendingReplies?.();
+      if (!stands()) return;
       if (!(keepPlace && keepReaderPlace(place))) deps.scrollToNewest();
       // A thread lands on its first unread among those rows now, and the read behind them keeps it
       // there, or brings the root to the head above it when both fit (`keepEntryLanding`). `#221

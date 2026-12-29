@@ -33,6 +33,7 @@ export interface ChannelSettingsDependencies {
   identities(): IdentityList;
   folds(): SettingsFolds;
   request(path: string, options: { method: string; body?: unknown }): Promise<ChannelAnswer>;
+  captureCredential?(): () => boolean;
   guard(run: () => Promise<void>): () => void;
   adoptChannelList(payload: unknown): void;
   changeSelectedChannel(): Promise<void>;
@@ -84,6 +85,7 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
    * service the act was made for, as it always has.
    */
   let generation = 0;
+  const capture = (): (() => boolean) => deps.captureCredential?.() ?? (() => true);
 
   /**
    * The Service picker's entry for the channels of no service the server describes (an added channel
@@ -362,18 +364,20 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
    * this is the next request, and a refusal the forget overtook is the
    * forget's news rather than a banner.
    */
-  async function readMovedSelection(gen: number, previousChannel: string) {
-    if (gen !== generation || deps.selectedChannelId() === previousChannel) return;
+  async function readMovedSelection(gen: number, previousChannel: string, stands: () => boolean) {
+    if ((gen !== generation || !stands()) || deps.selectedChannelId() === previousChannel) return;
     try {
       await deps.changeSelectedChannel();
     } catch (caught) {
-      if (gen === generation) throw caught;
+      if ((gen === generation && stands())) throw caught;
     }
   }
 
   /** Put a hidden configured channel back on the list, and point the channel box at it. */
   async function showChannelAgain(channel: ChannelInfo) {
     const said = el("remove-channel-state");
+    const stands = capture();
+    if (!stands()) return;
     const gen = generation;
     let payload: ChannelAnswer | null = null;
     try {
@@ -381,18 +385,19 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
         method: "DELETE",
       });
     } catch (caught) {
-      if (gen === generation) said.textContent = (caught as { message: string }).message;
+      if ((gen === generation && stands())) said.textContent = (caught as { message: string }).message;
       return;
     }
-    if (gen !== generation) return;
+    if ((gen !== generation || !stands())) return;
     const previousChannel = deps.selectedChannelId();
     // `#3418`: from both ends, since the removing device's clear may never have landed.
     deps.pickerHidden.set(String(channel.id), false);
     deps.adoptChannelList(payload);
     pointSettingsAt(channel.id);
     renderChannelBox();
+    if (!stands()) return;
     said.textContent = `Put back. "${deps.channelName(channel)}" is on the server's list again.`;
-    await readMovedSelection(gen, previousChannel);
+    await readMovedSelection(gen, previousChannel, stands);
   }
 
   /** Add the channel named in the form, and put the answer where it can be read. */
@@ -423,6 +428,8 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
     // `#2797`. Whether the picker had the channel before Add, so a lost answer read again is not
     // taken for this add's success.
     const listedBefore = !byLink && deps.directory.known(id) !== null;
+    const stands = capture();
+    if (!stands()) return;
     const gen = generation;
     try {
       payload = await deps.request("/api/v1/channels", {
@@ -440,7 +447,7 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
       // and read the list anyway, so a token another tab swapped while
       // the add travelled got a fresh list read under the unproven
       // replacement, and the pickers rebuilt from it.
-      if (gen !== generation) return;
+      if ((gen !== generation || !stands())) return;
       const failure = caught as AddFailure;
       // An answer that never came back whole may hide an add the server finished: the list is read
       // again, so the pickers show what is there, and a channel that is says so.
@@ -457,9 +464,9 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
         // a forget in the microtask after the client's last check is the
         // same crossing on the success path, and a refused re-read still
         // had the failure sentence below to write over the clear.
-        if (gen !== generation) return;
+        if ((gen !== generation || !stands())) return;
         if (listRead) deps.adoptChannelList(list);
-        if (gen !== generation) return;
+        if ((gen !== generation || !stands())) return;
         const there = !byLink && !listedBefore ? deps.directory.known(id) : null;
         if (there) {
           // `#3418`: as the answered add does below, since a hide that landed after another
@@ -481,7 +488,7 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
     // `#3469` surfaces follow-up: the answered add takes the settle's
     // order, so the hide isn't cleared and the list isn't adopted for a
     // credential that went while the POST travelled.
-    if (gen !== generation) return;
+    if ((gen !== generation || !stands())) return;
     // Redrawn from the answer rather than from a re-read: the server hands back the whole list
     // precisely so the two pickers and the editor cannot disagree about what exists.
     const addedId = String((payload.channel && payload.channel.id) || id);
@@ -511,17 +518,19 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
       return;
     }
     const said = el("remove-channel-state");
+    const stands = capture();
+    if (!stands()) return;
     const gen = generation;
     let payload: ChannelAnswer | null = null;
     try {
       payload = await deps.request(`/api/v1/channels/${encodeURIComponent(id)}`, { method: "DELETE" });
     } catch (caught) {
-      if (gen === generation) said.textContent = (caught as { message: string }).message;
+      if ((gen === generation && stands())) said.textContent = (caught as { message: string }).message;
       return;
     }
     // `#3469` surfaces follow-up: before the scopes go and the list is
     // adopted, since both are the old credential's answer at work.
-    if (gen !== generation) return;
+    if ((gen !== generation || !stands())) return;
     const previousChannel = deps.selectedChannelId();
     // `#3418`. A removed channel carries no hide choice with it, so putting it back later
     // doesn't quietly keep it out of the picker.
@@ -534,13 +543,14 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
     deps.browser().forget(id);
     deps.browser().render();
     renderChannelBox();
+    if (!stands()) return;
     said.textContent =
       channel.added === true
         ? "Removed. It is no longer in the picker."
         : `Removed. "${deps.channelName(channel)}" is off this server's list, so search ` +
           "and the command line no longer see it. Its configuration file still names it, " +
           "so it can be put back below.";
-    await readMovedSelection(gen, previousChannel);
+    await readMovedSelection(gen, previousChannel, stands);
   }
 
   /**
@@ -553,9 +563,15 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
    * the box are the service's, not the channel's (`renderHiddenChannels`), and are not redrawn here.
    */
   function renderChannelBox() {
+    const stands = capture();
+    if (!stands()) return;
     renderAliasEditor();
     deps.upstream().render();
+    // Each box can start its read, whose capture can forget nested
+    // here (`#3469`); no later box reads behind the clear.
+    if (!stands()) return;
     deps.history().render();
+    if (!stands()) return;
     deps.identities().render();
   }
 
@@ -724,15 +740,17 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
     if (!deps.directory.known(el("settings-channel").value)) {
       return;
     }
+    const stands = capture();
+    if (!stands()) return;
     const gen = generation;
     let payload: ChannelAnswer;
     try {
       payload = await deps.request(aliasPath(), options);
     } catch (caught) {
-      if (gen === generation) throw caught;
+      if ((gen === generation && stands())) throw caught;
       return;
     }
-    if (gen !== generation) return;
+    if ((gen !== generation || !stands())) return;
     adoptChannel(payload);
     deps.setStatus(said);
   }

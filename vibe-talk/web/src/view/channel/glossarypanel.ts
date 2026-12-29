@@ -296,6 +296,7 @@ export interface GlossaryPanelDependencies {
   scheduleBackSync?(): void;
   hiddenNorms?(): Set<string>;
   unhide?(term: string): void;
+  captureCredential?(): () => boolean;
 }
 
 /** The glossary popup's commands. */
@@ -668,16 +669,18 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
   }
 
   async function load(): Promise<void> {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     const mine = ++generation;
     state = "loading";
     render();
     try {
       const fresh = await deps.loadTerms();
-      if (mine !== generation) return;
+      if (mine !== generation || !stands()) return;
       terms = sortGlossaryTerms(Array.isArray(fresh) ? fresh : []);
       state = "ready";
     } catch {
-      if (mine !== generation) return;
+      if (mine !== generation || !stands()) return;
       state = "failed";
     }
     render();

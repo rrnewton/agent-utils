@@ -85,6 +85,7 @@ export interface LiveStreamDependencies {
   renderScrollTools(): void;
   requestVisibleSummaries(): void;
   mutationRefresh: { request(): void };
+  captureCredential?(): () => boolean;
   columns: { main: unknown; side: unknown };
   sideShowing(): boolean;
   el(id: string): HTMLElement;
@@ -195,6 +196,14 @@ export function createLiveStream(deps: LiveStreamDependencies): LiveStream {
   void disposed;
 
 function onStreamFrame(frame: LiveFrame): void {
+  // One capture for the whole frame (`#3469`). The stream guards a
+  // frame before handing it over, but that check and this dispatch
+  // aren't one step, and handlers here start reads, save the scope
+  // and ask for summaries -- any of them can forget nested in the
+  // frame, after which the next handler must not fold, relay or
+  // read for the old credential.
+  const stands = deps.captureCredential?.() ?? (() => true);
+  if (!stands()) return;
   if (frame.event === "reset") {
     // The server is saying this subscriber fell further behind than its replay tail, so there IS a
     // gap and it cannot be filled from the stream. Re-read the channel rather than carrying on
@@ -209,11 +218,12 @@ function onStreamFrame(frame: LiveFrame): void {
     // that actually brought something, not for every stream reset (the owner saw it over the
     // newest message after a no-change re-read). Versions say which it was (step 1).
     const beforeReset = clockOf(channelStore.current());
-    void refreshQuietly(() => loadDiscord({ keepPosition: true, reason: "reset" }))().then(() => {
-      if (changedIdsSince(channelStore.current(), beforeReset).length > 0) {
+    void refreshQuietly(() => loadDiscord({ keepPosition: true, reason: "reset" }))().then((read) => {
+      if (read !== false && stands() && changedIdsSince(channelStore.current(), beforeReset).length > 0) {
         setStatus("the live feed fell behind — re-reading the channel.");
       }
     });
+    if (!stands()) return;
     // `#457 settings-server-side`. The same gap could hide a settings frame: re-read.
     refreshServerSettings().catch(() => {});
     return;
@@ -329,6 +339,7 @@ function onStreamFrame(frame: LiveFrame): void {
       : frame.event === "message_delete" && VibeTalkContract.is("LiveDeleteEvent", payload)
         ? deps.applyLiveMutation(null, String(payload.message_id), String(payload.channel_id), payload.from_tail === true, deps.hiddenNow())
         : false) : false;
+    if (!stands()) return;
     if (applied && providerFacts.threading() && deps.hiddenNow()) hiddenStream.noteMessage();
     // An edit or removal out of the replay tail is on every page read begun after the attach, so
     // it waits for such a read rather than making its own. The page's copy of the message says
@@ -356,7 +367,8 @@ function onStreamFrame(frame: LiveFrame): void {
     refreshAfterLiveMutation();
     return;
   }
-  receiveLiveMessage(payload.message, payload.self_posted, payload.replayed, payload.from_tail);
+  receiveLiveMessage(payload.message, payload.self_posted, payload.replayed, payload.from_tail, stands);
+  if (!stands()) return;
   // `#468 send-dedupe`. This server's copy of a post it made for one of this page's keys.
   // The ask is plain on purpose (`#3469` fold): an entry a credential forget
   // marked ask-only carries that mark itself, so this echo learns what
@@ -370,7 +382,9 @@ function onStreamFrame(frame: LiveFrame): void {
 // Whether a re-read for live edits is owed or running, and the loop that waits out a read in flight and
 // reads again for edits arriving during it: web/src/core/sync/coalesce.ts (`#624 voice-page-modularity`).
 
-function receiveLiveMessage(message: Message, selfPosted: boolean, replayed: boolean, fromTail: boolean): void {
+function receiveLiveMessage(message: Message, selfPosted: boolean, replayed: boolean, fromTail: boolean,
+  stands: () => boolean = deps.captureCredential?.() ?? (() => true)): void {
+  if (!stands()) return;
   // `#1886 vibe-talk-transcripts-view` part A: a transcript arrival is
   // not channel news — not folded, not drawn, not counted as unread, no
   // jump-to-newest, and never relayed to a call. Its home is the
@@ -431,7 +445,7 @@ function receiveLiveMessage(message: Message, selfPosted: boolean, replayed: boo
         followReplyStore();
       }
       renderOutgoingEverywhere();
-      voiceCall().relayToAgent(message, selfPosted, replayed, arrival);
+      if (stands()) voiceCall().relayToAgent(message, selfPosted, replayed, arrival);
       return;
     }
     // `#185 reply-new-thread`. An open Reply follows the store as the rows do, before the read below
@@ -457,9 +471,12 @@ function receiveLiveMessage(message: Message, selfPosted: boolean, replayed: boo
     } else if (places) {
       takeThreadRecord(message);
     }
+    if (!stands()) return;
     if (places) followPlacement();
+    if (!stands()) return;
     renderOutgoingEverywhere();
     voiceCall().relayToAgent(message, selfPosted, replayed, arrival);
+    if (!stands()) return;
     // The server owns thread membership, counts and activity ordering. Re-read the active
     // context instead of dropping a reply from another thread into the visible conversation.
     // `#229 desktop-two-column`: a reply in the thread on the right is read as that thread, which
@@ -511,8 +528,9 @@ function receiveLiveMessage(message: Message, selfPosted: boolean, replayed: boo
   renderScrollTools();
   // A row that arrived because the SERVER said so is a row like any other: if it is long and the
   // reader is looking at it, it gets a summary. `#49 cached-summaries`.
+  if (!stands()) return;
   requestVisibleSummaries();
-  voiceCall().relayToAgent(message, selfPosted, replayed, arrival);
+  if (stands()) voiceCall().relayToAgent(message, selfPosted, replayed, arrival);
 }
 
 /**

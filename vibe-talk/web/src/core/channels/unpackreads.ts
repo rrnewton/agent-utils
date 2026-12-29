@@ -27,6 +27,7 @@ export interface UnpackReadsDependencies {
   ended(id: string): void;
   /** Run the read, its failures caught quietly (`guardQuietly`). */
   guard(run: () => Promise<void>): void;
+  captureCredential?(): () => boolean;
 }
 
 /** The reads' commands and questions. */
@@ -67,34 +68,43 @@ export function createUnpackReads(deps: UnpackReadsDependencies): UnpackReads {
   let unpackGeneration = 0;
 
   /** Start queued unpack reads while fewer than `UNPACK_READS_AT_ONCE` are on the wire. */
-  function pumpUnpackReads(): void {
+  const capture = (): (() => boolean) => deps.captureCredential?.() ?? (() => true);
+  function pumpUnpackReads(stands: () => boolean = capture()): void {
+    if (!stands()) return;
     for (const [id, state] of unpackReads) {
+      if (!stands()) return;
       if (unpackReadsRunning >= UNPACK_READS_AT_ONCE) return;
       if (state !== "queued") continue;
       unpackReads.set(id, "reading");
       unpackReadsRunning += 1;
-      deps.guard(() => readUnpackThread(id));
+      deps.guard(() => readUnpackThread(id, stands));
     }
   }
 
   /** One thread's newest page, folded into the store, its block drawn again from what it brought. */
-  async function readUnpackThread(id: string): Promise<void> {
+  async function readUnpackThread(id: string, stands: () => boolean): Promise<void> {
     const generation = unpackGeneration;
     try {
       const fetched = await deps.fetch(id);
-      if (generation !== unpackGeneration) return;
+      if (generation !== unpackGeneration || !stands()) return;
+      if (!stands()) return;
       if (!deps.land(id, fetched)) {
         unpackReads.delete(id);
         unpackReadCounts.delete(id);
         return;
       }
-      unpackReads.set(id, "done");
+      if (stands()) unpackReads.set(id, "done");
     } catch (_error) {
-      if (generation === unpackGeneration) unpackReads.set(id, "failed");
+      if (generation === unpackGeneration && stands()) unpackReads.set(id, "failed");
     } finally {
       unpackReadsRunning -= 1;
-      deps.ended(id);
-      pumpUnpackReads();
+      // A read the credential left behind draws nothing and pumps
+      // nothing (`#3469`); the count still goes back, since the
+      // forget doesn't reset it and a later queue needs the room.
+      if (generation === unpackGeneration && stands()) {
+        deps.ended(id);
+        if (stands()) pumpUnpackReads(stands);
+      }
     }
   }
 

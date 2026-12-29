@@ -177,7 +177,10 @@ export function createChannelScope(deps: ChannelScopeDependencies): ChannelScope
   function hydrateChannelScope(): boolean {
     const channel = deps.selectedChannelId();
     if (!channel || (deps.readModes().hiding() && !deps.providerFacts.threading())) return false;
-    screenBelongsToToken();
+    // Its answer counts (`#3469`): noticing a swap here runs the whole
+    // forget, and hydrating on would draw the replacement's cache
+    // before anything proved its token.
+    if (!screenBelongsToToken()) return false;
     if (deps.providerFacts.threading()) {
       if (deps.channelStore.current().channel !== String(channel)) deps.loadCanon(channel);
       deps.inheritAllCover(deps.selection().view, deps.selection().threadId, deps.selection().thread);

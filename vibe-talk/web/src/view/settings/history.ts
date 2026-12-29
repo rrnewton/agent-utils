@@ -32,6 +32,7 @@ export interface ChannelHistoryDependencies {
   lookup(id: string): HTMLElement;
   /** A request to the page's server, its answer checked against the contract (`apiDecoded`). */
   decoded<K extends keyof Contract>(type: K, path: string, options?: { method: string; body?: unknown }): Promise<Contract[K]>;
+  captureCredential?(): () => boolean;
   /** Whether the picker is on All channels (`allChannelsChosen`). */
   allChannelsChosen(): boolean;
   /** The configured channel with this id, or nothing (`knownChannel`). */
@@ -78,6 +79,7 @@ export function mountChannelHistory(deps: ChannelHistoryDependencies): ChannelHi
    * `forget` moves this.
    */
   let generation = 0;
+  const capture = (): (() => boolean) => deps.captureCredential?.() ?? (() => true);
 
   const pickedChannel = (): string => String((deps.lookup("settings-channel") as HTMLSelectElement).value);
   const modeSelect = (): HTMLSelectElement => deps.lookup("channel-history-mode") as HTMLSelectElement;
@@ -156,12 +158,14 @@ export function mountChannelHistory(deps: ChannelHistoryDependencies): ChannelHi
 
   /** Ask the server how `channel`'s history stands. */
   async function load(channel: string): Promise<void> {
+    const stands = capture();
+    if (!stands()) return;
     const read = ++channelHistoryReads;
     try {
       const view = await deps.decoded("ChannelHistoryState", historyPath(channel));
-      if (read === channelHistoryReads) adopt(channel, view);
+      if (read === channelHistoryReads && stands()) adopt(channel, view);
     } catch (error) {
-      if (read !== channelHistoryReads || !channelHistory || channelHistory.channel !== channel) return;
+      if (read !== channelHistoryReads || !stands() || !channelHistory || channelHistory.channel !== channel) return;
       channelHistory = { channel, view: null, failure: historyReadFailure(failureOf(error)) };
       draw();
     }
@@ -204,6 +208,8 @@ export function mountChannelHistory(deps: ChannelHistoryDependencies): ChannelHi
       const mode = modeSelect().value as HistoryModeChoice;
       (deps.lookup("channel-history-save") as HTMLButtonElement).disabled = true;
       deps.lookup("channel-history-state").textContent = "Saving…";
+      const stands = capture();
+      if (!stands()) return;
       const gen = generation;
       let view: ChannelHistoryState;
       try {
@@ -212,12 +218,12 @@ export function mountChannelHistory(deps: ChannelHistoryDependencies): ChannelHi
           body: { mode },
         });
       } catch (error) {
-        if (gen !== generation) return;
+        if ((gen !== generation || !stands())) return;
         deps.lookup("channel-history-state").textContent = `Not saved: ${failureOf(error)}`;
         renderChoice();
         return;
       }
-      if (gen !== generation) return;
+      if ((gen !== generation || !stands())) return;
       channelHistoryReads += 1;
       if (channelHistory && channelHistory.channel === channel) {
         // What was saved is now what the select shows: adopt the answer as the saved choice.
@@ -231,6 +237,8 @@ export function mountChannelHistory(deps: ChannelHistoryDependencies): ChannelHi
       if (!offered(channel)) return;
       (deps.lookup("channel-history-prioritize") as HTMLButtonElement).disabled = true;
       deps.lookup("channel-history-state").textContent = "Asking the server…";
+      const stands = capture();
+      if (!stands()) return;
       const gen = generation;
       let view: ChannelHistoryState | null = null;
       let failure = "";
@@ -246,7 +254,7 @@ export function mountChannelHistory(deps: ChannelHistoryDependencies): ChannelHi
       // Forgotten while the press was on the wire: adopting it would draw
       // the old answer and start its recheck again, which is the timer the
       // forget stopped.
-      if (gen !== generation) return;
+      if ((gen !== generation || !stands())) return;
       if (failure) deps.lookup("channel-history-state").textContent = failure;
       (deps.lookup("channel-history-prioritize") as HTMLButtonElement).disabled = false;
       if (!view) {

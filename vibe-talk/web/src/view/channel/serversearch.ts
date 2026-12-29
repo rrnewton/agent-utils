@@ -74,6 +74,7 @@ export interface ServerSearchDependencies {
   threadOf(message: unknown): string | null;
   sideMode(): string;
   sideUp(): boolean;
+  captureCredential?(): () => boolean;
 }
 
 /** The server search's commands and questions. */
@@ -138,6 +139,7 @@ export function createServerSearchCopy(deps: ServerSearchDependencies): ServerSe
     fetchAnswer: (path: string) => deps.fetchAnswer(path),
     render: () => deps.renderServerSearch(),
     guard: (fn: () => unknown) => deps.guardQuietly(fn)(),
+    captureCredential: deps.captureCredential,
   } as never) as ServerSearchOwnerLike;
 
   const serverCopyOpen = (): boolean => deps.cacheOpen() && deps.tokenScope() !== "read";
@@ -160,6 +162,7 @@ export function createServerSearchCopy(deps: ServerSearchDependencies): ServerSe
       deps.scheduleServerSearch();
     },
     guard: (fn: () => unknown) => deps.guardQuietly(fn)(),
+    captureCredential: deps.captureCredential,
   } as never) as { state(): { channel: string } };
 
   const searchFurtherRunning = (): boolean => gathering.state().channel !== "" &&
@@ -172,6 +175,8 @@ export function createServerSearchCopy(deps: ServerSearchDependencies): ServerSe
     .map((row) => String(row.getAttribute("data-id")));
 
   function foldRepliesPage(payload: unknown, newest: boolean, held: unknown, walk: { channel: string; canon: unknown }): void {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     if (deps.currentCanon() !== walk.canon || String(deps.selectedChannelId()) !== walk.channel) return;
     if (newest) {
       const number = deps.sentNumberOf(payload);
@@ -192,9 +197,10 @@ export function createServerSearchCopy(deps: ServerSearchDependencies): ServerSe
       // the server's answer was placed (`scrollToNewest` redrawing the tools), so a reader up the
       // list, or held at the foot, never saw the matches the walk had found.
       deps.inColumn(deps.mainColumn(), deps.applySearch);
+      if (!stands()) return;
       deps.saveChannelScope();
     }
-    deps.renderSideColumn();
+    if (stands()) deps.renderSideColumn();
   }
 
   function repliesWalkNote(walk: { matched: Set<string> }, reason: string, failure: unknown = null): string {
@@ -261,6 +267,7 @@ export function createServerSearchCopy(deps: ServerSearchDependencies): ServerSe
     render: () => deps.renderRepliesSearch(),
     failed: () => deps.setStatus("Could not search further back — try again."),
     ending: (walk: { matched: Set<string> }, reason: string, failure: unknown) => repliesWalkNote(walk, reason, failure),
+    captureCredential: deps.captureCredential,
   } as never) as { stop(): void; pressed(): unknown };
 
   function stopRepliesWalk(): void {

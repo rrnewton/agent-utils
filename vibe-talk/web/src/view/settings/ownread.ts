@@ -19,6 +19,7 @@ interface OwnReadPayload {
 export interface OwnReadApplyDependencies {
   lookup(id: string): HTMLElement;
   request(path: string, options: { method: string; body?: unknown }): Promise<unknown>;
+  captureCredential?(): () => boolean;
   setStatus(text: string): void;
   selectedChannel(): string | null;
   reloadChannel(options: { keepPosition: true; readAs: "mutation" }): Promise<unknown>;
@@ -58,6 +59,7 @@ export function mountOwnReadApply(deps: OwnReadApplyDependencies): OwnReadApply 
    * credential went can't draw over the clear, whatever it comes back with.
    */
   let generation = 0;
+  const capture = (): (() => boolean) => deps.captureCredential?.() ?? (() => true);
 
   /** Put "Apply to existing messages" back to waiting for a first press. */
   function disarmOwnReadApply(): void {
@@ -80,19 +82,21 @@ export function mountOwnReadApply(deps: OwnReadApplyDependencies): OwnReadApply 
       return;
     }
     disarmOwnReadApply();
+    const stands = capture();
+    if (!stands()) return;
     const gen = generation;
     let payload: OwnReadPayload | null;
     try {
       payload = await deps.request("/api/v1/own-read/apply", { method: "POST" }) as OwnReadPayload | null;
     } catch (error) {
-      if (gen === generation) {
+      if ((gen === generation && stands())) {
         deps.lookup("own-read-state").textContent = "Nothing was marked read: the server did not take it. Try again.";
       }
       throw error;
     }
     // A receipt for a credential that went while this was on the wire is
     // nobody's to undo, however the server answered it.
-    if (gen !== generation) return;
+    if ((gen !== generation || !stands())) return;
     const changes: readonly (OwnReadChange | null)[] = payload && Array.isArray(payload.changes) ? payload.changes : [];
     const held = changes
       .map((change) => ({
@@ -117,13 +121,15 @@ export function mountOwnReadApply(deps: OwnReadApplyDependencies): OwnReadApply 
   async function undoOwnReadApply(): Promise<void> {
     const held = ownReadApplied;
     if (held === null) return;
+    const stands = capture();
+    if (!stands()) return;
     const gen = generation;
     deps.lookup("own-read-undo").hidden = true;
     let count = 0;
     // Each batch leaves the held set as it lands, so an Undo that fails part way keeps the rest for the
     // next press, and says how far it got. The loop asks whose receipt it is at every batch
     // (`#3469` fold), so a forget stops the next one rather than only the drawing.
-    while (gen === generation && ownReadApplied === held && held.length > 0) {
+    while ((gen === generation && stands()) && ownReadApplied === held && held.length > 0) {
       const change = held[0]!;
       // As one restore may carry: the server's `MAX_DISMISS_BATCH`.
       const messages = change.messages.slice(0, 1000);
@@ -134,19 +140,19 @@ export function mountOwnReadApply(deps: OwnReadApplyDependencies): OwnReadApply 
         // to re-show Undo with a "press Undo to try again" line over the
         // clear — offering a restore, under whatever credential came next,
         // of ids the forget had just taken away.
-        if (gen === generation && ownReadApplied === held) {
+        if ((gen === generation && stands()) && ownReadApplied === held) {
           deps.lookup("own-read-undo").hidden = false;
           deps.lookup("own-read-state").textContent =
             `Put ${count} back; the rest could not be put back yet. Press Undo to try again.`;
         }
         throw error;
       }
-      if (gen !== generation || ownReadApplied !== held) return;
+      if ((gen !== generation || !stands()) || ownReadApplied !== held) return;
       count += messages.length;
       change.messages = change.messages.slice(messages.length);
       if (change.messages.length === 0) held.shift();
     }
-    if (gen !== generation || ownReadApplied !== held) return;
+    if ((gen !== generation || !stands()) || ownReadApplied !== held) return;
     ownReadApplied = null;
     const said = `Put ${count} of your message${count === 1 ? "" : "s"} back.`;
     deps.lookup("own-read-state").textContent = said;

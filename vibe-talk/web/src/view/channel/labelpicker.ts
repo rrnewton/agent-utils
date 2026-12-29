@@ -66,6 +66,7 @@ export interface LabelPickerDependencies {
   visibleViewport(): VisibleBand;
   /** Run an async act with its failures caught, saying them on the status line. */
   guard(run: () => Promise<void>): void;
+  captureCredential?(): () => boolean;
 }
 
 /** The picker's commands. */
@@ -240,7 +241,8 @@ export function createLabelPicker(deps: LabelPickerDependencies): LabelPicker {
   }
 
   function pick(row: PickerRow): void {
-    if (busy) return;
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands() || busy) return;
     if (row.kind === "pinned") {
       const mine = generation;
       deps.guard(async () => {
@@ -248,7 +250,7 @@ export function createLabelPicker(deps: LabelPickerDependencies): LabelPicker {
         try {
           await deps.togglePin(messages());
         } finally {
-          if (mine === generation) {
+          if (mine === generation && stands()) {
             busy = false;
             draw();
           }
@@ -270,7 +272,8 @@ export function createLabelPicker(deps: LabelPickerDependencies): LabelPicker {
 
   /** Add `name` to the row's first message, or remove it from every message the menu added it to. */
   function toggle(name: string, present: boolean): void {
-    if (busy) return;
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands() || busy) return;
     note = "";
     // Offline: nothing is sent and nothing is queued, and the reader is told — Pin's way.
     if (!deps.online()) {
@@ -290,15 +293,16 @@ export function createLabelPicker(deps: LabelPickerDependencies): LabelPicker {
     deps.guard(async () => {
       try {
         for (const message of targets) {
-          if (mine !== generation) return;
+          if (mine !== generation || !stands()) return;
           const answer = await deps.write(channel, String(message.id), name, present);
-          if (mine !== generation) return;
+          if (mine !== generation || !stands()) return;
           deps.apply(answer);
+          if (!stands()) return;
           if (!present && answer.text_derived) note = `${answer.name} is in the message text, so it stays while the text has it.`;
         }
         if (present) (el("label-picker-input") as HTMLInputElement).value = "";
       } catch (error) {
-        if (mine !== generation) return;
+        if (mine !== generation || !stands()) return;
         // The server's refusal (a name it will not take, a bound), said where the owner looks.
         const refusal = error as { detail?: string; message?: string };
         note = refusal.detail || refusal.message || "The server did not answer.";
@@ -306,12 +310,12 @@ export function createLabelPicker(deps: LabelPickerDependencies): LabelPicker {
         // Only a run still standing frees the picker and re-reads the labels
         // (`#3469` review): a forgotten one would otherwise hand the next
         // credential a fresh read, and clear a `busy` its own run had set.
-        if (mine === generation) {
+        if (mine === generation && stands()) {
           busy = false;
           draw();
           deps.guard(async () => {
             await deps.refreshLabels();
-            if (mine === generation) draw();
+            if (mine === generation && stands()) draw();
           });
         }
       }
@@ -347,6 +351,8 @@ export function createLabelPicker(deps: LabelPickerDependencies): LabelPicker {
   }
 
   function open(rowMessages: Message[], _row: HTMLElement, anchor: HTMLElement): void {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     ids = rowMessages.map((message) => String(message.id));
     originals = [...rowMessages];
     anchorEl = anchor;
@@ -370,7 +376,7 @@ export function createLabelPicker(deps: LabelPickerDependencies): LabelPicker {
     const mine = generation;
     deps.guard(async () => {
       await deps.refreshLabels();
-      if (mine === generation) draw();
+      if (mine === generation && stands()) draw();
     });
   }
 

@@ -98,6 +98,7 @@ export interface FoldingDependencies {
   storedSummarize(): boolean;
   summarizeHeldOn(): boolean;
   api(path: string): Promise<unknown>;
+  captureCredential?(): () => boolean;
   withThreadQuery(path: string, thread: string | null): string;
   selectedChannelId(): string;
   threadForMessageId(id: string): string | null;
@@ -299,6 +300,7 @@ export function createFolding(deps: FoldingDependencies): Folding {
     render: () => scheduleRenderSummaries(),
     failuresReported: (count: number, why: string) => deps.setStatus(summaryFailureWords(count, why)),
     askAgain: () => requestVisibleSummaries(),
+    captureCredential: deps.captureCredential,
   });
 
   function applySummarizeCollapsed(on: boolean): void {
@@ -313,10 +315,14 @@ export function createFolding(deps: FoldingDependencies): Folding {
   }
 
   function summariesSettingLanded(): void {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     const heldOn = (): boolean => deps.summarizeHeldOn();
     if (!summaryRows.settingLanded(heldOn)) return;
     requestVisibleSummaries();
-    deps.inOtherColumn(requestVisibleSummaries);
+    // One column's asks can forget nested here (`#3469`); the other
+    // column doesn't then ask about rows the clear took away.
+    if (stands()) deps.inOtherColumn(requestVisibleSummaries);
   }
 
   function applySummaryState(entry: FoldEntry): void {
@@ -365,8 +371,9 @@ export function createFolding(deps: FoldingDependencies): Folding {
     }
     summariesDue = true;
     const mine = summariesGeneration;
+    const stands = deps.captureCredential?.() ?? (() => true);
     const again = deps.inThisColumn(() => {
-      if (mine !== summariesGeneration) return;
+      if (mine !== summariesGeneration || !stands()) return;
       summariesDue = false;
       renderSummaries();
     });
@@ -406,13 +413,15 @@ export function createFolding(deps: FoldingDependencies): Folding {
   }
 
   function setSummaryMode(on: boolean): void {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     const { entered, recheck } = summaryRows.setMode(on);
     if (!entered) return;
     el("summarise").setAttribute("aria-pressed", on ? "true" : "false");
     el("summarise-label").textContent = on ? SUMMARY_MODE_ON : SUMMARY_MODE_OFF;
     deps.eachColumn(renderSummaries);
     requestVisibleSummaries(recheck ? 1 : Infinity);
-    if (!recheck) deps.inOtherColumn(requestVisibleSummaries);
+    if (!recheck && stands()) deps.inOtherColumn(requestVisibleSummaries);
   }
 
   function forgetSummaries(): void {

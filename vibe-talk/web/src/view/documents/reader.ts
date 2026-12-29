@@ -38,6 +38,7 @@ import type { DocumentMention } from "./types.ts";
 /** What the reader asks of the page. */
 export interface DocumentsReaderDependencies {
   api(path: string, options?: { method?: string; body?: unknown }): Promise<unknown>;
+  captureCredential?(): () => boolean;
   /** Bring an element into view through the scroll owner (`#1251 scroll-single-owner`). */
   intoView(element: Element, block: string, inline?: string): void;
   /** Move the shared scroller by a measured delta, through the scroll owner (`#1251`). */
@@ -2574,6 +2575,8 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     // content stands. This path scrolls a copy already standing itself,
     // after the view's top landing; a copy landing behind the paint is
     // scrolled by that landing, and neither scrolls twice.
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     const wanted = anchor === null ? null : { key: docKey, anchor, callerWillScroll: true };
     wantedAnchor = wanted;
     try {
@@ -2584,6 +2587,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       // The open already said what happened; stay on this document.
       return;
     }
+    if (!stands()) return;
     if (wantedAnchor === wanted && wanted !== null) {
       wanted.callerWillScroll = false;
       if (currentDoc !== null && currentDoc.key === docKey) consumeWantedAnchor(docKey);
@@ -2709,7 +2713,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
    * queued batch of 20 at the 15 s deadline); a restart clears the flag, so
    * the bound is a backstop, said in place where it ever lands.
    */
-  async function pollFetch(path: string, done: { over: boolean }, firstDelay: boolean): Promise<FetchOutcome> {
+  async function pollFetch(path: string, done: { over: boolean }, firstDelay: boolean, stands: () => boolean): Promise<FetchOutcome> {
     const interval = deps.fetchPollMs ?? 1_000;
     const wait = deps.wait ?? ((ms: number) => new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, ms);
@@ -2720,7 +2724,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     while (true) {
       if (delay) await wait(interval);
       delay = true;
-      if (done.over) return { stored: false, detail: null };
+      if (done.over || !stands()) return { stored: false, detail: null };
       let answer: DocumentAnswer;
       try {
         answer = asAnswer(await deps.api(path));
@@ -2729,11 +2733,11 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
         // A stale answer ends the poll (`#3469` review). Retrying it
         // like any other failure would re-ask every second, possibly
         // under the next credential, for a document nobody holds.
-        if (credentialStale(error) || done.over) throw error;
+        if (credentialStale(error) || done.over || !stands()) throw error;
         if (Date.now() >= until) throw error;
         continue;
       }
-      if (done.over) return { stored: false, detail: null };
+      if (done.over || !stands()) return { stored: false, detail: null };
       if (answer.document?.fetching !== true) {
         const detail = fetchErrorDetail(answer.document?.fetch_error);
         if (detail !== null) return { stored: false, detail };
@@ -2752,7 +2756,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
    * the live document event, or by the flag poll where no event lands. The
    * waiter stands before the POST, so a flight ending at once is not missed.
    */
-  function fetchOnce(key: string, path: string, body: { key: string; refresh?: boolean }): Promise<FetchOutcome> {
+  function fetchOnce(key: string, path: string, body: { key: string; refresh?: boolean }, stands: () => boolean): Promise<FetchOutcome> {
     const standing = fetchInFlight.get(key);
     if (standing !== undefined) return standing.promise;
     const done = { over: false };
@@ -2763,7 +2767,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       try {
         const posted = await deps.api("/api/v1/documents/fetch", { method: "POST", body });
         // Forgotten while the POST stood: no poll starts behind it.
-        if (done.over) return { stored: false, detail: null };
+        if (done.over || !stands()) return { stored: false, detail: null };
         const record = (typeof posted === "object" && posted !== null ? posted : {}) as {
           fetching?: unknown; held?: { version?: unknown } | null;
         };
@@ -2773,7 +2777,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
         }
         // Fetching, or an answer this page cannot read: the event, else the
         // flag (read at once where the answer said nothing readable).
-        return await Promise.race([byEvent, pollFetch(path, done, record.fetching === true)]);
+        return await Promise.race([byEvent, pollFetch(path, done, record.fetching === true, stands)]);
       } finally {
         done.over = true;
         if (fetchWaiters.get(key) === wake) fetchWaiters.delete(key);
@@ -2806,11 +2810,12 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     notice: HTMLElement;
     held: boolean;
     heldVersion: string | null;
+    stands: () => boolean;
     knownUrl: unknown;
     titleText: string;
   }): Promise<void> {
     const { generation, key, path, notice, held } = standing;
-    const current = (): boolean => generation === openGeneration && openKey === key;
+    const current = (): boolean => generation === openGeneration && openKey === key && standing.stands();
     const failInPlace = async (error: unknown): Promise<void> => {
       // The generation already covers a forget that has run; this
       // covers the stale answer itself, whose row read below would
@@ -2848,7 +2853,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     };
     let outcome: FetchOutcome;
     try {
-      outcome = await fetchOnce(key, path, held ? { key, refresh: true } : { key });
+      outcome = await fetchOnce(key, path, held ? { key, refresh: true } : { key }, standing.stands);
     } catch (error) {
       if (current()) await failInPlace(error);
       return;
@@ -2891,6 +2896,8 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
    * the open, as it always has.
    */
   async function open(key: string, highlightTerms?: readonly string[]): Promise<void> {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     wire();
     const generation = ++openGeneration;
     openKey = key;
@@ -2940,7 +2947,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     drawTitle(key, undefined);
     let notice = fetchingNotice();
     deps.byId("doc-body").replaceChildren(notice);
-    const current = (): boolean => generation === openGeneration && openKey === key;
+    const current = (): boolean => generation === openGeneration && openKey === key && stands();
     const path = `/api/v1/documents/${encodeURIComponent(key)}`;
     let answer: DocumentAnswer;
     try {
@@ -2952,7 +2959,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
         // chat): no index identity exists, so the key and fetching state
         // stand while the fetch route registers and fetches it behind them.
         void fetchBehind({
-          generation, key, path, highlightTerms, notice,
+          generation, key, path, highlightTerms, notice, stands,
           held: false, heldVersion: null, knownUrl: undefined, titleText: key,
         }).catch(() => {});
         return;
@@ -2975,7 +2982,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       if (wantedAnchor?.callerWillScroll !== true) consumeWantedAnchor(key);
       const version = answer.document?.version;
       void fetchBehind({
-        generation, key, path, highlightTerms, notice,
+        generation, key, path, highlightTerms, notice, stands,
         held: true,
         heldVersion: typeof version === "string" ? version : null,
         knownUrl: answer.document?.url, titleText,
@@ -2990,7 +2997,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     drawTitle(titleText, answer.document?.url);
     drawKind(answer.document);
     void fetchBehind({
-      generation, key, path, highlightTerms, notice,
+      generation, key, path, highlightTerms, notice, stands,
       held: false, heldVersion: null, knownUrl: answer.document?.url, titleText,
     }).catch(() => {});
   }

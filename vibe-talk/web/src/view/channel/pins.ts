@@ -295,6 +295,8 @@ export function createPinSync(deps: PinSyncDependencies): PinSync {
       deps.drawn();
       // The list's revision has moved; read it again unless this change is all that moved it.
       noteRevision(revision);
+      // Noting it can start the list read and forget nested here (`#3469`).
+      if (!stands()) return;
       const service = deps.service(channel);
       if (!pinning) deps.status("Unpinned.");
       else if (unpinned.length > 0) {
@@ -508,7 +510,8 @@ export function createPinnedMessages(deps: PinnedMessagesDependencies): PinnedMe
   }
 
   function setPinnedOnly(on: boolean, keepPlace: boolean = true): void {
-    if (on === pinsView().only) return;
+    const stands = deps.captureCredential();
+    if (!stands() || on === pinsView().only) return;
     const change = (): void => {
       pinsView().only = on;
       // `#1853`: the Labels drop-down's button restates itself from this
@@ -523,7 +526,8 @@ export function createPinnedMessages(deps: PinnedMessagesDependencies): PinnedMe
     };
     if (keepPlace) deps.keepingFilterPlace(change);
     else change();
-    deps.requestVisibleSummaries();
+    // Ensuring the pins inside the change can forget nested in it.
+    if (stands()) deps.requestVisibleSummaries();
   }
 
   function togglePin(messages: Message[]): Promise<unknown> {
