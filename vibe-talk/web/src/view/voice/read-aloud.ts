@@ -577,21 +577,29 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       : `${witNames.size} Wit.ai voices available.`;
   }
 
-  function useWitVoice(name: string) {
+  function useWitVoice(name: string, prepare = true) {
     deps.el("settings-wit-voice").value = name;
     if (witVoice !== name) {
       witVoice = name;
       forgetPreparedSpeech();
+      if (prepare && readingMode && readAudioSource === "wit" && !catalogue) {
+        void prepareSpeech();
+      }
     }
   }
 
   /** Fill the Wit.ai voice picker from the server's catalogue. */
   function loadWitVoices() {
     witNames.clear();
-    useWitVoice("");
+    useWitVoice("", false);
     const version = ++catalogueVersion;
     catalogue = fetchWitVoices(version).finally(() => {
-      if (version === catalogueVersion) catalogue = null;
+      if (version === catalogueVersion) {
+        catalogue = null;
+        if (readingMode && readAudioSource === "wit" && preparedSpeech.size() === 0) {
+          void prepareSpeech();
+        }
+      }
     });
     return catalogue;
   }

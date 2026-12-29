@@ -297,10 +297,30 @@ def walk(page: "Page", api: FakeApi, url: str, shot: Callable[[str], None], benc
         page.unroute("**/api/v1/read-aloud/voices")
         page.wait_for_function("() => readAloudOwner().preparedSpeech.size() > 0")
         page.evaluate("() => readAloudOwner().stopReading()")
-        page.click("#read-aloud")
         with api.lock:
             check(bool(api.prepares) and all(p.get("voice") == saved for p in api.prepares),
                   "an immediate read used a different voice")
+            api.prepares.clear()
+        # Delayed refresh after a voice is already selected while reading stays armed:
+        # the temporary clear must not send a default-voice preparation before the new catalogue.
+        delayed = []
+        page.route("**/api/v1/read-aloud/voices", lambda route: delayed.append(route))
+        page.evaluate("() => { void readAloudOwner().loadWitVoices(); }")
+        deadline = time.monotonic() + STATE_S
+        while len(delayed) < 1 and time.monotonic() < deadline:
+            page.wait_for_timeout(20)
+        check(len(delayed) == 1, "the delayed refresh catalogue was not requested")
+        page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        with api.lock:
+            check(not api.prepares, "a catalogue refresh prepared with the default voice before settling")
+        delayed[0].fulfill(json={"backend": "wit", "voices": VOICES})
+        page.unroute("**/api/v1/read-aloud/voices")
+        page.wait_for_function("() => readAloudOwner().preparedSpeech.size() > 0")
+        page.evaluate("() => readAloudOwner().stopReading()")
+        page.click("#read-aloud")
+        with api.lock:
+            check(bool(api.prepares) and all(p.get("voice") == saved for p in api.prepares),
+                  "a refreshed read used a different voice")
     # Settings names the Wit.ai voice and lists its catalogue.
     page.click("#open-settings")
     page.wait_for_selector("#screen-settings", state="visible", timeout=int(STATE_S * 1000))
