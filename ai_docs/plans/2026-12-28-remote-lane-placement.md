@@ -569,8 +569,8 @@ heartbeat nobody sends; can't-tell renews nothing. Nothing extends `G`.
 only the node clock. `G` is translated into node time with the offset measured at the latest
 observation. A forward clock step on the node runs phases early (the safe direction); a
 backward step delays them by at most the step, which the skew allowance must cover. The fake
-has three clocks, coordinator, node and the outputs channel's, each steppable and drifting on demand
-(section 8 says why the channel has one).
+has two clocks, coordinator and node, each steppable and drifting on demand. The outputs door runs on
+the node (section 8), so it adds no clock domain.
 
 Time in code comes from an injected clock. No test sleeps or reads wall time.
 
@@ -672,27 +672,29 @@ The reaper runs the teardown (section 5). In order:
      and a wall-clock step that breaks it abandons the window, `not_called`, reason `clock-step`.
      The client timeout is the only judge of how long a copy runs; the channel's README leaves the
      timer to the adapter, and a copy that uses most of the export budget gets no second clock check.
-     A sent `at` is **not the channel's arrival stamp.** The CLI requires `|at - mb_now| <= 300 s`
+     A sent `at` is **not an independent arrival stamp.** The CLI requires `|at - mb_now| <= 300 s`
      once, when it builds the mutation, and the supplied instant then becomes the time of every
      event the export writes; with no `--at` the stamp is the clock of the host running `mb`. We
-     send `at` anyway, as the node's clock, because the empty-rescue proof compares `at` with the
-     node's `captured_at` and deadline, and omitting it would compare the channel host's clock with
-     the node's, which is exactly the cross-clock comparison we avoid. The price is that arrival is
-     never independently timed. Where `mb` runs is not settled by this design, which assumes only
-     what the fake models: a channel clock of its own (a third clock, steppable) that a test can
-     place equal to the node's (a node-local `mb`) or apart from it.
-     **The channel's clock refusal** is `at-outside-clock-bound`, raised by the CLI as an error before
+     send `at` anyway, as the node's clock, so that the instant the empty-rescue proof is compared
+     with is the one we chose and recorded in the attempt (the journal then carries our window's
+     instants, and the fake can step the clock between reading `at` and the CLI's run). Arrival is
+     never independently timed. **The door runs on the node** (the outputs owner's
+     answer: it collects from a slot root it can read, so it belongs beside the slot), so the CLI's clock
+     is the node's own and the 300 s bound is the node against itself. There is no third clock domain: a
+     node-clock step between the reaper reading `at` and the CLI reading its own `now` is the only way
+     to meet the bound, which is why the fake's CLI reads the node clock again at its own run, and a
+     test can step it between the two.
+     **The CLI's clock refusal** is `at-outside-clock-bound`, raised by the CLI as an error before
      the store is touched, so the id is **not spent**, no frame lands in the journal and the attempt is
      absent from the listing, and the clock check comes before the spent-id check. It is not a
      returned `Refused` receipt. Our mapping is: the attempt closes `not_called` with reason
      `clock-bound` (its number stays spent so `n` never goes backwards), the same-reason counter in
      `export.asks` advances, `refusal_ask_after` raises the one ask, and the next window retries.
-     **Nothing in preflight judges the channel's clock:** preflight is pure, runs before any
-     backend call and sees only `Capabilities` and policy, and neither names a channel host, an
-     offset or a bound, so a `ChannelClockSkew` refusal there would have no evidence. The census
-     already records `machine.clock_offset` against the coordinator's clock (section 7) and a
-     step beyond the skew allowance already moves the lease; the channel's own refusal is the
-     evidence that the node and the channel disagree, and the ask is the guard. `T0` in section 7
+     **Nothing in preflight judges a clock for the channel:** preflight is pure, runs before any
+     backend call and sees only `Capabilities` and policy, and with a node-local door there is no
+     second host to judge. A node-clock step beyond the skew allowance already moves the lease
+     (section 7); the CLI's own refusal is the evidence of a step between two reads, and the ask is
+     the guard. `T0` in section 7
      stays the teardown start; an attempt's start is `window_start`, and the first attempt's
      `window_start` falls just after `T0`.
    - **Evidence is ours, and it is source material.** The request carries no manifest, and nothing in it binds the channel's collection to the frozen
@@ -843,6 +845,17 @@ The reaper runs the teardown (section 5). In order:
      reason); for an empty listing, the declaration's outputs by name with reason `never-framed`,
      and the rescue.
 
+   **The journal is the node's, and its durable home is open.** With the door on the node, the
+   store and journal the listing reads today live in a checkout that will not outlive the node, and
+   nobody has designed their home. This design does not assume a durable remote store. It models the
+   journal as a node file in the contract directory (exempt from delete, section 8 step 3) that the
+   reaper copies out with the outputs at each W2, before any delete, and that the coordinator
+   reads the listing from once the node is gone. The reading therefore says **as of** the last
+   harvest (`journal_as_of` in the row): exact for every operation the copy frames, blind to attempts
+   after it, and a node lost before its first harvest leaves the coordinator with no journal and
+   `channel_holds: unread`. The durable home for the journal is a decision between #3484 and
+   #3486 (section 14), and a stronger one would remove the as-of caveat.
+
    **A listing is a snapshot, not a final state.** An abandoned call may still finish on the
    channel's side, so a reading taken before every call the coordinator can name has certainly ended
    is provisional. `settle_at` is the later of the last attempt deadline the coordinator can name
@@ -958,7 +971,7 @@ unknown key may live is an opaque `extensions` object.
                  rescue: present | empty | missing,
                  left_behind: [{ path, bytes }], remaining: [{ name, reason }] },   // node
   export_reconciliation: { channel_holds: all | some | nothing | unread,    // coordinator, after gone
-                           settled, read_at, settle_at, best_operation,
+                           settled, read_at, settle_at, journal_as_of, best_operation,
                            objects: [{ name, sha256, destination, expiry, operation_id }],
                            missing: [{ name, sha256, reason }], at },       // provisional while settled is false
   teardown:    { disk: not-started | pending-delete | deleted-unverified | deleted-verified, proof },
@@ -1188,7 +1201,7 @@ succeed, so faults are not in the meta-test.
 | Boundary | `lane_cannot_write_the_contract_under_other_uid`, `accident_boundary_flags_tamper_against_the_anchor`, `a_full_lane_pool_cannot_block_the_reapers_writes` (the fake bounds the lane pool and shows the node's own writes still land; preallocation itself is not modelled) |
 | Quiesce | `quiesce_freezes_the_lane_cgroup_and_accepts_frozen_holders`, `escaped_writer_blocks_export_and_is_named`, `halt_never_precedes_export`, `unreachable_node_stop_does_not_halt` |
 | Lease | `lease_arithmetic_properties` (`effective <= min(O,G) - M`; phases fit inside `H`), `timeline_matches_the_worked_example` (the only test that may hard-code policy numbers) |
-| Outputs | `export_three_answers`, `retry_is_a_fresh_attempt_that_carries_its_own_rescue`, `every_retry_uses_a_fresh_operation_id`, `the_attempt_is_written_before_the_requiesce_and_the_call` (W1; a failed row write sends nothing), `a_leftover_in_flight_becomes_in_doubt_at_the_next_ticks_first_act` (W0), `a_crash_at_each_point_between_w1_and_w2_opens_the_next_n`, `exported_is_durable_before_delete_starts_and_a_crash_after_it_resumes_delete_without_exporting` (and no retry ever meets a missing slot), `a_reused_id_is_spent_whatever_the_first_attempt_answered` (the fake spends ids as the owner's channel does, including an attempt that never returned), `a_spent_receipt_and_a_spent_error_are_recorded_apart_and_neither_changes_the_export_state`, `a_spent_continuation_writes_w1b_with_the_windows_instants_and_a_new_at_and_never_past_the_deadline`, `a_counter_k_behind_catches_up_in_ceil_k_over_calls_windows_and_asks_after_spent_ask_after`, `each_window_quiesces_again_and_captures_after_its_own_window_start_and_a_continuation_does_not`, `a_proof_quiesced_before_the_windows_start_is_refused_by_the_fake` (and one captured before its quiesce, and one past the deadline), `a_staged_bundle_is_presented_again_only_when_the_whole_evidence_digest_matches` (a changed untracked file beside the same commit rebuilds it), `a_failed_requiesce_calls_nothing_and_closes_the_attempt_not_called`, `a_window_with_too_little_left_calls_nothing_and_closes_not_called`, `a_call_past_the_deadline_is_abandoned_by_the_client_timeout_and_releases_the_lock`, `the_operation_id_fits_the_owners_bound_and_the_prefix_matches_only_its_incarnation` (92 bytes at the longest incarnation id, colon-terminated, a longer incarnation stays out), `receipts_only_grow_and_a_refusal_after_a_partial_keeps_them`, `exported_needs_receipts_for_the_whole_manifest_or_it_is_a_partial` (a deduplicated object attributed to an earlier operation counts), `the_same_refusal_window_after_window_asks_once_and_keeps_retrying`, `attempt_detail_is_bounded_to_the_policy_number_and_older_ids_derive_from_n`, `stranded_retries_follow_the_policy_cadence_measured_from_the_persisted_window_start_and_a_fire_between_them_writes_nothing`, `a_call_that_crosses_h_is_recorded_exported_or_stranded_as_its_answer_says`, `reconciliation_lists_by_prefix_and_is_exact`, `an_empty_listing_is_nothing_with_the_declared_outputs_missing_as_never_framed`, `identical_bytes_under_two_names_both_appear_in_objects`, `best_operation_is_the_frame_covering_the_most_names_with_ties_to_the_later`, `a_reading_before_settle_at_is_provisional_and_read_again`, `listing_entries_map_from_the_owners_json`, `receipts_carry_names_and_a_receipt_mismatch_makes_a_partial`, `evidence_is_source_material_and_ignores_stash_time_and_artifact_hashes`, `a_hung_requiesce_or_capture_is_abandoned_at_its_limit_and_the_child_is_killed`, `a_continuation_rechecks_min_export_window`, `the_wall_clock_stepping_back_cannot_stretch_the_lock_hold`, `a_failed_write_ends_the_tick_before_step_6_and_exported_is_never_persisted_by_it`, `a_continuation_dies_with_its_tick`, `w0_runs_in_step_1_before_the_inbox`, `the_phase_becomes_exporting_at_w1b`, `a_fire_between_stranded_windows_still_writes_the_row_and_sets_stranded_at_h`, `answer_kinds_set_export_state_as_the_table_says`, `ask_counters_live_in_the_row_and_survive_the_attempt_detail`, `policy_validation_refuses_a_min_export_window_not_below_the_budgets_and_counts_under_one`, `declared_outputs_are_validated_and_an_absent_output_is_recorded_absent`, `at_exactly_300_seconds_from_the_channels_clock_is_accepted_and_beyond_it_closes_the_attempt_not_called_with_the_id_unspent_and_absent_from_the_listing`, `the_clock_check_precedes_the_spent_id_check`, `clock_bound_counts_toward_refusal_ask_after_and_persists_across_restarts`, `the_empty_rescue_proof_is_judged_against_at_and_the_deadline_and_a_bundle_is_not`, `a_clock_step_inside_the_window_that_breaks_captured_at_le_at_le_deadline_abandons_it_before_the_call`, `the_call_sends_at_as_a_node_stamp_bounded_to_300_seconds_of_the_channels_clock_and_arrival_is_not_independently_timed`, `a_spent_retry_resends_the_same_request_under_a_new_id_with_a_new_at`, `evidence_stays_in_the_row_and_is_never_sent`,  `all_covers_one_frames_manifest_by_hash_across_operations_but_never_across_frames`, `reconciliation_persists_objects_best_operation_and_missing`, `a_listing_error_leaves_the_row_unsettled_and_never_settles_nothing`, `a_channel_pin_without_the_listing_is_refused_at_preflight`, `rescue_object_is_required_or_proven_empty`, `rescue_touches_no_branch`, `clean_lane_exports_an_empty_rescue_record`, `undeclared_bytes_stay_behind`, `partial_export_retries_until_the_horizon_then_strands`, `stranded_outputs_are_not_deleted` |
+| Outputs | `export_three_answers`, `retry_is_a_fresh_attempt_that_carries_its_own_rescue`, `every_retry_uses_a_fresh_operation_id`, `the_attempt_is_written_before_the_requiesce_and_the_call` (W1; a failed row write sends nothing), `a_leftover_in_flight_becomes_in_doubt_at_the_next_ticks_first_act` (W0), `a_crash_at_each_point_between_w1_and_w2_opens_the_next_n`, `exported_is_durable_before_delete_starts_and_a_crash_after_it_resumes_delete_without_exporting` (and no retry ever meets a missing slot), `a_reused_id_is_spent_whatever_the_first_attempt_answered` (the fake spends ids as the owner's channel does, including an attempt that never returned), `a_spent_receipt_and_a_spent_error_are_recorded_apart_and_neither_changes_the_export_state`, `a_spent_continuation_writes_w1b_with_the_windows_instants_and_a_new_at_and_never_past_the_deadline`, `a_counter_k_behind_catches_up_in_ceil_k_over_calls_windows_and_asks_after_spent_ask_after`, `each_window_quiesces_again_and_captures_after_its_own_window_start_and_a_continuation_does_not`, `a_proof_quiesced_before_the_windows_start_is_refused_by_the_fake` (and one captured before its quiesce, and one past the deadline), `a_staged_bundle_is_presented_again_only_when_the_whole_evidence_digest_matches` (a changed untracked file beside the same commit rebuilds it), `a_failed_requiesce_calls_nothing_and_closes_the_attempt_not_called`, `a_window_with_too_little_left_calls_nothing_and_closes_not_called`, `a_call_past_the_deadline_is_abandoned_by_the_client_timeout_and_releases_the_lock`, `the_operation_id_fits_the_owners_bound_and_the_prefix_matches_only_its_incarnation` (92 bytes at the longest incarnation id, colon-terminated, a longer incarnation stays out), `receipts_only_grow_and_a_refusal_after_a_partial_keeps_them`, `exported_needs_receipts_for_the_whole_manifest_or_it_is_a_partial` (a deduplicated object attributed to an earlier operation counts), `the_same_refusal_window_after_window_asks_once_and_keeps_retrying`, `attempt_detail_is_bounded_to_the_policy_number_and_older_ids_derive_from_n`, `stranded_retries_follow_the_policy_cadence_measured_from_the_persisted_window_start_and_a_fire_between_them_writes_nothing`, `a_call_that_crosses_h_is_recorded_exported_or_stranded_as_its_answer_says`, `reconciliation_lists_by_prefix_and_is_exact`, `the_journal_is_copied_out_at_each_w2_before_delete_and_the_listing_reads_the_copy_as_of_the_last_harvest`, `a_node_lost_before_its_first_harvest_leaves_the_reading_unread`, `a_node_lost_after_a_harvest_leaves_later_attempts_unseen_and_the_row_says_as_of`, `an_empty_listing_is_nothing_with_the_declared_outputs_missing_as_never_framed`, `identical_bytes_under_two_names_both_appear_in_objects`, `best_operation_is_the_frame_covering_the_most_names_with_ties_to_the_later`, `a_reading_before_settle_at_is_provisional_and_read_again`, `listing_entries_map_from_the_owners_json`, `receipts_carry_names_and_a_receipt_mismatch_makes_a_partial`, `evidence_is_source_material_and_ignores_stash_time_and_artifact_hashes`, `a_hung_requiesce_or_capture_is_abandoned_at_its_limit_and_the_child_is_killed`, `a_continuation_rechecks_min_export_window`, `the_wall_clock_stepping_back_cannot_stretch_the_lock_hold`, `a_failed_write_ends_the_tick_before_step_6_and_exported_is_never_persisted_by_it`, `a_continuation_dies_with_its_tick`, `w0_runs_in_step_1_before_the_inbox`, `the_phase_becomes_exporting_at_w1b`, `a_fire_between_stranded_windows_still_writes_the_row_and_sets_stranded_at_h`, `answer_kinds_set_export_state_as_the_table_says`, `ask_counters_live_in_the_row_and_survive_the_attempt_detail`, `policy_validation_refuses_a_min_export_window_not_below_the_budgets_and_counts_under_one`, `declared_outputs_are_validated_and_an_absent_output_is_recorded_absent`, `at_exactly_300_seconds_from_the_channels_clock_is_accepted_and_beyond_it_closes_the_attempt_not_called_with_the_id_unspent_and_absent_from_the_listing`, `the_clock_check_precedes_the_spent_id_check`, `clock_bound_counts_toward_refusal_ask_after_and_persists_across_restarts`, `the_empty_rescue_proof_is_judged_against_at_and_the_deadline_and_a_bundle_is_not`, `a_clock_step_inside_the_window_that_breaks_captured_at_le_at_le_deadline_abandons_it_before_the_call`, `the_call_sends_at_as_a_node_stamp_bounded_to_300_seconds_of_the_channels_clock_and_arrival_is_not_independently_timed`, `a_spent_retry_resends_the_same_request_under_a_new_id_with_a_new_at`, `evidence_stays_in_the_row_and_is_never_sent`,  `all_covers_one_frames_manifest_by_hash_across_operations_but_never_across_frames`, `reconciliation_persists_objects_best_operation_and_missing`, `a_listing_error_leaves_the_row_unsettled_and_never_settles_nothing`, `a_channel_pin_without_the_listing_is_refused_at_preflight`, `rescue_object_is_required_or_proven_empty`, `rescue_touches_no_branch`, `clean_lane_exports_an_empty_rescue_record`, `undeclared_bytes_stay_behind`, `partial_export_retries_until_the_horizon_then_strands`, `stranded_outputs_are_not_deleted` |
 | Teardown and stop | `stop_outcomes_are_typed_and_never_claim_release`, `delete_unverified_names_the_holder` |
 | Gone and doubt | `confirm_gone_needs_positive_evidence_at_any_time`, `observation_error_is_unknown`, `platform_held_node_unreachable_has_two_answers`, `doubt_becomes_one_ask`, `gone_is_a_tombstone`, `gone_is_a_tombstone_and_a_loss_report_is_never_pruned` |
 | Census | `reflinked_fake_charges_the_larger_figure`, `released_allocation_counts_zero_and_contract_counts_until_the_row_is_gone`, `contract_counts_until_the_row_is_gone`, `a_gap_never_reads_as_zero`, `intent_row_counts_face_before_any_pool_exists`, `stale_reading_is_a_gap`, `axes_coexist`, `two_occupancies_are_separate`, `unattributed_tree_gets_its_own_row_keyed_without_boot`, `stale_node_revision_is_refused`, `census_row_loads_fail_closed`, `incarnation_isolation`, `reaper_refuses_foreign_incarnation` |
@@ -1236,9 +1249,9 @@ awaiting its owner**, except the export attempt rule and the listing, which #348
   an empty rescue only; one request may be resent under a new id inside its window; the channel
   computes no digest over a capture, only a hash of each object it lands; and the listing
   `export-operations ASSIGNMENT --op-prefix export:<incarnation>:` returns every framed
-  operation. Keys: `assignment_id` and an opaque `owner`. Still open with the owner and
-  wrkbox: where the channel's `mb` runs (node-local, the coordinator's host or a third host), and
-  the ledger shape.
+  operation. Keys: `assignment_id` and an opaque `owner`. The door runs node-local, beside the
+  slot. Still open with the owner: the durable home of the store and journal (today a checkout,
+  which will not outlive a node), and the ledger shape.
 - **Census (#3487 antlir-output-routing and the census it builds on).** The row in section 9, reshaped by
   that owner's review. It keeps antlir's provable, inferred and unattributed meanings and its allocated,
   referenced and exclusive numbers.
@@ -1264,8 +1277,8 @@ lane lease, 60 s poll, 15 min sweep, 60 minute minimum and 6 h doubt window are 
 measurement; the owner record's exact keys, the outputs call and the census row wait on their owners; and
 it does not cover containment beyond the lane cgroup, materialized checkouts (vendored trees, mirrors),
 multi-repository lanes or a cap enforced across registries. Under an accident-only contract boundary, I8
-holds for cooperative lanes only. Three limits follow from the channel and from one id per export attempt. A node whose clock is more than the CLI's 300 s from the channel's exports nothing until it is fixed, and only an ask says so. The coordinator's reconciliation reads
-whatever the channel's listing returns, so it is as exact as that journal snapshot and no better, and a listing
+holds for cooperative lanes only. Three limits follow from the channel and from one id per export attempt. The door is node-local and its journal has no durable home yet, so after a node is lost the coordinator reads the last harvested copy and the reading says "as of" it; attempts since are unseen. The 300 s clock bound is the node against itself, so only a clock step between two reads can meet it. The coordinator's reconciliation reads
+whatever the harvested listing returns, so it is as exact as that journal copy and no better, and a listing
 that errors leaves the row unsettled rather than settled on a guess. And `n` is bounded by the 60 s poll, the
 cadence rules and the horizon only while the lease ends: a node that lives on after `G` with nothing ending it keeps
 opening a window every `stranded_retry`, so `n` grows by about 24 a day. The row stays bounded by keeping D
