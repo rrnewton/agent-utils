@@ -1,6 +1,6 @@
 [package]
 name = "farmd"
-version = "0.68.1"
+version = "0.68.2"
 description = "Trusted-machine pull-worker job farm prototype: fenced leases, worker-configured profiles, git bundles"
 publish = false
 edition.workspace = true
@@ -11,6 +11,7 @@ authors.workspace = true
 
 [dependencies]
 base64 = "0.22"
+ring = "0.17"
 ed25519-dalek = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"

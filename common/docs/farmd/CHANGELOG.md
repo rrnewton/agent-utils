@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.68.2] - 2026-12-29
+
+### Fixed
+
+- HTTPS farm workers have separate challenge budgets. The shared address budget still protects unauthenticated traffic. Workers spread retries across the confirmed lease.
+- Workers retry transient artifact upload failures and retain unconfirmed files for recovery. A successful payload missing a declared output is reported as `artifact_missing`.
+
 ## [0.68.1] - 2026-12-29
 
 ### Fixed

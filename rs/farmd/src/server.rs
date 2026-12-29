@@ -8,7 +8,7 @@
 use crate::scheduler::QueueControl;
 use crate::*;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -669,7 +669,7 @@ fn claim_locality_weight(
     worker_zone: Option<&str>,
     cached_oci_digests: &[String],
 ) -> u64 {
-    use crate::cas_resolver::{estimate_transfer_weight, ResolutionTier};
+    use crate::cas_resolver::{ResolutionTier, estimate_transfer_weight};
     let cas_weight = j.resolved_artifact_inputs.iter().fold(0u64, |acc, art| {
         let tier = if art.peer_worker_id.as_deref() == Some(worker_id) {
             ResolutionTier::LocalCas
@@ -2151,7 +2151,14 @@ fn explain(
         }
         return format!(
             "no eligible worker: profile {} class {} needs {} cpus ({} millicores) network {} {} memory_bytes {} disk_bytes labels {:?}",
-            j.spec.profile, j.spec.class, j.spec.resources.cpus, j.spec.resources.millicores(), j.spec.network, j.spec.resources.memory_bytes, j.spec.resources.disk_bytes, j.spec.requirements
+            j.spec.profile,
+            j.spec.class,
+            j.spec.resources.cpus,
+            j.spec.resources.millicores(),
+            j.spec.network,
+            j.spec.resources.memory_bytes,
+            j.spec.resources.disk_bytes,
+            j.spec.requirements
         );
     }
     if fitting.iter().all(|w| !image_allowed(&cfg.state, &w.id, j)) {
@@ -2501,7 +2508,10 @@ pub(crate) fn validate_submit_blob(
                 spec.input.tree.as_deref().unwrap_or(""),
             );
             if blob_len == 0 || !full_oid(c) || !full_oid(t) {
-                return Err(format!("bad-input: git-bundle needs bundle bytes and full commit/tree ids, got commit {c:?} tree {t:?} {} bytes", blob_len));
+                return Err(format!(
+                    "bad-input: git-bundle needs bundle bytes and full commit/tree ids, got commit {c:?} tree {t:?} {} bytes",
+                    blob_len
+                ));
             }
             spec.input.blob_sha256 = Some(blob_sha256.to_string());
         }
@@ -2800,10 +2810,16 @@ fn handle_htcondor_gateway(
                 &["client", "submitter", "worker", "admin"],
             )?;
             let mut policy = crate::scheduler::QueueHealthPolicy::default();
-            if let Some(w) = req.body["warn_hours"].as_f64().filter(|v| v.is_finite() && *v >= 0.0) {
+            if let Some(w) = req.body["warn_hours"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+            {
                 policy.warn_hours = w;
             }
-            if let Some(a) = req.body["alert_hours"].as_f64().filter(|v| v.is_finite() && *v >= 0.0) {
+            if let Some(a) = req.body["alert_hours"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+            {
                 policy.alert_hours = a;
             }
             if let Some(s) = req.body["default_job_secs"].as_u64().filter(|v| *v > 0) {
@@ -2824,8 +2840,8 @@ fn handle_htcondor_gateway(
         }
         "submit-graph" => {
             role(&who, "submit-graph", &["submitter", "admin"])?;
-            let manifest: crate::dag::GraphManifest = serde_json::from_value(req.body)
-                .map_err(|e| format!("bad-graph-manifest: {e}"))?;
+            let manifest: crate::dag::GraphManifest =
+                serde_json::from_value(req.body).map_err(|e| format!("bad-graph-manifest: {e}"))?;
             Ok((sched.submit_graph(&manifest)?, no_blob()))
         }
         "worker-jobs" | "queue" => {
@@ -2837,9 +2853,10 @@ fn handle_htcondor_gateway(
                 for item in items {
                     let j: Job = serde_json::from_value(item["job"].clone())
                         .map_err(|e| format!("bad-queue-reply: {e}"))?;
-                    let here = j.attempts.last().is_some_and(|a| {
-                        target.as_ref().is_none_or(|w| *w == a.worker)
-                    });
+                    let here = j
+                        .attempts
+                        .last()
+                        .is_some_and(|a| target.as_ref().is_none_or(|w| *w == a.worker));
                     if j.state == "running" && here {
                         rows.push(worker_job_row(&j, now_ms()));
                     }
@@ -3147,7 +3164,14 @@ fn handle(
                     .collect();
                 return Err(format!(
                     "no-worker-can-fit: profile {} class {} needs {} cpus ({} millicores) network {} {} memory_bytes {} disk_bytes labels {:?}; registered {caps:?}",
-                    spec.profile, spec.class, r.cpus, r.millicores(), spec.network, r.memory_bytes, r.disk_bytes, spec.requirements
+                    spec.profile,
+                    spec.class,
+                    r.cpus,
+                    r.millicores(),
+                    spec.network,
+                    r.memory_bytes,
+                    r.disk_bytes,
+                    spec.requirements
                 ));
             }
             let sequence = all
@@ -3831,10 +3855,32 @@ fn handle_rest(
             } else {
                 b.timings.clone()
             };
+            // An upload reply can be lost after the server safely stored
+            // the file. The stored receipts, not the worker's count, decide
+            // whether a successful payload delivered every declared output.
+            let missing = if b.outcome == "succeeded" {
+                j.spec
+                    .outputs
+                    .iter()
+                    .filter(|path| !j.artifacts.iter().any(|a| &a.path == *path))
+                    .cloned()
+                    .collect()
+            } else {
+                b.missing_outputs.clone()
+            };
             let (b_outcome, b_reason) = if j.cancel_requested && b.outcome != "aborted" {
                 (
                     "aborted".to_string(),
                     format!("cancelled; worker reported {}: {}", b.outcome, b.reason),
+                )
+            } else if b.outcome == "succeeded" && !missing.is_empty() {
+                (
+                    "artifact_missing".to_string(),
+                    format!(
+                        "artifact-missing: {} declared output(s) not received; {}",
+                        missing.len(),
+                        b.reason
+                    ),
                 )
             } else {
                 (b.outcome.clone(), b.reason.clone())
@@ -3842,6 +3888,7 @@ fn handle_rest(
             let b = ReportBody {
                 outcome: b_outcome,
                 reason: truncate_str(&b_reason, 4000),
+                missing_outputs: missing,
                 ..b
             };
             let a = j.attempts.last_mut().unwrap();
@@ -3898,6 +3945,14 @@ fn handle_rest(
             };
             finish_job_update(state, j, true, usage)?;
             let reported = j.clone();
+            if reported.state == "artifact_missing" {
+                eprintln!(
+                    "farmd serve: artifact-missing job={} worker={} count={}",
+                    reported.id,
+                    who.id,
+                    reported.missing_outputs.len(),
+                );
+            }
             if reported.terminal() {
                 reconcile_reference_graphs(state, all, workers, now)?;
             }
@@ -4672,7 +4727,7 @@ fn claim_unix_path(path: &Path) -> Result<std::fs::File, String> {
                 return Err(format!(
                     "unix-socket-in-use: a live server answers {}",
                     path.display()
-                ))
+                ));
             }
             Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => {
                 std::fs::remove_file(path)
@@ -4683,7 +4738,7 @@ fn claim_unix_path(path: &Path) -> Result<std::fs::File, String> {
                 return Err(format!(
                     "unix-socket-in-use: {} not proven stale ({e})",
                     path.display()
-                ))
+                ));
             }
         }
     }
@@ -4752,7 +4807,7 @@ fn claim_http_unix_path(path: &Path) -> Result<std::fs::File, String> {
                 return Err(format!(
                     "http-unix-socket-in-use: a live server answers {}",
                     path.display()
-                ))
+                ));
             }
             Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => {
                 std::fs::remove_file(path)
@@ -4763,7 +4818,7 @@ fn claim_http_unix_path(path: &Path) -> Result<std::fs::File, String> {
                 return Err(format!(
                     "http-unix-socket-in-use: {} not proven stale ({e})",
                     path.display()
-                ))
+                ));
             }
         }
     }
@@ -4781,7 +4836,7 @@ pub fn serve(mut cfg: ServerConfig, listen: &str) -> Result<(), String> {
             return Err(format!(
                 "bad-listen: unix:{} must be absolute",
                 path.display()
-            ))
+            ));
         }
         None => {
             let a: SocketAddr = listen
@@ -4968,6 +5023,14 @@ impl<T> RateWindow<T> {
         }
     }
     fn reserve(&self, ip: &str, tag: T) -> Option<Instant> {
+        self.reserve_if(ip, tag, |_| true)
+    }
+    fn reserve_if(
+        &self,
+        ip: &str,
+        tag: T,
+        accept: impl FnOnce(&VecDeque<Hit<T>>) -> bool,
+    ) -> Option<Instant> {
         let mut g = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
@@ -4986,7 +5049,7 @@ impl<T> RateWindow<T> {
         while hits.front().is_some_and(|hit| hit.at < cutoff) {
             hits.pop_front();
         }
-        if hits.len() >= self.max_per_min {
+        if hits.len() >= self.max_per_min || !accept(hits) {
             return None;
         }
         hits.push_back(Hit { at: now, tag });
@@ -4994,9 +5057,9 @@ impl<T> RateWindow<T> {
     }
 }
 
-impl RateWindow {
+impl<T: Default> RateWindow<T> {
     fn allow(&self, key: &str) -> bool {
-        self.reserve(key, ()).is_some()
+        self.reserve(key, T::default()).is_some()
     }
 }
 
@@ -5007,7 +5070,8 @@ const WORKER_CHALLENGES_PER_MINUTE: usize = 256 * (12 + 12) + 12 + 20 + 8 * 12;
 
 struct HttpLimits {
     challenge: RateWindow<Option<[u8; 32]>>,
-    workers: RateWindow,
+    workers: RateWindow<Option<[u8; 32]>>,
+    worker_credentials: Mutex<WorkerChallengeCredentials>,
     submitters: RateWindow,
     redeem: RateWindow,
     auth_fail: RateWindow,
@@ -5022,6 +5086,7 @@ fn new_http_limits() -> Arc<HttpLimits> {
     Arc::new(HttpLimits {
         challenge: RateWindow::new(60),
         workers: RateWindow::new(WORKER_CHALLENGES_PER_MINUTE),
+        worker_credentials: Mutex::new(WorkerChallengeCredentials::default()),
         submitters: RateWindow::new(SUBMITTER_CHALLENGES_PER_MINUTE),
         large: Sem::default(),
         redeem: RateWindow::new(15),
@@ -5029,7 +5094,49 @@ fn new_http_limits() -> Arc<HttpLimits> {
     })
 }
 
+#[derive(Default)]
+struct WorkerChallengeCredentials {
+    refreshed: Option<(std::time::SystemTime, Instant)>,
+    approved: HashMap<String, TokenRecord>,
+}
+
 impl HttpLimits {
+    fn worker_challenge(
+        &self,
+        state: &Path,
+        proof: &crate::https_wire::WorkerChallengeProof,
+        server_key: &str,
+    ) -> Option<String> {
+        let modified = std::fs::metadata(state.join("tokens"))
+            .ok()?
+            .modified()
+            .ok()?;
+        let mut cache = self
+            .worker_credentials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.refreshed.is_none_or(|(prior, when)| {
+            prior != modified || when.elapsed() >= Duration::from_secs(5)
+        }) {
+            cache.approved = token_records(state)
+                .ok()?
+                .into_iter()
+                .filter(|who| who.role == "worker")
+                .map(|who| {
+                    (
+                        crate::https_wire::WorkerChallengeProof::credential_id(&who.sha256),
+                        who,
+                    )
+                })
+                .collect();
+            cache.refreshed = Some((modified, Instant::now()));
+        }
+        let who = cache.approved.get(&proof.credential_id)?;
+        proof
+            .verifies(&who.sha256, server_key)
+            .then(|| who.id.clone())
+    }
+
     // Reserve before reading the body. Only valid challenges can be
     // matched later. An old client never sends the optional echo.
     fn issued(&self, ip: &str, at: Instant, nonce: [u8; 32]) {
@@ -5049,20 +5156,27 @@ impl HttpLimits {
     // A nonce grants no access. Only after bearer authentication may
     // we move ONE matching request from the shared address budget to
     // the identity's own budget. Guesses, replays and other IPs earn nothing.
-    fn account(&self, own: &RateWindow, ip: &str, id: &str, nonce: [u8; 32]) {
+    fn account<T: Default>(
+        &self,
+        own: &RateWindow<T>,
+        ip: &str,
+        id: &str,
+        nonce: [u8; 32],
+    ) -> bool {
         let mut buckets = self
             .challenge
             .buckets
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(hits) = buckets.get_mut(ip) else {
-            return;
-        };
-        if let Some(index) = hits.iter().position(|hit| hit.tag == Some(nonce)) {
-            if own.allow(id) {
-                hits.remove(index);
+        if let Some(hits) = buckets.get_mut(ip) {
+            if let Some(index) = hits.iter().position(|hit| hit.tag == Some(nonce)) {
+                if own.allow(id) {
+                    hits.remove(index);
+                    return true;
+                }
             }
         }
+        false
     }
 }
 
@@ -5195,6 +5309,33 @@ fn write_http_json<S: Write>(stream: &mut S, status: u16, body: &Value) {
     let _ = stream.flush();
 }
 
+// Short-lived operator tracing. Never include the token, proof, request body,
+// or raw proxy headers in the journal.
+fn trace_http_challenge(
+    route: &str,
+    peer: &str,
+    client: &str,
+    identity: Option<&str>,
+    nonce: Option<[u8; 32]>,
+    decision: &str,
+) {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*TRACE.get_or_init(|| std::env::var("FARMD_TRACE_HTTP_AUTH").as_deref() == Ok("1")) {
+        return;
+    }
+    let address = client.parse::<std::net::IpAddr>().ok();
+    let fingerprint = nonce.map(|nonce| crate::sha256_hex(&nonce)[..16].to_string());
+    eprintln!(
+        "farmd http-auth: route={route} peer={peer} client={} identity={} nonce_tag={} decision={decision}",
+        address
+            .map(|ip| ip.to_string())
+            .as_deref()
+            .unwrap_or("unavailable"),
+        identity.unwrap_or("unknown"),
+        fingerprint.as_deref().unwrap_or("none"),
+    );
+}
+
 fn handle_http_conn<S: Read + Write>(
     ctx: &HttpContext,
     peer_ip: &str,
@@ -5255,6 +5396,7 @@ fn handle_http_conn<S: Read + Write>(
     let mut seen_content_len = false;
     let mut seen_auth = false;
     let mut challenge_echo = None;
+    let mut worker_proof = None;
     let mut bearer_token = String::new();
     let mut forwarded_ip: Option<String> = None;
     let mut cf_ip: Option<String> = None;
@@ -5305,6 +5447,8 @@ fn handle_http_conn<S: Read + Write>(
                 }
             } else if kl.eq_ignore_ascii_case("x-farm-challenge") {
                 challenge_echo = unhex::<32>(vl);
+            } else if kl.eq_ignore_ascii_case("x-farm-worker-challenge") && vl.len() <= 224 {
+                worker_proof = crate::https_wire::WorkerChallengeProof::parse(vl, now_ms());
             } else if kl.eq_ignore_ascii_case("cf-connecting-ip")
                 && !vl.is_empty()
                 && vl.len() <= 64
@@ -5331,11 +5475,41 @@ fn handle_http_conn<S: Read + Write>(
     // limits, and enforce per-route body size caps BEFORE reading or parsing
     // any request body bytes.
     let mut reservation = None;
+    let mut worker_challenge_nonce = None;
+    let mut challenge_worker = None;
     let mut large_worker_upload = false;
     let (preauth_who, max_body_len) = match (method, route) {
         ("POST", "/challenge") => {
-            reservation = limits.challenge.reserve(&client_ip, None);
-            if reservation.is_none() {
+            let approved = worker_proof.as_ref().and_then(|proof| {
+                let server_key = hex(key.verifying_key().as_bytes());
+                limits
+                    .worker_challenge(&cfg.state, proof, &server_key)
+                    .map(|id| (id, proof.nonce))
+            });
+            let permitted = if let Some((id, nonce)) = approved {
+                let tag = Some(nonce);
+                let permit = limits
+                    .workers
+                    .reserve_if(&id, tag, |hits| hits.iter().all(|hit| hit.tag != tag));
+                worker_challenge_nonce = permit.map(|_| nonce);
+                challenge_worker = Some(id);
+                permit.is_some()
+            } else {
+                reservation = limits.challenge.reserve(&client_ip, None);
+                reservation.is_some()
+            };
+            if !permitted {
+                trace_http_challenge(
+                    route,
+                    peer_ip,
+                    &client_ip,
+                    challenge_worker.as_deref(),
+                    worker_proof
+                        .as_ref()
+                        .filter(|_| challenge_worker.is_some())
+                        .map(|p| p.nonce),
+                    "rate-limited",
+                );
                 write_http_json(
                     &mut stream,
                     429,
@@ -5485,11 +5659,28 @@ fn handle_http_conn<S: Read + Write>(
     }
     body.truncate(content_len);
 
-    if let (Some(who), Some(nonce)) = (&preauth_who, challenge_echo) {
-        match who.role.as_str() {
+    if let Some(who) = &preauth_who {
+        let credited = challenge_echo.is_some_and(|nonce| match who.role.as_str() {
             "worker" => limits.account(&limits.workers, &client_ip, &who.id, nonce),
             "submitter" => limits.account(&limits.submitters, &client_ip, &who.id, nonce),
-            _ => {}
+            _ => false,
+        });
+        if route == "/wire" {
+            let decision = if credited {
+                "credited"
+            } else if challenge_echo.is_some() {
+                "no-shared-entry"
+            } else {
+                "no-echo"
+            };
+            trace_http_challenge(
+                route,
+                peer_ip,
+                &client_ip,
+                Some(&who.id),
+                challenge_echo,
+                decision,
+            );
         }
     }
 
@@ -5507,9 +5698,30 @@ fn handle_http_conn<S: Read + Write>(
                 );
                 return;
             };
-            if let (Some(at), Some(nonce)) = (reservation, unhex::<32>(ch)) {
+            let nonce = unhex::<32>(ch);
+            if worker_challenge_nonce.is_some() && nonce != worker_challenge_nonce {
+                write_http_json(
+                    &mut stream,
+                    400,
+                    &json!({"ok": false, "error": "bad-challenge: proof is for a different nonce"}),
+                );
+                return;
+            }
+            if let (Some(at), Some(nonce)) = (reservation, nonce) {
                 limits.issued(&client_ip, at, nonce);
             }
+            trace_http_challenge(
+                route,
+                peer_ip,
+                &client_ip,
+                challenge_worker.as_deref(),
+                nonce,
+                if challenge_worker.is_some() {
+                    "worker-budget"
+                } else {
+                    "address-budget"
+                },
+            );
             let domain_msg = format!("farmd/https-challenge/v1\n{ch}");
             let domain_sig = key.sign(domain_msg.as_bytes());
             let sig = key.sign(ch.as_bytes());
@@ -6129,9 +6341,11 @@ mod tests {
         // claim while the lock is held refuses.
         let lock = claim_unix_path(&path).unwrap();
         assert!(!path.exists());
-        assert!(claim_unix_path(&path)
-            .unwrap_err()
-            .starts_with("unix-socket-in-use"));
+        assert!(
+            claim_unix_path(&path)
+                .unwrap_err()
+                .starts_with("unix-socket-in-use")
+        );
         drop(lock);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6479,7 +6693,7 @@ mod tests {
 
     #[test]
     fn reference_dag_happy_path_blocks_child_until_parent_succeeds_and_hands_off_cas_artifact() {
-        use crate::dag::{ArtifactInput, ArtifactOutput, GraphManifest, GraphNode, GRAPH_SCHEMA};
+        use crate::dag::{ArtifactInput, ArtifactOutput, GRAPH_SCHEMA, GraphManifest, GraphNode};
         use crate::scheduler::{ReferenceScheduler, Scheduler};
 
         let dir = std::env::temp_dir().join(format!(
@@ -6730,7 +6944,7 @@ mod tests {
 
     #[test]
     fn reference_dag_parent_failure_and_missing_artifact_block_downstream_fail_closed() {
-        use crate::dag::{ArtifactInput, ArtifactOutput, GraphManifest, GraphNode, GRAPH_SCHEMA};
+        use crate::dag::{ArtifactInput, ArtifactOutput, GRAPH_SCHEMA, GraphManifest, GraphNode};
         use crate::scheduler::{ReferenceScheduler, Scheduler};
 
         let dir = std::env::temp_dir().join(format!(
@@ -6952,16 +7166,18 @@ mod tests {
         let gs2 = sched.graph_status(&gid2).unwrap();
         assert_eq!(gs2["nodes"][0]["state"], "succeeded");
         assert_eq!(gs2["nodes"][1]["state"], "blocked");
-        assert!(gs2["nodes"][1]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("missing-parent-artifact"));
+        assert!(
+            gs2["nodes"][1]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("missing-parent-artifact")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn claim_prefers_locality_and_worker_get_blob_serves_resolved_cas_inputs() {
-        use crate::dag::{ArtifactInput, ArtifactOutput, GraphManifest, GraphNode, GRAPH_SCHEMA};
+        use crate::dag::{ArtifactInput, ArtifactOutput, GRAPH_SCHEMA, GraphManifest, GraphNode};
         use crate::scheduler::{ReferenceScheduler, Scheduler};
 
         let dir = std::env::temp_dir().join(format!(

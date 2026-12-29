@@ -966,7 +966,7 @@ impl AttemptTimings {
                 Some("could_not_run" | "given_back") => {
                     self.run_ms.is_none() && self.collect_ms.is_none()
                 }
-                Some("succeeded" | "failed" | "aborted" | "evicted") => true,
+                Some("succeeded" | "failed" | "artifact_missing" | "aborted" | "evicted") => true,
                 _ => false,
             }
     }
@@ -1069,7 +1069,7 @@ pub struct Job {
     pub body_sha256: String,
     /// The submitted specification.
     pub spec: SubmitBody,
-    /// queued|running|succeeded|failed|could_not_run|cancelled|aborted.
+    /// queued|running|succeeded|failed|artifact_missing|could_not_run|cancelled|aborted.
     pub state: String,
     /// Submission time, server-clock milliseconds.
     pub submitted_ms: u64,
@@ -2083,6 +2083,7 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
         "running",
         "succeeded",
         "failed",
+        "artifact_missing",
         "could_not_run",
         "cancelled",
         "aborted",
@@ -2090,6 +2091,7 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
     let outcomes = [
         "succeeded",
         "failed",
+        "artifact_missing",
         "could_not_run",
         "aborted",
         "lease_expired",
@@ -2178,7 +2180,7 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
             // in bounds: a refusal, a could-not-run, a lost lease, and
             // the live attempt record none, whoever wrote the file.
             || a.peaks.as_ref().is_some_and(|p| {
-                !matches!(a.outcome.as_deref(), Some("succeeded" | "failed" | "aborted"))
+                !matches!(a.outcome.as_deref(), Some("succeeded" | "failed" | "artifact_missing" | "aborted"))
                     || !p.valid()
             })
             || a.timings.as_ref().is_some_and(|t| !t.valid_for(a.outcome.as_deref()))
@@ -2204,6 +2206,10 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
             "queued" | "waiting" | "blocked" => !j.cancel_requested && last.is_none_or(retried),
             "cancelled" => j.cancel_requested && last.is_none_or(retried),
             "succeeded" | "failed" => last.is_some_and(|a| a.outcome.as_deref() == Some(&j.state)),
+            "artifact_missing" => {
+                !j.missing_outputs.is_empty()
+                    && last.is_some_and(|a| a.outcome.as_deref() == Some("artifact_missing"))
+            }
             "aborted" => last
                 .is_some_and(|a| matches!(a.outcome.as_deref(), Some("aborted" | "lease_expired"))),
             // could_not_run: a refusal alone never ends a job.
@@ -2400,8 +2406,16 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
     {
         return Err(format!(
             "bad-advertisement: slots {} running {} vetoed {} can_claim {} free {}/{}/{:?} of {}/{}/{}",
-            ad.slots, ad.running, ad.vetoed, ad.can_claim, ad.free_cpus,
-            ad.free_memory_bytes, ad.free_disk_bytes, ad.cpus, ad.memory_bytes, ad.disk_bytes
+            ad.slots,
+            ad.running,
+            ad.vetoed,
+            ad.can_claim,
+            ad.free_cpus,
+            ad.free_memory_bytes,
+            ad.free_disk_bytes,
+            ad.cpus,
+            ad.memory_bytes,
+            ad.disk_bytes
         ));
     }
     Ok(())
@@ -2532,8 +2546,13 @@ impl ServerConfig {
         } else {
             Err(format!(
                 "bad-config: lease_ms {} protected_after_ms {} log_cap {} artifact_cap {} connection_deadline_ms {} worker_stale_ms {} credits {:?}",
-                self.lease_ms, self.protected_after_ms, self.log_cap, self.artifact_cap,
-                self.connection_deadline_ms, self.worker_stale_ms, self.credits_ms
+                self.lease_ms,
+                self.protected_after_ms,
+                self.log_cap,
+                self.artifact_cap,
+                self.connection_deadline_ms,
+                self.worker_stale_ms,
+                self.credits_ms
             ))
         }
     }
@@ -3260,9 +3279,11 @@ mod tests {
         assert_eq!(serde_json::to_string(&spec).unwrap(), v1);
         let mut host = spec;
         host.network = "host".into();
-        assert!(serde_json::to_string(&host)
-            .unwrap()
-            .contains(r#""network":"host""#));
+        assert!(
+            serde_json::to_string(&host)
+                .unwrap()
+                .contains(r#""network":"host""#)
+        );
         assert_eq!(WIRE, "farmd/wire/v4");
         let a: Attempt = serde_json::from_str(r#"{"worker":"w","generation":1,"lease_expires_ms":0,"started_ms":0,"outcome":null,"reason":null}"#).unwrap();
         assert!(a.peaks.is_none() && !serde_json::to_string(&a).unwrap().contains("peaks"));
@@ -3301,9 +3322,11 @@ mod tests {
         assert_eq!(serde_json::to_string(&ad).unwrap(), old);
         validate_ad(&ad).unwrap();
         ad.profiles[0].limits = "wall-timeout-only".into();
-        assert!(serde_json::to_string(&ad)
-            .unwrap()
-            .contains(r#""limits":"wall-timeout-only""#));
+        assert!(
+            serde_json::to_string(&ad)
+                .unwrap()
+                .contains(r#""limits":"wall-timeout-only""#)
+        );
         // The server judges the shape too, since a relayed or buggy
         // worker shouldn't advertise an uncapped profile the config
         // rules refuse: two slots, a network, and an unlisted policy
@@ -3457,9 +3480,11 @@ mod tests {
         let generated = r#"{"admission": {"class": "exclusive", "granted_cpus": null, "memory_class": null, "memory_need_gib": null, "priority": "normal", "priority_reason": {"class": "owner", "sha256": "e72e0962986205200e0bf2f74c86084b530afd159fb5b9ef3e265f734218c5b8"}, "wait_timeout": null}, "identity": {"base_ref_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "dddddddddddddddddddddddddddddddddddddddd", "tree_sha": "cccccccccccccccccccccccccccccccccccccccc"}, "keep_going": true, "kind": "shadow-rerun", "pin_set_sha256": null, "pinned": {"content_preflight": "passed", "environment": {}, "gate_date": "2026-12-16", "known_red_list_blob": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "local_preflight": null, "local_preflight_skip": null, "validate_env": {"keys": [], "values_sha256": null}}, "plan": null, "rescues_run_id": "gate-1", "run_id": "r1", "schema": "agent-utils-validate-request/v1", "selected_steps": ["a.step", "b.step"]}"#;
         spec.input.tree = Some("c".repeat(40));
         spec.validate = Some(serde_json::from_str(generated).unwrap());
-        assert!(validate_spec(&spec, false)
-            .unwrap_err()
-            .starts_with("validate-not-enabled"));
+        assert!(
+            validate_spec(&spec, false)
+                .unwrap_err()
+                .starts_with("validate-not-enabled")
+        );
         // Neighbours get the same judgement as the fields beside them.
         let clean = spec.clone();
         let mut hostile: Vec<SubmitBody> = Vec::new();
@@ -3539,15 +3564,19 @@ mod tests {
         }
         hostile.push(x);
         for x in hostile {
-            assert!(!validate_spec(&x, false)
-                .unwrap_err()
-                .starts_with("validate-not-enabled"));
+            assert!(
+                !validate_spec(&x, false)
+                    .unwrap_err()
+                    .starts_with("validate-not-enabled")
+            );
         }
         let gate = r#"{"admission": {"class": "shared", "granted_cpus": null, "memory_class": null, "memory_need_gib": null, "priority": "normal", "priority_reason": null, "wait_timeout": null}, "identity": {"base_ref_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "dddddddddddddddddddddddddddddddddddddddd", "tree_sha": "cccccccccccccccccccccccccccccccccccccccc"}, "kind": "shadow-gate", "options": {"cross_all": false, "cross_differentials": false, "include_disabled": false, "keep_going": true}, "pin_set_sha256": null, "pinned": {"content_preflight": "passed", "environment": {}, "gate_date": "2026-12-16", "known_red_list_blob": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "local_preflight": null, "local_preflight_skip": null, "validate_env": {"keys": [], "values_sha256": null}}, "plan": {"all_contract": false, "base": "HEAD~1", "changed_paths": ["rs/farmd/src/lib.rs"], "components": [{"because": "rs/farmd/src/lib.rs", "name": "farmd"}], "cross": {"components": ["farmd"], "filtered": false, "note": null, "shared_trigger": false}, "dropped_steps": [], "expected_cross_nodes": [], "expected_timing_gates": ["repository.check.wrkslots-debug-test", "python.repository-infrastructure.dispatch-wiring", "python.repository-infrastructure.package-contract", "python.repository-infrastructure.validation-graph", "rust.farmd.test"], "groups": [{"because": "always", "name": "hygiene", "reason": "always: a consuming project's name can be typed into any file, a documented default can be broken from either the prose or the code side, and renaming any file or rewording any heading can break a website link", "state": "run"}, {"because": null, "name": "docs", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "python", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "python-component-tests", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "pytest-shards", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "python-namespace-tests", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": "rs/farmd/src/lib.rs", "name": "rust", "reason": "Rust source or its validation configuration changed", "state": "run"}, {"because": null, "name": "rust-workspace-tests", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "workspace", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "cross", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "packages", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "python-packages", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "rust-packages", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "timeline-browser", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "vibe-talk", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}, {"because": null, "name": "vibe-talk-page", "reason": "no all-component sweep; matching component nodes may still run", "state": "narrow"}], "mode": "path", "options": {"all": false, "cross_all": false, "cross_differentials": false, "cross_in_main_phase": false, "groups": null, "include_disabled": false, "keep_going": true}, "phases": {"gate_exclusive": [], "main": ["repository.hygiene.component-manifest", "repository.hygiene.pytest-sharder", "repository.hygiene.sweep-test-mounts-self-test", "repository.hygiene.editions-self-test", "repository.hygiene.editions", "repository.hygiene.agent-queue-schemas-self-test", "repository.hygiene.local-ci-hub-schemas", "repository.hygiene.agent-queue-schemas", "repository.hygiene.wrkslots-schemas-self-test", "repository.hygiene.wrkslots-schemas", "repository.hygiene.wrkviz-schemas-self-test", "repository.hygiene.wrkviz-schemas", "repository.hygiene.case-timings", "repository.hygiene.validation-selector", "repository.hygiene.client-names-self-test", "repository.hygiene.client-names", "repository.hygiene.confidential-names-self-test", "repository.hygiene.confidential-names", "repository.hygiene.tool-versions", "repository.hygiene.issue-numbers-self-test", "repository.hygiene.issue-numbers", "repository.hygiene.issue-parse-self-test", "repository.hygiene.issue-parse", "repository.hygiene.signal-targets-self-test", "repository.hygiene.signal-targets", "repository.hygiene.documented-defaults-self-test", "repository.hygiene.documented-defaults", "repository.hygiene.site-self-test", "repository.hygiene.site", "repository.docs.embedded-userguides", "repository.format.rust", "repository.build.rust-launchers", "repository.check.wrkslots-debug-test", "repository.check.rust-clippy", "python.repository-infrastructure.dispatch-wiring", "python.repository-infrastructure.package-contract", "python.repository-infrastructure.validation-graph", "rust.rust-only.check", "rust.farmd.test", "rust.farmd.dashboard-js"]}, "resources": ["cargo-target"], "schema": "agent-utils-validate-plan/v1"}, "preflight_failed_steps": [], "run_id": "r1", "schema": "agent-utils-validate-request/v1", "selection": "path", "stop_after_preflight": false}"#;
         spec.validate = Some(serde_json::from_str(gate).unwrap());
-        assert!(validate_spec(&spec, false)
-            .unwrap_err()
-            .starts_with("validate-not-enabled"));
+        assert!(
+            validate_spec(&spec, false)
+                .unwrap_err()
+                .starts_with("validate-not-enabled")
+        );
         // Each mutation fails alone, for its own reason.
         let clean_gate = spec.clone();
         for mutate in [
@@ -3569,28 +3598,38 @@ mod tests {
         ] {
             let mut x = clean_gate.clone();
             mutate(x.validate.as_mut().unwrap());
-            assert!(!validate_spec(&x, false)
-                .unwrap_err()
-                .starts_with("validate-not-enabled"));
+            assert!(
+                !validate_spec(&x, false)
+                    .unwrap_err()
+                    .starts_with("validate-not-enabled")
+            );
         }
-        assert!(serde_json::from_str::<ValidateRequest>(
-            &gate.replace("\"mode\"", "\"argv\": [], \"mode\"")
-        )
-        .is_err());
-        assert!(serde_json::from_str::<ValidateRequest>(
-            &gate.replace("\"shared_trigger\": false", "\"shared_trigger\": null")
-        )
-        .is_err());
-        assert!(serde_json::from_str::<ValidateRequest>(
-            &gate.replace("\"resources\": [\"cargo-target\"], ", "")
-        )
-        .is_err());
-        assert!(serde_json::from_str::<ValidateRequest>(&gate.replacen(
-            "\"because\": \"always\", ",
-            "",
-            1
-        ))
-        .is_err());
+        assert!(
+            serde_json::from_str::<ValidateRequest>(
+                &gate.replace("\"mode\"", "\"argv\": [], \"mode\"")
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ValidateRequest>(
+                &gate.replace("\"shared_trigger\": false", "\"shared_trigger\": null")
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ValidateRequest>(
+                &gate.replace("\"resources\": [\"cargo-target\"], ", "")
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ValidateRequest>(&gate.replacen(
+                "\"because\": \"always\", ",
+                "",
+                1
+            ))
+            .is_err()
+        );
         for needle in [
             "\"changed_paths\": [\"rs/farmd/src/lib.rs\"], ",
             "\"groups\": null, ",
@@ -3616,9 +3655,11 @@ mod tests {
                 .environment
                 .insert("AGENT_UTILS_CROSS_IN_MAIN_PHASE".into(), "1".into());
         }
-        assert!(validate_spec(&main_phase, false)
-            .unwrap_err()
-            .starts_with("validate-not-enabled"));
+        assert!(
+            validate_spec(&main_phase, false)
+                .unwrap_err()
+                .starts_with("validate-not-enabled")
+        );
         for path in [
             ["plan"].as_slice(),
             &["pin_set_sha256"],
@@ -3654,9 +3695,11 @@ mod tests {
             .pinned
             .environment
             .insert("AGENT_UTILS_CROSS_IN_MAIN_PHASE".into(), "1".into());
-        assert!(!validate_spec(&env_only, false)
-            .unwrap_err()
-            .starts_with("validate-not-enabled"));
+        assert!(
+            !validate_spec(&env_only, false)
+                .unwrap_err()
+                .starts_with("validate-not-enabled")
+        );
         for mutate in [
             (|v: &mut ValidateRequest| v.keep_going = None) as fn(&mut ValidateRequest),
             |v| v.stop_after_preflight = Some(false),
@@ -3664,29 +3707,39 @@ mod tests {
         ] {
             let mut x = clean.clone();
             mutate(x.validate.as_mut().unwrap());
-            assert!(!validate_spec(&x, false)
-                .unwrap_err()
-                .starts_with("validate-not-enabled"));
+            assert!(
+                !validate_spec(&x, false)
+                    .unwrap_err()
+                    .starts_with("validate-not-enabled")
+            );
         }
-        assert!(serde_json::from_str::<ValidateRequest>(
-            &gate.replace("\"kind\":", "\"keep_going\": null, \"kind\":")
-        )
-        .is_err());
-        for key in ["stop_after_preflight", "preflight_failed_steps"] {
-            assert!(serde_json::from_str::<ValidateRequest>(
-                &generated.replace("\"kind\":", &format!("\"{key}\": null, \"kind\":"))
+        assert!(
+            serde_json::from_str::<ValidateRequest>(
+                &gate.replace("\"kind\":", "\"keep_going\": null, \"kind\":")
             )
-            .is_err());
+            .is_err()
+        );
+        for key in ["stop_after_preflight", "preflight_failed_steps"] {
+            assert!(
+                serde_json::from_str::<ValidateRequest>(
+                    &generated.replace("\"kind\":", &format!("\"{key}\": null, \"kind\":"))
+                )
+                .is_err()
+            );
         }
         let mut false_rerun = clean.clone();
         false_rerun.validate.as_mut().unwrap().keep_going = Some(false);
-        assert!(validate_spec(&false_rerun, false)
-            .unwrap_err()
-            .starts_with("validate-not-enabled"));
+        assert!(
+            validate_spec(&false_rerun, false)
+                .unwrap_err()
+                .starts_with("validate-not-enabled")
+        );
         spec.validate.as_mut().unwrap().kind = "credited".into();
-        assert!(!validate_spec(&spec, false)
-            .unwrap_err()
-            .starts_with("validate-not-enabled"));
+        assert!(
+            !validate_spec(&spec, false)
+                .unwrap_err()
+                .starts_with("validate-not-enabled")
+        );
     }
     #[test]
     fn profile_tokens_name_only_claimed_pairings() {
