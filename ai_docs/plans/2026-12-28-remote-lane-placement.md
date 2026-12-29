@@ -1,6 +1,6 @@
 # remote-lane-placement: a cloud lane carries the local disk contract (slot, lease, census, teardown)
 
-Status: design, revision 14, after twelve cold reviews and two sibling answers. Revision 8 reused one export id
+Status: design, revision 15, after thirteen cold reviews and two sibling answers. Revision 8 reused one export id
 per incarnation; the outputs owner's own cold review made an export id cover **one attempt** and then spent
 (section 8). Revisions 9 to 11 followed that through the write sequence, the freshness proof and the
 reconciliation, and revision 12 rewrites section 8 against the channel's real shapes (minibeads `9b88d71`,
@@ -140,8 +140,12 @@ pub struct Capabilities {
 }
 
 pub struct ChannelConfig {            // the outputs channel's configuration, read by the adapter and handed to preflight
-    pub objects: Destination,         // { bucket locator, object prefix }: where cold objects land
+    pub cold_home: ColdHome,          // the channel's single cold home (its own OutputsConfig names exactly one)
     pub manifold_client: bool,        // a client that lands cold objects, not one that refuses them by name
+}
+pub enum ColdHome {
+    Local    { cold_root: Path },                  // objects stay on the node
+    Manifold { bucket: String, prefix: String },   // objects at <bucket>/<prefix>/<sha256>; the prefix has no trailing slash
 }
 
 pub trait Backend {
@@ -199,13 +203,15 @@ match it, not text.
 
 ```text
 Declaration { incarnation, owner, assignment_id, owner_record, purpose, git_identity,
+              incarnation_root,                 // the directory holding the checkout and the outputs allocation as siblings (section 8)
+              actor,                            // the reaper's identity at the channel: a coordinator lane the store declares (section 8)
               handoff,                          // the output_id of the declared handoff output, one of `outputs`
               outputs: [{ output_id, path, kind }],  // what the export collects: the channel's own OutputKind. A remote declaration
                                                 // permits only `large-evidence` and exactly one `rescue-bundle`: the door refuses
                                                 // `small-text`, and `coordination-text` goes to the tree, which is on the node. output_ids
-                                                // and paths are unique; every path is relative to the slot root and lies under the
-                                                // `outputs` allocation's path, a sibling of the checkout, so nothing written there
-                                                // changes the checkout; `handoff` names a `large-evidence` output. Any violation is
+                                                // and paths are unique; every path is relative to `incarnation_root` and lies under
+                                                // the `outputs` allocation's path, a sibling of the checkout, so nothing written there
+                                                // changes the checkout; the lexical rule is the channel's: no empty, `.` or `..` segment, no backslash; `handoff` names a `large-evidence` output. Any violation is
                                                 // `DeclarationInvalid` at preflight. An output absent at capture is refused by the door
                                                 // as `output-missing`.
               allocations: [Allocation] }
@@ -467,14 +473,15 @@ lease and timer precede the slot because a coordinator that dies between "create
 and "start reaper" would leave slot bytes with no clock.
 
 **Preflight** is pure and runs before the intent row and before any backend call. It
-judges only what the backend's `Capabilities` and the policy already say: the egress plan
+judges only what the backend's `Capabilities`, the policy, the declaration's static shape and the channel's
+`ChannelConfig` already say: the egress plan
 (section 10), the expiry kind (`PlatformExpiryUnreported` when `Unreported`,
 `PlatformExpiryNotGuaranteed` when `NotLaterThan` without a policy haircut), `NoFence` (for a
 `ProcessGroup` or `None` fence),
 `NoNodeCredential`, `NoContractHeadroom`, `ReaperNotPersistent`, `OutputsListingMissing` (the pinned outputs channel
 has no operation listing), `OutputsDestinationOnNode` (exported objects would stay on the node) and
 `JournalHarvestMissing` (the node credential cannot write the harvest object off-node) and `DeclarationInvalid` (a declaration that is statically
-wrong: duplicate output ids, not exactly one `rescue-bundle`, a kind other than `large-evidence` and the bundle, a path not relative to and inside the slot root), all section 8. A refusal here means
+wrong: duplicate output ids, not exactly one `rescue-bundle`, a kind other than `large-evidence` and the bundle, a `handoff` that is not a declared `large-evidence` output, not exactly one `outputs` allocation, duplicate paths, a path not relative to `incarnation_root` and under the `outputs` allocation, or one with an empty, `.` or `..` segment or a backslash), all section 8. A refusal here means
 nothing was reserved, so there is nothing to keep.
 
 | Step | What proves it | Refusal reasons | Unwind if a later step fails |
@@ -486,7 +493,7 @@ nothing was reserved, so there is nothing to keep.
 | PinBuild | the node reports the pinned build id | `BuildMismatch` (expected and actual) | same |
 | Probe | the plan's promise holds on the node: the adopted checkout is clean at its base, within the slot's requested bytes | `EgressPlanWrong`, `reservation-budget-exceeded` | same |
 | WriteContract | declaration, lease, manifest (including the adopted checkout), node row and credential exist, are preallocated and read back, incarnation matching; the node-local assignment store is seeded from the declaration and read back (section 8) | `NodeWriteFailed` | none: the contract stays, counted, until the reservation is gone |
-| StartReaper | the timer is armed, its period is at most `poll_interval`, and it reads the contract | `ReaperAbsent` | none: nothing to disarm; the contract stays |
+| StartReaper | the coordinator first writes `placement.arming_started` (intent-first); then the timer is armed, its period is at most `poll_interval`, and it reads the contract | `ReaperAbsent` | none: nothing to disarm; the contract stays |
 | CreateSlot | node admission against the node's pool; the manifest precedes the first directory | `reservation-budget-exceeded`, pause-by-doubt | send `refuse`; the armed reaper deletes by manifest, verifies and records the proof |
 | Bind | the harness's working directory is the slot root; its cgroup is recorded | `NotBound`, `NoFence` | same |
 | DeliverBrief | only after all of the above: a `begin` request the reaper acknowledged, then the delivery plan, each input keyed | `BeginUnacknowledged` (no input sent), `Swept` or `Refused` (a `begin` rejected because the node had already swept or refused the incarnation: no input sent), `TeardownDue` (a teardown had started or expiry was due: no input sent), `DeliveryFailed` (retry the failed input with its key; an ambiguous one is resolved, not resent blind) | `BeginUnacknowledged` and `DeliveryFailed`: the lane stays and the lease runs. `Swept` and `Refused`: the reaper's convergence deletes the manifest paths and verifies, the row says refused, and the reservation stays held until gone. `TeardownDue`: the node is already tearing down, and the row follows its phases |
@@ -586,7 +593,8 @@ read at establish and recorded in the row by path and digest. Validation refuses
 `min_export_window`, and must stay positive), where `export_calls_per_window`, `export_attempt_detail`,
 `refusal_ask_after` or `spent_ask_after` is under 1, where `stranded_retry` is below `poll_interval`, or
 where `harvest_budget`, `harvest_grace` or `journal_retention` is zero, or where `journal_prefix` is empty, absolute, contains `..`, lacks a
-trailing `/`, or is not disjoint from the channel's configured object prefix (`ChannelConfig.objects.prefix`, which preflight takes as an input). Until that file exists, the
+trailing `/`, or whose key space overlaps the objects' (`<prefix>/<sha256>` from `ChannelConfig.cold_home`, compared as
+`/`-separated path segments, because the Manifold prefix has no trailing slash and the journal prefix must). Until that file exists, the
 fake reads a `PlacementPolicy` struct with the same fields, and the row records the digest
 of its canonical serialization.
 
@@ -637,7 +645,7 @@ The reaper runs the teardown (section 5). In order:
                    exported: [{ output_id, kind, commit, sha256, bytes, destination, expires_at, owner }],
                    refused:  [{ output_id?, name, detail }],
                    empty_rescue?, deadline?, undeclared: string, cold_storage: string }
-   export_status(assignment_id, op) -> ExportStatusReport    // { operation_id, assignment_id?, status, teardown_allowed,
+   export_status(op) -> ExportStatusReport    // { operation_id, assignment_id?, status, teardown_allowed,
                                                               //   exported, remaining: [{ output_id?, name, detail }],
                                                               //   empty_rescue?, cold_storage }; an id never seen reads refused, nothing held
    export_operations(assignment_id, op_prefix: "export:<incarnation>:")
@@ -673,15 +681,20 @@ The reaper runs the teardown (section 5). In order:
 
    **One id per attempt.** An export id covers one attempt, whatever it answered and even if it never
    returned (no outcome event lets the channel tell a crash from a partial). The channel frames an
-   operation by `commit`, owner record, expiry, slot root and the assignment's declarations. It does
-   **not** frame `t0`, `at` or the deadline. A reused id with the same frame answers the receipt
-   refusal `export-operation-spent`; a reused id whose commit, owner record, expiry, slot root or
-   declarations differ fails earlier as the general spent-operation error. We therefore pin the frame:
+   operation by `commit`, owner record, expiry, `rescue`, slot root and the assignment's declarations, and
+   its shared fingerprint adds the assignment, the actor's registry, lane and generation digest, and the
+   expected claim generation. It does **not** frame `t0`, `at` or the deadline. A reused id with the same
+   frame answers the receipt refusal `export-operation-spent`; a reused id whose frame differs fails earlier
+   as the general spent-operation error. We therefore pin the frame:
    `expires_at` is computed once, when the first window opens, as `T0 + policy.salvage_retention`
    (proposal 30 days), stored in the row (`export.expires_at`) and sent unchanged by every attempt
    (bytes already held under a shorter expiry refuse as `output-expiry-shorter-than-requested`, and a
    recomputed expiry would turn every spent answer into the general error); the commit is frozen by
-   the quiesce; the owner record and the declaration do not change after the contract is written. So a
+   the quiesce; the owner record and the declaration do not change after the contract is written; and the **actor**
+   is fixed: a fresh assignment has no holder, and the export authorizes the holder or a coordinator lane the
+   store's configuration declares, so the reaper acts as such a declared lane, its registry, lane and
+   generation digest sit in the declaration and in the row (`export.actor`), and a reboot cannot change the
+   digest and turn an ordinary spent receipt into the general error. So a
    spent answer is the receipt refusal, and the general error means one of those fields changed, an
    anomaly we record as `spent_error` and name in the report. What follows for us:
 
@@ -698,8 +711,9 @@ The reaper runs the teardown (section 5). In order:
      first attempt of every window (attempt 1 of the teardown included) quiesces again and captures
      after that quiesce; a continuation does not, and reuses the window's instants. A window's first
      attempt runs: (1) **Open**: W1 records `n`, `window_start` and `in_flight` (and `quiescing` for
-     attempt 1). (2) **Quiesce**: re-freeze the lane cgroup and verify every holder. (3) **Capture**:
-     read the commit, build or reuse the rescue, read the declared outputs' manifest, all after (2).
+     attempt 1). (2) **Quiesce**: re-freeze the lane cgroup and verify every holder. (3) **Capture**, all
+     after (2): write the handoff stub if the declared handoff file is absent; read the commit; compute `evidence` (it covers the
+     declared outputs, the stub included); build or reuse the rescue; read the declared outputs' manifest.
      (4) **Check**, on one reading `at` of the node clock:
      `window_start <= quiesced_at <= captured_at <= at <= deadline`, and `deadline - at >=
      min_export_window`; on failure the attempt closes `not_called` (W2, reason `clock-step` or
@@ -789,7 +803,8 @@ The reaper runs the teardown (section 5). In order:
      clock or a stub failure resets it. Otherwise it takes a **reason** from the last attempt's stored
      `answer` and `reason` (a receipt answer stores the first request-level code in `reason`, or null):
      the code of the first `refused` entry that has no `output_id` (a **request-level refusal**, which a
-     `partial` carrying one beside per-object entries also counts; `export-operation-spent` is such an
+     `partial` carrying one beside per-object entries also counts, though for a valid remote declaration the channel can produce none
+     in a partial answer, so the rule is defensive and the fake exercises it only when a test injects one; `export-operation-spent` is such an
      entry but belongs to the `spent` counter only), or `clock` for a `not_called` of reason `clock-bound`
      or `clock-step`, or `stub` for `stub-write`, or `channel-error` for an `in_doubt` of that reason. The
      same reason as the stored one adds 1, a different one starts at 1, and any other close resets it to 0.
@@ -830,11 +845,13 @@ The reaper runs the teardown (section 5). In order:
      bucket is configured, and a named refusal (no destination) when a configured bucket cannot be
      reached; the fake emits exactly these. And the rescue: a bundle lane has the declared bundle
      in `exported` the same way (hash, off-node); a clean lane's receipt carries `empty_rescue` and no
-     `exported` entry for the rescue (the receipt leaves the declared rescue output in neither list). A
-     check runs **per declared output, on every receipt kind**: an output in `exported` whose hash
+     `exported` entry for the rescue (the receipt leaves the declared rescue output in neither list). The
+     check runs **per declared output, on every non-spent receipt, over every declared output except a bundle an `empty_rescue`
+     settles** (the receipt leaves that bundle in neither list; `receipt-missing` is purely defensive, because for a valid
+     remote declaration the channel places every declared output in `exported` or `refused`): an output in `exported` whose hash
      matches and whose destination is off-node passes and is added to the receipts; an output in
      `exported` whose hash differs is entered in `remaining` as (`output_id`, `receipt-mismatch`) and not
-     added; one on the node as (`output_id`, `destination-on-node`) and not added; an output in the
+     added; one on the node as (`output_id`, `destination-on-node`) and not added (this code wins when an entry has both faults); an output in the
      receipt's own `refused` keeps that entry and its code; an output in neither list is entered as
      (`output_id`, `receipt-missing`). `remaining` is the receipt's `refused` entries plus the check's
      failures, never two for one output (the receipt's own entry wins). In `remaining` and `missing` the
@@ -846,7 +863,7 @@ The reaper runs the teardown (section 5). In order:
      | `exported`, no check failure | `exported`, and phase `deleting` | the passed outputs | cleared | `present` if the bundle passed, `empty` if the receipt carries `empty_rescue`; `undeclared` = the receipt's sentence |
      | `exported`, any check failure | `partial` | the passed outputs | the check's failures | `present` only if the bundle itself passed, `empty` if the receipt carries `empty_rescue`, else unchanged |
      | `partial` | `partial` | the passed outputs | the receipt's `refused` entries plus the check's failures | as the previous row; `undeclared` updated |
-     | `refused` | `refused` | unchanged | the receipt's `refused` entries | `missing` if an entry is `rescue-missing`, else unchanged |
+     | `refused` | `refused` | unchanged | the receipt's `refused` entries plus the check's failures | `missing` if an entry is `rescue-missing`, else unchanged |
      | spent (either kind), `in_doubt`, `not_called` | unchanged (`none` until a real answer) | unchanged | unchanged | unchanged |
 
      `receipts` is informational: a list of (output_id, sha256, destination, expires_at, operation_id)
@@ -859,7 +876,7 @@ The reaper runs the teardown (section 5). In order:
      reconciliation needs beyond that lives in `export.asks`, `export.window` and the receipts. Before the
      first window the section holds `state: none`, `expires_at: null`, `n: 0`, `window: null`, `attempts: []`,
      `asks: { refusal: { reason: null, count: 0, raised: false }, spent: { windows: 0, raised: false } }`,
-     `receipts: []`, `rescue: null`, `undeclared: null`, `remaining: []`, `journal: { destination, prefix }` (recorded at establish, never null) and `harvest: {
+     `receipts: []`, `rescue: null`, `undeclared: null`, `remaining: []`, `actor` (the declaration's), `journal: { destination, prefix, config_digest }` (recorded at establish, never null) and `harvest: {
      covers: null, acked: null, error: null }`; `export_reconciliation` is null until `gone`.
 
    **What a fire does with the export.** One precedence: (1) `export.state = exported`: no window,
@@ -874,9 +891,21 @@ The reaper runs the teardown (section 5). In order:
    **The journal, its harvest, and the reconciliation.** Three things that revision 11 ran together
    are separate.
 
+   - **One incarnation root.** The declaration names `incarnation_root`, the directory that contains the
+     checkout (the `slot` allocation) and the `outputs` allocation as siblings; exactly one `outputs`
+     allocation must exist. The channel's `slot_root` argument is the incarnation root: the channel
+     canonicalizes each declared file and refuses `output-escapes-slot` unless it lies under that root,
+     and it does not follow links, so a link from the checkout out to the outputs allocation is refused and
+     the outputs allocation is a real directory. Every other rule keeps its own root: `Bind` still proves
+     the harness's working directory is the checkout; quiesce verifies holders of any open file under
+     the lane roots and delete works over them, as before; the lane handle writes under the lane roots; and
+     preflight compares declared paths in one basis, relative to `incarnation_root`. The channel does not
+     need that root to be a repository.
    - **The object destination** decides whether delete is safe. Bytes that stayed on the node die with
      it, whatever a journal says, so delete is authorized only when the answer passes the check
-     above, whose destinations must be off-node by `store`. A backend whose configuration cannot provide
+     above, whose destinations must be off-node by `store`. Preflight requires **both** `Capabilities.outputs_destination_off_node` and a `ColdHome::Manifold` with
+     `manifold_client`; either failing is `OutputsDestinationOnNode`, so a `Local` cold home, the common case,
+     is refused. A backend whose configuration cannot provide
      that is refused at preflight (`OutputsDestinationOnNode`, from
      `Capabilities.outputs_destination_off_node`, which means what it says: every kind a remote
      declaration permits, and the harvest, land at `manifold` under this backend's actual configuration,
@@ -892,7 +921,7 @@ The reaper runs the teardown (section 5). In order:
      coordination text should go is an open question to the outputs owner. The handoff counts
      against the evidence bound and carries the incarnation's `expires_at`. The declaration names the handoff
      (`handoff`, an `output_id`). Because the warning writes it only on expiry, **the reaper writes a stub
-     for it in each window's capture, after the quiesce verifies and before the manifest is read, if the
+     for it in each window's capture (step (3)), after the quiesce verifies and before `evidence` is computed and the manifest read, if the
      file is absent** (naming the reason, expiry or stop). It is written after the freeze, so it cannot
      race the lane or an escaped writer, and it lands under the `outputs` allocation, a sibling of the
      checkout, so it is never an untracked file in the repository and a clean lane stays clean and can
@@ -903,25 +932,32 @@ The reaper runs the teardown (section 5). In order:
      own declarations, so a copied journal file alone cannot answer `export-operations` later. It lives
      on the node, in a directory of the contract allocation (sized by `policy.export_store_bytes`,
      proposal 64 MiB, in the headroom check), and it grows by a few events per attempt. **Something has to
-     put the assignment in it.** `WriteContract` seeds the store on the node: the node-side verb runs the
-     channel's `mb assignment dispatch` for `assignment_id` with `declaration.json`'s outputs and
-     `owner_record`, then reads the assignment back and compares its declared outputs (output_id, kind,
-     path) with `declaration.json`; a mismatch fails `WriteContract` (`NodeWriteFailed`, detail
+     put the assignment in it.** `WriteContract` seeds the store on the node: `mb init`, then `mb assignment init`
+     (the store's configuration: a partition, coordinator lanes that include the reaper's actor, the outputs tree,
+     three quotas and the cold home from `ChannelConfig`), then `mb assignment create` for `assignment_id` with
+     `declaration.json`'s outputs, then reads the assignment back and compares its declared outputs (output_id,
+     kind, path) with `declaration.json`; a mismatch fails `WriteContract` (`NodeWriteFailed`, detail
      `store-declaration-mismatch`) before the reaper is armed, so the declarations the spent fingerprint
-     covers and the manifest we check against are one list. The dispatch verb's exact arguments, and any
-     claim or generation it needs, belong to the outputs owner (an open question). With the store
+     covers and the manifest we check against are one list. `owner_record` is not a creation field; it exists
+     only on the export request. The exact arguments of `init` and `create` belong to the outputs owner; the fake
+     models them. With the store
      seeded, `unknown-assignment` can only mean the store was lost or the id mistyped.
    - **The harvest** is the node running `mb --readonly --json assignment export-operations
      <assignment_id> --op-prefix export:<incarnation>:` itself and writing that JSON, a locked snapshot
      taken through `mb`, to one object per revision under a reserved prefix in the incarnation's off-node destination
-     (`<journal.prefix><node_revision>.json`), with the incarnation's existing write-only outputs credential.
-     **The address is pinned at establish**: the destination is `ChannelConfig.objects`'s bucket locator
+     (`<journal.prefix><node_revision>.json`), with a **harvest credential**, distinct from the node credential the channel's own export uses (that one
+     writes, reads back, deduplicates and re-reads destinations under the object prefix, sections 5 and 9).
+     **The address is pinned at establish**: the destination is the bucket of `ChannelConfig.cold_home` (a
+     `Local` home is refused at preflight)
      and the prefix is `policy.journal_prefix` (default `journal/`) followed by the **incarnation id**
      and a `/`, so an object key `<journal.prefix><node_revision>.json` is unique to the incarnation even
      in a shared bucket. The pair is copied into the intent row at `Intent` (with the `ChannelConfig`'s
      digest, so it exists before any reservation does), into the contract and into the row
-     (`export.journal: { destination, prefix }`); the credential is minted scoped to that prefix and is
-     create-only, so it cannot overwrite another lane's journal or its own earlier revision; and the
+     (`export.journal: { destination, prefix, config_digest }`); the harvest credential is minted scoped to that
+     prefix and is create-only, and the put is **create-if-absent, with "already exists" counting as an
+     acknowledgement** (the object was written by an earlier attempt of the same `covers`, and nothing between
+     two harvests of one `covers` can change the store), so a lost acknowledgement, a retry after a timeout and
+     a harvest after `torn-down` all converge and no lane can overwrite another's journal; and the
      coordinator reconciles from the recorded pair, never from a later policy. The journal objects are raw puts outside the
      channel's quotas (they spend no salvage quota); there is one per `covers` revision, so a stranded lane
      adds on the order of a couple of dozen a day; the node cannot delete (write-only) and the coordinator
@@ -930,7 +966,10 @@ The reaper runs the teardown (section 5). In order:
      confirms a raw put under that reserved prefix is within the credential's scope, and that making the
      harvest a declared output would be circular, since the snapshot includes the export being made.
      The object is `{ node_revision, taken_at (node clock), result }`, `result` being the listing, or
-     `{ error: unknown-assignment | unreadable | other }` when `mb` exits non-zero, so that a store that
+     `{ error: unknown-assignment | unreadable | other }` when `mb` exits non-zero (`unknown-assignment` is recognized by the
+     channel's invalid-argument text saying there is no assignment in this store, a constant a test pins against the pin; any other
+     non-zero exit is `other`; the harvest runs `mb` with the Manifold client configuration the export used, since a listing
+     taken without it reports manifold objects in `remaining`, not `exported`), so that a store that
      lost its seed reads differently from an empty listing (the assignment exists and framed nothing)
      and from an unreadable copy. A backend whose
      capabilities say the credential cannot do this is refused at preflight (`JournalHarvestMissing`,
@@ -953,14 +992,16 @@ The reaper runs the teardown (section 5). In order:
 
    **Reconciliation after `gone`** turns on what the coordinator can actually know, because teardown,
    `swept` and the node's `refused` flag are node-written and a disconnected coordinator is the case
-   the harvest exists for. A row that never armed a reaper (a held reservation refused at Reserve, a
-   contract never written) has nothing to reconcile: `channel_holds: not_applicable`, `source: null`,
+   the harvest exists for. A row whose `placement.arming_started` is false (the coordinator writes it before the `StartReaper` verb,
+   so a crash between the verb taking effect and the row learning of it still reads true) provably never armed a
+   reaper: it has nothing to reconcile: `channel_holds: not_applicable`, `source: null`, `journal_as_of: null`,
    `read_at` the coordinator's clock, `final: true`, `best_operation: null`, `objects: []`, `missing: []`,
-   `newer_unreadable: null`. Every row that armed one is read: the presence of a copy is itself proof that
-   teardown began. If no copy exists the reading is `unread`, and the one ask is raised **only if the
-   coordinator knew teardown had begun or was due** (an observed `teardown_phase` other than `none`, or
-   its own clock past `E` through the measured offset); a row last observed swept, refused or
-   never begun gets the `unread` reading with no ask. The harvested objects in the destination are read
+   `newer_unreadable: null`. Every other row is read: the presence of a copy is itself proof that
+   teardown began. If no parseable copy exists the reading is `unread`, and the one ask follows one precedence: (1) if
+   any copy exists, readable or not, teardown demonstrably began, so the ask is raised; (2) otherwise a row last
+   observed `swept` or `refused` raises none (a swept incarnation never exports); (3) otherwise the ask is
+   raised iff the coordinator observed a `teardown_phase` other than `none` or its own clock is past `E` through
+   the measured offset; (4) otherwise none. The harvested objects in the destination are read
    in order of the `node_revision` they cover and never of a clock (a node clock that stepped back must
    not make an older copy win), and the reading takes the **newest one that parses to a listing**: an unreadable or
    node-error copy on top does not discard an older readable one, it is recorded (`newer_unreadable`)
@@ -1001,10 +1042,12 @@ The reaper runs the teardown (section 5). In order:
      (`objects[].confirmed = false`). Each declared output (the rescue bundle excepted) with neither a
      node-reported receipt nor an entry already in `remaining` goes in `missing` as `{ output_id, name:
      journal-not-harvested, detail }`, and an output already listed from `remaining` is not listed
-     twice (its entry wins). The rescue bundle is never added when the node's row said `rescue:
-     present` or `empty`. The ask follows the rule above, and the reading is final after the grace, not
-     re-read forever. `newer_unreadable` records the `node_revision` of a newer copy that did not
-     parse, a node-error copy included.
+     twice (its entry wins). The rescue bundle is omitted only when the node's row said `rescue:
+     present` or `empty`; if it said `missing` the bundle is entered as `rescue-missing`, and if it never
+     judged one (`null`) as `journal-not-harvested`. The ask follows the precedence above, and the reading is final after the grace, not
+     re-read forever. `newer_unreadable` records the `node_revision` of the newest copy that did not
+     parse, a node-error copy included, when it is newer than the copy the reading uses; when no copy parses it is the
+     newest unreadable copy's revision and `journal_as_of` is null.
    - **The best operation's `rescue`**: `present` iff the bundle is in its off-node `exported`; `empty`
      iff its `empty_rescue` is present; otherwise `missing`, so a bundle sitting `local-only` reads
      `missing`.
@@ -1090,6 +1133,7 @@ unknown key may live is an opaque `extensions` object.
 
   // axes, so no single enum erases history
   placement:   { establish: intent | reserved | ready | armed | slotted | live | refused,   // coordinator
+                 arming_started,                  // coordinator: written BEFORE the StartReaper verb and never cleared
                  teardown_phase: none | quiescing | exporting | deleting | verifying | torn-down,  // node
                  delivered_at, bound, late_ready,
                  begun_at, swept, refused },   // begun_at, swept and refused are node-written
@@ -1099,13 +1143,14 @@ unknown key may live is an opaque `extensions` object.
                                                                             // beside `owner` (the admission design's exact-key record)
   export:      { state: none | exported | refused | partial | stranded,     // set only as section 8's answer table says
                  expires_at,                                                // pinned when the first window opens
+                 actor,                                                     // fixed in the declaration (section 8)
                  n,                                                         // u64: the highest attempt opened
                  window: { first_n, last_n, calls, closed_as },             // closed_as: null while open, else
                                                                             // exported | refused | partial | spent | in_doubt | not_called
                  attempts: [{ n, operation_id, window_start, quiesced_at, captured_at, at, deadline, evidence,
                               answer: in_flight | exported | refused | partial | spent_receipt | spent_error
                                       | in_doubt | not_called,
-                              reason: { kind, detail } | null }],           // detail: a string, { pids: [u32] } for escaped-writer, or null; the last D; older ones are the ids 1..=n-D, none while n <= D;
+                              reason: { kind, detail } | null }],           // kind: the request-level code or the reason name; detail: a string, { pids: [u32] } for escaped-writer, or null; a window with only per-object entries stores a null reason and resets the refusal counter; the last D; older ones are the ids 1..=n-D, none while n <= D;
                                                                             // quiesced_at, captured_at, at and evidence are null until W1b;
                                                                             // detail: a string, { pids: [u32] } for escaped-writer, or null
                  asks: { refusal: { reason, count, raised }, spent: { windows, raised } },
@@ -1113,7 +1158,7 @@ unknown key may live is an opaque `extensions` object.
                  rescue: null | present | empty | missing,
                  undeclared: string | null,                                        // the receipt's own sentence, no inventory
                  remaining: [{ output_id, name, detail }],           // name is always a code; output_id null for a request-level code
-                 journal: { destination, prefix },                          // pinned at establish; the harvest address
+                 journal: { destination, prefix, config_digest },                          // pinned at establish; the harvest address
                  harvest: { covers, acked, error } },                       // node_revisions last written / last acknowledged; last error or null
   export_reconciliation: { channel_holds: all | some | nothing | unread | not_applicable,   // coordinator, after gone; null before
                            source: null | harvested | no-harvest | unreadable-copy | node-error,   // null only for not_applicable
@@ -1303,7 +1348,7 @@ For each case: what counts the bytes, who may retry, what a human sees.
 | Crash after a spent W2 that allowed a continuation, or a failed continuation W1b | the row: the window is open behind a durable `spent_*` | the next tick's W0 closes it `spent`; a new window only if due | nothing |
 | An `mb` error with no receipt (unknown assignment, unreadable store, expired credential) | the row: `in_doubt`, reason `channel-error` | the next window under `n + 1` | one ask after `refusal_ask_after`; the retries go on |
 | A harvest fails or times out | the row: `harvest.acked < covers`, `harvest.error` | every fire, `torn-down` included, until acknowledged or the node is gone | nothing; delete is not gated on it |
-| A node lost before its first acknowledged harvest | the row's last node-reported export section | none | `unread`, `journal-not-harvested`, one ask; final after `harvest_grace` |
+| A node lost before its first acknowledged harvest | the row's last node-reported export section | none | `unread`, `journal-not-harvested`, one ask by the stated precedence; final after `harvest_grace` |
 | Reconciliation after `gone` | the harvested copy with the highest `node_revision`, read at `gone` and once more after `harvest_grace` | the coordinator, twice, then final | `channel_holds`, `source`, the objects and where they are, what is missing |
 | An attempt's re-quiesce fails (an escaped writer) | the row: the attempt is `not_called`, its number stays spent | the reaper, every fire | `EscapedWriter` with pids named; nothing was sent to the channel |
 | Clean lane, nothing unpushed | the row | none needed | a receipt with an empty rescue record |
@@ -1356,7 +1401,7 @@ succeed, so faults are not in the meta-test.
 | Boundary | `lane_cannot_write_the_contract_under_other_uid`, `accident_boundary_flags_tamper_against_the_anchor`, `a_full_lane_pool_cannot_block_the_reapers_writes` (the fake bounds the lane pool and shows the node's own writes still land; preallocation itself is not modelled) |
 | Quiesce | `quiesce_freezes_the_lane_cgroup_and_accepts_frozen_holders`, `escaped_writer_blocks_export_and_is_named`, `halt_never_precedes_export`, `unreachable_node_stop_does_not_halt` |
 | Lease | `lease_arithmetic_properties` (`effective <= min(O,G) - M`; phases fit inside `H`), `timeline_matches_the_worked_example` (the only test that may hard-code policy numbers) |
-| Outputs | `export_three_answers`, `retry_is_a_fresh_window_that_carries_its_own_rescue`, `every_attempt_uses_a_fresh_operation_id`, `the_attempt_is_written_before_the_requiesce_and_the_call`, `a_leftover_in_flight_becomes_in_doubt_at_w0_and_the_call_scope_is_killed`, `a_crash_at_each_point_between_w1_and_w2_opens_the_next_n`, `exported_is_durable_before_delete_starts_and_a_crash_after_it_resumes_delete_without_exporting`, `a_failed_write_ends_the_tick_before_step_6`, `the_phase_becomes_exporting_at_w1b`, `a_reused_id_is_spent_whatever_the_first_attempt_answered`, `the_spent_fingerprint_ignores_t0_at_and_deadline_and_covers_commit_owner_expiry_slot_root_and_declarations`, `expires_at_is_pinned_for_the_incarnation_and_a_recomputed_one_turns_spent_into_the_general_error`, `a_spent_receipt_and_a_spent_error_are_recorded_apart`, `a_continuation_is_allowed_by_the_spent_w2_and_checked_just_before_its_w1b_on_the_at_it_writes`, `a_continuation_that_fails_its_checks_closes_the_window_in_w2w_with_no_attempt`, `a_counter_k_behind_needs_ceil_k_plus_1_over_calls_windows`, `each_window_quiesces_again_and_captures_after_its_own_t0_and_a_continuation_does_not`, `a_proof_quiesced_before_t0_is_refused_by_the_fake_and_so_is_one_captured_after_at_or_past_the_deadline`, `a_bundle_past_the_deadline_is_not_refused_by_the_door_and_the_reaper_checks_the_whole_chain_itself`, `a_staged_bundle_is_presented_again_only_when_the_whole_evidence_digest_matches` (a stash entry or another local ref changes it), `the_rescue_and_the_evidence_cover_every_local_ref_and_the_stash`, `a_failed_requiesce_calls_nothing_and_closes_the_attempt_not_called`, `a_window_with_too_little_left_calls_nothing`, `a_hung_requiesce_capture_or_call_is_abandoned_at_its_limit_the_child_is_killed_and_the_lock_released`, `a_hung_delete_or_verify_is_abandoned_at_its_budget_and_retried`, `the_wall_clock_stepping_back_cannot_stretch_the_lock_hold`, `the_operation_id_fits_the_owners_bound_and_the_prefix_matches_only_its_incarnation`, `at_exactly_300_seconds_is_accepted_and_beyond_it_closes_the_attempt_not_called_with_the_id_unspent_and_absent_from_the_listing`, `the_clock_check_precedes_the_spent_id_check`, `a_stall_parked_between_reading_at_and_the_cli_run_meets_the_bound_without_a_step`, `the_receipt_check_uses_the_current_answer_alone`, `a_clean_lane_exports_with_an_empty_rescue_and_needs_no_receipt_for_it`, `a_destination_on_the_node_is_a_partial_and_never_authorizes_delete` (a clean lane included), `a_declared_name_is_the_channels_output_id_and_remaining_keeps_the_code_beside_it`, `the_store_is_seeded_at_write_contract_and_a_declaration_mismatch_fails_it`, `an_mb_error_without_a_receipt_maps_as_the_taxonomy_says`, `w0_never_rewrites_a_durable_spent_answer_and_closes_the_window_spent`, `a_crash_between_a_spent_w2_and_its_continuation_leaves_a_window_w0_closes`, `window_calls_starts_at_zero_and_counts_each_w1b`, `a_request_level_refusal_is_a_refused_entry_with_no_output_id`, `covers_is_set_only_by_w0_and_w2_and_a_crash_between_w2_and_the_harvest_leaves_acked_below_covers`, `reconciliation_falls_back_to_the_newest_readable_copy_and_records_the_newer_unreadable_one`, `a_swept_or_refused_incarnation_reconciles_as_not_applicable`, `harvest_budget_is_in_the_margin_and_the_worked_example_ends_at_h`, `the_evidence_excludes_the_rescue_path_and_marks_an_absent_output`, `only_a_manifold_destination_is_off_the_node_and_a_tree_destination_counts_as_local`, `the_store_tag_is_read_by_exact_match_and_an_unknown_or_missing_store_fails_closed`, `reconciliation_never_counts_an_on_node_entry_as_held_and_lists_it_lost_with_node`, `a_clean_lane_with_a_local_only_output_is_a_partial_and_never_deletes`, `a_partial_answers_on_node_entry_is_never_added_to_receipts`, `the_capability_is_derived_from_the_configuration_not_from_a_bucket_being_named`, `the_journal_address_is_pinned_at_establish_and_a_changed_policy_does_not_redirect_the_read` (the test changes the configuration between the harvest and the read), `the_journal_key_includes_the_incarnation_and_the_credential_is_create_only`, `preflight_takes_the_channel_configuration_as_an_input`, `reconciliation_applies_to_every_row_that_armed_a_reaper_and_a_copy_proves_teardown_began`, `no_copy_asks_only_where_teardown_was_known_or_due`, `a_row_that_never_armed_is_not_applicable_with_every_field_set`, `unread_lists_an_output_once_and_never_lists_the_bundle_when_the_row_said_empty`, `a_spent_window_feeds_the_spent_counter_and_resets_the_refusal_counter`, `the_journal_prefix_is_validated_and_disjoint_from_the_object_prefix`, `the_stub_handoff_is_written_after_the_freeze_and_before_capture_under_the_outputs_allocation_and_never_dirties_the_checkout`, `a_failed_stub_write_closes_the_attempt_not_called`, `the_handoff_is_a_declared_large_evidence_output`, `a_clean_lane_that_wrote_its_own_handoff_still_proves_an_empty_rescue`, `declaration_invalid_refuses_duplicate_ids_or_paths_a_missing_or_second_bundle_a_forbidden_kind_a_path_outside_the_outputs_allocation_and_a_handoff_that_is_not_large_evidence`, `the_check_reads_the_destination_scheme_and_never_the_cold_storage_sentence`, `a_remote_declaration_refuses_a_coordination_text_output`, `the_journal_prefix_comes_from_configuration_at_establish_and_the_read_uses_the_recorded_pair`, `a_missing_name_or_a_differing_hash_is_a_partial_with_its_detail`, `answer_kinds_set_export_state_rescue_and_undeclared_as_the_table_says`, `receipts_only_grow_and_delete_never_rests_on_them`, `window_close_updates_the_ask_counters_once_per_window_and_resets_as_stated`, `the_refusal_counter_changes_reason_and_clock_bound_feeds_it`, `a_swept_or_refused_incarnation_opens_no_window_and_is_never_stranded`, `a_fire_between_stranded_windows_still_writes_the_row_and_sets_stranded_at_h`, `a_call_that_crosses_h_follows_the_answer_table`, `stranded_retries_follow_the_cadence_measured_from_the_persisted_window_start`, `partial_export_keeps_retrying_through_the_horizon_and_beyond_at_the_stranded_cadence`, `attempt_detail_is_bounded_to_the_policy_number_and_older_ids_derive_from_n`, `policy_validation_refuses_min_export_window_not_below_the_export_budget_counts_under_one_stranded_retry_below_poll_and_a_zero_harvest_budget_or_grace`, `declared_outputs_are_validated_and_an_absent_output_is_refused_output_missing`, `the_harvest_runs_after_the_window_and_after_delete_and_verify_and_before_step_6`, `a_failed_harvest_is_retried_every_fire_including_after_torn_down_and_never_gates_delete`, `a_harvest_covers_a_node_revision_and_an_older_copy_never_wins_even_after_a_clock_step_back`, `an_unknown_assignment_after_seeding_reads_as_node_error_and_differs_from_an_empty_listing_and_an_unreadable_copy`, `the_harvest_is_bounded_by_its_own_budget`, `reconciliation_reads_the_newest_harvest_at_gone_and_once_after_the_grace_and_is_then_final`, `all_is_one_operation_reading_exported_and_nothing_is_stitched_across_operations`, `an_accepted_empty_rescue_counts_as_held`, `best_operation_ties_go_to_the_later_in_journal_order`, `an_empty_listing_is_nothing_with_the_declared_outputs_missing_as_never_framed`, `identical_bytes_under_two_names_both_appear_in_objects`, `unread_keeps_the_nodes_last_report_labelled_node_reported_and_asks_once`, `a_backend_without_a_listing_an_off_node_destination_or_a_journal_harvest_is_refused_at_preflight`, `rescue_object_is_required_or_proven_empty`, `rescue_touches_no_branch`, `undeclared_bytes_stay_behind_and_the_receipt_says_so`, `stranded_outputs_are_not_deleted` |
+| Outputs | `export_three_answers`, `retry_is_a_fresh_window_that_carries_its_own_rescue`, `every_attempt_uses_a_fresh_operation_id`, `the_attempt_is_written_before_the_requiesce_and_the_call`, `a_leftover_in_flight_becomes_in_doubt_at_w0_and_the_call_scope_is_killed`, `a_crash_at_each_point_between_w1_and_w2_opens_the_next_n`, `exported_is_durable_before_delete_starts_and_a_crash_after_it_resumes_delete_without_exporting`, `a_failed_write_ends_the_tick_before_step_6`, `the_phase_becomes_exporting_at_w1b`, `a_reused_id_is_spent_whatever_the_first_attempt_answered`, `the_spent_fingerprint_ignores_t0_at_and_deadline_and_covers_commit_owner_expiry_slot_root_and_declarations`, `expires_at_is_pinned_for_the_incarnation_and_a_recomputed_one_turns_spent_into_the_general_error`, `a_spent_receipt_and_a_spent_error_are_recorded_apart`, `a_continuation_is_allowed_by_the_spent_w2_and_checked_just_before_its_w1b_on_the_at_it_writes`, `a_continuation_that_fails_its_checks_closes_the_window_in_w2w_with_no_attempt`, `a_counter_k_behind_needs_ceil_k_plus_1_over_calls_windows`, `each_window_quiesces_again_and_captures_after_its_own_t0_and_a_continuation_does_not`, `a_proof_quiesced_before_t0_is_refused_by_the_fake_and_so_is_one_captured_after_at_or_past_the_deadline`, `a_bundle_past_the_deadline_is_not_refused_by_the_door_and_the_reaper_checks_the_whole_chain_itself`, `a_staged_bundle_is_presented_again_only_when_the_whole_evidence_digest_matches` (a stash entry or another local ref changes it), `the_rescue_and_the_evidence_cover_every_local_ref_and_the_stash`, `a_failed_requiesce_calls_nothing_and_closes_the_attempt_not_called`, `a_window_with_too_little_left_calls_nothing`, `a_hung_requiesce_capture_or_call_is_abandoned_at_its_limit_the_child_is_killed_and_the_lock_released`, `a_hung_delete_or_verify_is_abandoned_at_its_budget_and_retried`, `the_wall_clock_stepping_back_cannot_stretch_the_lock_hold`, `the_operation_id_fits_the_owners_bound_and_the_prefix_matches_only_its_incarnation`, `at_exactly_300_seconds_is_accepted_and_beyond_it_closes_the_attempt_not_called_with_the_id_unspent_and_absent_from_the_listing`, `the_clock_check_precedes_the_spent_id_check`, `a_stall_parked_between_reading_at_and_the_cli_run_meets_the_bound_without_a_step`, `the_receipt_check_uses_the_current_answer_alone`, `a_clean_lane_exports_with_an_empty_rescue_and_needs_no_receipt_for_it`, `a_destination_on_the_node_is_a_partial_and_never_authorizes_delete` (a clean lane included), `a_declared_name_is_the_channels_output_id_and_remaining_keeps_the_code_beside_it`, `the_store_is_seeded_at_write_contract_and_a_declaration_mismatch_fails_it`, `an_mb_error_without_a_receipt_maps_as_the_taxonomy_says`, `w0_never_rewrites_a_durable_spent_answer_and_closes_the_window_spent`, `a_crash_between_a_spent_w2_and_its_continuation_leaves_a_window_w0_closes`, `window_calls_starts_at_zero_and_counts_each_w1b`, `a_request_level_refusal_is_a_refused_entry_with_no_output_id`, `covers_is_set_only_by_w0_and_w2_and_a_crash_between_w2_and_the_harvest_leaves_acked_below_covers`, `reconciliation_falls_back_to_the_newest_readable_copy_and_records_the_newer_unreadable_one`,  `harvest_budget_is_in_the_margin_and_the_worked_example_ends_at_h`, `the_evidence_excludes_the_rescue_path_and_marks_an_absent_output`, `only_a_manifold_destination_is_off_the_node_and_a_tree_destination_counts_as_local`, `the_store_tag_is_read_by_exact_match_and_an_unknown_or_missing_store_fails_closed`, `reconciliation_never_counts_an_on_node_entry_as_held_and_lists_it_lost_with_node`, `a_clean_lane_with_a_local_only_output_is_a_partial_and_never_deletes`, `a_partial_answers_on_node_entry_is_never_added_to_receipts`, `the_capability_is_derived_from_the_configuration_not_from_a_bucket_being_named`, `the_journal_address_is_pinned_at_establish_and_a_changed_policy_does_not_redirect_the_read` (the test changes the configuration between the harvest and the read), `the_journal_key_includes_the_incarnation_and_the_credential_is_create_only`, `preflight_takes_the_channel_configuration_as_an_input`, `reconciliation_applies_to_every_row_that_may_have_armed_a_reaper_and_a_copy_proves_teardown_began`, `the_incarnation_root_contains_the_checkout_and_the_outputs_allocation_and_a_link_out_is_refused`, `the_harvest_put_is_create_if_absent_and_already_exists_counts_as_acknowledged`, `a_lost_acknowledgement_converges_even_after_torn_down`, `the_actor_is_fixed_and_a_changed_generation_digest_would_be_the_general_error`, `a_local_cold_home_is_refused_at_preflight_and_either_the_capability_or_the_configuration_failing_refuses`, `journal_prefix_overlap_is_compared_by_path_segment`, `declared_paths_obey_the_channels_lexical_rule`, `the_unknown_assignment_text_is_pinned`, `an_exported_entry_with_a_wrong_hash_and_a_local_destination_gets_the_destination_code`, `no_copy_asks_only_where_teardown_was_known_or_due`, `a_row_with_arming_started_false_is_not_applicable_with_every_field_set_and_a_row_that_may_have_armed_is_read`, `arming_started_is_written_before_the_start_reaper_verb`, `the_ask_precedence_for_an_unread_reading`, `the_unread_bundle_rule_for_missing_and_unjudged`, `unread_lists_an_output_once_and_never_lists_the_bundle_when_the_row_said_empty`, `a_spent_window_feeds_the_spent_counter_and_resets_the_refusal_counter`, `the_journal_prefix_is_validated_and_disjoint_from_the_object_prefix`, `the_stub_handoff_is_written_after_the_freeze_and_before_the_evidence_digest_under_the_outputs_allocation_and_never_dirties_the_checkout`, `a_failed_stub_write_closes_the_attempt_not_called`, `the_handoff_is_a_declared_large_evidence_output`, `a_clean_lane_that_wrote_its_own_handoff_still_proves_an_empty_rescue`, `declaration_invalid_refuses_duplicate_ids_or_paths_a_missing_or_second_bundle_a_forbidden_kind_a_path_outside_the_outputs_allocation_and_a_handoff_that_is_not_large_evidence`, `the_check_reads_the_destination_scheme_and_never_the_cold_storage_sentence`, `a_remote_declaration_refuses_a_coordination_text_output`, `the_journal_prefix_comes_from_configuration_at_establish_and_the_read_uses_the_recorded_pair`, `a_missing_name_or_a_differing_hash_is_a_partial_with_its_detail`, `answer_kinds_set_export_state_rescue_and_undeclared_as_the_table_says`, `receipts_only_grow_and_delete_never_rests_on_them`, `window_close_updates_the_ask_counters_once_per_window_and_resets_as_stated`, `the_refusal_counter_changes_reason_and_clock_bound_feeds_it`, `a_swept_or_refused_incarnation_opens_no_window_and_is_never_stranded`, `a_fire_between_stranded_windows_still_writes_the_row_and_sets_stranded_at_h`, `a_call_that_crosses_h_follows_the_answer_table`, `stranded_retries_follow_the_cadence_measured_from_the_persisted_window_start`, `partial_export_keeps_retrying_through_the_horizon_and_beyond_at_the_stranded_cadence`, `attempt_detail_is_bounded_to_the_policy_number_and_older_ids_derive_from_n`, `policy_validation_refuses_min_export_window_not_below_the_export_budget_counts_under_one_stranded_retry_below_poll_and_a_zero_harvest_budget_or_grace`, `declared_outputs_are_validated_and_an_absent_output_is_refused_output_missing`, `the_harvest_runs_after_the_window_and_after_delete_and_verify_and_before_step_6`, `a_failed_harvest_is_retried_every_fire_including_after_torn_down_and_never_gates_delete`, `a_harvest_covers_a_node_revision_and_an_older_copy_never_wins_even_after_a_clock_step_back`, `an_unknown_assignment_after_seeding_reads_as_node_error_and_differs_from_an_empty_listing_and_an_unreadable_copy`, `the_harvest_is_bounded_by_its_own_budget`, `reconciliation_reads_the_newest_harvest_at_gone_and_once_after_the_grace_and_is_then_final`, `all_is_one_operation_reading_exported_and_nothing_is_stitched_across_operations`, `an_accepted_empty_rescue_counts_as_held`, `best_operation_ties_go_to_the_later_in_journal_order`, `an_empty_listing_is_nothing_with_the_declared_outputs_missing_as_never_framed`, `identical_bytes_under_two_names_both_appear_in_objects`, `unread_keeps_the_nodes_last_report_labelled_node_reported_and_asks_once`, `a_backend_without_a_listing_an_off_node_destination_or_a_journal_harvest_is_refused_at_preflight`, `rescue_object_is_required_or_proven_empty`, `rescue_touches_no_branch`, `undeclared_bytes_stay_behind_and_the_receipt_says_so`, `stranded_outputs_are_not_deleted` |
 | Teardown and stop | `stop_outcomes_are_typed_and_never_claim_release`, `delete_unverified_names_the_holder` |
 | Gone and doubt | `confirm_gone_needs_positive_evidence_at_any_time`, `observation_error_is_unknown`, `platform_held_node_unreachable_has_two_answers`, `doubt_becomes_one_ask`, `gone_is_a_tombstone`, `gone_is_a_tombstone_and_a_loss_report_is_never_pruned` |
 | Census | `reflinked_fake_charges_the_larger_figure`, `released_allocation_counts_zero_and_contract_counts_until_the_row_is_gone`, `contract_counts_until_the_row_is_gone`, `a_gap_never_reads_as_zero`, `intent_row_counts_face_before_any_pool_exists`, `stale_reading_is_a_gap`, `axes_coexist`, `two_occupancies_are_separate`, `unattributed_tree_gets_its_own_row_keyed_without_boot`, `stale_node_revision_is_refused`, `census_row_loads_fail_closed`, `incarnation_isolation`, `reaper_refuses_foreign_incarnation` |
@@ -1408,7 +1453,7 @@ awaiting its owner**, except the export attempt rule and the listing, which #348
   structured destination scheme says where bytes are (`tree:` and `cold:` and `local-only:` are on
   the node, `manifold:` is not), the raw journal put under a reserved, configured prefix is within the
   write-only credential's scope, and a pinned `expires_at` matches the spent fingerprint exactly. Still open
-  with the owner: the dispatch verb that seeds the node-local store (its arguments and any claim it needs);
+  with the owner: the exact `init` and `create` arguments that seed the node-local store (and the coordinator lane the reaper acts as);
   whether a SIGKILLed `mb` mid-journal-write leaves every frame whole or absent; where a remote lane's coordination text goes, since the channel keeps it in the
   tree; the durable home of the store beyond the harvest (today a checkout that will not outlive a
   node); and the ledger shape.
