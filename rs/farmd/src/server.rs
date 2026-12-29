@@ -5087,7 +5087,10 @@ fn https_upload_worker(state: &Path, who: &TokenRecord) -> bool {
         return false;
     };
     let mut raw = Vec::new();
-    if file.take(MAX_HTTPS_UPLOAD_WORKERS_FILE + 1).read_to_end(&mut raw).is_err()
+    if file
+        .take(MAX_HTTPS_UPLOAD_WORKERS_FILE + 1)
+        .read_to_end(&mut raw)
+        .is_err()
         || raw.len() as u64 > MAX_HTTPS_UPLOAD_WORKERS_FILE
     {
         return false;
@@ -5095,7 +5098,9 @@ fn https_upload_worker(state: &Path, who: &TokenRecord) -> bool {
     let Ok(workers) = serde_json::from_slice::<HashMap<String, String>>(&raw) else {
         return false;
     };
-    workers.get(&who.id).is_some_and(|hash| ct_eq(hash, &who.sha256))
+    workers
+        .get(&who.id)
+        .is_some_and(|hash| ct_eq(hash, &who.sha256))
 }
 
 /// Bodies over the ordinary size held in memory at the same time.
