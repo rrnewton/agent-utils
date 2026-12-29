@@ -701,7 +701,8 @@ enabled = true
 #                                  # (catch-up) read covers; not in the summary cache key
 #
 # Daily Discuss summaries (#3233). Off until daily_channels names a channel. Each named
-# channel then gets at most four summary chunks plus a merge per 24 hours over the prior day; a failed
+# channel then gets at most four summary chunks plus a merge per 24 hours over the prior day, plus at
+# most one small repair call described below; a failed
 # attempt still uses that day's turn, so nothing retries in a storm. A success becomes
 # the channel's current Discuss summary, with the old one kept in its timeline, and the
 # job never moves read state that stood before it ran. Entries are channel ids or *
@@ -719,22 +720,30 @@ enabled = true
 # channel, a provider whose threads the bridge can classify (Slack, or native Discord),
 # and daily_definition_request_channels below. Where any of those is missing, nothing
 # posts and the daily record names the reason.
+# The draft also gets checked against its own terms, once (#3464). The check itself is
+# free, registered terms the draft used without cheap grounding spend what's left of
+# the learning cap after the unknowns, and a repair call runs only where a grounded
+# definition the draft didn't see can gloss a term it used. That call carries the draft
+# and a bounded packet of definitions, never the messages again; a rewrite that loses
+# a section or a citation is refused and the draft stands. Undefined terms get marked
+# dangling rather than a call, since the model has nothing true to add about them.
 # Each run also appends one understanding record, quiet_unproven included
 # (#3447) to <state>/understanding/records.jsonl (0700 directory, 0600 file, kept whole):
 # the unknown-term count with the messages and words it came from, plus grounded, dangling
-# by reason and recurring-after-definition; one-click coverage is unmeasured until the
+# by reason, recurring-after-definition, which pass the summary numbers describe and
+# what the draft's own check found; one-click coverage is unmeasured until the
 # Discuss panel draws glossary links. There's no switch, because the
 # record only exists where daily_channels already named a channel, and a failed run writes
 # none, so a missing day stays no data rather than a zero.
 # daily_channels = []
 # daily_max_messages = 500    # 1 to 2000 messages read from the cache for one summary
 # daily_glossary_terms sizes two budgets, not one. Learning looks up at
-# most that many unknown terms, and reading standing terms' prose answers
+# most that many terms, unknowns first and then terms the draft used, and reading standing terms' prose answers
 # spends a separate budget of the same size at up to three model calls a
 # term, so a run can work on twice the number and an unanswered batch
 # can't stall the next day's learning. Answer fences and settled checks
 # are free for every standing term, since neither spends a model call.
-# Zero keeps the summary and skips the glossary cycle.
+# Zero keeps the summary and skips the glossary cycle, repair included.
 # daily_glossary_terms = 3    # 0 to 10, for each of the two budgets above
 # daily_ask_coding_agent = true   # absent: on for fresh Daily state, off where state already exists
 # Asking also needs daily_definition_request_channels (#3454): the daily

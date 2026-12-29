@@ -18,9 +18,13 @@
 //! reads its replies here, because an agent may have answered it, and
 //! an unposted prose intent becomes an envelope batch rather than
 //! posting words no bridge would admit. The page's manual Ask isn't
-//! in this module at all.
-//! There's no repair pass and there are no new candidate classes either,
-//! since `#3464` and `#3463` own those and need fixtures of their own.
+//! in this module at all. `#3464` added the summary's own check here:
+//! the draft's registered terms and reported unknowns, judged against
+//! the snapshot and whatever learning just verified, with a packet for
+//! at most one repair call where a grounded definition can actually
+//! help. There are still no new candidate classes, since `#3463` owns
+//! those and needs fixtures of its own, so a label nobody has registered
+//! or reported unknown stays unmeasured rather than guessed at.
 //!
 //! The warm-up is the one deliberate behaviour change, and the module
 //! documentation on [`assemble_warmup`] states what moved. A term arrives
@@ -36,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use crate::auth::Scope;
 use crate::glossary_dynamic::normalize;
 use crate::glossary_resolver::{
-    closure, occurrences, Definition, Origin, ResolveError, Spend, TermKey,
+    closure, occurrences, Definition, Origin, ResolveError, Spend, Status, TermKey,
 };
 use crate::model::{ChannelInfo, Message};
 use crate::state::AppState;
@@ -235,6 +239,46 @@ pub enum UnattemptedReason {
     /// sender class (`#3454`), so a request would post into a bridge
     /// that can't classify it. Nothing posts until it is.
     SenderClassNotConfigured,
+    /// A grounded definition didn't fit the one repair call's
+    /// definition packet, closure included (`#3464`).
+    RepairBound,
+    /// The draft itself was too large to send back for one repair,
+    /// so the check filed what it found and spent no call (`#3464`).
+    SummaryTooLarge,
+    /// `daily_glossary_terms` is zero, which skips the glossary cycle
+    /// and its repair call along with it (`#3464`).
+    GlossaryCycleDisabled,
+}
+
+impl UnattemptedReason {
+    /// The serialized name, for records that carry a reason as text.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TermCap => "term_cap",
+            Self::ModelBudget => "model_budget",
+            Self::AskingDisabled => "asking_disabled",
+            Self::QuestionExpired => "question_expired",
+            Self::AwaitingReply => "awaiting_reply",
+            Self::QuestionNotPosted => "question_not_posted",
+            Self::StandingQuestion => "standing_question",
+            Self::AlreadyAsked => "already_asked",
+            Self::StandingRequest => "standing_request",
+            Self::AttemptLimit => "attempt_limit",
+            Self::NotATerm => "not_a_term",
+            Self::ReaskTooSoon => "reask_too_soon",
+            Self::ThreadNotClassable => "thread_not_classable",
+            Self::EnvelopeTooLarge => "envelope_too_large",
+            Self::InvalidEnvelope => "invalid_envelope",
+            Self::BridgeDailyCap => "bridge_daily_cap",
+            Self::ChannelNotWritable => "channel_not_writable",
+            Self::IntentNotFiled => "intent_not_filed",
+            Self::SenderClassNotConfigured => "sender_class_not_configured",
+            Self::RepairBound => "repair_bound",
+            Self::SummaryTooLarge => "summary_too_large",
+            Self::GlossaryCycleDisabled => "glossary_cycle_disabled",
+        }
+    }
 }
 
 /// One term calibration didn't attempt, with the reason.
@@ -302,10 +346,10 @@ pub struct VerdictRecord {
     pub verdict: crate::definition_requests::AnswerVerdict,
 }
 
-/// One reported unknown and what learning made of it.
+/// One term learning was asked about and what it made of it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TermOutcomeRecord {
-    /// The term as the summary reported it.
+    /// The term as the summary reported it, or as its own check named it.
     pub term: String,
     /// The metric's exact outcome for it.
     pub outcome: TermOutcome,
@@ -324,11 +368,12 @@ pub struct LearningReceipt {
     /// Terms sent to the resolver, which is what this step charged
     /// against the run's term cap.
     pub term_budget_used: usize,
-    /// The exact outcome of every distinct term the summary reported.
+    /// The exact outcome of every distinct term the summary reported,
+    /// plus any registered term its own check sent behind them (`#3464`).
     pub outcomes: Vec<TermOutcomeRecord>,
     /// Resources the resolver spent on the batch.
     pub spend: SpendReceipt,
-    /// Reported terms nobody looked up. A term too long to look up isn't
+    /// Requested terms nobody looked up. A term too long to look up isn't
     /// here, because ineligible isn't unattempted; its outcome says so.
     pub unattempted: Vec<UnattemptedTerm>,
     /// Unknown terms the summary parser cut before calibration saw them.
@@ -351,13 +396,135 @@ pub struct LearningReceipt {
     pub unasked: Vec<UnattemptedTerm>,
 }
 
+/// The largest draft one repair call may carry back (`#3464`). The
+/// daily prompt asks for 3,600 characters, so this leaves a model that
+/// overshot some room without letting the check re-send a window's
+/// worth of text to gloss a few terms.
+pub const MAX_REPAIR_DRAFT_CHARS: usize = 6_000;
+/// The most definition text one repair call may carry, closures
+/// included. A term whose closure doesn't fit whole stays unattempted
+/// for the repair rather than arriving explaining pidgin with pidgin.
+pub const MAX_REPAIR_DEFINITION_CHARS: usize = 2_400;
+
+/// How one term the draft itself used came out of its check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryTermStatus {
+    /// A sourced definition closes, and the draft either saw it in the
+    /// warm-up or a repair carrying it wasn't accepted.
+    Grounded,
+    /// The one repair call carried a grounded definition the draft
+    /// hadn't seen, and the rewrite passed every check Daily makes.
+    Repaired,
+    /// No grounded definition stands, for the reason beside it. A
+    /// repair call can't invent one, so this is a mark and not a spend.
+    Dangling,
+    /// Work that could have helped didn't run: the learning cap, the
+    /// repair packet, or a bound on the draft itself.
+    Unattempted,
+    /// Too long or too many words to look up at all.
+    Ineligible,
+}
+
+/// One term the draft used, with what its check decided.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SummaryTermRecord {
+    /// The term as its definition spells it, else as the model reported it.
+    pub term: String,
+    /// Whether the draft's unknown-terms section named it.
+    pub reported_unknown: bool,
+    /// Whether the warm-up the draft was written from carried it.
+    pub in_warmup: bool,
+    /// The check's verdict.
+    pub status: SummaryTermStatus,
+    /// Why it dangles or why its turn didn't come, where one applies.
+    /// Dangling reasons are the resolver's names; unattempted ones are
+    /// [`UnattemptedReason`]'s serialized form.
+    pub reason: Option<String>,
+}
+
+/// What the one bounded repair pass did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepairOutcome {
+    /// No grounded definition the draft hadn't seen could help a term
+    /// it used, so no call ran. Dangling terms may still stand in the
+    /// receipt, since a call with nothing to teach would only pay the
+    /// model to guess or to delete claims.
+    #[default]
+    NotNeeded,
+    /// The rewrite kept its sections and citations and now stands.
+    Repaired,
+    /// The rewrite didn't pass Daily's checks, so the draft stands.
+    Rejected,
+    /// The model call itself failed, so the draft stands.
+    Failed,
+    /// A bound kept the call from running at all.
+    Skipped,
+}
+
+/// What checking one draft against its own terms did (`#3464`).
+///
+/// The terms are the draft's registered terms plus the reported
+/// unknowns it actually used, which is the whole set the existing
+/// extractor can name honestly. `targets` is narrower on purpose: a
+/// repair call runs only where the server holds a grounded definition
+/// the draft didn't see, whether learning just verified it or the
+/// warm-up's budget left it out.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairReceipt {
+    /// Every checked term, in check order.
+    pub terms: Vec<SummaryTermRecord>,
+    /// Terms the repair call carried definitions for.
+    pub targets: Vec<String>,
+    /// What the pass did.
+    pub outcome: RepairOutcome,
+    /// Why a rewrite was rejected or a call skipped, by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The model failure, redacted, where the call itself failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    /// Model calls spent: zero, or the one repair.
+    pub model_calls: usize,
+    /// Characters that call carried, system prompt included.
+    pub input_chars: usize,
+    /// Characters it answered with, where it answered.
+    pub output_chars: usize,
+    /// Milliseconds the call took.
+    pub model_ms: u64,
+}
+
+impl RepairReceipt {
+    /// This receipt as the understanding record counts it, terms left
+    /// behind where they belong.
+    #[must_use]
+    pub fn counts(&self) -> crate::understanding::RepairCounts {
+        let mut counts = crate::understanding::RepairCounts {
+            checked: self.terms.len(),
+            model_calls: self.model_calls,
+            ..crate::understanding::RepairCounts::default()
+        };
+        for term in &self.terms {
+            match term.status {
+                SummaryTermStatus::Grounded => counts.grounded += 1,
+                SummaryTermStatus::Repaired => counts.repaired += 1,
+                SummaryTermStatus::Dangling => counts.dangling += 1,
+                SummaryTermStatus::Unattempted => counts.unattempted += 1,
+                SummaryTermStatus::Ineligible => counts.ineligible += 1,
+            }
+        }
+        counts
+    }
+}
+
 /// What one daily run's calibration spent and left alone.
 ///
 /// Daily resets this when it files an attempt and fills it in as the
 /// steps run, so a quiet day, a failed summary and a filed summary each
-/// leave a receipt that describes the run they actually had. `warmup`
-/// and `learning` stay absent where the run never reached them, rather
-/// than reading as steps that spent nothing.
+/// leave a receipt that describes the run they actually had. `warmup`,
+/// `learning` and `repair` stay absent where the run never reached
+/// them, rather than reading as steps that spent nothing.
 ///
 /// The state file is version 2, and only `calibration` itself
 /// defaults there. The nested receipt types carry no blanket field
@@ -374,6 +541,10 @@ pub struct CalibrationReceipt {
     pub warmup: Option<WarmupReceipt>,
     /// Learning from the summary's unknown terms, where a summary stood.
     pub learning: Option<LearningReceipt>,
+    /// The draft checked against its own terms (`#3464`), where a
+    /// summary stood. Absent from a receipt an older build filed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<RepairReceipt>,
 }
 
 fn note_failure(state: &AppState, glossary: &mut ChannelGlossary, why: String) {
@@ -2342,11 +2513,34 @@ pub struct LearningRequest<'a> {
     pub unknowns_reported: bool,
     /// Distinct terms the summary reported, in its order.
     pub unknown_terms: &'a [String],
+    /// Registered terms the draft used that cheap grounding doesn't
+    /// cover and the model didn't report (`#3464`). They spend what's
+    /// left of the same cap, after the unknowns, because the model
+    /// already said the unknowns stopped it and a check shouldn't
+    /// raise the day's lookup bill to help itself.
+    pub summary_terms: &'a [String],
     /// Reported terms the parser cut before this list.
     pub unknown_terms_cut_by_parser: usize,
     /// The period the summary covered, `[from_ms, until_ms)`, as a
     /// definition request reports it.
     pub period: (i64, i64),
+}
+
+/// What learning returns: its receipt, and the sourced definitions it
+/// holds for the terms it was asked about.
+///
+/// Daily repairs from these rather than taking another snapshot, since
+/// a snapshot pays one source check per learned row in the channel and
+/// the check would then cost more on a mature glossary than the terms
+/// it can gloss are worth. The definitions are the ones learning's own
+/// snapshot already checked, with a freshly verified exact term
+/// replacing a moved row; a prefix hit contributes nothing, because a
+/// shorter name's gloss isn't the reported phrase's meaning.
+pub struct Learning {
+    /// The receipt Daily files.
+    pub receipt: LearningReceipt,
+    /// Sourced exact definitions for requested terms, fresh ones included.
+    pub definitions: Vec<Definition>,
 }
 
 /// One term cheap evidence didn't ground, with what the resolver held
@@ -2509,16 +2703,17 @@ fn record_observed_uses(
 /// after it in seed order. A standing
 /// batch no longer blocks today's, though (`#3455`): each day asks what
 /// that day couldn't ground, in the current week's thread, while
-/// earlier batches wait in theirs. No summary term is checked and nothing is
-/// rewritten, because the repair pass is `#3464` and this receipt is what
-/// it will repair from.
+/// earlier batches wait in theirs. Registered terms the draft used
+/// without cheap grounding join the batch behind the unknowns
+/// (`#3464`), under the same cap rather than a second one, and what
+/// this returns is what Daily repairs from.
 pub async fn learn_after_summary(
     state: &AppState,
     channel: &ChannelInfo,
     request: LearningRequest<'_>,
     glossary: &mut ChannelGlossary,
     host: &mut Host<'_>,
-) -> LearningReceipt {
+) -> Learning {
     let cap = state.config.summaries.daily_glossary_terms;
     // Terms clean here, at the entry, and the cleaned string serves
     // dedupe, the defined check, the seed and the receipt alike. A
@@ -2531,6 +2726,16 @@ pub async fn learn_after_summary(
         .iter()
         .map(|term| crate::definition_requests::clean_term(term).unwrap_or_else(|| term.clone()))
         .collect();
+    // The unknowns keep their order and their first claim on the cap.
+    // A summary-only term is work the check found, so it fills what's
+    // left and reads unattempted where nothing is.
+    let requested: Vec<String> = unknown_terms
+        .iter()
+        .cloned()
+        .chain(request.summary_terms.iter().map(|term| {
+            crate::definition_requests::clean_term(term).unwrap_or_else(|| term.clone())
+        }))
+        .collect();
     let held = crate::glossary_resolver::snapshot(state, channel.id.as_str()).await;
     record_observed_uses(state, channel, request.messages, &held, &unknown_terms);
     let mut receipt = LearningReceipt {
@@ -2541,7 +2746,7 @@ pub async fn learn_after_summary(
     let mut seen = std::collections::HashSet::new();
     let mut outcomes: Vec<(String, TermOutcome)> = Vec::new();
     let mut candidates = Vec::new();
-    for term in &unknown_terms {
+    for term in &requested {
         if !seen.insert(normalize(term)) {
             continue;
         }
@@ -2571,6 +2776,20 @@ pub async fn learn_after_summary(
         }
     }
     receipt.term_budget_used = candidates.len();
+    // Sourced exact definitions this snapshot already checked, reviewed
+    // first. The resolution below replaces a moved row where it verifies
+    // a fresh one, and nothing here reads the glossary again.
+    let mut definitions: Vec<Definition> = Vec::new();
+    for definition in held.definitions() {
+        if definition.sourced
+            && seen.contains(&normalize(&definition.term))
+            && !definitions
+                .iter()
+                .any(|held| normalize(&held.term) == normalize(&definition.term))
+        {
+            definitions.push(definition);
+        }
+    }
     let mut unresolved = Vec::new();
     // One resolution for the batch. Calibration still decides how many
     // terms it sends and in what order; only the model calls form a shared
@@ -2630,6 +2849,19 @@ pub async fn learn_after_summary(
         }
         crate::glossary_lookup_log::file(state, &mut record, jiff::Timestamp::now()).await;
         use crate::glossary_resolver::SeedState;
+        // An exact sourced hit joins what Daily may repair from, saved
+        // or not: the resolver verified an explicit definition either
+        // way, and an append that failed doesn't make the gloss false.
+        if answer.state == SeedState::Found && normalize(&answer.term) == normalize(&term) {
+            if let Some(definition) = nodes
+                .get(&answer.key)
+                .and_then(|node| node.definition.clone())
+                .filter(|definition| definition.sourced)
+            {
+                definitions.retain(|held| normalize(&held.term) != normalize(&definition.term));
+                definitions.push(definition);
+            }
+        }
         if let Some(error) = answer.error.take() {
             outcomes.push((term.clone(), TermOutcome::LookupError));
             unresolved.push(unresolved_of(
@@ -2715,7 +2947,10 @@ pub async fn learn_after_summary(
         .map(|(term, outcome)| TermOutcomeRecord { term, outcome })
         .collect();
     if unresolved.is_empty() {
-        return receipt;
+        return Learning {
+            receipt,
+            definitions,
+        };
     }
     ensure_attempts(glossary);
     if let Some(reason) = asking_refusal(state, channel, host) {
@@ -2731,7 +2966,10 @@ pub async fn learn_after_summary(
         }
         let terms: Vec<String> = unresolved.iter().map(|held| held.term.clone()).collect();
         receipt.unasked = unattempted(&terms, reason);
-        return receipt;
+        return Learning {
+            receipt,
+            definitions,
+        };
     }
     ask_coding_agent(
         state,
@@ -2743,7 +2981,362 @@ pub async fn learn_after_summary(
         host,
     )
     .await;
-    receipt
+    Learning {
+        receipt,
+        definitions,
+    }
+}
+
+/// One term a draft used, before learning has its say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedTerm {
+    /// Identity inside the check, wrong-case suffix included.
+    pub key: TermKey,
+    /// The definition's spelling where one stands, else the reported one.
+    pub term: String,
+    /// Whether the draft's unknown-terms section named it.
+    pub reported_unknown: bool,
+    /// Whether the warm-up the draft was written from carried it.
+    pub in_warmup: bool,
+}
+
+/// A draft's own terms, and the ones worth a lookup it didn't report.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SummaryCheck {
+    /// Reported unknowns the draft used, in its order, then registered
+    /// terms it used without reporting them, in key order.
+    pub terms: Vec<CheckedTerm>,
+    /// Registered terms above that cheap grounding doesn't cover: a
+    /// learned row whose source moved, in practice. A sourced term
+    /// whose dependency dangles isn't here, because looking the term
+    /// itself up short-circuits to the row already held and would
+    /// spend a cap slot to learn nothing.
+    pub lookup_terms: Vec<String>,
+}
+
+/// Check one draft against the terms the server can name (`#3464`).
+///
+/// This is the whole deterministic half, and it's pure: registered
+/// definitions occurring in the draft, plus reported unknowns the
+/// draft actually used, both by the resolver's one matching rule.
+/// Unknowns the draft didn't use stay learning's business alone, and
+/// a label nobody has registered or reported isn't invented here —
+/// `#3463` owns that extractor, and the metric still calls it
+/// unmeasured. Running this on the final draft only, never per chunk,
+/// is what keeps a busy day's check the price of one summary.
+#[must_use]
+pub fn check_summary_terms(
+    summary: &str,
+    definitions: &[Definition],
+    unknown_terms: &[String],
+    warmup_terms: &[String],
+) -> SummaryCheck {
+    let mut by_key: BTreeMap<TermKey, Definition> = BTreeMap::new();
+    for definition in definitions {
+        by_key
+            .entry(normalize(&definition.term))
+            .or_insert_with(|| definition.clone());
+    }
+    let in_warmup: BTreeSet<String> = warmup_terms.iter().map(|term| normalize(term)).collect();
+    let mut terms: Vec<CheckedTerm> = Vec::new();
+    let mut seen: BTreeSet<TermKey> = BTreeSet::new();
+    // Cleaned the way learning cleans them, so a tab inside a model's
+    // term doesn't make the check and the lookup disagree about which
+    // string the draft used.
+    for term in unknown_terms {
+        let term = crate::definition_requests::clean_term(term).unwrap_or_else(|| term.clone());
+        if occurrences(summary, &term, false) == 0 {
+            continue;
+        }
+        let norm = normalize(&term);
+        let held = by_key.get(&norm);
+        // Wrong case of a case-sensitive definition is not that term,
+        // exactly as the metric's extractor has it.
+        let key = match held {
+            Some(definition) if definition.case_sensitive && definition.term != term => {
+                format!("{norm}\u{1}{term}")
+            }
+            _ => norm.clone(),
+        };
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        terms.push(CheckedTerm {
+            term: match held {
+                Some(definition) if key == norm => definition.term.clone(),
+                _ => term,
+            },
+            in_warmup: key == norm && in_warmup.contains(&norm),
+            key,
+            reported_unknown: true,
+        });
+    }
+    for (key, definition) in &by_key {
+        if seen.contains(key)
+            || occurrences(summary, &definition.term, definition.case_sensitive) == 0
+        {
+            continue;
+        }
+        seen.insert(key.clone());
+        terms.push(CheckedTerm {
+            key: key.clone(),
+            term: definition.term.clone(),
+            reported_unknown: false,
+            in_warmup: in_warmup.contains(key),
+        });
+    }
+    let lookup_terms = terms
+        .iter()
+        .filter(|term| {
+            !term.reported_unknown
+                && by_key
+                    .get(&term.key)
+                    .is_some_and(|definition| !definition.sourced)
+        })
+        .map(|term| term.term.clone())
+        .collect();
+    SummaryCheck {
+        terms,
+        lookup_terms,
+    }
+}
+
+/// One repair pass as calibration planned it, before Daily spends it.
+pub struct RepairPlan {
+    /// The receipt so far. Daily sets the outcome and the spend once
+    /// the call has run or plainly hasn't; a plan with targets reads
+    /// `NotNeeded` until then, and no receipt files in that state.
+    pub receipt: RepairReceipt,
+    /// Definitions the call may carry, each target's closure whole.
+    pub definitions: Vec<Definition>,
+    /// Every definition the server holds after learning, for the
+    /// metric's summary terms. The metric's candidates keep the
+    /// snapshot from before the draft, so a repair can't flatter what
+    /// the draft understood.
+    pub final_definitions: Vec<Definition>,
+}
+
+/// Judge a checked draft after learning, and pack at most one repair.
+///
+/// The cost rule lives here. A call is planned only where a grounded
+/// definition the draft didn't see can gloss a term it used — learning
+/// verified one, or the warm-up's budget left a known closure out.
+/// Undefined and dangling terms get a mark rather than a call, since
+/// the model has nothing true to add about them and the coding-agent
+/// request is already where their meaning comes from. A term the
+/// warm-up did carry gets no second showing either, however firmly
+/// the model still reported it unknown: repeating the same input at
+/// summary length is the spend this pass exists to avoid, and the
+/// recurring count already names that failure.
+///
+/// Budget exhaustion stays unattempted in every direction. A term the
+/// learning cap deferred reads unattempted rather than dangling, a
+/// closure that doesn't fit the definition packet whole does the
+/// same, and a draft too large to send back skips the call outright.
+#[must_use]
+pub fn plan_summary_repair(
+    check: &SummaryCheck,
+    definitions: &[Definition],
+    learned: &[Definition],
+    learning: &LearningReceipt,
+    unknown_terms: &[String],
+    term_cap: usize,
+    draft_chars: usize,
+) -> RepairPlan {
+    let mut combined: BTreeMap<TermKey, Definition> = BTreeMap::new();
+    for definition in definitions {
+        combined
+            .entry(normalize(&definition.term))
+            .or_insert_with(|| definition.clone());
+    }
+    for definition in learned {
+        let key = normalize(&definition.term);
+        let replace = combined.get(&key).is_none_or(|held| {
+            (!held.sourced && definition.sourced)
+                || (held.origin == Origin::Learned && definition.origin == Origin::Reviewed)
+        });
+        if replace {
+            combined.insert(key, definition.clone());
+        }
+    }
+    // Unknowns nobody could define stay edges, so a definition leaning
+    // on one dangles. An unknown learning just defined doesn't: the
+    // draft couldn't understand it, but the repair can be shown it,
+    // and flagging it here would keep its dependents dangling for a
+    // reason the packet itself removes.
+    let mut undefined: BTreeMap<TermKey, String> = BTreeMap::new();
+    for term in unknown_terms {
+        let term = crate::definition_requests::clean_term(term).unwrap_or_else(|| term.clone());
+        let norm = normalize(&term);
+        let key = match combined.get(&norm) {
+            Some(definition) if definition.case_sensitive && definition.term != term => {
+                format!("{norm}\u{1}{term}")
+            }
+            Some(_) => continue,
+            None => norm,
+        };
+        undefined.entry(key).or_insert(term);
+    }
+    let seeds: Vec<TermKey> = check
+        .terms
+        .iter()
+        .filter(|term| combined.contains_key(&term.key))
+        .map(|term| term.key.clone())
+        .collect();
+    let closed = closure(&combined, &undefined, &seeds);
+    let outcomes: BTreeMap<String, &TermOutcome> = learning
+        .outcomes
+        .iter()
+        .map(|held| (normalize(&held.term), &held.outcome))
+        .collect();
+    let deferred: BTreeMap<String, UnattemptedReason> = learning
+        .unattempted
+        .iter()
+        .map(|held| (normalize(&held.term), held.reason))
+        .collect();
+
+    let mut records: Vec<SummaryTermRecord> = Vec::new();
+    for term in &check.terms {
+        let outcome = outcomes.get(&normalize(&term.term)).copied();
+        let (status, reason) = match outcome {
+            Some(TermOutcome::Capped) => (
+                SummaryTermStatus::Unattempted,
+                Some(
+                    deferred
+                        .get(&normalize(&term.term))
+                        .copied()
+                        .unwrap_or(UnattemptedReason::TermCap)
+                        .as_str()
+                        .to_owned(),
+                ),
+            ),
+            Some(TermOutcome::Ineligible) => (SummaryTermStatus::Ineligible, None),
+            _ => match combined.get(&term.key) {
+                Some(definition) => {
+                    if outcome == Some(&TermOutcome::LookupError) && !definition.sourced {
+                        (SummaryTermStatus::Dangling, Some("lookup_error".to_owned()))
+                    } else {
+                        match closed.nodes.get(&term.key).map(|node| node.status) {
+                            Some(Status::Grounded) => (SummaryTermStatus::Grounded, None),
+                            Some(Status::Dangling(why)) => {
+                                (SummaryTermStatus::Dangling, Some(why.as_str().to_owned()))
+                            }
+                            Some(Status::Unattempted(why)) => (
+                                SummaryTermStatus::Unattempted,
+                                Some(why.as_str().to_owned()),
+                            ),
+                            Some(Status::Ineligible) => (SummaryTermStatus::Ineligible, None),
+                            None => (
+                                SummaryTermStatus::Dangling,
+                                Some("no_definition".to_owned()),
+                            ),
+                        }
+                    }
+                }
+                None => (
+                    SummaryTermStatus::Dangling,
+                    Some(
+                        if outcome == Some(&TermOutcome::LookupError) {
+                            "lookup_error"
+                        } else {
+                            "no_definition"
+                        }
+                        .to_owned(),
+                    ),
+                ),
+            },
+        };
+        records.push(SummaryTermRecord {
+            term: term.term.clone(),
+            reported_unknown: term.reported_unknown,
+            in_warmup: term.in_warmup,
+            status,
+            reason,
+        });
+    }
+
+    // Reported unknowns first, since the model said those stopped it,
+    // then the rest in check order.
+    let mut eligible: Vec<usize> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| record.status == SummaryTermStatus::Grounded && !record.in_warmup)
+        .map(|(index, _)| index)
+        .collect();
+    eligible.sort_by_key(|index| (!records[*index].reported_unknown, *index));
+
+    let mut receipt = RepairReceipt::default();
+    let mut packet: Vec<TermKey> = Vec::new();
+    if eligible.is_empty() {
+        // Nothing a call could teach. The terms above still say what
+        // dangles and what the cap left alone.
+    } else if term_cap == 0 || draft_chars > MAX_REPAIR_DRAFT_CHARS {
+        let why = if term_cap == 0 {
+            UnattemptedReason::GlossaryCycleDisabled
+        } else {
+            UnattemptedReason::SummaryTooLarge
+        };
+        for index in eligible {
+            records[index].status = SummaryTermStatus::Unattempted;
+            records[index].reason = Some(why.as_str().to_owned());
+        }
+        receipt.outcome = RepairOutcome::Skipped;
+        receipt.reason = Some(why.as_str().to_owned());
+    } else {
+        let mut chars = 0_usize;
+        for index in eligible {
+            // The target's closure whole, target first: a gloss that
+            // leans on another registered term arrives with that term,
+            // or the repair would trade one label for the next.
+            let mut reachable: Vec<TermKey> = Vec::new();
+            let mut waiting = vec![check.terms[index].key.clone()];
+            while let Some(key) = waiting.pop() {
+                if !combined.contains_key(&key) || reachable.contains(&key) {
+                    continue;
+                }
+                reachable.push(key.clone());
+                waiting.extend(
+                    closed
+                        .edges
+                        .iter()
+                        .filter(|edge| edge.from == key)
+                        .map(|edge| edge.to.clone()),
+                );
+            }
+            let fresh: Vec<TermKey> = reachable
+                .into_iter()
+                .filter(|key| !packet.contains(key))
+                .collect();
+            let cost: usize = fresh
+                .iter()
+                .map(|key| {
+                    let held = &combined[key];
+                    held.term.chars().count() + held.definition.chars().count() + 6
+                })
+                .sum();
+            if chars.saturating_add(cost) > MAX_REPAIR_DEFINITION_CHARS {
+                records[index].status = SummaryTermStatus::Unattempted;
+                records[index].reason = Some(UnattemptedReason::RepairBound.as_str().to_owned());
+                continue;
+            }
+            chars += cost;
+            packet.extend(fresh);
+            receipt.targets.push(records[index].term.clone());
+        }
+        if receipt.targets.is_empty() {
+            receipt.outcome = RepairOutcome::Skipped;
+            receipt.reason = Some(UnattemptedReason::RepairBound.as_str().to_owned());
+        }
+    }
+    receipt.terms = records;
+    RepairPlan {
+        receipt,
+        definitions: packet
+            .iter()
+            .filter_map(|key| combined.get(key).cloned())
+            .collect(),
+        final_definitions: combined.into_values().collect(),
+    }
 }
 
 fn mentions(content: &str, term: &str) -> bool {
@@ -4041,5 +4634,182 @@ mod tests {
             crate::definition_requests::stem("daily-glossary", "spaces/A", "1"),
             crate::definition_requests::stem("daily-glossary", "spaces:A", "1")
         );
+    }
+
+    fn learning_of(
+        outcomes: &[(&str, TermOutcome)],
+        unattempted: &[(&str, UnattemptedReason)],
+    ) -> LearningReceipt {
+        LearningReceipt {
+            outcomes: outcomes
+                .iter()
+                .map(|(term, outcome)| TermOutcomeRecord {
+                    term: (*term).to_owned(),
+                    outcome: outcome.clone(),
+                })
+                .collect(),
+            unattempted: unattempted
+                .iter()
+                .map(|(term, reason)| UnattemptedTerm {
+                    term: (*term).to_owned(),
+                    reason: *reason,
+                })
+                .collect(),
+            ..LearningReceipt::default()
+        }
+    }
+
+    #[test]
+    fn the_check_names_what_the_draft_used_and_repairs_only_what_it_didnt_see() {
+        let mut harbor = learned("harbor", "the place work waits");
+        harbor.dependencies = vec!["splice".to_owned()];
+        let mut row = reviewed("Row", "one tracked unit");
+        row.case_sensitive = true;
+        let definitions = vec![
+            reviewed("lane", "one workstream"),
+            reviewed("gate", "the validation run a change must pass"),
+            harbor,
+            row,
+            held("moonbase", "an old gloss", Origin::Learned, false),
+        ];
+        let unknowns = vec!["quiesce".to_owned(), "zeta".to_owned(), "row".to_owned()];
+        let summary = "The lane ran quiesce at the gate. Moonbase and harbor held the row.";
+        let check = check_summary_terms(summary, &definitions, &unknowns, &["lane".to_owned()]);
+        let names: Vec<&str> = check.terms.iter().map(|term| term.term.as_str()).collect();
+        assert_eq!(
+            names,
+            ["quiesce", "row", "gate", "harbor", "lane", "moonbase"],
+            "unknowns the draft didn't use and labels nobody registered stay out"
+        );
+        assert_eq!(
+            check.lookup_terms,
+            ["moonbase"],
+            "only the moved row is worth a lookup; harbor would short-circuit to itself"
+        );
+
+        let learning = learning_of(
+            &[
+                ("quiesce", TermOutcome::DefinedAfterSummary),
+                ("row", TermOutcome::AlreadyDefined),
+                ("moonbase", TermOutcome::Capped),
+            ],
+            &[("moonbase", UnattemptedReason::TermCap)],
+        );
+        let plan = plan_summary_repair(
+            &check,
+            &definitions,
+            &[learned("quiesce", "waiting for the gate to finish")],
+            &learning,
+            &unknowns,
+            2,
+            summary.chars().count(),
+        );
+        assert_eq!(
+            plan.receipt.targets,
+            ["quiesce", "gate"],
+            "the fresh unknown first, then the known closure the warm-up left out"
+        );
+        let packet: Vec<&str> = plan
+            .definitions
+            .iter()
+            .map(|held| held.term.as_str())
+            .collect();
+        assert_eq!(packet, ["quiesce", "gate"], "closures arrive whole, once");
+        let record = |term: &str| {
+            plan.receipt
+                .terms
+                .iter()
+                .find(|held| held.term == term)
+                .expect("checked term")
+        };
+        assert_eq!(record("lane").status, SummaryTermStatus::Grounded);
+        assert!(record("lane").in_warmup);
+        assert_eq!(record("harbor").status, SummaryTermStatus::Dangling);
+        assert_eq!(
+            record("harbor").reason.as_deref(),
+            Some("missing_dependency")
+        );
+        assert_eq!(
+            record("row").status,
+            SummaryTermStatus::Dangling,
+            "wrong case of a case-sensitive term isn't that term"
+        );
+        assert_eq!(
+            record("moonbase").status,
+            SummaryTermStatus::Unattempted,
+            "the cap deferred it, so it doesn't read as unknown"
+        );
+        assert_eq!(record("moonbase").reason.as_deref(), Some("term_cap"));
+        assert_eq!(plan.receipt.counts().checked, 6);
+        assert_eq!(plan.receipt.counts().unattempted, 1);
+    }
+
+    #[test]
+    fn a_call_with_nothing_to_teach_is_never_planned() {
+        let definitions = vec![
+            reviewed("lane", "one workstream"),
+            held("moonbase", "an old gloss", Origin::Learned, false),
+        ];
+        let unknowns = vec!["lane".to_owned(), "quiesce".to_owned()];
+        let check = check_summary_terms(
+            "The lane ran quiesce under moonbase.",
+            &definitions,
+            &unknowns,
+            &["lane".to_owned()],
+        );
+        let learning = learning_of(
+            &[
+                ("lane", TermOutcome::AlreadyDefined),
+                ("quiesce", TermOutcome::NotFound),
+                ("moonbase", TermOutcome::NotFound),
+            ],
+            &[],
+        );
+        let plan = plan_summary_repair(&check, &definitions, &[], &learning, &unknowns, 3, 100);
+        assert!(
+            plan.receipt.targets.is_empty(),
+            "the warm-up already showed lane, and nobody defined the rest"
+        );
+        assert_eq!(plan.receipt.outcome, RepairOutcome::NotNeeded);
+        assert_eq!(plan.receipt.counts().dangling, 2);
+        assert_eq!(plan.receipt.counts().model_calls, 0);
+    }
+
+    #[test]
+    fn every_repair_budget_leaves_its_term_unattempted() {
+        // A closure past the packet, a draft past its bound, and a
+        // switched-off cycle all say the same kind of thing: work that
+        // could have helped didn't run.
+        let big = reviewed("alpha", &"a long story ".repeat(300));
+        let definitions = vec![big, reviewed("gate", "the validation run")];
+        let check = check_summary_terms("Alpha met the gate.", &definitions, &[], &[]);
+        let learning = learning_of(&[], &[]);
+        let plan = plan_summary_repair(&check, &definitions, &[], &learning, &[], 3, 100);
+        assert_eq!(
+            plan.receipt.targets,
+            ["gate"],
+            "a smaller closure still fits behind one that doesn't"
+        );
+        let alpha = &plan.receipt.terms[0];
+        assert_eq!(alpha.status, SummaryTermStatus::Unattempted);
+        assert_eq!(alpha.reason.as_deref(), Some("repair_bound"));
+
+        for (cap, draft, why) in [
+            (3, MAX_REPAIR_DRAFT_CHARS + 1, "summary_too_large"),
+            (0, 100, "glossary_cycle_disabled"),
+        ] {
+            let plan = plan_summary_repair(&check, &definitions, &[], &learning, &[], cap, draft);
+            assert!(plan.receipt.targets.is_empty(), "{why}");
+            assert_eq!(plan.receipt.outcome, RepairOutcome::Skipped);
+            assert_eq!(plan.receipt.reason.as_deref(), Some(why));
+            assert!(
+                plan.receipt
+                    .terms
+                    .iter()
+                    .all(|term| term.status == SummaryTermStatus::Unattempted),
+                "{why}: {:?}",
+                plan.receipt.terms
+            );
+        }
     }
 }

@@ -864,13 +864,17 @@ pub struct SummariesConfig {
     /// vibe-talk-glossary-calibration`). Empty, the default, means the daily
     /// job spends nothing at all. Naming a channel is the operator's explicit
     /// decision to spend at most four summary chunks plus a merge per channel per 24 hours,
-    /// plus the bounded glossary lookups below.
+    /// plus the bounded glossary lookups below and at most one repair
+    /// call carrying the draft and a few verified definitions, never
+    /// the window again (`#3464`).
     pub daily_channels: Vec<String>,
     /// The most messages one daily summary reads from its channel's cache.
     /// The context builder caps the body text again, so this bounds both the
     /// cache walk and what one model call can carry.
     pub daily_max_messages: usize,
-    /// The most unknown terms one daily run looks up for one channel,
+    /// The most terms one daily run looks up for one channel — the
+    /// unknowns the model reported first, then registered terms its
+    /// draft used without cheap grounding (`#3464`) —
     /// and also the size of the separate budget that run spends reading
     /// standing terms' prose answers (`#3455`). A run can therefore
     /// work on twice this many terms: the whole cap for learning, plus
@@ -878,8 +882,11 @@ pub struct SummariesConfig {
     /// prose extraction, so one unanswered batch can't stall the next
     /// day's learning. Reading an answer fence and checking whether a
     /// term already settled are free for every standing term, however
-    /// many stand, because neither spends a model call. Zero keeps the
-    /// summary and skips the glossary cycle.
+    /// many stand, because neither spends a model call. Checking the
+    /// draft against its own terms is free in the same way, and its
+    /// one repair call runs only where a grounded definition the
+    /// draft didn't see can gloss a term it used. Zero keeps the
+    /// summary and skips the glossary cycle, repair included.
     pub daily_glossary_terms: usize,
     /// Whether terms Discuss couldn't ground cheaply may be put to the
     /// channel's coding agent, in one weekly thread per channel with a

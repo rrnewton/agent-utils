@@ -3,7 +3,9 @@
 //!
 //! The job stays off until `[summaries] daily_channels` names a channel.
 //! Each named channel then gets at most four summary chunks plus a merge per 24 hours over
-//! the prior day, and a failed attempt still uses that day's turn: the
+//! the prior day, plus at most one small repair call where a grounded
+//! definition can gloss a term the draft used (`#3464`), and a failed
+//! attempt still uses that day's turn: the
 //! attempt time is filed before the model is asked, so a broken backend
 //! can't turn a 15-minute check into a retry storm. A success becomes the
 //! channel's current Discuss summary, with the summary it replaced kept in
@@ -20,7 +22,10 @@
 //! lookup a reader's WTF? press uses, capped per channel per day. This
 //! module schedules those steps around the fetch and the model calls
 //! and files the receipt they return, which names what calibration
-//! spent and what it left unattempted.
+//! spent and what it left unattempted. The draft stands before any of
+//! that spends, and the repair replaces it only where the rewrite
+//! keeps its sections, its citations and its own terms, so a crash or
+//! a bad rewrite leaves the summary the reader already had.
 //!
 //! Enabling Daily enables the whole cycle, asking included, and
 //! `daily_ask_coding_agent` is the kill switch rather than a second
@@ -332,7 +337,7 @@ pub async fn run_forever(state: AppState) {
         max_messages = state.config.summaries.daily_max_messages,
         glossary_terms = state.config.summaries.daily_glossary_terms,
         ask_coding_agent = ?state.config.summaries.daily_ask_coding_agent,
-        "daily Discuss summaries are ON: at most four summary chunks plus a merge per named channel per 24 hours"
+        "daily Discuss summaries are ON: at most four summary chunks plus a merge and one bounded repair per named channel per 24 hours"
     );
     let mut every = tokio::time::interval(CHECK_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -740,12 +745,31 @@ async fn run_channel(
     } else {
         ""
     };
+    let shown: Vec<crate::catchup::ShownEntry> = chunks
+        .iter()
+        .flat_map(|chunk| chunk.shown.clone())
+        .collect();
     // The metric's own snapshot, so the warm-up and the record can't
     // disagree about a source that moved between two glossary reads.
+    // The window is the bodies the kept chunks show (`#3464`), not a
+    // second rendering of the whole period: that rendering cut bodies
+    // at different places and kept chunks the cap had discarded, so a
+    // term nobody was shown could spend warm-up room a shown term
+    // needed, while a term a chunk showed whole could be cut out of
+    // the rendering and rank as absent. This is also the whole of the
+    // grounding before summarising, and it's free. The candidates the
+    // server can name then are registered terms alone, and looking a
+    // dangling one up before the model has said it matters would spend
+    // the day's cap on terms the summary may never use.
+    let shown_text = shown
+        .iter()
+        .map(|entry| entry.body.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     let warmup = crate::glossary_calibration::discuss_warmup_from(
         state,
         channel.id.as_str(),
-        &built.prompt,
+        &shown_text,
         &definitions,
     );
     if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
@@ -912,6 +936,7 @@ async fn run_channel(
                 summary: Box::new(old),
             });
     }
+    let draft_summary = summary.clone();
     record.current_summary = Some(summary);
     state
         .store
@@ -962,11 +987,23 @@ async fn run_channel(
 
     // The summary stands before the glossary cycle spends anything else, so
     // a crash during a lookup doesn't leave the receipt calling the day old.
+    // The repair keeps that order (`#3464`): it works from what learning
+    // verified and replaces the draft only once a rewrite has passed, so
+    // nothing the cycle does can lose the summary a reader already has.
     if let Err(why) = save_state(path, daily) {
         tracing::error!(channel = %channel.id, why = %why, "daily receipt save failed after summary");
     }
+    // One pure check of the final draft, merge output included where the
+    // day chunked. Checking chunk summaries too would pay for terms the
+    // merge may not even keep.
+    let check = crate::glossary_calibration::check_summary_terms(
+        &raw,
+        &definitions,
+        &unknown_terms,
+        &warmup_terms,
+    );
     let mut glossary = take_glossary(daily, channel.id.as_str());
-    let learning = {
+    let learned = {
         let mut persist =
             |held: &crate::glossary_calibration::ChannelGlossary,
              learning: Option<&crate::glossary_calibration::LearningReceipt>| {
@@ -987,6 +1024,7 @@ async fn run_channel(
                 messages: &messages,
                 unknowns_reported: parsed_unknowns.reported,
                 unknown_terms: &unknown_terms,
+                summary_terms: &check.lookup_terms,
                 unknown_terms_cut_by_parser: parsed_unknowns
                     .listed
                     .saturating_sub(unknown_terms.len()),
@@ -998,18 +1036,61 @@ async fn run_channel(
         .await
     };
     put_glossary(daily, channel.id.as_str(), &glossary);
-    let cycle: Vec<(String, crate::understanding::TermOutcome)> = learning
+    let cycle: Vec<(String, crate::understanding::TermOutcome)> = learned
+        .receipt
         .outcomes
         .iter()
         .map(|held| (held.term.clone(), held.outcome.clone()))
         .collect();
+    let mut plan = crate::glossary_calibration::plan_summary_repair(
+        &check,
+        &definitions,
+        &learned.definitions,
+        &learned.receipt,
+        &unknown_terms,
+        state.config.summaries.daily_glossary_terms,
+        raw.chars().count(),
+    );
     if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
-        held.calibration.learning = Some(learning);
+        held.calibration.learning = Some(learned.receipt);
     }
     // The question path already saved its receipt so far; asking off, a
     // standing question and a day with nothing unresolved post nothing,
-    // so this is the save that covers them before the metric files.
+    // so this is the save that covers them before the repair spends.
     file_receipt(path, daily, channel.id.as_str(), "learning");
+    let repaired = run_repair(
+        state,
+        channel,
+        &agent,
+        &check,
+        &mut plan,
+        &FiledDraft {
+            raw: &raw,
+            summary: &draft_summary,
+            messages: &messages,
+            owner: &owner,
+            provider: &provider,
+            unknown_terms: &unknown_terms,
+            warmup_terms: &warmup_terms,
+        },
+    )
+    .await;
+    let (raw, summary_pass, cited_messages) = match &repaired {
+        Some((text, summary)) => (text.clone(), "repaired", summary.cited_ids.len()),
+        None => (raw, "draft", cited_messages),
+    };
+    let repair_counts = plan.receipt.counts();
+    if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
+        // The filed summary and this state drop a repaired term from
+        // what the reader is told wasn't understood. Learning's
+        // receipt and the metric's unknown count keep the draft's own
+        // list, because that's what the model reported before help.
+        if let Some((_, summary)) = &repaired {
+            held.unknown_terms = summary.unknown_terms.clone();
+        }
+        held.calibration.repair = Some(plan.receipt);
+    }
+    file_receipt(path, daily, channel.id.as_str(), "repair");
     let newly_learned: Vec<String> = daily
         .channels
         .get(channel.id.as_str())
@@ -1021,10 +1102,6 @@ async fn run_channel(
                 .collect()
         })
         .unwrap_or_default();
-    let shown: Vec<crate::catchup::ShownEntry> = chunks
-        .iter()
-        .flat_map(|chunk| chunk.shown.clone())
-        .collect();
     file_understanding(
         state,
         channel,
@@ -1056,6 +1133,7 @@ async fn run_channel(
                 .map(|m| crate::glossary::word_count(&crate::catchup::plain_body(m)))
                 .sum(),
             shown,
+            summary_pass: summary_pass.to_owned(),
             summary: raw,
             cited_messages,
             unknown_terms,
@@ -1065,9 +1143,233 @@ async fn run_channel(
             glossary_budget_remaining: state.config.summaries.daily_glossary_terms,
             learned_from_pending,
             newly_learned,
+            summary_definitions: plan.final_definitions,
+            repair: repair_counts,
         },
     );
     Ok(())
+}
+
+/// The draft as it stands, with what a repair has to judge a rewrite
+/// against.
+struct FiledDraft<'a> {
+    raw: &'a str,
+    summary: &'a crate::contract::DiscussSummary,
+    messages: &'a [crate::model::Message],
+    owner: &'a crate::owner::Owner,
+    provider: &'a str,
+    unknown_terms: &'a [String],
+    warmup_terms: &'a [String],
+}
+
+/// Spend the one repair call calibration planned, where it planned one
+/// (`#3464`), and file the rewrite only where it earns the draft's place.
+///
+/// The checks are the draft's own, tightened where a rewrite could
+/// quietly lose something. Sections must keep exactly the product/ops
+/// shape, the citation set must match the draft's surviving citations
+/// — an invented or owner citation the draft's packet dropped isn't
+/// shown to the repair at all — and the rewrite may name no checked
+/// term the draft didn't use, beyond the definitions it was given. A
+/// failure, a rejection or an unchanged answer leaves the draft
+/// standing and ends the pass, because a second call arguing with the
+/// first is exactly the loop this bound exists to prevent.
+async fn run_repair(
+    state: &AppState,
+    channel: &ChannelInfo,
+    agent: &std::sync::Arc<dyn crate::summarize::Summarizer>,
+    check: &crate::glossary_calibration::SummaryCheck,
+    plan: &mut crate::glossary_calibration::RepairPlan,
+    draft: &FiledDraft<'_>,
+) -> Option<(String, crate::contract::DiscussSummary)> {
+    use crate::glossary_calibration::{RepairOutcome, SummaryTermStatus};
+    if plan.receipt.targets.is_empty() {
+        return None;
+    }
+    let cited: std::collections::HashSet<crate::model::MessageId> =
+        draft.summary.cited_ids.iter().cloned().collect();
+    let clean = crate::catchup::validate_cites(draft.raw, &cited);
+    let definitions: Vec<(String, String)> = plan
+        .definitions
+        .iter()
+        .map(|held| (held.term.clone(), held.definition.clone()))
+        .collect();
+    let packet_chars: usize = definitions
+        .iter()
+        .map(|(term, definition)| term.chars().count() + definition.chars().count() + 6)
+        .sum();
+    let system = crate::catchup::DAILY_REPAIR_SYSTEM_PROMPT;
+    let prompt = crate::catchup::daily_repair_prompt(&clean, &definitions);
+    plan.receipt.model_calls = 1;
+    plan.receipt.input_chars = system.chars().count() + prompt.chars().count();
+    let began = std::time::Instant::now();
+    let answer = agent.complete_prompt(system, &prompt).await;
+    plan.receipt.model_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(error) => {
+            plan.receipt.outcome = RepairOutcome::Failed;
+            plan.receipt.failure = Some(crate::diagnostics::redacted(&error.to_string(), state));
+            return None;
+        }
+    };
+    plan.receipt.output_chars = answer.chars().count();
+    // The draft's unknown list is the record; a terms section the
+    // rewrite adds anyway comes off here rather than replacing it.
+    let (raw, _) = crate::catchup::split_unknown_terms(&answer);
+    let repaired_terms = crate::glossary_calibration::check_summary_terms(
+        &raw,
+        &plan.final_definitions,
+        draft.unknown_terms,
+        draft.warmup_terms,
+    );
+    // The draft's terms, plus the packet's own, which may join the
+    // prose as glosses.
+    let allowed_keys: std::collections::HashSet<String> = check
+        .terms
+        .iter()
+        .map(|term| term.key.clone())
+        .chain(
+            plan.definitions
+                .iter()
+                .map(|held| crate::glossary_dynamic::normalize(&held.term)),
+        )
+        .collect();
+    let why = if raw.trim() == clean.trim() {
+        Some("unchanged")
+    } else if raw.chars().count() > clean.chars().count() + packet_chars + 400 {
+        Some("too_large")
+    } else if raw.chars().count() * 3 < clean.chars().count() * 2 {
+        // Glossing a few terms doesn't shrink a summary by a third.
+        // Something that did has dropped claims no citation check can
+        // see, because uncited claims leave no token behind.
+        Some("too_short")
+    } else if crate::catchup::product_ops_sections(&raw).is_none() {
+        Some("sections")
+    } else if crate::catchup::cited_ids_in(&raw)
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>()
+        != cited
+    {
+        Some("citations")
+    } else if repaired_terms
+        .terms
+        .iter()
+        .any(|term| !allowed_keys.contains(&term.key))
+    {
+        Some("new_terms")
+    } else {
+        None
+    };
+    if let Some(why) = why {
+        plan.receipt.outcome = RepairOutcome::Rejected;
+        plan.receipt.reason = Some(why.to_owned());
+        return None;
+    }
+    let crate::catchup::AnswerPacket {
+        text,
+        cited_ids,
+        trusted,
+        footer_links,
+    } = crate::catchup::answer_packet(
+        &raw,
+        draft.messages,
+        draft.owner,
+        crate::catchup::CiteScope {
+            provider: draft.provider,
+            channel: channel.id.as_str(),
+            view: "flat",
+            scope_thread: None,
+        },
+        crate::catchup::AnswerPolicies {
+            outside: crate::catchup::OutsideCites::Drop,
+            owner: crate::catchup::OwnerCites::Drop,
+            footer: crate::catchup::Footer::Cited,
+        },
+    );
+    let mut summary = draft.summary.clone();
+    summary.text_html = crate::render::body_html_catchup(
+        &text,
+        crate::render::markup_for(&state.config, channel),
+        &trusted,
+    );
+    summary.text = text;
+    summary.cited_ids = cited_ids;
+    summary.cited_addresses = Some({
+        let mut held: Vec<_> = trusted.into_iter().collect();
+        held.sort();
+        held
+    });
+    summary.footer_links = footer_links;
+    let targets: std::collections::HashSet<String> = plan
+        .receipt
+        .targets
+        .iter()
+        .map(|term| crate::glossary_dynamic::normalize(term))
+        .collect();
+    summary
+        .unknown_terms
+        .retain(|term| !targets.contains(&crate::glossary_dynamic::normalize(term)));
+    summary.stamp.model_ms = summary.stamp.model_ms.saturating_add(plan.receipt.model_ms);
+    summary.stamp.total_ms = summary.stamp.total_ms.saturating_add(plan.receipt.model_ms);
+    summary.stamp.input_chars = summary
+        .stamp
+        .input_chars
+        .saturating_add(plan.receipt.input_chars);
+    summary.stamp.output_chars = raw.chars().count();
+    summary.stamp.unknown_term_count = summary.unknown_terms.len();
+
+    // Replace the draft in place, timeline untouched, and only where
+    // the draft still stands. A manual summary that landed while the
+    // cycle ran is the reader's newer word on the channel, and a
+    // repair of yesterday's draft mustn't clobber it.
+    let channel_key = ChannelId(channel.id.as_str().to_owned());
+    let lock = state.discuss_record_lock(channel.id.as_str(), "");
+    let _guard = lock.lock().await;
+    let mut record = match state.store.discuss_record(&channel_key, "").await {
+        Ok(record) => record.unwrap_or_default(),
+        Err(error) => {
+            plan.receipt.outcome = RepairOutcome::Failed;
+            plan.receipt.failure = Some(crate::diagnostics::redacted(&error.to_string(), state));
+            return None;
+        }
+    };
+    let still_draft = record.current_summary.as_ref().is_some_and(|held| {
+        held.view == draft.summary.view
+            && held.created_ms == draft.summary.created_ms
+            && held.text == draft.summary.text
+    });
+    if !still_draft {
+        plan.receipt.outcome = RepairOutcome::Rejected;
+        plan.receipt.reason = Some("summary_replaced".to_owned());
+        return None;
+    }
+    record.current_summary = Some(summary.clone());
+    if let Err(error) = state
+        .store
+        .put_discuss_record(&channel_key, "", &record)
+        .await
+    {
+        plan.receipt.outcome = RepairOutcome::Failed;
+        plan.receipt.failure = Some(crate::diagnostics::redacted(&error.to_string(), state));
+        return None;
+    }
+    drop(_guard);
+    for term in &mut plan.receipt.terms {
+        if targets.contains(&crate::glossary_dynamic::normalize(&term.term)) {
+            term.status = SummaryTermStatus::Repaired;
+            term.reason = None;
+        }
+    }
+    plan.receipt.outcome = RepairOutcome::Repaired;
+    tracing::info!(
+        channel = %channel.id,
+        targets = plan.receipt.targets.len(),
+        input_chars = plan.receipt.input_chars,
+        model_ms = plan.receipt.model_ms,
+        "daily Discuss summary repaired once"
+    );
+    Some((raw, summary))
 }
 
 /// Write one run's understanding record, warning rather than failing. The
