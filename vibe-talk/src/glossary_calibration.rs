@@ -22,9 +22,11 @@
 //! the draft's registered terms and reported unknowns, judged against
 //! the snapshot and whatever learning just verified, with a packet for
 //! at most one repair call where a grounded definition can actually
-//! help. There are still no new candidate classes, since `#3463` owns
-//! those and needs fixtures of its own, so a label nobody has registered
-//! or reported unknown stays unmeasured rather than guessed at.
+//! help. There are still no new candidate classes here: `#3463`
+//! counts label shapes in the metric with fixtures of their own, and
+//! counting is the whole of it, so a label nobody has registered or
+//! reported unknown spends no learning budget on the strength of its
+//! capitalisation.
 //!
 //! The warm-up is the one deliberate behaviour change, and the module
 //! documentation on [`assemble_warmup`] states what moved. A term arrives
@@ -3031,9 +3033,9 @@ pub struct SummaryCheck {
 /// draft actually used, both by the resolver's one matching rule.
 /// Unknowns the draft didn't use stay learning's business alone, and
 /// a label nobody has registered or reported isn't invented here —
-/// `#3463` owns that extractor, and the metric still calls it
-/// unmeasured. Running this on the final draft only, never per chunk,
-/// is what keeps a busy day's check the price of one summary.
+/// `#3463` counts that shape in the metric, where a false positive
+/// costs a number rather than a model call. Running this on the final
+/// draft only, never per chunk, is what keeps a busy day's check the price of one summary.
 #[must_use]
 pub fn check_summary_terms(
     summary: &str,

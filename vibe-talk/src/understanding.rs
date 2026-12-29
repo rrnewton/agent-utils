@@ -36,7 +36,7 @@ use crate::glossary_resolver::{occurrences, Status};
 pub use crate::glossary_resolver::{Definition, Origin};
 
 /// Shape version.
-pub const RECORD_VERSION: u32 = 4;
+pub const RECORD_VERSION: u32 = 5;
 /// The series a record belongs to: candidate extractor plus the
 /// grounding rules its snapshot was taken under.
 ///
@@ -103,7 +103,21 @@ pub const RECORD_VERSION: u32 = 4;
 /// record shape moved with it ([`RECORD_VERSION`] 4): `summary_pass`
 /// and the repair counts, both absent from an older record, which
 /// reads as a draft nobody checked because that's what it was.
-pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v6";
+///
+/// `v7` (`#3463`) counts the reference shapes the shown bodies held,
+/// beside the candidates rather than inside them. Candidates,
+/// grounded rates and the denominator don't move — a label shape
+/// isn't a term anybody defined, and folding one in would change
+/// what "understood" means to flatter or punish a day for its caps
+/// words. The series still splits, because a `v6` record's absent
+/// reference counts are no data and pooling them as zeros would
+/// invent a quiet week. Resolver evidence also scopes its defining
+/// sources to the channel in this version, so a term another
+/// channel defined now reads as a miss the coding agent gets asked
+/// about, which moves learning outcomes on its own. The record shape
+/// moved with it ([`RECORD_VERSION`] 5): `reference_extractor` and
+/// the counts, both absent from an older record.
+pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v7";
 /// State subdirectory.
 pub const RECORD_SUBDIR: &str = "understanding";
 /// Record file.
@@ -433,6 +447,17 @@ pub struct UnderstandingRecord {
     /// summary stood or an older build wrote the record.
     #[serde(default)]
     pub repair: RepairCounts,
+    /// The reference extractor that counted the shown bodies
+    /// (`#3463`), empty from a record an older build wrote. Empty
+    /// means the counts beside it are no data, never a measured zero.
+    #[serde(default)]
+    pub reference_extractor: String,
+    /// Reference shapes in the shown bodies, counted. Labels nobody
+    /// registered or reported, addresses carried whole, bare issue
+    /// and short references, and closed-list deictic phrases; see
+    /// [`crate::glossary_references`] for what each shape doesn't claim.
+    #[serde(default)]
+    pub references: crate::glossary_references::ReferenceCounts,
     /// Denominators.
     pub denominators: Denominators,
     /// Views.
@@ -703,6 +728,21 @@ pub fn record(facts: &RunFacts) -> UnderstandingRecord {
         summary_terms,
         defined_candidates_seen: defined_seen,
     };
+    // Reference shapes read the shown bodies alone (`#3463`), so a
+    // missing unknown heading doesn't unmeasure them and a repaired
+    // summary can't change them. Known labels stay with the
+    // candidates, which already carry their status.
+    let known: BTreeSet<String> = definitions
+        .keys()
+        .cloned()
+        .chain(unknowns.values().map(|term| normalize(term)))
+        .collect();
+    let bodies: Vec<&str> = facts
+        .shown
+        .iter()
+        .map(|entry| entry.body.as_str())
+        .collect();
+    let references = crate::glossary_references::reference_shapes(&bodies, &known).counts();
     let reported = facts.unknowns_reported;
     UnderstandingRecord {
         v: RECORD_VERSION,
@@ -731,18 +771,31 @@ pub fn record(facts: &RunFacts) -> UnderstandingRecord {
             facts.summary_pass.clone()
         },
         repair: facts.repair,
+        reference_extractor: crate::glossary_references::REFERENCE_EXTRACTOR.into(),
+        references,
         rates: rates_capped(&denominators, &views, reported, facts.unknowns_capped),
         denominators,
         views,
+        // What the shapes don't claim, named one remainder at a time
+        // (`#3463`). A label's meaning, a bare reference's target, a
+        // deictic phrase's antecedent, configured id rules, ordinary
+        // pronouns, ambiguous definitions and model-proposed
+        // dependencies all need evidence this record hasn't got, and
+        // fixture precision isn't live precision.
         not_measured: [
             "one_click_discuss_panel",
             "ambiguous_scope",
-            "deictic_reference",
-            "unresolved_direct_reference",
             "redefined_or_ambiguous",
-            "acronyms_and_labels_nobody_registered",
             "definitions_the_glossary_does_not_hold",
             "unregistered_pidgin_inside_definitions",
+            "unregistered_pidgin_beyond_label_shapes",
+            "label_shape_meanings",
+            "direct_reference_targets",
+            "configured_reference_ids",
+            "deictic_antecedent_resolution",
+            "ordinary_pronouns_and_demonstratives",
+            "model_proposed_dependencies",
+            "reference_shape_live_precision",
             "thread_replies_cache_never_held",
         ]
         .iter()
@@ -777,6 +830,14 @@ pub struct Aggregate {
     /// The draft checks, summed. Counts alone, as every aggregate here.
     #[serde(default)]
     pub repair: RepairCounts,
+    /// Reference extractors seen; empty where no record measured the
+    /// shapes, which is how an aggregate says no data.
+    #[serde(default)]
+    pub reference_extractors: Vec<String>,
+    /// Reference shapes, summed. Distinct counts stay record-distinct,
+    /// as candidates do, since an aggregate holds no names.
+    #[serde(default)]
+    pub references: crate::glossary_references::ReferenceCounts,
     /// Models seen.
     pub models: Vec<String>,
     /// Unmeasured views union.
@@ -861,7 +922,8 @@ fn aggregate(records: &[UnderstandingRecord]) -> Aggregate {
         extractor: extractor.clone(),
         ..Aggregate::default()
     };
-    let (mut models, mut not_measured) = (BTreeSet::new(), BTreeSet::new());
+    let (mut models, mut not_measured, mut reference_extractors) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     for (i, r) in records
         .iter()
         .filter(|r| r.extractor == extractor)
@@ -895,6 +957,10 @@ fn aggregate(records: &[UnderstandingRecord]) -> Aggregate {
             models.insert(r.model.clone());
         }
         not_measured.extend(r.not_measured.clone());
+        if !r.reference_extractor.is_empty() {
+            reference_extractors.insert(r.reference_extractor.clone());
+            out.references.add(r.references);
+        }
         add_denominators(&mut out.denominators, &r.denominators);
         add_views(&mut out.views, &r.views, i == 0);
         if r.unknowns_reported && !r.unknowns_capped {
@@ -908,6 +974,7 @@ fn aggregate(records: &[UnderstandingRecord]) -> Aggregate {
     }
     out.models = models.into_iter().collect();
     out.not_measured = not_measured.into_iter().collect();
+    out.reference_extractors = reference_extractors.into_iter().collect();
     out.rates = rates(
         &out.reported_denominators,
         &out.reported_views,
@@ -1076,8 +1143,26 @@ pub fn run_report_counted(
             .map(|(k, n)| format!("{k} {n}"))
             .collect::<Vec<_>>()
             .join(", ");
+        // An aggregate no reference extractor ever counted says so,
+        // because its zeros are an older record's silence.
+        let references = if a.reference_extractors.is_empty() {
+            "reference shapes unmeasured".to_owned()
+        } else {
+            format!(
+                "reference shapes [{}] {} labels ({} occurrences), {} linked ({}), {} bare ({}), {} deictic phrases ({})",
+                a.reference_extractors.join(", "),
+                a.references.labels,
+                a.references.label_occurrences,
+                a.references.linked_references,
+                a.references.linked_occurrences,
+                a.references.bare_references,
+                a.references.bare_occurrences,
+                a.references.deictic_phrases,
+                a.references.deictic_occurrences,
+            )
+        };
         format!(
-            "{name} [{}]: {} records ({} reported, {} unreported, {} capped, {} truncated, {} empty, {} quiet-unproven), {} shown messages, {} shown words, {} system messages excluded; {} unknown terms on reported days; grounded {}/{} reported candidates, reported-unknown-defined {}, dangling {} ({}), capped {}, ineligible {}, unmeasured {}, recurring {}/{}, sourced summary terms {}/{} (panel links unmeasured), {} cited; draft check {} terms, {} repaired in {} records, {} dangling, {} unattempted, {} repair calls; not measured: {}\n",
+            "{name} [{}]: {} records ({} reported, {} unreported, {} capped, {} truncated, {} empty, {} quiet-unproven), {} shown messages, {} shown words, {} system messages excluded; {} unknown terms on reported days; grounded {}/{} reported candidates, reported-unknown-defined {}, dangling {} ({}), capped {}, ineligible {}, unmeasured {}, recurring {}/{}, sourced summary terms {}/{} (panel links unmeasured), {} cited; draft check {} terms, {} repaired in {} records, {} dangling, {} unattempted, {} repair calls; {}; not measured: {}\n",
             a.extractor,
             a.records,
             a.reported_records,
@@ -1113,6 +1198,7 @@ pub fn run_report_counted(
             a.repair.dangling,
             a.repair.unattempted,
             a.repair.model_calls,
+            references,
             a.not_measured.join(", ")
         )
     };
@@ -1387,7 +1473,7 @@ mod tests {
             model_calls: 1,
         };
         let r = record(&f);
-        assert_eq!(r.v, 4);
+        assert_eq!(r.v, 5);
         assert_eq!(r.summary_pass, "repaired");
         assert_eq!(r.denominators.candidates, draft.denominators.candidates);
         assert_eq!(r.views.grounded, draft.views.grounded);
@@ -1430,5 +1516,87 @@ mod tests {
             serde_json::from_str(&older.to_string()).expect("an older record still reads");
         assert_eq!(older.summary_pass, "");
         assert_eq!(older.repair, RepairCounts::default());
+    }
+    #[test]
+    fn reference_shapes_are_counted_beside_the_candidates() {
+        // `#3463`: the shown bodies carry a label nobody registered,
+        // an address, a bare issue and a phrase that points outside
+        // itself. The candidates don't move, because a shape isn't a
+        // term with a status, and the export carries counts alone.
+        let mut f = busy();
+        f.shown.push(shown(
+            "Row 7 needs #3463, and the above is at https://example.com/plan",
+        ));
+        let r = record(&f);
+        assert_eq!(
+            r.denominators.candidates,
+            record(&busy()).denominators.candidates
+        );
+        assert_eq!(
+            r.reference_extractor,
+            crate::glossary_references::REFERENCE_EXTRACTOR
+        );
+        assert_eq!(
+            (
+                r.references.labels,
+                r.references.linked_references,
+                r.references.bare_references,
+                r.references.deictic_phrases
+            ),
+            (1, 1, 1, 1),
+            "{:?}",
+            r.references
+        );
+        for remainder in [
+            "label_shape_meanings",
+            "direct_reference_targets",
+            "configured_reference_ids",
+            "deictic_antecedent_resolution",
+            "ordinary_pronouns_and_demonstratives",
+            "model_proposed_dependencies",
+            "reference_shape_live_precision",
+            "ambiguous_scope",
+        ] {
+            assert!(
+                r.not_measured.iter().any(|held| held == remainder),
+                "{remainder} should stay named unmeasured: {:?}",
+                r.not_measured
+            );
+        }
+        let text = run_report(std::slice::from_ref(&r), 7, false, 86_400_000);
+        assert!(
+            text.contains("reference shapes [shown-reference-shapes/v1] 1 labels"),
+            "{text}"
+        );
+        let json = run_report(std::slice::from_ref(&r), 7, true, 86_400_000);
+        assert!(
+            !json.contains("Row 7") && !json.contains("example.com"),
+            "{json}"
+        );
+
+        // A known label is a candidate already, and a missing heading
+        // doesn't unmeasure the shapes the bodies plainly held.
+        f.definitions
+            .push(defined("Row 7", "the widget build", Origin::Reviewed));
+        f.unknowns_reported = false;
+        f.unknown_terms.clear();
+        let r = record(&f);
+        assert_eq!(r.references.labels, 0);
+        assert_eq!(r.references.bare_references, 1);
+
+        // An older record's silence stays silence in the report.
+        let mut older: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&record(&busy())).unwrap()).unwrap();
+        let object = older.as_object_mut().unwrap();
+        object.remove("reference_extractor");
+        object.remove("references");
+        object["v"] = serde_json::json!(4);
+        object["extractor"] = serde_json::json!("shown-glossary-terms-plus-reported-unknowns/v6");
+        let older: UnderstandingRecord =
+            serde_json::from_str(&older.to_string()).expect("an older record still reads");
+        assert!(older.reference_extractor.is_empty());
+        let text = run_report(std::slice::from_ref(&older), 7, false, 86_400_000);
+        assert!(text.contains("reference shapes unmeasured"), "{text}");
+        assert!(!text.contains("0 labels"), "{text}");
     }
 }

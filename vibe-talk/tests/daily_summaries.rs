@@ -3411,16 +3411,25 @@ async fn evidence_from_another_channel_reaches_the_model_and_not_the_thread() {
     let mut other = message_at(
         base - 2 * HOUR,
         "agent",
-        "Moonbase OTHER-CHANNEL-MARKER owns the nightly cache sweep for this team, \
-         and moonbase runs before the first gate of the day.",
+        "Moonbase means the nightly cache sweep OTHER-CHANNEL-MARKER runs \
+         before the first gate of the day.",
     );
     other.channel_id = ChannelId(testing::READ_CHANNEL.to_owned());
+    let other_id = other.id.as_str().to_owned();
     backend.add(vec![other]);
     let (state, summarizer, dir) =
         cached_state_at(backend.clone(), &loop_config(10), base + 40 * DAY).await;
     fill_channel(&state, testing::READ_CHANNEL, TimelineView::Flat, None).await;
-    let mut answers = vec![summary_reporting(&["moonbase"])];
-    answers.extend(nulls(1));
+    // `#3463`: the model chooses the foreign definition anyway. Code
+    // turns it away, so Daily asks its own coding agent rather than
+    // learning another team's meaning.
+    let answers = vec![
+        summary_reporting(&["moonbase"]),
+        format!(
+            "{{\"term\":\"moonbase\",\"definition\":\"the nightly cache sweep\",\
+             \"source_kind\":\"message\",\"source_id\":\"{other_id}\"}}"
+        ),
+    ];
     run_day(
         &state,
         &backend,
@@ -3456,6 +3465,16 @@ async fn evidence_from_another_channel_reaches_the_model_and_not_the_thread() {
         .expect("posts")
         .iter()
         .all(|post| !post.contains("OTHER-CHANNEL-MARKER")));
+    assert!(
+        vibe_talk::glossary_dynamic::load_entries(dir.path()).is_empty(),
+        "another channel's definition landed in this glossary"
+    );
+    let asked: Vec<&str> = held.pending_requests[0]
+        .terms
+        .iter()
+        .map(|term| term.term.as_str())
+        .collect();
+    assert_eq!(asked, ["moonbase"], "Daily should ask its own agent");
 }
 
 #[tokio::test]

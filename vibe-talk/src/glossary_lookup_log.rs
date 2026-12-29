@@ -38,8 +38,11 @@ pub const KEEP_DAYS: i64 = 30;
 /// Engine tag written into every record, so runs of two engines compare.
 /// `wtf-engine-3` (`#3452`) is the resolver: a source must explicitly
 /// define the term, so its hit rate isn't comparable with engine 2's,
-/// which counted usage the model dressed up as a hit.
-pub const ENGINE: &str = "wtf-engine-3";
+/// which counted usage the model dressed up as a hit. `wtf-engine-4`
+/// (`#3463`) ranks this channel's evidence first and lets only it
+/// define a term, so a definition another channel carries reads as
+/// `miss_cross_channel_definition` rather than a hit.
+pub const ENGINE: &str = "wtf-engine-4";
 /// Record shape version.
 pub const RECORD_VERSION: u32 = 1;
 /// The longest selection, context, term or definition kept, in characters.
@@ -183,7 +186,8 @@ pub struct LookupRecord {
     pub probe: Option<String>,
     /// `reviewed_hit`, `learned_hit`, `found`, `evidence`, `miss_no_evidence`,
     /// `miss_model_declined`, `miss_unlinked_source`, `miss_usage_only`,
-    /// `miss_term_not_in_seed`, `unattempted_model_budget` or `error`.
+    /// `miss_cross_channel_definition`, `miss_term_not_in_seed`,
+    /// `unattempted_model_budget` or `error`.
     pub outcome: String,
     /// The term answered.
     #[serde(default)]
@@ -200,7 +204,7 @@ pub struct LookupRecord {
     /// The searches run, in order.
     #[serde(default)]
     pub queries: Vec<LoggedQuery>,
-    /// The candidates handed to the model, in evidence order.
+    /// The message candidates handed to the model, this channel's first.
     #[serde(default)]
     pub candidates: Vec<LoggedCandidate>,
     /// Document keys found.

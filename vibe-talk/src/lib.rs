@@ -79,6 +79,7 @@ pub mod glossary_grounding;
 pub mod glossary_history;
 pub mod glossary_lookup_log;
 pub mod glossary_query;
+pub mod glossary_references;
 pub mod glossary_resolver;
 pub mod heading;
 pub mod held_audio;

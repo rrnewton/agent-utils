@@ -96,11 +96,21 @@ impl ChatClient for Backend {
     }
     async fn fetch_timeline(
         &self,
-        _channel: &ChannelId,
+        channel: &ChannelId,
         request: &TimelineRequest,
     ) -> Result<TimelinePage, ChatError> {
         *self.timeline_reads.lock().expect("reads") += 1;
-        let all = self.messages.lock().expect("messages").clone();
+        // Channel-aware (`#3463`): another channel's messages only
+        // reach a read of that channel, which is what lets a fixture
+        // prove retrieval saw context the glossary didn't file.
+        let all: Vec<Message> = self
+            .messages
+            .lock()
+            .expect("messages")
+            .iter()
+            .filter(|held| held.channel_id == *channel)
+            .cloned()
+            .collect();
         let limit = usize::from(request.limit.max(1));
         let end = match &request.before {
             Some(cursor) => all
@@ -177,6 +187,10 @@ async fn cached_state_with(
 }
 
 async fn fill(state: &vibe_talk::state::AppState) {
+    fill_channel(state, WRITE_CHANNEL).await;
+}
+
+async fn fill_channel(state: &vibe_talk::state::AppState, channel: &str) {
     let request = TimelineRequest {
         view: TimelineView::Flat,
         thread_id: None,
@@ -184,7 +198,7 @@ async fn fill(state: &vibe_talk::state::AppState) {
         after: None,
         limit: 99,
     };
-    let _ = vibe_talk::ops::timeline(state, Scope::Write, WRITE_CHANNEL, &request)
+    let _ = vibe_talk::ops::timeline(state, Scope::Write, channel, &request)
         .await
         .expect("fill read");
     let cache = state.message_cache.cache().expect("installed");
@@ -2310,5 +2324,192 @@ async fn a_deleted_dependency_dangles_through_the_words() {
         alpha["grounding"]["dependencies"][0]["term"],
         json!("zephyr cache"),
         "{body}"
+    );
+}
+
+/// `#3463`: another channel's definition is context the model may
+/// read, ranked behind this channel's own evidence, and code turns it
+/// away at the filing gate even where the model chooses it anyway.
+/// The old lookup filed that meaning as a local row, which is exactly
+/// the bug: global evidence, one channel's glossary.
+#[tokio::test]
+async fn another_channels_definition_doesnt_land_in_this_glossary() {
+    let mut foreign = message(
+        1,
+        "Moonbase is the nightly job that sweeps caches for the other team",
+    );
+    foreign.channel_id = ChannelId(testing::READ_CHANNEL.to_owned());
+    let foreign_id = foreign.id.as_str().to_owned();
+    let local = message(2, "moonbase ran late again and the gate waited on it");
+    let backend = backend_with(vec![foreign, local]);
+    let (state, summarizer, dir) =
+        cached_state_with(backend.clone(), true, "[summaries]\nwtf_probe = true\n").await;
+    fill_channel(&state, testing::READ_CHANNEL).await;
+    fill(&state).await;
+    summarizer.answer_with(&format!(
+        "{{\"term\":\"moonbase\",\"definition\":\"the nightly job that sweeps caches for the other team\",\"source_kind\":\"message\",\"source_id\":\"{foreign_id}\"}}"
+    ));
+    let app = vibe_talk::http::router(state);
+    // A retrieval probe doesn't call foreign context strong evidence,
+    // since no lookup could file a definition from it.
+    let (status, body) = post(
+        &app,
+        &format!("{}?probe=retrieval", lookup_path()),
+        Some(WRITE_TOKEN),
+        &json!({"selected": "moonbase"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], json!("not_found"), "{body}");
+    let (status, body) = post(
+        &app,
+        &lookup_path(),
+        Some(WRITE_TOKEN),
+        &json!({"selected": "moonbase", "context": "moonbase ran late again"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], json!("not_found"), "{body}");
+    assert!(
+        body["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("another channel defines it")),
+        "the miss should say where the definition stood: {body}"
+    );
+    assert!(
+        vibe_talk::glossary_dynamic::load_entries(dir.path()).is_empty(),
+        "another channel's meaning landed in this glossary"
+    );
+    let records = vibe_talk::glossary_lookup_log::read_records(dir.path());
+    assert_eq!(records[1].outcome, "miss_cross_channel_definition");
+    assert_eq!(records[1].engine, "wtf-engine-4");
+    // The prompt ranked and marked the evidence, rather than leaving
+    // the model to guess which channel a message came from.
+    let calls = summarizer.prompt_calls();
+    let (system, prompt) = &calls[0];
+    assert!(system.contains("context only"), "{system}");
+    let local_at = prompt.find("scope=this_channel").expect("local evidence");
+    let foreign_at = prompt
+        .find("scope=another_channel")
+        .expect("foreign context still reached the model");
+    assert!(
+        local_at < foreign_at,
+        "local evidence should stand first: {prompt}"
+    );
+}
+
+/// A document this channel mentioned may define a term for it, and a
+/// fetched document nobody here mentioned may not (`#3463`). The
+/// mention is what makes a document the channel's, so the two lookups
+/// differ in that one fact.
+#[tokio::test]
+async fn only_a_document_this_channel_mentioned_may_define() {
+    use vibe_talk::documents::{Entry, FetchError, FetchedRaw, Fetcher, Index, Service};
+
+    struct FakeDocs;
+    #[async_trait::async_trait]
+    impl Fetcher for FakeDocs {
+        async fn fetch(&self, entry: &Entry) -> Result<FetchedRaw, FetchError> {
+            let content = if entry.key.contains("local") {
+                "# Local plan\n\nZephyr means the lane that rebuilds the cache writer.\n"
+            } else {
+                "# Other plan\n\nMoonbase means the nightly job that sweeps caches.\n"
+            };
+            Ok(FetchedRaw {
+                content: content.to_owned(),
+                version: Some("v1".to_owned()),
+                moved_to: None,
+            })
+        }
+        async fn current_version(&self, _entry: &Entry) -> Result<Option<String>, FetchError> {
+            Ok(Some("v1".to_owned()))
+        }
+    }
+
+    const LOCAL_KEY: &str = "github:octo/widgets@main:docs/local.md";
+    const OTHER_KEY: &str = "github:octo/widgets@main:docs/other.md";
+    let backend = backend_with(vec![
+        message(1, "moonbase ran late and zephyr waited on it"),
+        message(2, "zephyr is stacked behind the cache work"),
+    ]);
+    let (mut state, summarizer, dir) = cached_state(backend.clone(), true).await;
+    fill(&state).await;
+    let index = Arc::new(Index::new(Vec::new()));
+    index.apply_message(
+        WRITE_CHANNEL,
+        "1000000000000000001",
+        Some(1_000),
+        "agent",
+        None,
+        "https://github.com/octo/widgets/blob/main/docs/local.md",
+    );
+    index.apply_message(
+        testing::READ_CHANNEL,
+        "1000000000000000002",
+        Some(2_000),
+        "agent",
+        None,
+        "https://github.com/octo/widgets/blob/main/docs/other.md",
+    );
+    state.documents = Arc::new(Service::new(index, Arc::new(FakeDocs), 100, 1 << 20));
+    state
+        .documents
+        .fetch_one(LOCAL_KEY)
+        .await
+        .expect("local doc");
+    state
+        .documents
+        .fetch_one(OTHER_KEY)
+        .await
+        .expect("other doc");
+    let app = vibe_talk::http::router(state);
+
+    summarizer.answer_with(&format!(
+        "{{\"term\":\"moonbase\",\"definition\":\"the nightly job that sweeps caches\",\"source_kind\":\"document\",\"source_id\":\"{OTHER_KEY}\"}}"
+    ));
+    let (status, body) = post(
+        &app,
+        &lookup_path(),
+        Some(WRITE_TOKEN),
+        &json!({"selected": "moonbase"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], json!("not_found"), "{body}");
+    assert!(
+        body["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("hasn't mentioned")),
+        "{body}"
+    );
+
+    summarizer.answer_with(&format!(
+        "{{\"term\":\"zephyr\",\"definition\":\"the lane that rebuilds the cache writer\",\"source_kind\":\"document\",\"source_id\":\"{LOCAL_KEY}\"}}"
+    ));
+    let (status, body) = post(
+        &app,
+        &lookup_path(),
+        Some(WRITE_TOKEN),
+        &json!({"selected": "zephyr"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], json!("found"), "{body}");
+    assert_eq!(body["saved"], json!(true), "{body}");
+    let learned: Vec<String> = vibe_talk::glossary_dynamic::load_entries(dir.path())
+        .into_iter()
+        .map(|row| row.term)
+        .collect();
+    assert_eq!(learned, ["zephyr"], "only the mentioned document filed");
+    let calls = summarizer.prompt_calls();
+    assert!(
+        calls[0].1.contains("scope=document_not_mentioned_here"),
+        "{}",
+        calls[0].1
+    );
+    assert!(
+        calls[1].1.contains("scope=document_mentioned_here"),
+        "{}",
+        calls[1].1
     );
 }

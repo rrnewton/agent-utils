@@ -118,7 +118,8 @@ COMMANDS:
                           per channel, from the records under STATE_DIR: unknown terms with
                           their messages and words, grounded, dangling by reason,
                           capped/ineligible, recurring and what the draft's own check
-                          repaired or left unattempted; panel links are unmeasured. Local files only
+                          repaired or left unattempted, plus the reference shapes the shown
+                          bodies held; panel links are unmeasured. Local files only
     wtf-replay            re-run logged WTF lookups, misses first, against a LOCAL test
                           server (loopback only, [summaries] wtf_probe = true), compare
                           two runs' hit rate and lookup time, and measure stale-gloss

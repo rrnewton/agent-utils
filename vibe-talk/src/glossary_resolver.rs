@@ -33,11 +33,19 @@
 //! rather than hidden.
 //!
 //! What this slice deliberately doesn't know: unregistered pidgin
-//! inside a definition, direct or deictic references, ambiguous
-//! cross-channel definitions, and edges at rest. Dependencies are the
-//! registered terms and the candidate names a caller supplies, edges
-//! are derived in memory per resolution, and global retrieval still
-//! crosses channels exactly as it did before the move.
+//! inside a definition, ambiguous definitions inside one channel,
+//! and edges at rest. Dependencies are the registered terms and the
+//! candidate names a caller supplies, and edges are derived in
+//! memory per resolution. Retrieval still crosses channels for
+//! context (`#3463`), because another channel's usage can tell a
+//! model what kind of thing it's looking at, but the scope travels
+//! with every source and only this channel's messages and documents
+//! mentioned here may define a term or land in its glossary. A
+//! definition that stands elsewhere is a miss that says so, which is
+//! what sends Daily to the coding agent instead of filing another
+//! team's meaning as this channel's. Existing learned rows keep the
+//! source they were filed with; nothing here retroactively distrusts
+//! a row a person may already have read.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -335,8 +343,9 @@ pub struct EvidenceRef {
 }
 
 /// Why a reference dangles, where the resolver can prove one. Ambiguous
-/// scope, direct and deictic references aren't here because no
-/// extractor finds them yet; claiming them would be a lie in a type.
+/// scope isn't here because no extractor proves it yet, and direct or
+/// deictic shapes (`#3463`) are counts in the metric rather than
+/// closure verdicts; claiming either would be a lie in a type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dangling {
     /// No evidence held a definition, or none was supplied.
@@ -2531,6 +2540,7 @@ fn glossary_score(message: &Message, words: &[String], phrases: &[String]) -> i3
 }
 
 /// How one candidate fits the selection's head (`#2232`).
+#[derive(Clone)]
 struct HeadFit {
     score: i32,
     head_match: bool,
@@ -2821,7 +2831,6 @@ async fn glossary_retrieval(
             let folded = crate::search_query::fold(&hit.content);
             if folded.contains(&token.to_lowercase())
                 && !held_ids(&[&thread_hits, &recent_hits, &link_hits], &hit.id)
-                && link_hits.len() < GLOSSARY_BUCKET_SLOTS
             {
                 link_hits.push((target.fit(hit), hit.clone()));
                 kept += 1;
@@ -2834,11 +2843,26 @@ async fn glossary_retrieval(
             kept,
             ms: elapsed(began),
         });
-        if link_hits.len() >= GLOSSARY_BUCKET_SLOTS {
+        // A bucket already full of this channel's hits needs no more
+        // tokens; foreign hits alone don't close it.
+        if link_hits
+            .iter()
+            .filter(|(_, m)| m.channel_id.as_str() == channel_id)
+            .count()
+            >= GLOSSARY_BUCKET_SLOTS
+        {
             break;
         }
     }
-    strong += link_hits.iter().filter(|(fit, _)| fit.strong).count();
+    // This channel's link hits take the bucket's slots first
+    // (`#3463`): another channel's message is context, and context
+    // shouldn't crowd out a source that may actually define the term.
+    link_hits.sort_by_key(|(_, m)| m.channel_id.as_str() != channel_id);
+    link_hits.truncate(GLOSSARY_BUCKET_SLOTS);
+    strong += link_hits
+        .iter()
+        .filter(|(fit, m)| fit.strong && m.channel_id.as_str() == channel_id)
+        .count();
     // Global searches, head first, rarity-weighted by definitional fit.
     let mut global: Vec<(HeadFit, Message)> = Vec::new();
     let mut searched_for: Vec<String> = Vec::new();
@@ -2859,12 +2883,15 @@ async fn glossary_retrieval(
                 if held_ids(&[&thread_hits, &recent_hits, &link_hits, &global], &hit.id) {
                     continue;
                 }
-                let mut fit = target.fit(hit);
+                let fit = target.fit(hit);
                 if fit.conflicts {
                     continue;
                 }
-                fit.score += i32::from(hit.channel_id.as_str() == channel_id) * 3;
-                if fit.strong {
+                // Only a local definition stops the searching. A
+                // strong hit elsewhere can't define the term here, so
+                // letting it spend the strong count would end the
+                // search before this channel's own answer turned up.
+                if fit.strong && hit.channel_id.as_str() == channel_id {
                     strong += 1;
                 }
                 global.push((fit, hit.clone()));
@@ -2879,28 +2906,46 @@ async fn glossary_retrieval(
             });
         }
     }
-    global.sort_by_key(|(fit, m)| (fit.score, m.created_ms().unwrap_or(0)));
+    global.sort_by_key(|(fit, m)| {
+        (
+            m.channel_id.as_str() == channel_id,
+            fit.score,
+            m.created_ms().unwrap_or(0),
+        )
+    });
     global.reverse();
-    trace.buckets.thread = thread_hits.len();
-    trace.buckets.channel_recent = recent_hits.len();
-    trace.buckets.link = link_hits.len();
     let mut hits: Vec<Message> = Vec::new();
     let mut meta = Vec::new();
-    for (bucket, list) in [
+    let lists = [
         ("thread", thread_hits),
         ("channel_recent", recent_hits),
         ("link", link_hits),
         ("global", global),
-    ] {
-        for (fit, message) in list {
-            if hits.len() >= GLOSSARY_MAX_CANDIDATES {
-                break;
+    ];
+    // Local candidates fill the twelve slots in bucket order, and
+    // another channel's context takes what's left. Bucket order alone
+    // let four foreign link hits close the list in front of this
+    // channel's older defining message.
+    for want_local in [true, false] {
+        for (bucket, list) in &lists {
+            for (fit, message) in list {
+                if (message.channel_id.as_str() == channel_id) != want_local
+                    || hits.len() >= GLOSSARY_MAX_CANDIDATES
+                {
+                    continue;
+                }
+                // Buckets count what the model was handed, since a
+                // foreign link hit a local global hit pushed out
+                // isn't a candidate in any honest sense.
+                match *bucket {
+                    "thread" => trace.buckets.thread += 1,
+                    "channel_recent" => trace.buckets.channel_recent += 1,
+                    "link" => trace.buckets.link += 1,
+                    _ => trace.buckets.global += 1,
+                }
+                meta.push(glossary_candidate(message, bucket, fit));
+                hits.push(message.clone());
             }
-            if bucket == "global" {
-                trace.buckets.global += 1;
-            }
-            meta.push(glossary_candidate(&message, bucket, &fit));
-            hits.push(message);
         }
     }
     // The honest not-found sentence: the searches that actually ran.
@@ -3125,6 +3170,39 @@ fn seed_error(node: Node, error: ResolveError) -> SeedResult {
     )
 }
 
+/// Where one evidence source stands beside the channel that asked
+/// (`#3463`). The scope travels in the prompt header and in code at
+/// once, because asking a model to prefer local sources isn't a
+/// boundary: the filing gate reads the same value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvidenceScope {
+    /// A message in the channel that asked.
+    ThisChannel,
+    /// A fetched document this channel mentioned, which is what makes
+    /// it the channel's document rather than the deployment's.
+    DocumentMentionedHere,
+    /// A message in another channel: context, never a definition.
+    AnotherChannel,
+    /// A document no surviving mention ties to this channel.
+    DocumentNotMentionedHere,
+}
+
+impl EvidenceScope {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ThisChannel => "this_channel",
+            Self::DocumentMentionedHere => "document_mentioned_here",
+            Self::AnotherChannel => "another_channel",
+            Self::DocumentNotMentionedHere => "document_not_mentioned_here",
+        }
+    }
+    /// Whether this source may define a term for the channel, and so
+    /// land in its glossary.
+    fn may_define(self) -> bool {
+        matches!(self, Self::ThisChannel | Self::DocumentMentionedHere)
+    }
+}
+
 /// One evidence source as the model was shown it. `check` is the part
 /// that survived the evidence cut, which is all that may define a term.
 struct ShownSource {
@@ -3132,82 +3210,100 @@ struct ShownSource {
     check: String,
     message: Option<Message>,
     document: Option<crate::documents::DocSearchHit>,
+    scope: EvidenceScope,
 }
 
-/// The evidence text and its sources, cut exactly as the old lookup cut
-/// them: 400 characters per source, 6,000 in all.
+/// The evidence text and its sources, cut as the old lookup cut them:
+/// 400 characters per source, 6,000 in all. What changed is the
+/// order the cut meets them in. This channel's messages and the
+/// documents it mentioned stand first, so context from elsewhere
+/// can't spend the room a defining source needed, and every header
+/// names its scope for the model beside the code that enforces it.
 fn shown_evidence(
     state: &AppState,
+    channel_id: &str,
     hits: &[Message],
-    docs: &[crate::documents::DocSearchHit],
+    docs: &[(crate::documents::DocSearchHit, bool)],
 ) -> (String, Vec<ShownSource>) {
     const EVIDENCE_CHARS: usize = 6000;
-    let mut evidence = String::new();
-    let mut pending: Vec<(ShownSource, usize, String, Option<String>)> = Vec::new();
+    let mut pending: Vec<(ShownSource, String, String, Option<String>)> = Vec::new();
     for message in hits {
+        let scope = if message.channel_id.as_str() == channel_id {
+            EvidenceScope::ThisChannel
+        } else {
+            EvidenceScope::AnotherChannel
+        };
         let label = if message.spoken_time.is_empty() {
             message.timestamp.clone()
         } else {
             message.spoken_time.clone()
         };
         let header = format!(
-            "[msg id={} channel={} at={} by={}] ",
+            "[msg id={} channel={} scope={} at={} by={}] ",
             message.id.as_str(),
             message.channel_id.as_str(),
+            scope.as_str(),
             label,
             message.author
         );
-        let body: String = message.content.chars().take(400).collect();
-        let start = evidence.chars().count() + header.chars().count();
-        evidence.push_str(&header);
-        evidence.push_str(&body);
-        evidence.push('\n');
         pending.push((
             ShownSource {
                 reference: message_evidence(state, message),
                 check: String::new(),
                 message: Some(message.clone()),
                 document: None,
+                scope,
             },
-            start,
-            body,
+            header,
+            message.content.chars().take(400).collect(),
             None,
         ));
     }
-    for hit in docs {
-        let header = format!("[doc key={} title={}] ", hit.key, hit.title);
-        let body: String = hit.snippet.chars().take(400).collect();
-        let start = evidence.chars().count() + header.chars().count();
-        evidence.push_str(&header);
-        evidence.push_str(&body);
-        evidence.push('\n');
+    for (hit, mentioned_here) in docs {
+        let scope = if *mentioned_here {
+            EvidenceScope::DocumentMentionedHere
+        } else {
+            EvidenceScope::DocumentNotMentionedHere
+        };
+        let header = format!(
+            "[doc key={} scope={} title={}] ",
+            hit.key,
+            scope.as_str(),
+            hit.title
+        );
         pending.push((
             ShownSource {
                 reference: document_evidence(hit),
                 check: String::new(),
                 message: None,
                 document: Some(hit.clone()),
+                scope,
             },
-            start,
-            body,
+            header,
+            hit.snippet.chars().take(400).collect(),
             Some(hit.title.clone()),
         ));
     }
-    let sources = pending
-        .into_iter()
-        .map(|(mut source, start, body, title)| {
-            let room = EVIDENCE_CHARS.saturating_sub(start);
-            let seen: String = body.chars().take(room).collect();
-            source.check = match title {
-                // A document's title stood in the evidence too, and a
-                // title over its snippet is a heading shape.
-                Some(title) if !seen.is_empty() => format!("{title}\n{seen}"),
-                _ => seen,
-            };
-            source.reference.excerpt = source.check.clone();
-            source
-        })
-        .collect();
+    // Stable, so retrieval order stands inside each scope.
+    pending.sort_by_key(|(source, _, _, _)| !source.scope.may_define());
+    let mut evidence = String::new();
+    let mut sources = Vec::new();
+    for (mut source, header, body, title) in pending {
+        let start = evidence.chars().count() + header.chars().count();
+        evidence.push_str(&header);
+        evidence.push_str(&body);
+        evidence.push('\n');
+        let room = EVIDENCE_CHARS.saturating_sub(start);
+        let seen: String = body.chars().take(room).collect();
+        source.check = match title {
+            // A document's title stood in the evidence too, and a
+            // title over its snippet is a heading shape.
+            Some(title) if !seen.is_empty() => format!("{title}\n{seen}"),
+            _ => seen,
+        };
+        source.reference.excerpt = source.check.clone();
+        sources.push(source);
+    }
     (evidence.chars().take(EVIDENCE_CHARS).collect(), sources)
 }
 
@@ -3398,9 +3494,9 @@ async fn resolve_seed(
     let hits = retrieval.hits;
     let docs_started = std::time::Instant::now();
     let doc_query = crate::search_query::parse(&selected);
-    // The glossary's evidence is every channel's (`#3417` scopes only
-    // the Documents view). Cross-channel scope is a candidate class of
-    // its own, so this move doesn't quietly narrow it. `#3467`: the
+    // Documents this channel mentioned take the bucket first, and the
+    // rest are context (`#3463`); `#3417`'s channel scope is what
+    // tells the two apart, from surviving mentions alone. `#3467`: the
     // copies examined are the ones a reader may see, because a
     // definition answer's source mustn't teach the next definition
     // through the copy it caused to be fetched. A store that can't
@@ -3413,28 +3509,43 @@ async fn resolve_seed(
             Vec::new()
         }
     };
-    let mut doc_search = state
-        .documents
-        .search_documents(&doc_query, 5, None, &visible);
     let space_form = selected.replace('-', " ").trim().to_owned();
-    if space_form != selected {
-        let extra = state.documents.search_documents(
-            &crate::search_query::parse(&space_form),
-            5,
-            None,
-            &visible,
-        );
-        for hit in extra.hits {
-            if doc_search.hits.len() < 5 && !doc_search.hits.iter().any(|held| held.key == hit.key)
+    let search_docs = |channel: Option<&str>| {
+        let mut hits = state
+            .documents
+            .search_documents(&doc_query, 5, channel, &visible)
+            .hits;
+        if space_form != selected {
+            for hit in state
+                .documents
+                .search_documents(
+                    &crate::search_query::parse(&space_form),
+                    5,
+                    channel,
+                    &visible,
+                )
+                .hits
             {
-                doc_search.hits.push(hit);
+                if hits.len() < 5 && !hits.iter().any(|held| held.key == hit.key) {
+                    hits.push(hit);
+                }
             }
+        }
+        hits
+    };
+    let mut doc_hits: Vec<(crate::documents::DocSearchHit, bool)> = search_docs(Some(channel_id))
+        .into_iter()
+        .map(|hit| (hit, true))
+        .collect();
+    for hit in search_docs(None) {
+        if doc_hits.len() < 5 && !doc_hits.iter().any(|(held, _)| held.key == hit.key) {
+            doc_hits.push((hit, false));
         }
     }
     trace.ms.docs = u64::try_from(docs_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    trace.buckets.docs = doc_search.hits.len();
-    trace.docs = doc_search.hits.iter().map(|h| h.key.clone()).collect();
-    if hits.is_empty() && doc_search.hits.is_empty() {
+    trace.buckets.docs = doc_hits.len();
+    trace.docs = doc_hits.iter().map(|(h, _)| h.key.clone()).collect();
+    if hits.is_empty() && doc_hits.is_empty() {
         trace.outcome = "miss_no_evidence".to_owned();
         return miss(
             &selected,
@@ -3443,13 +3554,15 @@ async fn resolve_seed(
             Vec::new(),
         );
     }
-    let (evidence, sources) = shown_evidence(state, &hits, &doc_search.hits);
+    let (evidence, sources) = shown_evidence(state, channel_id, &hits, &doc_hits);
     let references: Vec<EvidenceRef> = sources.iter().map(|s| s.reference.clone()).collect();
-    // A retrieval probe stops here: evidence means a candidate that
-    // names the head on word boundaries with a definitional cue, or a
-    // fetched document.
+    // A retrieval probe stops here: evidence means a local candidate
+    // that names the head on word boundaries with a definitional cue,
+    // or a document this channel mentioned. Context from elsewhere
+    // isn't evidence a probe may call strong, since no lookup could
+    // file a definition from it.
     let Some(agent) = agent.filter(|_| policy.probe != Some(Probe::Retrieval)) else {
-        if strong > 0 || !doc_search.hits.is_empty() {
+        if strong > 0 || doc_hits.iter().any(|(_, here)| *here) {
             trace.outcome = "evidence".to_owned();
             let mut node = bare_node(
                 &trace.head.clone(),
@@ -3476,7 +3589,7 @@ build check\", the head phrase is usually the term and the qualifier describes i
 exactly one JSON object and nothing else: \
 {\"term\": \"<term>\", \"definition\": \"<one line, at most 240 characters>\", \
 \"source_kind\": \"message\" or \"document\", \"source_id\": \"<the msg id or doc key the \
-definition rests on>\"}. Answer {\"term\": null} unless one source explicitly defines the term: a source that only uses the words, reports their status, or mentions them in passing is not a definition, however much it suggests one. Write the definition in the defining source's own words. Never invent a meaning the evidence does not support, and never copy a usage sentence as the definition.";
+definition rests on>\"}. Answer {\"term\": null} unless one source explicitly defines the term: a source that only uses the words, reports their status, or mentions them in passing is not a definition, however much it suggests one. Write the definition in the defining source's own words. Never invent a meaning the evidence does not support, and never copy a usage sentence as the definition. Sources marked scope=another_channel or scope=document_not_mentioned_here are context only: never choose one as the source, however clearly it defines the term, because this channel keeps its own glossary.";
     let qualifier_line = trace
         .qualifier
         .as_deref()
@@ -3603,6 +3716,32 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
             &selected,
             miss_reason(&sources, &term, &trace.head),
             &searched_reason,
+            references,
+        );
+    }
+    // The scope gate (`#3463`), after the definition check so the
+    // outcome names a real definition turned away rather than usage
+    // dressed up. The prompt already calls these sources context
+    // only, and code doesn't rely on the model obeying it: a meaning
+    // another channel or an unmentioned document carries never lands
+    // in this channel's glossary, and the miss says where it stood so
+    // a reader isn't told nothing was found.
+    if !chosen.scope.may_define() {
+        trace.outcome = "miss_cross_channel_definition".to_owned();
+        trace.term = Some(term.clone());
+        trace.definition = Some(definition_text);
+        let where_it_stood = match chosen.scope {
+            EvidenceScope::AnotherChannel => "another channel defines it",
+            _ => "a document this channel hasn't mentioned defines it",
+        };
+        return miss(
+            &selected,
+            Dangling::UsageOnly,
+            &format!(
+                "Nothing in this channel defines {term:?} yet, though {where_it_stood}; \
+                 this channel keeps its own glossary, so I didn't file that meaning here. \
+                 {searched_reason}"
+            ),
             references,
         );
     }
