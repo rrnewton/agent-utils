@@ -1673,7 +1673,7 @@ fn the_harvest_runs_after_the_window_and_after_delete_and_verify_and_before_step
     let first = |needle: &dyn Fn(&Action) -> bool| {
         actions
             .iter()
-            .position(|a| needle(a))
+            .position(needle)
             .unwrap_or_else(|| panic!("an action is missing from {actions:?}"))
     };
     let attempt = first(&|a| matches!(a, Action::ExportAttempt(_)));
@@ -3611,7 +3611,8 @@ fn a_missing_checkout_never_launders_a_planted_rescue() {
 #[test]
 fn a_manifest_that_does_not_list_the_declared_lane_roots_is_never_acted_on() {
     use super::super::nodefiles::{Manifest, MANIFEST};
-    let cases: Vec<(&str, Box<dyn Fn(&mut Manifest)>)> = vec![
+    type Change = Box<dyn Fn(&mut Manifest)>;
+    let cases: Vec<(&str, Change)> = vec![
         ("an empty manifest", Box::new(|m| m.entries.clear())),
         ("a root left out", Box::new(|m| drop(m.entries.pop()))),
         (
