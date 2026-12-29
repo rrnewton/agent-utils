@@ -310,6 +310,30 @@ class _PerTestTimeout(AssertionError):
     """One test exceeded its per-test bound; the traceback names where it hung."""
 
 
+def _dump_hang_traceback() -> None:
+    """Dump every thread where a descriptor exists (#3498).
+
+    faulthandler needs fileno(), and system capture doesn't have one:
+    a test hanging under capsys, or any hang under --capture=sys, used
+    to raise io.UnsupportedOperation from the handler itself, so the
+    failure lost the timeout's name and the stack that was the point.
+    The real stderr comes first, which still lands in fd capture
+    because pytest redirects descriptor 2 itself. A dump that can't
+    run mustn't replace the timeout either, so every failure here
+    falls through to the raise in the handler.
+    """
+    for stream in (sys.__stderr__, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            faulthandler.dump_traceback(file=stream)
+            return
+        except Exception:
+            # faulthandler raises RuntimeError for fileno() = -1 too,
+            # and naming the hang is worth more than the stack.
+            continue
+
+
 def _env_test_timeout() -> float:
     raw = os.environ.get(_TEST_TIMEOUT_ENV, "")
     if not raw:
@@ -366,7 +390,7 @@ class _TestTimeoutPlugin:
 
         def _expire(signum: int, frame: FrameType | None) -> None:
             del signum, frame
-            faulthandler.dump_traceback(file=sys.stderr)
+            _dump_hang_traceback()
             raise _PerTestTimeout(
                 f"{item.nodeid} exceeded its per-test timeout of {limit:g}s "
                 "(run_pytest_shard default; mark @pytest.mark.timeout(seconds) to override)"
@@ -1092,6 +1116,19 @@ def _self_test_keep_on_failure() -> None:
 def _self_test_timeout() -> None:
     """Prove a hanging test fails within its bound instead of holding the shard."""
 
+    # No usable stream at all: the dump simply returns, so the
+    # handler's raise is what the test fails with (#3498).
+    import io
+    class _BadFileno(io.StringIO):
+        def fileno(self) -> int:
+            return -1
+    real, current = sys.__stderr__, sys.stderr
+    try:
+        for unusable in (io.StringIO(), _BadFileno()):
+            sys.__stderr__, sys.stderr = None, unusable  # type: ignore[misc]
+            _dump_hang_traceback()
+    finally:
+        sys.__stderr__, sys.stderr = real, current  # type: ignore[misc]
     fixture_root = Path(tempfile.mkdtemp(prefix="agent-utils-sharder-timeout-"))
     test_file = fixture_root / "test_timeout_proof.py"
     test_file.write_text(
@@ -1102,6 +1139,10 @@ import pytest
 
 
 def test_hangs_forever():
+    time.sleep(60)
+
+
+def test_hangs_under_capsys(capsys):
     time.sleep(60)
 
 
@@ -1131,6 +1172,26 @@ def test_marker_disables_the_bound():
         assert elapsed < 30, f"hanging test was not bounded (took {elapsed:.1f}s): {output}"
         assert "exceeded its per-test timeout" in output, output
         assert "test_hangs_forever" in output, output
+        # #3498: capsys replaces sys.stderr with a stream that has no
+        # descriptor, and faulthandler used to raise UnsupportedOperation
+        # from the handler, losing both the timeout and the stack.
+        assert "test_hangs_under_capsys exceeded its per-test timeout" in output, output
+        assert "UnsupportedOperation" not in output, output
+        # The dump's own frame, not merely a dump: the plain hang's
+        # stack would satisfy a bare "Current thread" on its own.
+        assert "in test_hangs_under_capsys" in output, output
+        # Whole-run system capture is the same stream without the fixture.
+        run = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--shard", "0/1",
+             "--test-timeout", "1", "--", "-q", "-p", "no:cacheprovider",
+             "--capture=sys", "-k", "test_hangs_forever", str(test_file)],
+            cwd=fixture_root, env=environment, capture_output=True, text=True, timeout=120,
+        )
+        output = run.stdout + run.stderr
+        assert run.returncode != 0, output
+        assert "test_hangs_forever exceeded its per-test timeout" in output, output
+        assert "UnsupportedOperation" not in output, output
+        assert "in test_hangs_forever" in output, output
     finally:
         _remove_temp_root(fixture_root)
 
