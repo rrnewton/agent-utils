@@ -5,6 +5,30 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.30.3] - 2026-12-29
+
+### Fixed
+
+- The drafts-bundle reader reads changegroup version 03, because the first
+  live proof of 0.30.2 refused safely on exactly that: the suitable slot's
+  bundle and all 25 retained bundles beside it were version 03 under bzip2,
+  with their trees in a treegroup and no storage flags, while every fixture
+  Sapling wrote on a gate host came out version 02 whatever the configuration
+  said (#3500 eden-salvage-narrow-verification). Nothing was removed. The
+  version adds two flag bytes to each revision header and an empty chunk
+  between the manifests and the files, and the reader now takes both in every
+  section while keeping each refusal it already made: a revision whose flags
+  say its text is censored, an ellipsis or a pointer to content stored
+  elsewhere refuses with its flags rather than hashing a pointer and calling
+  the file proved, directory manifests inside the changegroup and the
+  treemanifest parameter refuse by name, and an unknown version refuses
+  exactly as 03 used to. The fixtures keep the retained joints without
+  copying another repository's work in — Sapling writes the bundles, only the
+  version's framing moves, and Sapling unbundles the result and reads a file
+  out of it — beside a flat manifest at 03, which is the one section the
+  retained bundles all had empty. No patched salvage has run against a real
+  slot yet, so the issue stays open for that proof.
+
 ## [0.30.2] - 2026-12-29
 
 ### Fixed

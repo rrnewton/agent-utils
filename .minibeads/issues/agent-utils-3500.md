@@ -8,7 +8,7 @@ labels:
 - wrkslots
 - eden
 created_at: 2026-12-29T05:51:15+00:00
-updated_at: 2026-12-29T05:51:15+00:00
+updated_at: 2026-12-29T12:23:00+00:00
 ---
 
 # Description
@@ -126,11 +126,61 @@ involved and the host load beside it.
   whose checkout is gone still proves its bundle, and the existing merge,
   rewritten-draft, working-copy, custody and isolation cases keep their proof
   levels.
+- The bundle reader reads changegroup 03 in the retained shapes -- bzip2, a
+  treegroup, empty manifest and directory sections, a chain that revises one
+  file in every commit -- with Sapling unbundling the fixture as the
+  independent reading, and damaged, flagged and unknown versions still
+  refuse by name.
 - Refusal naming is pinned with injected clocks, the guide's bound list moves
   with the call sets, and there's still no flag.
 - One finished real slot salvages and verifies in minutes on a loaded host,
   agreed with the team that owns it, with its receipt read back and the elapsed
   split reported per stage. The removal itself runs only if that team asks.
+
+# Notes
+
+## The first live proof, and changegroup 03
+
+The owning team chose a suitable finished slot, and the proof stopped safely
+before any removal: the reader took changegroup version 02 only, while that
+slot's bundle and all 25 retained bundles beside it were version 03. Sapling
+on a gate host writes 02 whatever the changegroup3, treemanifest and
+large-file configuration says, which is why every fixture missed it. The
+retained bundles were read back without touching a live slot. All 25 sit
+under bzip2 with a treegroup, one to three commits down to a public base, an
+empty manifest group and the empty chunk after it, one to 67 file groups,
+five to 95 trees, no merge and no storage flags, and their 699 revisions are
+each a delta against nothing that hashes to its node.
+
+Version 03 adds two flag bytes to each revision header and that empty chunk
+between the manifests and the files, so the reader takes both in every
+section and keeps the refusals it already made. A revision whose flags say
+its text is censored, an ellipsis or a pointer to content stored elsewhere
+refuses with its flags, because hashing a pointer doesn't prove the file.
+Directory manifests inside the changegroup, the treemanifest parameter and an
+unknown version refuse by name too. The fixtures keep the retained joints at
+a size a gate can afford and copy no retained bundle in: Sapling writes the
+bundles, only the version's framing moves, and Sapling unbundles the result
+and reads a file out of it. A flat manifest at 03 rides beside them, since
+that's the one section every retained bundle had empty.
+
+## What slot proves the import
+
+A slot without a diff trailer isn't quite enough on its own, because the
+trailer is only one of the ways a draft reads bundle-only. The import proof
+needs at least one salvaged draft row -- a ledger draft, not an intermediate
+ancestor the bundle happened to carry -- that a patch can reproduce exactly:
+one parent, no commit extras beyond a branch, no diff-trailer line in its
+exported patch, and a parent the scratch holds. Extras are the condition an
+ordinary stack fails, since amending and rebasing both leave some; of the 39
+commits in the retained bundles, 38 carry mutation extras, so a clean,
+never-amended draft on a public base is the shape to ask for. A clean working
+copy keeps the reading simple, though it isn't required, and where the
+backing names a remote upstream that one slot also proves the lazy clone, the
+unbundle and the drafts reading back as drafts. A trailer draft still proves
+the bundle and the unbundle; what it can't prove is `import --exact`, because
+the guard fires before Sapling judges the patch and the receipt says
+bundle-only by name.
 
 This issue stays open until that real slot happens. The fixtures prove the
 calls move the slot's work, and the route prices came from a real backing, but

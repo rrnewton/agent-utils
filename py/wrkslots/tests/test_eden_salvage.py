@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import bz2
 import dataclasses
 import hashlib
 import io
@@ -3575,15 +3576,22 @@ def _frame_bundle(
     # matter are the ones that still read as bundles.
     out = b"HG20" + len(stream_params.encode()).to_bytes(4, "big")
     out += stream_params.encode()
+    stream = b""
     for index, (kind, params, payload) in enumerate(parts):
         items = [(key.encode(), value.encode()) for key, value in params]
         header = bytes([len(kind)]) + kind.encode() + index.to_bytes(4, "big")
         header += bytes([len(items), 0])
         header += b"".join(bytes([len(key), len(value)]) for key, value in items)
         header += b"".join(key + value for key, value in items) + header_tail
-        out += len(header).to_bytes(4, "big") + header
-        out += len(payload).to_bytes(4, "big") + payload + (0).to_bytes(4, "big")
-    return out + (0).to_bytes(4, "big")
+        stream += len(header).to_bytes(4, "big") + header
+        stream += len(payload).to_bytes(4, "big") + payload + (0).to_bytes(4, "big")
+    stream += (0).to_bytes(4, "big")
+    # Sapling's default, and what every retained bundle carried,
+    # so a fixture in their shape shouldn't have to drop it to be
+    # reframed.
+    if stream_params == "Compression=BZ":
+        stream = bz2.compress(stream)
+    return out + stream
 
 
 def _reframe(
@@ -3593,6 +3601,54 @@ def _reframe(
         [(kind, list(params.items()), payload) for kind, params, payload in parts],
         **kw,  # type: ignore[arg-type]
     )
+
+
+def _changegroup_03(
+    payload: bytes, *, flagged: tuple[str, int] | None = None,
+    directories: bytes = b"", separator: bool = True,
+) -> bytes:
+    # One version 02 changegroup in version 03's framing (#3500):
+    # two flag bytes in each revision header, and the empty chunk
+    # between the manifests and the files that a directory group
+    # would otherwise open. Sapling on a gate host writes 02
+    # whatever the changegroup3, treemanifest and large-file
+    # configuration says -- all three were tried, in the repository
+    # and at home, beside a file over the large-file threshold --
+    # while the lazy repository the live proof met wrote 03 for
+    # every bundle it retained. The fixture therefore starts from
+    # a bundle Sapling itself wrote and moves only the framing
+    # the version moves, and Sapling unbundling the result is what
+    # says the framing is its own rather than this reader's idea
+    # of it. The parameters write the shapes a reader has to
+    # refuse: a storage flag in a named section, a directory
+    # group, and the empty chunk missing or doubled.
+    reader = eden._BundleReader(io.BytesIO(payload))
+
+    def group(section: str) -> bytes:
+        out = b""
+        first = True
+        while True:
+            size = reader.u32()
+            if size == 0:
+                return out + (0).to_bytes(4, "big")
+            body = reader.read(size - 4)
+            flags = (
+                flagged[1] if flagged is not None
+                and flagged[0] == section and first else 0
+            )
+            first = False
+            body = body[:100] + flags.to_bytes(2, "big") + body[100:]
+            out += (len(body) + 4).to_bytes(4, "big") + body
+
+    out = group("commits") + group("manifests") + directories
+    if separator:
+        out += (0).to_bytes(4, "big")
+    while True:
+        size = reader.u32()
+        if size == 0:
+            return out + (0).to_bytes(4, "big")
+        name = reader.read(size - 4)
+        out += (len(name) + 4).to_bytes(4, "big") + name + group("files")
 
 
 def test_the_bundle_reader_proves_the_revisions_the_drafts_name(
@@ -3978,6 +4034,314 @@ def test_the_bundle_reader_reads_a_flat_manifest_and_a_carried_delta(
     hollow.write_bytes(make(file_group(b"f.txt", f1_raw, f2_raw)))
     with pytest.raises(eden.EdenError, match="g.txt"):
         eden.read_bundle_contents(hollow)
+
+    # The same bundle at version 03, which is the one place a
+    # manifest group stands with revisions in it: the retained
+    # bundles all had theirs empty and their trees in a treegroup,
+    # so a reader that took the flag bytes for commits and files
+    # and forgot the manifests between them would read every one
+    # of those and still be wrong. The carried delta rides along,
+    # since the version moves the header and nothing behind it.
+    kind, params, changegroup = _bundle_parts(whole)[0]
+
+    def flat_03(name: str, payload: bytes) -> Path:
+        path = tmp_path / f"{name}.bundle"
+        path.write_bytes(_reframe([(kind, {**params, "version": "03"}, payload)]))
+        return path
+
+    assert eden.read_bundle_contents(
+        flat_03("flat-03", _changegroup_03(changegroup))
+    ) == contents
+    hollow_parts = _bundle_parts(hollow)[0]
+    with pytest.raises(eden.EdenError, match="g.txt"):
+        eden.read_bundle_contents(
+            flat_03("flat-03-hollow", _changegroup_03(hollow_parts[2]))
+        )
+    # An ellipsis manifest, whose hash by definition doesn't match
+    # its data, refuses on its flags rather than as damage.
+    with pytest.raises(eden.EdenError, match="storage flags 16384"):
+        eden.read_bundle_contents(flat_03(
+            "flat-03-ellipsis",
+            _changegroup_03(changegroup, flagged=("manifests", 16384)),
+        ))
+
+
+def test_the_bundle_reader_reads_changegroup_03_in_the_retained_shapes(
+    tmp_path: Path,
+) -> None:
+    # The first live proof's gap (#3500), in the shapes that found
+    # it. Every retained bundle beside the suitable slot was
+    # changegroup 03 under bzip2 with a treegroup: one to three
+    # commits down to a public base, an empty manifest group and
+    # the empty chunk after it, one to 67 file groups holding up
+    # to three revisions each, five to 95 trees, no storage flags
+    # and no merge. This fixture keeps those joints at a size a
+    # gate can afford -- a three-commit chain that revises one
+    # file in every commit, an amended draft's extras, a deletion,
+    # a nested binary, and a single-file draft beside a mode-only
+    # one -- and it doesn't copy a retained bundle in, since those
+    # carry another repository's work. Sapling writes each bundle,
+    # _changegroup_03 moves only the version's framing, and then
+    # Sapling unbundles the result and reads a file out of it,
+    # which is the reading this reader doesn't get to agree with
+    # itself about.
+    env = _sl_env(tmp_path)
+    repo = tmp_path / "repo"
+    _run_sl(env, "init", str(repo))
+    (repo / "a/deep").mkdir(parents=True)
+    (repo / "b").mkdir()
+    (repo / "f.txt").write_text("f\n")
+    (repo / "a/g.txt").write_text("g\n")
+    (repo / "a/deep/y.bin").write_bytes(b"\x00\xff" * 40)
+    (repo / "b/only.txt").write_text("only\n")
+    for index in range(8):
+        (repo / "a" / f"pkg{index}.txt").write_text(f"pkg{index}\n")
+    _run_sl(env, "-R", str(repo), "add", ".", cwd=repo)
+    _run_sl(env, "-R", str(repo), "commit", "-m", "base", cwd=repo)
+    base = _run_sl(env, "-R", str(repo), "log", "-r", ".", "-T", "{node}")
+
+    def commit(message: str) -> str:
+        _run_sl(env, "-R", str(repo), "commit", "-m", message, cwd=repo)
+        return _run_sl(env, "-R", str(repo), "log", "-r", ".", "-T", "{node}")
+
+    def bundle(name: str, rev: str) -> Path:
+        # No -t: the default compression is part of the shape, and
+        # the retained bundles all carried it.
+        path = tmp_path / f"{name}.bundle"
+        _run_sl(env, "-R", str(repo), "bundle", "-r", rev, "--base", base, str(path))
+        assert b"Compression=BZ" in path.read_bytes()[:30]
+        return path
+
+    (repo / "a/g.txt").write_text("first g content\n")
+    (repo / "a/new.txt").write_text("new\n")
+    _run_sl(env, "-R", str(repo), "add", "a/new.txt", cwd=repo)
+    commit("one")
+    _run_sl(env, "-R", str(repo), "amend", "-m", "one amended", cwd=repo)
+    one = _run_sl(env, "-R", str(repo), "log", "-r", ".", "-T", "{node}")
+    (repo / "a/g.txt").write_text("second g content\n")
+    (repo / "c/d").mkdir(parents=True)
+    (repo / "c/d/e.txt").write_text("e\n")
+    _run_sl(env, "-R", str(repo), "add", "c/d/e.txt", cwd=repo)
+    _run_sl(env, "-R", str(repo), "rm", "b/only.txt", cwd=repo)
+    two = commit("two")
+    (repo / "a/g.txt").write_text("third g content\n")
+    (repo / "a/deep/y.bin").write_bytes(b"\xff\x00" * 60)
+    for index in range(8):
+        (repo / "a" / f"pkg{index}.txt").write_text(f"pkg{index} revised\n")
+    three = commit("three")
+    chain = bundle("chain", three)
+    _run_sl(env, "-R", str(repo), "goto", base, cwd=repo)
+    (repo / "f.txt").write_text("f revised\n")
+    single_node = commit("single file")
+    single = bundle("single", single_node)
+    _run_sl(env, "-R", str(repo), "goto", base, cwd=repo)
+    (repo / "f.txt").chmod(0o755)
+    mode = bundle("mode", commit("mode only"))
+    # No retained bundle held a merge, and a live slot still can,
+    # so the merge root rule gets read at this version too rather
+    # than inferred from the other one.
+    _run_sl(env, "-R", str(repo), "goto", base, cwd=repo)
+    (repo / "a/g.txt").write_text("merge side a\n")
+    side = commit("merge side a")
+    _run_sl(env, "-R", str(repo), "goto", base, cwd=repo)
+    (repo / "b/only.txt").write_text("merge side b\n")
+    other = commit("merge side b")
+    _run_sl(env, "-R", str(repo), "merge", "--noconflict", side, cwd=repo)
+    merge_node = _run_sl(env, "-R", str(repo), "log", "-r", ".", "-T", "{node}")
+    merged = tmp_path / "merged.bundle"
+    _run_sl(env, "-R", str(repo), "bundle", "-r", merge_node,
+            "--base", side, "--base", other, str(merged))
+
+    def as_03(
+        source: Path, name: str, payload: bytes | None = None, *,
+        params: dict[str, str] | None = None, tail: bool = True,
+        stream_params: str = "Compression=BZ",
+    ) -> Path:
+        parts = _bundle_parts(source)
+        kind, part_params, changegroup = parts[0]
+        assert part_params["version"] == "02"
+        path = tmp_path / f"{name}.bundle"
+        path.write_bytes(_reframe(
+            [(
+                kind, params or {**part_params, "version": "03"},
+                _changegroup_03(changegroup) if payload is None else payload,
+            ), *(parts[1:] if tail else ())],
+            stream_params=stream_params,
+        ))
+        return path
+
+    # The joints, named rather than assumed: a treegroup with the
+    # exact parameters Sapling wrote, an empty manifest group, the
+    # empty chunk, and then the files.
+    chain_03 = as_03(chain, "chain-03")
+    parts = _bundle_parts(chain_03)
+    assert [(kind, params) for kind, params, _pay in parts] == [
+        ("CHANGEGROUP", {"version": "03", "nbchanges": "3"}),
+        ("B2X:TREEGROUP2", {"version": "1", "cache": "False", "category": "manifests"}),
+    ]
+    body = eden._BundleReader(io.BytesIO(parts[0][2]))
+    assert len(eden._changegroup_revisions(body, "03")) == 3
+    assert eden._changegroup_revisions(body, "03") == []
+    assert body.u32() == 0
+    contents = eden.read_bundle_contents(chain_03)
+    assert contents == eden.read_bundle_contents(chain)
+    assert set(contents.commits) == {one, two, three}
+    assert contents.commits[three].parents == (two,)
+    assert "mutpred" in contents.commits[one].extras
+    assert contents.file_revisions >= 14 and contents.tree_revisions > 3
+    listed = _run_sl(env, "debugbundle", "--part-type", "changegroup", str(chain_03))
+    assert set(contents.commits) == {
+        line.strip() for line in listed.splitlines()
+        if eden._NODE_RE.fullmatch(line.strip())
+    }
+    assert eden.read_bundle_contents(as_03(single, "single-03")) == (
+        eden.read_bundle_contents(single)
+    )
+    # Closure doesn't soften with the version: a mode change still
+    # comes back unresolved, because Sapling writes no file
+    # revision for it in either framing.
+    unresolved = eden.read_bundle_contents(
+        as_03(mode, "mode-03"), defer_unresolved_files=True
+    ).unresolved_files
+    assert [item.path for item in unresolved] == ["f.txt"]
+    merged_03 = eden.read_bundle_contents(as_03(merged, "merged-03"))
+    assert merged_03 == eden.read_bundle_contents(merged)
+    assert set(merged_03.commits) == {merge_node}
+    assert len(merged_03.commits[merge_node].parents) == 2
+    with pytest.raises(
+        eden.EdenError, match=merged_03.commits[merge_node].manifest
+    ):
+        eden.read_bundle_contents(
+            as_03(merged, "merged-03-treeless", tail=False),
+            defer_unresolved_files=True,
+        )
+
+    # Sapling's own reading of the reframed bundle. Its listing
+    # stops at the manifest for version 03 and never names a file,
+    # so the unbundle and the file read beside it are what prove
+    # the file groups stand where this fixture put them.
+    scratch = tmp_path / "scratch"
+    _run_sl(env, "init", str(scratch))
+    seed = tmp_path / "seed.bundle"
+    _run_sl(env, "-R", str(repo), "bundle", "-r", base, "--base", "null", str(seed))
+    _run_sl(env, "-R", str(scratch), "unbundle", str(seed))
+    _run_sl(env, "-R", str(scratch), "unbundle", str(chain_03))
+    assert _run_sl(
+        env, "-R", str(scratch), "log", "-r", three, "-T", "{desc}"
+    ) == "three"
+    assert _run_sl(
+        env, "cat", "-r", three, "a/g.txt", cwd=scratch
+    ) == "third g content"
+    assert "b/only.txt" not in _run_sl(
+        env, "-R", str(scratch), "files", "-r", three
+    )
+
+    # Damage and the shapes this reader hasn't met, each refusing
+    # by name. An unknown version is what kept the live slot safe,
+    # so 04 and a bare 3 refuse exactly as 03 used to, and the
+    # treemanifest parameter doesn't sneak directory manifests in
+    # behind a version this reader now takes.
+    kind, params, changegroup = _bundle_parts(chain)[0]
+    whole = _changegroup_03(changegroup)
+    body = eden._BundleReader(io.BytesIO(whole))
+    eden._changegroup_revisions(body, "03")
+    eden._changegroup_revisions(body, "03")
+    assert body.u32() == 0
+    cut = body._stream.tell()  # type: ignore[attr-defined]
+    plain = as_03(chain, "chain-03-plain", stream_params="").read_bytes()
+    at = plain.find(b"third g content")
+    assert at > 0
+    flipped = tmp_path / "chain-03-flipped.bundle"
+    flipped.write_bytes(plain[:at] + bytes([plain[at] ^ 1]) + plain[at + 1:])
+    damaged: list[tuple[Path, str]] = [
+        (as_03(chain, "v04", params={**params, "version": "04"}), "isn't understood"),
+        (as_03(chain, "v01", params={**params, "version": "01"}), "isn't understood"),
+        (as_03(chain, "v3", params={**params, "version": "3"}), "isn't understood"),
+        (as_03(chain, "treemanifest-param", params={
+            **params, "version": "03", "treemanifest": "1",
+        }), "isn't understood"),
+        (as_03(chain, "nbchanges", params={
+            **params, "version": "03", "nbchanges": "2",
+        }), "commits its header names"),
+        (as_03(chain, "censored", _changegroup_03(
+            changegroup, flagged=("commits", 32768)
+        )), "storage flags 32768"),
+        # A large file's pointer hashes perfectly well, and that's
+        # the point: the bundle carries the pointer and not the
+        # file, so the flags refuse it rather than the hash.
+        (as_03(chain, "extstored", _changegroup_03(
+            changegroup, flagged=("files", 8192)
+        )), "storage flags 8192"),
+        (as_03(chain, "directories", _changegroup_03(
+            changegroup, directories=(5).to_bytes(4, "big") + b"a"
+            + (0).to_bytes(4, "big")
+        )), "directory manifests inside"),
+        (as_03(chain, "no-separator", _changegroup_03(
+            changegroup, separator=False
+        )), "directory manifests inside"),
+        (as_03(chain, "doubled-separator", _changegroup_03(
+            changegroup, directories=(0).to_bytes(4, "big")
+        )), "past its changegroup files"),
+        (as_03(chain, "no-files-03", whole[:cut] + (0).to_bytes(4, "big")),
+         "a/g.txt|a/new.txt|c/d/e.txt|f.txt|pkg"),
+        (as_03(chain, "padded-03", whole + b"GARBAGE!"),
+         "past its changegroup files"),
+        (as_03(chain, "treeless-03", tail=False), "manifest"),
+        (as_03(chain, "short-header", (105).to_bytes(4, "big") + b"\x00" * 101),
+         "shorter than its header"),
+        (flipped, "doesn't hash to its node"),
+    ]
+    for path, phrase in damaged:
+        with pytest.raises(eden.EdenError, match=phrase):
+            eden.read_bundle_contents(path, defer_unresolved_files=True)
+    truncated = tmp_path / "chain-03-truncated.bundle"
+    raw = chain_03.read_bytes()
+    truncated.write_bytes(raw[:len(raw) // 2])
+    with pytest.raises(eden.EdenError):
+        eden.read_bundle_contents(truncated)
+
+
+def test_a_changegroup_03_archive_still_imports_its_clean_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # The reader isn't the whole seam (#3500): a version 03 bundle
+    # also has to stand in an archive, pass the receipt's node set
+    # and parents, leave the extras reading where it was, and let
+    # the clean draft beside it import exactly. That draft is the
+    # shape the live import proof needs, too -- one parent, no
+    # extras beyond a branch, and no diff-trailer line -- since an
+    # amended draft reads bundle-only whether or not its patch
+    # carries a trailer.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "a.txt").write_text("clean draft\n")
+    draft = fixture.commit("clean draft")
+    proof = _salvage_direct(fixture)
+    receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
+    assert receipt["result"] == "verified"
+    bundle = proof.archive_dir / "drafts.bundle"
+    parts = _bundle_parts(bundle)
+    kind, params, changegroup = parts[0]
+    reframed = _reframe(
+        [(kind, {**params, "version": "03"}, _changegroup_03(changegroup)),
+         *parts[1:]],
+        stream_params="Compression=BZ",
+    )
+    bundle.write_bytes(reframed)
+    _obj(receipt, "bundle")["sha256"] = hashlib.sha256(reframed).hexdigest()
+    _obj(receipt, "bundle")["bytes"] = len(reframed)
+
+    verification = wrkslots_cli._verify_eden_archive(
+        proof.archive_dir, receipt, runner=fixture.runner,
+        source=fixture.mount, full=True,
+    )
+    assert verification["failed_check"] is None
+    assert verification["bundle"] == "verified"
+    assert verification["patches"] == [
+        {"node": draft, "result": "import-verified"}
+    ]
+    assert verification["proof_level"] == "full"
 
 
 def test_a_files_read_that_didnt_answer_isnt_an_absence() -> None:

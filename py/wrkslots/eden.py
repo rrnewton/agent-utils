@@ -1007,10 +1007,25 @@ def salvage_commands(
 #
 # The format is judged strictly and narrowly. This reads the
 # bundles wrkslots itself writes -- ``sl bundle`` with its default
-# compression, changegroup version 02, and a treegroup where the
-# repository keeps tree manifests -- and anything else refuses by
-# name rather than being guessed at, because a proof that skips a
-# part it doesn't understand hasn't proved the bundle.
+# compression, changegroup version 02 or 03, and a treegroup
+# where the repository keeps tree manifests -- and anything else
+# refuses by name rather than being guessed at, because a proof
+# that skips a part it doesn't understand hasn't proved the
+# bundle. Version 03 wasn't in the first reading, and the first
+# live proof found the gap safely (#3500): the suitable slot's
+# bundle and all 25 retained bundles beside it were version 03
+# under bzip2, with one to three commits, no manifest or
+# directory-manifest group in the changegroup, their trees in a
+# treegroup, no storage flags, and every one of their 699
+# revisions a delta against nothing that hashed to its node.
+# Nothing was removed, since an unknown version refused exactly
+# as it should. The version adds two flag bytes to each revision
+# header and an empty chunk between the manifests and the files,
+# and this reader takes those in the shape Sapling wrote them:
+# a flag it doesn't understand and a directory manifest inside
+# the changegroup both still refuse by name, because neither
+# stood in a bundle this proof has met and the trees it does
+# meet ride the treegroup.
 
 _NULL_NODE = b"\x00" * 20
 
@@ -1248,10 +1263,23 @@ def _checked_text(
 
 
 def _changegroup_revisions(
-    reader: _BundleReader,
+    reader: _BundleReader, version: str = "02",
 ) -> list[tuple[bytes, bytes, bytes, bytes]]:
-    """One changegroup group, as (node, p1, p2, text) per revision."""
+    """One changegroup group, as (node, p1, p2, text) per revision.
 
+    Version 03 puts two bytes of revlog storage flags between the
+    five nodes and the delta. The flags say a revision is
+    censored, is an ellipsis whose hash doesn't match its data,
+    or holds a pointer to content stored elsewhere, so none of
+    them is decoration a proof can step over: the text behind one
+    isn't the revision's own bytes in the way this archive
+    claims. Every retained version 03 revision probed for #3500
+    carried zero, and a revision that doesn't refuses by name
+    with its flags rather than hashing a pointer and calling the
+    file proved.
+    """
+
+    header = 102 if version == "03" else 100
     revisions: list[tuple[bytes, bytes, bytes, bytes]] = []
     carried: dict[bytes, bytes] = {}
     while True:
@@ -1261,14 +1289,20 @@ def _changegroup_revisions(
         if size <= 4:
             raise EdenError("Sapling bundle revision is shorter than its length")
         body = reader.read(size - 4)
-        if len(body) < 100:
+        if len(body) < header:
             raise EdenError("Sapling bundle revision is shorter than its header")
         node, p1, p2, delta_base, _link = (
             body[offset:offset + 20] for offset in (0, 20, 40, 60, 80)
         )
         if node in carried:
             raise EdenError(f"Sapling bundle carries revision {node.hex()} twice")
-        text = _checked_text(node, p1, p2, delta_base, body[100:], carried)
+        flags = int.from_bytes(body[100:102], "big") if version == "03" else 0
+        if flags:
+            raise EdenError(
+                f"Sapling bundle revision {node.hex()} carries storage "
+                f"flags {flags}, which this reader doesn't understand"
+            )
+        text = _checked_text(node, p1, p2, delta_base, body[header:], carried)
         carried[node] = text
         revisions.append((node, p1, p2, text))
 
@@ -1660,12 +1694,15 @@ def _read_bundle_contents(path: Path) -> BundleContents:
         kind, params, payload = part
         seen.append(kind)
         if kind == "CHANGEGROUP":
-            if set(params) != {"version", "nbchanges"} or params["version"] != "02":
+            if set(params) != {"version", "nbchanges"} or params["version"] not in (
+                "02", "03"
+            ):
                 raise EdenError(
                     f"Sapling bundle changegroup {params} isn't understood"
                 )
+            version = params["version"]
             body = _BundleReader(io.BytesIO(payload))
-            for node, p1, p2, text in _changegroup_revisions(body):
+            for node, p1, p2, text in _changegroup_revisions(body, version):
                 commit = _bundle_commit(node, p1, p2, text)
                 commits[commit.node] = commit
             if params["nbchanges"] != str(len(commits)):
@@ -1674,8 +1711,25 @@ def _read_bundle_contents(path: Path) -> BundleContents:
                 )
             manifests = {
                 node: _manifest_entries(text, flat=True)
-                for node, _p1, _p2, text in _changegroup_revisions(body)
+                for node, _p1, _p2, text in _changegroup_revisions(body, version)
             }
+            if version == "03" and body.u32():
+                # Version 03 separates its manifests from its files
+                # with an empty chunk, and a chunk standing here
+                # instead opens directory manifests inside the
+                # changegroup. Sapling in the repositories this
+                # salvage meets puts its trees in the treegroup
+                # part -- all 25 retained bundles had the empty
+                # chunk and no directory group -- so this shape
+                # refuses by name rather than being read as trees
+                # nobody has watched Sapling write here. A bundle
+                # missing the chunk lands here too, since its first
+                # file group is what stands in the chunk's place.
+                raise EdenError(
+                    "Sapling bundle changegroup 03 carries directory "
+                    "manifests inside the changegroup, which this reader "
+                    "doesn't understand"
+                )
             while True:
                 size = body.u32()
                 if size == 0:
@@ -1683,7 +1737,7 @@ def _read_bundle_contents(path: Path) -> BundleContents:
                 if size <= 4:
                     raise EdenError("Sapling bundle file group is truncated")
                 name = body.read(size - 4).decode("utf-8", "surrogateescape")
-                revisions = _changegroup_revisions(body)
+                revisions = _changegroup_revisions(body, version)
                 if not name or name in files or not revisions:
                     raise EdenError(
                         f"Sapling bundle file group for {name!r} isn't a "

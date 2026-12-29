@@ -4472,7 +4472,14 @@ otherwise verify with no trees at all. Where every parent's
 manifest stands in the bundle, the entries are compared with the
 parents' too, and an entry no parent held has to be carried. An
 empty single-parent commit needs no tree of its own, because it
-points at its parent's manifest.
+points at its parent's manifest. The reader takes changegroup
+version 02 and 03 alike, since which one Sapling writes is the
+repository's business and a large lazy repository wrote 03 for
+every bundle it retained; the version adds storage flags to each
+revision and an empty chunk between the manifests and the files,
+and a revision whose flags say its text is censored, an ellipsis
+or a pointer to content stored elsewhere refuses by name, as do
+directory manifests inside the changegroup and any other version.
 
 Two limits stay with that proof, and the receipt names them
 rather than calling the bundle a closure down to the bases. A
