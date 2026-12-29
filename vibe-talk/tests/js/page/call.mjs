@@ -9416,3 +9416,99 @@ test("`#3469` fold: the forget deletes this page's unsettled copy itself, and le
     "a later turn of the stood-down call wrote a fresh copy");
   assert.deepEqual(callWire(page, from), [], "the stood-down call filed something after the forget");
 });
+
+test("`#3469 system-messages-page` review: a hosted call that stands its recording down in onopen still gets its microphone", async () => {
+  // Both protocols set `session.connected` before the proposal watch,
+  // whose capture can notice a swap, and the checks behind the watch
+  // and the relay returned from `onopen` whole. Those helpers gate
+  // themselves, so the returns protected nothing; on the hosted path
+  // the initiation had already gone out, the forget kept the
+  // connected socket as a working session, and `startCapture` never
+  // ran. The agent could talk and nothing later built the
+  // microphone's graph.
+  //
+  // The swap has to happen inside `onopen`, after its first check.
+  // Before it, that first check notices and ends a call with no
+  // session, which is correct and stages nothing here. The socket's
+  // own `send` is the hook, since the initiation frame goes out
+  // first: another tab saves the replacement in that moment, with no
+  // storage event delivered, and the recap line's drawing is what
+  // notices it here — following the reader to the foot captures for
+  // the search — with the watch's ask right behind it. That order is
+  // why `connected` now goes up with the frames rather than after
+  // the drawing. While it didn't, the forget ended a call whose
+  // initiation had already gone out, and the rest of the handler
+  // built a microphone on a torn-down session.
+  const run = async (swaps) => {
+    const page = newPage();
+    page.transcriptRecordsSupported = true;
+    await signIn(page);
+    await enterVoice(page);
+    page.setFetch(MINTED);
+    await page.el("talk").click();
+    assert.equal(page.sockets.length, 1, "fixture: the start opened no socket");
+    const socket = page.sockets[0];
+    const send = socket.send.bind(socket);
+    let swapped = false;
+    socket.send = (frame) => {
+      send(frame);
+      if (swaps && !swapped && String(frame).includes("conversation_initiation_client_data")) {
+        swapped = true;
+        page.storage.set(TOKEN_STORAGE_KEY, "write-token-bbbbbbbbbbbbbbbb");
+      }
+    };
+    const from = page.requests.length;
+    const watchOpens = page.watchOpens.length;
+    socket.onopen();
+    const opened = {
+      status: page.el("status").textContent,
+      state: state(page),
+      processors: page.processors.length,
+      hangUp: page.el("hang-up").hidden,
+    };
+    await watchTurns(page, 8);
+    // The microphone, through the graph the page built: a processor
+    // standing isn't the claim, frames on the socket are.
+    if (page.processors.length > 0) speakInto(page);
+    const frames = audioFrames(socket).length;
+    // A named conversation and a turn in it, so recording has
+    // somewhere it would have filed.
+    vendorAccepts(socket, "conv_swap_in_onopen");
+    assistantSays(page, "I can still hear the room");
+    await watchTurns(page, 8);
+    return { page, socket, from, watchOpens, swapped, opened, frames };
+  };
+
+  // The control first: the same call without the swap starts the
+  // proposal watch, follows every channel for the relay, records its
+  // turn and sends audio, so none of the negatives below can pass on
+  // a fixture that never did that work.
+  const whole = await run(false);
+  assert.equal(whole.opened.status, "Connected — say something.");
+  assert.equal(whole.frames, 1, "fixture: an ordinary hosted call sent no microphone frame");
+  assert.ok(callWire(whole.page, whole.from).some((request) => request.includes("post-proposals")),
+    "fixture: an ordinary hosted call started no proposal watch");
+  assert.equal(whole.page.watchOpens.length, whole.watchOpens + 1,
+    "fixture: an ordinary hosted call didn't follow every channel for the relay");
+  assert.ok(callWire(whole.page, whole.from)
+    .some((request) => request.includes("/conversations/conv_swap_in_onopen/turns")),
+  "fixture: an ordinary hosted call didn't record its turn");
+
+  const lost = await run(true);
+  assert.equal(lost.swapped, true, "fixture: the initiation never went through the send hook");
+  assert.deepEqual(lost.opened,
+    { status: "Connected — say something.", state: "live", processors: 1, hangUp: false },
+    "standing the recording down left the hosted call half-open");
+  assert.equal(lost.frames, 1,
+    "the call stayed connected with no microphone: nothing reached the agent");
+  assert.ok(lost.page.el("transcript").text().includes("I can still hear the room"),
+    "the working call stopped drawing its words, which is what the missing check buys");
+  // The whole wire from the open, not one token's share: no proposal
+  // watch, no recording, no heard report or recap behind the forget.
+  assert.deepEqual(callWire(lost.page, lost.from), [],
+    "the stood-down call started a watch or recorded under the replacement");
+  assert.equal(lost.page.watchOpens.length, lost.watchOpens,
+    "the relay followed every channel for a call whose credential went");
+  assert.deepEqual([...lost.page.storedTurns.keys()], [],
+    "a conversation was recorded for the stood-down call");
+});

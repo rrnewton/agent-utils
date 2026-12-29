@@ -179,6 +179,13 @@ function fixture({ selection = { view: "flat", threadId: null, thread: null }, r
     return Number.isFinite(px) ? Math.min(960, Math.max(320, px)) : 560;
   };
   const timers = [];
+  // `#3469`: a real capture, wired through the view as the page wires
+  // one. The fixture had none, which is how the view dropping it stayed
+  // invisible here. `moveCredential` is a nested capture noticing
+  // another tab's replacement and forgetting; `standCredentialDown` is
+  // a capture the session itself refuses, which answers false at once.
+  let credentialGeneration = 0;
+  let credentialStoodDown = false;
   let currentSelection = selection;
   let inDocs = false;
   const deps = {
@@ -217,6 +224,11 @@ function fixture({ selection = { view: "flat", threadId: null, thread: null }, r
     catchupFollowup: (channelId, scope, text) => {
       calls.followups.push({ channelId, scope, text });
       return Promise.resolve({ you: { speaker: "you", text, text_html: "", at_ms: T2 }, agent: { speaker: "agent", text: "followed up", text_html: "", at_ms: T2 }, stamp: null });
+    },
+    captureCredential: () => {
+      if (credentialStoodDown) return () => false;
+      const mine = credentialGeneration;
+      return () => mine === credentialGeneration;
     },
     selectedChannelId: () => "chan-1",
     selection: () => currentSelection,
@@ -281,6 +293,8 @@ function fixture({ selection = { view: "flat", threadId: null, thread: null }, r
   };
   return {
     els, calls, deps, kept, timers,
+    moveCredential() { credentialGeneration += 1; },
+    standCredentialDown() { credentialStoodDown = true; },
     setSelection(next) { currentSelection = next; },
     setInDocuments(next) { inDocs = next; },
     restore() {
@@ -4234,4 +4248,108 @@ test("catchup: a follow-up landing after the panel closes clears its question, a
   const forgotten = await run((view) => view.forget());
   assert.deepEqual(forgotten.cleared, [],
     "a forgotten follow-up cleared the reader's words");
+});
+
+test("catchup: one capture covers the open, so a forget in the preview or the draft offer sends no record read (#3469)", async () => {
+  // Whole first, so the negatives can't pass against a fixture whose
+  // capture never reached the panel at all — which was the bug: the
+  // page passed one to the view, the view declared no such dependency
+  // and forwarded nothing, and the panel fell back to always true.
+  {
+    const fx = fixture();
+    try {
+      const view = createDiscussView(fx.deps);
+      view.mountControls();
+      view.open();
+      await flush();
+      assert.deepEqual([fx.calls.previews.length, fx.calls.records.length], [1, 1],
+        "fixture: a standing open didn't read both the preview and the record");
+    } finally { fx.restore(); }
+  }
+
+  // The credential goes inside the preview read itself, the way the
+  // client's own capture notices a swap on the way to the wire. The
+  // record behind it used to capture afresh, which validated the
+  // replacement the preview had just forgotten for.
+  {
+    const fx = fixture();
+    const preview = fx.deps.catchupPreview;
+    fx.deps.catchupPreview = (...args) => {
+      const answer = preview(...args);
+      fx.moveCredential();
+      return answer;
+    };
+    try {
+      const view = createDiscussView(fx.deps);
+      view.mountControls();
+      view.open();
+      await flush();
+      assert.equal(fx.calls.previews.length, 1, "fixture: the preview never went out");
+      assert.deepEqual(fx.calls.records, [],
+        "the record read went out under a replacement nothing had proved");
+    } finally { fx.restore(); }
+  }
+
+  // And inside the draft offer, which captures synchronously before
+  // either read: a capture taken at the reads would have validated
+  // the replacement just as happily, so the open takes its own first.
+  {
+    const fx = fixture();
+    fx.deps.onDiscussOpened = () => fx.moveCredential();
+    try {
+      const view = createDiscussView(fx.deps);
+      view.mountControls();
+      view.open();
+      await flush();
+      assert.deepEqual([fx.calls.previews, fx.calls.records], [[], []],
+        "a forget in the draft offer still let the open read");
+    } finally { fx.restore(); }
+  }
+
+  // Restoring a held answer offers the draft too, and draws behind
+  // it: the answer isn't put back over the clear the offer ran.
+  {
+    const fx = fixture();
+    try {
+      const view = createDiscussView(fx.deps);
+      view.mountControls();
+      view.open();
+      await flush();
+      click(fx.els["discuss-summarize"]);
+      await flush();
+      view.close();
+      fx.els["discuss-status"].textContent = "";
+      fx.deps.onDiscussOpened = () => fx.moveCredential();
+      view.open();
+      await flush();
+      assert.equal(fx.els["discuss-status"].textContent, "",
+        "a restored answer was drawn behind a forget in its draft offer");
+    } finally { fx.restore(); }
+  }
+});
+
+test("catchup: a read whose capture doesn't stand reaches no speech owner, and reports no read (#3469)", async () => {
+  const run = async (standDown) => {
+    const fx = fixture();
+    const reads = [];
+    fx.deps.readDocument = (doc) => reads.push(doc);
+    try {
+      const view = createDiscussView(fx.deps);
+      view.mountControls();
+      view.open();
+      await flush();
+      click(fx.els["discuss-summarize"]);
+      await flush();
+      if (standDown) fx.standCredentialDown();
+      return { reading: view.readSummary(), reads };
+    } finally { fx.restore(); }
+  };
+  const whole = await run(false);
+  assert.equal(whole.reading, true, "fixture: a standing summary didn't read");
+  assert.equal(whole.reads.length, 1, "fixture: the speech owner got nothing");
+  // A refused or absent token means no forget ran to clear the fields
+  // the read sets first, so the read undoes them itself.
+  const refused = await run(true);
+  assert.deepEqual(refused.reads, [], "the old summary reached the speech owner");
+  assert.equal(refused.reading, false, "readSummary reported a read that isn't happening");
 });

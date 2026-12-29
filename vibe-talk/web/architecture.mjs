@@ -15,6 +15,12 @@
 // reach a module through its ports. The core is held to that by its library as well
 // (tsconfig.core.json); views have the DOM, and are held to it here.
 //
+// It also holds the credential captures' wiring (`#3469 system-messages-page`, `checkCaptureWiring`
+// below): a dependency a module makes optional, defaulting it to a capture that always stands, is
+// only a check at all when production really reaches it, and Discuss shipped with nobody reaching
+// its panel. Every optional capture must therefore be written out at every construction of the
+// factory that takes it, and must trace back through the forwards to the page's own capture.
+//
 //   node web/architecture.mjs [--src DIR]     prints every violation; exits 1 if there is one
 //
 // Run by `make -C vibe-talk typecheck` and by tests/js/page_build.test.mjs.
@@ -116,13 +122,22 @@ const PLATFORM_FILES = new Set(["app/main.js"]);
 const GLOBAL_OBJECTS = new Set(["window", "self", "globalThis"]);
 
 /**
+ * One module, read by the pinned TypeScript parser, with its parents set. `checkArchitecture`
+ * parses each module once and hands that reading to everything it judges the module for, because
+ * the entry alone is most of the page and the page-build suite copies the whole tree for each of
+ * its wrong edges in turn.
+ */
+function parseModule(ts, file, text) {
+  return ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true,
+    file.endsWith(".ts") ? ts.ScriptKind.TS : ts.ScriptKind.JS);
+}
+
+/**
  * What one handwritten module says that the page's modules do not: `{ line, what }` for each `any`,
  * each comment turning the checker off, each exported binding that can change, and, unless the
  * module is allowed them, each use of a `PLATFORM_GLOBALS` capability.
  */
-function sayingsOf(ts, file, text, platformAllowed) {
-  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true,
-    file.endsWith(".ts") ? ts.ScriptKind.TS : ts.ScriptKind.JS);
+function sayingsOf(ts, file, text, platformAllowed, source = parseModule(ts, file, text)) {
   const found = [];
   const at = (pos) => source.getLineAndCharacterOfPosition(pos).line + 1;
   // Every comment, wherever it sits: the scanner, not a pattern, so a directive inside a string is not one.
@@ -202,9 +217,7 @@ function modulesBelow(dir, root = dir) {
  * an export ... from, an import type, an `import("x")` type) or a refused form ("dynamic",
  * "require", "import-equals").
  */
-function importsOf(ts, file, text) {
-  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true,
-    file.endsWith(".ts") ? ts.ScriptKind.TS : ts.ScriptKind.JS);
+function importsOf(ts, file, text, source = parseModule(ts, file, text)) {
   const edges = [];
   const at = (node) => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
   const visit = (node) => {
@@ -229,14 +242,562 @@ function importsOf(ts, file, text) {
 }
 
 /**
- * Every violation of the page's import directions under `src` (default web/src), as sentences
- * naming the file and line; empty when there are none.
+ * The credential wiring under `src`, judged whole (`#3469 system-messages-page`): the dependency
+ * types that make a capture optional, the factories that take them, every production construction
+ * of those factories, and a problem for each capture production doesn't really reach.
+ *
+ * A module makes its capture optional so its tests can leave it out, and defaults it to a closure
+ * that always stands, or to a credential session of its own. That trade is only safe while every
+ * real construction hands the page's capture in, and nothing held that half: the Discuss panel's
+ * checks were dead code in production because its view didn't forward the dependency, which no
+ * reading of the panel itself could show. So this
+ * reads the constructions instead, and it fails closed at each step. A type with no factory is a
+ * problem rather than a skip, a factory nothing calls is one too, and a construction must be an
+ * object literal with the capture written out in one of the shapes below. Whoever introduces a new
+ * shape can teach the checker, which is a smaller cost than another owner that never got wired.
+ *
+ * The honest limit is worth saying plainly. This proves every optional capture is reached by a
+ * real capture in production; it doesn't prove the module asks that capture in the right places,
+ * and it deliberately leaves required captures to the type checker, which already refuses a
+ * construction that omits one.
+ */
+function captureWiringOf(src, ts, parsed = null) {
+  const problems = [];
+  const modules = new Map();
+  const visit = (node, fn) => { fn(node); ts.forEachChild(node, (child) => visit(child, fn)); };
+  for (const file of parsed ? parsed.keys() : modulesBelow(src)) {
+    const source = parsed?.get(file) ?? parseModule(ts, file, readFileSync(join(src, file), "utf8"));
+    modules.set(file, {
+      file, source, types: new Map(), imports: new Map(), namespaces: new Map(),
+      line: (node) => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1,
+    });
+  }
+  const targetOf = (module, specifier) => specifier.startsWith(".")
+    ? modules.get(relative(src, resolve(dirname(join(src, module.file)), specifier)).split(sep).join("/"))
+    : undefined;
+
+  // 1. The dependency types, each file's own kept apart from every other's. An optional
+  // `captureCredential` is one; an optional `credential` counts only where its type names the
+  // session, because core/outbox has a `credential` that means the token itself. Type literals
+  // under an alias and a capture inherited through `extends` are read as interfaces are, since
+  // spelling a dependency type differently shouldn't take it out of the check.
+  const mentionsSession = (type) => {
+    let found = false;
+    if (type) visit(type, (node) => {
+      if (ts.isTypeReferenceNode(node)) {
+        found ||= (ts.isIdentifier(node.typeName) ? node.typeName.text : node.typeName.right.text) === "CredentialSession";
+      }
+    });
+    return found;
+  };
+  for (const module of modules.values()) {
+    for (const statement of module.source.statements) {
+      if (!ts.isImportDeclaration(statement) || !statement.importClause ||
+          !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+      const target = targetOf(module, statement.moduleSpecifier.text);
+      const bindings = statement.importClause.namedBindings;
+      if (!target || !bindings) continue;
+      if (ts.isNamespaceImport(bindings)) module.namespaces.set(bindings.name.text, target);
+      else for (const element of bindings.elements) {
+        module.imports.set(element.name.text, { target, imported: (element.propertyName ?? element.name).text });
+      }
+    }
+    visit(module.source, (node) => {
+      const literal = ts.isTypeAliasDeclaration(node) && ts.isTypeLiteralNode(node.type) ? node.type : null;
+      if (!ts.isInterfaceDeclaration(node) && !literal) return;
+      // Declarations of one name in one file are one type, as the language merges them.
+      let record = module.types.get(node.name.text);
+      if (!record) {
+        record = { file: module.file, name: node.name.text, line: module.line(node),
+          own: new Map(), heritage: [], ancestors: new Set(), members: null, optional: [] };
+        module.types.set(record.name, record);
+      }
+      for (const member of (literal ?? node).members) {
+        if (!ts.isMethodSignature(member) && !ts.isPropertySignature(member)) continue;
+        const name = member.name?.text;
+        if (name === "captureCredential" || (name === "credential" && mentionsSession(member.type))) {
+          record.own.set(name, { optional: Boolean(member.questionToken) });
+        }
+      }
+      for (const clause of node.heritageClauses ?? []) {
+        if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
+        for (const type of clause.types) {
+          if (ts.isIdentifier(type.expression)) record.heritage.push({ name: type.expression.text });
+          else if (ts.isPropertyAccessExpression(type.expression) && ts.isIdentifier(type.expression.expression)) {
+            record.heritage.push({ name: type.expression.name.text, namespace: type.expression.expression.text });
+          }
+        }
+      }
+    });
+  }
+
+  // Which type a name means where it stands: the file's own first, then what the file imported,
+  // through the re-exports of an index. Global name matching won't do here. `GatheringDependencies`
+  // and `ServerSearchDependencies` each exist in core/search and in view/channel, and the view's
+  // server search forwards its capture to the core's factories, so a name resolved globally would
+  // read that forward as a factory forwarding to itself.
+  const exportedType = (module, name, seen = new Set()) => {
+    if (!module || seen.has(`${module.file}:${name}`)) return undefined;
+    seen.add(`${module.file}:${name}`);
+    if (module.types.has(name)) return module.types.get(name);
+    for (const statement of module.source.statements) {
+      if (!ts.isExportDeclaration(statement)) continue;
+      const named = statement.exportClause && ts.isNamedExports(statement.exportClause)
+        ? statement.exportClause.elements : null;
+      if (statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier)) {
+        const target = targetOf(module, statement.moduleSpecifier.text);
+        if (!statement.exportClause) {
+          const found = exportedType(target, name, seen);
+          if (found) return found;
+        } else for (const element of named ?? []) {
+          if (element.name.text === name) return exportedType(target, (element.propertyName ?? element.name).text, seen);
+        }
+      } else for (const element of named ?? []) {
+        if (element.name.text === name) return resolveType(module, (element.propertyName ?? element.name).text, seen);
+      }
+    }
+    return undefined;
+  };
+  const resolveType = (module, name, seen = new Set()) => {
+    if (module.types.has(name)) return module.types.get(name);
+    const imported = module.imports.get(name);
+    return imported ? exportedType(imported.target, imported.imported, seen) : undefined;
+  };
+  const resolveRef = (module, ref) => ref.namespace
+    ? exportedType(module.namespaces.get(ref.namespace), ref.name)
+    : resolveType(module, ref.name);
+  const effective = (record, seen = new Set()) => {
+    if (record.members) return record.members;
+    if (seen.has(record)) return new Map();
+    seen.add(record);
+    const members = new Map();
+    for (const ref of record.heritage) {
+      const parent = resolveRef(modules.get(record.file), ref);
+      if (!parent) continue;
+      for (const [name, member] of effective(parent, seen)) members.set(name, member);
+      record.ancestors.add(parent);
+      for (const ancestor of parent.ancestors) record.ancestors.add(ancestor);
+    }
+    for (const [name, member] of record.own) members.set(name, member);
+    record.members = members;
+    return members;
+  };
+  const interfaces = [];
+  for (const module of modules.values()) {
+    for (const record of module.types.values()) {
+      record.optional = [...effective(record)].filter(([, member]) => member.optional).map(([name]) => name);
+      if (record.optional.length > 0) interfaces.push(record);
+    }
+  }
+
+  /** An expression with the spellings that change nothing taken off: parentheses, `as`, `satisfies`. */
+  const unwrap = (node) => {
+    while (node && (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) ||
+        ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node))) node = node.expression;
+    return node;
+  };
+
+  // 2. The factory for each type: a function with a parameter of that type, by the parameter's own
+  // index, because `createApi` takes its dependencies second. Only a type the parameter stands for
+  // whole counts, through parentheses, an intersection or a union; a callback that would receive
+  // the dependencies is no factory. Every interface in the tree lives beside its single factory
+  // today, but a factory in another file is found through that file's imports all the same.
+  const typesOfParameter = (module, parameter) => {
+    const found = [];
+    const read = (type) => {
+      if (!type) return;
+      if (ts.isParenthesizedTypeNode(type)) read(type.type);
+      else if (ts.isIntersectionTypeNode(type) || ts.isUnionTypeNode(type)) type.types.forEach(read);
+      else if (ts.isTypeReferenceNode(type)) {
+        const ref = ts.isIdentifier(type.typeName) ? { name: type.typeName.text }
+          : { name: type.typeName.right.text, namespace: ts.isIdentifier(type.typeName.left) ? type.typeName.left.text : null };
+        const record = ref.namespace === null ? undefined : resolveRef(module, ref);
+        if (record && !found.includes(record)) found.push(record);
+      }
+    };
+    read(parameter.type);
+    return found;
+  };
+  const nameOfFunction = (node) => {
+    if (ts.isConstructorDeclaration(node)) return node.parent.name?.text ?? null;
+    if (node.name && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name))) return node.name.text;
+    const parent = node.parent;
+    if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) return parent.name.text;
+    if (ts.isPropertyAssignment(parent) && (ts.isIdentifier(parent.name) || ts.isStringLiteral(parent.name))) return parent.name.text;
+    if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      if (ts.isIdentifier(parent.left)) return parent.left.text;
+      if (ts.isPropertyAccessExpression(parent.left)) return parent.left.name.text;
+    }
+    return null;
+  };
+  const factories = [];
+  for (const module of modules.values()) {
+    visit(module.source, (node) => {
+      const fn = ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node) || ts.isConstructorDeclaration(node);
+      if (!fn || !node.body) return;
+      node.parameters.forEach((parameter, index) => {
+        for (const type of typesOfParameter(module, parameter)) {
+          if (type.optional.length === 0) continue;
+          const factory = { id: factories.length, node, module, file: module.file, line: module.line(node),
+            name: nameOfFunction(node), parameter, index, type, calls: [], ambiguous: false, judged: new Map() };
+          factories.push(factory);
+          if (!factory.name) {
+            problems.push(`${factory.file}:${factory.line}: a factory taking ${type.name} has no name this checker can find its constructions by; give it one, or teach web/architecture.mjs the shape`);
+          }
+        }
+      });
+    });
+  }
+  const byName = new Map();
+  for (const factory of factories) {
+    if (factory.name) byName.set(factory.name, [...(byName.get(factory.name) ?? []), factory]);
+  }
+  for (const [name, group] of byName) {
+    // One function taking an intersection is one factory with two types; two functions are two.
+    if (new Set(group.map((factory) => factory.node)).size < 2) continue;
+    group.forEach((factory) => { factory.ambiguous = true; });
+    problems.push(`${group[0].file}:${group[0].line}: ${name} names more than one factory taking an optional capture (${group.map((f) => `${f.file}:${f.line}`).join(", ")}), so a construction can't be told to the factory it builds; rename one`);
+  }
+  for (const record of interfaces) {
+    // A factory for a type that extends this one constructs it too, and its calls are judged for
+    // the inherited capture, so that factory answers for both.
+    if (!factories.some((factory) => factory.type === record || factory.type.ancestors.has(record))) {
+      problems.push(`${record.file}:${record.line}: ${record.name} makes ${record.optional.join(" and ")} optional, but no function under web/src takes it, so nothing proves production reaches that capture`);
+    }
+  }
+
+  // 3. Every construction, matched by the callee's last identifier. The search owners arrive
+  // through `deps.factories.createGathering` and its neighbours, so requiring a bare name would
+  // miss exactly the constructions a reader is least likely to check by hand.
+  const calleeName = (expression) => {
+    const callee = unwrap(expression);
+    if (ts.isIdentifier(callee)) return callee.text;
+    if (ts.isPropertyAccessExpression(callee)) return callee.name.text;
+    if (ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression)) {
+      return callee.argumentExpression.text;
+    }
+    return null;
+  };
+  for (const module of modules.values()) {
+    visit(module.source, (node) => {
+      if (!ts.isCallExpression(node) && !ts.isNewExpression(node) && !ts.isTaggedTemplateExpression(node)) return;
+      for (const factory of byName.get(calleeName(ts.isTaggedTemplateExpression(node) ? node.tag : node.expression)) ?? []) {
+        if (!factory.ambiguous) factory.calls.push({ module, node, file: module.file, line: module.line(node) });
+      }
+    });
+  }
+  for (const factory of factories) {
+    if (factory.name && !factory.ambiguous && factory.calls.length === 0) {
+      problems.push(`${factory.file}:${factory.line}: ${factory.name} takes ${factory.type.name}, whose ${factory.type.optional.join(" and ")} is optional, but nothing under web/src calls ${factory.name}; a factory nothing constructs is dead, or constructed where this checker can't see`);
+    }
+  }
+
+  // What an identifier means where it stands, lexically: the nearest parameter, local, function,
+  // import or top-level declaration that binds it. Both accepted values need this. A root capture
+  // is only the page's own where nothing nearer shadows it, and a forward is only a forward where
+  // the object it reads from is really the enclosing factory's dependency parameter.
+  const boundBy = (nameNode, name) => {
+    if (ts.isIdentifier(nameNode)) return nameNode.text === name ? { element: null } : null;
+    for (const element of nameNode.elements) {
+      if (ts.isOmittedExpression(element)) continue;
+      if (ts.isIdentifier(element.name) && element.name.text === name) return { element };
+      const inner = ts.isIdentifier(element.name) ? null : boundBy(element.name, name);
+      if (inner) return inner;
+    }
+    return null;
+  };
+  const variableBinding = (declarations, name) => {
+    for (const declaration of declarations) {
+      const bound = boundBy(declaration.name, name);
+      if (bound) return { kind: "variable", node: declaration, ...bound };
+    }
+    return null;
+  };
+  const statementBinding = (statements, name) => {
+    for (const statement of statements) {
+      if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) ||
+          ts.isEnumDeclaration(statement) || ts.isModuleDeclaration(statement)) && statement.name?.text === name) {
+        return { kind: ts.isFunctionDeclaration(statement) ? "function" : "other", node: statement };
+      }
+      if (ts.isVariableStatement(statement)) {
+        const bound = variableBinding(statement.declarationList.declarations, name);
+        if (bound) return bound;
+      }
+      if (ts.isImportDeclaration(statement) && statement.importClause) {
+        const clause = statement.importClause;
+        const bindings = clause.namedBindings;
+        if (clause.name?.text === name || (bindings && ts.isNamespaceImport(bindings) && bindings.name.text === name) ||
+            (bindings && !ts.isNamespaceImport(bindings) && bindings.elements.some((e) => e.name.text === name))) {
+          return { kind: "import", node: statement };
+        }
+      }
+    }
+    return null;
+  };
+  // A `var` belongs to the whole function around it, however deep its block stands.
+  const varBinding = (body, name) => {
+    let found = null;
+    const walk = (node) => {
+      if (found || (node !== body && ts.isFunctionLike(node))) return;
+      if (ts.isVariableDeclarationList(node) && !(node.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const))) {
+        found = variableBinding(node.declarations, name);
+      }
+      if (!found) ts.forEachChild(node, walk);
+    };
+    walk(body);
+    return found;
+  };
+  const bindingOf = (identifier) => {
+    const name = identifier.text;
+    for (let node = identifier.parent; node; node = node.parent) {
+      if (ts.isCatchClause(node) && node.variableDeclaration) {
+        const bound = variableBinding([node.variableDeclaration], name);
+        if (bound) return bound;
+      } else if (ts.isFunctionLike(node)) {
+        for (const parameter of node.parameters ?? []) {
+          const bound = boundBy(parameter.name, name);
+          if (bound) return { kind: "parameter", node: parameter, fn: node, ...bound };
+        }
+        if (ts.isFunctionExpression(node) && node.name?.text === name) return { kind: "function", node };
+        const hoisted = node.body ? varBinding(node.body, name) : null;
+        if (hoisted) return hoisted;
+      } else if ((ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) &&
+          node.initializer && ts.isVariableDeclarationList(node.initializer)) {
+        const bound = variableBinding(node.initializer.declarations, name);
+        if (bound) return bound;
+      } else if (ts.isBlock(node) || ts.isSourceFile(node) || ts.isModuleBlock(node)) {
+        const bound = statementBinding(node.statements, name) ?? (ts.isSourceFile(node) ? varBinding(node, name) : null);
+        if (bound) return bound;
+      } else if (ts.isCaseBlock(node)) {
+        const bound = statementBinding(node.clauses.flatMap((clause) => [...clause.statements]), name);
+        if (bound) return bound;
+      } else if ((ts.isClassDeclaration(node) || ts.isClassExpression(node)) && node.name?.text === name) {
+        return { kind: "other", node };
+      }
+    }
+    return null;
+  };
+
+  // The page's own captures, named where they live: the entry's `captureCredential` and the
+  // credential session it took from the server access, plus that same session inside
+  // app/server.ts, which is where `createApi` is constructed. Spelling the name in another file
+  // proves nothing, and neither does a parameter or a local that shadows it, so anything else
+  // fails closed. If the composition root moves one of these, move its row here with it.
+  const isPageCapture = (module, identifier) => {
+    const binding = bindingOf(identifier);
+    if (!binding) return false;
+    if (module.file === "app/server.ts" && identifier.text === "credential") {
+      return binding.kind === "function" && mentionsSession(binding.node.type);
+    }
+    if (module.file !== "app/main.js") return false;
+    if (identifier.text === "captureCredential") {
+      return binding.kind === "function" && ts.isSourceFile(binding.node.parent);
+    }
+    if (identifier.text !== "credential" || binding.kind !== "variable" || !binding.element ||
+        (binding.element.propertyName?.text ?? "credential") !== "credential") return false;
+    const declaration = binding.node;
+    const access = declaration.initializer && ts.isIdentifier(declaration.initializer) &&
+      declaration.initializer.text === "serverAccess" ? bindingOf(declaration.initializer) : null;
+    const made = access?.kind === "variable" && !access.element ? unwrap(access.node.initializer) : null;
+    return ts.isSourceFile(declaration.parent.parent.parent) && made && ts.isCallExpression(made) &&
+      ts.isIdentifier(made.expression) && made.expression.text === "createServerAccess";
+  };
+
+  // Where a forward's capture comes from. A parent whose own capture is required already counts,
+  // since the type checker refuses a construction that leaves it out and this checker deliberately
+  // leaves required captures there. An optional parent counts only through the graph below.
+  const forwardOf = (module, identifier) => {
+    const binding = bindingOf(identifier);
+    if (binding?.kind !== "parameter" || binding.element || !ts.isIdentifier(binding.node.name)) {
+      return { bad: `${identifier.text} is not the dependency parameter of the function around this construction` };
+    }
+    const type = typesOfParameter(module, binding.node).find((one) => one.members.has("captureCredential"));
+    if (!type) return { bad: `${identifier.text}'s type declares no captureCredential to forward` };
+    if (!type.members.get("captureCredential").optional) return { kind: "proven" };
+    const factory = factories.find((one) => one.node === binding.fn && one.parameter === binding.node && one.type === type);
+    return factory ? { kind: "forward", factory }
+      : { bad: `the function around this construction is no factory this checker recognises for ${type.name}` };
+  };
+
+  // 4. What each construction hands in. The dependency argument must be an object literal, with an
+  // `as` taken off where the search owners need one, and the capture must stand there written out.
+  // A spread doesn't satisfy it, because a spread is where a missing dependency hides best, and
+  // neither does a shorthand, a getter, a method, `undefined`, `null` or a function answering
+  // true: the checker knows the shapes production uses and refuses the rest, rather than guessing
+  // that an unfamiliar expression must be a capture somehow.
+  const shown = (module, node) => `\`${node.getText(module.source).replace(/\s+/g, " ").slice(0, 80)}\``;
+  const propertyName = (node) => {
+    if (!node.name) return null;
+    if (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name) || ts.isNumericLiteral(node.name)) return node.name.text;
+    if (ts.isComputedPropertyName(node.name) && ts.isStringLiteralLike(node.name.expression)) return node.name.expression.text;
+    return null;
+  };
+  // Whether a spread standing after the capture could replace it. `createApi` spreads a conditional
+  // literal holding another dependency, which plainly can't; a spread of an object this checker
+  // can't see into might hold anything, so it counts as a replacement waiting to happen.
+  const spreadMayCarry = (expression, property) => {
+    const node = unwrap(expression);
+    if (ts.isObjectLiteralExpression(node)) {
+      return node.properties.some((one) => ts.isSpreadAssignment(one)
+        ? spreadMayCarry(one.expression, property)
+        : propertyName(one) === null || propertyName(one) === property);
+    }
+    if (ts.isConditionalExpression(node)) return spreadMayCarry(node.whenTrue, property) || spreadMayCarry(node.whenFalse, property);
+    if (ts.isBinaryExpression(node)) {
+      return node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+        ? spreadMayCarry(node.right, property)
+        : spreadMayCarry(node.left, property) || spreadMayCarry(node.right, property);
+    }
+    return !(node.kind === ts.SyntaxKind.NullKeyword || node.kind === ts.SyntaxKind.TrueKeyword ||
+      node.kind === ts.SyntaxKind.FalseKeyword || (ts.isIdentifier(node) && node.text === "undefined") ||
+      ts.isArrayLiteralExpression(node) || ts.isStringLiteralLike(node));
+  };
+  const plainCall = (node) => node && ts.isCallExpression(node) && !node.questionDotToken && node.arguments.length === 0 ? node : null;
+  const arrowCall = (node) => ts.isArrowFunction(node) && node.parameters.length === 0 ? plainCall(unwrap(node.body)) : null;
+  const judgeValue = (module, property, expression) => {
+    const value = unwrap(expression);
+    const accepted = property === "credential"
+      ? "`credential()` or `() => credential()`, the page's own session"
+      : "`() => captureCredential()` in the entry, `deps.captureCredential`, or `() => deps.captureCredential()`";
+    const unknown = { bad: `is constructed with ${property}: ${shown(module, value)}, which is no capture this checker recognises; write ${accepted}, or teach web/architecture.mjs the shape` };
+    if (property === "credential") {
+      const call = plainCall(value) ?? arrowCall(value);
+      return call && ts.isIdentifier(call.expression) && call.expression.text === "credential" &&
+        isPageCapture(module, call.expression) ? { kind: "proven" } : unknown;
+    }
+    const arrow = arrowCall(value);
+    if (arrow && ts.isIdentifier(arrow.expression) && arrow.expression.text === "captureCredential") {
+      return isPageCapture(module, arrow.expression) ? { kind: "proven" } : unknown;
+    }
+    const read = ts.isPropertyAccessExpression(value) ? value
+      : arrow && ts.isPropertyAccessExpression(arrow.expression) ? arrow.expression : null;
+    if (!read || read.questionDotToken || read.name.text !== "captureCredential" || !ts.isIdentifier(read.expression)) return unknown;
+    const forward = forwardOf(module, read.expression);
+    return forward.bad
+      ? { bad: `is constructed forwarding ${read.expression.text}.captureCredential, but ${forward.bad}` }
+      : forward;
+  };
+  const judgeCall = (factory, call, property) => {
+    const fail = (why) => { problems.push(`${call.file}:${call.line}: ${factory.name} ${why}`); return { kind: "bad", call }; };
+    const optional = `${property}, which ${factory.type.name} (${factory.type.file}:${factory.type.line}) makes optional`;
+    const args = call.node.arguments ?? [];
+    if (args.slice(0, factory.index + 1).some((one) => ts.isSpreadElement(one))) {
+      return fail(`is constructed through a spread argument, so this checker can't tell what stands for ${factory.type.name}; pass the dependencies as an object literal`);
+    }
+    const argument = unwrap(args[factory.index]);
+    if (!argument) return fail(`is constructed without argument ${factory.index + 1}, where ${factory.type.name} and its optional ${property} stand`);
+    if (!ts.isObjectLiteralExpression(argument)) {
+      return fail(`is constructed with ${shown(call.module, argument)} where ${factory.type.name} stands, not an object literal with ${optional}, written out`);
+    }
+    const written = argument.properties.map((one, at) => ({ one, at })).filter(({ one }) => !ts.isSpreadAssignment(one) && propertyName(one) === property);
+    if (written.length === 0) {
+      const spread = argument.properties.some((one) => ts.isSpreadAssignment(one));
+      return fail(`is constructed without ${optional}, so it keeps whatever default the module stands in for the page's credential${spread ? "; a spread doesn't satisfy it" : ""}. Write the capture out at the construction`);
+    }
+    // The last spelling is the one the object keeps, and whatever stands behind it has to be
+    // plainly unable to replace it, or the written capture is decoration.
+    const { one: entry, at } = written[written.length - 1];
+    for (const later of argument.properties.slice(at + 1)) {
+      if (ts.isSpreadAssignment(later) && spreadMayCarry(later.expression, property)) {
+        return fail(`is constructed with ${property} written out and a spread after it that may replace it (${shown(call.module, later)}); move the capture behind the spread`);
+      }
+      if (!ts.isSpreadAssignment(later) && propertyName(later) === null) {
+        return fail(`is constructed with ${property} written out and a computed property after it that may replace it; move the capture behind it`);
+      }
+    }
+    if (!ts.isPropertyAssignment(entry)) {
+      const shape = ts.isShorthandPropertyAssignment(entry) ? "a shorthand"
+        : ts.isGetAccessorDeclaration(entry) ? "a getter" : "a method";
+      return fail(`is constructed with ${property} as ${shape}, which this checker doesn't read as a capture; write the capture out as a property`);
+    }
+    const judged = judgeValue(call.module, property, entry.initializer);
+    return judged.bad ? fail(judged.bad) : { ...judged, call };
+  };
+  for (const factory of factories) {
+    if (!factory.name || factory.ambiguous) continue;
+    for (const property of factory.type.optional) {
+      factory.judged.set(property, factory.calls.map((call) => judgeCall(factory, call, property)));
+    }
+  }
+
+  // 5. The forwards, resolved as the small graph they are. A capture a factory forwards from its
+  // own dependencies is only real where that factory's own capture is real at every construction,
+  // so one unproved parent unproves what's behind it, and a ring of factories each forwarding from
+  // the next reaches the page's capture nowhere at all.
+  const state = new Map();
+  const stack = [];
+  const prove = (factory, property) => {
+    const id = `${factory.id}:${property}`;
+    if (state.has(id) && state.get(id) !== "open") return state.get(id);
+    if (!factory.name || factory.ambiguous || factory.calls.length === 0) {
+      state.set(id, false);
+      return false;
+    }
+    state.set(id, "open");
+    stack.push({ factory, property });
+    let proven = true;
+    for (const judged of factory.judged.get(property) ?? []) {
+      if (judged.kind === "bad") proven = false;
+      else if (judged.kind === "forward") {
+        const parent = judged.factory;
+        if (state.get(`${parent.id}:captureCredential`) === "open") {
+          proven = false;
+          const at = stack.findIndex((one) => one.factory === parent && one.property === "captureCredential");
+          const ring = [...stack.slice(at).map((one) => one.factory.name), parent.name].join(" -> ");
+          problems.push(`${judged.call.file}:${judged.call.line}: ${factory.name} is constructed inside a cycle of forwards (${ring}), so none of those captures reaches the page's own`);
+        } else if (!prove(parent, "captureCredential")) {
+          proven = false;
+          problems.push(`${judged.call.file}:${judged.call.line}: ${factory.name} is constructed forwarding the captureCredential of ${parent.name} (${parent.type.name} in ${parent.type.file}:${parent.type.line}), but that capture isn't proven real at every construction of ${parent.name}`);
+        }
+      }
+    }
+    stack.pop();
+    state.set(id, proven);
+    return proven;
+  };
+  for (const factory of factories) for (const property of factory.type.optional) prove(factory, property);
+  return {
+    problems: [...new Set(problems)],
+    interfaces: interfaces.map(({ file, name, line, optional }) => ({ file, name, line, properties: [...optional] })),
+    factories: factories.map((factory) => ({ name: factory.name, file: factory.file, line: factory.line,
+      interface: factory.type.name, interfaceFile: factory.type.file, parameter: factory.index,
+      properties: [...factory.type.optional] })),
+    constructions: factories.flatMap((factory) => factory.calls.map((call) => (
+      { factory: factory.name, file: call.file, line: call.line }))),
+  };
+}
+
+/**
+ * Every optional credential capture under `src` that production doesn't really reach, as sentences
+ * naming the file and line; empty when there are none (`#3469 system-messages-page`).
+ */
+export function checkCaptureWiring(src = join(WEB, "src"), ts = loadTool("typescript")) {
+  return captureWiringOf(src, ts).problems;
+}
+
+/**
+ * What `checkCaptureWiring` found to judge under `src`: the dependency types making a capture
+ * optional, their factories, and the constructions of those factories, beside the problems. A test
+ * can hold the real tree to a floor here, since a checker that quietly stopped finding interfaces
+ * would otherwise report a clean tree with nothing in it.
+ */
+export function captureWiringInventory(src = join(WEB, "src"), ts = loadTool("typescript")) {
+  return captureWiringOf(src, ts);
+}
+
+/**
+ * Every violation of the page's import directions under `src` (default web/src), beside every
+ * optional credential capture production doesn't reach, as sentences naming the file and line;
+ * empty when there are none. The wiring rides here rather than in a step of its own, so
+ * `make typecheck`, which ends with this file, carries it.
  */
 export function checkArchitecture(src = join(WEB, "src"), ts = loadTool("typescript")) {
   const problems = [];
   const files = modulesBelow(src);
   /** @type {Map<string, string[]>} */
   const graph = new Map();
+  const parsed = new Map();
   for (const file of files) {
     const own = packageOf(file);
     if (own === null) {
@@ -245,12 +806,14 @@ export function checkArchitecture(src = join(WEB, "src"), ts = loadTool("typescr
     const next = [];
     graph.set(file, next);
     const text = readFileSync(join(src, file), "utf8");
+    const source = parseModule(ts, file, text);
+    parsed.set(file, source);
     if (!text.startsWith("// GENERATED by ")) {
-      for (const { line, what } of sayingsOf(ts, file, text, (own !== null && PLATFORM_PACKAGES.has(own)) || PLATFORM_FILES.has(file))) {
+      for (const { line, what } of sayingsOf(ts, file, text, (own !== null && PLATFORM_PACKAGES.has(own)) || PLATFORM_FILES.has(file), source)) {
         problems.push(`${file}:${line}: ${what}`);
       }
     }
-    for (const { specifier, line, kind } of importsOf(ts, file, text)) {
+    for (const { specifier, line, kind } of importsOf(ts, file, text, source)) {
       const where = `${file}:${line}`;
       if (kind !== "static") {
         problems.push(`${where}: a ${kind} import (${specifier}); the page's modules import statically, by relative path`);
@@ -277,7 +840,7 @@ export function checkArchitecture(src = join(WEB, "src"), ts = loadTool("typescr
       }
     }
   }
-  problems.push(...cycles(graph));
+  problems.push(...cycles(graph), ...captureWiringOf(src, ts, parsed).problems);
   return problems;
 }
 
@@ -308,5 +871,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const problems = checkArchitecture(at > 0 ? resolve(process.argv[at + 1]) : undefined);
   for (const problem of problems) console.error(problem);
   if (problems.length > 0) process.exit(1);
-  console.log("web/src: every import goes the page's way, and no module says what the page's modules do not");
+  console.log("web/src: every import goes the page's way, no module says what the page's modules do not, and every optional capture is wired");
 }

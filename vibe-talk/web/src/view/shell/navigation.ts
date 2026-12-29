@@ -1006,6 +1006,14 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
   /** `showChannelPlace`, with `#462 webapp-deep-links`'s arriving-not-choosing already noted. */
   function showChannelPlaceWithin(place: NavChannelPlace): void {
     if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord") return;
+    // One capture for the arrival (`#3469`), taken before the reply
+    // hold. The preliminary step below — `leaveThread`,
+    // `threadListBack`, closing the side column — reads and can
+    // forget, and choosing a view or selecting a side thread behind
+    // it captures afresh, which after a forget validates the
+    // replacement for the old place.
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     // Held before the preliminary way back, which is itself a settled
     // layout (`#3359` review): Back or Forward from the list first went
     // to whatever Escape would show, where clearing Pinned docked a
@@ -1024,11 +1032,17 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       if (now && now.layout === "one" && now.view === "thread" && now.origin === "list" && place.layout === "list") deps.leaveThread();
       else if (now && now.layout === "list" && place.layout !== "list") deps.threadListBack();
       else if (now && now.layout === "two" && now.side && place.layout === "two" && !place.side) closeSideByX();
+      // The hold's `finally` still asks about the reply, which is
+      // fine: the forget cleared it, so there's nothing to dock.
+      if (!stands()) return;
       if (deps.visitKey(channelPlace()) === deps.visitKey(place)) return;
       if (place.layout === "list") {
         deps.chooseView("threads");
       } else if (place.layout === "two") {
         if (!deps.layoutColumns()) deps.chooseView("columns");
+        // Laying the columns out reads too, so the side thread behind
+        // it gets the same ask the preliminary step did.
+        if (!stands()) return;
         const shown = deps.sideMode() === "thread" ? deps.sideThreadId(place.channel) : null;
         if (place.side && (!shown || String(shown) !== place.side)) deps.selectSideThread(place.side);
         else if (!place.side && deps.sideMode() === "thread") closeSideByX();
@@ -1998,6 +2012,15 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       await jumpToMessageLink(ref, null, opts);
       return undefined;
     }
+    // Captured before the jump and handed to the highlight
+    // (`#3469`). `jumpFromSpot` holds its own capture internally, so
+    // a jump that lost its credential stopped there — but the
+    // highlight behind it took a fresh one by default, under the
+    // replacement, and could mark whatever row recovery put first.
+    // Asked here as well as passed: a capture that noticed the swap
+    // itself mustn't be followed by the jump's fresh one.
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return undefined;
     const spot: NavLinkSpot = fromDocs
       ? { place: null, column: "main", pinned: false, anchor: null, offset: 0, focus: deepLinks.focus(), docs: true }
       : { place: null, column: "main", pinned: false, anchor: null, offset: 0, focus: deepLinks.focus(), call: true };
@@ -2008,7 +2031,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     };
     return deps.inColumn(deps.mainColumn(), async () => {
       await jumpFromSpot(ref, spot, shortKind === "email" ? { view: "flat", center: true, enter } : { enter });
-      if (shortKind === "thread") await highlightThreadRoot(ref.channel);
+      if (shortKind === "thread" && stands()) await highlightThreadRoot(ref.channel, undefined, false, true, stands);
     });
   }
 

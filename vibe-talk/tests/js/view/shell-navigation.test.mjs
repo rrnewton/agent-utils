@@ -121,7 +121,7 @@ function makeNavigation(state) {
     closeTranscripts: () => { state.transcripts = false; calls.push("closeTranscripts"); },
     transcriptDayOpen: () => state.transcriptDay === true,
     closeTranscriptDay: () => { state.transcriptDay = false; calls.push("closeTranscriptDay"); },
-    loadDiscord: async (options) => { calls.push(["loadDiscord", options]); return state.loadAnswer ?? true; },
+    loadDiscord: async (options) => { calls.push(["loadDiscord", options]); if (state.onLoad) state.onLoad(options); return state.loadAnswer ?? true; },
     readSideColumn: async (reason, since) => { calls.push(["readSide", reason, since]); return state.sideAnswer ?? true; },
     captureCredential: () => state.captureCredential?.(),
     scheduleDiscordPoll: () => calls.push("schedulePoll"),
@@ -850,6 +850,88 @@ test("`#3359 vibe-talk-mode-popup`: an arrival holds a waiting reply before its 
     nav.showChannelPlace(place({ view: "thread", thread: "T1", origin: "list" }));
     assert.deepStrictEqual(calls, ["holdReply", "listBack", ["threadFromList", "T1"], ask]);
   }
+});
+
+test("`#3469 system-messages-page`: an arrival whose preliminary step lost the credential chooses no view and no side thread", async () => {
+  // Navigation held no capture at all here. Back and Forward call
+  // `leaveThread` or `threadListBack`, which read and can forget, and
+  // then chose a view or selected a side thread for the old place —
+  // each of those capturing afresh, which after a forget validates
+  // the replacement. The reply ask still appears in every case,
+  // because the hold's `finally` runs either way and the forget left
+  // it nothing to dock.
+  const ask = "askReply";
+  const place = (over) => ({ screen: "main", channel: "C1", layout: "one", view: null,
+    thread: null, origin: null, side: null, ...over });
+  const fromList = () => {
+    const state = freshState();
+    let token = "old";
+    state.captureCredential = () => { const held = token; return () => token === held; };
+    state.layout = "list";
+    state.onListBack = () => {
+      state.layout = "one";
+      state.selection = { view: "flat", threadId: null, origin: null };
+    };
+    return { state, flip: () => { token = "new"; }, ...makeNavigation(state) };
+  };
+
+  {
+    // The preliminary step itself forgets, on the way to columns.
+    const { state, flip, nav, calls } = fromList();
+    const back = state.onListBack;
+    state.onListBack = () => { back(); flip(); };
+    state.onChooseView = () => { state.layout = "two"; };
+    nav.showChannelPlace(place({ layout: "two", side: "T1" }));
+    assert.deepStrictEqual(calls, ["holdReply", "listBack", ask],
+      "an arrival chose columns or a side thread for the old place under the replacement");
+  }
+  {
+    // Laying the columns out reads too, so the side thread behind it
+    // gets its own ask rather than riding the preliminary one.
+    const { state, flip, nav, calls } = fromList();
+    state.onChooseView = () => { state.layout = "two"; flip(); };
+    nav.showChannelPlace(place({ layout: "two", side: "T1" }));
+    assert.deepStrictEqual(calls, ["holdReply", "listBack", ["chooseView", "columns"], ask],
+      "the side thread was selected behind columns that had lost the credential");
+  }
+  {
+    // The control: without a flip the same arrival still goes whole,
+    // so the two cases above aren't passing on a fixture that never
+    // chose anything.
+    const { state, nav, calls } = fromList();
+    state.onChooseView = () => { state.layout = "two"; };
+    nav.showChannelPlace(place({ layout: "two", side: "T1" }));
+    assert.deepStrictEqual(calls, ["holdReply", "listBack",
+      ["chooseView", "columns"], ["sideThread", "T1"], ask]);
+  }
+
+  // The jump highlight from the same bullet. `jumpFromSpot` holds its
+  // own capture, so a jump that lost its credential stopped there,
+  // but `highlightThreadRoot` behind it took a fresh one by default
+  // and could mark whatever row recovery put first. Staged from
+  // Documents, which is the path that highlights: the entry read is
+  // where the credential goes.
+  const jump = async (flips) => {
+    const state = freshState();
+    let token = "old";
+    state.captureCredential = () => { const held = token; return () => token === held; };
+    state.view = "docs";
+    state.markModel = true;
+    const row = { getAttribute: (name) => (name === "data-id" || name === "data-context-id" ? "T1" : null) };
+    state.visibleList = { children: [row] };
+    if (flips) state.onLoad = () => { token = "new"; };
+    const { nav, calls } = makeNavigation(state);
+    await nav.jumpToGotoRef("thread", { service: "discord", channel: "C1", message: null, thread: "T1" });
+    return { state, calls };
+  };
+  const whole = await jump(false);
+  assert.ok(whole.calls.some((call) => Array.isArray(call) && call[0] === "mark"),
+    "fixture: an ordinary jump from Documents didn't highlight the thread root");
+  const lost = await jump(true);
+  assert.ok(!lost.calls.some((call) => Array.isArray(call) && call[0] === "mark"),
+    "a jump that lost its credential marked a row under the replacement");
+  assert.deepStrictEqual(lost.state.reveals ?? [], [],
+    "a jump that lost its credential revealed a row under the replacement");
 });
 
 test("`#3469`: the entry read doesn't re-arm the poll behind a side read that lost its credential", async () => {

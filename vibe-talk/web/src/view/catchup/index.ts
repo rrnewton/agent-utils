@@ -219,6 +219,8 @@ export interface DiscussViewDependencies {
   now?(): number;
   /** `#3202`: the panel's preview-retry timers, forwarded. */
   clock?: ClockPort;
+  /** `#3469`: the credential one panel act belongs to, forwarded to the panel. */
+  captureCredential?(): () => boolean;
   /** `#1501 discuss-read-aloud-parity`. The shared read-aloud owner, forwarded to the panel. */
   readDocument?(doc: {
     key: string;
@@ -608,6 +610,7 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
     stopSpeaking: deps.stopSpeaking,
     now: deps.now,
     clock: deps.clock,
+    captureCredential: deps.captureCredential,
   });
 
   /** Where Discuss is aimed now: the open thread, else the channel in its current view. */

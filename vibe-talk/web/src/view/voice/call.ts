@@ -2186,21 +2186,35 @@ function wireCallSocket(socket: WebSocket, socketUrl: string, resume: Resume | n
     if (session.protocol === "vibe-talk-v1") {
       session.connected = true;
       deps.conversationOpen = true;
+      // Neither helper needs a return behind it (`#3469` review).
+      // Both gate themselves — the watch asks `callCredential()`,
+      // the relay asks `callStands()` — and either ask may be what
+      // notices a swap and runs the forget. Since `connected` is
+      // already true, the forget keeps this socket as a working
+      // session, so returning here only left a call nobody had
+      // named, with no live state or status: standing the recording
+      // down was the point, and leaving the call half-open wasn't.
+      // Naming it after the forget is safe, because
+      // `recordingStoodDown` answers true for this call's own
+      // conversation whenever its capture doesn't stand.
       deps.startPostWatch();
-      if (!callStands()) return;
       beginCallRelay();
-      if (!callStands()) return;
+      if (session.socket !== socket) return;
       session.conversationId = session.serverConversationId || deps.conversationIdFrom(null);
-      if (resume) {
-        // `#331 resume-on-websocket`. The record goes at `session_started`, and only to a session
-        // that lists `replay`, so what this call was handed is settled there
-        // (`offerReplayAtSessionStart`).
-        session.pendingResume = resume;
-      } else {
-        // `#270 voice-transcript-markers`. What this call was handed of the conversation above —
-        // nothing, and why — on the line above it, and in its first record.
-        deps.noteCallRecap(deps.recapFor(null, null));
-        deps.expectStartMarker(session.conversationId, session.recap, deps.lastEndCause);
+      // Only the recording-shaped work stands down: a pending resume
+      // and a start marker are both the old credential's record.
+      if (callStands()) {
+        if (resume) {
+          // `#331 resume-on-websocket`. The record goes at `session_started`, and only to a session
+          // that lists `replay`, so what this call was handed is settled there
+          // (`offerReplayAtSessionStart`).
+          session.pendingResume = resume;
+        } else {
+          // `#270 voice-transcript-markers`. What this call was handed of the conversation above —
+          // nothing, and why — on the line above it, and in its first record.
+          deps.noteCallRecap(deps.recapFor(null, null));
+          deps.expectStartMarker(session.conversationId, session.recap, deps.lastEndCause);
+        }
       }
       deps.setState("live");
       deps.setStatus("Opening the voice session…");
@@ -2247,6 +2261,16 @@ function wireCallSocket(socket: WebSocket, socketUrl: string, resume: Resume | n
       // background information, and the first agent turn is the one that has to know.
       socket.send(JSON.stringify({ type: "contextual_update", text: resume.text }));
     }
+    // The frames are on their way, so this is a working session from
+    // here (`#3469` review). Said before anything draws, because the
+    // drawing can notice a swap: the recap line follows the reader
+    // to the foot, and the scroll tools behind that capture for the
+    // search. With `connected` still false the forget ended a call
+    // whose initiation had already gone out and tore its audio graph
+    // down, after which the rest of this handler was building a
+    // microphone on a session that no longer stood.
+    session.connected = true;
+    deps.conversationOpen = true;
     // Only once the frames are on their way, and unable to throw into the rest of the start.
     deps.renderAfterHandOver();
     // `#270 voice-transcript-markers`. What went, on the line above the call. Its conversation's
@@ -2254,12 +2278,20 @@ function wireCallSocket(socket: WebSocket, socketUrl: string, resume: Resume | n
     deps.noteCallRecap(deps.recapFor(resume, resume
       ? carriedOnInitiation && !handed.replaced ? "client_data" : "contextual_update"
       : null));
-    session.connected = true;
-    deps.conversationOpen = true;
+    // As on the v1 path above, both helpers gate themselves and
+    // there's no return behind either. Here that return was the
+    // worse half of the bug: the initiation had already gone out
+    // and the forget kept the connected socket, but `startCapture`
+    // below never ran, so the agent could talk and nothing later
+    // built the microphone's graph. Nothing after the relay is
+    // recording-shaped — the mute announcement, the status and the
+    // capture all belong to a call that works.
     deps.startPostWatch();
-    if (!callStands()) return;
     beginCallRelay();
-    if (!callStands()) return;
+    // Not a credential check: a teardown nested in the drawing above
+    // let this socket go, and there's no call left to give a
+    // microphone to.
+    if (session.socket !== socket) return;
     // A mute engaged during the CONNECT WINDOW could not be announced when it happened. The socket
     // is assigned before it is open, deliberately — that is what makes the talk control mute
     // rather than dial a second call — but `sendClientEvent` refuses a socket the page is not yet
@@ -2291,10 +2323,12 @@ function wireCallSocket(socket: WebSocket, socketUrl: string, resume: Resume | n
     // which acts on `session.socket` — the NEXT call's, once there is one — and hang that call up.
     if (session.socket !== socket) return;
     // Deliberately no credential check here (`#3469`): a call that was
-    // working when the credential went keeps talking and drawing its
-    // words, with its recording and relay stood down. Asking would
-    // notice a swap at the first frame and then silence a call this
-    // page chose to keep.
+    // working when the credential went keeps talking, with its
+    // recording and relay stood down. What the missing check buys is
+    // only that the words keep drawing. It doesn't keep the swap
+    // unnoticed, since the recording paths behind a transcript frame
+    // ask through `recordTurn` anyway and notice it there; they then
+    // stand the filing down without taking the words off the screen.
     if (event.data instanceof ArrayBuffer) {
       if (session.protocol === "vibe-talk-v1") {
         noteReplyArriving();

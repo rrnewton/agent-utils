@@ -429,12 +429,17 @@ test("`#3469` surfaces review: Restore's armed press goes with the credential, i
  * reads and records every adoption: a list adopted across a forget is the
  * channel list, the device cache and both pickers rebuilt from the old
  * credential's answer, which is exactly what these tests watch for.
+ * `moveAt` makes the logged act of that name move the credential as it
+ * runs, which is a capture nested inside it noticing another tab's
+ * replacement and forgetting (`#3469` delta): adopting a list fills
+ * the reading picker, and Documents captures behind that fill.
  */
-function channelBox({ channels = [], hidden = [], providers = new Map(), selected = "" } = {}) {
+function channelBox({ channels = [], hidden = [], providers = new Map(), selected = "", moveAt = null } = {}) {
   const page = editorPage();
   const state = { channels, hidden, selected };
   const adopted = [];
   const log = [];
+  const note = (name) => { log.push(name); if (name === moveAt) page.moveCredential(); };
   const owner = mountChannelSettings({
     ...page.deps,
     directory: {
@@ -463,22 +468,25 @@ function channelBox({ channels = [], hidden = [], providers = new Map(), selecte
     pickerName: (name) => name,
     browser: () => ({
       reset: () => log.push("browse-reset"), giveUp() {},
-      forget: (id) => log.push(`browse-forget ${id}`), render() {},
+      forget: (id) => log.push(`browse-forget ${id}`), render: () => log.push("browse-render"),
     }),
-    upstream: () => ({ render() {} }),
-    history: () => ({ render() {} }),
-    identities: () => ({ render() {} }),
+    // The box's three reads, logged: each captures afresh in the page,
+    // so one running behind a forget reads under the replacement.
+    upstream: () => ({ render: () => note("upstream") }),
+    history: () => ({ render: () => note("history") }),
+    identities: () => ({ render: () => note("identities") }),
     folds: () => ({ renderAll() {} }),
     adoptChannelList: (payload) => {
       adopted.push(payload);
       if (Array.isArray(payload?.channels)) state.channels = payload.channels;
       if (Array.isArray(payload?.hidden_channels)) state.hidden = payload.hidden_channels;
+      note("adopt");
     },
     changeSelectedChannel: async () => { log.push("change-selected"); },
     forgetChannelScopes: () => log.push("forget-scopes"),
     saveCacheChannels() {},
-    fillReadingSelect: () => log.push("fill-reading"),
-    restateChannelSeam() {},
+    fillReadingSelect: () => note("fill-reading"),
+    restateChannelSeam: () => log.push("seam"),
     pickerHidden: { hidden: () => false, set: (id, on) => log.push(`hide ${id} ${on}`) },
   });
   return { page, owner, state, adopted, log };
@@ -859,4 +867,124 @@ test("`#3469`: the noise, agent, prefix and cache boxes apply nothing and word n
     assert.doesNotMatch(page.nodes.get("message-cache-state").textContent, /Erased/);
     assert.equal(page.nodes.get("message-cache-erase").disabled, false);
   }
+});
+
+test("`#3469` delta: a forget nested in adopting a list, a fill or the box stops what follows it", async () => {
+  await withEditorDocument(async () => {
+    const boxReads = (box) => box.log.filter((one) => ["upstream", "history", "identities"].includes(one));
+    const addForm = (box) => {
+      box.page.deps.lookup("new-channel-id").value = "C2";
+      box.page.deps.lookup("new-channel-label").value = "Two";
+    };
+    const typed = (box) => [box.page.nodes.get("new-channel-id").value,
+      box.page.nodes.get("new-channel-label").value];
+    const answered = async () => ({ channel: channel("C2", "Two"),
+      channels: [channel("C1", "One"), channel("C2", "Two")] });
+
+    // Whole first: the box really reads behind an adoption here, and
+    // the form really clears, so the negatives have something to stop.
+    {
+      const box = channelBox({ channels: [channel("C1", "One")], selected: "C1" });
+      addForm(box);
+      box.page.answer(answered);
+      await box.owner.addChannel();
+      assert.deepStrictEqual(boxReads(box), ["upstream", "history", "identities"],
+        "fixture: an answered add didn't read the box");
+      assert.deepStrictEqual(typed(box), ["", ""], "fixture: the form didn't clear");
+      assert.match(box.page.nodes.get("add-channel-state").textContent, /^Added\./);
+    }
+
+    // The credential goes inside the adoption. The point and the box
+    // behind it capture afresh, which is what validated the
+    // replacement; the add's own capture is asked again instead. The
+    // travelling line stays in the fixture, because only the page's
+    // whole forget clears it — what mustn't appear is Added.
+    {
+      const box = channelBox({ channels: [channel("C1", "One")], selected: "C1", moveAt: "adopt" });
+      addForm(box);
+      box.page.answer(answered);
+      await box.owner.addChannel();
+      assert.equal(box.adopted.length, 1, "fixture: nothing was adopted, so nothing nested");
+      assert.deepStrictEqual(boxReads(box), [],
+        "the box read three boxes under a replacement nothing had proved");
+      assert.deepStrictEqual(typed(box), ["C2", "Two"], "the reader's typed words went with the clear");
+      assert.doesNotMatch(box.page.nodes.get("add-channel-state").textContent, /Added/,
+        "an Added sentence landed over the clear");
+    }
+
+    // Inside the box itself: its own check stops the later reads, and
+    // the add's stops the form clear and the sentence behind them.
+    {
+      const box = channelBox({ channels: [channel("C1", "One")], selected: "C1", moveAt: "upstream" });
+      addForm(box);
+      box.page.answer(answered);
+      await box.owner.addChannel();
+      assert.deepStrictEqual(boxReads(box), ["upstream"],
+        "fixture: the forget didn't land inside the box, or it read on");
+      assert.deepStrictEqual(typed(box), ["C2", "Two"]);
+      assert.doesNotMatch(box.page.nodes.get("add-channel-state").textContent, /Added/);
+    }
+
+    // A lost add that turns out to be there draws the picker a second
+    // time, and that fill is the capture-capable call on this path.
+    {
+      const box = channelBox({ channels: [channel("C1", "One")], selected: "C1", moveAt: "fill-reading" });
+      addForm(box);
+      box.page.answer((_path, options) => (options.method === "POST"
+        ? Promise.reject(lostAnswer())
+        : Promise.resolve({ channels: [channel("C1", "One"), channel("C2", "Two")] })));
+      await box.owner.addChannel();
+      assert.ok(box.log.includes("fill-reading"), "fixture: the second fill never ran");
+      assert.deepStrictEqual(boxReads(box), [], "the box read behind the second fill's forget");
+      assert.doesNotMatch(box.page.nodes.get("add-channel-state").textContent, /Added/);
+    }
+
+    // Remove: Browse's rows and the box are both behind the adoption,
+    // and the old check sat behind the box already reading.
+    {
+      const box = channelBox({ channels: [channel("C1", "One"), channel("C2", "Two")],
+        selected: "C1", moveAt: "adopt" });
+      box.page.deps.lookup("settings-channel").value = "C1";
+      box.page.answer(async () => ({ channels: [channel("C2", "Two")] }));
+      await box.owner.removeChannel();
+      assert.equal(box.adopted.length, 1, "fixture: Remove adopted nothing");
+      assert.deepStrictEqual(box.log.filter((one) => one.startsWith("browse-")), [],
+        "Browse forgot and redrew its rows behind the clear");
+      assert.deepStrictEqual(boxReads(box), []);
+      assert.equal(box.page.nodes.get("remove-channel-state").textContent, "",
+        "a Removed sentence landed over the clear");
+    }
+
+    // Put back, through its own button, as the reader reaches it.
+    {
+      const box = channelBox({ channels: [channel("C1", "One")],
+        hidden: [channel("C9", "Nine", { added: false })], selected: "C1", moveAt: "adopt" });
+      box.owner.renderHiddenChannels();
+      const putBack = box.page.nodes.get("hidden-channel-list").children[0].children[1];
+      assert.equal(putBack.textContent, "Put back", "fixture: the removed list drew no Put back");
+      box.page.answer(async () => ({ channels: [channel("C1", "One"), channel("C9", "Nine")],
+        hidden_channels: [] }));
+      putBack.listeners.click();
+      await settleEditors();
+      assert.equal(box.adopted.length, 1, "fixture: Put back adopted nothing");
+      assert.deepStrictEqual(boxReads(box), []);
+      assert.equal(box.page.nodes.get("remove-channel-state").textContent, "");
+      assert.ok(!box.log.includes("change-selected"), "the moved selection was read under the replacement");
+    }
+
+    // The rename adopts no list, and its fill opens the same gap: the
+    // box behind it, the seam and the Saved line all stand down. The
+    // box's own flip stops the seam and the line on its own.
+    for (const moveAt of ["fill-reading", "upstream"]) {
+      const box = channelBox({ channels: [channel("C1", "One")], selected: "C1", moveAt });
+      box.page.deps.lookup("settings-channel").value = "C1";
+      box.page.deps.lookup("channel-alias").value = "Mine";
+      box.page.answer(async () => ({ channel: channel("C1", "One", { alias: "Mine" }) }));
+      await box.owner.saveAlias();
+      assert.ok(box.log.includes(moveAt), `fixture: ${moveAt} never ran`);
+      if (moveAt === "fill-reading") assert.deepStrictEqual(boxReads(box), [], "the box read behind the fill");
+      assert.ok(!box.log.includes("seam"), `${moveAt}: the seam was restated over the clear`);
+      assert.deepStrictEqual(box.page.statuses, [], `${moveAt}: a rename announced itself over the clear`);
+    }
+  });
 });

@@ -1290,6 +1290,12 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     // report mustn't light a summary it was never reading.
     const asked = credentialEpoch;
     const stands = capture();
+    // Asked before the summary reaches the speech owner (`#3469`), not
+    // only in the block report: a capture that noticed the swap ran the
+    // forget, and a refused or absent token means no forget ran to
+    // clear the fields above, so this undoes them itself or
+    // `readSummary()` reports a read that isn't happening for good.
+    if (!stands()) { summaryReadActive = false; readKey = null; return; }
     const doc = {
       key: readKey, title: lastScope.label, texts, ...(kinds ? { kinds } : {}),
       onReadingBlock: (block: number | null, element?: number | null) => {
@@ -2401,7 +2407,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         const stampLine = formatStampLine(answer.stamp, answer);
         deps.byId("discuss-stamp").textContent = stampLine;
         deps.byId("discuss-stamp").hidden = stampLine === "";
-        recordFor(scope, true);
+        recordFor(scope, true, stands);
       },
       (error: unknown) => {
         setPending(false, asked);
@@ -2462,7 +2468,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         const stampLine = formatStampLine(answer.stamp, answer);
         deps.byId("discuss-stamp").textContent = stampLine;
         deps.byId("discuss-stamp").hidden = stampLine === "";
-        recordFor(scope, true);
+        recordFor(scope, true, stands);
       },
       (error: unknown) => {
         setPending(false, asked);
@@ -2527,7 +2533,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         if ((asked !== generation || !stands()) || !isOpen()) return;
         box.value = "";
         sayStatus("Answered below.");
-        recordFor(scope, true);
+        recordFor(scope, true, stands);
       },
       (error: unknown) => {
         if (setPending(false, asked) || !pending) { send.disabled = false; send.textContent = "Send"; box.readOnly = false; }
@@ -2539,8 +2545,11 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
   }
 
   /** Read the saved record and draw it; reopening asks nothing of the model. */
-  function recordFor(scope: DiscussScope, quiet = false): void {
-    const stands = capture();
+  function recordFor(scope: DiscussScope, quiet = false, heldStands?: () => boolean): void {
+    // The caller's capture where the read finishes its act (`#3469`), as
+    // `previewFor` takes one: a fresh capture here would validate a
+    // replacement a nested call had already forgotten for.
+    const stands = heldStands ?? capture();
     if (!stands()) return;
     const asked = generation;
     void deps.catchupRecord(scope.channelId, scope).then(
@@ -2995,7 +3004,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         deps.byId("discuss-stamp").textContent = stampLine;
         deps.byId("discuss-stamp").hidden = stampLine === "";
         deps.byId("discuss-stale").hidden = true;
-        recordFor(scope, true);
+        recordFor(scope, true, stands);
       },
       (error: unknown) => {
         setPending(false, asked);
@@ -3406,6 +3415,12 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       };
     },
     openWith(scope: DiscussScope) {
+      // One capture for the whole open, taken first (`#3469`): the draft
+      // offer below captures synchronously, and a preview whose capture
+      // noticed the swap used to be followed by a record read taking a
+      // fresh capture for the replacement. Both reads carry this one.
+      const stands = capture();
+      if (!stands()) return;
       // `#1841`: opening for another scope switches windows, as a rescope
       // does — the old scope's body never stands under the new title.
       if (lastScope === null || scopeKeyOf(lastScope) !== scopeKeyOf(scope)) {
@@ -3422,8 +3437,8 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       // Focus home on open, as the other panels put it: Close, without scrolling.
       const closer = maybe("discuss-close") as (HTMLElement & { focus?: (options?: unknown) => void }) | null;
       if (closer && typeof closer.focus === "function") closer.focus({ preventScroll: true });
-      previewFor(scope);
-      recordFor(scope);
+      previewFor(scope, 0, undefined, false, stands);
+      recordFor(scope, false, stands);
     },
     close() {
       stashScopeAnswer();
@@ -3441,14 +3456,18 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       setTitle(scope);
     },
     rescope(scope: DiscussScope) {
+      // One capture for the switch, as the open holds one (`#3469`): the
+      // same-scope shortcut and the draft offer included.
+      const stands = capture();
+      if (!stands()) return;
       // `#1841`: switching scope is switching Discuss windows. Stash the
       // outgoing scope's state, then show the incoming scope's own — its
       // stashed summary, or a blank body the preview and saved record may
       // fill for this scope only. `previewFor` bumps the generation, so a
       // late answer for the outgoing scope is dropped, never drawn here.
       if (lastScope !== null && scopeKeyOf(lastScope) === scopeKeyOf(scope)) {
-        previewFor(scope);
-        recordFor(scope);
+        previewFor(scope, 0, undefined, false, stands);
+        recordFor(scope, false, stands);
         return;
       }
       stashScopeAnswer();
@@ -3456,8 +3475,8 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       if (pending) setPending(false);
       showStashedScope(scope);
       deps.onDiscussOpened?.(scope);
-      previewFor(scope);
-      recordFor(scope);
+      previewFor(scope, 0, undefined, false, stands);
+      recordFor(scope, false, stands);
     },
     invalidate() {
       generation += 1;
@@ -3467,6 +3486,10 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       return { scope: lastScope, answer: lastAnswer };
     },
     restoreAnswer(scope: DiscussScope, answer: CatchupAnswer) {
+      // As the open (`#3469`): the draft offer below captures, and the
+      // answer this scope is holding isn't drawn over a forget it ran.
+      const stands = capture();
+      if (!stands()) return;
       generation += 1;
       if (pending) setPending(false);
       // `#1497`: the restored summary answers to the last named record only
@@ -3485,6 +3508,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       }
       setOpen(true);
       deps.onDiscussOpened?.(scope);
+      if (!stands()) return;
       deps.byId("discuss-scope").textContent = scope.label;
       setTitle(scope);
       const unread = answer.window?.unread_count ?? answer.unread_ids.length;

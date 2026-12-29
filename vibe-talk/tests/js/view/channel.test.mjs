@@ -5068,6 +5068,154 @@ test("`#1838 vibe-talk-reader-continues-into-thread`: a view switch into or out 
   assert.equal(el("discord-log").hidden, false);
 });
 
+test("`#3469 system-messages-page`: a view switch stops behind whichever step lost the credential, the composer included", async () => {
+  // The switch already held one capture, but nobody asked it until
+  // the held-rows branches. Clearing Pinned captures in the pin read
+  // and syncing pending replies is a second noticing point, so a
+  // forget at either left the switch writing the old entry state over
+  // the clear, moving the fresh generation itself, and falling
+  // through to a timeline read whose fresh capture stood. Restoring
+  // the composer is the worst of them, because the draft offer
+  // captures while the switch is still holding rows it took earlier,
+  // and the held branch then redraws the old credential's rows over
+  // the clear. Each case flips the token inside one named step; a
+  // fresh capture would stand from then on, so only the held one can
+  // stop what follows.
+  const { createChannelViews } = CHANNEL_VIEW;
+  const run = async ({ flipAt = null, branch = "held" } = {}) => {
+    const calls = [];
+    let token = "old";
+    const hook = (name, answer) => (..._args) => {
+      calls.push(name);
+      if (flipAt === name) token = "new";
+      return answer;
+    };
+    const nodes = new Map();
+    const el = (id = "") => {
+      if (!nodes.has(id)) nodes.set(id, { hidden: false, children: [], scrollTop: 0, clientHeight: 100, placeholder: "",
+        setAttribute: () => {}, replaceChildren: (...rows) => calls.push(["replace", id, rows.length]),
+        getBoundingClientRect: () => ({ top: 0, bottom: 100, height: 100 }) });
+      return nodes.get(id);
+    };
+    const selection = { view: "main", threadId: null, thread: null, origin: null };
+    const entry = { threadOwed: "before", threadAwaitsRead: false, heldRead: new Set(), readOwed: null, landing: null, backGesture: null, drill: null, drillPlaced: false };
+    const load = { freshAt: 0, freshness: "fresh", generation: 0 };
+    const contexts = new Map();
+    if (branch === "held") contexts.set(JSON.stringify(["C1", "flat", null]),
+      { messages: [{ id: "m1" }], threads: [], selected: null, rows: [{ id: "row" }], cards: [], seam: [],
+        more: false, cursor: null, newest: null, position: null, top: 0, freshness: "fresh",
+        freshAt: 0, dismissed: new Set(), readMode: "show" });
+    const canon = { channel: "C1", threads: [], messages: [],
+      views: new Map(branch === "held" ? [["flat", { live: true }]] : []), dismissed: new Set() };
+    const rows = { messages: [], threads: [] };
+    const older = { moreAbove: false, cursor: null };
+    const done = { archived: new Set() };
+    const list = { newestId: null };
+    const owner = createChannelViews({
+      el, leftEl: (id) => (id === "post-confirm" ? { hidden: true, getAttribute: () => null } : el(id)),
+      columnSide: () => false, transcriptsOpen: () => false,
+      channelCanon: () => canon, view: () => "discord", threading: () => true,
+      entryState: () => entry, selection: () => selection, readMode: () => "show",
+      transcriptShown: () => false, selectedChannelId: () => "C1", heldMessage: () => null,
+      providerOfChannel: () => null, providersSize: () => 0, repliesInThreadCapability: () => false,
+      threadOf: () => null, rowMessages: () => [],
+      renderSideColumn: () => {}, renderThreadSelect: () => {}, renderThreadHeading: () => {},
+      followReplyStore: () => {}, markListView: () => {}, paintAllThreadFocus: () => {},
+      pinsView: () => ({ only: false }),
+      renderOutgoingMessages: () => {}, syncCanonDismissed: () => {}, invalidateDock: () => {},
+      timelineRows: () => rows, olderPages: () => older, captureScroll: () => null,
+      loadState: () => load, doneState: () => done,
+      idsOf: () => [], shownRowFor: () => null, atBottom: () => true,
+      noteDeepLinkReaderMove: () => {}, putDockedReplyAway: () => {},
+      replyDocked: () => false, replyColumn: () => null, activeColumn: () => null,
+      putRepliesBack: () => {}, dropReplyArrowTap: () => {}, rememberChannelDraft: () => {},
+      setPinnedOnly: hook("pinned"),
+      viewOnScreen: () => ({ view: selection.view, thread: selection.threadId, summary: null, origin: null }),
+      saveUiState: () => {}, scheduleBackSync: () => {}, voiceCall: () => ({ renderControls: () => {} }),
+      threadOutrunsStore: () => false,
+      heldViewRows: () => (branch === "heldRows" ? [{ id: "m1" }] : []),
+      drawProjection: hook("projection", false),
+      drawHeldRows: hook("drawHeldRows", branch === "heldRows"),
+      setChannelFreshness: () => {}, saveChannelScope: hook("saveScope"),
+      walkCursorOwed: () => false, maybeLoadOlder: hook("maybeOlder"),
+      allReachesThread: () => false, storeLacksReplies: () => false,
+      projectView: () => null, channelReadPosition: () => ({}),
+      readFilterKeeps: () => () => true, settleAfterRead: () => {},
+      hiddenEmpty: () => false, hidingRead: () => false,
+      renderChannelLoading: () => {}, restoreChannelComposer: hook("composer"),
+      renderOlderControl: hook("olderControl"), restoreScroll: () => {},
+      renderCachedTimeline: hook("cached"), syncUnreadReplies: hook("syncUnread"),
+      renderChannelFreshness: () => {}, payThreadEntry: hook("payEntry"),
+      syncPendingReplies: hook("sync"), refilterSearch: hook("refilter"),
+      captureCredential: () => { const held = token; return () => token === held; },
+      rowsMissDone: () => false, scrollToNewest: () => {}, renderJumpNewest: () => {},
+      nudge: () => {}, toPosition: () => {}, threadCards: () => [],
+      loadDiscordTimeline: async () => { calls.push("load"); },
+      api: async () => null, deviceStorage: () => ({}), tokenScope: () => "read",
+      channelRecord: () => null, timeOfRecord: () => 0, threadOfMessage: () => null,
+      layoutShown: () => ({ columns: () => false, threadList: () => false, restoring: () => false }),
+      stopReading: () => {}, setReadingMode: () => {}, readRunsForget: () => {},
+      viewKey: (view = selection.view, threadId = selection.threadId) =>
+        (view === "thread" && threadId ? `thread:${threadId}` : view),
+      rememberView: () => {}, forgetChosenView: () => {}, settleUiState: () => {},
+      payReadCursor: hook("cursor"), readsBusy: () => false, readContext: () => "ctx",
+      channelContexts: () => contexts, listState: () => list,
+    });
+    await owner.changeChannelView("flat");
+    return { calls, selection, entry, load,
+      count: (name) => calls.filter((call) => call === name).length,
+      named: (...names) => calls.filter((call) => names.includes(call)) };
+  };
+  // The controls first, so a case below can't pass on a switch that
+  // never did the work in the first place.
+  const whole = await run();
+  assert.deepStrictEqual(whole.named("sync", "composer", "syncUnread", "payEntry", "refilter"),
+    ["sync", "composer", "syncUnread", "sync", "payEntry", "refilter"],
+    "fixture: an ordinary held switch didn't run whole");
+  const bare = await run({ branch: "nothing" });
+  assert.equal(bare.count("load"), 1, "fixture: a view with nothing to draw wasn't read");
+
+  const pinned = await run({ flipAt: "pinned" });
+  assert.deepStrictEqual(pinned.calls, ["pinned"],
+    "a switch whose pin read forgot went on switching");
+  assert.deepStrictEqual([pinned.selection.view, pinned.load.generation], ["main", 0],
+    "the old switch wrote its selection or moved the fresh generation");
+
+  const synced = await run({ flipAt: "sync" });
+  assert.deepStrictEqual(synced.calls, ["pinned", "sync"]);
+  assert.deepStrictEqual([synced.entry.threadOwed, synced.load.generation], ["before", 0],
+    "a forget in the pending-reply sync still let the entry state and generation move");
+
+  const cursor = await run({ flipAt: "cursor" });
+  assert.ok(!cursor.calls.some((call) => Array.isArray(call) && call[0] === "replace"),
+    "held rows were drawn over a clear that ran before them");
+  assert.equal(cursor.count("composer"), 0);
+
+  // The composer, with rows held: nothing of the held branch runs,
+  // and the one sync is the switch's opening one.
+  const composer = await run({ flipAt: "composer" });
+  assert.deepStrictEqual(
+    composer.named("olderControl", "cached", "syncUnread", "payEntry", "refilter", "load"), [],
+    "a forget inside the draft offer still let the held branch redraw the old rows");
+  assert.equal(composer.count("sync"), 1, "the held branch synced pending replies under the replacement");
+  // And with nothing held, which is the fallthrough the review named:
+  // the branches can't be taken after a forget, so the read at the
+  // tail is where an unasked switch read the channel unproved.
+  const composerBare = await run({ flipAt: "composer", branch: "nothing" });
+  assert.equal(composerBare.count("load"), 0, "the switch fell through to an unproved timeline read");
+
+  // Inside the branches, where the guard has to sit in front of the
+  // helper that captures afresh rather than behind it.
+  const entry = await run({ flipAt: "payEntry" });
+  assert.deepStrictEqual(entry.named("refilter", "load"), [],
+    "paying the entry forgot, and the search was re-filtered under the replacement");
+  const behind = await run({ flipAt: "payEntry", branch: "heldRows" });
+  assert.equal(behind.count("load"), 0,
+    "paying the entry forgot, and the read behind the held rows went out anyway");
+  const behindWhole = await run({ branch: "heldRows" });
+  assert.equal(behindWhole.count("load"), 1, "fixture: held rows weren't read behind");
+});
+
 test("`#624 voice-page-modularity`: reply counts by pointer and the unanswered root, from the module alone", () => {
   const { createReplyCounts } = CHANNEL_VIEW;
   const canon = { channel: "c1", scope: null, dismissed: new Set(), views: new Map(), threads: [],

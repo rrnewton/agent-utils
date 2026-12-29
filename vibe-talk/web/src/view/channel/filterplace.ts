@@ -596,7 +596,8 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
   /**
    * Run `change`, a change of what the list shows, keeping the reader's message where it is on the
    * screen in every column showing messages. A `change` that returns a promise — a read — is waited
-   * for, and the reader placed when it lands. Returns what `change` returns.
+   * for, and the reader placed when it lands. Returns what `change` returns. A change whose
+   * credential went doesn't run at all (`#3469`), nested inside another change included.
    *
    * `tapped` (`#2285`, owner thread 168 and rule 370): the row whose label chip the reader tapped.
    * It is the anchor in the column showing it, whatever the reader had selected or scrolled to,
@@ -610,6 +611,18 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
    */
   function keepingFilterPlace<T>(change: () => T, tapped: HTMLElement | null = null, clearing = false): T {
     const stands = deps.captureCredential?.() ?? (() => true);
+    // Asked before the change, and before the nested shortcut, so
+    // that path stands down too (`#3469`). The capture itself may be
+    // what noticed the swap and ran the forget; running the change
+    // anyway put an `applySearch`, a read-mode redraw or a pin
+    // refilter over the clear, and its own fresh captures validated
+    // the replacement. The cast is because the signature promises
+    // `T`, and it's honest in practice: the only caller that reads
+    // the value is `setReadMode`, where a falsy answer already means
+    // no read went out, and the rest discard it. A `T | undefined`
+    // signature would ripple through the dependency types in
+    // `pins.ts` and `rowlinks.ts` for no behavioral gain.
+    if (!stands()) return undefined as T;
     if (filterChanges.changing()) return change();
     /** @type {Array<[ColumnFields, FilterAnchor | null, boolean, boolean, FilterAnchor | null]>} */
     const kept: Array<[unknown, FilterAnchor | null, boolean, boolean, FilterAnchor | null]> = [];

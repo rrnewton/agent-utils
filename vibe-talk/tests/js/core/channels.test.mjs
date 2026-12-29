@@ -1118,6 +1118,83 @@ test("`#3469 system-messages-page`: a forgotten unpack read lands nothing and do
   }
 });
 
+test("`#3469 system-messages-page`: an unpack queue behind a full cap moves when the old reads free the room, whichever way they were left behind", async () => {
+  // The real shape, not the idle one that already worked. The
+  // `finally` decremented the running count but skipped the pump
+  // wherever the ending read didn't stand, while `forget`
+  // deliberately doesn't reset the count, because those reads are
+  // still on the wire. Three old reads therefore freed the room
+  // without pumping, and `queue` returned early for the same id on
+  // every later render, so the tail stayed queued for good. Both
+  // ways a read stops standing are staged — the generation moving
+  // and its capture going — with the cap checked at every step,
+  // since pumping with a reset count would put five reads out at
+  // once and look like a fix here.
+  const { createUnpackReads } = CHANNELS;
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const make = (captureCredential) => {
+    const pending = [];
+    const ended = [];
+    const reads = createUnpackReads({
+      fetch: (id) => new Promise((resolve, reject) => pending.push({ id, resolve, reject })),
+      land: () => true,
+      ended: (id) => ended.push(id),
+      guard: (run) => { run(); },
+      ...(captureCredential ? { captureCredential } : {}),
+    });
+    return { pending, ended, reads, fetches: () => pending.map((one) => one.id) };
+  };
+
+  for (const shape of ["forget", "credential"]) {
+    let token = "old";
+    const { pending, ended, reads, fetches } = make(
+      shape === "credential" ? () => { const held = token; return () => token === held; } : null);
+    for (const id of ["a", "b", "c"]) reads.queue(id);
+    assert.deepStrictEqual(fetches(), ["a", "b", "c"], `${shape}: fixture: the cap isn't full`);
+    if (shape === "forget") reads.forget();
+    else token = "new";
+    reads.queue("d");
+    reads.queue("e");
+    assert.deepStrictEqual(fetches(), ["a", "b", "c"],
+      `${shape}: a thread queued behind three reads on the wire started anyway`);
+    assert.deepStrictEqual([reads.state("d"), reads.state("e")], ["queued", "queued"]);
+    // One old read ends: exactly one new one takes its place. The old
+    // read draws nothing, which is the half that was already right.
+    pending[0].resolve(true);
+    await settle();
+    assert.deepStrictEqual(fetches(), ["a", "b", "c", "d"],
+      `${shape}: the queue didn't move when room freed, or it broke the cap moving`);
+    assert.deepStrictEqual([reads.state("d"), reads.state("e"), ended], ["reading", "queued", []],
+      `${shape}: an old read drew, or the tail didn't wait for its own room`);
+    // A failure frees room exactly as an answer does.
+    pending[1].reject(new Error("down"));
+    await settle();
+    assert.deepStrictEqual(fetches(), ["a", "b", "c", "d", "e"], `${shape}: the tail stayed queued`);
+    assert.equal(reads.state("e"), "reading");
+    // The new reads land and draw as ordinary ones, under the fresh
+    // capture the pump took rather than the ending read's.
+    pending[2].resolve(true);
+    pending[3].resolve(true);
+    pending[4].resolve(true);
+    await settle();
+    assert.deepStrictEqual([reads.state("d"), reads.state("e"), ended], ["done", "done", ["d", "e"]],
+      `${shape}: a read started by the pump didn't settle as its own`);
+  }
+
+  // The belt beside the braces: queueing an id that already stands
+  // pumps too, so a redraw unstrands a queue however it got stranded.
+  // A capture that wouldn't stand is how one strands with room free.
+  let standing = false;
+  const { reads, fetches } = make(() => () => standing);
+  reads.queue("a");
+  assert.deepStrictEqual([fetches(), reads.state("a")], [[], "queued"],
+    "fixture: a read started under a capture that doesn't stand");
+  standing = true;
+  reads.queue("a");
+  assert.deepStrictEqual([fetches(), reads.state("a")], [["a"], "reading"],
+    "a redraw queueing the same id again didn't pump");
+});
+
 test("`#624 voice-page-modularity`: a plain channel's rows are one stretch until a newest read leaves older rows scattered below it", () => {
   const reach = CHANNELS.createPlainReach();
   assert.equal(reach.gapFrom(), null);

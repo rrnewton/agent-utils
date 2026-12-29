@@ -98,13 +98,21 @@ export function createUnpackReads(deps: UnpackReadsDependencies): UnpackReads {
       if (generation === unpackGeneration && stands()) unpackReads.set(id, "failed");
     } finally {
       unpackReadsRunning -= 1;
-      // A read the credential left behind draws nothing and pumps
-      // nothing (`#3469`); the count still goes back, since the
-      // forget doesn't reset it and a later queue needs the room.
-      if (generation === unpackGeneration && stands()) {
-        deps.ended(id);
-        if (stands()) pumpUnpackReads(stands);
-      }
+      // A read the credential or the toggle left behind draws nothing
+      // (`#3469`), but the queue still moves. The count goes back
+      // either way, since the forget doesn't reset it — the reads are
+      // still on the wire, and resetting would both break the cap and
+      // send the count negative when they end. Skipping the pump with
+      // the drawing stranded everything queued behind a full cap for
+      // good: the old reads freed the room without pumping, and no
+      // later render queued those ids again. The pump takes a fresh
+      // capture rather than this read's, so what starts belongs to
+      // the credential standing now. That also covers `ended`
+      // forgetting nested inside itself, since the fresh capture
+      // then belongs to the replacement and the forget cleared the
+      // queue anyway.
+      if (generation === unpackGeneration && stands()) deps.ended(id);
+      pumpUnpackReads();
     }
   }
 
@@ -129,8 +137,12 @@ export function createUnpackReads(deps: UnpackReadsDependencies): UnpackReads {
       return !cover && replies === 0;
     },
     queue(id) {
-      if (!id || unpackReads.has(id)) return;
-      unpackReads.set(id, "queued");
+      if (!id) return;
+      // Pumped even where the id already stands: the `finally` above
+      // is what frees room, but a redraw should unstrand a queue
+      // however it got stranded, and the pump's own checks keep it
+      // honest.
+      if (!unpackReads.has(id)) unpackReads.set(id, "queued");
       pumpUnpackReads();
     },
     forget() {

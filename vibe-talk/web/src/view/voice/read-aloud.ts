@@ -1258,13 +1258,24 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
           endReadGoingOn(false);
           setReadState("ready");
         } else {
+          // The ending's own capture (`#3469`), before anything is
+          // remembered, measured or archived. The device utterance
+          // itself still checks only its ticket — its text was local
+          // already — but its archive and the advance behind it are
+          // the credential's, and a capture that doesn't stand means
+          // the forget already stopped this read.
+          const stands = capture();
+          if (!stands()) return;
           // `#2623`: this read, heard to its end, is kept for Back before anything goes on.
           rememberFinished(parts, nowPlaying ? nowPlaying.segments : undefined, nowPlaying ? nowPlaying.chunk : undefined);
           // `#886 voice-page-autoplay`: what reads next is found before the archive can redraw the list.
           const next = deps.nextAfterRead ? deps.nextAfterRead(parts) : null;
           endReadGoingOn(next !== null);
           setReadState("ready");
-          goOnAfterRead(next, deps.guardQuietly(() => deps.dismissMessages({ messages: parts }))(), parts);
+          // The stop's redraw can forget too, so the held capture is
+          // asked again in front of the archive's fresh one.
+          if (!stands()) return;
+          goOnAfterRead(next, deps.guardQuietly(() => deps.dismissMessages({ messages: parts }))(), parts, stands);
         }
       };
       nowPlaying!.utterance = utterance;
@@ -4787,9 +4798,17 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * through `dismissMessages`, whose central filter leaves system ids out, so a
    * weekly envelope heard whole isn't greyed, folded or offered an Undo. What reads
    * next is found before that archive either way, so the sweep still advances.
+   *
+   * The archive is evaluated as this call's argument, and its own capture can notice a swap and
+   * run the forget (`#3469`). `stands`, the ending's capture, is therefore asked here before the
+   * advance runs: autoplay's `markOwn` calls `dismissMessages` again with the old own-message
+   * ids, and that second call would capture fresh, find the screen already claimed for the
+   * replacement, and write a Done under it. The mark and the advance were the exposure, and both
+   * sit behind this ask; the finished read's hold in the settle takes the same one, for an
+   * advance that opened a thread while the credential went.
    */
-  function goOnAfterRead(next: ((archived: Promise<unknown>) => boolean | Promise<boolean>) | null, archived: Promise<unknown>, finishedParts?: readonly string[]) {
-    if (next === null) return;
+  function goOnAfterRead(next: ((archived: Promise<unknown>) => boolean | Promise<boolean>) | null, archived: Promise<unknown>, finishedParts: readonly string[] | undefined, stands: () => boolean) {
+    if (!stands() || next === null) return;
     readJumping = true;
     let outcome: boolean | Promise<boolean> = false;
     try {
@@ -4800,7 +4819,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     const settle = (started: boolean): void => {
       // `#2623` (liaison 1497): the message just finished stays in place and visible under the
       // shared hold until the reader moves on; only an advance that started earns it.
-      if (started && finishedParts && deps.holdFinishedRead) deps.holdFinishedRead(finishedParts);
+      if (started && stands() && finishedParts && deps.holdFinishedRead) deps.holdFinishedRead(finishedParts);
       // Nothing started (none left below, or the row gone): a read starts by marking itself pending, at once.
       if (nowPlaying === null && pendingRead === null) {
         releaseMediaSession();
@@ -4841,11 +4860,18 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       if (delta < 0 && playing.chunk === 0) return goBackToPrevious();
       if (delta <= 0 || playing.kind === "document") return false;
       if (goForwardOnTrail()) return true;
+      // As at the device finish: the ending captures before it
+      // remembers, measures or archives, and a press whose credential
+      // went answers true, because the press was consumed and falling
+      // through would start something else.
+      const stands = capture();
+      if (!stands()) return true;
       rememberFinished(playing.parts, undefined, playing.chunk);
       const next = deps.nextAfterRead ? deps.nextAfterRead(playing.parts) : null;
       endReadGoingOn(next !== null);
       setReadState("ready");
-      goOnAfterRead(next, deps.guardQuietly(() => deps.dismissMessages({ messages: playing.parts }))(), playing.parts);
+      if (!stands()) return true;
+      goOnAfterRead(next, deps.guardQuietly(() => deps.dismissMessages({ messages: playing.parts }))(), playing.parts, stands);
       return true;
     }
     if (playing === null || !playing.segments) return false;
@@ -4877,10 +4903,15 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       // Next on the last block finishes the message, exactly as hearing it out
       // does (owner reply 205): stop, and archive it as read. Autoplay's next
       // read is consulted the same way, so with Autoplay on the read goes on.
+      // The ending's capture comes first, as above, and a consumed
+      // press still answers true where it doesn't stand.
+      const stands = capture();
+      if (!stands()) return true;
       rememberFinished(playing.parts, playing.segments, playing.chunk);
       const next = deps.nextAfterRead ? deps.nextAfterRead(playing.parts) : null;
       endReadGoingOn(next !== null);
-      goOnAfterRead(next, deps.guardQuietly(() => deps.dismissMessages({ messages: playing.parts }))(), playing.parts);
+      if (!stands()) return true;
+      goOnAfterRead(next, deps.guardQuietly(() => deps.dismissMessages({ messages: playing.parts }))(), playing.parts, stands);
       return true;
     }
     // `#2623 vibe-talk-autoplay-back-to-previous-message`. Previous on the first chunk goes back to
@@ -6241,7 +6272,13 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         endReadGoingOn(next !== null);
         // EVERY constituent. A row read to the end is a row the reader has heard all of, and
         // archiving only the first would leave its own tail in the queue.
-        goOnAfterRead(next, deps.guardQuietly(() => deps.dismissMessages({ messages: parts }))(), parts);
+        // The read's own capture, held since it started, asked on
+        // both sides of the archive: the stop's redraw may already
+        // have forgotten, and the archive itself may, which is what
+        // `goOnAfterRead`'s ask covers before autoplay marks
+        // anything under the replacement.
+        if (!stands()) return;
+        goOnAfterRead(next, deps.guardQuietly(() => deps.dismissMessages({ messages: parts }))(), parts, stands);
       },
     });
   }

@@ -474,13 +474,16 @@ test("`#624 voice-page-modularity`: the channel box's listeners are mounted in t
  * forgetting nested there (`#3469`); `stands` is the capture the page
  * would hand in.
  */
-function clientConfigHarness(flipAt = null) {
+function clientConfigHarness(flipAt = null, { summarize = false } = {}) {
   const { createClientConfig } = VIEW_SETTINGS;
   const log = [];
   let generation = 0;
   const act = (name) => (...args) => {
-    log.push(`${name}:${args.map(String).join(",")}`);
-    if (name === flipAt) generation += 1;
+    const entry = `${name}:${args.map(String).join(",")}`;
+    log.push(entry);
+    // A name, or one exact entry where an act runs twice (`fill` does,
+    // and only the second fill proves the check behind the second one).
+    if (name === flipAt || entry === flipAt) generation += 1;
   };
   const owner = (name, extra = {}) => new Proxy(extra, { get: (t, k) => (k in t ? t[k] : act(`${name}.${String(k)}`)), set: (t, k, v) => { log.push(`${name}.${String(k)}=${String(v && v.playback || v)}`); return true; } });
   const readAloud = owner("read", { storedWitVoice: () => "wit-1", storedReadAudioSource: () => "", readSpeed: 1 });
@@ -500,7 +503,7 @@ function clientConfigHarness(flipAt = null) {
     fillChannelSelect: act("fill"), restoreChannelComposer: act("restoreComposer"),
     summaryRows: owner("summaries", { disabledByServer: () => "", mode: () => false }),
     healthBanner: owner("healthBanner"),
-    setSummaryMode: act("summaryMode"), storedSummarizeCollapsed: () => false,
+    setSummaryMode: act("summaryMode"), storedSummarizeCollapsed: () => summarize,
     renderScrollTools: act("scrollTools"), applyChannelProvider: act("applyProvider"),
     upstreamClearBox: owner("upstream"), callResume: owner("resume"),
     voiceTranscript: () => ({}),
@@ -526,34 +529,58 @@ test("`#624 voice-page-modularity`: client-config puts its facts and settings in
 test("`#3469`: a forget inside the client-config apply stops it before the mark and the shell", () => {
   const config = { threading_supported: true, channels: [{ id: "C1" }], client_settings_supported: true };
   // Whole, first, so the negatives below can't pass against a harness
-  // where nothing captured.
-  const whole = clientConfigHarness();
+  // where nothing captured. The summary setting says collapsed, or
+  // the summary mode never runs and a check before it can't be judged.
+  const whole = clientConfigHarness(null, { summarize: true });
   assert.equal(whole.clientConfig.apply(config, whole.stands), true);
-  for (const act of ["read.loadWitVoices:", "noteSystem:false", "scrollTools:", "hues:C1", "stream:C1",
+  for (const act of ["read.loadWitVoices:", "noteSystem:false", "fill:discord-channel",
+    "fill:settings-channel", "channelSettings.renderAddChannelForm:",
+    "channelSettings.renderChannelBox:", "restoreComposer:", "summaryMode:true",
+    "scrollTools:", "upstream.render:", "cache.apply:undefined", "hues:C1", "stream:C1",
     "server.markConfigApplied:", "messageCache.saveCacheShell:[object Object]"]) {
     assert.ok(whole.log.includes(act), `fixture: ${act} never ran`);
   }
-  // Each capture in the synchronous stretch, moved in turn. Marking the
-  // config applied is what told recovery no proof was owed, and the
-  // shell is fingerprinted with the token held by then, so neither may
-  // follow a forget that ran inside the apply — the stream's own flip
+  // Each capture in the synchronous stretch, moved in turn, with the
+  // acts that must not follow it. The stretch behind the picker fill
+  // is the point (`#3469` delta): filling the reading picker captures
+  // through Documents, and the box's three reads, the composer
+  // restore and the summary mode all used to run behind that forget,
+  // because the later check only stopped the stream and the mark.
+  // Marking the config applied is what told recovery no proof was
+  // owed, and the shell is fingerprinted with the token held by then,
+  // so neither may follow any of these — the stream's own flip
   // included, where the stream is already started and only those two
-  // acts are left to stop.
-  for (const flipAt of ["read.loadWitVoices", "noteSystem", "scrollTools", "hues", "stream"]) {
-    const h = clientConfigHarness(flipAt);
+  // acts are left to stop, which is why its own list is empty.
+  const tail = ["scrollTools:", "upstream.render:", "cache.apply:", "hues:", "stream:"];
+  const cases = [
+    ["read.loadWitVoices", ["fill:", "summaryMode:", ...tail]],
+    ["noteSystem", ["fill:", "summaryMode:", ...tail]],
+    ["fill:discord-channel", ["fill:settings-channel", "channelSettings.renderChannelBox:",
+      "restoreComposer:", "summaryMode:", ...tail]],
+    ["fill:settings-channel", ["channelSettings.renderAddChannelForm:",
+      "channelSettings.renderChannelBox:", "restoreComposer:", "summaryMode:", ...tail]],
+    ["channelSettings.renderChannelBox", ["restoreComposer:", "summaryMode:", ...tail]],
+    ["restoreComposer", ["summaryMode:", ...tail]],
+    ["summaryMode", tail],
+    ["scrollTools", ["upstream.render:", "cache.apply:", "hues:", "stream:"]],
+    // The cache box redraws the history box, which reads: it's the
+    // read behind the second upstream render, not decoration.
+    ["upstream.render", ["cache.apply:", "hues:", "stream:"]],
+    ["hues", ["stream:"]],
+    ["stream", []],
+  ];
+  for (const [flipAt, stopped] of cases) {
+    const h = clientConfigHarness(flipAt, { summarize: true });
     assert.equal(h.clientConfig.apply(config, h.stands), false, `${flipAt}: the apply said it finished`);
-    assert.ok(h.log.some((one) => one.startsWith(`${flipAt}:`)), `fixture: ${flipAt} never ran`);
+    assert.ok(h.log.some((one) => one === flipAt || one.startsWith(`${flipAt}:`)),
+      `fixture: ${flipAt} never ran`);
+    for (const act of stopped) {
+      assert.deepStrictEqual(h.log.filter((one) => one.startsWith(act)), [],
+        `${flipAt}: ${act} ran behind a forget, under a token this config never proved`);
+    }
     assert.deepStrictEqual(h.log.filter((one) =>
       one.startsWith("server.markConfigApplied") || one.startsWith("messageCache.saveCacheShell")), [],
       `${flipAt}: the old config was marked applied, or its shell saved, for the replacement`);
-    if (flipAt !== "stream" && flipAt !== "hues") {
-      assert.deepStrictEqual(h.log.filter((one) => one.startsWith("stream:") || one.startsWith("hues:")), [],
-        `${flipAt}: the apply read on for a credential that went`);
-    }
-    if (flipAt === "hues") {
-      assert.deepStrictEqual(h.log.filter((one) => one.startsWith("stream:")), [],
-        "the stream went out fresh under an unproved token");
-    }
   }
 });
 

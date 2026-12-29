@@ -626,11 +626,16 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
    * another width (`leftColumnPlace`). Read here, after it, the place is not the one the reader had.
    */
   async function changeChannelView(view: string, threadId: string | null = null, summary: ThreadSummary | null = null, origin: string | null = null, before: ReaderPlaceResult | null = null, drill: DrillAnchor | null = null): Promise<void> {
-    // One capture for the switch (`#3469`): syncing pending replies,
-    // paying the entry, re-filtering the search, saving the scope and
-    // asking for older history can each capture and forget nested in
-    // this stretch, and no later step — the read behind it, or the
-    // reader snapshot taken before it — belongs to the replacement.
+    // One capture for the switch (`#3469`): clearing Pinned, syncing
+    // pending replies, restoring the composer (whose draft offer
+    // captures), catching a view up, paying the entry, re-filtering
+    // the search, saving the scope and asking for older history can
+    // each capture and forget nested in this stretch. The held
+    // capture is asked again behind those steps and in front of the
+    // helpers that would capture afresh, because a fresh capture
+    // taken after the forget validates the replacement. No later
+    // step — the read behind it, or the reader snapshot taken before
+    // it — belongs to that replacement.
     const stands = deps.captureCredential?.() ?? (() => true);
     if (!stands()) return;
     deps.noteDeepLinkReaderMove();
@@ -662,6 +667,7 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
     // pins in every view — so it steps aside, as it must for a pin opened in its thread. Placed by the
     // switch's own rules, not as a filter change (`#243 filter-keeps-selection`).
     deps.setPinnedOnly(false, false);
+    if (!stands()) return;
     // `#215 reply-coalesce`. Gathered replies are an arrangement of the list on screen, and go with
     // it — back into time order BEFORE the rows are kept below, so that coming back to this view
     // finds them in the order every other read of it draws. A tap on an arrow still waiting to jump
@@ -678,6 +684,9 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
     deps.selection().thread = view === "thread" ? summary : null;
     // `#2385`: boxes another view (or another thread) had standing go with it.
     deps.syncPendingReplies?.();
+    // Behind the sync, before the entry state or the generation moves:
+    // a forget there cleared both, and the old switch owns neither.
+    if (!stands()) return;
     // `#221 read-modes`. Entering a thread owes the reader its first unread message, unfolded, once
     // its rows are drawn — from what this page holds, or when its read lands (`payThreadEntry`). The
     // thread is laid out afresh, so runs of read messages opened on an earlier visit collapse again.
@@ -736,6 +745,11 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
     deps.olderPages().moreAbove = held ? held.more : false;
     deps.olderPages().cursor = held ? held.cursor : null;
     deps.payReadCursor();
+    // The cursor itself is a local flag; the ask here is what stops a
+    // forget since the sync — or a swap nobody noticed yet, which
+    // asking notices — from having the held rows below drawn over the
+    // clear.
+    if (!stands()) return;
     deps.listState().newestId = held ? held.newest : null;
     // The rows on screen stay until the new view's replace them, unless there is nothing to draw.
     if (held || (!covered && rows.length === 0)) {
@@ -754,6 +768,11 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
     // A read still on the wire is for the view the reader left: no loading line over this one.
     deps.renderChannelLoading(deps.readsBusy(), true);
     deps.restoreChannelComposer();
+    // Restoring offers the synced draft, and the offer captures
+    // (`#3469`): without this ask, a forget inside it leaves the
+    // switch holding rows captured earlier, and the held branch
+    // below redraws the old credential's rows over the clear.
+    if (!stands()) return;
     deps.renderOlderControl();
     deps.voiceCall().renderControls();
     if (held) {
@@ -774,6 +793,9 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
       if (!caughtUp && (held.readMode !== deps.readMode() || deps.rowsMissDone())) deps.renderCachedTimeline();
       else deps.syncUnreadReplies();
       deps.renderChannelFreshness();
+      // Catching the view up or redrawing it may have forgotten; the
+      // sync captures afresh, so it's asked in front of it.
+      if (!stands()) return;
       // `#2385`: the replies it lacks stand as boxes below its rows from now until the read lands.
       deps.syncPendingReplies?.();
       if (!stands()) return;
@@ -781,6 +803,7 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
       // will come, unless the landing finds an unread message among the rows held.
       if (outrun) deps.scrollToNewest();
       deps.payThreadEntry();
+      if (!stands()) return;
       // `#2251`: Back from a searched thread keeps the search; the view it lands on is
       // searched again here, since no read follows this local switch to do it.
       deps.refilterSearch?.();
@@ -804,12 +827,14 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
       // Saved rows drawn while the device is offline say so, as the view the reader left did.
       if (!(deps.channelCanon().views.get(deps.viewKey())?.live) && came.freshness === "offline") deps.setChannelFreshness("offline");
       deps.renderChannelFreshness();
+      if (!stands()) return;
       // `#2385`: a thread whose saved cover lacks replies its root reports shows them as boxes.
       deps.syncPendingReplies?.();
       if (!stands()) return;
       if (!(keepPlace && keepReaderPlace(place))) deps.scrollToNewest();
       // A thread lands on its first unread, from the rows just projected. `#221 read-modes`.
       deps.payThreadEntry();
+      if (!stands()) return;
       // `#2251`: and the open search follows the view, as above.
       deps.refilterSearch?.();
       if (!stands()) return;
@@ -828,6 +853,7 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
     }
     // Covered by nothing, but the store holds some of it: up at once, and read behind it.
     if (deps.drawHeldRows(rows, came.freshAt, came.freshness)) {
+      if (!stands()) return;
       deps.syncPendingReplies?.();
       if (!stands()) return;
       if (!(keepPlace && keepReaderPlace(place))) deps.scrollToNewest();
@@ -835,6 +861,10 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
       // there, or brings the root to the head above it when both fit (`keepEntryLanding`). `#221
       // read-modes`.
       deps.payThreadEntry();
+      // Paying the entry can forget through its summary asks, and the
+      // read behind the rows captures afresh: asked between them, as
+      // the two branches above already were.
+      if (!stands()) return;
       await readBehindSwitch();
       finishCarry();
       return;
@@ -845,6 +875,10 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
     deps.el("channel-summary").replaceChildren();
     if (deps.readsBusy()) deps.renderChannelLoading(true);
     deps.scrollToNewest();
+    // The composer's ask already covers this tail where nothing was
+    // held; a projection or held rows that forgot and drew nothing
+    // isn't covered by it, and the read captures afresh.
+    if (!stands()) return;
     await deps.loadDiscordTimeline({ reason: "enter" });
     finishCarry();
   }

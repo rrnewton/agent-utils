@@ -16,14 +16,14 @@ import { test as nodeTest } from "node:test";
 let registered = 0;
 const test = (...args) => { registered += 1; return nodeTest(...args); };
 process.on("exit", () => {
-  if (registered < 25) {
-    console.error(`page_build: only ${registered} tests registered, below the floor of 25`);
+  if (registered < 33) {
+    console.error(`page_build: only ${registered} tests registered, below the floor of 33`);
     process.exitCode = 1;
   }
 });
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { SourceMap } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -35,7 +35,7 @@ import {
   joinMaps, linkShell, loadTool, moduleForTests, parseScript, requireOutside, requireStrict,
 } from "../../web/build.mjs";
 import { ASSEMBLED, SHELL, WEB, moduleSources, partsOf, readWeb, shellScripts, shellStyles } from "../../web/page_sources.mjs";
-import { PACKAGES, checkArchitecture } from "../../web/architecture.mjs";
+import { PACKAGES, captureWiringInventory, checkArchitecture, checkCaptureWiring } from "../../web/architecture.mjs";
 import { buildGraph, packageOf, specifiersOf, summarize } from "../../web/import_graph.mjs";
 
 const scratch = mkdtempSync(join(tmpdir(), "vibe-talk-page-build-"));
@@ -630,4 +630,273 @@ test("`#3235`: the page makes no automatic call to a chat service's domains", ()
   const absolute = [...bundle.matchAll(/https?:\/\/[A-Za-z0-9.-]+/g)].map((m) => m[0])
     .filter((url) => !url.includes("www.w3.org"));
   assert.deepStrictEqual(absolute, [], "the bundle names another origin");
+});
+
+// ---- The credential wiring (`#3469 system-messages-page`) -------------------------------------
+//
+// The checker proves every optional capture is reached by a real capture in production. It doesn't
+// prove a module asks that capture in the right places, which is the rest of `#3469`'s work and
+// stays with the behaviour tests, and it deliberately leaves required captures to the type
+// checker, which already refuses a construction that leaves one out.
+
+/** A small tree carrying only the wiring a case is about, so a failure names that case alone. */
+const wiringTree = (files) => {
+  const dir = mkdtempSync(join(scratch, "wiring-"));
+  for (const [file, body] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, file)), { recursive: true });
+    writeFileSync(join(dir, file), body);
+  }
+  return dir;
+};
+/** The entry's own captures, spelled as app/main.js spells them, which is what makes them roots. */
+const WIRING_ENTRY = "const serverAccess = createServerAccess({});\nconst { credential } = serverAccess;\n" +
+  "function captureCredential() { return () => true; }\n";
+const WIRING_PANEL = "export interface PanelDependencies { captureCredential?(): () => boolean; }\n" +
+  "export function createPanel(deps: PanelDependencies) { return deps; }\n";
+
+test("`#3469 system-messages-page`: production reaches every optional capture in the real tree, Discuss included", () => {
+  const found = captureWiringInventory();
+  assert.deepStrictEqual(found.problems, [], "an optional capture in web/src is not wired in production");
+  // The floors are what keep a clean answer honest. A checker that stopped finding interfaces
+  // would report no problems too, so the tree has to show it judged the page that's really there:
+  // sixty dependency types at `#3469`, fifty-six captures and four sessions, each with its factory
+  // and its one construction. Raise these with the page rather than lowering them to fit.
+  assert.ok(found.interfaces.length >= 60, `only ${found.interfaces.length} optional captures found in web/src`);
+  assert.ok(found.interfaces.filter((one) => one.properties.includes("credential")).length >= 4,
+    "the credential sessions stopped being found");
+  assert.ok(found.factories.length >= 60, `only ${found.factories.length} factories found in web/src`);
+  assert.ok(found.constructions.length >= 60, `only ${found.constructions.length} constructions found in web/src`);
+  for (const name of ["DiscussViewDependencies", "DiscussPanelDependencies"]) {
+    assert.ok(found.interfaces.some((one) => one.name === name && one.file.startsWith("view/catchup/")),
+      `${name} is not among the captures judged, which is the owner that shipped unwired`);
+  }
+  assert.ok(found.constructions.some((one) => one.factory === "createDiscussPanel" && one.file === "view/catchup/index.ts"),
+    "the Discuss panel's construction is not being judged");
+  assert.equal(found.factories.find((one) => one.name === "createApi")?.parameter, 1,
+    "createApi's dependencies no longer stand second, so the checker is reading the wrong argument");
+  // The wiring rides in the architecture check, which is how `make typecheck` carries it.
+  const bad = wiringTree({ "app/bad.ts": WIRING_PANEL.replaceAll("Panel", "Bad") + "export const bad = createBad({});\n" });
+  assert.ok(checkArchitecture(bad).some((one) => /createBad is constructed without captureCredential/.test(one)),
+    "checkArchitecture no longer includes the capture wiring");
+});
+
+test("`#3469 system-messages-page`: the wiring checker reads the shapes production really uses", () => {
+  // One tree with every accepted shape in it, because the shapes interact: a forward is only
+  // proved by the construction of the factory around it, and the duplicate interface names are
+  // only told apart where each name stands.
+  const dir = wiringTree({
+    "app/main.js": WIRING_ENTRY +
+      "createOuter({ captureCredential: () => captureCredential() });\n" +
+      "createServerSearchCopy({ captureCredential: () => captureCredential() });\n" +
+      "createFollow({ credential: credential() });\n" +
+      "createSpeech({ credential: () => credential() });\n" +
+      "createImported({ ...extra, captureCredential: () => captureCredential() });\n" +
+      "createChild({ captureCredential: () => captureCredential() });\n" +
+      "createReplyGathering({});\n" +
+      // Required, so the type checker holds it; a `credential` that's the token isn't a session.
+      "createRequired({});\ncreateJob({});\n",
+    "app/server.ts": "function credential(): CredentialSession { return session; }\n" +
+      "export const api = () => createApi(ports, { credential: credential(), " +
+      "...(more ? { systemReads: () => more } : {}) });\n",
+    "core/api.ts": "export interface ApiDependencies { credential?: CredentialSession; }\n" +
+      "export function createApi(ports: unknown, deps: ApiDependencies) { return deps; }\n",
+    "core/session.ts": "export interface FollowDependencies { credential?: CredentialSession; }\n" +
+      "export function createFollow(deps: FollowDependencies) { return deps; }\n" +
+      "export interface SpeechDependencies { credential?(): CredentialSession; }\n" +
+      "export function createSpeech(deps: SpeechDependencies) { return deps; }\n" +
+      "export interface RequiredDependencies { captureCredential(): () => boolean; }\n" +
+      // A required parent is the type checker's to hold, and its parameter needn't be called deps.
+      "export function createRequired(dependencies: RequiredDependencies) {\n" +
+      "  return createFromRequired({ captureCredential: dependencies.captureCredential });\n}\n" +
+      "export interface FromRequiredDependencies { captureCredential?(): () => boolean; }\n" +
+      "export function createFromRequired(deps: FromRequiredDependencies) { return deps; }\n" +
+      "export interface JobDependencies { credential?: string; }\n" +
+      "export function createJob(deps: JobDependencies) { return deps; }\n",
+    "view/outer.ts": "export interface OuterDependencies { captureCredential?(): () => boolean; }\n" +
+      "export function createOuter(deps: OuterDependencies) {\n" +
+      "  const inner = () => createInner({ captureCredential: deps.captureCredential });\n" +
+      "  createArrowInner({ captureCredential: () => deps.captureCredential() });\n" +
+      "  deps.factories.createGathering({ captureCredential: deps.captureCredential } as never);\n" +
+      "  return inner;\n}\n" +
+      "export interface InnerDependencies { captureCredential?(): () => boolean; }\n" +
+      "export function createInner(deps: InnerDependencies) { return deps; }\n" +
+      "export interface ArrowInnerDependencies { captureCredential?(): () => boolean; }\n" +
+      "export function createArrowInner(deps: ArrowInnerDependencies) { return deps; }\n" +
+      "export interface BaseDependencies { captureCredential?(): () => boolean; }\n" +
+      "export interface ChildDependencies extends BaseDependencies { clock(): number; }\n" +
+      "export function createChild(deps: ChildDependencies) { return deps; }\n",
+    // The duplicates as the tree has them. The view's server search forwards its own capture to
+    // the core's factory of the same interface name, which is a cycle only to a global name
+    // match, and the view's gathering takes no capture at all beside the core's that does.
+    "core/server.ts": "export interface ServerSearchDependencies { captureCredential?(): () => boolean; }\n" +
+      "export function createServerSearch(deps: ServerSearchDependencies) { return deps; }\n",
+    "view/server.ts": "export interface ServerSearchDependencies { captureCredential?(): () => boolean; }\n" +
+      "export function createServerSearchCopy(deps: ServerSearchDependencies) {\n" +
+      "  return deps.factories.createServerSearch({ captureCredential: deps.captureCredential } as never);\n}\n",
+    "core/gather.ts": "export interface GatheringDependencies { captureCredential?(): () => boolean; }\n" +
+      "export function createGathering(deps: GatheringDependencies) { return deps; }\n",
+    "view/gathering.ts": "export interface GatheringDependencies { clock(): number; }\n" +
+      "export function createReplyGathering(deps: GatheringDependencies) { return deps; }\n",
+    // A factory in another file from its type, reached through an index's re-export.
+    "lib/deps.ts": "export interface ImportedDependencies { captureCredential?(): () => boolean; }\n",
+    "lib/index.ts": 'export type { ImportedDependencies } from "./deps.ts";\n',
+    "lib/factory.ts": 'import type { ImportedDependencies } from "./index.ts";\n' +
+      "export function createImported(deps: ImportedDependencies) { return deps; }\n",
+  });
+  assert.deepStrictEqual(checkCaptureWiring(dir), [], "a shape production uses was refused");
+});
+
+test("`#3469 system-messages-page`: the wiring checker fails closed on every construction it can't prove", () => {
+  const panel = (construction) => ({ "view/panel.ts": WIRING_PANEL, "app/main.js": WIRING_ENTRY + construction });
+  const cases = [
+    // The Discuss hole itself, and the spellings of the same absence.
+    ["the capture left out", panel("createPanel({});\n"), /createPanel is constructed without captureCredential/],
+    ["undefined handed in", panel("createPanel({ captureCredential: undefined });\n"),
+      /captureCredential: `undefined`, which is no capture/],
+    ["null handed in", panel("createPanel({ captureCredential: null });\n"), /which is no capture this checker recognises/],
+    ["a capture that always stands", panel("createPanel({ captureCredential: () => () => true });\n"),
+      /which is no capture this checker recognises/],
+    ["the bare name", panel("createPanel({ captureCredential: captureCredential });\n"),
+      /which is no capture this checker recognises/],
+    ["a shorthand", panel("createPanel({ captureCredential });\n"), /captureCredential as a shorthand/],
+    ["a getter", panel("createPanel({ get captureCredential() { return captureCredential; } });\n"),
+      /captureCredential as a getter/],
+    ["a method", panel("createPanel({ captureCredential() { return captureCredential(); } });\n"),
+      /captureCredential as a method/],
+    // Where a missing dependency hides best.
+    ["hidden in a spread", panel("const extra = { captureCredential: () => captureCredential() };\ncreatePanel({ ...extra });\n"),
+      /without captureCredential.*a spread doesn't satisfy it/],
+    ["hidden in a spread literal", panel("createPanel({ ...{ captureCredential: () => captureCredential() } });\n"),
+      /a spread doesn't satisfy it/],
+    ["replaced by a spread behind it",
+      panel("createPanel({ captureCredential: () => captureCredential(), ...extra });\n"),
+      /a spread after it that may replace it/],
+    ["replaced by a computed property behind it",
+      panel("createPanel({ captureCredential: () => captureCredential(), [key]: undefined });\n"),
+      /a computed property after it that may replace it/],
+    ["written twice, the last one empty",
+      panel("createPanel({ captureCredential: () => captureCredential(), captureCredential: undefined });\n"),
+      /which is no capture this checker recognises/],
+    // Constructions whose dependencies can't be read at all.
+    ["a name instead of a literal", panel("const deps = { captureCredential: () => captureCredential() };\ncreatePanel(deps);\n"),
+      /not an object literal/],
+    ["no argument", panel("createPanel();\n"), /without argument 1/],
+    ["a tagged template", panel("createPanel`x`;\n"), /without argument 1/],
+    ["a spread argument", panel("createPanel(...[{}]);\n"), /through a spread argument/],
+    ["through deps.factories", panel("deps.factories.createPanel({});\n"), /createPanel is constructed without/],
+    ["behind an as", { "view/panel.ts": WIRING_PANEL, "view/use.ts": "export const p = createPanel({} as never);\n" },
+      /createPanel is constructed without/],
+    ["the second argument, left empty", {
+      "core/api.ts": "export interface ApiDependencies { credential?: CredentialSession; }\n" +
+        "export function createApi(ports: unknown, deps: ApiDependencies) { return deps; }\n",
+      "app/server.ts": "function credential(): CredentialSession { return session; }\n" +
+        "export const api = () => createApi(ports, {});\n",
+    }, /createApi is constructed without credential/],
+    ["a session handed in as undefined", {
+      "core/follow.ts": "export interface FollowDependencies { credential?: CredentialSession; }\n" +
+        "export function createFollow(deps: FollowDependencies) { return deps; }\n",
+      "app/main.js": WIRING_ENTRY + "createFollow({ credential: undefined });\n",
+    }, /credential: `undefined`, which is no capture/],
+    // A root is the page's own capture, not the spelling of its name.
+    ["a capture of that name in another file", {
+      "view/panel.ts": WIRING_PANEL + "function captureCredential() { return () => true; }\n" +
+        "export const p = createPanel({ captureCredential: () => captureCredential() });\n",
+    }, /which is no capture this checker recognises/],
+    ["the entry's capture shadowed by a parameter",
+      panel("function make(captureCredential) { return createPanel({ captureCredential: () => captureCredential() }); }\n"),
+      /which is no capture this checker recognises/],
+    ["the entry's capture shadowed by a local",
+      panel("function make() { const captureCredential = () => () => true; return createPanel({ captureCredential: () => captureCredential() }); }\n"),
+      /which is no capture this checker recognises/],
+    ["the entry's capture shadowed by a hoisted var",
+      panel("function make() { if (x) { var captureCredential; } return createPanel({ captureCredential: () => captureCredential() }); }\n"),
+      /which is no capture this checker recognises/],
+    // Every construction is judged, so a second one can't ride on the first.
+    ["one construction wired and one not",
+      panel("createPanel({ captureCredential: () => captureCredential() });\ncreatePanel({});\n"),
+      /createPanel is constructed without captureCredential/],
+    // A dependency type spelled as an alias is a dependency type all the same.
+    ["an alias left unwired", {
+      "view/panel.ts": "export type PanelDependencies = { captureCredential?(): () => boolean };\n" +
+        "export function createPanel(deps: PanelDependencies) { return deps; }\n",
+      "app/main.js": WIRING_ENTRY + "createPanel({});\n",
+    }, /createPanel is constructed without captureCredential/],
+  ];
+  for (const [label, files, wanted] of cases) {
+    const problems = checkCaptureWiring(wiringTree(files));
+    assert.ok(problems.some((one) => wanted.test(one)), `${label} was not refused: ${JSON.stringify(problems)}`);
+  }
+});
+
+test("`#3469 system-messages-page`: a forward proves nothing its parent wasn't proved, and a ring proves itself not at all", () => {
+  const outer = (body) => "export interface OuterDependencies { captureCredential?(): () => boolean; }\n" +
+    `export function createOuter(deps: OuterDependencies) { ${body} }\n` + WIRING_PANEL;
+  const forwarding = outer("return createPanel({ captureCredential: deps.captureCredential });");
+  const cases = [
+    // The parent is where the proof has to come from, so each way a parent can go unproved has
+    // to reach what's behind it rather than stopping at the parent's own construction.
+    ["forwarding from a parent nobody wired", {
+      "view/outer.ts": forwarding, "app/main.js": WIRING_ENTRY + "createOuter({});\n",
+    }, [/createOuter is constructed without captureCredential/,
+      /createPanel is constructed forwarding the captureCredential of createOuter.*isn't proven real/]],
+    ["forwarding from a parent nothing constructs", { "view/outer.ts": forwarding },
+      [/nothing under web\/src calls createOuter/, /that capture isn't proven real/]],
+    ["forwarding from a parent wired once and not again", {
+      "view/outer.ts": forwarding,
+      "app/main.js": WIRING_ENTRY + "createOuter({ captureCredential: () => captureCredential() });\ncreateOuter({});\n",
+    }, [/that capture isn't proven real at every construction of createOuter/]],
+    ["a chain whose far end is unproved", {
+      "view/outer.ts": outer("return createMiddle({ captureCredential: deps.captureCredential });") +
+        "export interface MiddleDependencies { captureCredential?(): () => boolean; }\n" +
+        "export function createMiddle(deps: MiddleDependencies) {\n" +
+        "  return createPanel({ captureCredential: deps.captureCredential });\n}\n",
+      "app/main.js": WIRING_ENTRY + "createOuter({});\n",
+    }, [/createPanel is constructed forwarding the captureCredential of createMiddle.*isn't proven real/]],
+    ["two factories forwarding from each other", {
+      "view/ring.ts": "export interface ADependencies { captureCredential?(): () => boolean; }\n" +
+        "export function createA(deps: ADependencies) { return createB({ captureCredential: deps.captureCredential }); }\n" +
+        "export interface BDependencies { captureCredential?(): () => boolean; }\n" +
+        "export function createB(deps: BDependencies) { return createA({ captureCredential: deps.captureCredential }); }\n",
+    }, [/a cycle of forwards \(createA -> createB -> createA\)/]],
+    ["a factory forwarding from itself", {
+      "view/ring.ts": "export interface ADependencies { captureCredential?(): () => boolean; }\n" +
+        "export function createA(deps: ADependencies) { return createA({ captureCredential: deps.captureCredential }); }\n",
+    }, [/a cycle of forwards \(createA -> createA\)/]],
+    // An object that merely has the property isn't the factory's dependencies.
+    ["forwarding from a local object", {
+      "view/outer.ts": outer("const local = { captureCredential: () => () => true };\n" +
+        "  return createPanel({ captureCredential: local.captureCredential });"),
+      "app/main.js": WIRING_ENTRY + "createOuter({ captureCredential: () => captureCredential() });\n",
+    }, [/local is not the dependency parameter/]],
+    ["forwarding from a parameter with no capture", {
+      "view/outer.ts": WIRING_PANEL +
+        "export function make(deps: { clock(): number }) { return createPanel({ captureCredential: deps.captureCredential }); }\n",
+    }, [/deps's type declares no captureCredential/]],
+    ["an optional chain, which may answer nothing", {
+      "view/outer.ts": outer("return createPanel({ captureCredential: () => deps.captureCredential?.() });"),
+      "app/main.js": WIRING_ENTRY + "createOuter({ captureCredential: () => captureCredential() });\n",
+    }, [/which is no capture this checker recognises/]],
+    // The structure around the graph fails closed too, rather than skipping what it can't follow.
+    ["an interface with no factory", {
+      "view/panel.ts": "export interface PanelDependencies { captureCredential?(): () => boolean; }\n",
+    }, [/PanelDependencies makes captureCredential optional, but no function under web\/src takes it/]],
+    ["a factory with no call", { "view/panel.ts": WIRING_PANEL },
+      [/nothing under web\/src calls createPanel/]],
+    ["a factory with no name", {
+      "view/panel.ts": "export interface PanelDependencies { captureCredential?(): () => boolean; }\n" +
+        "export default (deps: PanelDependencies) => deps;\n",
+    }, [/a factory taking PanelDependencies has no name/]],
+    ["two factories under one name", {
+      "view/panel.ts": WIRING_PANEL,
+      "view/other.ts": "export interface OtherDependencies { captureCredential?(): () => boolean; }\n" +
+        "export function createPanel(deps: OtherDependencies) { return deps; }\n",
+      "app/main.js": WIRING_ENTRY + "createPanel({ captureCredential: () => captureCredential() });\n",
+    }, [/createPanel names more than one factory/]],
+  ];
+  for (const [label, files, wanted] of cases) {
+    const problems = checkCaptureWiring(wiringTree(files));
+    for (const one of wanted) {
+      assert.ok(problems.some((problem) => one.test(problem)), `${label} was not refused: ${JSON.stringify(problems)}`);
+    }
+  }
 });

@@ -531,6 +531,10 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
       // channel, so the picker draws again.
       deps.pickerHidden.set(String(fresh.channel_id), false);
       deps.fillReadingSelect();
+      // The second fill can forget nested here (`#3469`), as the adoption
+      // above could: no refusal is cleared, no entry marked added and no
+      // line written for a credential that went inside it.
+      if ((resets !== channelDirectory.resets || !stands())) return;
       channelDirectory.refused.delete(entry.source);
       const lost = addOutcomeUnknown(failure);
       if (lost) channelDirectory.addedHere.add(entry.source);
@@ -618,6 +622,12 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     // whoever is looking by now, because the channel is back on the server's list either way.
     if (payload.channel && payload.channel.id) deps.pickerHidden.set(String(payload.channel.id), false);
     deps.adoptChannelList(payload);
+    // The settle's order behind the adoption too (`#3469`): filling the
+    // reading picker can run the whole forget nested in this landing,
+    // and the row state, the point and the box behind it aren't the
+    // replacement's. Plainly, not `render()` — the forget cleared the
+    // directory, and drawing it only puts furniture back.
+    if ((resets !== channelDirectory.resets || !stands())) return;
     channelDirectory.addedHere.add(entry.source);
     entry.tracked = true;
     entry.channel_id = payload.channel && payload.channel.id ? String(payload.channel.id) : null;
@@ -637,12 +647,18 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     }
     keepingListInPlace(() => {
       if (entry.channel_id) deps.pointSettingsAt(entry.channel_id);
+      // Choosing a service redraws the box itself (`#3469`), so the point
+      // gets its own check rather than only the box getting one.
+      if (!stands()) return;
       // The box onto the channel just added, as the add form does: with one chat service
       // `pointSettingsAt` only sets the picker, which fires nothing, and who is who names its channel
       // (`#402 who-is-who-channel-box`), so a box left drawn for the last channel says so in words.
       deps.renderChannelBox();
       render();
     });
+    // No check between the box and `render()`: the rows are local, and a
+    // forget inside the box reset them empty, so drawing them puts
+    // nothing back. The sentence is the act that answers to the capture.
     if (!stands()) return;
     // Named from the answer, for the reason the add form gives.
     const added = deps.channelName(payload.channel || { label });

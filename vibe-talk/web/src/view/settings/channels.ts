@@ -393,7 +393,13 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
     // `#3418`: from both ends, since the removing device's clear may never have landed.
     deps.pickerHidden.set(String(channel.id), false);
     deps.adoptChannelList(payload);
+    // Adopting fills the reading picker, whose Documents callback can
+    // forget nested here (`#3469`): asked again behind it, and behind
+    // the point, since choosing a service redraws the box itself and a
+    // fresh capture in the box would validate the replacement.
+    if ((gen !== generation || !stands())) return;
     pointSettingsAt(channel.id);
+    if (!stands()) return;
     renderChannelBox();
     if (!stands()) return;
     said.textContent = `Put back. "${deps.channelName(channel)}" is on the server's list again.`;
@@ -475,8 +481,14 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
           // channel could be identified, so the picker draws again.
           deps.pickerHidden.set(String(there.id), false);
           deps.fillReadingSelect();
+          // The second fill is the capture-capable call here (`#3469`), as
+          // the adoption was above: the point, the box and the sentence
+          // each answer to the capture this add already holds.
+          if ((gen !== generation || !stands())) return;
           pointSettingsAt(String(there.id));
+          if (!stands()) return;
           renderChannelBox();
+          if (!stands()) return;
           showChannelPanel(null);
           said.textContent = `Added. "${deps.channelName(there)}" is now in the channel picker.`;
           return;
@@ -494,8 +506,14 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
     const addedId = String((payload.channel && payload.channel.id) || id);
     deps.pickerHidden.set(addedId, false);
     deps.adoptChannelList(payload);
+    // Behind the adoption, the point and the box (`#3469`): the last of
+    // those is what keeps the form's typed words and the Added sentence
+    // off a clear any of the three ran.
+    if ((gen !== generation || !stands())) return;
     pointSettingsAt(addedId);
+    if (!stands()) return;
     renderChannelBox();
+    if (!stands()) return;
     el("new-channel-id").value = "";
     el("new-channel-label").value = "";
     el("new-channel-writable").checked = false;
@@ -537,6 +555,10 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
     deps.pickerHidden.set(String(id), false);
     deps.forgetChannelScopes((channel) => channel === String(id));
     deps.adoptChannelList(payload);
+    // Before Browse forgets and redraws its rows (`#3469`); the box's
+    // reads below are fresh captures of their own, and the sentence
+    // already answered to this one.
+    if ((gen !== generation || !stands())) return;
     // The directory is cached while Settings stays open. Put a removed source back into its real
     // state immediately; otherwise reopening Browse in the same page still said "Already added"
     // and offered no way to add it again.
@@ -710,7 +732,7 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
    * The server is what decides what got stored — it trims, and it refuses what it will not keep —
    * so the field is refilled from the answer rather than from what was typed.
    */
-  function adoptChannel(payload: ChannelAnswer | null) {
+  function adoptChannel(payload: ChannelAnswer | null, stands: () => boolean) {
     const updated = payload && payload.channel;
     if (updated) {
       deps.directory.replaceChannel(updated);
@@ -718,8 +740,13 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
     }
     el("alias-note").textContent = (payload && payload.alias_notice) || "";
     deps.fillReadingSelect();
+    // The fill can forget nested here (`#3469`), and the box behind it
+    // captures afresh for its three reads: the rename's own capture is
+    // asked again before either the box or the seam.
+    if (!stands()) return;
     fillSettingsSelect();
     renderChannelBox();
+    if (!stands()) return;
     deps.restateChannelSeam();
   }
 
@@ -751,7 +778,8 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
       return;
     }
     if ((gen !== generation || !stands())) return;
-    adoptChannel(payload);
+    adoptChannel(payload, stands);
+    if ((gen !== generation || !stands())) return;
     deps.setStatus(said);
   }
 

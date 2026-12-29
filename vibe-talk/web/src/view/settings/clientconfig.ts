@@ -395,16 +395,26 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     // them: an older one is never probed for a route it has not got.
     deps.settingsSync().setSupported(config.client_settings_supported === true);
     deps.fillChannelSelect("discord-channel");
+    // Filling the reading picker runs Documents' callback, which captures
+    // (`#3469`): the apply is judged whole, so it's asked again behind
+    // each fill, behind the box's three reads, and behind the composer
+    // restore, whose draft offer captures too. A recovery apply is
+    // exactly when a second swap is plausible, and the summary mode
+    // below mustn't read under a token this config never proved.
+    if (!stands()) return false;
     // `#355 provider-grouped-channels`. The Service picker before Settings' channel picker, which lists
     // that service's channels; the hidden list and the add form are that service's too.
     deps.channelSettings.fillServiceSelect();
     deps.fillChannelSelect("settings-channel");
+    if (!stands()) return false;
     deps.channelSettings.renderHiddenChannels();
     deps.channelSettings.renderAddChannelForm();
     // The picker has only just been given a value, and both halves of the box are scoped by it —
     // the render at load ran against an empty picker and listed nothing whatever was stored.
     deps.channelSettings.renderChannelBox();
+    if (!stands()) return false;
     deps.restoreChannelComposer();
+    if (!stands()) return false;
     // `#44 live-push`. The server says whether it is watching the channel at all, and how often
     // (`ProviderFacts.fromConfig`): without it a quiet channel and an unwatched one look the same.
     deps.providerFacts.fromConfig(config);
@@ -438,6 +448,10 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     // The clear-unread control is offered only to a token that may change it (`deps.serverFacts.tokenScope`), on
     // a channel whose provider can, which `applyChannelProvider` has just settled.
     deps.upstreamClearBox.render();
+    // The second upstream render can start its read and forget nested
+    // here (`#3469`); the boxes that follow are local, but the cache box
+    // redraws the history box, which reads.
+    if (!stands()) return false;
     // `#46 conversation-replay`. What the SERVER permits, which is not the same as what the reader
     // has asked for — and the screen has to be able to say which of the two is stopping it.
     deps.callResume.setAllowed(config.replay_enabled === true);
