@@ -5526,11 +5526,18 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     context.CSS = { highlights };
     context.Highlight = class { constructor(...ranges) { this.ranges = ranges; } };
     document.createRange = () => ({
-      setStart(node, offset) { this.start = [node, offset]; },
-      setEnd(node, offset) { this.end = [node, offset]; },
-      // A range's own text and box, as a browser gives them (`#3505` pauses on a lit
-      // sentence, and the pause holds its words where they stand): the sentences here sit in
-      // one text node, and the box is that node's element's.
+      // Enough of a real Range for a pause to hold one (`#3509`
+      // elevenlabs-marker-drift: its containers and collapsed ends,
+      // beside the ends tests read), with its own text and box as a
+      // browser gives them (`#3505` reader-exact-resume pauses on a lit
+      // sentence, and the pause holds its words where they stand): the
+      // sentences here sit in one text node, and the box is that node's
+      // element's.
+      setStart(node, offset) { this.start = [node, offset]; this.startContainer = node; this.startOffset = offset; },
+      setEnd(node, offset) { this.end = [node, offset]; this.endContainer = node; this.endOffset = offset; },
+      get collapsed() {
+        return this.startContainer === this.endContainer && this.startOffset === this.endOffset;
+      },
       toString() {
         if (!this.start || !this.end) return "";
         return this.start[0] === this.end[0]
@@ -7372,6 +7379,15 @@ const TUNING_BANDS = {
     "the balance metric, the longest piece of a paragraph at most this many times its shortest: under " +
     "two no cut of uneven sentences passes; more lets a paragraph end on a piece of a few words beside " +
     "one of fifty, which the owner read as a broken cut. src/render.rs READ_PIECE_SKEW must say the same"],
+  // `#3509 elevenlabs-marker-drift`.
+  SENTENCE_PAUSE_MIN_MS: [80, 300,
+    "the shortest quiet stretch that can be a sentence boundary: shorter lets a stop inside a " +
+    "word move the marker; longer refuses the pause a fast pace leaves between sentences, and " +
+    "the character share drifts as it did"],
+  SENTENCE_PAUSE_WINDOW_MS: [300, 1500,
+    "how far a pause may stand from a boundary's character share and still be that boundary: " +
+    "narrower leaves the drift a voice at 120% makes where it was; wider lets another " +
+    "sentence's comma claim a boundary the audio never paused at"],
   SENTENCE_STEP_MS: [50, 400,
     "how often the sentence being read aloud is looked for again (`#379 read-aloud-sentences`): " +
     "slower lights a sentence a word or more after the voice reaches it; faster redraws for nothing"],

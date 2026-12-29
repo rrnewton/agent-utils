@@ -3353,6 +3353,199 @@ test("a stall in the middle of a block holds the sentence light through the sile
   assert.equal(await look(4.5), "Seven eight?", "2.2 s of 2.72 s said is the third sentence");
 });
 
+test("`#3509 elevenlabs-marker-drift`: at 120% the sentence marker follows the audio's own pauses to the speaker, through a pause and resume", async () => {
+  // Owner UI P0 177. Four sentences of one length, said at 120% at nothing
+  // like one rate: 1.6 s, 0.6 s, 0.6 s and 1.6 s of speech, with 0.4 s of
+  // the voice's own pause between each pair, behind 0.2 s of head silence.
+  // Character share alone puts the boundaries at 1.4 s, 2.8 s and 4.2 s of
+  // the 5.6 s loud stretch, so the marker runs ahead into the first two
+  // pauses and then stands behind the fourth sentence. The samples also
+  // take 0.25 s to reach the speaker, as a Bluetooth route makes them, and
+  // the raw audio clock is that far ahead of anything heard.
+  const page = newPage(new Map([["vibe-talk.voice.read-speed", "120"]]));
+  page.readAloud = { backend: "elevenlabs", label: "ElevenLabs", playback: "audio", local_only: false,
+    pacing: { min: 50, max: 200, step: 1, own_max: 120 } };
+  page.enableStreamedAudio();
+  page.enableAbort();
+  const highlights = page.enableHighlights();
+  const sentences = ["Aaaa bbbb cccc.", "Dddd eeee ffff.", "Gggg hhhh iiii.", "Jjjj kkkk llll."];
+  page.speechBlocks[BLOCKED_ID] = [{ kind: "paragraph", spoken: true, chars: sentences.join(" ").length },
+    { kind: "item", spoken: true, chars: 1 }, { kind: "item", spoken: true, chars: 1 }];
+  await signIn(page);
+  const rows = await inReadingMode(page, [message({ id: BLOCKED_ID,
+    content: `${sentences.join(" ")}\n\n- a\n- b`,
+    content_html: `<p>${sentences.join(" ")}</p>\n<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n` })]);
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  assert.equal(page.prepareCalls.at(-1).speed, 1.2, "the premise: the read wasn't asked for at 120%");
+  page.audio.outputLatency = 0.25;
+  const quiet = (ms) => new Array(ms).fill(0);
+  const loud = (ms) => new Array(ms).fill(0x2000);
+  const stream = page.audioStreams[0];
+  stream.controller.bytes(joined(wavHeader(1000, 1),
+    pcm(...quiet(200), ...loud(1600), ...quiet(400), ...loud(600), ...quiet(400),
+      ...loud(600), ...quiet(400), ...loud(1600), ...quiet(200))));
+  await page.settle();
+  stream.controller.drop();
+  await page.settle();
+  const spoken = [...page.audio.sources].find((source) => source.buffer.getChannelData(0).some((s) => s !== 0));
+  assert.ok(spoken, "the premise: no speech was scheduled");
+  // Seconds of the loud stretch that have reached the speaker: the first
+  // sample's own scheduling, its head silence, and the route's latency.
+  const heard = async (said) => {
+    page.audio.currentTime = spoken.startedAt + 0.2 + 0.25 + said;
+    page.expireTimers(150);
+    await page.settle();
+    return litSentence(highlights);
+  };
+  assert.equal(await heard(0.1), sentences[0]);
+  assert.equal(await heard(1.7), sentences[0], "the marker ran ahead into the first pause");
+  assert.equal(await heard(1.95), sentences[0], "the second sentence lit before its samples reached the speaker");
+  assert.equal(await heard(2.1), sentences[1]);
+  // A hold that spends five minutes of wall time and every timer armed
+  // under it: the marker stands on the sentence heard, and resuming
+  // doesn't spend the hold as speech.
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.audio.state, "suspended", "the premise: Pause didn't stop the audio clock");
+  const heldAt = page.audio.currentTime;
+  page.setClock(page.clock() + 5 * 60_000);
+  page.expireTimers(150);
+  page.expireTimers(250);
+  await page.settle();
+  assert.equal(page.audio.currentTime, heldAt, "the held audio clock moved");
+  assert.equal(litSentence(highlights), sentences[1], "the marker moved on while the read was held");
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.audio.state, "running", "Resume didn't start the audio clock again");
+  assert.equal(litSentence(highlights), sentences[1], "Resume spent the hold as speech");
+  assert.equal(await heard(2.9), sentences[1], "the marker ran ahead into the second pause");
+  assert.equal(await heard(3.1), sentences[2]);
+  assert.equal(await heard(3.9), sentences[2], "the marker ran ahead into the third pause");
+  assert.equal(await heard(4.1), sentences[3], "the marker stood behind the sentence being heard");
+  assert.equal(await heard(5.5), sentences[3]);
+});
+
+test("`#3509 elevenlabs-marker-drift`: a pace changed mid-read re-enters at the scaled words heard, and the marker follows the new audio's pauses from there", async () => {
+  // The owner's actual question — "I have pacing set to 120%, but maybe
+  // the advancement of the cursor is not synchronized with pacing" —
+  // answered directly, on the retake `#3505 reader-exact-resume` made:
+  // a pace press isn't a replay, so the new audio is entered at the
+  // words already heard, scaled to the new pace, rather than at its
+  // top. Four sentences of one length. At 100% the marker stands 2.1 s
+  // into the loud stretch, in the second sentence, which is 2,300 ms
+  // of that audio with its head silence; the same words are
+  // round(2300 * 100 / 120) = 1,917 ms of 120% audio, or 1.717 s into
+  // its loud stretch once the 0.2 s head is out. The new audio divides
+  // its sentences completely differently: its pauses end at 0.9, 2.8
+  // and 3.6 s of 4.4 s, where the shares say about 1.12, 2.24 and
+  // 3.35 and the 100% audio said 2.0, 3.0 and 4.0. The first pause
+  // stands inside the skip, breath and all, so it isn't evidence the
+  // cursor may take — that boundary keeps its share, behind the entry
+  // point either way — while the two pauses still to be heard place
+  // the boundaries ahead. Neither two minutes of wall time nor a hold
+  // may spend any of it, and the route keeps its 0.25 s throughout.
+  const page = newPage(new Map([["vibe-talk.voice.read-speed", "100"]]));
+  page.readAloud = { backend: "elevenlabs", label: "ElevenLabs", playback: "audio", local_only: false,
+    pacing: { min: 50, max: 200, step: 1, own_max: 120 } };
+  page.enableStreamedAudio();
+  page.enableAbort();
+  const highlights = page.enableHighlights();
+  const sentences = ["Aaaa bbbb cccc.", "Dddd eeee ffff.", "Gggg hhhh iiii.", "Jjjj kkkk llll."];
+  page.speechBlocks[BLOCKED_ID] = [{ kind: "paragraph", spoken: true, chars: sentences.join(" ").length },
+    { kind: "item", spoken: true, chars: 1 }, { kind: "item", spoken: true, chars: 1 }];
+  await signIn(page);
+  const rows = await inReadingMode(page, [message({ id: BLOCKED_ID,
+    content: `${sentences.join(" ")}\n\n- a\n- b`,
+    content_html: `<p>${sentences.join(" ")}</p>\n<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n` })]);
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  assert.equal(page.prepareCalls.at(-1).speed, 1, "the premise: the read didn't start at 100%");
+  page.audio.outputLatency = 0.25;
+  const quiet = (ms) => new Array(ms).fill(0);
+  const loud = (ms) => new Array(ms).fill(0x2000);
+  const feed = async (stream, samples) => {
+    stream.controller.bytes(joined(wavHeader(1000, 1), pcm(...samples)));
+    await page.settle();
+    stream.controller.drop();
+    await page.settle();
+    return [...page.audio.sources].filter((s) => s.buffer.getChannelData(0).some((x) => x !== 0)).at(-1);
+  };
+  let spoken = await feed(page.audioStreams[0],
+    [...quiet(200), ...loud(1600), ...quiet(400), ...loud(600), ...quiet(400),
+      ...loud(600), ...quiet(400), ...loud(1600), ...quiet(200)]);
+  const heard = async (said) => {
+    page.audio.currentTime = spoken.startedAt + 0.2 + 0.25 + said;
+    page.expireTimers(150);
+    await page.settle();
+    return litSentence(highlights);
+  };
+  assert.equal(await heard(2.1), sentences[1], "the premise: the 100% marker wasn't on its audio");
+  const streams = page.audioStreams.length;
+  page.el("read-speed-box").value = "120";
+  await page.el("read-speed-box").dispatch("change", {});
+  await page.settle();
+  page.expireTimers(sourceConstant("READ_SPEED_SETTLE_MS"));
+  await page.settle();
+  assert.ok(page.prepareCalls.some((asked) => asked.speed === 1.2),
+    `nothing was prepared at 120%: ${JSON.stringify(page.prepareCalls)}`);
+  assert.equal(page.audioStreams.length, streams + 1, "the block wasn't read again at the new pace");
+  assert.equal(blockOf(page.audioStreams.at(-1).url), "0", "the retake left the block being read");
+  spoken = await feed(page.audioStreams.at(-1),
+    [...quiet(200), ...loud(600), ...quiet(140), ...loud(10), ...quiet(150), ...loud(1600),
+      ...quiet(300), ...loud(500), ...quiet(300), ...loud(800), ...quiet(200)]);
+  // The skip itself, before any marker claim: 4,800 samples arrived
+  // at 1,000 Hz and 4,800 - 1,917 were scheduled, so the retake
+  // dropped the scaled words heard — not nothing, as a replay from
+  // the top would, and not the unscaled 2,300 ms, which would have
+  // skipped words nobody heard at the faster pace.
+  assert.equal(spoken.buffer.length, 4800 - 1917,
+    "the retake didn't enter the new audio at the scaled words heard");
+  // Seconds of the new loud stretch that have reached the speaker.
+  // The trimmed buffer opens loud at 1.717 s of that stretch, so its
+  // own scheduling is the entry point and every look is measured
+  // from there; the head silence isn't in this audio any more.
+  const inNewAudio = async (said) => {
+    page.audio.currentTime = spoken.startedAt + (said - 1.717) + 0.25;
+    page.expireTimers(150);
+    await page.settle();
+    return litSentence(highlights);
+  };
+  // Wall time alone moves nothing: the audio clock is the only clock,
+  // and at the entry point the marker is where the words heard put
+  // it in the new audio — the second sentence still, where a replay
+  // from the top would light the first.
+  page.setClock(page.clock() + 2 * 60_000);
+  assert.equal(await inNewAudio(1.717), sentences[1],
+    "the retake replayed the block, or two minutes of wall time spent speech");
+  // A second of the scheduled audio is still the second sentence,
+  // because the voice's pause doesn't end until 2.8 s. The share
+  // (2.24 s) and the unscaled skip, which would stand at 3.1 s by
+  // now, both name the third.
+  assert.equal(await inNewAudio(2.717), sentences[1],
+    "the share, or an unscaled skip, moved the marker ahead of the 120% voice");
+  // A hold just before that boundary, held far past every timer:
+  // Resume lands on the same side of it, and only the audio crosses it.
+  assert.equal(await inNewAudio(2.75), sentences[1]);
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.audio.state, "suspended", "the premise: Pause didn't stop the audio clock");
+  const heldAt = page.audio.currentTime;
+  page.setClock(page.clock() + 2 * 60_000);
+  page.expireTimers(150);
+  page.expireTimers(250);
+  await page.settle();
+  assert.equal(page.audio.currentTime, heldAt, "the held audio clock moved");
+  assert.equal(litSentence(highlights), sentences[1], "the marker crossed the boundary while held");
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.audio.state, "running");
+  assert.equal(await inNewAudio(2.75), sentences[1], "Resume spent the hold as speech");
+  assert.equal(await inNewAudio(2.9), sentences[2], "the audio crossed the boundary and the marker didn't");
+  assert.equal(await inNewAudio(3.5), sentences[2], "the marker ran ahead into the last pause");
+  assert.equal(await inNewAudio(3.7), sentences[3]);
+});
+
 // --- `#486 read-aloud-pieces`: a block read in pieces --------------------------------------------
 
 /** The cases src/render.rs `read_pieces` is held to: the page cuts each the same way. */
@@ -6317,6 +6510,50 @@ test("`#847 read-aloud-table-rows`: a table whose drawn rows are not as many as 
   await page.el("read-next").click();
   await page.settle();
   assert.equal(page.el("read-steer-count").text(), "2 of 3");
+});
+
+test("`#3509 elevenlabs-marker-drift`: a table row's cells take the audio cursor too, colons and all", async () => {
+  // The #847 walk above feeds one continuous stretch, so it only ever
+  // proved the share. Here the voice pauses where a voice does: 300 ms
+  // between cells, a comma-length pause inside the second cell, and the
+  // "Owner:" colon's own pause inside the third — measured real speech
+  // puts those last two at the same length as the first. Shares alone
+  // put the boundaries at 1.11 and 2.56 s of 4.0 s; the voice put them
+  // at 1.4 and 2.9, and the cells have to light on the voice.
+  const page = newPage();
+  page.enableStreamedAudio();
+  page.enableAbort();
+  const highlights = page.enableHighlights();
+  const row = (at, chars) => ({ kind: "table", spoken: true, chars, element: 0, piece: at, pieces: 2 });
+  page.speechBlocks[BLOCKED_ID] = [row(0, 38), row(1, 21)];
+  await signIn(page);
+  const rows = await inReadingMode(page, [message({ id: BLOCKED_ID,
+    content: "| Lane | Status | Owner |\n|---|---|---|\n| one | open | alice |\n| two |  | bob |",
+    content_html: TABLE_HTML })]);
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  const quiet = (ms) => new Array(ms).fill(0);
+  const loud = (ms) => new Array(ms).fill(0x2000);
+  const first = page.audioStreams[0];
+  first.controller.bytes(joined(wavHeader(1000, 1),
+    pcm(...loud(1100), ...quiet(300), ...loud(400), ...quiet(200), ...loud(600),
+      ...quiet(300), ...loud(400), ...quiet(250), ...loud(450))));
+  await page.settle();
+  first.controller.drop();
+  await page.settle();
+  const started = [...page.audio.sources]
+    .filter((s) => s.buffer.getChannelData(0).some((x) => x !== 0)).at(-1).startedAt;
+  const at = async (said) => {
+    page.audio.currentTime = started + said;
+    page.expireTimers(150);
+    await page.settle();
+    return litSentence(highlights);
+  };
+  assert.equal(await at(1.2), "one", "the share lit the second cell during the first cell's pause");
+  assert.equal(await at(1.5), "open");
+  assert.equal(await at(2.7), "open", "a colon or comma pause stole the third cell");
+  assert.equal(await at(3.0), "alice");
+  assert.equal(await at(3.9), "alice");
 });
 
 // --- `#1039 documents-read-parity`: the read-aloud owner reads a document ----------------------------

@@ -6,10 +6,11 @@ the text block and what it's actually reading has gotten worse and it can be qui
 fact, sometimes it seems to even fail to move monotonically forward within a larger paragraph".
 
 There is no TTS boundary event on this wire: the page knows the audio clock, what has arrived,
-and how many characters the server says, and lights a sentence by its share. So this walk
-measures the one ground truth there is — every Web Audio source the page schedules, with the
-loud stretch inside it (the speech) — against the lit sentence (`CSS.highlights`) sampled
-through the read, in three scenes whose true sentence times are known by construction:
+how many characters the server says, and the pauses inside the audio it scheduled, and lights
+a sentence from where the reader is in that audio. So this walk measures the one ground truth
+there is — every Web Audio source the page schedules, with the loud stretch inside it (the
+speech) — against the lit sentence (`CSS.highlights`) sampled through the read, in four scenes
+whose true sentence times are known by construction:
 
 - silence: a block delivered whole behind 0.8 s of head silence (#191 measured 0.55-0.8 s in
   every real read) and 0.2 s of tail, on a cold start's 0.3 s pre-roll (#1800). Eight equal
@@ -20,6 +21,10 @@ through the read, in three scenes whose true sentence times are known by constru
 - burst: a voice slower than the page's estimate, arriving at speaking pace and then in one
   burst past the estimate. `through = said / max(arrived, estimate)` falls at the burst, so
   the light moves BACKWARD inside the paragraph — the owner's "not sure if I saw that".
+- pauses: the #3509 elevenlabs-marker-drift read at 120%, four sentences of one length said at
+  nothing like one rate, with the voice's own pause between each pair. Character share alone
+  lights the second sentence most of a second before it is said and then stands behind the
+  fourth; the audio's own pauses are where the boundaries are.
 
 Each scene prints its transitions (when each sentence first lit, against when it was said),
 the worst drift, and any backward step; the assertions hold transitions to the speech and
@@ -68,6 +73,22 @@ class Scene:
     tail: float
     watch: float
     burst: bool = False
+    # `#3509`: the speech as the voice actually divided it, and the pause
+    # it left between each pair. Empty is one continuous stretch.
+    parts: tuple[float, ...] = ()
+    pause_s: float = 0.0
+    pace: int | None = None
+
+    def starts(self) -> list[float]:
+        """When each sentence's speech begins, in seconds of the loud stretch."""
+        if not self.parts:
+            count = 10 if self.burst else 8
+            return [i * self.speech / count for i in range(count)]
+        starts, at = [], 0.0
+        for part in self.parts:
+            starts.append(at)
+            at += part + self.pause_s
+        return starts
 
 
 SCENES = [
@@ -76,12 +97,25 @@ SCENES = [
           len(" ".join(SENTENCES)), 0.0, 8.0, 0.0, 7.7),
     # 159 spoken characters estimate 10.8 s at the page's 0.068; the voice takes 20 s.
     Scene("burst", " ".join(BURST), len(" ".join(BURST)), 0.0, 20.0, 0.0, 6.4, burst=True),
+    # 5.6 s of loud stretch: shares at 1.4, 2.8 and 4.2 s, the voice's
+    # own boundaries at 2.0, 3.0 and 4.0.
+    Scene("pauses", " ".join(SENTENCES[:4]), len(" ".join(SENTENCES[:4])), 0.2, 5.6, 0.2, 5.2,
+          parts=(1.6, 0.6, 0.6, 1.6), pause_s=0.4, pace=120),
 ]
 
 
 @dataclass
 class SyncApi(follow.FakeApi):
     scene: Scene = field(default_factory=lambda: SCENES[0])
+    speeds: list[object] = field(default_factory=list)
+
+    def client_config(self) -> follow.Json:
+        config = super().client_config()
+        # The voice the owner read with: its own pace stops at 120%.
+        config["read_aloud"] = {"pacing": {"min": 50, "max": 200, "step": 1, "own_max": 120},
+                                "backend": "elevenlabs", "label": "ElevenLabs",
+                                "playback": "audio", "local_only": False}
+        return config
 
     def prepared(self, ids: list[str]) -> follow.Json:
         return {"prepared": [
@@ -110,8 +144,10 @@ def sync_handler(api: SyncApi, web_root: Path) -> type:
                 return
             block = int(parse_qs(parts.query).get("block", ["0"])[0])
             scene = api.scene
+            spoken = (pcm(scene.pause_s, False).join(pcm(part, True) for part in scene.parts)
+                      if scene.parts else pcm(scene.speech, True))
             audio = (pcm(3.0, True) if block else
-                     pcm(scene.head, False) + pcm(scene.speech, True) + pcm(scene.tail, False))
+                     pcm(scene.head, False) + spoken + pcm(scene.tail, False))
             self.send_response(200)
             self.send_header("Content-Type", "audio/wav")
             self.send_header("Cache-Control", "no-store")
@@ -149,6 +185,7 @@ def sync_handler(api: SyncApi, web_root: Path) -> type:
             if path.endswith("/speech/prepare"):
                 import json as _json
                 body = _json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"null")
+                api.speeds.append(body.get("speed"))
                 self.json(200, api.prepared([str(i) for i in body.get("ids", [])]))
                 return
             super().do_POST()
@@ -205,7 +242,11 @@ def walk(page: "Page", url: str, api: SyncApi, scene: Scene, screenshots: Path |
     api.scene = scene
     follow.MESSAGES = {ID: f"{scene.text}\n\n{CLOSING}"}
     follow.IDS = [ID]
+    api.speeds.clear()
     page.add_init_script(TRACKER_JS)
+    if scene.pace is not None:
+        page.add_init_script(
+            f"localStorage.setItem('vibe-talk.voice.read-speed', '{scene.pace}')")
     print(f"step {scene.name}: goto", flush=True)
     page.goto(url, wait_until="load")
     browser_waits.sign_in(page, follow.TOKEN, browser_waits.SetupWatch(page))
@@ -241,8 +282,8 @@ def walk(page: "Page", url: str, api: SyncApi, scene: Scene, screenshots: Path |
         if not order or order[-1] != index:
             order.append(index)
         transitions.setdefault(index, at)
-    per = scene.speech / (10 if scene.burst else 8)
-    drift = {i: round(at - i * per, 3) for i, at in sorted(transitions.items()) if i}
+    starts = scene.starts()
+    drift = {i: round(at - starts[i], 3) for i, at in sorted(transitions.items()) if i}
     backward = [(a, b) for a, b in zip(order, order[1:]) if b < a]
     print(f"sync {scene.name}: transitions(speech s)={ {i: transitions[i] for i in sorted(transitions)} } "
           f"drift={drift} order={order} backward={backward} citation_samples={citations}", flush=True)
@@ -255,10 +296,12 @@ def walk(page: "Page", url: str, api: SyncApi, scene: Scene, screenshots: Path |
         return
     check(citations == 0,
           f"{scene.name}: the light spent {citations} samples on a timestamp citation nobody says")
-    for index in range(1, 8):
+    if scene.pace is not None:
+        check(1.2 in api.speeds, f"{scene.name}: the read wasn't asked for at 120%: {api.speeds}")
+    for index in range(1, len(starts)):
         check(index in transitions, f"{scene.name}: sentence {index + 1} never lit: {transitions}")
-        early = index * per - transitions[index]
-        late = transitions[index] - index * per
+        early = starts[index] - transitions[index]
+        late = transitions[index] - starts[index]
         check(early <= 0.35,
               f"{scene.name}: sentence {index + 1} lit {early:.2f}s before it was said "
               f"(transitions {transitions})")
@@ -272,6 +315,10 @@ def main() -> int:
     parser.add_argument("--screenshots", type=Path, default=None)
     parser.add_argument("--web-root", type=Path, default=page_sources.served_root())
     parser.add_argument("--scene", default=None, help="one scene by name (measurement)")
+    # `#3509`: the same scenes at a desk and in either theme, for stills
+    # of the lit sentence. The gate keeps the phone it always walked.
+    parser.add_argument("--size", choices=("phone", "desk"), default="phone")
+    parser.add_argument("--scheme", choices=("light", "dark", "no-preference"), default=None)
     args = parser.parse_args()
     from playwright.sync_api import sync_playwright
     api = SyncApi()
@@ -289,7 +336,10 @@ def main() -> int:
                     context = pw.chromium.launch_persistent_context(
                         profile, args=CHROMIUM_AUDIO_ARGS, headless=True,
                         executable_path=os.environ.get("VIBE_TALK_CHROMIUM"),
-                        viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+                        viewport=({"width": 390, "height": 844} if args.size == "phone"
+                                  else {"width": 1440, "height": 900}),
+                        is_mobile=args.size == "phone", has_touch=args.size == "phone",
+                        **({"color_scheme": args.scheme} if args.scheme else {}))
                     browser_waits.hot_host_timeouts(context)
                     page = context.pages[0]
                     errors: list[str] = []

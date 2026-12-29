@@ -19,7 +19,7 @@ export {
 export { SPEECH_HOLD_CAP_MS_DEFAULT, SPEECH_HOLD_DBFS_DEFAULT, bufferDbfs, speechHoldFrom } from "./hold.ts";
 export type { SpeechHold } from "./hold.ts";
 
-export { documentBlockGroups, documentGroupsAlign, documentListedBlockForModel, documentModelBlockForListed, documentModelPieceForListed, readClock, readGroupIndex, readGroupTarget, readSectionStarts, readTimelineWeights, silentBefore, speechPosition } from "./read-steering.ts";
+export { documentBlockGroups, documentGroupsAlign, documentListedBlockForModel, documentModelBlockForListed, documentModelPieceForListed, readClock, readGroupIndex, readGroupTarget, readSectionStarts, readTimelineWeights, sentenceAtAudioPosition, silentBefore, speechPosition } from "./read-steering.ts";
 export type { DocumentBlockGroup } from "./read-steering.ts";
 
 export { DEFAULT_READ_PREROLL_MS, chunkStartSilenceMs, silenceFrameCount } from "./preroll.ts";
@@ -27,5 +27,4 @@ export { outputRateFrom } from "./format.ts";
 export { recoveryMayRetry } from "./restored-turns.ts";
 export { READER_PLACE_KEY, READER_PLACE_MAX_AGE_MS, createBlockAskLedger, dueSegment, heardMsAtPace, heardPosition, isGestureReason, readerContentDigest, readerPlaceEdited, readerPlaceFresh, readerPlaceOf, readerVoiceStands } from "./resume.ts";
 export type { ReadReason, ReaderPlaceRecord } from "./resume.ts";
-export { createReaderIntent, resyncThrough } from "./intent.ts";
-export type { ReadIntent, ReaderIntent } from "./intent.ts";
+export { createReaderIntent } from "./intent.ts";

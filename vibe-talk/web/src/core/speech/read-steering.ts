@@ -20,6 +20,13 @@ export interface ReadTimeline {
   offset?: number;
   /** Seconds of its SPEECH in that skip, from the dropped samples' own onset. */
   speechOffset?: number;
+  /**
+   * `#3509 elevenlabs-marker-drift`. The quiet stretches inside the audio
+   * actually scheduled, each `[from, to]` on the audio clock: the pauses
+   * the voice itself left, head and tail silence included. Absent on a
+   * player that cannot hear its samples.
+   */
+  pauses?: readonly (readonly [number, number])[];
 }
 
 
@@ -71,16 +78,185 @@ export function speechPosition(
     const length = Math.max(skipped, expected);
     return { said: skipped, length, through: length > 0 ? Math.min(1, skipped / length) : 0 };
   }
-  const origin = timeline.speechStartsAt ?? timeline.startsAt;
-  // Seconds of scheduled audio from the origin to `at`, underruns out.
-  const from = (at: number) =>
-    Math.max(0, Math.min(at, timeline.endsAt) - origin
-      - (silentBefore(timeline, Math.min(at, timeline.endsAt)) - silentBefore(timeline, origin)));
-  const offset = timeline.speechOffset || 0;
-  const arrived = offset + from(timeline.speechEndsAt ?? timeline.endsAt);
+  const clock = speechClock(timeline)!;
+  const arrived = clock(timeline.speechEndsAt ?? timeline.endsAt);
   const length = timeline.finished ? arrived : Math.max(arrived, expected);
-  const said = Math.min(offset + from(now), arrived);
+  const said = Math.min(clock(now), arrived);
   return { said, length, through: length > 0 ? Math.min(1, Math.max(0, said / length)) : 0 };
+}
+
+/**
+ * An audio-clock instant as seconds of a part's speech, a resume's skip
+ * included and underruns out; null where no speech has been heard yet.
+ * The one conversion `speechPosition` and the sentence cursor below share,
+ * so a pause and the moment judging it cannot stand in two spaces.
+ */
+function speechClock(timeline: ReadTimeline): ((at: number) => number) | null {
+  if (timeline.startsAt === null || timeline.speechStartsAt === null) return null;
+  const origin = timeline.speechStartsAt ?? timeline.startsAt;
+  const offset = timeline.speechOffset || 0;
+  return (at) => offset + Math.max(0, Math.min(at, timeline.endsAt) - origin
+    - (silentBefore(timeline, Math.min(at, timeline.endsAt)) - silentBefore(timeline, origin)));
+}
+
+/**
+ * `#3509 elevenlabs-marker-drift`. The shortest quiet stretch that can be
+ * a sentence boundary. Measured with this page's own detector on local
+ * Piper speech (ten reader-shaped blocks at 100% and 120%) and on a
+ * recorded human reading: this separates word stops from clause pauses,
+ * and it does not separate sentences from commas. Piper's word stops ran
+ * to 140 ms, its sentence pauses 299-379 ms at both paces, and its comma
+ * and colon pauses 150-509 ms; the human's paragraph pauses ran
+ * 610-1520 ms with 550 ms of quiet inside one sentence. So a candidate
+ * is only evidence to match against the shares, never a boundary by its
+ * length alone. ElevenLabs speaks 120% itself, so no server stretch
+ * compresses its pauses there; past its own pace the stretch does, and
+ * a pause it shrinks under this leaves the boundary on its share.
+ */
+const SENTENCE_PAUSE_MIN_MS = 150;
+/**
+ * `#3509`. How far a pause's middle may stand from a boundary's
+ * character share and still be that boundary. The measured shares
+ * missed the next sentence's onset by -936 to +365 ms — short
+ * sentences, drawn numbers the voice spells out, and table labels all
+ * cost speech their characters don't say — and every true pause's
+ * middle stood inside this, while a wider window only let wrong commas
+ * in when a sentence pause was missing. Past it, the share stands.
+ */
+const SENTENCE_PAUSE_WINDOW_MS = 850;
+
+/**
+ * `#3509 elevenlabs-marker-drift`. Which of `lengths`' sentences the
+ * audio had reached at `now`, where `lengths` is how many characters
+ * each says and `expected` is `speechPosition`'s length while the audio
+ * arrives.
+ *
+ * Character share alone was the old rule, and it assumes a voice says
+ * every sentence at one rate and spends its pauses in proportion to the
+ * text. At 120% neither holds well enough: the marker ran ahead into
+ * pauses the voice was still in, then stood behind a sentence already
+ * being heard. There is no boundary event on this wire, but the audio
+ * the page scheduled holds the pauses themselves, so each boundary
+ * takes the pause the voice left near its share — the boundary is where
+ * that pause ENDS, because the next sentence isn't being said until the
+ * speech resumes, so the marker moves when the words start rather than
+ * when the last ones stop — and keeps the share where no such pause
+ * stands. A table row reads the same way, its cells the sentences here,
+ * labels and colons included.
+ *
+ * Boundaries and pauses are matched together rather than one at a time,
+ * in order and each pause once, for the least total distance from the
+ * shares to the pauses' MIDDLES. A share estimates where the text
+ * boundary falls in the whole stretch, pauses included, so it stands
+ * inside the pause rather than at either edge: matching the pause's end
+ * let a table label's colon steal a measured boundary and put a
+ * numbers block's true pause outside the window, and matching its start
+ * made the mirror mistake. A greedy pass could spend the next
+ * sentence's pause on a boundary a comma happened to stand nearer, and
+ * every later boundary would then be judged against what was left.
+ * Leaving a boundary on its share costs the whole window, so a pause
+ * inside the window always beats no evidence, and one past it is never
+ * taken.
+ *
+ * Everything the position already settled stays settled: only the loud
+ * stretch counts, nothing past what has arrived has been said, a
+ * resume's skip is part of what was heard (its dropped pauses simply
+ * aren't evidence), and a corrected length moves the cursor in either
+ * direction rather than holding a stale estimate (`#3238`). The caller
+ * reads `now` at the speaker, output latency out.
+ */
+export function sentenceAtAudioPosition(
+  timeline: ReadTimeline,
+  now: number,
+  expected: number,
+  lengths: readonly number[],
+): number {
+  const total = lengths.reduce((sum, length) => sum + Math.max(0, length), 0);
+  if (lengths.length < 2 || total <= 0) return Math.max(0, lengths.length - 1);
+  const { said, length } = speechPosition(timeline, now, expected);
+  if (!(length > 0) || !Number.isFinite(said)) return 0;
+  // Each boundary's character share, in seconds of speech.
+  const shares: number[] = [];
+  let reached = 0;
+  for (const one of lengths.slice(0, -1)) {
+    reached += Math.max(0, one);
+    shares.push(length * reached / total);
+  }
+  const clock = speechClock(timeline);
+  const arrived = clock === null ? 0 : clock(timeline.speechEndsAt ?? timeline.endsAt);
+  // The pauses inside the speech that has arrived, in its own seconds.
+  // Head and tail silence clamp to nothing there, and so does a pause
+  // the synthesis hasn't resumed from yet, which no boundary may take
+  // until the next sentence's speech is actually in hand.
+  const pauses = (clock === null ? [] : (timeline.pauses ?? [])
+    .map(([from, to]) => [clock(from), Math.min(clock(to), arrived)] as const))
+    .filter(([from, to]) => to - from >= SENTENCE_PAUSE_MIN_MS / 1000)
+    .sort((one, other) => one[1] - other[1]);
+  const reach = SENTENCE_PAUSE_WINDOW_MS / 1000;
+  // Least cost for the first `i` boundaries over the first `j` pauses,
+  // with the choice that reached it: a share, a pause taken, a pause left.
+  const cost: number[][] = [pauses.map(() => 0).concat(0)];
+  const choice: string[][] = [pauses.map(() => "left").concat("")];
+  for (let i = 1; i <= shares.length; i += 1) {
+    cost.push([i * reach]);
+    choice.push(["share"]);
+    for (let j = 1; j <= pauses.length; j += 1) {
+      const pause = pauses[j - 1]!;
+      const away = Math.abs((pause[0] + pause[1]) / 2 - shares[i - 1]!);
+      const routes: [number, string][] = [
+        [cost[i - 1]![j]! + reach, "share"],
+        [cost[i]![j - 1]!, "left"],
+        ...(away <= reach ? [[cost[i - 1]![j - 1]! + away, "pause"] as [number, string]] : []),
+      ];
+      const best = routes.reduce((one, other) => other[0] < one[0] ? other : one);
+      cost[i]!.push(best[0]);
+      choice[i]!.push(best[1]);
+    }
+  }
+  const evidenced: (number | null)[] = shares.map(() => null);
+  for (let i = shares.length, j = pauses.length; i > 0; ) {
+    const took = choice[i]![j]!;
+    if (took === "pause") {
+      evidenced[i - 1] = pauses[j - 1]![1];
+      i -= 1;
+      j -= 1;
+    } else if (took === "left" && j > 0) {
+      j -= 1;
+    } else {
+      i -= 1;
+    }
+  }
+  // A boundary on evidence can pass the share left beside it, and a
+  // plain forward clamp then gave that sentence no time at all, so the
+  // light skipped it however long the voice spent on it. A run of shares
+  // that no longer fits between the evidenced boundaries around it —
+  // the block's own edges where there are none — is spread between them
+  // in its shares' own proportions instead. A run that still fits keeps
+  // its shares exactly, because one wrong anchor shouldn't move every
+  // boundary beside it.
+  const boundaries = [...shares];
+  for (let from = 0; from < shares.length; ) {
+    if (evidenced[from] !== null) {
+      boundaries[from] = evidenced[from]!;
+      from += 1;
+      continue;
+    }
+    let to = from;
+    while (to < shares.length && evidenced[to] === null) to += 1;
+    const lowShare = from === 0 ? 0 : shares[from - 1]!;
+    const low = from === 0 ? 0 : evidenced[from - 1]!;
+    const highShare = to === shares.length ? length : shares[to]!;
+    const high = to === shares.length ? length : evidenced[to]!;
+    if (shares[from]! <= low || shares[to - 1]! >= high) {
+      for (let i = from; i < to; i += 1) {
+        boundaries[i] = highShare === lowShare ? low
+          : low + (shares[i]! - lowShare) * (high - low) / (highShare - lowShare);
+      }
+    }
+    from = to;
+  }
+  const at = boundaries.findIndex((boundary) => boundary > said);
+  return at === -1 ? lengths.length - 1 : at;
 }
 
 

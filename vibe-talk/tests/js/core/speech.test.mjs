@@ -282,7 +282,7 @@ test("`reader-highlight-sync`: only the loud stretch is text, and a resume count
 });
 
 test("`#3238`: one intent, held before audio, and stale callbacks do nothing", () => {
-  const { createReaderIntent, resyncThrough, speechPosition } = SPEECH_PIECES;
+  const { createReaderIntent, sentenceAtAudioPosition, speechPosition } = SPEECH_PIECES;
   const intent = createReaderIntent();
   assert.equal(intent.pause(), false, "idle has nothing to hold");
   assert.equal(intent.resume(), false);
@@ -307,12 +307,134 @@ test("`#3238`: one intent, held before audio, and stale callbacks do nothing", (
   // The light resyncs both ways: a short estimate ran it ahead, then the
   // arrived audio says less, and it comes back instead of standing still.
   const short = { startsAt: 0, endsAt: 4, finished: false, gaps: [], speechStartsAt: 0, speechEndsAt: 4 };
-  const ahead = resyncThrough(speechPosition(short, 3, 4).through);
+  const ahead = speechPosition(short, 3, 4).through;
   const whole = { ...short, endsAt: 12, speechEndsAt: 12, finished: true };
-  const corrected = resyncThrough(speechPosition(whole, 3, 4).through);
+  const corrected = speechPosition(whole, 3, 4).through;
   assert.ok(corrected < ahead, `the light kept a short estimate: ${ahead} then ${corrected}`);
-  assert.equal(resyncThrough(2), 1);
-  assert.equal(resyncThrough(-1), 0);
+  // `#3509`: the cursor the page looks with comes back the same way, and
+  // a moment it can't judge lights the first sentence, never the last.
+  assert.equal(sentenceAtAudioPosition(short, 3, 4, [10, 10, 10]), 2);
+  assert.equal(sentenceAtAudioPosition(whole, 3, 4, [10, 10, 10]), 0);
+  assert.equal(sentenceAtAudioPosition(whole, Number.NaN, 4, [10, 10, 10]), 0);
+});
+
+test("`#3509 elevenlabs-marker-drift`: a boundary takes the voice's own pause, and the share where none stands", () => {
+  const { sentenceAtAudioPosition } = SPEECH_PIECES;
+  // Four sentences of one length in 5.6 s of speech from 10.2 s, said
+  // 1.6/0.6/0.6/1.6 s with 0.4 s pauses: shares alone put the boundaries
+  // at 1.4, 2.8 and 4.2 s, the voice put them at 2.0, 3.0 and 4.0.
+  const read = { startsAt: 10, endsAt: 16, finished: true, gaps: [],
+    speechStartsAt: 10.2, speechEndsAt: 15.8,
+    pauses: [[10, 10.2], [11.8, 12.2], [12.8, 13.2], [13.8, 14.2], [15.8, 16]] };
+  const at = (said, timeline = read, expected = 99, lengths = [15, 15, 15, 15]) =>
+    sentenceAtAudioPosition(timeline, 10.2 + said, expected, lengths);
+  assert.deepEqual([at(0), at(1.7), at(1.99), at(2), at(2.9), at(3), at(3.9), at(4), at(5.6)],
+    [0, 0, 0, 1, 1, 2, 2, 3, 3]);
+  // No pauses in hand — a player that can't hear its samples, or audio
+  // with none — is exactly the character share it was.
+  const bare = { ...read, pauses: undefined };
+  assert.deepEqual([at(1.39, bare), at(1.41, bare), at(2.81, bare), at(4.19, bare), at(4.21, bare)],
+    [0, 1, 2, 2, 3]);
+  // A comma's short pause and a stop inside a word don't claim a
+  // boundary, and matching together doesn't spend the next sentence's
+  // pause on the one before it: here the only real pauses stand late in
+  // each share, with comma pauses a greedy pass could take first.
+  const commas = { ...read, pauses: [[10.7, 10.9], [11.8, 12.2], [12.35, 12.45],
+    [12.8, 13.2], [13.8, 14.2]] };
+  assert.deepEqual([at(1.7, commas), at(2.1, commas), at(2.9, commas), at(4.1, commas)],
+    [0, 1, 1, 3]);
+  // A pause past the window is some other sentence's business: one
+  // boundary, its share at 2.8 s, and the only pause ends 1.2 s late.
+  const late = { ...read, pauses: [[13.6, 14.2]] };
+  assert.deepEqual([at(2.79, late, 99, [15, 15]), at(2.81, late, 99, [15, 15])], [0, 1]);
+  // Still arriving, a pause the synthesis hasn't resumed from isn't
+  // evidence yet, and a short estimate is still corrected in both
+  // directions once the audio is whole (#3238).
+  const arriving = { startsAt: 0, endsAt: 2.2, finished: false, gaps: [],
+    speechStartsAt: 0, speechEndsAt: 1.8, pauses: [[1.8, 2.2]] };
+  assert.equal(sentenceAtAudioPosition(arriving, 1.5, 4, [10, 10]), 0);
+  assert.equal(sentenceAtAudioPosition({ ...arriving, endsAt: 4, speechEndsAt: 4 },
+    1.5, 4, [10, 10]), 0, "the boundary is where the pause ends, at 2.2 s");
+  assert.equal(sentenceAtAudioPosition({ ...arriving, endsAt: 4, speechEndsAt: 4 },
+    2.2, 4, [10, 10]), 1);
+  // A resume's skip is speech already heard, its dropped pauses simply
+  // not in hand; an underrun is neither speech nor a pause the voice left.
+  const resumed = { startsAt: 20, endsAt: 27, finished: true, gaps: [[21, 23]],
+    speechStartsAt: 20, speechEndsAt: 27, offset: 4.8, speechOffset: 4,
+    pauses: [[23.6, 24]] };
+  // Four seconds skipped, one said, two of underrun, then the rest:
+  // nine seconds in all, shares at 3 and 6, and the one pause in hand
+  // ending at 6 s of speech. The cursor starts on the second sentence,
+  // the gap says nothing, and the pause still ends the sentence.
+  assert.equal(sentenceAtAudioPosition(resumed, 20, 9, [10, 10, 10]), 1);
+  assert.equal(sentenceAtAudioPosition(resumed, 22.9, 9, [10, 10, 10]), 1,
+    "the clock ran on through the underrun");
+  assert.equal(sentenceAtAudioPosition(resumed, 23.9, 9, [10, 10, 10]), 1);
+  assert.equal(sentenceAtAudioPosition(resumed, 24, 9, [10, 10, 10]), 2);
+  // Degenerate text keeps the old answer rather than inventing one.
+  assert.equal(at(3, read, 99, [15]), 0);
+  assert.equal(at(3, read, 99, [0, 0]), 1);
+  assert.equal(sentenceAtAudioPosition({ startsAt: null, endsAt: 0, finished: false, gaps: [] },
+    0, 0, [10, 10]), 0);
+});
+
+test("`#3509 elevenlabs-marker-drift`: measured real-speech pauses put every boundary on the voice", () => {
+  const { sentenceAtAudioPosition } = SPEECH_PIECES;
+  // Not square waves. These are the quiet stretches this page's detector
+  // (10 ms windows, RMS -36.3 dBFS) actually found in local Piper speech
+  // with a public-domain voice, at 100% and 120%, with each sentence's
+  // true onset known from synthesizing it alone at deterministic
+  // durations. Commas and colons pause as long as sentences here — the
+  // comma block holds 299-329 ms of quiet inside its sentences against
+  // 319-329 ms between them — so length alone can't tell them apart, and
+  // the match against the shares has to. The numbers block is the other
+  // end: drawn "2,882" and "120%" cost speech their characters don't
+  // say, its shares miss by 936 and 853 ms, and only the pause's middle
+  // stands inside the window. The table row's "Owner:" colon left
+  // 319 ms at 4.29-4.609 s, nearer the third share's pause-end than the
+  // true boundary was, which is how the colon used to steal that cell.
+  const measured = [
+    // Comma-heavy prose at 120%.
+    { length: 16.854, lengths: [137, 91, 83], onsets: [7.328, 12.88],
+      pauses: [[1.087, 1.386], [2.853, 3.142], [4.799, 4.938], [7.024, 7.353],
+        [8.59, 8.909], [10.316, 10.586], [11.743, 11.843], [12.372, 12.471],
+        [12.581, 12.9], [13.868, 14.038], [14.846, 14.936], [15.185, 15.275]] },
+    // A table row as the server says it: "Lane: reader. Status: open,
+    // waiting on review. Owner: alice. Pace: one hundred twenty percent."
+    { length: 7.922, lengths: [13, 32, 13, 33], onsets: [1.175, 3.941, 5.476],
+      pauses: [[0.399, 0.498], [0.878, 1.187], [1.835, 2.065], [2.454, 2.594],
+        [3.611, 3.961], [4.29, 4.609], [5.168, 5.527], [6.026, 6.385]] },
+    // Drawn numbers at 100%, and six short sentences at 120%.
+    { length: 17.187, lengths: [70, 33, 70], onsets: [7.89, 11.085],
+      pauses: [[2.407, 2.507], [4.283, 4.602], [7.575, 7.915], [10.788, 11.117],
+        [13.871, 14.2], [15.168, 15.288], [17.034, 17.144]] },
+    { length: 7.886, lengths: [9, 15, 28, 29, 17, 20],
+      onsets: [0.963, 2.336, 3.894, 5.487, 6.709],
+      pauses: [[0.675, 0.985], [2.032, 2.351], [2.681, 2.78], [3.579, 3.908],
+        [5.185, 5.494], [6.263, 6.362], [6.402, 6.722], [7.739, 7.849]] },
+  ];
+  for (const block of measured) {
+    const timeline = { startsAt: 0, endsAt: block.length, finished: true, gaps: [],
+      speechStartsAt: 0, speechEndsAt: block.length, pauses: block.pauses };
+    const at = (said) => sentenceAtAudioPosition(timeline, said, 99, block.lengths);
+    block.onsets.forEach((onset, i) => {
+      assert.equal(at(onset - 0.06), i,
+        `the marker left sentence ${i + 1} before the voice did (${onset}s)`);
+      assert.equal(at(onset + 0.06), i + 1,
+        `the marker stood behind sentence ${i + 2} (${onset}s)`);
+    });
+    assert.equal(at(block.length), block.lengths.length - 1);
+  }
+  // An evidenced boundary past the share beside it doesn't give the next
+  // sentence zero time.
+  const squeezed = { startsAt: 0, endsAt: 6, finished: true, gaps: [],
+    speechStartsAt: 0, speechEndsAt: 6, pauses: [[2.2, 2.8]] };
+  // Shares at 2.4 and 2.64 s; the pause's middle is 2.5, and the match
+  // gives it to the first boundary, whose end at 2.8 passes the second
+  // share. The old clamp lit nothing between 2.8 and 2.8.
+  const at = (said) => sentenceAtAudioPosition(squeezed, said, 99, [40, 4, 56]);
+  assert.deepEqual([at(2.7), at(2.85), at(3.2), at(5.9)], [0, 1, 2, 2],
+    "a sentence between an evidenced boundary and the block's end got no time");
 });
 
 test("`#3505 reader-exact-resume`: the audio clock names the block being heard, and a damaged place restores nothing", () => {

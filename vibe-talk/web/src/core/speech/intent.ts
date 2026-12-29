@@ -71,15 +71,3 @@ export function createReaderIntent(): ReaderIntent {
     },
   };
 }
-
-/**
- * `#3238`: the light follows the measured position, in both directions.
- * While audio arrives the length is an estimate, so the same elapsed speech
- * is a different share from one chunk to the next. Holding the furthest
- * share reached kept a short estimate's mistake for the rest of the segment
- * (sentences ahead, then standing still while the voice caught up), so each
- * look resyncs, bounded inside the segment.
- */
-export function resyncThrough(measured: number): number {
-  return Number.isFinite(measured) ? Math.min(1, Math.max(0, measured)) : 0;
-}

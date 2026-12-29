@@ -1,5 +1,5 @@
 // Read-aloud transport and its controls, owned together (`#624 voice-page-modularity`).
-import { READER_PLACE_KEY, browserSpeechChunks, chunkStartSilenceMs, createBlockAskLedger, createReaderIntent, createPreparedSpeech, documentBlockGroups, documentGroupsAlign, documentListedBlockForModel, documentModelBlockForListed, documentModelPieceForListed, dueSegment, heardMsAtPace, heardPosition, isGestureReason, isRecoverableReadFailure, joinBytes, readClock, readGroupIndex, readGroupTarget, readPieces, readSectionStarts, readTimelineWeights, readerContentDigest, readerPlaceEdited, readerPlaceFresh, readerPlaceOf, readerVoiceStands, recoveryWait, resyncThrough, sentenceEnds, silenceFrameCount, speechElapsedMs, speechPosition, speechSegments, ticketEnded, ticketTooShortForBlocks, wavLayout } from "../../core/speech/index.ts";
+import { READER_PLACE_KEY, browserSpeechChunks, chunkStartSilenceMs, createBlockAskLedger, createReaderIntent, createPreparedSpeech, documentBlockGroups, documentGroupsAlign, documentListedBlockForModel, documentModelBlockForListed, documentModelPieceForListed, dueSegment, heardMsAtPace, heardPosition, isGestureReason, isRecoverableReadFailure, joinBytes, readClock, readGroupIndex, readGroupTarget, readPieces, readSectionStarts, readTimelineWeights, readerContentDigest, readerPlaceEdited, readerPlaceFresh, readerPlaceOf, readerVoiceStands, recoveryWait, sentenceAtAudioPosition, sentenceEnds, silenceFrameCount, speechElapsedMs, speechPosition, speechSegments, ticketEnded, ticketTooShortForBlocks, wavLayout } from "../../core/speech/index.ts";
 import { READ_NO_SPEECH_MS, cloudFailureText } from "../../present/call/index.ts";
 import { spokenSentenceLength } from "../../foundation/index.ts";
 import { DEVICE_SETTINGS, DEFAULT_READ_STEER_WIDTH_PX, clampReadSteerWidth, nearestPace, readPace } from "../../core/settings/index.ts";
@@ -76,7 +76,7 @@ export interface ReaderSnapshot {
   digest?: string | null;
   pace?: number | null;
 }
-interface Timeline { startsAt: number | null; endsAt: number; finished: boolean; gaps: readonly (readonly [number, number])[]; speechStartsAt?: number | null; speechEndsAt?: number | null; offset?: number; speechOffset?: number }
+interface Timeline { startsAt: number | null; endsAt: number; finished: boolean; gaps: readonly (readonly [number, number])[]; speechStartsAt?: number | null; speechEndsAt?: number | null; offset?: number; speechOffset?: number; pauses?: readonly (readonly [number, number])[] }
 interface ReadPlayer {
   pause(): void;
   play?(): Promise<void>;
@@ -2537,6 +2537,12 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // Where on the audio clock this part fell silent between its first sample and its last, each
     // `[from, to]`: its underruns. `#472 gate-flake-hardening`.
     const gaps: [number, number][] = [];
+    // `#3509 elevenlabs-marker-drift`: the quiet stretches inside the
+    // scheduled audio itself, on the audio clock — the pauses the voice
+    // left between its sentences, which the sentence cursor judges the
+    // character shares against. An underrun is a gap above, never one of
+    // these, because no sample of it was ever the voice's.
+    const pauses: [number, number][] = [];
     let lead = STREAM_START_LEAD_SECONDS;
 
     const silence = () => {
@@ -2657,6 +2663,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         speechAt = playAt + hushNode.buffer.duration;
       }
       node.start(speechAt);
+      recordPauses(buffer, speechAt);
       const startsInMs = Math.round((speechAt - now + (context.outputLatency || 0)) * 1000);
       const onset = loudFrom(buffer);
       if (onset >= 0) {
@@ -2764,6 +2771,45 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         }
       }
       return false;
+    };
+    /**
+     * `#3509`: the quiet stretches of `buffer`, scheduled at `at`, into
+     * `pauses`. Judged by `voicedIn`'s own 10 ms window and level — a
+     * window is quiet where no channel of it is speech — because speech
+     * crosses zero hundreds of times a second and a sample threshold
+     * would find a pause inside every word. What a resume skipped never
+     * reaches here, since only the trimmed buffer is scheduled, and a
+     * stretch a chunk boundary cut in two joins back into the one pause
+     * the voice left. One voiced window between quiet stretches joins
+     * them too: a recorded human's breath and reverb tail measured
+     * exactly that inside a paragraph pause, while no spoken syllable is
+     * a single 10 ms window long, and bridging more than one started
+     * joining real speech in the same measurement.
+     */
+    const recordPauses = (buffer: AudioBuffer, at: number) => {
+      const span = Math.max(1, Math.round(buffer.sampleRate / 100));
+      const channels = Array.from({ length: buffer.numberOfChannels },
+        (_one, channel) => buffer.getChannelData(channel));
+      let quietFrom: number | null = null;
+      const close = (end: number) => {
+        if (quietFrom === null) return;
+        const stretch: [number, number] = [at + quietFrom / buffer.sampleRate, at + end / buffer.sampleRate];
+        quietFrom = null;
+        const last = pauses[pauses.length - 1];
+        if (last && stretch[0] - last[1] <= span / buffer.sampleRate * 1.5) last[1] = stretch[1];
+        else pauses.push(stretch);
+      };
+      for (let start = 0; start < buffer.length; start += span) {
+        const end = Math.min(buffer.length, start + span);
+        const voiced = channels.some((samples) => {
+          let energy = 0;
+          for (let frame = start; frame < end; frame += 1) energy += samples[frame]! * samples[frame]!;
+          return Math.sqrt(energy / (end - start)) > SPEECH_RMS_LEVEL;
+        });
+        if (voiced) close(start);
+        else if (quietFrom === null) quietFrom = start;
+      }
+      close(buffer.length);
     };
     const decode = (bytes: Uint8Array, channels: number, rate: number) => {
       const frames = Math.floor(bytes.length / (2 * channels));
@@ -2883,7 +2929,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       timeline() {
         return { startsAt: firstAt, endsAt: lastEnd, finished: finished && waiting.length === 0, gaps: gaps.slice(),
           speechStartsAt: speechFirstAt, speechEndsAt: speechLastAt, offset: dropped,
-          speechOffset: onsetAudio === null ? 0 : Math.max(0, dropped - onsetAudio) };
+          speechOffset: onsetAudio === null ? 0 : Math.max(0, dropped - onsetAudio),
+          pauses: pauses.map(([from, to]) => [from, to] as [number, number]) };
       },
       addEventListener(type: string, fn: (...details: unknown[]) => void) {
         if (!listeners.has(type)) listeners.set(type, []);
@@ -3085,11 +3132,12 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   // Inside the block being read, the sentence being said is lit too. NOT by another request per
   // sentence: on a voice that speaks as it generates, every request boundary is a pause as long as
   // the voice's first audio (`#376`), and a pause at every full stop would be worse than none. The
-  // block's audio is one stream, so the sentence is found by its share of the block's characters
-  // against how far through the block's audio the reader is: exact at the block's edges, and drifting
-  // only as far as one block's sentences are not all said at the same speed. How long the block is
-  // comes from its audio once all of it has arrived; until then, from how many characters it says at
-  // the speaking rate the voice was last measured at.
+  // block's audio is one stream, so the sentence is found from where the reader is in that
+  // audio: each boundary takes the pause the voice left near its share of the block's characters,
+  // and the share itself only where the audio holds no such pause (`#3509
+  // elevenlabs-marker-drift`, because one block's sentences aren't all said at the same speed).
+  // How long the block is comes from its audio once all of it has arrived; until then, from
+  // how many characters it says at the speaking rate the voice was last measured at.
   //
   // Lit with the CSS Custom Highlight API, which marks a range of text without touching the body the
   // server rendered. A browser without it lights the block alone, as before.
@@ -3644,22 +3692,18 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         readAloudContext === null) return null;
     const listed = playing.blocks![segment.part] && playing.blocks![segment.part]![segment.block!]!;
     const chars = Number(listed && listed.chars) || sentences.reduce((sum, one) => sum + one.length, 0);
-    // `reader-highlight-sync`: speech alone, never backward inside one read's segment. A
-    // burst chunk past a short estimate used to drop the share and light an earlier sentence
-    // (measured: 3 -> 1); the share now holds where it reached until the voice catches it.
-    // A jump, step or fresh read is another ticket or segment, and starts where it lands.
-    const measured = speechPosition(timeline, speakerNow(), chars * speakingPerChar()).through;
-    const through = resyncThrough(measured);
-    const total = sentences.reduce((sum, one) => sum + one.length, 0);
-    let reached = 0;
-    let index = sentences.length - 1;
-    for (let at = 0; at < sentences.length; at += 1) {
-      reached += sentences[at]!.length;
-      if (reached > through * total) {
-        index = at;
-        break;
-      }
-    }
+    // `#3509 elevenlabs-marker-drift`: the audio-position cursor, inside
+    // the one look the light and the capture share (`#3505
+    // reader-exact-resume`), so the place written down is the sentence
+    // the reader could see lit. The clock comes from `speakerNow()` —
+    // output latency out exactly once, since subtracting it here as well
+    // would put the marker a Bluetooth route behind the voice. Inside
+    // the block, a boundary takes the pause the voice left near its
+    // character share and keeps the share where none stands
+    // (`sentenceAtAudioPosition`); the position under it is still speech
+    // alone, resynced to what has arrived in either direction (`#3238`).
+    const index = sentenceAtAudioPosition(timeline, speakerNow(),
+      chars * speakingPerChar(), sentences.map((one) => one.length));
     return { segment, lit, sentences, index };
   }
 
