@@ -128,7 +128,8 @@ impl HarnessAdapter for ClaudeCode {
     }
 
     fn trust_prompt(&self, screen: &str) -> bool {
-        screen.contains(TRUST_QUESTION) && screen.contains(TRUST_ACCEPT)
+        let rows = trust_rows(screen);
+        rows.contains(TRUST_QUESTION) && rows.contains(TRUST_ACCEPT)
     }
 
     fn followup_policy(&self) -> FollowupPolicy {
@@ -184,9 +185,16 @@ impl HarnessAdapter for ClaudeCode {
 /// before it types into an idle Claude Code.
 #[must_use]
 pub fn trust_prompt_with_refusal(screen: &str) -> bool {
-    screen.contains(TRUST_QUESTION)
-        && screen.contains(TRUST_REFUSE)
-        && screen.contains(TRUST_ACCEPT)
+    let rows = trust_rows(screen);
+    rows.contains(TRUST_QUESTION) && rows.contains(TRUST_REFUSE) && rows.contains(TRUST_ACCEPT)
+}
+
+/// The rows the folder-trust screen can stand in: it replaces the input box, so when `screen`
+/// draws the box ([`rows_below_input_box`]) only the rows under it can hold the dialog, and a
+/// trust file quoted above it, in a reply or a changed-files view, is no dialog (#3474
+/// false-approval-prompt). The whole screen otherwise, as the launch screen is.
+fn trust_rows(screen: &str) -> std::borrow::Cow<'_, str> {
+    rows_below_input_box(screen).map_or(std::borrow::Cow::Borrowed(screen), std::borrow::Cow::Owned)
 }
 
 /// Split `rows` at the last plain rule and the nearest row above it accepted by `is_top`.
@@ -239,6 +247,37 @@ fn view_unframed(rows: &[(Vec<char>, Vec<char>)]) -> Option<ComposerView> {
         composer_solid,
         footer: join_rows(&rows[bottom + 1..]),
     })
+}
+
+/// The rows below Claude Code's input box when `screen` draws one: two plain rules (the top one
+/// may carry a label) around a first row that opens with the prompt marker and is not a numbered
+/// option; `None` when it does not.
+///
+/// A permission dialog, picker or question takes the input box's place, so a screen that draws
+/// the box has no dialog standing where the box would, and the rows above and in the box are
+/// transcript and draft: the agent's own reply, a quoted file, or the changed-files rows a tool
+/// result draws (#3474 false-approval-prompt). What stands below the box is still live, so a
+/// reader that looks for a prompt reads those rows. Only the framed forms count. [`view_unframed`]
+/// reads the user turn echoed above a dialog's own top rule as a box, and a picker whose first
+/// row is a cursor on option 1 stands between two rules, so neither is proof that no dialog is up.
+pub(crate) fn rows_below_input_box(screen: &str) -> Option<String> {
+    let rows = crate::submission::render_screen(screen);
+    // Each reading is judged on its own: a plain-ruled reading that takes a quoted rule above a
+    // labelled box for the top, and fails the picker test, must not hide the labelled one.
+    let framed = |is_top: fn(&[char]) -> bool| view_framed(&rows, is_top).filter(is_prompt_row_box);
+    framed(is_rule)
+        .or_else(|| framed(is_labelled_rule))
+        .map(|view| view.footer)
+}
+
+/// Whether a framed `view` holds a prompt row (or a draft) rather than a picker: a first row that
+/// is a numbered option with another option row under it is a picker's menu, which takes the
+/// box's place. A lone numbered first row is a draft that starts like a list.
+fn is_prompt_row_box(view: &ComposerView) -> bool {
+    let option = |row: &str| crate::harness_tui::option_row(&format!("❯ {row}"), '❯').is_some();
+    let mut rows = view.composer.lines();
+    let first = rows.next().unwrap_or_default();
+    !(option(first) && rows.any(option))
 }
 
 /// Whether `argument` selects a conversation (`--session-id`, `--resume`, `--continue`,

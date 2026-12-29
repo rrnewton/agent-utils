@@ -782,6 +782,12 @@ pub(crate) fn muse_frame_needs_repair(screen: &str) -> bool {
 
 /// Split transcript/composer using Muse's ruled editor and status footer.
 fn muse_composer_regions(screen: &str, require_header: bool) -> Option<(String, String)> {
+    muse_screen_regions(screen, require_header).map(|(transcript, editor, _)| (transcript, editor))
+}
+
+/// [`muse_composer_regions`] with the rows below the editor's closing rule as a third part: the
+/// terminals panel, when one shows, and the status footer.
+fn muse_screen_regions(screen: &str, require_header: bool) -> Option<(String, String, String)> {
     let (screen, _) = muse_frame(screen);
     let lines = splitlines(&screen);
     let dividers = lines
@@ -800,7 +806,11 @@ fn muse_composer_regions(screen: &str, require_header: bool) -> Option<(String, 
     if !((versioned_header || !require_header) && muse_footer_modes(footer).len() == 1) {
         return None;
     }
-    Some((lines[..top].join("\n"), lines[top + 1..bottom].join("\n")))
+    Some((
+        lines[..top].join("\n"),
+        lines[top + 1..bottom].join("\n"),
+        footer.join("\n"),
+    ))
 }
 
 /// Markers of the progress row Muse 1.4 draws above its editor while a turn runs. The row
@@ -1348,6 +1358,16 @@ pub(crate) fn muse_verified_process_editor_rows(screen: &str) -> Option<String> 
             .collect::<Vec<_>>()
             .join("\n"),
     )
+}
+
+/// The rows below Muse's editor (its terminals panel, when one shows, and its status footer)
+/// after the same live-Muse verification as [`muse_verified_process_editor_rows`]; `None` when
+/// that proof fails. Everything above these rows is the transcript and the editor, which a form
+/// replaces (#3474 false-approval-prompt).
+pub(crate) fn muse_verified_process_rows_below_editor(screen: &str) -> Option<String> {
+    let (_, editor, below) = muse_screen_regions(screen, false)?;
+    muse_editor_segments(&editor)?;
+    Some(below)
 }
 
 /// The draft Muse's editor holds, after live-Muse process verification: its rows as drawn, or

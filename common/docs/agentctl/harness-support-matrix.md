@@ -82,6 +82,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Interrupt a running turn | supported | supported | supported | partial | partial (Antigravity none) |
 | Approvals relay to chat | none | none | none | none | partial (Claude and Muse; Codex, Antigravity and Pi none) |
 | Permission prompts refused, never approved (#2421) | supported | none (report only) | partial (command approvals; peer dialog reported) | none | partial (Claude; Codex and Antigravity need their bypass) |
+| Blocked-pane phrase scan ignores the transcript above the input box (#3474) | supported (framed input box) | none (scan unchanged: banner above the composer) | supported (verified editor) | partial (an unnamed pane takes either proof) | n/a |
 | Forms / questions (`prompts`, `answer`) | supported | supported | none (detect only) | none | n/a |
 | Trust dialogs | supported | supported | partial | none | n/a (Codex trust flags refused) |
 | Headless mode itself | supported | partial (`codex exec` + resume; no live completed turn) | supported | none | — |
@@ -1134,10 +1135,28 @@ and, for a hook confirmation, the owner alarm.
   `No, and tell Claude what to do differently` also shows). The folder
   trust dialog (`No, exit` would quit the harness) and question forms
   are not recognised.
+  The blocked-pane phrase scan (the typing gate, `send --urgent`, the
+  readiness signature and the watcher's approval-prompt episode) reads no
+  phrase in or above Claude Code's input box when one is drawn: two rules
+  (the top one may carry a label) around a first row that opens with the
+  prompt marker and is not a picker's numbered options (a lone numbered
+  first row is a draft that starts like a list). A dialog or picker takes
+  the box's place, so reply prose, a quoted file or the changed-files rows a
+  tool result draws above the box are never a prompt (#3474
+  false-approval-prompt); the rows below the box are still read. The same
+  proof scopes the folder-trust screen the launch and send guards look for
+  (`trust_prompt_with_refusal`), so a trust file quoted above an idle box
+  no longer holds the pane, and the auto-interrupt's dialog-hint guard
+  (`interactive_prompt`). The unframed composer reading is no proof, since it
+  takes a user turn echoed above a dialog's top rule for a box.
 - **Codex**: none (report only) — Codex lanes run with approvals off
   (`--dangerously-bypass-approvals-and-sandbox`) and no Codex approval
   screen is recorded here, so none is answered; the watcher reports one
   if it ever shows.
+  The phrase scan is unchanged by #3474: Codex draws no ruled input box and
+  puts a banner directly above its composer, so a drawn composer proves no
+  dialog is absent, and a Codex reply that says an approval phrase in the
+  bottom twelve rows is still read as a prompt. That is the open residual.
 - **Muse**: partial — the command approval form (`Would you like to
   run the following command?`; refusal `Abort the entire command (esc)`,
   submitted with Esc) is refused. Its menu is the last contiguous run of
@@ -1156,9 +1175,16 @@ and, for a hook confirmation, the owner alarm.
   the peer dialog without a race (its Esc meaning is unverified, and
   Enter on a dialog that replaced it in the instant before the key could
   allow a peer).
+  The phrase scan reads no phrase in or above Muse's verified editor, drawn idle or busy
+  (#3474 false-approval-prompt), the proof the peer dialog already uses: the
+  command form and the peer dialog stand where the editor would, so a last
+  reply that says an approval phrase is transcript, and the pane stays
+  reachable. Muse's known terminals panel under the editor (its `main · ` header and
+  tree rows, text the agent wrote) is set aside; the status line and any other
+  row below the editor are still read.
   The plugin-hooks trust dialog keeps its own policy (Trust dialogs
   row).
-- **Unknown TUI**: none — no recogniser, so nothing is answered.
+- **Unknown TUI**: none — no recogniser, so nothing is answered. Its phrase scans take either proof, a verified Muse editor or a framed Claude Code input box (#3474), since the pane does not say which it is: the generic menu detector behind its status, its typing and Enter guards and the watcher's approval episode reads a phrase only in the rows under a proved box, while its numbered-menu and yes/no readings are unchanged.
 - **Headless (Claude Code)**: supported — `approval_timeout_s` 0, the
   built-in default (profile, then registry; `run-headless
   --approval-timeout` wins), denies every prompt by policy after

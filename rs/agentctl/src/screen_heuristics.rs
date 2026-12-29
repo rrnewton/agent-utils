@@ -316,13 +316,24 @@ pub fn menu_open(screen: &str, ignore: Option<&str>) -> Option<String> {
             return Some(last.text.trim().to_owned());
         }
     }
-    rows[start..].iter().find_map(|row| {
-        let lower = row.text.to_lowercase();
-        (!ours_contains(&row.text)
+    // The pane's harness is not known here, so either input-box proof may apply: a drawn box is no
+    // dialog and every row in or above it is draft or transcript, so the phrase leg reads only the
+    // rows under it (#3474 false-approval-prompt). The numbered-menu and yes/no legs above stay.
+    let below = crate::agent_watch::rows_below_input_box(screen, None);
+    let live: Vec<&str> = match &below {
+        Some(below) => {
+            let lines: Vec<&str> = below.lines().collect();
+            lines[lines.len().saturating_sub(BOTTOM_ROWS + 4)..].to_vec()
+        }
+        None => rows[start..].iter().map(|row| row.text.as_str()).collect(),
+    };
+    live.into_iter().find_map(|text| {
+        let lower = text.to_lowercase();
+        (!ours_contains(text)
             && crate::harness::approval_patterns()
                 .iter()
                 .any(|phrase| lower.contains(phrase)))
-        .then(|| row.text.trim().to_owned())
+        .then(|| text.trim().to_owned())
     })
 }
 

@@ -1251,6 +1251,59 @@ mod tests {
         assert_eq!(enters(&tui), 1);
     }
 
+    /// A terminal that shows `screen` whatever is typed, and records what was.
+    struct FixedScreen {
+        screen: String,
+        typed: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl PromptTerminal for FixedScreen {
+        fn read_screen(&self, _pane: &str) -> Result<String> {
+            Ok(self.screen.clone())
+        }
+        fn send_text(&self, _pane: &str, text: &str) -> Result<()> {
+            self.typed.lock().unwrap().push(text.to_owned());
+            Ok(())
+        }
+        fn send_keys(&self, _pane: &str, keys: &str) -> Result<()> {
+            self.typed.lock().unwrap().push(format!("key:{keys}"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_decision_word_above_a_drawn_input_box_does_not_refuse_a_submit_but_one_below_it_does() {
+        // #3474 false-approval-prompt: the refusal before typing reads the generic menu
+        // detector, which knows no harness, so a Muse or Claude Code screen whose last reply
+        // says an approval phrase above its drawn box was refused untyped.
+        let muse = include_str!("../testdata/muse-busy/muse-idle.txt").replace(
+            "◆ Loop cancelled after tick 35 — it did not finish. ALPHA BETA GAMMA",
+            "◆ The lane starts from the fifth revision, with design approval required before code.",
+        );
+        let rule = "─".repeat(40);
+        let claude = format!(
+            "● The lane starts from the fifth revision, with design approval required before code.\n\n{rule}\n❯ \n{rule}\n  ? for shortcuts\n"
+        );
+        let below = format!("{claude}\nDo you want to proceed?\n");
+        for (screen, refused) in [(muse, false), (claude, false), (below, true)] {
+            let terminal = FixedScreen {
+                screen: screen.clone(),
+                typed: std::sync::Mutex::default(),
+            };
+            let outcome = submit(&terminal, "w1:p1", PROMPT, timeouts(), &Clock::default());
+            let typed = terminal.typed.lock().unwrap().len();
+            if refused {
+                assert!(
+                    matches!(&outcome, Ok(Submission::NotStaged(reason)) if reason.contains("shows a menu or dialog")),
+                    "{outcome:?}\n{screen}"
+                );
+                assert_eq!(typed, 0, "nothing is typed at a dialog");
+            } else {
+                assert!(typed > 0, "the prompt was typed: {outcome:?}\n{screen}");
+            }
+        }
+    }
+
     #[test]
     fn readiness_waits_for_a_quiet_screen() {
         let mut quiet = Quiescence::default();

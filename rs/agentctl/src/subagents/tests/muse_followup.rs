@@ -362,6 +362,89 @@ fn start_idle_muse(fixture: &Fixture) -> ManagedAgents<'_, Fake> {
     manager
 }
 
+/// A Muse pane, idle or busy, whose last reply says an approval phrase above its drawn editor
+/// (#3474 false-approval-prompt: the packet's own pane, on which every typed path refused).
+fn muse_that_only_said_it(fixture: &Fixture, busy: bool) -> ManagedAgents<'_, Fake> {
+    let manager = if busy {
+        start_busy_muse(fixture, false)
+    } else {
+        start_idle_muse(fixture)
+    };
+    fixture
+        .client
+        .muse_editor
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .show(
+            "◆ The lane starts from the fifth revision, with design approval required before code.",
+        );
+    manager
+}
+
+#[test]
+fn a_muse_whose_last_reply_names_an_approval_takes_the_prompt_idle_and_busy() {
+    for busy in [false, true] {
+        let fixture = Fixture::new();
+        fixture.use_pane(&format!("prose-send-3474-{busy}"));
+        let manager = muse_that_only_said_it(&fixture, busy);
+        let result = manager
+            .send_identified_with_runtime("worker", "go on", held(), "go-on", &Clock::default())
+            .unwrap();
+        assert_eq!(result.delivered, ["go-on"], "busy={busy}");
+        assert_eq!(keys(&fixture), ["Enter"], "busy={busy}");
+        let editor = fixture.client.muse_editor.lock().unwrap();
+        assert!(
+            editor.as_ref().unwrap().screen().contains("❯ go on"),
+            "busy={busy}"
+        );
+        drop(editor);
+        // The queue is empty, which is all a restart waits for.
+        assert!(manager.pending_prompts("worker").unwrap().is_empty());
+        let processed = manager
+            .queue("worker")
+            .unwrap()
+            .join("processed/go-on.json");
+        assert_eq!(
+            agent::read_private_json(&processed).unwrap()["delivery_state"],
+            "processed",
+            "busy={busy}"
+        );
+    }
+}
+
+#[test]
+fn a_watchers_drain_empties_the_queue_of_a_muse_that_only_said_an_approval() {
+    // The deadlock's other half: a queued prompt behind such a pane stayed pending, and a
+    // restart waits for an empty queue.
+    for busy in [false, true] {
+        let fixture = Fixture::new();
+        fixture.use_pane(&format!("prose-drain-3474-{busy}"));
+        let manager = muse_that_only_said_it(&fixture, busy);
+        manager
+            .queue_identified(
+                "worker",
+                "queued behind the prose",
+                None,
+                None,
+                Some("behind"),
+            )
+            .unwrap();
+        assert_eq!(manager.pending_prompts("worker").unwrap().len(), 1);
+        let rows = manager.drain_pending(
+            std::time::Duration::from_secs(600),
+            false,
+            crate::agent::now_millis(),
+            None,
+        );
+        assert_eq!(rows.len(), 1, "busy={busy}: {rows:?}");
+        assert_eq!(rows[0]["typed"], 1, "busy={busy}: {rows:?}");
+        assert_eq!(rows[0]["remaining"], 0, "busy={busy}: {rows:?}");
+        assert!(manager.pending_prompts("worker").unwrap().is_empty());
+    }
+}
+
 #[test]
 fn a_chunked_wait_never_takes_the_prompt_back_before_the_enter_retry() {
     // #2683 review MUST 1: with 250 ms delivery chunks (the chat bridge), the

@@ -77,6 +77,36 @@ impl MuseTui {
     }
 }
 
+/// `below`, the rows under Muse's editor, without the terminals panel that heads them when one
+/// shows: the `main · ` header directly under the closing rule and the `├`/`└`/`│` tree rows that
+/// follow it, the shape [`dialog_tail`] sets aside and [`crate::harness::muse::background_items`]
+/// reads. The panel's rows are free text the agent wrote (a sub-agent's objective, a monitor's
+/// description), so a phrase there is no dialog; the status line under it, and any other row,
+/// stay (#3474 false-approval-prompt). A header with no tree row under it is not the known panel
+/// and stays too.
+pub(crate) fn without_terminals_panel(below: &str) -> String {
+    let rows: Vec<&str> = below.lines().collect();
+    let Some(header) = rows.iter().position(|row| !row.trim().is_empty()) else {
+        return below.to_owned();
+    };
+    if !rows[header].trim_start().starts_with("main · ") {
+        return below.to_owned();
+    }
+    let tree = rows[header + 1..]
+        .iter()
+        .take_while(|row| row.trim_start().starts_with(['├', '└', '│']))
+        .count();
+    if tree == 0 {
+        return below.to_owned();
+    }
+    rows[..header]
+        .iter()
+        .chain(&rows[header + 1 + tree..])
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Whether `after`, the rows below the command approval's menu, are the
 /// live bottom of the screen (#2421): only blank rows and Muse's own
 /// hints, then its closing rule, then only its status line (at most two

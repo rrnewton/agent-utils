@@ -1160,7 +1160,7 @@ fn tmux_run_program(
         if let Some(identity) = candidate {
             pinned = Some(identity.clone());
             let screen = AgentApi::read(backend, pane_id, "visible", Some(200))?;
-            if crate::client::relay_trust_prompt(&screen) {
+            if crate::client::relay_trust_prompt(kind, &screen) {
                 return Err(AdapterError::unavailable(format!(
                     "{kind} workspace trust prompt requires human attention; no input was submitted"
                 )));

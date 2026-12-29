@@ -5330,7 +5330,7 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
             // Claude keeps its prompt box on screen while it works, and Herdr's rules then read
             // that box as idle; the interrupt hint is the tell.
             let screen = self.client.read(&info.pane_id, "visible", Some(200))?;
-            if crate::client::relay_trust_prompt(&screen) {
+            if crate::client::relay_trust_prompt(&self.record.harness, &screen) {
                 return Err(crate::error::AdapterError::unavailable(format!(
                     "{} workspace trust prompt requires human attention; no input was submitted",
                     self.record.harness
@@ -43726,6 +43726,8 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
     /// Turn age and queued input in status and send, urgent delivery, and agents found by their
     /// pinned harness when Herdr misdetects their pane.
     mod progress;
+    /// A trust file quoted above an idle Claude Code pane's input box holds no send (#3474).
+    mod quoted_trust;
     /// The pin inside `save`, automatic skips, and reserved names.
     mod record_pins;
     /// Recorded conversation and launch policy, with no status-time mutation.

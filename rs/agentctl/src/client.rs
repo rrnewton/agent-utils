@@ -298,9 +298,11 @@ fn foreground_process_entries(values: &[Value]) -> Result<Vec<Map<String, Value>
     Ok(processes)
 }
 
-/// Whether a Claude or Codex workspace trust dialog is on screen.
-pub fn relay_trust_prompt(screen: &str) -> bool {
-    crate::harness::any_trust_prompt(screen)
+/// Whether the workspace trust dialog of the harness `kind` is on screen. Each harness reads its
+/// own dialog, so a Codex trust screen quoted on a Claude Code pane is no dialog there (#3474
+/// false-approval-prompt).
+pub fn relay_trust_prompt(kind: &str, screen: &str) -> bool {
+    crate::harness::adapter(kind).is_some_and(|adapter| adapter.trust_prompt(screen))
 }
 
 /// The state of a harness behind a root slot relay, from Herdr's live screen-rule verdict
@@ -3874,7 +3876,7 @@ impl HerdrClient {
                     "the slot relay program in pane {pane_id} exited during startup"
                 )));
             }
-            if relay_trust_prompt(&self.read(pane_id, "visible", Some(200))?) {
+            if relay_trust_prompt(kind, &self.read(pane_id, "visible", Some(200))?) {
                 return Err(AdapterError::unavailable(format!(
                     "{kind} workspace trust prompt requires human attention; no input was submitted"
                 )));

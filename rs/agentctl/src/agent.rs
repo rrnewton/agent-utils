@@ -18314,6 +18314,114 @@ exit 2
         assert!(fake.runs().is_empty(), "nothing was typed");
     }
 
+    /// A Claude Code pane in `status` whose transcript quotes dialog questions above its drawn
+    /// input box: reply prose, and the changed-files rows a tool result draws for a file that
+    /// another process wrote (#3474 false-approval-prompt).
+    fn claude_quoting_dialogs(status: &str) -> (FakeAgent, Target) {
+        let screen = crate::submission::fake::FakeScreen::new("claude", status == "working");
+        screen.state().transcript = vec![
+            "● The lane waits on design approval required before code.".to_owned(),
+            "  ⎿  Created notes.txt +2".to_owned(),
+            "       1 +Would you like to run the following command?".to_owned(),
+            "       2 +Do you want to proceed?".to_owned(),
+        ];
+        let (fake, target) = working_claude(screen);
+        fake.state.lock().expect("fake state").last_state = status.to_owned();
+        (fake, target)
+    }
+
+    #[test]
+    fn a_prompt_is_typed_into_an_idle_claude_whose_transcript_only_quotes_dialogs() {
+        // The queue behind such a pane used to stay pending for as long as the rows stayed in
+        // the bottom twelve, and a restart waits for an empty queue.
+        let directory = TestDirectory::new("gate-quoting-idle");
+        let (fake, target) = claude_quoting_dialogs("idle");
+        let result = send_with_runtime(
+            &fake,
+            &target,
+            directory.path(),
+            "past the prose",
+            DrainOptions::default(),
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert_eq!(result.outcome, QueueOutcome::Delivered);
+        assert_eq!(
+            fake.screen.as_ref().unwrap().state().submitted,
+            ["past the prose"]
+        );
+        assert!(json_paths(&directory.path().join("inbox"))
+            .unwrap_or_default()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_follow_up_is_typed_into_a_working_claude_whose_transcript_only_quotes_dialogs() {
+        let directory = TestDirectory::new("gate-quoting-working");
+        let (fake, target) = claude_quoting_dialogs("working");
+        let (signature, _) = readiness_signature(&fake, &target, &while_working());
+        assert!(
+            signature.starts_with("working:")
+                && signature != "working:decision"
+                && !signature.contains("error"),
+            "{signature}"
+        );
+        let result = send_with_runtime(
+            &fake,
+            &target,
+            directory.path(),
+            "steer past the rows",
+            while_working(),
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert_eq!(result.outcome, QueueOutcome::Delivered);
+        assert_eq!(
+            fake.screen.as_ref().unwrap().state().queued,
+            ["steer past the rows"]
+        );
+        assert!(json_paths(&directory.path().join("inbox"))
+            .unwrap_or_default()
+            .is_empty());
+    }
+
+    #[test]
+    fn the_typing_gate_passes_a_muse_pane_whose_last_reply_names_an_approval() {
+        // The 2026-12-27 deadlock on the captured idle screen: the reply row says "approval
+        // required", the idle editor is drawn below it, and the gate's own refusal for the
+        // real approval form on the same pane is unchanged.
+        let pane = "w1:p-gate-muse-prose";
+        let fake = FakeAgent::with_pane(&["idle"], pane);
+        let idle = include_str!("../testdata/muse-busy/muse-idle.txt").replace(
+            "◆ Loop cancelled after tick 35 — it did not finish. ALPHA BETA GAMMA",
+            "◆ The lane starts from the fifth revision, with design approval required before code.",
+        );
+        assert!(idle.contains("approval required before code"));
+        {
+            let mut state = fake.state.lock().unwrap();
+            state.visible = Some(idle);
+            let info = state.infos.get_mut(pane).unwrap();
+            info.agent = Some("muse".to_owned());
+            info.session_agent = Some("muse".to_owned());
+        }
+        let mut target = target_for(pane);
+        target.session_agent = Some("muse".to_owned());
+        target.expected_agent = Some("muse".to_owned());
+        let info = resolve_target(&fake, &target).unwrap();
+        let runtime = FakeRuntime::default();
+        refuse_typing_into_blocked_screen(&fake, &info, &runtime).unwrap();
+        assert!(!screen_blocks_typing(
+            info.agent.as_deref(),
+            fake.state.lock().unwrap().visible.as_deref().unwrap()
+        ));
+
+        fake.state.lock().unwrap().visible =
+            Some(include_str!("../testdata/muse-busy/muse-approval.txt").to_owned());
+        let error = refuse_typing_into_blocked_screen(&fake, &info, &runtime).unwrap_err();
+        assert!(error.to_string().contains("is blocked"), "{error}");
+        assert!(error.to_string().contains("approval prompt"), "{error}");
+    }
+
     #[test]
     fn cancellation_after_injection_quarantines_unknown_outcome() {
         let directory = TestDirectory::new("cancel-after-injection");

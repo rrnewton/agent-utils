@@ -17,6 +17,12 @@ again.
 
 ## [Unreleased]
 
+## [0.56.5] - 2026-12-29
+
+### Fixed
+
+- A pane that only says an approval phrase is no longer a blocked pane. The phrase scan behind the typing gate, `send --urgent`, the readiness signature and the watcher's approval-prompt episode counted a phrase anywhere in the bottom twelve rows, so a reply that said "approval required", a quoted file, or the changed-files rows a tool result draws blocked every typed delivery and, through the queue, every restart, until a later turn pushed the row out of the window. It now reads no phrase in or above the harness's input box when one is drawn, because a dialog takes that box's place: Muse's verified idle editor, or Claude Code's framed input box (two rules around a prompt row that is not a numbered option), for a pane that is Muse, Claude Code, unknown or unnamed. The rows below the box are still read, except Muse's known terminals panel, whose rows are text the agent wrote. Every dialog still blocks: Muse's command form and peer dialog, Claude Code's permission dialog, picker and folder trust, and Codex's banner above its composer. The same proof scopes the generic menu detector behind an unknown harness's status, guards and approval episode (its numbered-menu and yes/no readings are unchanged), the Claude folder-trust check the send and launch guards make, which a quoted trust file above an idle box used to hold, and the auto-interrupt's dialog-hint guard; the relay trust check now reads its own harness's dialog, not any harness's. Codex draws no ruled box, so it has no such proof and keeps the scan, and a plain `cat` of a whole Claude Code dialog still reads as a form through the loose recogniser; both are #3502 quoted-dialog-form (#3474 false-approval-prompt).
+
 ## [0.56.4] - 2026-12-28
 
 ### Fixed

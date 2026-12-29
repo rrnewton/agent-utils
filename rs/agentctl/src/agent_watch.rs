@@ -619,24 +619,62 @@ fn may_show_muse_peer_dialog(harness: Option<&str>) -> bool {
         || harness.is_some_and(crate::unknown_harness::is_unknown)
 }
 
+/// The rows below the input box of a harness whose dialogs take that box's place, when `screen`
+/// draws the box (#3474 false-approval-prompt): Muse's verified idle editor for a pane that may
+/// be Muse ([`may_show_muse_peer_dialog`]), Claude Code's framed input box for a pane that may
+/// be Claude Code (named so, unnamed or unknown). A dialog replaces the box, so on such a screen
+/// the box and every row above it are the draft and the transcript, however they read: the
+/// agent's reply, a quoted file, or the changed-files rows a tool result draws. The rows below
+/// the box (the footer, anything drawn after it) are still live, except Muse's known terminals
+/// panel, whose rows are text the agent wrote. Codex draws no ruled box and has a banner above
+/// its composer, so it has no such proof and keeps the whole scan.
+pub(crate) fn rows_below_input_box(screen: &str, harness: Option<&str>) -> Option<String> {
+    let unsure = matches!(harness, None | Some(""))
+        || harness.is_some_and(crate::unknown_harness::is_unknown);
+    if unsure || harness == Some("muse") {
+        if let Some(below) = crate::client::muse_verified_process_rows_below_editor(
+            &crate::harness_tui::plain(screen),
+        ) {
+            return Some(crate::harness_tui::muse::without_terminals_panel(&below));
+        }
+    }
+    if unsure || harness == Some("claude") {
+        return crate::harness::claude::rows_below_input_box(screen);
+    }
+    None
+}
+
+/// The bottom [`PROMPT_WINDOW_LINES`] rows a decision can stand in: those of `below`, the rows
+/// under a drawn input box ([`rows_below_input_box`]), or of the whole `screen` when none is.
+/// The one window every reader of dialog words takes, so none reads the transcript above a box
+/// the others have proved is no dialog (#3474 false-approval-prompt).
+fn prompt_window<'a>(screen: &'a str, below: Option<&'a str>) -> Vec<&'a str> {
+    let lines: Vec<&str> = below.unwrap_or(screen).lines().collect();
+    lines[lines.len().saturating_sub(PROMPT_WINDOW_LINES)..].to_vec()
+}
+
 /// The prompt line at the bottom of `screen`, trimmed and bounded, when one is showing.
-/// `harness` gates only the Muse peer dialog ([`may_show_muse_peer_dialog`]); the union
-/// of generic approval phrases below it stays ungated.
+/// `harness` gates the Muse peer dialog ([`may_show_muse_peer_dialog`]) and the proof that
+/// a drawn input box leaves nothing above it a prompt ([`rows_below_input_box`]); the union
+/// of generic approval phrases stays ungated, and it is read in the bottom rows below a drawn
+/// input box, or on the whole screen when none is.
 pub(crate) fn approval_prompt_line(screen: &str, harness: Option<&str>) -> Option<String> {
     if may_show_muse_peer_dialog(harness) {
         if let Some(peer) = peer_approval_prompt_line(screen) {
             return Some(peer);
         }
     }
-    let lines: Vec<&str> = screen.lines().collect();
-    let start = lines.len().saturating_sub(PROMPT_WINDOW_LINES);
-    lines[start..].iter().rev().find_map(|line| {
-        let lowered = line.to_ascii_lowercase();
-        approval_patterns()
-            .iter()
-            .any(|pattern| lowered.contains(pattern))
-            .then(|| line.trim().chars().take(QUOTED_LINE_CHARS).collect())
-    })
+    let below = rows_below_input_box(screen, harness);
+    prompt_window(screen, below.as_deref())
+        .iter()
+        .rev()
+        .find_map(|line| {
+            let lowered = line.to_ascii_lowercase();
+            approval_patterns()
+                .iter()
+                .any(|pattern| lowered.contains(pattern))
+                .then(|| line.trim().chars().take(QUOTED_LINE_CHARS).collect())
+        })
 }
 
 /// Muse's peer-approval dialog choices, in the order the dialog draws them.
@@ -4235,13 +4273,12 @@ pub(crate) fn interactive_prompt(screen: &str, activity: Option<&Activity>) -> b
     {
         return true;
     }
-    let lines: Vec<&str> = screen.lines().collect();
-    lines[lines.len().saturating_sub(PROMPT_WINDOW_LINES)..]
-        .iter()
-        .any(|line| {
-            let lowered = line.to_ascii_lowercase();
-            DIALOG_HINTS.iter().any(|hint| lowered.contains(hint))
-        })
+    // The harness is not known here, so either input-box proof may scope the rows.
+    let below = rows_below_input_box(screen, None);
+    prompt_window(screen, below.as_deref()).iter().any(|line| {
+        let lowered = line.to_ascii_lowercase();
+        DIALOG_HINTS.iter().any(|hint| lowered.contains(hint))
+    })
 }
 
 /// [`update_episode_proved`] without its proof, for tests that
@@ -14065,6 +14102,8 @@ mod tests {
     mod digest_ledger;
     // Finished stamps, parked holds, and the pass's designation.
     mod finished;
+    // #3474: reply prose and quoted rows are never an approval prompt.
+    mod prose_is_not_a_prompt;
 
     #[test]
     fn a_coordinator_that_sent_the_filed_message_gets_one_notice() {
