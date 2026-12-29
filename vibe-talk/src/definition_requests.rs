@@ -2564,7 +2564,12 @@ async fn file_definition(
         definition: definition.clone(),
         source: Some(source),
         model: model.to_owned(),
-        created: jiff::Timestamp::now().to_string(),
+        // No stamp here (`#3456`): both branches below file through
+        // `append_judged`, which stamps the row behind the store lock
+        // with the standing read. A real-looking value the store
+        // silently replaced would only invite the next caller to trust
+        // it.
+        created: String::new(),
         deleted: false,
         case_sensitive: false,
         channel: Some(channel.id.as_str().to_owned()),
@@ -2587,10 +2592,10 @@ async fn file_definition(
             if !crate::glossary_history::same_definition(&entry.definition, &definition) {
                 // Off the async worker (`#3456`): the append waits for
                 // the store lock and syncs the store, and the standing
-                // read rides under that same lock, so a definition
-                // another process files can't move the meaning this
-                // proposal is judged against between the read and the
-                // write.
+                // read and the recording stamp ride under that same
+                // lock, so a definition another process files can't
+                // move the meaning this proposal is judged against, or
+                // sort behind it, between the read and the write.
                 let (dir, row, channel_id, norm) = (
                     dir.clone(),
                     row.clone(),
@@ -2602,10 +2607,11 @@ async fn file_definition(
                         &crate::glossary_dynamic::glossary_path(&dir),
                         Some(&channel_id),
                         &norm,
-                        |standing| {
+                        &row,
+                        |row, standing| {
                             crate::glossary_history::HistoryEvent::Proposal(
                                 crate::glossary_history::ProposalEvent::coding_agent(
-                                    &row, site_ms, standing, true,
+                                    row, site_ms, standing, true,
                                 ),
                             )
                         },
@@ -2643,9 +2649,10 @@ async fn file_definition(
                 &crate::glossary_dynamic::glossary_path(&dir),
                 Some(&channel_id),
                 &norm,
-                |standing| {
+                &row,
+                |row, standing| {
                     crate::glossary_history::HistoryEvent::Definition(
-                        crate::glossary_history::DefinitionEvent::from_row(&row, site_ms, standing),
+                        crate::glossary_history::DefinitionEvent::from_row(row, site_ms, standing),
                     )
                 },
             )

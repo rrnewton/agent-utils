@@ -100,6 +100,49 @@
 //! term stays a proposal until a person decides it, and even then the
 //! file wins until somebody edits it.
 //!
+//! A writer that claims its event follows a locked read stamps that
+//! event behind the same lock, because replay sorts by the recording
+//! instant rather than by who appended first. Holding the lock over
+//! the read alone didn't hold the outcome: Delete collected a scope
+//! another writer had just filed and retracted it, but the route had
+//! stamped the retraction before `retract_term` took the lock, so a
+//! meaning stamped later that won the lock first stood over a deletion
+//! that reported success. Nothing makes the lock queue fair, either; a
+//! third writer holding it through a migration scan and its syncs
+//! leaves both parties waiting, and barging does the rest.
+//! `append_judged`, `retract_term` and [`decide`] therefore take no
+//! timestamp from a caller at all. Each private core evaluates a clock
+//! closure after the migration and after its own locked read or checks,
+//! which puts the event behind everything the pass actually read, a
+//! legacy row a row-only process appended included. `append_judged`
+//! stamps its row before the caller makes the event, so the effective
+//! dates and the id describe the instant that really happened.
+//! The kind rank covers an exact tie for a decision or a retraction,
+//! and the stable sort leaves a newly appended definition behind a
+//! standing definition event. It doesn't leave one behind a meaning a
+//! decision accepted at that same instant, since definitions rank in
+//! front of decisions; this build's own stamps don't make that tie
+//! across a lock, a migration and a sync, so a restored or hand-written
+//! store is where it lives.
+//!
+//! That guarantee covers what the migration read while the host's clock
+//! doesn't step backwards and the store doesn't carry a future stamp.
+//! Taking the later of now and the latest stamp seen would repair the
+//! outcome in both cases while recording a time when the server plainly
+//! didn't record anything, and one hand-written 2030 event would poison
+//! every later stamp for its term, so the bound stands here instead.
+//! Writers that append against a snapshot rather than a locked read
+//! also stay caller-stamped, because a later stamp wouldn't make them
+//! judged; it would only change which overlapping operation wins. A
+//! lookup rechecks only its pre-model snapshot, so Daily's append can
+//! land on top of a concurrent press, and a reply definition has the
+//! same shape. Detection proposes against a history loaded outside the
+//! lock, where [`decide`]'s moved-standing refusal is what makes a
+//! stale proposal safe rather than wrong, and an observed use orders by
+//! its message's instant rather than by when it was recorded. An early
+//! lookup stamp even helps Delete, since a row created before its
+//! append predates a deletion that stamps after acquiring the lock.
+//!
 //! Detection only proposes ([`crate::glossary_detection`]), and no
 //! server path calls it. A proposal becomes a definition through a
 //! decision event alone, which keeps the proposal's citations whether
@@ -505,8 +548,15 @@ pub fn date_ms(value: &str) -> Option<i64> {
 /// meaning today says nothing about when it began. It is judged beside
 /// the established date all the same, because an answer that checked a
 /// meaning before it says the meaning began has contradicted itself:
-/// one of the two dates is wrong and nothing says which, so the store
-/// keeps neither rather than serving the later one as a known start.
+/// one of the two dates is wrong and nothing says which, so this
+/// filing keeps neither of that pair rather than serving the later
+/// one as a known start. A site alone isn't judged against the
+/// verification here, though. A message site after the verification's
+/// day, with no established date beside it, files a known start and
+/// the verification together, and [`clamp_start`] reduces that pair to
+/// an unknown start with no verification where it's read; nothing
+/// wrong is served, but "keeps neither date" is the loader's truth for
+/// that half of the shape, not the stored bytes'.
 /// A site dated after the recording gets the established date's
 /// treatment too. A cached message ahead of this server's clock can't
 /// prove a meaning starts in the future, whatever its timestamp says.
@@ -765,8 +815,17 @@ pub fn same_definition(a: &str, b: &str) -> bool {
 /// own. A `Link` source stays in it: the rollback build can't parse
 /// such a row at all, so no stripped counterpart ever comes back for
 /// the id to disagree with. Two intermediate rows that differed only
-/// in the stripped fields are one row here, which is all a rollback
-/// could have told apart either.
+/// in the stripped fields are one row here. This build could have told
+/// them apart, and the old latest-row rule would have preferred the
+/// live one, so the collision is a real cost rather than a fact about
+/// what a rollback knew. Migration reads the backup before the live
+/// file and copies the first id it meets, then the loader prefers that
+/// stored copy over a row-derived event under the same id; the
+/// backup's dependencies and dates therefore win, or the first line's
+/// where both rows sat in one file. Same created instant, definition,
+/// source and channel with different dependencies isn't a shape an
+/// intermediate build wrote, since its filings stamped subsecond
+/// `now()` and a compaction duplicate is the identical row.
 fn legacy_id(row: &DynamicEntry) -> String {
     #[derive(Serialize)]
     struct RollbackRow<'a> {
@@ -1670,6 +1729,11 @@ fn append_locked(
 /// this in a blocking task; the CLI and startup are the synchronous
 /// forms.
 ///
+/// This is the caller-stamped primitive underneath the unconditional
+/// writers, detection among them; it reads no standing meaning, so a
+/// caller whose event has to follow one wants `append_judged`, which
+/// stamps behind the lock with the read.
+///
 /// There is no cap and no compaction (`#3456`, replacing `#3465`'s
 /// compaction, which kept the standing view by deleting the history
 /// this store exists to keep).
@@ -1697,17 +1761,50 @@ fn append_event_with(
     append_locked(path, event, &mut normalized)
 }
 
+/// The recording instant a judged writer stamps with. Production
+/// passes this function itself rather than its answer, so the core
+/// below evaluates it where the lock already stands; a `&str`
+/// parameter would let a caller stamp in front of the lock again,
+/// which is the defect the seam exists to close.
+fn recording_now() -> String {
+    jiff::Timestamp::now().to_string()
+}
+
 /// File one event judged against the standing meaning, with the lock
-/// held over the migration, the standing read and the append together,
-/// as [`decide`] already did. Reading the standing id first and locking
+/// held over the migration, the standing read, the recording stamp and
+/// the append together. Reading the standing id first and locking
 /// afterwards left a proposal judged against a meaning that had already
-/// moved, which the decision then refused for a race the lock exists
-/// to close; `make` receives the standing id this lock actually saw.
+/// moved, and stamping the row in front of the lock left a definition
+/// that named a `supersedes` replay placed after it, so it never
+/// became the standing gloss although its caller returned it as
+/// defined; `make` receives the standing id this lock actually saw,
+/// beside a row this function stamped. Whatever `created` the caller
+/// left on the row doesn't travel, because the store owns that instant
+/// now and a caller shouldn't have to remember to overwrite it.
 pub(crate) fn append_judged(
     path: &Path,
     channel: Option<&str>,
     norm: &str,
-    make: impl FnOnce(Option<String>) -> HistoryEvent,
+    row: &DynamicEntry,
+    make: impl FnOnce(&DynamicEntry, Option<String>) -> HistoryEvent,
+) -> std::io::Result<bool> {
+    append_judged_with(path, channel, norm, row, recording_now, make)
+}
+
+/// [`append_judged`] with the clock seam, for the fixture that advances
+/// time while another writer holds the lock. The stamp lands after the
+/// migration and the standing read, and before `make` runs, because
+/// [`DefinitionEvent::from_row`] and [`ProposalEvent::coding_agent`]
+/// both derive their effective dates from `row.created`: patching the
+/// event afterwards would leave those dates and the id describing a
+/// stamp that never happened.
+fn append_judged_with(
+    path: &Path,
+    channel: Option<&str>,
+    norm: &str,
+    row: &DynamicEntry,
+    now: impl FnOnce() -> String,
+    make: impl FnOnce(&DynamicEntry, Option<String>) -> HistoryEvent,
 ) -> std::io::Result<bool> {
     let _lock = lock_store(path)?;
     let mut normalized = migrate_locked(path)?;
@@ -1715,15 +1812,20 @@ pub(crate) fn append_judged(
         events: normalized.events.clone(),
         uses: Vec::new(),
     };
-    let event = make(history.standing_id(channel, norm));
+    let standing = history.standing_id(channel, norm);
+    let mut row = row.clone();
+    row.created = now();
+    let event = make(&row, standing);
     append_locked(path, &event, &mut normalized)
 }
 
 /// Delete one term in every scope this channel reads, under one lock:
-/// the migration, the scope collection and each retraction together.
-/// Collecting the scopes outside the lock left a scoped meaning
-/// standing because Delete never saw the scope another process filed
-/// between its read and its appends. The scope rule itself doesn't
+/// the migration, the scope collection, the recording stamp and each
+/// retraction together. Collecting the scopes outside the lock left a
+/// scoped meaning standing because Delete never saw the scope another
+/// process filed between its read and its appends, and a stamp taken in
+/// front of it left one standing that Delete had seen and retracted,
+/// because replay orders by that stamp. The scope rule itself doesn't
 /// change here — the channel's own scope beside the legacy one, or the
 /// channel alone where nothing stands — since whether a reader may
 /// retract a legacy meaning every channel reads is a product call,
@@ -1734,11 +1836,18 @@ pub(crate) fn append_judged(
 /// [`std::io::Error`] when the migration pass couldn't finish or a
 /// retraction couldn't be written. A caller that answers success
 /// anyway would be claiming a deletion the store refused.
-pub(crate) fn retract_term(
+pub(crate) fn retract_term(path: &Path, term: &str, channel: &str) -> std::io::Result<usize> {
+    retract_term_with(path, term, channel, recording_now)
+}
+
+/// [`retract_term`] with the clock seam. One stamp covers every scope,
+/// taken after the migration and the scope collection, so a meaning
+/// this lock saw can't sort behind the retraction that cleared it.
+fn retract_term_with(
     path: &Path,
     term: &str,
     channel: &str,
-    recorded: &str,
+    now: impl FnOnce() -> String,
 ) -> std::io::Result<usize> {
     let _lock = lock_store(path)?;
     let mut normalized = migrate_locked(path)?;
@@ -1763,6 +1872,7 @@ pub(crate) fn retract_term(
         scopes
     };
     let count = scopes.len();
+    let recorded = now();
     for scope in scopes {
         let mut event = RetractionEvent {
             id: String::new(),
@@ -1770,7 +1880,7 @@ pub(crate) fn retract_term(
             norm: norm.clone(),
             channel: scope,
             author: String::new(),
-            recorded: recorded.to_owned(),
+            recorded: recorded.clone(),
             migrated: false,
         };
         event.id = retraction_id(&event);
@@ -1779,7 +1889,12 @@ pub(crate) fn retract_term(
     Ok(count)
 }
 
-/// Append a filed definition and answer with the event.
+/// Append a filed definition and answer with the event. The caller
+/// stamped the row and this builds the event before locking, on
+/// purpose: a lookup and a reply definition append against the snapshot
+/// they took before their model call, so they claim no locked read and
+/// a later stamp wouldn't give them one. A filing judged against the
+/// standing meaning goes through `append_judged` instead.
 ///
 /// # Errors
 ///
@@ -1801,7 +1916,9 @@ pub fn append_definition(
 /// recording the same Daily window would otherwise both pass the id
 /// check and leave every observation twice. The migration pass doesn't
 /// run here, since uses say nothing about legacy history and Daily
-/// shouldn't pay for a store scan it doesn't need.
+/// shouldn't pay for a store scan it doesn't need. The batch keeps its
+/// caller's stamp for the plainer reason that `recorded` doesn't order
+/// uses at all; the message's own instant does.
 ///
 /// # Errors
 ///
@@ -2462,6 +2579,11 @@ fn accepted(proposal: &ProposalEvent, decision: &DecisionEvent) -> Option<Defini
 /// This form knows no reviewed file, so its role check reads only the
 /// flag the proposal captured when somebody made it. The CLI's
 /// `--reviewed` is the form that also catches a term reviewed since.
+/// Neither form takes a recording instant, because the store stamps the
+/// decision behind its lock with the checks; a proposal filed while the
+/// CLI waited would otherwise sort behind the decision that accepted
+/// it, where replay finds nothing to decide and the CLI had already
+/// printed success.
 ///
 /// # Errors
 ///
@@ -2476,16 +2598,14 @@ pub fn decide(
     by: &str,
     role: DecisionRole,
     note: &str,
-    recorded: &str,
 ) -> Result<DecisionEvent, String> {
-    decide_with(
+    decide_reviewed(
         state_dir,
         proposal_id,
         accepted_flag,
         by,
         role,
         note,
-        recorded,
         &BTreeSet::new(),
     )
 }
@@ -2496,6 +2616,34 @@ pub fn decide(
 /// global across channels, which means a term reviewed in one channel
 /// needs a person everywhere. That's the cautious direction, and
 /// splitting it needs the CLI to map files to channels first.
+fn decide_reviewed(
+    state_dir: &Path,
+    proposal_id: &str,
+    accepted_flag: bool,
+    by: &str,
+    role: DecisionRole,
+    note: &str,
+    reviewed: &BTreeSet<String>,
+) -> Result<DecisionEvent, String> {
+    decide_with(
+        state_dir,
+        proposal_id,
+        accepted_flag,
+        by,
+        role,
+        note,
+        reviewed,
+        recording_now,
+    )
+}
+
+/// [`decide_reviewed`] with the clock seam. The moved-standing refusal
+/// already protected the ordinary case, so this one is narrower than
+/// Delete's: proposal ids are deterministic, which is what lets an
+/// operator name a proposal another writer files while the CLI waits
+/// for the lock. Consistency is the other half of the reason, since the
+/// next reader shouldn't have to work out why two of three judged
+/// writers stamp under the lock.
 #[allow(clippy::too_many_arguments)]
 fn decide_with(
     state_dir: &Path,
@@ -2504,10 +2652,11 @@ fn decide_with(
     by: &str,
     role: DecisionRole,
     note: &str,
-    recorded: &str,
     reviewed: &BTreeSet<String>,
+    now: impl FnOnce() -> String,
 ) -> Result<DecisionEvent, String> {
-    // One lock over the migration, the load, the checks and the append.
+    // One lock over the migration, the load, the checks, the stamp and
+    // the append.
     // Loading outside it let a definition the server filed between the
     // CLI's read and its append slip past the moved-standing refusal,
     // so the accepted proposal landed as the current meaning in replay
@@ -2560,7 +2709,7 @@ fn decide_with(
         accepted: accepted_flag,
         by: by.to_owned(),
         role,
-        recorded: recorded.to_owned(),
+        recorded: now(),
         citations: proposal.citations.clone(),
         note: note.to_owned(),
     };
@@ -2762,14 +2911,13 @@ pub fn run_history_cli(args: Vec<String>) -> anyhow::Result<String> {
                         .map(|entry| normalize(&entry.term)),
                 );
             }
-            let decision = decide_with(
+            let decision = decide_reviewed(
                 Path::new(state),
                 proposal,
                 accepted,
                 &by,
                 role,
                 value("--note").as_deref().unwrap_or_default(),
-                &jiff::Timestamp::now().to_string(),
                 &reviewed,
             )
             .map_err(anyhow::Error::msg)?;
@@ -2923,6 +3071,31 @@ mod tests {
             defined_on: None,
             verified_on: None,
         }
+    }
+
+    /// [`decide`] at one fixed instant, through the clock seam. The
+    /// fixtures below care where a decision stands against dates they
+    /// spelled out, and production rightly gives them no way to say so.
+    #[allow(clippy::too_many_arguments)]
+    fn decide_at(
+        state_dir: &Path,
+        proposal_id: &str,
+        accepted_flag: bool,
+        by: &str,
+        role: DecisionRole,
+        note: &str,
+        recorded: &str,
+    ) -> Result<DecisionEvent, String> {
+        decide_with(
+            state_dir,
+            proposal_id,
+            accepted_flag,
+            by,
+            role,
+            note,
+            &BTreeSet::new(),
+            || recorded.to_owned(),
+        )
     }
 
     fn use_at(term: &str, at: &str, id: &str) -> TermUse {
@@ -3226,7 +3399,7 @@ mod tests {
         assert_eq!(term.first_seen().unwrap().at_ms, ms("2026-01-15T00:00:00Z"));
         // The coding agent can't decide a reviewed term's proposal,
         // and a person's refusal keeps its citations.
-        let refused = decide(
+        let refused = decide_at(
             dir.path(),
             &proposal.id,
             true,
@@ -3236,7 +3409,7 @@ mod tests {
             "2026-03-02T00:00:00Z",
         );
         assert!(refused.unwrap_err().contains("a person has to decide"));
-        let decision = decide(
+        let decision = decide_at(
             dir.path(),
             &proposal.id,
             false,
@@ -3287,7 +3460,7 @@ mod tests {
             load_history(dir.path()).live_entries()[0].definition,
             "the nightly sweep"
         );
-        decide(
+        decide_at(
             dir.path(),
             &proposal.id,
             true,
@@ -3334,7 +3507,7 @@ mod tests {
         stale.id.clear();
         stale.seal();
         append_event(&path, &HistoryEvent::Proposal(stale.clone())).unwrap();
-        let error = decide(
+        let error = decide_at(
             dir.path(),
             &stale.id,
             true,
@@ -3352,7 +3525,7 @@ mod tests {
         bare.supersedes = history.standing_id(Some("c1"), "moonbase");
         bare.seal();
         append_event(&path, &HistoryEvent::Proposal(bare.clone())).unwrap();
-        let error = decide(
+        let error = decide_at(
             dir.path(),
             &bare.id,
             true,
@@ -3363,7 +3536,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("without a sourced definition"), "{error}");
-        decide(
+        decide_at(
             dir.path(),
             &bare.id,
             false,
@@ -3691,7 +3864,7 @@ mod tests {
             false,
         );
         append_event(&path, &HistoryEvent::Proposal(proposal.clone())).unwrap();
-        decide(
+        decide_at(
             dir.path(),
             &proposal.id,
             false,
@@ -3825,7 +3998,7 @@ mod tests {
 
         // A person's acceptance files a scoped meaning, which then
         // takes the term whole here and nowhere else.
-        decide(
+        decide_at(
             dir.path(),
             &proposal.id,
             true,
@@ -4140,7 +4313,7 @@ mod tests {
             false,
         );
         append_event(&path, &HistoryEvent::Proposal(proposal.clone())).unwrap();
-        let decision = decide(
+        let decision = decide_at(
             dir.path(),
             &proposal.id,
             false,
@@ -4690,7 +4863,7 @@ mod tests {
             false,
         );
         append_event(&path, &HistoryEvent::Proposal(proposal.clone())).unwrap();
-        decide(
+        decide_at(
             dir.path(),
             &proposal.id,
             true,
@@ -4846,7 +5019,7 @@ mod tests {
             false,
         );
         append_event(&path, &HistoryEvent::Proposal(proposal.clone())).unwrap();
-        decide(
+        decide_at(
             dir.path(),
             &proposal.id,
             true,
@@ -5338,14 +5511,16 @@ mod tests {
         let held_path = path.clone();
         let proposal = std::thread::spawn(move || {
             started.send(()).unwrap();
-            append_judged(&held_path, Some("c1"), "moonbase", |standing| {
-                HistoryEvent::Proposal(ProposalEvent::coding_agent(
-                    &row("moonbase", "the crew", "2026-02-01T00:00:00Z", "20"),
-                    None,
-                    standing,
-                    true,
-                ))
-            })
+            append_judged_with(
+                &held_path,
+                Some("c1"),
+                "moonbase",
+                &row("moonbase", "the crew", "", "20"),
+                || "2026-02-01T00:00:00Z".to_owned(),
+                |row, standing| {
+                    HistoryEvent::Proposal(ProposalEvent::coding_agent(row, None, standing, true))
+                },
+            )
         });
         waiting.recv().unwrap();
         let standing = DefinitionEvent::from_row(
@@ -5384,7 +5559,9 @@ mod tests {
         let held_path = path.clone();
         let delete = std::thread::spawn(move || {
             started.send(()).unwrap();
-            retract_term(&held_path, "zephyr", "c1", "2026-03-01T00:00:00Z")
+            retract_term_with(&held_path, "zephyr", "c1", || {
+                "2026-03-01T00:00:00Z".to_owned()
+            })
         });
         waiting.recv().unwrap();
         let mut legacy = row("zephyr", "the old cache", "2026-01-01T00:00:00Z", "5");
@@ -5416,6 +5593,208 @@ mod tests {
         );
     }
 
+    /// The stamp rides behind the lock with the read, for all three
+    /// judged writers. The fixture above can't see this defect, since
+    /// everything it files behind the lock is stamped in January and
+    /// Delete runs in March; replay sorts by the recording instant, so
+    /// those dates pass whether the stamp sat in front of the lock or
+    /// behind it. Here the instants stand half a second apart and the
+    /// main thread advances a shared clock while it holds the lock. That
+    /// staging is deterministic on correct code rather than merely
+    /// likely: the waiting writer can't call the clock until it holds
+    /// the lock, and it can't hold the lock until the main thread has
+    /// advanced the clock and dropped it, so no sleep or timeout belongs
+    /// in it. A scratch probe of the parent, staged identically with
+    /// each caller's early stamp, left Delete's term standing, left the
+    /// judged definition in front of the meaning it superseded, and left the
+    /// accepted proposal pending.
+    #[test]
+    fn the_recording_stamp_sits_behind_the_lock_with_the_read() {
+        let early = "2026-02-01T00:00:00Z";
+        let middle = "2026-02-01T00:00:00.500Z";
+        let late = "2026-02-01T00:00:01Z";
+
+        // Delete: meanings in both scopes filed while it waited,
+        // stamped after the instant its route would once have taken.
+        let dir = crate::testing::TempDir::new("history-stamp-delete");
+        let path = glossary_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let clock = std::sync::Arc::new(std::sync::Mutex::new(early.to_owned()));
+        let held_clock = std::sync::Arc::clone(&clock);
+        let (started, waiting) = std::sync::mpsc::channel();
+        let lock = lock_store(&path).unwrap();
+        let held_path = path.clone();
+        let delete = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            retract_term_with(&held_path, "zephyr", "c1", move || {
+                held_clock.lock().unwrap().clone()
+            })
+        });
+        waiting.recv().unwrap();
+        let mut legacy = row("zephyr", "the old cache", middle, "5");
+        legacy.channel = None;
+        for held in [
+            legacy,
+            row("zephyr", "filed while delete waited", middle, "15"),
+        ] {
+            append_synced(
+                &events_beside(&path),
+                format!(
+                    "{}\n",
+                    event_line(&HistoryEvent::Definition(DefinitionEvent::from_row(
+                        &held, None, None
+                    )))
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        }
+        *clock.lock().unwrap() = late.to_owned();
+        drop(lock);
+        assert_eq!(delete.join().unwrap().unwrap(), 2, "both scopes retracted");
+        let history = load_history(dir.path());
+        assert!(
+            !history
+                .term_histories()
+                .iter()
+                .any(|term| term.norm == "zephyr"),
+            "Delete reported success over a term that stands"
+        );
+        let retractions: Vec<_> = history
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                HistoryEvent::Retraction(held) => Some(held.recorded.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            retractions,
+            [late, late],
+            "one stamp, taken behind the lock"
+        );
+
+        // A judged definition: the standing meaning arrived while it
+        // waited, and its row arrives with no stamp of its own.
+        let dir = crate::testing::TempDir::new("history-stamp-judged");
+        let path = glossary_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let clock = std::sync::Arc::new(std::sync::Mutex::new(early.to_owned()));
+        let held_clock = std::sync::Arc::clone(&clock);
+        let (started, waiting) = std::sync::mpsc::channel();
+        let lock = lock_store(&path).unwrap();
+        let held_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            append_judged_with(
+                &held_path,
+                Some("c1"),
+                "moonbase",
+                &row("moonbase", "the crew", "", "20"),
+                move || held_clock.lock().unwrap().clone(),
+                |row, standing| {
+                    HistoryEvent::Definition(DefinitionEvent::from_row(row, None, standing))
+                },
+            )
+        });
+        waiting.recv().unwrap();
+        let standing = DefinitionEvent::from_row(
+            &row("moonbase", "the nightly sweep", middle, "10"),
+            None,
+            None,
+        );
+        append_synced(
+            &events_beside(&path),
+            format!(
+                "{}\n",
+                event_line(&HistoryEvent::Definition(standing.clone()))
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        *clock.lock().unwrap() = late.to_owned();
+        drop(lock);
+        assert!(writer.join().unwrap().unwrap());
+        let terms = load_history(dir.path()).for_channel("c1");
+        assert_eq!(
+            definitions(&terms[0]),
+            ["the nightly sweep", "the crew"],
+            "the judged definition never became the standing gloss"
+        );
+        let current = &terms[0].current().unwrap().event;
+        assert_eq!(current.supersedes.as_deref(), Some(standing.id.as_str()));
+        assert_eq!(current.recorded, late);
+        // The stamp landed on the row before `make` ran, so the dates
+        // derived from it describe that instant rather than the row's
+        // empty `created`.
+        assert_eq!(current.effective_ms, Some(ms(late)));
+        assert!(!current.start_known);
+
+        // A decision: the proposal it names arrived while the CLI
+        // waited, which its deterministic id is what makes nameable.
+        // The moved-standing refusal can't catch this one, since the
+        // pending check behind the lock finds the proposal and every
+        // check then passes.
+        let dir = crate::testing::TempDir::new("history-stamp-decide");
+        let path = glossary_path(dir.path());
+        let first = append_definition(
+            &path,
+            &row(
+                "gate",
+                "the validation runner",
+                "2026-01-01T00:00:00Z",
+                "10",
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        let proposal = ProposalEvent::coding_agent(
+            &row("gate", "the queue in front of the runner", middle, "20"),
+            None,
+            Some(first.id),
+            false,
+        );
+        let proposal_id = proposal.id.clone();
+        let state = dir.path().to_owned();
+        let clock = std::sync::Arc::new(std::sync::Mutex::new(early.to_owned()));
+        let held_clock = std::sync::Arc::clone(&clock);
+        let (started, waiting) = std::sync::mpsc::channel();
+        let lock = lock_store(&path).unwrap();
+        let writer = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            decide_with(
+                &state,
+                &proposal_id,
+                true,
+                "the coding agent",
+                DecisionRole::CodingAgent,
+                "",
+                &BTreeSet::new(),
+                move || held_clock.lock().unwrap().clone(),
+            )
+        });
+        waiting.recv().unwrap();
+        append_synced(
+            &events_beside(&path),
+            format!("{}\n", event_line(&HistoryEvent::Proposal(proposal))).as_bytes(),
+        )
+        .unwrap();
+        *clock.lock().unwrap() = late.to_owned();
+        drop(lock);
+        let decision = writer.join().unwrap().unwrap();
+        assert_eq!(decision.recorded, late);
+        let history = load_history(dir.path());
+        assert!(
+            history.pending_proposals().is_empty(),
+            "the CLI printed success and the proposal stands undecided"
+        );
+        assert_eq!(
+            definitions(&history.for_channel("c1")[0]),
+            ["the validation runner", "the queue in front of the runner"]
+        );
+    }
+
     /// Two ordering costs, pinned so a later sort change flips them only
     /// on purpose. The kind rank inside one instant keeps a moved
     /// proposal ahead of its decision, and it clears a relearn recorded
@@ -5440,7 +5819,10 @@ mod tests {
             None,
         )
         .unwrap();
-        retract_term(&path, "moonbase", "c1", "2026-02-01T00:00:00Z").unwrap();
+        retract_term_with(&path, "moonbase", "c1", || {
+            "2026-02-01T00:00:00Z".to_owned()
+        })
+        .unwrap();
         append_definition(
             &path,
             &row(

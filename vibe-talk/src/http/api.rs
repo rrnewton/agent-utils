@@ -4355,11 +4355,14 @@ pub async fn glossary_delete(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let _ = ops::allowed_channel(&state, &channel_id).await?;
     let term = request.term.unwrap_or(request.selected);
-    // The migration, the scopes and every retraction under one lock in
-    // one blocking task (`#3456`): the append waits for the store lock
-    // and syncs the store, so a hung CLI holding that lock shouldn't
-    // also hold an async worker, and collecting the scopes outside the
-    // lock left a meaning another process had just filed standing. A
+    // The migration, the scopes, the recording stamp and every
+    // retraction under one lock in one blocking task (`#3456`): the
+    // append waits for the store lock and syncs the store, so a hung
+    // CLI holding that lock shouldn't also hold an async worker.
+    // Collecting the scopes outside the lock left a meaning another
+    // process had just filed standing, and so did stamping here, since
+    // replay orders by the stamp rather than by who appended first and
+    // a meaning stamped later could win the lock first. A
     // failure answers as one, too. An append refuses outright where the
     // pass ahead of it can't normalize the store, so discarding the
     // result turned every Delete on such a store into a silent no-op
@@ -4374,7 +4377,6 @@ pub async fn glossary_delete(
                 &crate::glossary_dynamic::glossary_path(&dir),
                 &held_term,
                 &held_channel,
-                &jiff::Timestamp::now().to_string(),
             )
         })
         .await

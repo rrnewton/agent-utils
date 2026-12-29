@@ -263,7 +263,9 @@ pub fn row_line(row: &DynamicEntry) -> String {
 /// definition site itself was written wants
 /// [`crate::glossary_history::append_definition`] instead, since a row
 /// alone can only date a meaning by the answer's date or by when it
-/// was recorded.
+/// was recorded. The row's own stamp travels either way, because no
+/// production caller files through here and this isn't the judged path
+/// that stamps behind the lock with a standing read.
 ///
 /// Best-effort by contract, like the unknown-terms log: callers warn and
 /// continue on error; a lookup never fails because the glossary write did.

@@ -4593,6 +4593,12 @@ pub async fn extract_reply(
         definition: definition.clone(),
         source: Some(source.clone()),
         model: model.to_string(),
+        // This stamp belongs to the unconditional definition below,
+        // which appends against the snapshot and names no superseded
+        // meaning (`#3456`). The judged proposal doesn't use it:
+        // `append_judged` overwrites its own clone behind the lock, so
+        // one row can serve both branches without either claiming the
+        // other's instant.
         created: jiff::Timestamp::now().to_string(),
         deleted: false,
         case_sensitive: false,
@@ -4612,11 +4618,13 @@ pub async fn extract_reply(
         // proposal a person decides (`#3456`).
         if let Some(dir) = &dir {
             if !crate::glossary_history::same_definition(&entry.definition, &definition) {
-                // The standing read and the append under one lock in one
-                // blocking task, for the lookup append's reason and so
-                // the proposal isn't judged against a meaning that moved
-                // between the two. The reader still gets the reviewed
-                // gloss where the store refuses, but the lost proposal
+                // The standing read, the recording stamp and the append
+                // under one lock in one blocking task, for the lookup
+                // append's reason and so the proposal isn't judged
+                // against a meaning that moved between them, or stamped
+                // in front of one filed while it waited. The reader
+                // still gets the reviewed gloss where the store
+                // refuses, but the lost proposal
                 // gets a line in the log rather than silence.
                 let (dir, row, site_ms, channel, norm) = (
                     dir.clone(),
@@ -4630,10 +4638,11 @@ pub async fn extract_reply(
                         &crate::glossary_dynamic::glossary_path(&dir),
                         Some(&channel),
                         &norm,
-                        |standing| {
+                        &row,
+                        |row, standing| {
                             crate::glossary_history::HistoryEvent::Proposal(
                                 crate::glossary_history::ProposalEvent::coding_agent(
-                                    &row, site_ms, standing, true,
+                                    row, site_ms, standing, true,
                                 ),
                             )
                         },
