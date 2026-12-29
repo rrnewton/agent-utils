@@ -43237,22 +43237,12 @@ def _verify_eden_archive_files(
     return None
 
 
-def _eden_verify_scratch(
-    runner: eden.Runner, parent: Path, prefix: str
-) -> Path:
-    scratch = Path(tempfile.mkdtemp(prefix=prefix, dir=str(parent)))
-    scratch.rmdir()
-    rc, _out, stderr = runner(["sl", "init", str(scratch)])
-    if rc != 0:
-        raise Refusal(f"Eden salvage verification scratch init failed: {stderr.strip()}")
-    return scratch
-
 
 def _eden_scratch_isolated(path: Path) -> bool:
     """Whether a verification scratch owns its Sapling store (#2824).
 
     Sapling local clones share the source store through
-    `.hg/sharedpath`, so unbundle/goto/import in a clone writes
+    `.hg/sharedpath`, so unbundle/import in a clone writes
     into the live store every sibling checkout sees (an imported
     hidden draft becomes visible there). A scratch built with
     `sl init` owns its store; this proves it before any write:
@@ -43335,11 +43325,9 @@ def _eden_store_inodes(store: Path) -> set[tuple[int, int]]:
 def _eden_clone_isolation_proven(scratch: Path, source: Path) -> bool:
     """Prove a clone scratch shares no store with its source (#2824).
 
-    A fresh `sl init` scratch cannot `goto` a public root commit
-    pulled from an Eden backing: Sapling's update needs the
-    initial commit the backing's graph segments do not transfer
-    on a narrow pull. A clone transfers the whole graph, so the
-    patch proof clones, then proves sharing is off: no sharedpath
+    The local-clone route (#3500), for a backing with no remote
+    upstream to clone lazily. Sharing is proven off before any
+    import: no sharedpath
     out of the scratch, every hardlinked store file broken by
     copying it, and no store inode shared with the source store
     afterwards.
@@ -43372,10 +43360,11 @@ def _eden_verification_is_full(verification: Mapping[str, object]) -> bool:
     """Whether every salvaged item carries its full proof (#2824).
 
     Full proof is: every archived file re-hashed, the bundle
-    unbundled in an isolated scratch with its exact node set,
-    parents and phases, every draft patch import-verified, and
+    proved from its own bytes with its exact node set and draft
+    parents (#3500), every draft patch import-verified, and
     the working-copy patch apply-verified. A bundle-only draft
-    (merge, or parent unavailable in the scratch) and a
+    (merge, extras a patch doesn't carry, a diff trailer Sapling
+    won't import, or parent unavailable in the scratch) and a
     sha256-only working-copy patch are downgraded proof: the
     bundle proof plus the re-hash still preserve the work (the
     bundle reconstructs the draft; the byte-copied files carry
@@ -43441,6 +43430,7 @@ def _verify_eden_archive(
     full: bool = True,
     expected_parents: Sequence[_EdenParentEntry] | None = None,
     expected_custody: Sequence[_EdenCustodyEntry] | None = None,
+    bytes_runner: eden.BytesRunner | None = None,
 ) -> dict[str, object]:
     with _eden_item_stretch("Eden proof"):
         return _verify_eden_archive_timed(
@@ -43451,6 +43441,7 @@ def _verify_eden_archive(
             full=full,
             expected_parents=expected_parents,
             expected_custody=expected_custody,
+            bytes_runner=bytes_runner,
         )
 
 
@@ -43463,6 +43454,7 @@ def _verify_eden_archive_timed(
     full: bool = True,
     expected_parents: Sequence[_EdenParentEntry] | None = None,
     expected_custody: Sequence[_EdenCustodyEntry] | None = None,
+    bytes_runner: eden.BytesRunner | None = None,
 ) -> dict[str, object]:
     """Read back one Eden salvage archive (#2824).
 
@@ -43470,24 +43462,28 @@ def _verify_eden_archive_timed(
     receipt's records to ones the caller holds independently, as
     ``_verify_eden_archive_files`` describes.
 
-    Every archived file is re-hashed; the bundle is unbundled into a
-    store-isolated scratch repository seeded with its public bases
-    and checked for the exact node set with parents and phases;
-    draft patches are imported exactly in a second store-isolated
-    scratch (a clone whose sharing is proven off -- no sharedpath,
-    hardlinks broken, no shared store inodes -- so its imports
-    cannot leak into every sibling checkout sharing the source
-    store) where the chain is importable (merges, and drafts whose
-    extras a patch doesn't carry, are covered by the bundle proof
-    and marked bundle-only); the working-copy
-    patch is applied at the
-    source revision and its files compared, executable bits
+    Every archived file is re-hashed; the bundle is proved from its
+    own bytes (#3500), every revision it carries hashed to its
+    node and its commit set and draft parents checked exactly,
+    with the recorded phase judged as recorded, since the bytes
+    carry no phase;
+    draft patches are imported exactly, without a working copy,
+    in a store-isolated scratch -- a lazy clone of the backing's
+    remote upstream where one stands, with the bundle unbundled
+    into it and its draft set checked, or a local clone whose
+    sharing is proven off -- where the chain is importable
+    (merges, and drafts whose extras a patch doesn't carry, are
+    covered by the bundle proof and marked bundle-only); the
+    working-copy patch is applied at the source revision the same
+    way and its files compared by scoped reads, executable bits
     included. Isolation is asserted before any scratch write and
     fails closed. Returns the verification record, with per-item
     proof levels; a failed check is named in it, never raised
     past this record.
     """
 
+    if bytes_runner is None:
+        bytes_runner = _eden_remove_bytes_runner
     verification: dict[str, object] = {
         "files": "verified",
         "bundle": "none",
@@ -43517,123 +43513,321 @@ def _verify_eden_archive_timed(
         return _eden_finish_verification(verification)
     manifest = _manifest_from_receipt(receipt, archive_dir)
     bundle_info = receipt.get("bundle")
+    _note_eden_call_context(
+        manifest,
+        bundle_bytes=(
+            bundle_info.get("bytes") if isinstance(bundle_info, Mapping)
+            and isinstance(bundle_info.get("bytes"), int) else None
+        ),
+        patch_bytes=sum(
+            (archive_dir / _as_str(
+                _as_mapping(item, "Eden salvage receipt draft").get("patch"),
+                "receipt draft.patch",
+            )).stat().st_size
+            for item in _as_list(receipt.get("drafts"), "Eden salvage receipt.drafts")
+            if (archive_dir / _as_str(
+                _as_mapping(item, "Eden salvage receipt draft").get("patch"),
+                "receipt draft.patch",
+            )).is_file()
+        ) or None,
+    )
     patch_results: list[dict[str, object]] = []
     lossy: frozenset[str] = frozenset()
+    draft_entries = [
+        _as_mapping(item, "Eden salvage receipt draft")
+        for item in _as_list(receipt.get("drafts"), "Eden salvage receipt.drafts")
+    ]
     scratch_root = Path(tempfile.mkdtemp(prefix=".eden-verify-", dir=str(archive_dir.parent)))
     try:
         if isinstance(bundle_info, Mapping):
-            graph = _eden_verify_scratch(runner, scratch_root, "graph-")
-            if not _eden_scratch_isolated(graph):
-                return fail(
-                    "scratch-isolation",
-                    "bundle-proof scratch is not store-isolated; "
-                    "refusing to unbundle into a shared store",
-                )
-            if manifest.bases:
-                seed = scratch_root / "seed.bundle"
-                rc, _out, stderr = runner(
-                    list(eden.seed_bundle_command(str(source), manifest.bases, seed))
-                )
-                if rc != 0:
-                    return fail("bundle-seed", stderr.strip())
-                rc, _out, stderr = runner(["sl", "-R", str(graph), "unbundle", str(seed)])
-                if rc != 0:
-                    return fail("bundle-seed", stderr.strip())
-            before = eden.scratch_nodes(runner, str(graph))
+            # The bundle proves itself from its own bytes (#3500).
+            # This used to seed a scratch with the public bases and
+            # their whole ancestry and unbundle into it, which on a
+            # large lazy repository spent the whole pool moving
+            # public history to check a handful of drafts, and the
+            # before/after node set then enumerated that history
+            # again. Every revision the bundle carries now has to
+            # hash to its node, its changed-path trees and files,
+            # its merge roots and every entry the carried parents
+            # let the reader compare have to stand in it, the commit
+            # set has to be exactly the recorded bundle nodes, and
+            # each draft's parents have to be the recorded ones.
+            # Phase is another thing the bytes don't carry, since Sapling
+            # writes no phase part
+            # into these bundles, and unbundling only ever showed
+            # Sapling's default for a commit nobody published, so
+            # the recorded draft phase is judged as recorded rather
+            # than dressed up as a reading of the archive.
             bundle_path = archive_dir / _as_str(bundle_info.get("path"), "receipt bundle.path")
-            rc, _out, stderr = runner(
-                ["sl", "-R", str(graph), "unbundle", str(bundle_path)]
-            )
-            if rc != 0:
-                return fail("bundle-unbundle", stderr.strip() or "sl unbundle failed")
-            after = eden.scratch_nodes(runner, str(graph))
-            if after - before != set(manifest.bundle_nodes):
+            if (
+                bundle_info.get("bases") != list(manifest.bases)
+                or bundle_info.get("nodes") != list(manifest.bundle_nodes)
+            ):
                 return fail(
                     "bundle-node-set",
-                    "unbundled node set does not match the recorded bundle nodes",
+                    "the receipt's bundle row doesn't name the manifest's "
+                    "bases and bundle nodes",
                 )
             try:
-                found = eden.draft_parents(
-                    runner, str(graph), tuple(draft.node for draft in manifest.drafts)
+                contents = eden.read_bundle_contents(
+                    bundle_path, defer_unresolved_files=True
                 )
             except eden.EdenError as exc:
-                return fail("bundle-parents", str(exc))
+                return fail("bundle-contents", str(exc))
+            if set(contents.commits) != set(manifest.bundle_nodes):
+                return fail(
+                    "bundle-node-set",
+                    "the bundle's commit set does not match the recorded "
+                    "bundle nodes",
+                )
             for draft in manifest.drafts:
-                observed = found[draft.node]
-                if observed.parents != draft.parents:
+                observed = contents.commits.get(draft.node)
+                if observed is None or observed.parents != draft.parents:
                     return fail(
                         "bundle-parents",
                         f"draft {draft.node} parents changed in the bundle",
                     )
-                if observed.phase != "draft":
+                if draft.phase != "draft":
                     return fail(
                         "bundle-phase",
-                        f"draft {draft.node} is {observed.phase} after unbundle",
+                        f"draft {draft.node} is recorded {draft.phase}, "
+                        "not a draft this bundle preserves",
                     )
-            verification["bundle"] = "verified"
-            # Which drafts a patch can't reproduce, read from the
-            # bundle itself (#3372): the graph scratch holds the
-            # lossless commits, so an archive whose checkout is gone
-            # answers the same way and no receipt field has to change.
-            try:
-                lossy = eden.drafts_with_unexported_extras(
-                    runner, str(graph), tuple(draft.node for draft in manifest.drafts)
+            # The changed files only a base could explain, placed
+            # from outside the bytes or not at all (#3500 cold
+            # review). Sapling writes no file revision where only
+            # a mode moved against a public base, and those bytes
+            # are the bytes a missing file group leaves, so the
+            # reader hands exactly those paths over rather than
+            # refusing an honest chmod or waving a hollow bundle
+            # through. The draft's own exported patch answers
+            # first, since it stands in the archive and a gone
+            # checkout then answers the same way; an intermediate
+            # ancestor has no patch, and a scoped diff in the
+            # source -- the mount, or the backing a recovery
+            # falls back to -- answers for it. Only the three-line
+            # mode shape counts, beside an empty diff against one
+            # parent of a merge. Both are proofs about content and
+            # mode rather than about the file node, and the delta
+            # review priced the difference: a forced copy of an
+            # identical file beside a chmod writes a new revision
+            # carrying copy metadata and still answers with those
+            # three lines, while an empty merge diff says the
+            # content and mode match a parent's without saying the
+            # merge took that parent's node whole. The work itself
+            # still stands, because the content is the parent's and
+            # the tree records the mode it carries now, and
+            # ``import --exact`` catches a draft Sapling will
+            # import. A bundle-only draft -- a trailer, extras, a
+            # merge -- keeps the limit, so the receipt records
+            # these as mode-only files and the guide claims no
+            # more. A path neither answer places fails here by
+            # name, which is also what an ancestor's chmod does
+            # once the checkout and the backing are both gone,
+            # since the recorded row is a record rather than
+            # evidence anything reads back.
+            patches_by_node = {
+                draft.node: archive_dir / _as_str(
+                    entry.get("patch"), "receipt draft.patch"
                 )
-            except eden.EdenError as exc:
-                return fail("bundle-parents", str(exc))
-        # Patch and working-copy verification in a store-isolated
-        # clone scratch (#2824 cold review): the clone transfers
-        # the whole commit graph (a narrow pull into an `sl init`
-        # scratch cannot goto a public root commit from an Eden
-        # backing), and sharing is proven off before any write --
-        # no sharedpath out of the scratch, hardlinked store
-        # files broken, no store inode shared with the source --
-        # so goto/import cannot leak into every sibling checkout
-        # sharing the source store. The bundle is deliberately
-        # not unbundled here, and its unbundle return code is
-        # never discarded: the graph proof above already checks
-        # it. Import --exact recomputes each commit hash from its
-        # patch at its recorded parent and aborts when the patch
-        # does not reproduce it, whether or not the node was
-        # already present in the clone. Drafts import in revision
-        # order, so a draft parent is imported (or, for a merge
-        # parent, already cloned) before its child needs it; a
-        # parent absent from the clone is pulled. A parent neither
-        # cloned nor pullable downgrades the draft to bundle-only, and
-        # so does an extra the export doesn't carry (#3372), since
-        # `import --exact` there refuses an archive that lost nothing.
+                for draft, entry in zip(manifest.drafts, draft_entries, strict=True)
+            }
+            mode_only: list[dict[str, object]] = []
+            for item in contents.unresolved_files:
+                evidence = None
+                patch_path = patches_by_node.get(item.commit)
+                if patch_path is not None and patch_path.is_file() and (
+                    eden.patch_changes_only_mode(patch_path.read_bytes(), item.path)
+                ):
+                    evidence = "patch"
+                parents = contents.commits[item.commit].parents
+                for parent in parents if evidence is None else ():
+                    rc, stdout, _err = runner([
+                        "sl", "-R", str(source), "diff", "--git",
+                        "-r", parent, "-r", item.commit, "--",
+                        f"path:{item.path}",
+                    ])
+                    if rc == 0 and (
+                        eden.diff_changes_only_mode(stdout)
+                        or (len(parents) > 1 and not stdout.strip())
+                    ):
+                        evidence = f"source diff against {parent}"
+                        break
+                if evidence is None:
+                    return fail(
+                        "bundle-contents",
+                        f"the bundle doesn't carry {item.path} file "
+                        f"revision {item.node}, which commit {item.commit} "
+                        "changed, and neither its patch nor the source "
+                        "shows only its mode changed",
+                    )
+                mode_only.append({
+                    "commit": item.commit, "path": item.path,
+                    "node": item.node, "evidence": evidence,
+                })
+            if mode_only:
+                verification["bundle_mode_only_files"] = mode_only
+            verification["bundle"] = "verified"
+            verification["bundle_revisions"] = {
+                "commits": len(contents.commits),
+                "files": contents.file_revisions,
+                "trees": contents.tree_revisions,
+                "bases": list(manifest.bases),
+            }
+            # Which drafts a patch can't reproduce, read from the
+            # bundle itself (#3372, kept by #3500): the commit text
+            # carries the extras, so an archive whose checkout is
+            # gone answers the same way and no receipt field has to
+            # change. A default branch writes no extra at all.
+            lossy = frozenset(
+                draft.node for draft in manifest.drafts
+                if set(contents.commits[draft.node].extras) - {"branch"}
+            )
+        # Patch and working-copy proof in a store-isolated scratch,
+        # without a working copy (#3500). The old scratch cloned
+        # the mount and checked parents out in it, and the real
+        # backing priced both halves out of reach: a local clone
+        # copies gigabytes of lazy store and then aborts, because
+        # its default path is the local mount while its graph wants
+        # a remote peer, and a full goto in a working clone hit
+        # Sapling's agent tree limit after fetching gigabytes and
+        # materializing nothing. Where the backing names a remote
+        # upstream, the scratch is a lazy no-update clone of that
+        # upstream instead -- megabytes, its own store, the drafts
+        # absent until the bundle is unbundled into it -- and the
+        # draft set before and after, read with auto-pull off so a
+        # bare hash can't pull the draft from the server, proves
+        # Sapling accepts the bundle against the bases the upstream
+        # holds. A backing with no remote keeps the local clone
+        # whose sharing is proven off, since a repository small
+        # enough to hold locally is the case that clone prices
+        # honestly. Either way nothing checks a tree out:
+        # ``import --exact --bypass`` recomputes each draft from
+        # its patch at its recorded parent, damaged patches
+        # included, and the working-copy patch rides a synthesized
+        # header at the source revision so Sapling applies it
+        # there and scoped reads compare the result.
         #
-        # The clone runs only where something needs proving in it
-        # (#3187): an importable draft patch, or a working-copy patch
-        # to apply. It used to run
-        # unconditionally, so a custody-only archive -- a receipt
-        # and nothing else -- paid for a clone of the whole backing
-        # graph, and so did an archive of untracked files or of a
-        # merge the bundle already proved. Nothing about the proof
-        # levels changes, because the merges below still read
-        # bundle-only and an absent patch still reads none.
-        draft_entries = [
-            _as_mapping(item, "Eden salvage receipt draft")
-            for item in _as_list(receipt.get("drafts"), "Eden salvage receipt.drafts")
-        ]
+        # The scratch runs only where something needs proving in
+        # it (#3187): an importable draft patch, or a working-copy
+        # patch. Custody-only, untracked-only, merge-only and
+        # extras-only archives don't pay for a clone at all, and
+        # their proof levels don't change.
         patch_info = receipt.get("working_copy_patch")
         clone: Path | None = None
+
+        def scratch_nodes(revset: str) -> set[str] | None:
+            assert clone is not None
+            rc, stdout, _err = runner([
+                "sl", "-R", str(clone), "log", "--hidden", "-r", revset,
+                "-T", "{node}\n",
+            ])
+            if rc != 0:
+                return None
+            return {
+                line.strip() for line in stdout.splitlines()
+                if eden._NODE_RE.fullmatch(line.strip())
+            }
+
+        def present(node: str) -> bool:
+            return node == "null" or scratch_nodes(f"present({node})") == {node}
+
         if isinstance(patch_info, Mapping) or any(
             len(draft.parents) <= 1 and draft.node not in lossy
             for draft in manifest.drafts
         ):
             clone = scratch_root / "patch-clone"
+            upstream = eden.backing_facts(Path(manifest.backing_repo))[
+                "default_path"
+            ]
+            lazy = isinstance(upstream, str) and eden._is_remote_path(upstream)
             rc, _out, stderr = runner(
-                ["sl", "clone", "--noupdate", str(source), str(clone)]
+                ["sl", "clone", "-U", str(upstream), str(clone)] if lazy
+                else ["sl", "clone", "--noupdate", str(source), str(clone)]
             )
             if rc != 0:
                 return fail("patch-scratch", stderr.strip() or "sl clone failed")
-            if not _eden_clone_isolation_proven(clone, source):
+            isolated = (
+                _eden_scratch_isolated(clone) if lazy
+                else _eden_clone_isolation_proven(clone, source)
+            )
+            if not isolated:
                 return fail(
                     "scratch-isolation",
                     "patch-proof scratch is not store-isolated; "
-                    "refusing to goto/import in a shared store",
+                    "refusing to import in a shared store",
                 )
+            if lazy and isinstance(bundle_info, Mapping):
+                # A selective clone doesn't promise the bases
+                # (#3500 cold review). The priced one held its base
+                # as a public node, because that base stood behind
+                # a bookmark the clone follows, but nothing in the
+                # clone's contract puts every maximal public
+                # ancestor there and ``pull`` had left the call sets
+                # with the seed. Only a base the scratch doesn't
+                # hold is pulled, by name, so the ordinary route
+                # keeps its calls and a stranded slot gets the one
+                # narrow route that can finish it. The drafts can't
+                # ride along: the bases are public by construction,
+                # auto-pull stays off, and the draft set is read
+                # after this, before the unbundle.
+                missing_bases = [
+                    base for base in manifest.bases if not present(base)
+                ]
+                if missing_bases:
+                    rc, _out, stderr = runner([
+                        "sl", "-R", str(clone), "pull",
+                        *(item for base in missing_bases for item in ("-r", base)),
+                    ])
+                    if rc != 0 or any(
+                        not present(base) for base in missing_bases
+                    ):
+                        return fail(
+                            "bundle-bases",
+                            stderr.strip() or (
+                                "the lazy scratch doesn't hold bases "
+                                + ", ".join(missing_bases)
+                            ),
+                        )
+                    verification["bundle_bases_pulled"] = missing_bases
+                before = scratch_nodes("draft()")
+                bundle_path = archive_dir / _as_str(
+                    bundle_info.get("path"), "receipt bundle.path"
+                )
+                rc, _out, stderr = runner(
+                    ["sl", "-R", str(clone), "unbundle", str(bundle_path)]
+                )
+                if rc != 0:
+                    return fail("bundle-unbundle", stderr.strip() or "sl unbundle failed")
+                after = scratch_nodes("draft()")
+                if before is None or after is None or not (
+                    set(manifest.bundle_nodes) <= after
+                ):
+                    return fail(
+                        "bundle-node-set",
+                        f"the lazy scratch doesn't hold the bundle it "
+                        f"unbundled as drafts (before "
+                        f"{None if before is None else len(before)}, after "
+                        f"{None if after is None else len(after)}, missing "
+                        f"{sorted(set(manifest.bundle_nodes) - (after or set()))})",
+                    )
+                verification["bundle_unbundle"] = {
+                    "drafts_before": len(before),
+                    "drafts_after": len(after),
+                    "bundle_nodes_before": len(
+                        set(manifest.bundle_nodes) & before
+                    ),
+                }
+                # Phase from Sapling itself, where the upstream
+                # answered: the bytes carried none, and the scratch
+                # now holds the drafts as drafts or it doesn't.
+                for draft in manifest.drafts:
+                    if draft.node not in after:
+                        return fail(
+                            "bundle-phase",
+                            f"draft {draft.node} isn't a draft in the "
+                            "verification scratch",
+                        )
         for draft, entry in zip(manifest.drafts, draft_entries, strict=True):
             if len(draft.parents) > 1:
                 patch_results.append({
@@ -43650,28 +43844,48 @@ def _verify_eden_archive_timed(
                     ),
                 })
                 continue
-            assert clone is not None  # the clone runs for an importable draft
+            assert clone is not None  # the scratch runs for an importable draft
             parent = draft.parents[0] if draft.parents else "null"
-            rc, _out, _err = runner(["sl", "-R", str(clone), "goto", parent])
-            if rc != 0:
-                runner(["sl", "-R", str(clone), "pull", "-r", parent, str(source)])
-                rc, _out, _err = runner(["sl", "-R", str(clone), "goto", parent])
-            if rc != 0:
+            if not present(parent):
                 patch_results.append({
                     "node": draft.node, "result": "bundle-only",
                     "reason": "parent unavailable in the verification scratch",
                 })
                 continue
             patch_path = archive_dir / _as_str(entry.get("patch"), "receipt draft.patch")
-            rc, _out, stderr = runner(
-                ["sl", "-R", str(clone), "import", "--exact", str(patch_path)]
-            )
+            rc, _out, stderr = runner([
+                "sl", "-R", str(clone), "import", "--exact", "--bypass",
+                str(patch_path),
+            ])
+            if rc != 0 and "Differential Revision" in stderr:
+                # A site guard won't let an agent create a commit
+                # carrying a diff trailer, even in a scratch that
+                # only proves a patch, so the draft downgrades by
+                # name instead of failing an archive that lost
+                # nothing. The guard fires before Sapling judges
+                # the patch, though, and the cold review watched a
+                # trailer patch with a damaged hunk earn this same
+                # refusal: the import check below never sees a
+                # trailer draft, and this comment shouldn't claim
+                # it does. What carries the draft is the bundle,
+                # whose named revisions the proof above already
+                # read as far as the bytes go, beside a patch whose
+                # sha256 was re-hashed against the
+                # receipt. Prose naming the phrase and a plain
+                # damaged patch both failed as damaged in that
+                # probe, so the discrimination is the guard's own
+                # wording rather than the phrase alone.
+                patch_results.append({
+                    "node": draft.node, "result": "bundle-only",
+                    "reason": (
+                        "Sapling won't import a patch carrying a diff "
+                        "trailer; covered by the bundle proof"
+                    ),
+                })
+                continue
             if rc != 0:
                 return fail(f"patch-import:{draft.node}", stderr.strip())
-            rc, stdout, _err = runner(
-                ["sl", "-R", str(clone), "log", "-r", ".", "-T", "{node}"]
-            )
-            if rc != 0 or stdout.strip() != draft.node:
+            if not present(draft.node):
                 return fail(
                     f"patch-import:{draft.node}",
                     "import --exact did not reproduce the recorded commit",
@@ -43679,82 +43893,122 @@ def _verify_eden_archive_timed(
             patch_results.append({"node": draft.node, "result": "import-verified"})
         verification["patches"] = patch_results
         if isinstance(patch_info, Mapping):
-            assert clone is not None  # the clone runs for a working-copy patch
-            rc, _out, _err = runner(
-                ["sl", "-R", str(clone), "goto", manifest.source_revision]
-            )
-            if rc != 0:
-                runner([
-                    "sl", "-R", str(clone), "pull", "-r",
-                    manifest.source_revision, str(source),
-                ])
-                rc, _out, _err = runner(
-                    ["sl", "-R", str(clone), "goto", manifest.source_revision]
-                )
-            if rc != 0:
+            assert clone is not None  # the scratch runs for a working-copy patch
+            if not present(manifest.source_revision):
                 verification["working_copy_patch"] = "sha256-only"
             else:
+                # No checkout: reset moves the scratch's parent to
+                # the source revision without touching files, a
+                # synthesized header lets --bypass apply the diff
+                # there, and scoped reads judge the commit it made.
+                children = f"children({manifest.source_revision}) & draft()"
+                before = scratch_nodes(children)
+                rc, _out, stderr = runner([
+                    "sl", "-R", str(clone), "reset", "-k",
+                    manifest.source_revision,
+                ])
+                if rc != 0:
+                    return fail("working-copy-patch", stderr.strip())
                 patch_path = archive_dir / _as_str(
                     patch_info.get("path"), "receipt patch.path"
                 )
-                rc, _out, stderr = runner(
-                    ["sl", "-R", str(clone), "import", "--no-commit", str(patch_path)]
+                proof_patch = scratch_root / "working-copy-proof.patch"
+                proof_patch.write_bytes(
+                    b"# SL changeset patch\n"
+                    b"# User wrkslots verification <wrkslots@example.invalid>\n"
+                    b"# Date 0 0\n# Parent  "
+                    + manifest.source_revision.encode()
+                    + b"\nworking-copy patch proof\n\n"
+                    + patch_path.read_bytes()
                 )
+                rc, _out, stderr = runner([
+                    "sl", "-R", str(clone), "import", "--bypass",
+                    str(proof_patch),
+                ])
                 if rc != 0:
                     return fail("working-copy-patch", stderr.strip())
-                for file_entry in manifest.entries:
-                    if file_entry.status not in "MA":
-                        continue
-                    applied = clone.joinpath(*file_entry.path.split("/"))
-                    if file_entry.kind == "symlink":
-                        if not applied.is_symlink() or os.readlink(applied) != file_entry.target:
-                            return fail(
-                                "working-copy-patch",
-                                f"applied patch does not reproduce {file_entry.path}",
-                            )
-                    elif file_entry.kind == "file":
-                        try:
-                            digest, _size = _sha256_regular_file(
-                                applied, f"applied patch file {file_entry.path}"
-                            )
-                        except Refusal:
-                            return fail(
-                                "working-copy-patch",
-                                f"applied patch does not reproduce {file_entry.path}",
-                            )
-                        if digest != file_entry.sha256:
-                            return fail(
-                                "working-copy-patch",
-                                f"applied patch does not reproduce {file_entry.path}",
-                            )
-                        # Content alone does not prove the patch:
-                        # the executable bit is part of the file
-                        # the archive preserves. Copied files are
-                        # covered by the same content comparison
-                        # (the patch carries the copy's content);
-                        # directory entries carry no patch content
-                        # and are preserved by the archived copies.
-                        if bool(
-                            applied.stat(follow_symlinks=False).st_mode & 0o111
-                        ) != file_entry.executable:
-                            return fail(
-                                "working-copy-patch",
-                                f"applied patch does not reproduce the "
-                                f"executable bit of {file_entry.path}",
-                            )
-                for file_entry in manifest.entries:
-                    # Only an sl rm removal is encoded in the patch;
-                    # a missing (!) file is preserved by the parent
-                    # archive (a filenode record in an older
-                    # archive), and sl diff does not encode its
-                    # absence (#2824, #3187).
+                after = scratch_nodes(children)
+                made = sorted(after - before) if before is not None and after else []
+                if len(made) != 1:
+                    return fail(
+                        "working-copy-patch",
+                        "the working-copy patch didn't make exactly one "
+                        "commit at the source revision",
+                    )
+                applied_node = made[0]
+                changed = [
+                    entry for entry in manifest.entries
+                    if entry.status in ("M", "A", "R") and entry.kind in ("file", "symlink", "missing")
+                ]
+                records: dict[str, eden.VersionedFile] = {}
+                for start in range(0, len(changed), 200):
+                    chunk = changed[start:start + 200]
+                    rc, stdout, stderr = runner([
+                        "sl", "--cwd", str(clone), "-R", str(clone), "files",
+                        "-v", "-0", "-r", applied_node, "--",
+                        *(f"path:{entry.path}" for entry in chunk),
+                    ])
+                    try:
+                        found = eden.parse_files_verbose_print0(stdout)
+                    except eden.EdenError as exc:
+                        return fail("working-copy-patch", str(exc))
+                    # A removal's expected answer is an absence, so
+                    # a read that didn't answer can't stand in for
+                    # one (#3500 cold review): this call used to
+                    # drop its code and its stderr, and a tree fetch
+                    # that couldn't reach the server would have
+                    # verified every removal in the copy.
+                    refusal = eden.files_answer_refusal(
+                        rc, stderr, [entry.path for entry in chunk],
+                        found, applied_node,
+                    )
+                    if refusal is not None:
+                        return fail("working-copy-patch", refusal)
+                    records.update({record.path: record for record in found})
+                for file_entry in changed:
                     if file_entry.status == "R":
-                        applied = clone.joinpath(*file_entry.path.split("/"))
-                        if applied.exists() or applied.is_symlink():
+                        # Only an sl rm removal is encoded in the
+                        # patch; a missing (!) file is preserved by
+                        # the parent archive, and sl diff does not
+                        # encode its absence (#2824, #3187).
+                        if file_entry.path in records:
                             return fail(
                                 "working-copy-patch",
                                 f"applied patch leaves removed {file_entry.path} present",
                             )
+                        continue
+                    applied = records.get(file_entry.path)
+                    if applied is None or applied.size != file_entry.size:
+                        return fail(
+                            "working-copy-patch",
+                            f"applied patch does not reproduce {file_entry.path}",
+                        )
+                    if file_entry.kind == "symlink":
+                        if applied.flag != "l":
+                            return fail(
+                                "working-copy-patch",
+                                f"applied patch does not reproduce {file_entry.path}",
+                            )
+                    elif file_entry.kind != "file":
+                        continue
+                    elif (applied.flag == "x") != file_entry.executable:
+                        return fail(
+                            "working-copy-patch",
+                            "applied patch does not reproduce the "
+                            f"executable bit of {file_entry.path}",
+                        )
+                    digest = hashlib.sha256()
+                    rc, total, _err = bytes_runner([
+                        "sl", "--cwd", str(clone), "-R", str(clone), "cat",
+                        "-r", applied_node, "--", f"path:{file_entry.path}",
+                    ], file_entry.size, digest.update)
+                    if rc != 0 or total != file_entry.size or (
+                        digest.hexdigest() != file_entry.sha256
+                    ):
+                        return fail(
+                            "working-copy-patch",
+                            f"applied patch does not reproduce {file_entry.path}",
+                        )
                 verification["working_copy_patch"] = "verified"
     except eden.EdenError as exc:
         return fail("bundle-node-set", str(exc))
@@ -43854,6 +44108,7 @@ def _salvage_eden_checkout_timed(
         )
     if not manifest.needed:
         return None
+    _note_eden_call_context(manifest)
     mount = _stored_path(config, checkout.path, "checkout path")
     root = archive_root or _default_salvage_archive_root(config)
     checked = _local_salvage_archive_root(config, str(root))
@@ -44041,6 +44296,23 @@ def _salvage_eden_checkout_timed(
                     "bytes": size,
                     "bases": list(manifest.bases),
                     "nodes": list(manifest.bundle_nodes),
+                    # The archive is drafts against held bases
+                    # (#3500), not a self-contained repository.
+                    # Outside the manifest digest, so an older
+                    # reader ignores it and verifies as it always
+                    # did, seed bundle and all.
+                    "restore_requires": (
+                        "a Sapling repository holding the bases; the "
+                        "bundle carries the drafts and the trees and "
+                        "file revisions Sapling wrote for them, merge "
+                        "roots included, and never the public "
+                        "ancestry behind those nodes. Untouched "
+                        "entries and subtrees below a merge root "
+                        "whose parent stands with the bases aren't "
+                        "proved by its bytes, and a mode-only file "
+                        "proves its content and mode rather than its "
+                        "file node"
+                    ),
                 }
                 for index, draft in enumerate(manifest.drafts):
                     patch_name = f"patches/{index:03d}-{draft.node}.patch"
@@ -44074,6 +44346,7 @@ def _salvage_eden_checkout_timed(
                 staging, receipt, runner=runner, source=mount, full=True,
                 expected_parents=manifest.parents,
                 expected_custody=manifest.unjudged_custody,
+                bytes_runner=bytes_runner,
             )
         except _EdenRemovalBudgetRefusal:
             raise
@@ -62258,22 +62531,28 @@ _EDEN_OFFLINE_CONFIGS = (
     "remotefilelog.pullprefetch=false",
     "remotefilelog.dolfsprefetch=false",
     "remotefilelog.retryprefetch=false",
+    # A proof read mustn't pull the commit it's checking for
+    # (#3500): in a lazy scratch that never saw the bundle, a bare
+    # hash lookup fetched the draft from the server, so the check
+    # would have passed without the archive carrying anything.
+    "ui.autopullcommits=false",
 )
 
 
 #: Sapling's removal-path calls, by what sizes them (#3494). A probe
 #: or a revset that needs longer than its cap isn't answering, while a
-#: data call moves whatever the slot's own work weighs -- the bundle
-#: and its seed, an export, the working-copy diff, one parent file,
-#: and the unbundle, clone, pull, goto and import that prove them --
+#: data call moves whatever the slot's own work weighs -- the drafts
+#: bundle, an export, a diff, one file's bytes, and the clone,
+#: pull of a missing base, unbundle, reset and import that prove
+#: the patches --
 #: so one number for both refused honest bundles on a loaded host
 #: with most of the pool unspent. A subcommand in neither set is a
 #: call nobody budgeted, and ``_eden_call_cap`` refuses it by name
 #: rather than letting it inherit a guess.
-_EDEN_PROBE_SL_COMMANDS = frozenset({"files", "init", "log", "root", "status"})
+_EDEN_PROBE_SL_COMMANDS = frozenset({"files", "log", "root", "status"})
 _EDEN_DATA_SL_COMMANDS = frozenset({
-    "bundle", "cat", "clone", "diff", "export", "goto", "import",
-    "pull", "unbundle",
+    "bundle", "cat", "clone", "diff", "export", "import", "pull",
+    "reset", "unbundle",
 })
 
 #: Global Sapling options whose value rides as the next argument, so
@@ -62283,25 +62562,35 @@ _SL_GLOBAL_VALUE_OPTIONS = frozenset({
 })
 
 
-def _sl_subcommand(argv: Sequence[str]) -> str | None:
-    """The subcommand of one ``sl`` argv, or None where none stands.
+def _sl_subcommand_at(argv: Sequence[str]) -> int | None:
+    """Where one ``sl`` argv's subcommand stands, or None.
 
     A flag this doesn't know is skipped on its own, so a value it
     carried separately would read as the subcommand and then refuse
     as unbudgeted. That fails closed where guessing at Sapling's
     whole global grammar could quietly price a data call as a probe.
+    The position comes back beside the name because a mount path
+    can be spelled like a subcommand, and searching the argv for
+    the name again would find the path first (#3500 cold review).
     """
 
-    rest = list(argv[1:])
-    while rest:
-        item = rest.pop(0)
+    index = 1
+    while index < len(argv):
+        item = argv[index]
         if item in _SL_GLOBAL_VALUE_OPTIONS:
-            if not rest:
-                return None
-            rest.pop(0)
+            index += 2
         elif not item.startswith("-"):
-            return item
+            return index
+        else:
+            index += 1
     return None
+
+
+def _sl_subcommand(argv: Sequence[str]) -> str | None:
+    """The subcommand of one ``sl`` argv, or None where none stands."""
+
+    index = _sl_subcommand_at(argv)
+    return None if index is None else argv[index]
 
 
 def _eden_offline_argv(argv: Sequence[str]) -> list[str]:
@@ -62700,6 +62989,119 @@ _EDEN_RECOVERY_BUDGETS: contextvars.ContextVar[
     dict[Path, _EdenRemovalBudget] | None
 ] = contextvars.ContextVar("wrkslots_eden_recovery_budgets", default=None)
 
+#: What this removal's salvage holds, for refusal wording (#3500).
+#: Salvage notes it once the manifest stands and verification notes
+#: it again with the archive's sizes, so a timed-out data call can
+#: name the draft count and the bytes beside itself instead of
+#: leaving the next reader to reconstruct them from staging. The
+#: budget scope clears it, since a later slot's calls mustn't
+#: inherit this one's counts.
+_EDEN_CALL_CONTEXT: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "wrkslots_eden_call_context", default=None
+)
+
+
+def _note_eden_call_context(
+    manifest: _EdenManifest, *, bundle_bytes: int | None = None,
+    patch_bytes: int | None = None,
+) -> None:
+    parts = [
+        f"{len(manifest.drafts)} owned drafts",
+        f"{len(manifest.bundle_nodes)} bundle nodes",
+        "bases " + (", ".join(manifest.bases) or "none"),
+        f"{len(manifest.entries)} working-copy entries",
+    ]
+    if bundle_bytes is not None:
+        parts.append(f"drafts.bundle {bundle_bytes} bytes")
+    if patch_bytes is not None:
+        parts.append(f"patches {patch_bytes} bytes")
+    if manifest.wc_patch:
+        parts.append(f"working-copy patch {len(manifest.wc_patch)} bytes")
+    _EDEN_CALL_CONTEXT.set("; ".join(parts))
+
+
+def _eden_call_label(argv: Sequence[str]) -> str:
+    """One removal call, named for what it moves (#3500).
+
+    The old label was the first six arguments, which made the
+    drafts bundle and the verification seed bundle that used to
+    follow it read identically -- ``sl -R <mount> bundle -r <one
+    node>`` -- so fifteen real refusals couldn't say which call
+    had spent the pool, and settling it took the owning team's
+    staging directories. A data call now names its kind, its
+    revisions or its file and size, and the salvage context that
+    sizes it, which is the reading #3373
+    eden-salvage-call-bounds asked for beside each refusal.
+    """
+
+    command = list(argv)
+    label = " ".join(command[:6])
+    if command[:1] == ["sl"]:
+        at = _sl_subcommand_at(command)
+        subcommand = command[at] if at is not None else None
+        rest = command[at + 1:] if at is not None else []
+        def values(flag: str) -> list[str]:
+            return [
+                rest[index + 1] for index, item in enumerate(rest[:-1])
+                if item == flag
+            ]
+        def sized(path: str) -> str:
+            try:
+                return f"{path} ({Path(path).stat().st_size} bytes)"
+            except OSError:
+                return path
+        if subcommand == "bundle" and rest:
+            dest = rest[-1]
+            kind = (
+                "drafts bundle" if Path(dest).name == "drafts.bundle"
+                else "bundle"
+            )
+            bases = values("--base")
+            label = (
+                f"{kind}: {len(values('-r'))} requested revisions "
+                f"against bases {', '.join(bases) or 'none'}, to {dest} "
+                f"({' '.join(command[:4])} ...)"
+            )
+        elif subcommand == "clone" and len(rest) >= 2:
+            label = f"verification clone of {rest[-2]} to {rest[-1]}"
+        elif subcommand == "import" and rest:
+            exact = "--exact" in rest
+            label = (
+                f"patch import {'--exact ' if exact else ''}"
+                f"of {sized(rest[-1])}"
+            )
+        elif subcommand == "export":
+            label = f"draft export of {', '.join(values('-r')) or 'a draft'}"
+        elif subcommand == "unbundle" and rest:
+            label = f"bundle unbundle of {sized(rest[-1])} into the lazy scratch"
+        elif subcommand == "reset" and rest:
+            label = f"verification scratch reset to {rest[-1]}"
+        elif subcommand == "cat":
+            # Parent bytes and the applied working-copy commit
+            # both read a file this way, so the label names the
+            # revision and path rather than picking one of them.
+            label = f"file read {' '.join(rest[-2:])}"
+        elif subcommand == "diff":
+            label = (
+                f"scoped diff of {' '.join(values('-r'))} "
+                f"{' '.join(item for item in rest if item.startswith('path:'))}"
+                if values("-r") else "working-copy diff"
+            )
+        elif subcommand == "pull":
+            label = f"pull of missing bases {', '.join(values('-r')) or 'none'}"
+        context = _EDEN_CALL_CONTEXT.get()
+        if context and subcommand in _EDEN_DATA_SL_COMMANDS:
+            label += f" [{context}]"
+    return label
+
+
+def _host_load() -> str:
+    try:
+        one, five, fifteen = os.getloadavg()
+    except OSError:
+        return "host load unavailable"
+    return f"host load {one:g}/{five:g}/{fifteen:g}"
+
 
 @contextlib.contextmanager
 def _eden_removal_budget_scope(
@@ -62708,9 +63110,11 @@ def _eden_removal_budget_scope(
     """Install ``budget`` for one removal, restoring any outer one."""
 
     token = _EDEN_REMOVAL_BUDGET.set(budget)
+    context = _EDEN_CALL_CONTEXT.set(None)
     try:
         yield budget
     finally:
+        _EDEN_CALL_CONTEXT.reset(context)
         _EDEN_REMOVAL_BUDGET.reset(token)
 
 
@@ -62840,7 +63244,8 @@ def _eden_budgeted_external(
         pool = f"per-call ({phase})"
     if allowance <= 0:
         raise budget._refusal(
-            f"Eden removal budget spent before {label}", phase, pool
+            f"Eden removal budget spent before {label}; {_host_load()}",
+            phase, pool,
         )
     with _eden_item_stretch("Eden call"):
         started = _wall_now()
@@ -62849,7 +63254,8 @@ def _eden_budgeted_external(
         except subprocess.TimeoutExpired:
             budget._charge(label, phase, locked, max(0.0, _wall_now() - started))
             raise budget._refusal(
-                f"Eden removal call timed out after {allowance:g} seconds: {label}",
+                f"Eden removal call timed out after {allowance:g} seconds: "
+                f"{label}; {_host_load()}",
                 phase,
                 pool,
             ) from None
@@ -62926,7 +63332,7 @@ def _eden_remove_runner(argv: Sequence[str]) -> tuple[int, str, str]:
             raise Refusal(f"Eden removal call failed: {exc}") from exc
 
     return _eden_budgeted_external(
-        " ".join(list(argv)[:6]), _eden_call_cap(argv), run
+        _eden_call_label(argv), _eden_call_cap(argv), run
     )
 
 
@@ -62952,7 +63358,7 @@ def _eden_remove_bytes_runner(
             raise Refusal(f"Eden removal call failed: {exc}") from exc
 
     return _eden_budgeted_external(
-        " ".join(list(argv)[:6]), _eden_call_cap(argv), run
+        _eden_call_label(argv), _eden_call_cap(argv), run
     )
 
 

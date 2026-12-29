@@ -1800,6 +1800,14 @@ class _StubEdenRemoval:
         if argv[0] == "sl":
             if "status" in argv:
                 return (0, "", "")
+            if "diff" in argv:
+                # Real Sapling diffs a clean copy empty, and an
+                # untracked or missing file doesn't change that
+                # (#3500 gate). This used to fall through to the
+                # revision below, so the salvage archived those
+                # 40 characters as a working-copy patch and the
+                # old --no-commit check verified it vacuously.
+                return (0, "", "")
             if "id" in argv:
                 # Real Sapling prints the 12-char short hash (#2827).
                 return (0, REV[:12], "")
@@ -1955,7 +1963,13 @@ class _StubEdenSalvage(_StubEdenRemoval):
                         f"{path}: no such file in rev" for path in missing
                     ),
                 )
-            if "diff" in argv and self.parents:
+            if "diff" in argv:
+                # Empty whether or not parents stand here (#3500
+                # gate). Clean and untracked-only copies really
+                # diff empty; a tracked stub's patch proof belongs
+                # to the real Sapling fixtures in
+                # test_eden_salvage.py, which is why the tracked
+                # case already answered empty.
                 return (0, "", "")
             if "id" in argv:
                 return (0, ("b" * 40)[:12], "")
@@ -2676,6 +2690,10 @@ def test_eden_remove_moved_revision_salvages_before_locks(
     assert receipt["source_revision"] == "b" * 40
     assert receipt["result"] == "verified"
     assert receipt["bundle"] is None
+    # A clean copy carries no patch and pays for no clone (#3500).
+    assert receipt["working_copy_patch"] is None
+    assert receipt["verification"]["working_copy_patch"] == "none"
+    assert not any("clone" in argv or "import" in argv for argv in daemon.calls)
     sl_calls = [argv for argv in daemon.calls if argv and argv[0] == "sl"]
     assert sl_calls and all(
         "extensions.commitcloud=!" in argv for argv in sl_calls
@@ -2724,6 +2742,13 @@ def test_eden_remove_dirty_salvages_and_unauthorized_refuses_naming_paths(
     receipts = list(config.control.rglob("wrkslots-salvage/**/receipt.json"))
     assert len(receipts) == 1
     assert (receipts[0].parent / "files" / "notes.txt").read_text() == "untracked\n"
+    # The re-hash is an untracked file's whole proof (#3500): real
+    # Sapling excludes it from the diff, so there's no patch to
+    # import and no scratch to clone for it.
+    receipt = json.loads(receipts[0].read_text())
+    assert receipt["working_copy_patch"] is None
+    assert receipt["verification"]["working_copy_patch"] == "none"
+    assert not any("clone" in argv or "import" in argv for argv in daemon.calls)
 
 
 def test_removal_argv_never_lists_the_revision(
@@ -7871,7 +7896,6 @@ def test_eden_data_calls_take_the_pool_and_probes_keep_their_cap(
         ["sl", "-R", "/m", "log", "-r", ".", "-T", "{node}"],
         ["sl", "--cwd", "/m", "-R", "/m", "files", "-v", "-0"],
         ["sl", "--cwd", "/m", "root"],
-        ["sl", "init", "/scratch"],
     )
     data = (
         ["sl", "-R", "/m", "bundle", "-r", REV, "/a/drafts.bundle"],
@@ -7880,9 +7904,8 @@ def test_eden_data_calls_take_the_pool_and_probes_keep_their_cap(
         ["sl", "-R", "/m", "diff", "--git"],
         ["sl", "--cwd", "/m", "-R", "/m", "cat", "-r", REV, "--", "path:a"],
         ["sl", "clone", "--noupdate", "/m", "/c"],
-        ["sl", "-R", "/c", "pull", "-r", REV, "/m"],
-        ["sl", "-R", "/c", "goto", REV],
-        ["sl", "-R", "/c", "import", "--exact", "/a/p.patch"],
+        ["sl", "-R", "/c", "reset", "-k", REV],
+        ["sl", "-R", "/c", "import", "--exact", "--bypass", "/a/p.patch"],
     )
     budget = wrkslots_cli._EdenRemovalBudget(slot="eden-a")
     budget.pre_destructive_seconds = 133.0
@@ -7926,6 +7949,88 @@ def test_eden_data_calls_take_the_pool_and_probes_keep_their_cap(
         assert "timed out after 767 seconds" in str(caught.value)
         assert "pool=pre-destructive" in str(caught.value)
         assert "the bound has no flag to raise it" in str(caught.value)
+
+
+def test_eden_refusals_name_their_call_counts_sizes_and_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3500: nobody needs staging archaeology to name a bundle again.
+
+    The old label was six arguments, so a drafts bundle and the
+    seed bundle that used to follow it read identically, and
+    #3373 eden-salvage-call-bounds' first criterion -- counts,
+    sizes and host load beside the call -- stayed unmet through
+    fifteen real refusals. Each data call now names its kind and
+    the salvage that sizes it, with the load at the refusal.
+    """
+
+    clock = _fake_clock(monkeypatch)
+    monkeypatch.setattr(os, "getloadavg", lambda: (82.0, 78.0, 69.0))
+    patch = tmp_path / "000.patch"
+    patch.write_bytes(b"x" * 1234)
+    bundle = tmp_path / "drafts.bundle"
+    bundle.write_bytes(b"y" * 5678)
+
+    def hang(
+        argv: Sequence[str], timeout: float | None = None
+    ) -> tuple[int, str, str]:
+        assert timeout is not None
+        clock[0] += timeout
+        raise subprocess.TimeoutExpired(list(argv), timeout)
+
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", hang)
+    budget = wrkslots_cli._EdenRemovalBudget(slot="eden-a")
+    with wrkslots_cli._eden_removal_budget_scope(budget):
+        wrkslots_cli._EDEN_CALL_CONTEXT.set(
+            "3 owned drafts; 3 bundle nodes; bases " + REV
+            + "; 9 working-copy entries; drafts.bundle 5678 bytes"
+        )
+        cases = (
+            (["sl", "-R", "/m", "bundle", "-r", REV, "-r", REV,
+              "--base", REV, str(bundle)],
+             ("drafts bundle: 2 requested revisions", "3 owned drafts")),
+            (["sl", "clone", "-U", "upstream.invalid/repo", "/c"],
+             ("verification clone of upstream.invalid/repo",)),
+            (["sl", "-R", "/c", "unbundle", str(bundle)],
+             ("bundle unbundle", "5678 bytes")),
+            (["sl", "-R", "/c", "import", "--exact", "--bypass", str(patch)],
+             ("patch import --exact", "1234 bytes")),
+            (["sl", "-R", "/c", "reset", "-k", REV],
+             ("verification scratch reset",)),
+        )
+        for argv, phrases in cases:
+            budget.pre_destructive_seconds = 0.0
+            with pytest.raises(
+                wrkslots_cli._EdenRemovalBudgetRefusal
+            ) as caught:
+                wrkslots_cli._eden_remove_runner(argv)
+            for phrase in (*phrases, "host load 82/78/69", "pool=pre-destructive"):
+                assert phrase in str(caught.value), (phrase, caught.value)
+        # A spent pool names the call it refused before, too.
+        budget.pre_destructive_seconds = wrkslots_cli._EDEN_PRE_DESTRUCTIVE_SECONDS
+        with pytest.raises(wrkslots_cli._EdenRemovalBudgetRefusal) as caught:
+            wrkslots_cli._eden_remove_runner(cases[0][0])
+        assert "drafts bundle" in str(caught.value)
+        assert "host load 82/78/69" in str(caught.value)
+    # The next slot doesn't inherit this one's counts.
+    assert wrkslots_cli._EDEN_CALL_CONTEXT.get() is None
+    # A mount spelled like a subcommand doesn't become one, and
+    # the calls #3500 added or widened name themselves: a file
+    # read isn't always a parent, a scoped diff isn't the working
+    # copy's, and a missing base's pull says which base.
+    label = wrkslots_cli._eden_call_label(
+        ["sl", "-R", "bundle", "bundle", "-r", REV, "--base", REV, str(bundle)]
+    )
+    assert "drafts bundle: 1 requested revisions" in label
+    assert wrkslots_cli._eden_call_label(
+        ["sl", "--cwd", "/c", "-R", "/c", "cat", "-r", REV, "--", "path:a.txt"]
+    ).startswith("file read")
+    assert wrkslots_cli._eden_call_label(
+        ["sl", "-R", "/m", "diff", "--git", "-r", REV, "-r", REV, "--", "path:a.txt"]
+    ).startswith("scoped diff")
+    assert wrkslots_cli._eden_call_label(
+        ["sl", "-R", "/c", "pull", "-r", REV]
+    ) == f"pull of missing bases {REV}"
 
 
 def _lsof_stream(

@@ -10,8 +10,12 @@ runner. Nothing here creates or removes a checkout by itself.
 
 from __future__ import annotations
 
+import bz2
 import errno
+import hashlib
 import inspect
+import io
+import itertools
 import json
 import os
 import re
@@ -21,9 +25,11 @@ import stat
 import subprocess
 import sys
 import time
+import zlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 #: Per-host cap on OUTER Eden checkouts (#1566). Checkouts inside the
 #: worktrees image are bounded by the image's disk and are reported
@@ -624,6 +630,171 @@ def parse_files_verbose_print0(text: str) -> tuple[VersionedFile, ...]:
     return tuple(found)
 
 
+def files_answer_refusal(
+    rc: int, stderr: str, requested: Sequence[str],
+    found: Sequence[VersionedFile], node: str,
+) -> str | None:
+    """Why one scoped ``sl files`` call didn't answer, or None (#3500).
+
+    Sapling's exit code alone can't say this, which is exactly how
+    a removal-only working copy could verify on a read that never
+    landed: an absent path among present ones returns 0 with its
+    complaint on stderr, the same paths all absent return 1, and a
+    bad revision also returns 1 with a no-such-file line naming
+    that other revision. The stderr is therefore judged beside
+    the code, against the paths and the revision this call asked
+    for. Every line has to be one requested path's no-such-file
+    note at the requested revision, beside the one warning
+    Sapling prints where a requested name itself looks like a
+    glob -- ``a[1].txt`` or ``star*.txt``, present or absent --
+    since that read answered perfectly and refusing it would fail
+    a working copy for touching a bracketed filename. Every
+    requested path has to come back as a record, as a directory
+    holding records (a removed file can leave a directory of its
+    name behind), or as one of those notes, and the code has to be
+    the one Sapling gives for that shape, which the warning
+    doesn't move. A tree fetch that can't reach the server leaves
+    an abort or a silence, and neither stands in for a removal
+    here.
+    """
+
+    want = list(dict.fromkeys(requested))
+    returned = [record.path for record in found]
+    if len(returned) != len(set(returned)):
+        return "Sapling named a path twice"
+    for path in returned:
+        if not any(path == item or path.startswith(item + "/") for item in want):
+            return f"Sapling returned {path}, which nobody requested"
+    absent: list[str] = []
+    warned: list[str] = []
+    for line in stderr.splitlines():
+        # Sapling's exact wording for a requested path, once: a
+        # warning naming another path, a repeat, or any other
+        # warning still refuses below.
+        warning = next(
+            (
+                item for item in want
+                if line == (
+                    f"warning: possible glob in non-glob pattern "
+                    f"'path:{item}', did you mean 'glob:path:{item}'?"
+                )
+            ),
+            None,
+        )
+        if warning is not None and warning not in warned:
+            warned.append(warning)
+            continue
+        match = next(
+            (
+                item for item in want
+                if line.startswith(f"{item}: no such file in rev ")
+                and len(line.rsplit(" ", 1)[1]) >= 6
+                and node.startswith(line.rsplit(" ", 1)[1])
+            ),
+            None,
+        )
+        if match is None or match in absent:
+            return f"Sapling's files read didn't answer cleanly: {line}"
+        absent.append(match)
+    for path in want:
+        present = path in returned or any(
+            item.startswith(path + "/") for item in returned
+        )
+        if present == (path in absent):
+            return (
+                f"Sapling's files read didn't answer for {path}"
+                if not present else
+                f"Sapling called {path} absent beside its own record"
+            )
+    if rc != (0 if returned else 1):
+        return (
+            f"Sapling's files read returned {rc} beside "
+            f"{len(returned)} records"
+            + (f": {stderr.strip()}" if stderr.strip() else "")
+        )
+    return None
+
+
+def diff_changes_only_mode(text: str) -> bool:
+    """Whether one scoped git diff changed a mode and nothing else (#3500).
+
+    The exact three-line shape Sapling writes for a mode change,
+    with no hunk behind it. That shape is a proof about content
+    and mode, and it isn't a proof about the file node. A forced
+    copy of an identical file beside a chmod writes a new file
+    revision carrying copy metadata, yet Sapling still answers
+    with these three lines, and the scoped diff and the patch show
+    the copy nowhere. So this says the content stands with the
+    parent under a new mode; it doesn't say the parent held this
+    node, and the callers and the guide have to claim only that.
+    A content change, a rename or copy into the path and a
+    deletion each write a different shape, so none of them can
+    borrow what this check grants.
+    """
+
+    lines = text.splitlines()
+    if len(lines) != 3 or not lines[0].startswith("diff --git "):
+        return False
+    old = re.fullmatch(r"old mode ([0-7]{6})", lines[1])
+    new = re.fullmatch(r"new mode ([0-7]{6})", lines[2])
+    return old is not None and new is not None and old.group(1) != new.group(1)
+
+
+def patch_changes_only_mode(patch: bytes, path: str) -> bool:
+    """Whether an exported patch's section for ``path`` is mode-only (#3500).
+
+    The section is found by the path itself rather than by parsing
+    git's path grammar back apart, since the caller already knows
+    which path it's asking about and a space in a name shouldn't
+    make the answer a guess. It has to hold the two mode lines
+    and then end, where a hunk or anything else Sapling writes for
+    changed content keeps the section going. Like the scoped
+    diff, this places the content and the mode rather than the
+    file node, because a new revision carrying only copy metadata
+    exports as the same three lines.
+
+    A commit message can quote a section too, and that takes one
+    more rule than reading the last exact header. The real section
+    for a rename or a copy into the path is ``a/old b/path``, so it
+    never displaces a quoted ``a/path b/path`` mode section in the
+    message above it, and the quote would otherwise place a file
+    the bundle lost. A later section whose destination is the path
+    therefore refuses the patch as evidence, whatever it says. The
+    source side can't carry that rule: a commit that chmods a file
+    and copies it somewhere later in the alphabet writes the
+    file's own mode section first and ``a/path b/z`` after it, and
+    a quote above the real section is already settled by taking
+    the last exact header.
+    """
+
+    lines = patch.decode("utf-8", "surrogateescape").splitlines()
+    header = f"diff --git a/{path} b/{path}"
+    # The last such header, since a commit message can quote one
+    # and Sapling writes one section a path, after the message.
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index]
+        if line != header:
+            continue
+        # The destination ends a git header, which is what makes
+        # this readable without parsing a spaced name back apart.
+        # A destination that merely ends in `` b/<path>`` -- a
+        # name holding that text -- refuses the patch too; the
+        # scoped diff in the source is the answer for one.
+        if any(
+            later.startswith("diff --git a/")
+            and later.endswith(f" b/{path}")
+            for later in lines[index + 1:]
+        ):
+            return False
+        rest = lines[index + 1:index + 4]
+        return (
+            len(rest) >= 2
+            and diff_changes_only_mode("\n".join([header, *rest[:2]]))
+            and (len(rest) == 2 or not rest[2] or rest[2].startswith("diff --git "))
+        )
+    return False
+
+
 def _present_revset(nodes: Sequence[str]) -> str:
     return " + ".join(f"present({node})" for node in nodes)
 
@@ -733,53 +904,6 @@ def draft_parents(
     return found
 
 
-def drafts_with_unexported_extras(
-    runner: Runner, mount: str, nodes: Sequence[str]
-) -> frozenset[str]:
-    """Drafts whose patch can't reproduce their node (#3372).
-
-    A commit's hash covers its extras, and ``sl export --git``
-    carries only the branch among them, so an amended or rebased
-    draft -- one holding ``mutpred`` and its companions -- fails
-    ``import --exact`` as damaged through no fault of the archive.
-    The bundle is lossless and its proof checks the exact node,
-    parents and phase, which is why verification marks these drafts
-    bundle-only and keeps the patch as the readable record. Any
-    extra beyond the branch counts, since naming the rewrite keys
-    Sapling happens to write today would leave the next one refusing.
-    """
-
-    if not nodes:
-        return frozenset()
-    text = _run_log(
-        runner, mount, _present_revset(nodes),
-        "{node} {extras % '{key},'}\\n", hidden=True,
-    )
-    found: dict[str, tuple[str, ...]] = {}
-    for line in text.splitlines():
-        node, _space, keys = line.partition(" ")
-        if _NODE_RE.fullmatch(node):
-            found[node] = tuple(key for key in keys.split(",") if key)
-    missing = [node for node in nodes if node not in found]
-    if missing:
-        raise EdenError(
-            f"Sapling draft(s) not known to the store at {mount}: "
-            + ", ".join(missing)
-        )
-    return frozenset(
-        node for node, keys in found.items() if set(keys) - {"branch"}
-    )
-
-
-def scratch_nodes(runner: Runner, mount: str) -> frozenset[str]:
-    """Every node a scratch repository holds, hidden included (#2824)."""
-
-    text = _run_log(runner, mount, "all()", "{node}\n", hidden=True)
-    return frozenset(
-        line.strip() for line in text.splitlines() if _NODE_RE.fullmatch(line.strip())
-    )
-
-
 def merge_draft_record(draft: DraftInfo) -> bytes:
     """The header record that stands for a merge's patch (#3187).
 
@@ -859,18 +983,737 @@ def salvage_commands(
         commands.append((tuple(bundle_argv), None))
     return tuple(commands)
 
+# --- The drafts bundle, read back from its own bytes (#3500) ---
+#
+# Verification used to seed a scratch with the public bases and
+# their whole ancestry, then unbundle the drafts into it, which on
+# a large lazy repository asks for tens of millions of public
+# commits, their trees and their files to prove a handful of
+# drafts. Fifteen real removals spent their whole pre-destructive
+# pool on that seed while their drafts bundles took seconds, and a
+# narrow pull into a fresh scratch transfers the same ancestry on
+# a repository that isn't lazy, so neither route prices the proof
+# by the slot's own work. The bundle itself does. A Sapling v2
+# bundle carries every revision it claims as a delta against a
+# revision it also carries (in practice, against nothing), and a
+# revision's node is the SHA-1 of its parents and its text, so
+# reading the parts and hashing what they reconstruct proves the
+# archive's bytes without the checkout, the backing, a clone or
+# the network. ``sl debugbundle`` wasn't enough for this: it lists
+# the parts without hashing commit text, so a flipped content
+# byte in an uncompressed bundle still listed cleanly in the
+# probe behind this code, where unbundling and then reading the
+# commit refused it on integrity. Hashing here keeps that refusal.
+#
+# The format is judged strictly and narrowly. This reads the
+# bundles wrkslots itself writes -- ``sl bundle`` with its default
+# compression, changegroup version 02, and a treegroup where the
+# repository keeps tree manifests -- and anything else refuses by
+# name rather than being guessed at, because a proof that skips a
+# part it doesn't understand hasn't proved the bundle.
 
-def seed_bundle_command(
-    mount: str, bases: Sequence[str], dest: Path
-) -> tuple[str, ...]:
-    """A bundle holding ``bases`` and their ancestors, to seed a scratch (#2824)."""
+_NULL_NODE = b"\x00" * 20
 
-    argv: list[str] = ["sl", "-R", mount, "bundle"]
-    for base in bases:
-        argv += ["-r", base]
-    argv += ["--base", "null", str(dest)]
-    return tuple(argv)
 
+@dataclass(frozen=True)
+class BundleCommit:
+    """One commit a drafts bundle carries, hash already checked."""
+
+    node: str
+    parents: tuple[str, ...]
+    manifest: str
+    extras: tuple[str, ...]
+    changed_paths: tuple[str, ...]
+
+    @property
+    def changed_files(self) -> int:
+        """How many paths the commit's own text names as changed.
+
+        This counts ``changed_paths``, so it isn't a diff against a
+        parent. A merge may name none even though its manifest
+        differs from both parents, and an empty commit names none
+        too, so zero here doesn't mean the commit carries nothing.
+        """
+
+        return len(self.changed_paths)
+
+
+@dataclass(frozen=True)
+class BundleUnresolvedFile:
+    """A changed file the bundle's own bytes can't place (#3500).
+
+    The commit changed the path and its tree names this file
+    revision, but no file group carries it and no carried parent
+    explains it. A mode change against a public base looks exactly
+    like this, because Sapling writes no file revision where only
+    the executable bit moved, and the same bytes would stand for a
+    content change whose file group went missing. The bytes can't
+    tell those worlds apart, so the caller has to bring evidence
+    from outside them or the bundle doesn't verify.
+    """
+
+    commit: str
+    path: str
+    node: str
+
+
+@dataclass(frozen=True)
+class BundleContents:
+    """What a drafts bundle proved it carries (#3500)."""
+
+    commits: Mapping[str, BundleCommit]
+    file_revisions: int
+    tree_revisions: int
+    unresolved_files: tuple[BundleUnresolvedFile, ...] = ()
+
+
+class _Readable(Protocol):
+    def read(self, count: int = -1) -> bytes: ...
+
+
+class _BundleReader:
+    """Exact reads over a bundle's (possibly compressed) stream."""
+
+    def __init__(self, stream: _Readable) -> None:
+        self._stream = stream
+
+    def read(self, count: int) -> bytes:
+        if count < 0:
+            raise EdenError("Sapling bundle names a negative length")
+        chunks: list[bytes] = []
+        left = count
+        while left:
+            chunk = self._stream.read(left)
+            if not chunk:
+                raise EdenError("Sapling bundle ends inside a part")
+            chunks.append(chunk)
+            left -= len(chunk)
+        return b"".join(chunks)
+
+    def u32(self) -> int:
+        return int.from_bytes(self.read(4), "big")
+
+    def u16(self) -> int:
+        return int.from_bytes(self.read(2), "big")
+
+    def rest(self) -> bytes:
+        return self._stream.read()
+
+    def refuse_rest(self, where: str) -> None:
+        if self._stream.read(1):
+            raise EdenError(f"Sapling bundle has bytes past {where}")
+
+
+def _bundle_text(raw: bytes, where: str) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise EdenError(f"Sapling bundle {where} isn't UTF-8") from exc
+
+
+def _bundle_stream(path: Path) -> _BundleReader:
+    """The part stream of a v2 bundle, decompression included.
+
+    The whole stream is read and decompressed here, so the file
+    handle closes whatever happens next and a compressed stream
+    has to end where the bundle does. Sapling's ``GZ`` is a zlib
+    stream rather than a gzip file, which is why this doesn't
+    reach for ``gzip``: a bundle Sapling wrote with ``-t gzip-v2``
+    refused against that reader (#3500 cold review). The payloads
+    were already joined whole in memory, so reading the stream
+    whole doesn't change what this proof costs by an order.
+    """
+
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if data[:4] != b"HG20":
+        raise EdenError("Sapling bundle isn't a v2 bundle")
+    reader = _BundleReader(io.BytesIO(data[4:]))
+    params = _bundle_text(reader.read(reader.u32()), "stream params")
+    settings: dict[str, str] = {}
+    for item in params.split(";") if params else ():
+        key, equals, value = item.partition("=")
+        if not equals or not key or key in settings:
+            raise EdenError(
+                f"Sapling bundle stream params aren't understood: {params!r}"
+            )
+        settings[key] = value
+    if set(settings) - {"Compression"}:
+        raise EdenError(f"Sapling bundle stream params aren't understood: {params!r}")
+    compression = settings.get("Compression", "")
+    rest = reader.rest()
+    if compression in ("", "UN"):
+        return _BundleReader(io.BytesIO(rest))
+    try:
+        if compression == "BZ":
+            bzip = bz2.BZ2Decompressor()
+            stream, ended = bzip.decompress(rest), bzip.eof and not bzip.unused_data
+        elif compression == "GZ":
+            deflate = zlib.decompressobj()
+            stream = deflate.decompress(rest) + deflate.flush()
+            ended = deflate.eof and not deflate.unused_data
+        else:
+            raise EdenError(
+                f"Sapling bundle compression {compression!r} isn't understood"
+            )
+    except (OSError, zlib.error, EOFError) as exc:
+        raise EdenError(f"Sapling bundle stream doesn't decompress: {exc}") from exc
+    if not ended:
+        raise EdenError("Sapling bundle stream doesn't end where the bundle does")
+    return _BundleReader(io.BytesIO(stream))
+
+
+def _bundle_part(reader: _BundleReader) -> tuple[str, dict[str, str], bytes] | None:
+    """One bundle part: its type, parameters and joined payload."""
+
+    size = reader.u32()
+    if size == 0:
+        return None
+    header = _BundleReader(io.BytesIO(reader.read(size)))
+    kind = _bundle_text(header.read(header.read(1)[0]), "part type")
+    header.read(4)  # the part id, which no proof here depends on
+    counts = header.read(2)
+    sizes = [(header.read(1)[0], header.read(1)[0]) for _ in range(sum(counts))]
+    params: dict[str, str] = {}
+    for key_size, value_size in sizes:
+        key = _bundle_text(header.read(key_size), "part parameter")
+        if not key or key in params:
+            raise EdenError(f"Sapling bundle part {kind!r} repeats a parameter")
+        params[key] = _bundle_text(header.read(value_size), "part parameter")
+    header.refuse_rest(f"its {kind} part header")
+    payload: list[bytes] = []
+    while True:
+        chunk = reader.u32()
+        if chunk == 0:
+            break
+        payload.append(reader.read(chunk))
+    return kind, params, b"".join(payload)
+
+
+def _apply_delta(base: bytes, delta: bytes) -> bytes:
+    """A Sapling mdiff delta applied to ``base``, bounds checked."""
+
+    out = bytearray()
+    at = 0
+    last = 0
+    while at < len(delta):
+        if at + 12 > len(delta):
+            raise EdenError("Sapling bundle delta ends inside a hunk header")
+        start, end, length = (
+            int.from_bytes(delta[at + offset:at + offset + 4], "big")
+            for offset in (0, 4, 8)
+        )
+        at += 12
+        if not last <= start <= end <= len(base) or at + length > len(delta):
+            raise EdenError("Sapling bundle delta doesn't fit its base")
+        out += base[last:start]
+        out += delta[at:at + length]
+        at += length
+        last = end
+    out += base[last:]
+    return bytes(out)
+
+
+def _revision_hash(p1: bytes, p2: bytes, text: bytes) -> bytes:
+    return hashlib.sha1(min(p1, p2) + max(p1, p2) + text).digest()
+
+
+def _checked_text(
+    node: bytes, p1: bytes, p2: bytes, delta_base: bytes, delta: bytes,
+    carried: Mapping[bytes, bytes], *, raw: bool = False,
+) -> bytes:
+    """A revision's text, refused unless it hashes to its node.
+
+    A delta against a revision the bundle doesn't carry is the one
+    shape this proof can't check from the archive alone, so it
+    refuses by name instead of hashing a guess. Sapling writes
+    the bundles probed for this code with no delta base at all,
+    modified files and changed trees included.
+    """
+
+    if delta_base == _NULL_NODE:
+        text = delta if raw else _apply_delta(b"", delta)
+    elif delta_base in carried:
+        text = _apply_delta(carried[delta_base], delta)
+    else:
+        raise EdenError(
+            f"Sapling bundle revision {node.hex()} is a delta against "
+            f"{delta_base.hex()}, which the bundle doesn't carry"
+        )
+    if _revision_hash(p1, p2, text) != node:
+        raise EdenError(
+            f"Sapling bundle revision {node.hex()} doesn't hash to its node"
+        )
+    return text
+
+
+def _changegroup_revisions(
+    reader: _BundleReader,
+) -> list[tuple[bytes, bytes, bytes, bytes]]:
+    """One changegroup group, as (node, p1, p2, text) per revision."""
+
+    revisions: list[tuple[bytes, bytes, bytes, bytes]] = []
+    carried: dict[bytes, bytes] = {}
+    while True:
+        size = reader.u32()
+        if size == 0:
+            return revisions
+        if size <= 4:
+            raise EdenError("Sapling bundle revision is shorter than its length")
+        body = reader.read(size - 4)
+        if len(body) < 100:
+            raise EdenError("Sapling bundle revision is shorter than its header")
+        node, p1, p2, delta_base, _link = (
+            body[offset:offset + 20] for offset in (0, 20, 40, 60, 80)
+        )
+        if node in carried:
+            raise EdenError(f"Sapling bundle carries revision {node.hex()} twice")
+        text = _checked_text(node, p1, p2, delta_base, body[100:], carried)
+        carried[node] = text
+        revisions.append((node, p1, p2, text))
+
+
+def _bundle_commit(node: bytes, p1: bytes, p2: bytes, text: bytes) -> BundleCommit:
+    lines = text.split(b"\n")
+    if len(lines) < 3 or not _NODE_RE.fullmatch(lines[0].decode("utf-8", "replace")):
+        raise EdenError(f"Sapling bundle commit {node.hex()} has no manifest line")
+    # The third line is "timestamp timezone" plus the extras, which
+    # Sapling joins with NULs. A default branch writes no extra at
+    # all, so what stands here is exactly what a patch can't carry
+    # beyond the branch (#3372), read from the archive rather than
+    # from a checkout that may be gone.
+    _stamp, _space, rest = lines[2].partition(b" ")
+    _zone, _space, extras = rest.partition(b" ")
+    keys = tuple(
+        item.split(b":", 1)[0].decode("utf-8", "replace")
+        for item in extras.split(b"\x00") if item
+    )
+    changed = tuple(
+        line.decode("utf-8", "surrogateescape")
+        for line in itertools.takewhile(lambda line: line, lines[3:])
+    )
+    if len(changed) != len(set(changed)):
+        raise EdenError(f"Sapling bundle commit {node.hex()} changed a path twice")
+    return BundleCommit(
+        node=node.hex(),
+        parents=tuple(
+            parent.hex() for parent in (p1, p2) if parent != _NULL_NODE
+        ),
+        manifest=lines[0].decode(),
+        extras=keys,
+        changed_paths=changed,
+    )
+
+
+#: One manifest entry: the revision it names and Sapling's flag
+#: for it (nothing, ``x``, ``l``, ``t`` for a tree, ``m`` for a
+#: submodule whose node belongs to another repository).
+_ManifestEntry = tuple[bytes, str]
+
+
+def _manifest_entries(
+    text: bytes, *, flat: bool
+) -> dict[str, _ManifestEntry]:
+    """One manifest's entries, judged as strictly as its framing."""
+
+    if text and not text.endswith(b"\n"):
+        raise EdenError("Sapling bundle manifest doesn't end on an entry")
+    entries: dict[str, _ManifestEntry] = {}
+    for line in text.split(b"\n")[:-1] if text else ():
+        name, nul, rest = line.partition(b"\x00")
+        flag = rest[40:].decode("ascii", "replace")
+        if (
+            not nul or not name or b"\x00" in rest or len(rest) not in (40, 41)
+            or flag not in ("", "x", "l", "t", "m") or (flat and flag == "t")
+            or (not flat and b"/" in name)
+        ):
+            raise EdenError(f"Sapling bundle manifest entry is unreadable: {line!r}")
+        try:
+            node = bytes.fromhex(rest[:40].decode("ascii"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise EdenError(
+                f"Sapling bundle manifest entry is unreadable: {line!r}"
+            ) from exc
+        path = name.decode("utf-8", "surrogateescape")
+        if path in entries:
+            raise EdenError(f"Sapling bundle manifest names {path} twice")
+        entries[path] = (node, flag)
+    return entries
+
+
+def _treegroup_revisions(
+    payload: bytes,
+) -> dict[tuple[str, bytes], dict[str, _ManifestEntry]]:
+    """Tree entries by (directory, node), every hash checked.
+
+    The directory rides in the key because a tree's node hashes
+    its parents and its text alone, so the same node can stand in
+    two directories -- a file that becomes a directory holding a
+    familiar shape does exactly that -- and only the pair says
+    which tree a manifest entry is asking for.
+    """
+
+    reader = _BundleReader(io.BytesIO(payload))
+    trees: dict[tuple[str, bytes], dict[str, _ManifestEntry]] = {}
+    carried: dict[bytes, bytes] = {}
+    while True:
+        path = reader.read(reader.u16()).decode("utf-8", "surrogateescape")
+        history_count = reader.u32()
+        if not path and history_count == 0:
+            if reader.u32() != 0:
+                raise EdenError("Sapling bundle treegroup doesn't end cleanly")
+            reader.refuse_rest("its treegroup")
+            return trees
+        history: dict[bytes, tuple[bytes, bytes]] = {}
+        for _ in range(history_count):
+            node, p1, p2 = reader.read(20), reader.read(20), reader.read(20)
+            reader.read(20)  # the commit that introduced the tree
+            reader.read(reader.u16())  # a copy source, if one stands
+            if node in history:
+                raise EdenError(f"Sapling bundle carries tree {node.hex()} twice")
+            history[node] = (p1, p2)
+        data: set[bytes] = set()
+        for _ in range(reader.u32()):
+            node, delta_base = reader.read(20), reader.read(20)
+            delta = reader.read(int.from_bytes(reader.read(8), "big"))
+            if node not in history or node in data:
+                raise EdenError(
+                    f"Sapling bundle tree data {node.hex()} has no history"
+                )
+            data.add(node)
+            p1, p2 = history[node]
+            text = _checked_text(
+                node, p1, p2, delta_base, delta, carried, raw=True
+            )
+            carried[node] = text
+            entries = _manifest_entries(text, flat=False)
+            # Sapling repeats a tree across groups where a merge
+            # and the empty commit on it both ask for it, so an
+            # identical repeat stands and a differing one -- which
+            # one node can't honestly be -- refuses.
+            if trees.setdefault((path, node), entries) != entries:
+                raise EdenError(
+                    f"Sapling bundle carries tree {node.hex()} two ways"
+                )
+        if set(history) != data:
+            raise EdenError("Sapling bundle tree history has no data")
+
+
+def _bundle_closure(
+    commits: Mapping[str, BundleCommit],
+    manifests: Mapping[bytes, dict[str, _ManifestEntry]],
+    trees: Mapping[tuple[str, bytes], dict[str, _ManifestEntry]],
+    files: Mapping[str, set[bytes]],
+) -> tuple[BundleUnresolvedFile, ...]:
+    """The revisions the drafts name, not only the ones carried (#3500).
+
+    Hashing every revision a bundle carries doesn't prove it
+    carries the revisions its commits name, and the cold review
+    showed the difference is a real archive rather than a nicety:
+    a bundle reframed with its file groups cut away read cleanly,
+    Sapling unbundled it without a complaint, both drafts stood in
+    ``draft()``, and reading either draft's file aborted. A merge's
+    only carrier is this bundle, so what the guide and the
+    receipt claim for it needs this check behind it.
+
+    Two readings and one standing rule share the work, because
+    none of them covers the others. A commit's changed paths index
+    the content it introduced, so each one is walked through the
+    trees the bundle carries (or the flat manifest) and a path
+    that still stands has to name a carried file revision, where
+    an absent one is a deletion and unchanged entries keep
+    pointing at the bases as they should. That reading can't see
+    a conflict-free merge, though, since the merge names no files
+    while its root can name a tree neither parent held. Where
+    every parent's manifest stands in the bundle, the commit's
+    entries are therefore also compared with its parents': an
+    entry no parent held has to be carried, and the walk goes
+    deeper only where every parent's side of a directory stands
+    here too, since a subtree that stands with a public base
+    would otherwise make its untouched files look new.
+
+    The standing rule is what the delta review found missing,
+    because the ordinary merge falls between both readings. A
+    merge with one public parent has no manifest here to compare
+    against and names no files, so dropping its root segment read
+    clean, Sapling unbundled the result into ``draft()``, and
+    reading a file at the merge aborted; a merge-only bundle with
+    its whole treegroup dropped verified with no trees at all, and
+    that archive doesn't pay for a scratch, so nothing downstream
+    would catch it either. A merge's root therefore has to stand
+    in the bundle whether or not the merge changed a path. Tree
+    nodes hash their parents, so the root isn't an untouched entry
+    a base could answer for, and Sapling carries it for a
+    duplicate merge of the same parents as readily as for a first
+    one. An empty single-parent commit stays exempt, because it
+    points at its parent's own manifest and an honest bundle of
+    one on a public base carries no tree.
+
+    What the changed paths can't place comes back unresolved
+    rather than refused or waved through. A mode change against a
+    public base carries no file revision, because only the
+    executable bit moved, and its bytes are the bytes a missing
+    file group would leave. The caller brings evidence from
+    outside the bundle for exactly those paths, and that evidence
+    places the content and the mode rather than the file node,
+    which ``diff_changes_only_mode`` says plainly. Subtrees below
+    a merge's root are the other named limit, and the bytes can't
+    do better: where a parent stands with the bases, an absent
+    subtree reads the same whether it's that parent's own, which
+    a repository holding the bases can fetch and an honest
+    merge-only bundle doesn't carry, or a new combination of both
+    parents' changes in one directory, which a conflict-free
+    merge makes without naming a file. Changed-path trees, merge
+    roots and every entry the carried parents let this compare
+    are proved here; that subtree isn't, and the guide and the
+    receipt say so instead of claiming a closure down to the
+    bases.
+    """
+
+    def root(commit: BundleCommit) -> tuple[bool, dict[str, _ManifestEntry]] | None:
+        node = bytes.fromhex(commit.manifest)
+        if node in manifests:
+            return (True, manifests[node])
+        if ("", node) in trees:
+            return (False, trees[("", node)])
+        return None
+
+    roots = {node: root(commit) for node, commit in commits.items()}
+
+    def state(
+        owner: str, found: tuple[bool, dict[str, _ManifestEntry]] | None,
+        path: str, *, strict: bool,
+    ) -> tuple[str, bytes | None, str]:
+        if found is None:
+            return ("unknown", None, "")
+        flat, entries = found
+        if flat:
+            entry = entries.get(path)
+            return ("absent", None, "") if entry is None else ("file", *entry)
+        parts = path.split("/")
+        for index, part in enumerate(parts):
+            entry = entries.get(part)
+            if entry is None:
+                return ("absent", None, "")
+            node, flag = entry
+            if index == len(parts) - 1:
+                if flag == "t":
+                    if strict and (path, node) not in trees:
+                        raise EdenError(
+                            f"Sapling bundle commit {owner} changed {path}, "
+                            f"whose tree {node.hex()} the bundle doesn't carry"
+                        )
+                    return ("tree", node, flag)
+                return ("file", node, flag)
+            if flag != "t":
+                return ("absent", None, "")  # a file stands where a directory was
+            directory = "/".join(parts[:index + 1])
+            below = trees.get((directory, node))
+            if below is None:
+                if strict:
+                    raise EdenError(
+                        f"Sapling bundle commit {owner} changed {path}, but "
+                        f"the bundle doesn't carry its {directory} tree "
+                        f"{node.hex()}"
+                    )
+                return ("unknown", None, "")
+            entries = below
+        return ("absent", None, "")
+
+    unresolved: list[BundleUnresolvedFile] = []
+    for commit in commits.values():
+        # A commit that changed a file changed its tree, and a
+        # merge's root stands with nobody else however few files
+        # it names, so the bundle has to carry the manifest either
+        # one names. An empty single-parent commit can point at
+        # its parent's manifest, which stands with the bases where
+        # the parent does.
+        if (
+            commit.changed_paths or len(commit.parents) > 1
+        ) and roots[commit.node] is None:
+            raise EdenError(
+                f"Sapling bundle commit {commit.node} names manifest "
+                f"{commit.manifest}, which the bundle doesn't carry"
+            )
+        for path in commit.changed_paths:
+            kind, node, flag = state(
+                commit.node, roots[commit.node], path, strict=True
+            )
+            if kind != "file" or flag == "m" or node in files.get(path, set()):
+                continue
+            assert node is not None
+            parents = [
+                state(parent, roots.get(parent), path, strict=False)
+                for parent in commit.parents
+            ]
+            if any(item[0] == "file" and item[1] == node for item in parents):
+                continue  # a carried parent held it; only its mode moved
+            if parents and any(item[0] == "unknown" for item in parents):
+                unresolved.append(BundleUnresolvedFile(
+                    commit=commit.node, path=path, node=node.hex()
+                ))
+                continue
+            raise EdenError(
+                f"Sapling bundle commit {commit.node} changed {path}, whose "
+                f"file revision {node.hex()} the bundle doesn't carry"
+            )
+    for commit in commits.values():
+        found = roots[commit.node]
+        if found is None or not commit.parents or any(
+            roots.get(parent) is None for parent in commit.parents
+        ):
+            continue
+        flat, entries = found
+        parent_roots = [roots[parent] for parent in commit.parents]
+        if any(item is None or item[0] != flat for item in parent_roots):
+            continue
+        sides = [item[1] for item in parent_roots if item is not None]
+
+        def compare(
+            directory: str, mine: dict[str, _ManifestEntry],
+            theirs: list[dict[str, _ManifestEntry]],
+        ) -> None:
+            for name, (node, flag) in mine.items():
+                theirs_here = [side.get(name) for side in theirs]
+                if any(item is not None and item[0] == node for item in theirs_here):
+                    continue
+                path = f"{directory}/{name}" if directory else name
+                if flag == "t":
+                    below = trees.get((path, node))
+                    if below is None:
+                        raise EdenError(
+                            f"Sapling bundle commit {commit.node} names "
+                            f"{path} tree {node.hex()}, which no parent held "
+                            "and the bundle doesn't carry"
+                        )
+                    children: list[dict[str, _ManifestEntry]] = []
+                    for item in theirs_here:
+                        if item is None or item[1] != "t":
+                            children.append({})
+                        elif (child := trees.get((path, item[0]))) is None:
+                            break  # that side stands with a base; stop here
+                        else:
+                            children.append(child)
+                    else:
+                        compare(path, below, children)
+                elif flag != "m" and node not in files.get(path, set()):
+                    raise EdenError(
+                        f"Sapling bundle commit {commit.node} names {path} "
+                        f"file revision {node.hex()}, which no parent held "
+                        "and the bundle doesn't carry"
+                    )
+
+        compare("", entries, sides)
+    return tuple(unresolved)
+
+
+def read_bundle_contents(
+    path: Path, *, defer_unresolved_files: bool = False
+) -> BundleContents:
+    """Prove a drafts bundle from its own bytes (#3500).
+
+    Every commit, flat manifest, file and tree revision the bundle
+    carries is reconstructed and hashed to its node, and the
+    changed-path trees and files, the merge roots and every entry
+    its carried parents let it compare have to stand in it too
+    (``_bundle_closure``, since a bundle with no file groups at
+    all, or a merge with no root, unbundles happily without that
+    check). The framing has to end exactly where the parts say it
+    does, so a truncated or padded bundle refuses rather than
+    proving the prefix that survived. What this deliberately
+    doesn't claim is that the bases exist, or that a subtree below
+    a merge's root stands with them: the bases are public nodes
+    the backing and its upstream hold, the receipt names them as
+    the bundle's prerequisite, and restoring the drafts needs a
+    repository that holds them.
+
+    A changed file only a base could explain refuses here, because
+    the bytes alone haven't proved it. ``defer_unresolved_files``
+    hands those paths to a caller that can bring evidence from
+    outside the bundle, which is what verification does for a mode
+    change against a public base, and that caller owes a refusal
+    for every path its evidence doesn't place.
+    """
+
+    try:
+        contents = _read_bundle_contents(path)
+    except (OSError, EOFError) as exc:
+        raise EdenError(f"Sapling bundle doesn't read as a bundle: {exc}") from exc
+    if contents.unresolved_files and not defer_unresolved_files:
+        first = contents.unresolved_files[0]
+        raise EdenError(
+            f"Sapling bundle commit {first.commit} changed {first.path}, "
+            f"whose file revision {first.node} the bundle doesn't carry "
+            "and no carried parent explains"
+        )
+    return contents
+
+
+def _read_bundle_contents(path: Path) -> BundleContents:
+    reader = _bundle_stream(path)
+    commits: dict[str, BundleCommit] = {}
+    manifests: dict[bytes, dict[str, _ManifestEntry]] = {}
+    trees: dict[tuple[str, bytes], dict[str, _ManifestEntry]] = {}
+    files: dict[str, set[bytes]] = {}
+    seen: list[str] = []
+    while (part := _bundle_part(reader)) is not None:
+        kind, params, payload = part
+        seen.append(kind)
+        if kind == "CHANGEGROUP":
+            if set(params) != {"version", "nbchanges"} or params["version"] != "02":
+                raise EdenError(
+                    f"Sapling bundle changegroup {params} isn't understood"
+                )
+            body = _BundleReader(io.BytesIO(payload))
+            for node, p1, p2, text in _changegroup_revisions(body):
+                commit = _bundle_commit(node, p1, p2, text)
+                commits[commit.node] = commit
+            if params["nbchanges"] != str(len(commits)):
+                raise EdenError(
+                    "Sapling bundle doesn't carry the commits its header names"
+                )
+            manifests = {
+                node: _manifest_entries(text, flat=True)
+                for node, _p1, _p2, text in _changegroup_revisions(body)
+            }
+            while True:
+                size = body.u32()
+                if size == 0:
+                    break
+                if size <= 4:
+                    raise EdenError("Sapling bundle file group is truncated")
+                name = body.read(size - 4).decode("utf-8", "surrogateescape")
+                revisions = _changegroup_revisions(body)
+                if not name or name in files or not revisions:
+                    raise EdenError(
+                        f"Sapling bundle file group for {name!r} isn't a "
+                        "file group Sapling writes"
+                    )
+                files[name] = {node for node, _p1, _p2, _t in revisions}
+            body.refuse_rest("its changegroup files")
+        elif kind == "B2X:TREEGROUP2":
+            # Sapling writes cache=False for the drafts wrkslots
+            # bundles, and a cache treegroup means something else:
+            # its trees aren't the drafts' own, so it refuses by
+            # name beside every parameter this reader doesn't know.
+            if params != {"version": "1", "cache": "False", "category": "manifests"}:
+                raise EdenError(f"Sapling bundle treegroup {params} isn't understood")
+            for key, entries in _treegroup_revisions(payload).items():
+                if trees.setdefault(key, entries) != entries:
+                    raise EdenError(
+                        f"Sapling bundle carries tree {key[1].hex()} two ways"
+                    )
+        else:
+            raise EdenError(f"Sapling bundle part {kind!r} isn't understood")
+    reader.refuse_rest("its last part")
+    if seen not in (["CHANGEGROUP"], ["CHANGEGROUP", "B2X:TREEGROUP2"]):
+        raise EdenError(f"Sapling bundle parts {seen} aren't a drafts bundle")
+    return BundleContents(
+        commits=commits,
+        file_revisions=sum(len(nodes) for nodes in files.values()),
+        tree_revisions=len(trees),
+        unresolved_files=_bundle_closure(commits, manifests, trees, files),
+    )
 
 def is_inside(path: str, root: str) -> bool:
     """Whether ``path`` is ``root`` or lives beneath it."""

@@ -4422,14 +4422,14 @@ current node was pushed) against those
 drafts' maximal public ancestors with a per-commit patch for
 each salvaged non-merge draft, and a working-copy patch — then
 read-back verifies the archive (every working-copy and parent
-file re-hashed, the bundle unbundled into a store-isolated
-scratch repository seeded with its public bases and checked for
-the exact node set, patches imported exactly in a second
-store-isolated scratch where there's a patch to import and the
-chain is importable; a draft or working-copy patch whose import
-proof is unavailable is recorded per item in the receipt and
-downgrades its result to `verified-downgraded`, never plain
-`verified`) under
+file re-hashed, the bundle proved from its own bytes with every
+revision it carries hashed to its node and its exact node set
+and draft parents checked, patches imported exactly without a
+working copy in a store-isolated scratch where there's a patch
+to import and the chain is importable; a draft or working-copy
+patch whose import proof is unavailable is recorded per item in
+the receipt and downgrades its result to `verified-downgraded`,
+never plain `verified`) under
 `<archive-root>/wrkslots-salvage/<machine>/<slot>/<generation>/<checkout>-eden-<digest>/`
 with a `receipt.json` naming the coordinator, the basis and
 the verification result. Cache-glob and unchanged provisioned
@@ -4444,6 +4444,94 @@ anything while the checkout is still mounted, since salvage
 treats such an archive as no proof and rewrites it, but a gone
 or not-mounted checkout refuses on it rather than tearing down
 on a parent version neither shape proved.
+
+The bundle is drafts against held bases, not a self-contained
+repository, and verification prices itself that way (#3500
+eden-salvage-narrow-verification). Restoring it needs a Sapling
+repository holding the bases the receipt names, because the
+bundle carries the drafts and the trees and file revisions
+Sapling wrote for them and never the public ancestry behind
+those nodes. The old read-back seeded a scratch with the bases
+and their whole ancestry to check that, which on a large lazy
+repository spent the whole pool moving public history while the
+drafts bundles themselves took seconds, so the reader now
+reconstructs every commit, file and tree revision in the bundle
+and hashes each one to its node, and then checks what the drafts
+name rather than only what arrived. That second reading matters
+because Sapling unbundles the damaged shapes cleanly and stands
+them as drafts while their files abort on read, so it's worth
+saying exactly which entries it covers. Each changed path is
+walked through trees the bundle carries, and a standing file has
+to name a carried revision or one a carried parent held. A
+merge's root has to stand here however few files the merge
+names, which is the case the changed paths can't see: a
+conflict-free merge with one public parent names none, tree
+nodes hash their parents so its root stands with nobody else,
+and a merge-only bundle with its treegroup dropped would
+otherwise verify with no trees at all. Where every parent's
+manifest stands in the bundle, the entries are compared with the
+parents' too, and an entry no parent held has to be carried. An
+empty single-parent commit needs no tree of its own, because it
+points at its parent's manifest.
+
+Two limits stay with that proof, and the receipt names them
+rather than calling the bundle a closure down to the bases. A
+subtree below a merge's root isn't proved where a parent stands
+with the bases. An absent one reads the same whether it's that
+parent's own, which a repository holding the bases can fetch and
+an honest merge-only bundle doesn't carry, or a new combination
+of both parents' changes in one directory, which a conflict-free
+merge makes without naming a file; untouched entries keep
+pointing at the bases in the same way. A mode change against a
+public base is the other place the bytes run out, since Sapling
+writes no file revision for an executable bit and a missing file
+group leaves the same bytes. The draft's own patch -- or a scoped
+diff in the source for an ancestor with no patch, with an empty
+diff against one parent of a merge counting the same way -- has
+to show only the mode changed, and a path neither can place fails
+the proof by name. That evidence places the content and the
+mode, not the file node. A forced copy of an identical file
+beside a chmod writes a new revision carrying copy metadata and
+still exports and diffs as three mode lines, so a bundle that
+lost that revision verifies on the same evidence as an honest
+chmod; the content is the parent's and the tree records its mode,
+and `import --exact` catches a draft Sapling will import, but a
+bundle-only draft keeps the limit. The receipt records these
+paths as `bundle_mode_only_files`, and that row is a record
+rather than evidence: a re-verification once the checkout and
+the backing are both gone can't place an intermediate ancestor's
+chmod from it, and the failure names the path instead. Phase is
+another thing those bytes don't carry, since Sapling writes no
+phase part into these bundles; the
+recorded draft phase is judged as recorded, and where a lazy
+scratch stands Sapling itself confirms the drafts read back as
+drafts. That scratch is a lazy no-update clone of the backing's
+remote upstream where one stands, with the bundle unbundled into
+it and its draft set read with auto-pull off, so a hash lookup
+can't fetch a draft the archive was supposed to carry. A
+selective clone doesn't promise the bases, so a base the scratch
+doesn't hold is pulled by name first; the ordinary clone already
+holds them and keeps its calls. A backing
+with no remote keeps a local clone whose sharing is proven off.
+Nothing checks a tree out in either: draft patches import with
+`--exact --bypass`, and the working-copy patch rides a
+synthesized header at the source revision, with scoped reads
+comparing the commit Sapling made. Those reads are judged on
+their stderr beside their code, because an absent path, a bad
+revision and a tree fetch that never landed can all leave an
+empty answer, and only the first is a removal; the one line that
+isn't an absence is Sapling's warning that a requested name like
+`a[1].txt` looks like a glob, since that read answered perfectly
+and a bracketed filename shouldn't fail a working copy. A draft whose
+patch carries a diff trailer Sapling won't let an agent import
+reads `bundle-only` by name. The guard fires before Sapling
+judges the patch, so no import check ever sees a trailer draft;
+what the bundle's bytes prove, limits included, and the patch's
+re-hashed sha256 are what carry it, and the receipt says so
+instead of claiming more. A timed-out data call names its
+kind, the owned draft and bundle-node counts, the bases, the
+sizes involved and the host load, so a refusal says which call
+spent the pool without anybody opening staging.
 
 Only the ledger is work this slot provably owns, and only the
 ledger feeds draft classification, the bundle and the exports.
@@ -4759,9 +4847,9 @@ the image backend's `sudo` probe and its FUSE mount keep
 their own `subprocess.run(timeout=...)`, and neither one is
 on the Eden removal path:
 
-- Sapling probes and revsets (`status`, `log`, `files`, `root` and the scratch `init`)
-  get 120 seconds each. Its data calls -- `bundle`, `unbundle`, `export`, the working-copy
-  `diff`, one parent file's `cat`, and the verification `clone`, `pull`, `goto` and `import` --
+- Sapling probes and revsets (`status`, `log`, `files` and `root`)
+  get 120 seconds each. Its data calls -- the drafts `bundle`, `unbundle`, `export`, a `diff`,
+  one file's `cat`, and the verification `clone`, `pull` of a missing base, `reset` and `import` --
   take whatever their pools have left, since they're sized by the slot's own work and a loaded
   host shouldn't refuse an honest bundle with most of the pool unspent; a locked proof still
   can't borrow the unlocked allowance.
@@ -4816,7 +4904,7 @@ editing the ledger; only it clears the error.
 
 The bounds don't promise that a very large changed tree,
 or a genuinely large stack this slot owns, fits them. An owned
-draft still costs an export, a `goto` and an import, so such a
+draft still costs an export and a bypass import, so such a
 slot can refuse on the pool over its own work, which is at least
 a sizing question about real evidence. Draft classification
 and parent sizes are read in batches now, but parent content is still one streamed

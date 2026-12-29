@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -190,7 +191,7 @@ def _install_runner(
 class _Fixture:
     def __init__(
         self, tmp_path: Path, *, extra_yml: str = "", handoff: bool = True,
-        rich_base: bool = False,
+        rich_base: bool = False, ancestry: int = 0,
     ) -> None:
         self.tmp_path = tmp_path
         self.env = _sl_env(tmp_path)
@@ -227,6 +228,16 @@ class _Fixture:
                 _run_sl(self.env, "-R", str(self.backing), "add", "--",
                         f"path:{name}", cwd=self.backing)
         _run_sl(self.env, "-R", str(self.backing), "commit", "-m", "base")
+        for index in range(ancestry):
+            # Real ancestry behind the base (#3500): the old proof
+            # seeded a scratch with the base and all of this, so a
+            # fixture whose base is a root can't fail that way.
+            (self.backing / "b.txt").write_text(f"ancestor {index}\n")
+            nested = self.backing / "dir"
+            nested.mkdir(exist_ok=True)
+            (nested / f"d{index}.txt").write_text(f"d{index}\n")
+            _run_sl(self.env, "-R", str(self.backing), "add", f"dir/d{index}.txt", cwd=self.backing)
+            _run_sl(self.env, "-R", str(self.backing), "commit", "-m", f"ancestor {index}")
         self.base = _run_sl(self.env, "-R", str(self.backing), "log", "-r", ".", "-T", "{node}")
         self.slot_path = wrkslots_cli._slot_directory(self.config, "eden-a", "agent")
         (self.slot_path / ".eden-state").mkdir(parents=True)
@@ -966,7 +977,7 @@ def test_an_owned_merge_alone_needs_no_export_or_clone(
     }]
     assert _sl_commands(fixture, "export") == []
     assert _sl_commands(fixture, "clone") == []
-    assert _sl_commands(fixture, "unbundle")
+    assert _sl_commands(fixture, "unbundle") == []
     # The bundle really reconstructs the merge, which is the claim
     # the header record makes in place of a patch.
     scratch = tmp_path / "merge-scratch"
@@ -1388,8 +1399,8 @@ def test_parent_unavailable_and_wc_patch_downgrade_proof_levels(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
 ) -> None:
     # With the draft's parent and the working-copy source
-    # revision unavailable in the isolated scratch (goto and
-    # pull both blocked for them), both items record downgraded
+    # revision unavailable in the isolated scratch (their
+    # present() reads answer empty), both items record downgraded
     # proof, the overall result is verified-downgraded, and no
     # check fails (#2824 cold review).
     fixture = _Fixture(tmp_path)
@@ -1403,10 +1414,11 @@ def test_parent_unavailable_and_wc_patch_downgrade_proof_levels(
     assert receipt["result"] == "verified"
 
     def no_pull(argv: Sequence[str]) -> tuple[int, str, str]:
-        if "pull" in argv:
-            return (1, "", "pull blocked by test")
-        if "goto" in argv and argv[-1] in (fixture.base, draft):
-            return (1, "", "goto blocked by test")
+        if any(
+            item in (f"present({fixture.base})", f"present({draft})")
+            for item in argv
+        ):
+            return (0, "", "")
         return fixture.runner(argv)
 
     verification = wrkslots_cli._verify_eden_archive(
@@ -1456,11 +1468,13 @@ def test_wrong_patch_at_creation_fails_import_proof(
     assert wrkslots_cli._eden_verification_result(verification) == "failed"
 
 
-def test_failed_bundle_unbundle_fails_patch_proof(
+def test_damaged_bundle_contents_fail_the_proof(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
 ) -> None:
-    # A failed bundle unbundle fails the proof; it never silently
-    # downgrades to a weaker reading (#2824 cold review).
+    # A bundle whose bytes don't hash to the revisions they claim
+    # fails the proof, even with its receipt sha256 updated to
+    # match; it never silently downgrades to a weaker reading
+    # (#2824 cold review, #3500 for the check itself).
     fixture = _Fixture(tmp_path)
     _install_runner(monkeypatch, fixture.runner)
     fixture.make_base_public()
@@ -1469,16 +1483,17 @@ def test_failed_bundle_unbundle_fails_patch_proof(
     proof = _salvage_direct(fixture)
     receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
 
-    def no_unbundle(argv: Sequence[str]) -> tuple[int, str, str]:
-        if "unbundle" in argv and str(argv[-1]).endswith("drafts.bundle"):
-            return (1, "", "unbundle blocked by test")
-        return fixture.runner(argv)
+    bundle = proof.archive_dir / "drafts.bundle"
+    damaged = bytearray(bundle.read_bytes())
+    damaged[len(damaged) // 2] ^= 0xFF
+    bundle.write_bytes(bytes(damaged))
+    _obj(receipt, "bundle")["sha256"] = hashlib.sha256(bytes(damaged)).hexdigest()
 
     verification = wrkslots_cli._verify_eden_archive(
-        proof.archive_dir, receipt, runner=no_unbundle,
+        proof.archive_dir, receipt, runner=fixture.runner,
         source=fixture.mount, full=True,
     )
-    assert verification["failed_check"] == "bundle-unbundle"
+    assert verification["failed_check"] == "bundle-contents"
     assert wrkslots_cli._eden_verification_result(verification) == "failed"
 
 
@@ -1486,8 +1501,9 @@ def test_working_copy_patch_compare_includes_executable_bit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
 ) -> None:
     # The patch-apply comparison compares executable bits, not
-    # only content: stripping the bit after import fails the
-    # working-copy patch check (#2824 cold review).
+    # only content: an applied commit Sapling reads without the bit fails the
+    # working-copy patch check, in Sapling's own scoped reading
+    # of the commit it made (#2824 cold review, #3500).
     fixture = _Fixture(tmp_path)
     _install_runner(monkeypatch, fixture.runner)
     fixture.make_base_public()
@@ -1499,11 +1515,10 @@ def test_working_copy_patch_compare_includes_executable_bit(
     assert receipt["result"] == "verified"
 
     def strip_exec(argv: Sequence[str]) -> tuple[int, str, str]:
-        result = fixture.runner(argv)
-        if result[0] == 0 and "import" in argv and "--no-commit" in argv:
-            applied = Path(argv[2]) / "a.txt"
-            applied.chmod(0o644)
-        return result
+        rc, stdout, stderr = fixture.runner(argv)
+        if rc == 0 and "files" in argv and "-v" in argv:
+            stdout = stdout.replace("x a.txt", "  a.txt")
+        return (rc, stdout, stderr)
 
     verification = wrkslots_cli._verify_eden_archive(
         proof.archive_dir, receipt, runner=strip_exec,
@@ -1511,6 +1526,39 @@ def test_working_copy_patch_compare_includes_executable_bit(
     )
     assert verification["failed_check"] == "working-copy-patch"
     assert "executable" in str(verification["detail"])
+
+
+def test_a_working_copy_import_that_makes_no_commit_fails_the_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # #3500 gate control. The stubs in test_eden.py used to hand
+    # salvage a revision hash where their diff belonged and then
+    # answer the import with success, and the gate found seven
+    # removals refusing because that patch made no commit. Real
+    # Sapling aborts on such a patch instead, so the fix belongs
+    # to the stub. This keeps the check itself honest: an import
+    # that reports success without making the one commit at the
+    # source revision still fails by name, rather than verifying
+    # whatever the scoped reads can't see.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "a.txt").write_text("two\n")
+    proof = _salvage_direct(fixture)
+    receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
+    assert _obj(receipt, "verification")["working_copy_patch"] == "verified"
+
+    def makes_nothing(argv: Sequence[str]) -> tuple[int, str, str]:
+        if "import" in argv and "--exact" not in argv:
+            return (0, "", "")
+        return fixture.runner(argv)
+
+    verification = wrkslots_cli._verify_eden_archive(
+        proof.archive_dir, receipt, runner=makes_nothing,
+        source=fixture.mount, full=True,
+    )
+    assert verification["failed_check"] == "working-copy-patch"
+    assert "exactly one commit" in str(verification["detail"])
 
 
 def test_verify_stage_refusal_finalizes_archive_without_staging(
@@ -1922,9 +1970,21 @@ def test_salvage_runs_before_eden_remove_and_is_load_bearing(
     assert args.handler(args) == 0  # type: ignore[attr-defined]
     calls = fixture.runner.calls
     bundle_at = next(i for i, c in enumerate(calls) if "bundle" in c)
-    unbundle_at = next(i for i, c in enumerate(calls) if "unbundle" in c)
+    # #3500: this backing names no remote, so nothing unbundles.
+    # The bundle proves itself from its bytes in process, which
+    # leaves no call to order, and the receipt is where that
+    # proof shows; the exact import is the scratch call that
+    # still has to precede the removal. The lazy route keeps
+    # its own unbundle test.
+    import_at = next(
+        i for i, c in enumerate(calls)
+        if "import" in c and "--exact" in c and "--bypass" in c
+    )
     remove_at = next(i for i, c in enumerate(calls) if c[0] == "eden" and c[3:4] == ("remove",))
-    assert bundle_at < unbundle_at < remove_at
+    assert bundle_at < import_at < remove_at
+    assert _sl_commands(fixture, "unbundle") == []
+    _receipt_path, receipt = _receipt(fixture)
+    assert _obj(receipt, "verification")["bundle"] == "verified"
 
     # Mutation: with the salvage core disabled, the same removal refuses
     # and eden remove is never reached.
@@ -3260,3 +3320,955 @@ def test_a_genuine_parent_mismatch_refuses_and_keeps_everything(
     with pytest.raises(wrkslots_cli.Refusal, match="working copy at"):
         args.handler(args)  # type: ignore[attr-defined]
     assert fixture.mount.is_dir() and fixture.receipts() == []
+
+
+def test_verification_moves_the_slots_work_not_the_public_ancestry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # #3500, priced on a real backing first: fifteen removals each
+    # spent their whole pool on a seed bundle of a public base tens
+    # of millions of revisions deep, while their drafts bundles
+    # took seconds. The base here has real ancestry with nested
+    # trees behind it, the slot has an amended draft and a clean
+    # one, and the working copy changes a tracked file, so the old
+    # proof would seed, clone and check trees out. What the calls
+    # transfer is the assertion, not only that they return: one
+    # drafts bundle against the base, no seed, no init scratch, no
+    # pull or goto anywhere, and every import bypassing the
+    # working copy.
+    fixture = _Fixture(tmp_path, ancestry=12)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "a.txt").write_text("draft\n")
+    fixture.commit("amended draft")
+    (fixture.mount / "a.txt").write_text("amended\n")
+    fixture.sl("amend")
+    amended = fixture.sl("log", "-r", ".", "-T", "{node}")
+    (fixture.mount / "dir" / "x.txt").write_text("x\n")
+    fixture.sl("add", "dir/x.txt")
+    clean = fixture.commit("clean draft")
+    (fixture.mount / "c.txt").write_text("working copy\n")
+    fixture.runner.calls.clear()
+    # Salvage notes the call context before the drafts bundle
+    # itself, rather than a test setting it by hand (#3500 cold
+    # review): that bundle is the call whose refusal started this.
+    contexts: list[str | None] = []
+    original_sl = fixture.runner._sl
+
+    def noting(argv: Sequence[str]) -> tuple[int, str, str]:
+        if "bundle" in argv:
+            contexts.append(wrkslots_cli._EDEN_CALL_CONTEXT.get())
+        return original_sl(argv)
+
+    monkeypatch.setattr(fixture.runner, "_sl", noting)
+
+    proof = _salvage_direct(fixture)
+
+    assert contexts and contexts[0] is not None
+    assert "owned drafts" in contexts[0] and fixture.base in contexts[0]
+    receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
+    assert receipt["result"] == "verified-downgraded"
+    verification = _obj(receipt, "verification")
+    assert verification["bundle"] == "verified"
+    assert verification["working_copy_patch"] == "verified"
+    assert _obj(verification, "bundle_revisions")["commits"] == 2
+    assert _obj(verification, "bundle_revisions")["bases"] == [fixture.base]
+    assert "holding the bases" in _text(_obj(receipt, "bundle"), "restore_requires")
+    levels = {
+        _text(item, "node"): item["result"]
+        for item in _rows(verification, "patches")
+    }
+    # The extras came from the bundle's commit text, so the amended
+    # draft still reads bundle-only and the clean one imports.
+    assert levels == {amended: "bundle-only", clean: "import-verified"}
+    calls = [call for call in fixture.runner.calls if call[0] == "sl"]
+    bundles = [call for call in calls if "bundle" in call]
+    assert len(bundles) == 1 and bundles[0][-1].endswith("drafts.bundle")
+    assert "null" not in bundles[0] and fixture.base in bundles[0]
+    for forbidden in ("goto", "pull", "init"):
+        assert _sl_commands(fixture, forbidden) == [], forbidden
+    imports = _sl_commands(fixture, "import")
+    assert imports and all("--bypass" in call for call in imports)
+    assert not any("all()" in item for call in calls for item in call)
+
+
+def test_a_lazy_upstream_scratch_unbundles_and_imports_without_a_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # Route B from the real backing (#3500): a lazy clone of the
+    # upstream is megabytes and doesn't hold the drafts, where a
+    # local clone copied gigabytes and aborted. The fixture's
+    # upstream is a copy of the backing taken before the draft, and
+    # the runner only maps the remote name to it, so Sapling itself
+    # clones, unbundles and imports. The draft set before and after
+    # is what proves the bundle against the bases, and auto-pull
+    # stays off in the offline config so a hash lookup can't fetch
+    # the draft the archive is supposed to carry.
+    fixture = _Fixture(tmp_path, ancestry=6)
+    fixture.make_base_public()
+    upstream = tmp_path / "upstream"
+    _run_sl(fixture.env, "clone", "--noupdate", str(fixture.backing), str(upstream))
+    hgrc = fixture.backing / ".hg" / "hgrc"
+    hgrc.write_text((hgrc.read_text() if hgrc.exists() else "") + "\n[paths]\ndefault = upstream.invalid/repo\n")
+    original = fixture.runner._sl
+    base_seen = False
+
+    def mapped(argv: Sequence[str]) -> tuple[int, str, str]:
+        # A selective clone that doesn't hold the base, once
+        # (#3500 cold review): the priced clone held its base
+        # behind a bookmark it follows, but no contract promises
+        # that, so the scratch pulls a missing base by name.
+        nonlocal base_seen
+        if f"present({fixture.base})" in argv and not base_seen:
+            base_seen = True
+            return (0, "", "")
+        return original([
+            str(upstream) if item == "upstream.invalid/repo" else item
+            for item in argv
+        ])
+
+    monkeypatch.setattr(fixture.runner, "_sl", mapped)
+    _install_runner(monkeypatch, fixture.runner)
+    (fixture.mount / "a.txt").write_text("draft\n")
+    draft = fixture.commit("own draft")
+    (fixture.mount / "c.txt").write_text("working copy\n")
+    fixture.runner.calls.clear()
+
+    proof = _salvage_direct(fixture)
+
+    receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
+    assert receipt["result"] == "verified"
+    clones = _sl_commands(fixture, "clone")
+    assert clones and all("upstream.invalid/repo" in call for call in clones)
+    assert all(str(fixture.mount) not in call for call in clones)
+    assert len(_sl_commands(fixture, "unbundle")) == 1
+    pulls = _sl_commands(fixture, "pull")
+    assert len(pulls) == 1 and fixture.base in pulls[0]
+    assert _obj(receipt, "verification")["bundle_bases_pulled"] == [fixture.base]
+    assert _sl_commands(fixture, "goto") == []
+    draft_reads = [
+        call for call in fixture.runner.calls if "draft()" in call
+    ]
+    assert len(draft_reads) >= 2
+    assert "ui.autopullcommits=false" in wrkslots_cli._EDEN_OFFLINE_CONFIGS
+    assert draft in {
+        _text(item, "node") for item in _rows(receipt, "drafts")
+    }
+
+
+def test_an_archive_whose_checkout_is_gone_still_proves_its_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # The bundle proof reads the archive alone (#3500), so a
+    # checkout that no longer exists doesn't weaken it: the exact
+    # nodes, parents and extras all come from the bytes, and only
+    # the patch clone is unavailable, which the local route names
+    # as a failed scratch rather than a bundle failure. A
+    # bundle-only archive needs no scratch at all and verifies
+    # whole.
+    fixture = _Fixture(tmp_path, ancestry=4)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "a.txt").write_text("draft\n")
+    fixture.commit("amended")
+    (fixture.mount / "a.txt").write_text("amended\n")
+    fixture.sl("amend")
+    proof = _salvage_direct(fixture)
+    receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
+    shutil.rmtree(fixture.mount)
+    fixture.runner.calls.clear()
+
+    verification = wrkslots_cli._verify_eden_archive(
+        proof.archive_dir, receipt, runner=fixture.runner,
+        source=fixture.mount, full=True,
+    )
+
+    assert verification["failed_check"] is None
+    assert verification["bundle"] == "verified"
+    assert _sl_commands(fixture, "clone") == []
+
+
+def test_the_bundle_reader_hashes_every_revision_it_claims(tmp_path: Path) -> None:
+    # The reader behind #3500, against bundles Sapling itself
+    # writes: ancestry, a modified file, a nested binary, an
+    # amended draft's extras, a merge, and an empty commit whose
+    # manifest stands with its parent. Damage that debugbundle
+    # listed cleanly in the probe -- one flipped content byte in
+    # an uncompressed bundle -- refuses here, and so do a
+    # truncated stream and a bundle with its trees cut away.
+    env = _sl_env(tmp_path)
+    repo = tmp_path / "repo"
+    _run_sl(env, "init", str(repo))
+    for index in range(6):
+        (repo / "f.txt").write_text(f"gen{index}\n" * 20)
+        (repo / "dir").mkdir(exist_ok=True)
+        (repo / "dir" / f"d{index}.txt").write_text(f"d{index}\n")
+        _run_sl(env, "-R", str(repo), "add", ".", cwd=repo)
+        _run_sl(env, "-R", str(repo), "commit", "-m", f"public {index}", cwd=repo)
+    base = _run_sl(env, "-R", str(repo), "log", "-r", ".", "-T", "{node}")
+    (repo / "f.txt").write_text("modified\n" * 20)
+    _run_sl(env, "-R", str(repo), "commit", "-m", "side one", cwd=repo)
+    _run_sl(env, "-R", str(repo), "amend", "-m", "side one amended", cwd=repo)
+    one = _run_sl(env, "-R", str(repo), "log", "-r", ".", "-T", "{node}")
+    _run_sl(env, "-R", str(repo), "goto", base, cwd=repo)
+    (repo / "dir" / "deep").mkdir(exist_ok=True)
+    (repo / "dir" / "deep" / "y.bin").write_bytes(b"\x00\xff" * 100)
+    _run_sl(env, "-R", str(repo), "add", "dir/deep/y.bin", cwd=repo)
+    _run_sl(env, "-R", str(repo), "commit", "-m", "side two", cwd=repo)
+    two = _run_sl(env, "-R", str(repo), "log", "-r", ".", "-T", "{node}")
+    _run_sl(env, "-R", str(repo), "merge", "--noconflict", one, cwd=repo)
+    merge = _run_sl(env, "-R", str(repo), "log", "-r", ".", "-T", "{node}")
+    _run_sl(env, "-R", str(repo), "commit", "-m", "empty",
+            "--config", "ui.allowemptycommit=true", cwd=repo)
+    empty = _run_sl(env, "-R", str(repo), "log", "-r", ".", "-T", "{node}")
+
+    for name, kind in (("drafts", None), ("plain", "none-v2")):
+        path = tmp_path / f"{name}.bundle"
+        argv = ["-R", str(repo), "bundle"]
+        if kind:
+            argv += ["-t", kind]
+        _run_sl(env, *argv, "-r", empty, "--base", base, str(path))
+        contents = eden.read_bundle_contents(path)
+        # Sapling's own listing is the independent reading of what
+        # the bundle carries; the hashes are this reader's.
+        listed = _run_sl(env, "debugbundle", "--part-type", "changegroup", str(path))
+        assert set(contents.commits) == {
+            line.strip() for line in listed.splitlines()
+            if eden._NODE_RE.fullmatch(line.strip())
+        } == {one, two, merge, empty}
+        assert set(contents.commits[merge].parents) == {one, two}
+        assert "mutpred" in contents.commits[one].extras
+        assert contents.commits[empty].changed_files == 0
+        assert contents.file_revisions >= 2 and contents.tree_revisions >= 3
+
+    plain = (tmp_path / "plain.bundle").read_bytes()
+    at = plain.find(b"side one amended")
+    assert at > 0
+    for name, damaged in (
+        ("flipped", plain[:at] + bytes([plain[at] ^ 1]) + plain[at + 1:]),
+        ("truncated", plain[:len(plain) // 2]),
+        ("padded", plain + b"\x00" * 8),
+        ("not-a-bundle", b"hello\n"),
+    ):
+        path = tmp_path / f"{name}.bundle"
+        path.write_bytes(damaged)
+        with pytest.raises(eden.EdenError):
+            eden.read_bundle_contents(path)
+
+
+def _bundle_parts(path: Path) -> list[tuple[str, dict[str, str], bytes]]:
+    reader = eden._bundle_stream(path)
+    parts = []
+    while (part := eden._bundle_part(reader)) is not None:
+        parts.append(part)
+    return parts
+
+
+def _frame_bundle(
+    parts: Sequence[tuple[str, Sequence[tuple[str, str]], bytes]],
+    *, stream_params: str = "", header_tail: bytes = b"",
+) -> bytes:
+    # Sapling's v2 framing, spelled out so a test can reframe a
+    # bundle Sapling wrote with one piece cut away or padded and
+    # everything else repaired (#3500 cold review). Damage that
+    # merely breaks the framing proves less: the archives that
+    # matter are the ones that still read as bundles.
+    out = b"HG20" + len(stream_params.encode()).to_bytes(4, "big")
+    out += stream_params.encode()
+    for index, (kind, params, payload) in enumerate(parts):
+        items = [(key.encode(), value.encode()) for key, value in params]
+        header = bytes([len(kind)]) + kind.encode() + index.to_bytes(4, "big")
+        header += bytes([len(items), 0])
+        header += b"".join(bytes([len(key), len(value)]) for key, value in items)
+        header += b"".join(key + value for key, value in items) + header_tail
+        out += len(header).to_bytes(4, "big") + header
+        out += len(payload).to_bytes(4, "big") + payload + (0).to_bytes(4, "big")
+    return out + (0).to_bytes(4, "big")
+
+
+def _reframe(
+    parts: Sequence[tuple[str, dict[str, str], bytes]], **kw: object
+) -> bytes:
+    return _frame_bundle(
+        [(kind, list(params.items()), payload) for kind, params, payload in parts],
+        **kw,  # type: ignore[arg-type]
+    )
+
+
+def test_the_bundle_reader_proves_the_revisions_the_drafts_name(
+    tmp_path: Path,
+) -> None:
+    # Hashing what a bundle carries wasn't the closure the guide
+    # claimed (#3500 cold review): the reviewer reframed a real
+    # Sapling bundle with its file groups cut away, the reader
+    # accepted it with no file revisions, Sapling unbundled it
+    # cleanly and both nodes stood in draft() while reading the
+    # draft's file aborted. The changed paths now index the check,
+    # a merge's tree that no parent held has to stand here too,
+    # and the framing strictness the same review probed rides in
+    # beside them. The delta review then found the ordinary merge
+    # falling between those readings, so a public parent's merge
+    # and a merge-only bundle are fixtures of their own below. A
+    # mode change is the shape the bytes can't place on their own,
+    # so it comes back unresolved rather than refused as content
+    # or waved through as a chmod.
+    env = _sl_env(tmp_path)
+    repo = tmp_path / "repo"
+    _run_sl(env, "init", str(repo))
+    (repo / "a").mkdir()
+    (repo / "b").mkdir()
+    (repo / "f.txt").write_text("f\n")
+    (repo / "a/g.txt").write_text("g\n")
+    (repo / "a/h.txt").write_text("h\n")
+    (repo / "b/only.txt").write_text("only\n")
+    _run_sl(env, "-R", str(repo), "add", ".", cwd=repo)
+    _run_sl(env, "-R", str(repo), "commit", "-m", "base", cwd=repo)
+    base = _run_sl(env, "-R", str(repo), "log", "-r", ".", "-T", "{node}")
+
+    def commit(message: str) -> str:
+        _run_sl(env, "-R", str(repo), "commit", "-m", message, cwd=repo)
+        return _run_sl(env, "-R", str(repo), "log", "-r", ".", "-T", "{node}")
+
+    def bundle(
+        name: str, rev: str, *more: str, kind: str = "none-v2",
+        bases: tuple[str, ...] | None = None,
+    ) -> Path:
+        path = tmp_path / f"{name}.bundle"
+        argv = ["-R", str(repo), "bundle", "-t", kind]
+        for item in (rev, *more):
+            argv += ["-r", item]
+        for item in bases or (base,):
+            argv += ["--base", item]
+        _run_sl(env, *argv, str(path))
+        return path
+
+    def node() -> str:
+        return _run_sl(env, "-R", str(repo), "log", "-r", ".", "-T", "{node}")
+
+    def tree_segments(
+        trees: bytes,
+    ) -> list[tuple[str, bytes, tuple[str, ...]]]:
+        reader = eden._BundleReader(io.BytesIO(trees))
+        segments: list[tuple[str, bytes, tuple[str, ...]]] = []
+        while True:
+            start = reader._stream.tell()  # type: ignore[attr-defined]
+            path = reader.read(reader.u16()).decode()
+            history = reader.u32()
+            if not path and history == 0:
+                reader.u32()
+                segments.append(("", trees[start:], ()))
+                return segments
+            nodes = []
+            for _ in range(history):
+                nodes.append(reader.read(20).hex())
+                reader.read(60)
+                reader.read(reader.u16())
+            for _ in range(reader.u32()):
+                reader.read(40)
+                reader.read(int.from_bytes(reader.read(8), "big"))
+            end = reader._stream.tell()  # type: ignore[attr-defined]
+            segments.append((path, trees[start:end], tuple(nodes)))
+
+    def without_segment(
+        bundle_parts: list[tuple[str, dict[str, str], bytes]], index: int,
+    ) -> bytes:
+        segments = tree_segments(bundle_parts[1][2])
+        return _reframe([bundle_parts[0], (
+            bundle_parts[1][0], bundle_parts[1][1],
+            b"".join(
+                raw for item, (_name, raw, _nodes) in enumerate(segments)
+                if item != index
+            ),
+        )])
+
+    (repo / "a/g.txt").write_text("g1\n")
+    one = commit("one")
+    plain = bundle("plain", one)
+    # GZ is zlib, not a gzip file, so this bundle Sapling itself
+    # wrote is the test that branch never had.
+    assert eden.read_bundle_contents(bundle("gzip", one, kind="gzip-v2")) == (
+        eden.read_bundle_contents(plain)
+    )
+    _run_sl(env, "-R", str(repo), "goto", base, cwd=repo)
+    (repo / "b/only.txt").write_text("only2\n")
+    commit("two")
+    _run_sl(env, "-R", str(repo), "merge", "--noconflict", one, cwd=repo)
+    merge = _run_sl(env, "-R", str(repo), "log", "-r", ".", "-T", "{node}")
+    merged_path = bundle("merge", merge)
+    merged = _bundle_parts(merged_path)
+    assert eden.read_bundle_contents(merged_path).commits[merge].changed_paths == ()
+
+    parts = _bundle_parts(plain)
+    kind, params, changegroup = parts[0]
+    body = eden._BundleReader(io.BytesIO(changegroup))
+    eden._changegroup_revisions(body)
+    eden._changegroup_revisions(body)
+    cut = body._stream.tell()  # type: ignore[attr-defined]
+    no_files = [(kind, params, changegroup[:cut] + (0).to_bytes(4, "big")), parts[1]]
+    # Dropping the merge's own a tree: the merge names no files,
+    # so only the comparison with its carried parents sees this.
+    segments = tree_segments(merged[1][2])
+    last_a = max(
+        index for index, (name, _raw, _nodes) in enumerate(segments)
+        if name == "a"
+    )
+    assert 0 < last_a < len(segments) - 1
+    without_merge_tree = without_segment(merged, last_a)
+
+    damaged: list[tuple[str, bytes, str]] = [
+        ("no-files", _reframe(no_files), "a/g.txt"),
+        ("no-merge-tree", without_merge_tree, "no parent held"),
+        ("tree-pad", _reframe([parts[0], (parts[1][0], parts[1][1], parts[1][2] + b"GARBAGE!")]),
+         "past its treegroup"),
+        ("stream-param", _reframe(parts, stream_params="Foo;Compression=UN"),
+         "stream params"),
+        ("stream-duplicate",
+         _reframe(parts, stream_params="Compression=UN;Compression=UN"),
+         "stream params"),
+        ("header-tail", _reframe(parts, header_tail=b"x"), "part header"),
+        ("cache", _reframe([parts[0], (parts[1][0], {**parts[1][1], "cache": "True"}, parts[1][2])]),
+         "treegroup"),
+        ("extra-param", _reframe([parts[0], (parts[1][0], {**parts[1][1], "extra": "x"}, parts[1][2])]),
+         "treegroup"),
+        ("duplicate-param", _frame_bundle([
+            (kind, [*params.items(), ("version", "02")], changegroup),
+            (parts[1][0], list(parts[1][1].items()), parts[1][2]),
+        ]), "repeats a parameter"),
+    ]
+    for name, raw, phrase in damaged:
+        damaged_path = tmp_path / f"{name}.bundle"
+        damaged_path.write_bytes(raw)
+        with pytest.raises(eden.EdenError, match=phrase):
+            eden.read_bundle_contents(damaged_path)
+
+    # The ordinary merge the delta review dropped a root from: a
+    # draft that merged a public side in names no files, and its
+    # public parent has no manifest here to compare against, so
+    # neither reading saw the root go. Sapling unbundled that
+    # result into draft() and reading a file at the merge aborted.
+    _run_sl(env, "-R", str(repo), "goto", base, cwd=repo)
+    (repo / "a/g.txt").write_text("gP\n")
+    public = commit("public side")
+    _run_sl(env, "-R", str(repo), "goto", base, cwd=repo)
+    (repo / "b/only.txt").write_text("onlyD\n")
+    draft = commit("draft side")
+    _run_sl(env, "-R", str(repo), "merge", "--noconflict", public, cwd=repo)
+    public_merge = node()
+    public_path = bundle(
+        "public-merge", draft, public_merge, bases=(public,)
+    )
+    contents = eden.read_bundle_contents(public_path)
+    assert set(contents.commits) == {draft, public_merge}
+    assert contents.commits[public_merge].changed_paths == ()
+    assert set(contents.commits[public_merge].parents) == {draft, public}
+    public_parts = _bundle_parts(public_path)
+    root = contents.commits[public_merge].manifest
+    root_segment = next(
+        index
+        for index, (_name, _raw, nodes) in enumerate(
+            tree_segments(public_parts[1][2])
+        )
+        if root in nodes
+    )
+    rootless = tmp_path / "public-merge-rootless.bundle"
+    rootless.write_bytes(without_segment(public_parts, root_segment))
+    with pytest.raises(eden.EdenError, match=root):
+        eden.read_bundle_contents(rootless, defer_unresolved_files=True)
+
+    # Blunter, and the archive that pays for no scratch: both
+    # parents public, one tree in the honest bundle, and dropping
+    # the treegroup entirely used to verify with no trees at all.
+    _run_sl(env, "-R", str(repo), "goto", base, cwd=repo)
+    (repo / "f.txt").write_text("fQ\n")
+    other_public = commit("other public")
+    _run_sl(env, "-R", str(repo), "goto", public, cwd=repo)
+    _run_sl(
+        env, "-R", str(repo), "merge", "--noconflict", other_public, cwd=repo
+    )
+    merge_only = node()
+    only_path = bundle(
+        "merge-only", merge_only, bases=(public, other_public)
+    )
+    contents = eden.read_bundle_contents(only_path)
+    assert set(contents.commits) == {merge_only}
+    assert contents.commits[merge_only].changed_paths == ()
+    assert len(_bundle_parts(only_path)) == 2 and contents.tree_revisions >= 1
+    treeless = tmp_path / "merge-only-treeless.bundle"
+    treeless.write_bytes(_reframe(_bundle_parts(only_path)[:1]))
+    with pytest.raises(
+        eden.EdenError, match=contents.commits[merge_only].manifest
+    ):
+        eden.read_bundle_contents(treeless, defer_unresolved_files=True)
+    # An empty commit on a public base is the shape the root rule
+    # mustn't take with it, since it points at its parent's own
+    # manifest and Sapling writes no tree for it.
+    _run_sl(env, "-R", str(repo), "goto", public, cwd=repo)
+    _run_sl(env, "-R", str(repo), "commit", "-m", "empty on public",
+            "--config", "ui.allowemptycommit=true", cwd=repo)
+    empty = node()
+    assert set(eden.read_bundle_contents(
+        bundle("empty-public", empty, bases=(public,))
+    ).commits) == {empty}
+
+    # Shapes Sapling writes that the reader mustn't refuse: a
+    # deletion beside a surviving sibling and one that takes its
+    # directory with it, a copy and rename, a file that becomes a
+    # directory, and a mode change, whose file revision Sapling
+    # doesn't write at all.
+    _run_sl(env, "-R", str(repo), "goto", base, cwd=repo)
+    _run_sl(env, "-R", str(repo), "rm", "a/g.txt", "b/only.txt", cwd=repo)
+    assert eden.read_bundle_contents(
+        bundle("delete", commit("deletions"))
+    ).file_revisions == 0
+    _run_sl(env, "-R", str(repo), "goto", base, cwd=repo)
+    _run_sl(env, "-R", str(repo), "cp", "f.txt", "copied.txt", cwd=repo)
+    _run_sl(env, "-R", str(repo), "rename", "a/h.txt", "a/h2.txt", cwd=repo)
+    eden.read_bundle_contents(bundle("copy", commit("copy rename")))
+    _run_sl(env, "-R", str(repo), "goto", base, cwd=repo)
+    _run_sl(env, "-R", str(repo), "rm", "f.txt", cwd=repo)
+    (repo / "f.txt").mkdir()
+    (repo / "f.txt/g.txt").write_text("g\n")
+    _run_sl(env, "-R", str(repo), "add", "f.txt/g.txt", cwd=repo)
+    eden.read_bundle_contents(bundle("file2dir", commit("file to dir")))
+    _run_sl(env, "-R", str(repo), "goto", base, cwd=repo)
+    (repo / "f.txt").chmod(0o755)
+    mode = bundle("mode", commit("mode only"))
+    with pytest.raises(eden.EdenError, match="no carried parent explains"):
+        eden.read_bundle_contents(mode)
+    unresolved = eden.read_bundle_contents(
+        mode, defer_unresolved_files=True
+    ).unresolved_files
+    assert [(item.path, item.commit) for item in unresolved] == [
+        ("f.txt", unresolved[0].commit)
+    ]
+
+    # What a patch can place, in patches Sapling itself exported
+    # (#3500 delta review). A commit message that quotes a
+    # three-line mode section for the new path used to place a
+    # rename and a copy, because their real sections are a/old
+    # b/new and never displace the quote the way a content section
+    # for the same path would. A chmod beside a copy to a later
+    # name is the honest shape a blunter rule would take with it,
+    # since Sapling writes f.txt's own section first and the copy
+    # naming it as the source after.
+    quote = "diff --git a/{0} b/{0}\nold mode 100644\nnew mode 100755\n"
+
+    def exported(rev: str) -> bytes:
+        return _run_sl(
+            env, "-R", str(repo), "export", "--git", rev, cwd=repo
+        ).encode()
+
+    _run_sl(env, "-R", str(repo), "goto", base, cwd=repo)
+    _run_sl(env, "-R", str(repo), "rename", "a/h.txt", "a/h2.txt", cwd=repo)
+    renamed = commit("rename h\n\n" + quote.format("a/h2.txt"))
+    assert not eden.patch_changes_only_mode(exported(renamed), "a/h2.txt")
+    assert not eden.diff_changes_only_mode(_run_sl(
+        env, "-R", str(repo), "diff", "--git", "-r", base, "-r", renamed,
+        "--", "path:a/h2.txt", cwd=repo,
+    ))
+    _run_sl(env, "-R", str(repo), "goto", base, cwd=repo)
+    _run_sl(env, "-R", str(repo), "cp", "f.txt", "copied.txt", cwd=repo)
+    copied = commit("copy f\n\n" + quote.format("copied.txt"))
+    assert not eden.patch_changes_only_mode(exported(copied), "copied.txt")
+    assert not eden.diff_changes_only_mode(_run_sl(
+        env, "-R", str(repo), "diff", "--git", "-r", base, "-r", copied,
+        "--", "path:copied.txt", cwd=repo,
+    ))
+    _run_sl(env, "-R", str(repo), "goto", base, cwd=repo)
+    (repo / "f.txt").chmod(0o755)
+    _run_sl(env, "-R", str(repo), "cp", "f.txt", "zz.txt", cwd=repo)
+    assert eden.patch_changes_only_mode(
+        exported(commit("chmod and copy it on")), "f.txt"
+    )
+    # The limit those three lines keep: a forced copy of an
+    # identical file beside a chmod writes a file revision the
+    # honest bundle carries, and the patch and the scoped diff
+    # still answer with a mode change and nothing else. The
+    # evidence places the content and the mode, and this is the
+    # fixture that says it doesn't place the node.
+    _run_sl(env, "-R", str(repo), "goto", base, cwd=repo)
+    (repo / "same.txt").write_text("f\n")
+    _run_sl(env, "-R", str(repo), "add", "same.txt", cwd=repo)
+    same = commit("an identical file")
+    _run_sl(
+        env, "-R", str(repo), "cp", "--force", "same.txt", "f.txt", cwd=repo
+    )
+    (repo / "f.txt").chmod(0o755)
+    forced = commit("force the copy over it")
+    assert eden.read_bundle_contents(
+        bundle("forced-copy", forced, bases=(same,))
+    ).file_revisions == 1
+    assert eden.patch_changes_only_mode(exported(forced), "f.txt")
+    assert eden.diff_changes_only_mode(_run_sl(
+        env, "-R", str(repo), "diff", "--git", "-r", same, "-r", forced,
+        "--", "path:f.txt", cwd=repo,
+    ))
+
+
+def test_the_bundle_reader_reads_a_flat_manifest_and_a_carried_delta(
+    tmp_path: Path,
+) -> None:
+    # The two reader paths Sapling wouldn't write on this host
+    # (#3500 cold review): a flat manifest, and a delta against a
+    # revision the bundle carries, where a 4,000-line file changed
+    # in one line still arrived whole whatever the configuration
+    # said. The fixture spells the bundle out instead, with every
+    # node hashed from its parents and text the way Sapling hashes
+    # them, so the reader still has to earn each revision.
+    null = b"\x00" * 20
+
+    def mdiff(start: int, end: int, text: bytes) -> bytes:
+        return b"".join(
+            item.to_bytes(4, "big") for item in (start, end, len(text))
+        ) + text
+
+    def revision(
+        p1: bytes, p2: bytes, text: bytes, *,
+        delta_base: bytes = null, delta: bytes | None = None,
+    ) -> tuple[bytes, bytes]:
+        node = eden._revision_hash(p1, p2, text)
+        body = node + p1 + p2 + delta_base + node
+        body += mdiff(0, 0, text) if delta is None else delta
+        return node, (len(body) + 4).to_bytes(4, "big") + body
+
+    def group(*revisions: bytes) -> bytes:
+        return b"".join(revisions) + (0).to_bytes(4, "big")
+
+    f1, f1_raw = revision(null, null, b"one\n")
+    # The carried delta: keep "one\n", append "two\n".
+    f2, f2_raw = revision(
+        f1, null, b"one\ntwo\n", delta_base=f1, delta=mdiff(4, 4, b"two\n")
+    )
+    g1, g1_raw = revision(null, null, b"g\n")
+    m1, m1_raw = revision(null, null, (
+        b"f.txt\x00" + f1.hex().encode() + b"\n"
+        b"g.txt\x00" + g1.hex().encode() + b"x\n"
+    ))
+    m2, m2_raw = revision(m1, null, b"f.txt\x00" + f2.hex().encode() + b"\n")
+
+    def commit(parent: bytes, manifest: bytes, paths: bytes, subject: bytes) -> tuple[bytes, bytes]:
+        return revision(parent, null, (
+            manifest.hex().encode()
+            + b"\nTest <t@example.invalid>\n0 0\n" + paths + b"\n\n" + subject
+        ))
+
+    c1, c1_raw = commit(null, m1, b"f.txt\ng.txt", b"one")
+    c2, c2_raw = commit(c1, m2, b"f.txt\ng.txt", b"two")
+
+    def file_group(path: bytes, *revisions: bytes) -> bytes:
+        return (len(path) + 4).to_bytes(4, "big") + path + group(*revisions)
+
+    def make(*groups: bytes) -> bytes:
+        payload = group(c1_raw, c2_raw) + group(m1_raw, m2_raw)
+        payload += b"".join(groups) + (0).to_bytes(4, "big")
+        return _frame_bundle([(
+            "CHANGEGROUP", [("version", "02"), ("nbchanges", "2")], payload
+        )])
+
+    whole = tmp_path / "flat.bundle"
+    whole.write_bytes(make(file_group(b"f.txt", f1_raw, f2_raw), file_group(b"g.txt", g1_raw)))
+    contents = eden.read_bundle_contents(whole)
+    assert set(contents.commits) == {c1.hex(), c2.hex()}
+    assert (contents.file_revisions, contents.tree_revisions) == (3, 0)
+    assert eden._apply_delta(b"hello world", mdiff(5, 5, b"X")) == b"helloX world"
+    with pytest.raises(eden.EdenError, match="doesn't fit"):
+        eden._apply_delta(b"short", mdiff(0, 99, b"x"))
+    # A flat manifest's closure answers the same way a tree's does.
+    hollow = tmp_path / "flat-hollow.bundle"
+    hollow.write_bytes(make(file_group(b"f.txt", f1_raw, f2_raw)))
+    with pytest.raises(eden.EdenError, match="g.txt"):
+        eden.read_bundle_contents(hollow)
+
+
+def test_a_files_read_that_didnt_answer_isnt_an_absence() -> None:
+    # Sapling's code beside its stderr, in the shapes real calls
+    # gave (#3500 cold review): absent alone is 1, absent beside a
+    # record is 0, a bad revision is also 1 with another revision
+    # in its note, and a removed file can leave a directory of its
+    # name holding records instead of a note at all.
+    node = "a" * 40
+    f = eden.VersionedFile(size=2, flag=" ", path="f.txt")
+    note = f"nope.txt: no such file in rev {node[:12]}\n"
+    assert eden.files_answer_refusal(1, note, ["nope.txt"], [], node) is None
+    assert eden.files_answer_refusal(0, note, ["f.txt", "nope.txt"], [f], node) is None
+    child = eden.VersionedFile(size=2, flag=" ", path="f.txt/g.txt")
+    assert eden.files_answer_refusal(0, "", ["f.txt"], [child], node) is None
+    # Sapling's own warning where a requested name looks like a
+    # glob, in the wording a real call gave for brackets, a star
+    # and a question mark alike (#3500 delta review). It prints
+    # one a path whether the path is there or not, and the code
+    # doesn't move, so a bracketed filename shouldn't fail a
+    # working copy that touched it.
+    def glob_warning(item: str) -> str:
+        return (
+            f"warning: possible glob in non-glob pattern 'path:{item}', "
+            f"did you mean 'glob:path:{item}'?\n"
+        )
+
+    bracketed = eden.VersionedFile(size=2, flag=" ", path="a[1].txt")
+    starred = eden.VersionedFile(size=2, flag=" ", path="star*.txt")
+    assert eden.files_answer_refusal(
+        0, glob_warning("a[1].txt") + glob_warning("star*.txt"),
+        ["a[1].txt", "star*.txt", "f.txt"], [bracketed, starred, f], node,
+    ) is None
+    assert eden.files_answer_refusal(
+        1,
+        glob_warning("no[1].txt")
+        + f"no[1].txt: no such file in rev {node[:12]}\n",
+        ["no[1].txt"], [], node,
+    ) is None
+    assert eden.files_answer_refusal(
+        0,
+        glob_warning("a[1].txt") + glob_warning("no[1].txt")
+        + f"no[1].txt: no such file in rev {node[:12]}\n",
+        ["a[1].txt", "no[1].txt"], [bracketed], node,
+    ) is None
+    # Exactly that warning, though: another path's, a repeat, a
+    # changed wording, and the warning standing in for an answer
+    # or beside an abort all refuse the way silence does.
+    for rc, stderr, found in (
+        (0, glob_warning("other[1].txt"), [bracketed]),
+        (0, glob_warning("a[1].txt") * 2, [bracketed]),
+        (0, glob_warning("a[1].txt").replace("did you mean", "try"), [bracketed]),
+        (0, glob_warning("a[1].txt"), []),
+        (255, glob_warning("a[1].txt") + "abort: tree fetch failed\n", []),
+    ):
+        assert eden.files_answer_refusal(
+            rc, stderr, ["a[1].txt"], found, node
+        ) is not None, (rc, stderr)
+    for rc, stderr, found in (
+        (255, "abort: tree fetch failed\n", []),
+        (1, f"nope.txt: no such file in rev {'0' * 12}\n", []),
+        (0, "", []),
+        (1, "", []),
+        (0, note + "warning: something else\n", [f]),
+        (0, "", [eden.VersionedFile(size=1, flag=" ", path="other.txt")]),
+    ):
+        assert eden.files_answer_refusal(
+            rc, stderr, ["f.txt", "nope.txt"] if found else ["nope.txt"],
+            found, node,
+        ) is not None, (rc, stderr)
+
+
+def test_a_quoted_patch_section_doesnt_place_a_file() -> None:
+    # The parser's edges around the real exports above (#3500
+    # delta review). Sapling writes the message first and one
+    # section a destination after it, so a quote above the real
+    # section is settled by position, and only a later section
+    # whose destination is the path can be the real one a quote
+    # failed to displace.
+    mode = "diff --git a/{0} b/{0}\nold mode 100644\nnew mode 100755\n"
+    # A quoted rename above an honest chmod, and a quoted chmod
+    # above real content for the same path.
+    assert eden.patch_changes_only_mode((
+        "x\n\ndiff --git a/other.txt b/f.txt\nrename from other.txt\n"
+        "rename to f.txt\n\n" + mode.format("f.txt")
+    ).encode(), "f.txt")
+    assert not eden.patch_changes_only_mode((
+        "x\n\n" + mode.format("f.txt")
+        + "\ndiff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n"
+        "@@ -1,1 +1,1 @@\n-one\n+two\n"
+    ).encode(), "f.txt")
+    # Names with spaces, where the destination ending the header
+    # is what keeps this readable: a rename into one refuses the
+    # quote, while a copy out of one leaves its own section
+    # standing. A destination that merely starts with the path
+    # isn't the path either.
+    assert not eden.patch_changes_only_mode((
+        "x\n\n" + mode.format("my file.txt")
+        + "\ndiff --git a/old.txt b/my file.txt\nrename from old.txt\n"
+        "rename to my file.txt\n"
+    ).encode(), "my file.txt")
+    assert eden.patch_changes_only_mode((
+        mode.format("my file.txt")
+        + "diff --git a/my file.txt b/zz.txt\ncopy from my file.txt\n"
+        "copy to zz.txt\n"
+    ).encode(), "my file.txt")
+    assert eden.patch_changes_only_mode((
+        mode.format("f.txt")
+        + "diff --git a/x.txt b/f.txt.bak\ncopy from x.txt\n"
+        "copy to f.txt.bak\n"
+    ).encode(), "f.txt")
+
+
+def test_a_mode_only_draft_verifies_on_evidence_outside_the_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # Sapling writes no file revision where only the executable
+    # bit moved, so a mode change against a public base and a
+    # bundle whose file group went missing leave the same bytes
+    # (#3500). The archive's own patch places the draft first,
+    # which keeps a gone checkout answering the same way, and a
+    # scoped diff in the source places what a patch can't.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "a.txt").chmod(0o755)
+    fixture.commit("make it executable")
+    fixture.sl("amend", "-m", "make it executable, amended")
+    proof = _salvage_direct(fixture)
+    receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
+    assert receipt["result"] == "verified-downgraded"
+    mode_only = _rows(_obj(receipt, "verification"), "bundle_mode_only_files")
+    assert [(row["path"], row["evidence"]) for row in mode_only] == [
+        ("a.txt", "patch")
+    ]
+
+    # A patch that can't place it -- its recorded sha256 updated
+    # to match, so the re-hash passes -- leaves the source to
+    # answer, exactly as an intermediate ancestor with no patch
+    # of its own would.
+    draft_row = _rows(receipt, "drafts")[0]
+    patch = proof.archive_dir / _text(draft_row, "patch")
+    kept = patch.read_bytes()
+    patch.write_bytes(b"nothing Sapling exported\n")
+    draft_row["patch_sha256"] = hashlib.sha256(patch.read_bytes()).hexdigest()
+    verification = wrkslots_cli._verify_eden_archive(
+        proof.archive_dir, receipt, runner=fixture.runner,
+        source=fixture.mount, full=True,
+    )
+    assert verification["failed_check"] is None
+    assert str(_rows(verification, "bundle_mode_only_files")[0]["evidence"]).startswith(
+        "source diff against"
+    )
+    # Neither answer standing is a failed proof, not a chmod
+    # somebody assumed.
+    verification = wrkslots_cli._verify_eden_archive(
+        proof.archive_dir, receipt, runner=fixture.runner,
+        source=tmp_path / "gone", full=True,
+    )
+    assert verification["failed_check"] == "bundle-contents"
+    assert "only its mode changed" in str(verification["detail"])
+
+    patch.write_bytes(kept)
+    draft_row["patch_sha256"] = hashlib.sha256(kept).hexdigest()
+    shutil.rmtree(fixture.mount)
+    verification = wrkslots_cli._verify_eden_archive(
+        proof.archive_dir, receipt, runner=fixture.runner,
+        source=fixture.mount, full=True,
+    )
+    assert verification["failed_check"] is None
+    assert verification["bundle"] == "verified"
+
+
+def test_a_removal_only_copy_doesnt_verify_on_a_failed_files_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # Absence is the removal's expected answer, which is why the
+    # dropped return code mattered here and nowhere else (#3500
+    # cold review): modified and added files failed closed on the
+    # same abort, while every removal in the copy read as absent
+    # and the patch recorded verified.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    fixture.sl("rm", "a.txt")
+    proof = _salvage_direct(fixture)
+    receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
+    assert _obj(receipt, "verification")["working_copy_patch"] == "verified"
+
+    for rc, stderr in (
+        (255, "abort: tree fetch failed\n"),
+        (1, f"a.txt: no such file in rev {'0' * 12}\n"),
+        (0, ""),
+    ):
+        def unanswered(
+            argv: Sequence[str], rc: int = rc, stderr: str = stderr
+        ) -> tuple[int, str, str]:
+            if "files" in argv:
+                return (rc, "", stderr)
+            return fixture.runner(argv)
+
+        verification = wrkslots_cli._verify_eden_archive(
+            proof.archive_dir, receipt, runner=unanswered,
+            source=fixture.mount, full=True,
+        )
+        assert verification["failed_check"] == "working-copy-patch", (rc, stderr)
+
+
+def test_a_diff_trailer_downgrades_on_the_guards_own_wording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # The guard fires before Sapling judges the patch, so a
+    # trailer patch with a damaged hunk earns this same refusal
+    # (#3500 cold review) and the bundle, whose closure the proof
+    # read, is what carries the draft. The runner is stubbed with
+    # the guard's wording because the guard is site configuration
+    # a gate host may not share; Sapling's damaged wording beside
+    # it has to keep failing.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "a.txt").write_text("draft\n")
+    draft = fixture.commit("own draft")
+    proof = _salvage_direct(fixture)
+    receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
+    assert receipt["result"] == "verified"
+
+    def guarding(stderr: str) -> Callable[[Sequence[str]], tuple[int, str, str]]:
+        def run(argv: Sequence[str]) -> tuple[int, str, str]:
+            if "import" in argv and "--exact" in argv:
+                return (255, "", stderr)
+            return fixture.runner(argv)
+        return run
+
+    verification = wrkslots_cli._verify_eden_archive(
+        proof.archive_dir, receipt,
+        runner=guarding(
+            "abort: agent callers can't create a commit carrying a "
+            "Differential Revision line\n"
+        ),
+        source=fixture.mount, full=True,
+    )
+    assert verification["failed_check"] is None
+    assert verification["patches"] == [{
+        "node": draft, "result": "bundle-only",
+        "reason": (
+            "Sapling won't import a patch carrying a diff "
+            "trailer; covered by the bundle proof"
+        ),
+    }]
+    verification = wrkslots_cli._verify_eden_archive(
+        proof.archive_dir, receipt,
+        runner=guarding("abort: patch is damaged or loses information\n"),
+        source=fixture.mount, full=True,
+    )
+    assert verification["failed_check"] == f"patch-import:{draft}"
+
+
+def test_a_bundle_without_its_file_groups_doesnt_verify_as_a_mode_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # The reviewer's archive at the verification seam (#3500): one
+    # draft, so no carried parent can place its file and the reader
+    # hands the path over exactly as it hands a chmod over. The
+    # patch and the source both show content, so the evidence that
+    # places a mode change mustn't wave this through, and the
+    # receipt's sha256 is updated to match so the re-hash passes.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "a.txt").write_text("draft\n")
+    fixture.commit("own draft")
+    proof = _salvage_direct(fixture)
+    receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
+    bundle = proof.archive_dir / "drafts.bundle"
+    parts = _bundle_parts(bundle)
+    kind, params, changegroup = parts[0]
+    body = eden._BundleReader(io.BytesIO(changegroup))
+    eden._changegroup_revisions(body)
+    eden._changegroup_revisions(body)
+    cut = body._stream.tell()  # type: ignore[attr-defined]
+    hollow = _reframe([
+        (kind, params, changegroup[:cut] + (0).to_bytes(4, "big")), *parts[1:]
+    ])
+    bundle.write_bytes(hollow)
+    _obj(receipt, "bundle")["sha256"] = hashlib.sha256(hollow).hexdigest()
+    _obj(receipt, "bundle")["bytes"] = len(hollow)
+
+    verification = wrkslots_cli._verify_eden_archive(
+        proof.archive_dir, receipt, runner=fixture.runner,
+        source=fixture.mount, full=True,
+    )
+    assert verification["failed_check"] == "bundle-contents"
+    assert "a.txt" in str(verification["detail"])

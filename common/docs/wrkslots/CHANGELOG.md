@@ -5,6 +5,37 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.30.2] - 2026-12-29
+
+### Fixed
+
+- Eden salvage verification no longer moves the public ancestry to prove a
+  handful of drafts (#3500 eden-salvage-narrow-verification). Fifteen real
+  removals had each spent their whole pool seeding a scratch with a public
+  base tens of millions of revisions deep, while their drafts bundles took
+  seconds. The reader now reconstructs every commit, file and tree revision
+  in the drafts bundle and hashes each one to its node, then checks what the
+  drafts name: changed-path trees and files, every merge root, and each entry
+  the carried parents let it compare, because a bundle with no file groups
+  and a merge with no root both unbundle cleanly without that. A mode change
+  against a public base is placed from the draft's patch or a scoped diff,
+  since the bytes can't tell it from a missing file group, and the receipt
+  names the two limits that stay -- subtrees below a merge root whose parent
+  stands with the bases, and a mode-only file's node beside its content and
+  mode. The archive proves itself without the checkout, and the receipt
+  names the bases a restore needs. Patches import without a working copy in
+  a lazy clone of the backing's remote upstream where one stands, with the
+  bundle unbundled into it and auto-pull off, because a local clone of a
+  lazy mount copies gigabytes
+  and aborts and a full checkout hits Sapling's tree limit. A backing with no
+  remote keeps the local clone, and archives with nothing to import don't pay
+  for a scratch at all. A base a selective clone doesn't hold is pulled by
+  name, and a scoped files read is judged on its stderr beside its code, so a
+  fetch that never landed can't verify a removal, while a bracketed filename
+  doesn't fail one. Timed-out data calls name their kind, the counts, the
+  sizes and the host load. The pools don't move and there's still no flag.
+  Eden removal stays with the Python edition; the version moves both.
+
 ## [0.30.1] - 2026-12-29
 
 ### Fixed
