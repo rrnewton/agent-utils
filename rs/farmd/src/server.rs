@@ -2062,8 +2062,67 @@ fn fresh(cfg: &ServerConfig, w: &WorkerRecord, now: u64) -> bool {
     w.last_seen_ms <= now && now - w.last_seen_ms <= cfg.worker_stale_ms
 }
 
+const LARGE_JOB_CPU_MILLICORES: u64 = 16_000;
+const LARGE_JOB_PROTECTION_MS: u64 = 10 * 60 * 1000;
+
+fn protection_starts(cfg: &ServerConfig, j: &Job) -> u64 {
+    let delay = if j.spec.resources.millicores() >= LARGE_JOB_CPU_MILLICORES {
+        cfg.protected_after_ms.min(LARGE_JOB_PROTECTION_MS)
+    } else {
+        cfg.protected_after_ms
+    };
+    j.submitted_ms.saturating_add(delay)
+}
+
 fn protected(cfg: &ServerConfig, j: &Job, now: u64) -> bool {
-    !j.spec.background() && now.saturating_sub(j.submitted_ms) >= cfg.protected_after_ms
+    !j.spec.background() && now >= protection_starts(cfg, j)
+}
+
+fn fits_beside_reservation(
+    ad: &Advertisement,
+    reservation: &Job,
+    candidate: &Job,
+    backfill: &governor::DeclaredWork,
+) -> bool {
+    let reserved = &reservation.spec.resources;
+    let request = &candidate.spec.resources;
+    if reserved.millicores() < LARGE_JOB_CPU_MILLICORES
+        || request.millicores() >= reserved.millicores()
+        || reserved.exclusive
+        || request.exclusive
+        || candidate.spec.background()
+    {
+        return false;
+    }
+    let declared_cpu = if ad.cpu_millicores == 0 {
+        ad.cpus.saturating_mul(1000)
+    } else {
+        ad.cpu_millicores
+    };
+    let cpu = ad
+        .governor
+        .as_ref()
+        .map_or(declared_cpu, |g| declared_cpu.min(g.envelope_cpu_millicores));
+    let memory = ad
+        .governor
+        .as_ref()
+        .map_or(ad.memory_bytes, |g| ad.memory_bytes.min(g.envelope_memory_bytes));
+    backfill.primary_slots.saturating_add(2) <= ad.slots
+        && backfill
+            .primary_cpu
+            .saturating_add(reserved.millicores())
+            .saturating_add(request.millicores())
+            <= cpu
+        && backfill
+            .memory()
+            .saturating_add(reserved.memory_bytes)
+            .saturating_add(request.memory_bytes)
+            <= memory
+        && backfill
+            .disk
+            .saturating_add(reserved.disk_bytes)
+            .saturating_add(request.disk_bytes)
+            <= ad.disk_bytes
 }
 
 /// Whose turn it is, given the first job of each submitter in its own order:
@@ -3533,22 +3592,52 @@ fn handle(
                     eligible.push((i, std::cmp::Reverse(job_priority(state, j)?)));
                 }
             }
-            // Aged protection before class credits. A protected job that
-            // statically fits this worker but not its free capacity reserves
-            // it: the worker drains instead of taking small work forever.
-            // Workers it cannot statically fit still take disjoint work.
+            // A protected job reserves the resources it will need after the
+            // work already running at protection time drains. Account for jobs
+            // admitted since then before filling any remaining room.
             if let Some(j) = all.iter().find(|j| {
                 j.state == "queued"
                     && protected(cfg, j, now)
                     && envelope_fit(&ad, j)
-                    && !current_fit(&ad, j)
+                    && (j.spec.resources.millicores() >= LARGE_JOB_CPU_MILLICORES
+                        || !current_fit(&ad, j))
                     && image_allowed(state, &who.id, j)
                     && !submitter_full(&who.id, &ad, j, &all)
             }) {
-                return Ok((
-                    json!({"job": null, "why": format!("protected job {} reserved: draining", j.id)}),
-                    no_blob(),
-                ));
+                let since = protection_starts(cfg, j);
+                let mut backfill = governor::DeclaredWork::default();
+                for job in mine
+                    .iter()
+                    .filter(|job| job.attempts.last().is_some_and(|a| a.started_ms >= since))
+                {
+                    let resources = &job.spec.resources;
+                    backfill.add(
+                        job.spec.admission_key(),
+                        resources.millicores(),
+                        resources.memory_bytes,
+                        resources.disk_bytes,
+                    );
+                }
+                let last_submitter_slot =
+                    ad.submitter_limits.get(&j.submitter).is_some_and(|limit| {
+                        let running = mine
+                            .iter()
+                            .filter(|active| active.submitter == j.submitter)
+                            .count() as u64;
+                        running.saturating_add(1) >= limit.jobs
+                    });
+                eligible.retain(|(i, _)| {
+                    let candidate = &all[*i];
+                    candidate.id == j.id
+                        || ((!last_submitter_slot || candidate.submitter != j.submitter)
+                            && fits_beside_reservation(&ad, j, candidate, &backfill))
+                });
+                if eligible.is_empty() {
+                    return Ok((
+                        json!({"job": null, "why": format!("protected job {} reserved: draining", j.id)}),
+                        no_blob(),
+                    ));
+                }
             }
             let own_order = |&(i, priority): &(usize, std::cmp::Reverse<i32>)| {
                 let j = &all[i];
@@ -5953,6 +6042,90 @@ mod tests {
     }
 
     #[test]
+    fn a_large_reservation_keeps_its_submitter_slot_during_claim() {
+        let now = now_ms();
+        let state = std::env::temp_dir().join(format!(
+            "farmd-reserved-submitter-slot-{}-{now}",
+            std::process::id()
+        ));
+        dirs(&state).unwrap();
+        let cfg = ServerConfig::new(state.clone());
+        let worker_token = mint(&state, "box", "worker").unwrap();
+        let call = |verb: &str, body: Value| {
+            handle(
+                &cfg,
+                Request {
+                    schema: WIRE.into(),
+                    verb: verb.into(),
+                    token: Some(worker_token.clone()),
+                    body,
+                    blob_len: 0,
+                    blob_sha256: None,
+                },
+                Incoming::Bytes(vec![]),
+                Duration::from_secs(2),
+            )
+            .unwrap()
+            .0
+        };
+
+        let record = |sequence: u64, submitter: &str, cpus: u64, age: u64, running: bool| -> Record {
+            let id = format!("job-{sequence:06}");
+            let submitted = now - age;
+            let attempts = if running {
+                json!([{"worker": "box", "generation": 1, "lease_expires_ms": now + 60_000,
+                        "started_ms": now - 1_000, "outcome": null, "reason": null}])
+            } else {
+                json!([])
+            };
+            serde_json::from_value(json!({
+                "schema": JOB_SCHEMA, "id": id, "sequence": sequence, "submitter": submitter,
+                "body_sha256": "0".repeat(64), "state": if running {"running"} else {"queued"},
+                "submitted_ms": submitted, "updated_ms": if running {now - 1_000} else {submitted},
+                "attempts": attempts,
+                "cancel_requested": false, "log_bytes": 0, "log_truncated": false,
+                "artifacts": [], "missing_outputs": [], "stale_rejections": [],
+                "result_reason": null, "exit_code": null, "progress": null,
+                "spec": {"idempotency_key": id, "label": id, "class": "ci", "profile": "p",
+                    "input": {"kind": "none"}, "resources": {"cpus": cpus,
+                    "memory_bytes": 1000, "disk_bytes": 0, "exclusive": false},
+                    "requirements": [], "timeout_secs": 60, "max_attempts": 1, "outputs": []}
+            }))
+            .unwrap()
+        };
+        let old = record(1, "older", 8, 700_000, true);
+        let large = record(2, "guest", 16, 600_001, false);
+        let same_submitter = record(3, "guest", 2, 1_000, false);
+        let spare = record(4, "peer", 2, 1_000, false);
+        for job in [&old, &large, &same_submitter, &spare] {
+            save_job(&state, job).unwrap();
+        }
+        atomic_write(&priority_path(&state, &same_submitter), b"50").unwrap();
+
+        let claim = |free_cpus: u64| call("claim", json!({"ad": {
+            "labels": [], "profiles": [{"name": "p", "classes": ["ci"]}],
+            "allowed_submitters": ["older", "guest", "peer"],
+            "submitter_limits": {"guest": {"classes": ["ci"], "cpu_millicores": 16000,
+                "memory_bytes": 2000, "timeout_secs": 60, "jobs": 1}},
+            "slots": 4, "cpus": 18, "memory_bytes": 10_000, "disk_bytes": 0,
+            "free_cpus": free_cpus, "free_memory_bytes": 9_000, "free_disk_bytes": 0,
+            "running": 1, "vetoed": false, "can_claim": true
+        }}));
+        assert_eq!(claim(10)["job"]["id"], spare.id);
+        assert_eq!(
+            jobs(&state).unwrap().iter().find(|job| job.id == same_submitter.id)
+                .unwrap().state,
+            "queued"
+        );
+        call("report", json!({
+            "job_id": old.id, "generation": 1, "outcome": "succeeded",
+            "reason": "older job finished", "exit_code": 0, "missing_outputs": []
+        }));
+        assert_eq!(claim(16)["job"]["id"], large.id);
+        std::fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[test]
     fn worker_accounting_is_bounded_and_cannot_clear_other_challenges() {
         let mut limits = new_http_limits();
         Arc::get_mut(&mut limits).unwrap().workers = RateWindow::new(1);
@@ -6038,6 +6211,31 @@ mod tests {
             "a cold protected job drained the worker"
         );
         validate_ad(&cold).unwrap();
+
+        let cfg = ServerConfig::new(PathBuf::from("/tmp/unused"));
+        let mut reserved = job(16_000);
+        reserved.spec.resources.cpus = 16;
+        reserved.spec.resources.memory_bytes = 40;
+        let mut small = job(2_000);
+        small.spec.resources.cpus = 2;
+        small.spec.resources.memory_bytes = 20;
+        assert!(!protected(&cfg, &reserved, 599_999));
+        assert!(protected(&cfg, &reserved, 600_000));
+        assert!(!protected(&cfg, &small, 600_000));
+
+        let mut worker = ad.clone();
+        worker.governor = None;
+        worker.cpus = 18;
+        worker.cpu_millicores = 18_000;
+        worker.memory_bytes = 60;
+        worker.slots = 3;
+        let mut admitted = governor::DeclaredWork::default();
+        assert!(fits_beside_reservation(&worker, &reserved, &small, &admitted));
+        worker.cpu_millicores = 17_500;
+        assert!(!fits_beside_reservation(&worker, &reserved, &small, &admitted));
+        worker.cpu_millicores = 18_000;
+        admitted.add("ci", 2_000, 20, 32u64 << 20);
+        assert!(!fits_beside_reservation(&worker, &reserved, &small, &admitted));
     }
 
     #[test]
