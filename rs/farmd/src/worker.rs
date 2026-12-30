@@ -2355,6 +2355,62 @@ enum Admission {
 /// directory, and no lease thread.
 /// The owner's bound for this submitter, checked on the machine itself: a
 /// server that ignores it still can't start the job here.
+/// The background lane of an ungoverned worker: its memory cap and how
+/// many jobs it runs, apart from the foreground `slots` and CPU. Offered
+/// when the generic OCI runner takes background placement. `None` when the
+/// owner turned it off.
+fn ungoverned_background(cfg: &WorkerConfig) -> Option<(u64, u64)> {
+    let takes_background = cfg
+        .oci_runner
+        .as_ref()
+        .is_some_and(|o| o.placements.iter().any(|p| p == "background"));
+    if !takes_background || cfg.background_jobs == 0 {
+        return None;
+    }
+    let cap = cfg
+        .background_memory_bytes
+        .unwrap_or(cfg.memory_bytes / 2)
+        .min(cfg.memory_bytes);
+    (cap > 0).then_some((cap, cfg.background_jobs))
+}
+
+/// A server older than 0.72.0 refuses every claim that offers a background
+/// lane without a governor. Turn the lane off for this run, so that the
+/// worker goes on taking foreground work; a restart offers it again.
+fn give_up_refused_lane(
+    cfg: &mut WorkerConfig,
+    governed: bool,
+    offered: bool,
+    error: &str,
+) -> bool {
+    let refused = !governed && offered && error.contains("bad-advertisement");
+    if refused {
+        cfg.background_jobs = 0;
+    }
+    refused
+}
+
+/// A background container gets every CPU this worker offers, whatever it
+/// declared: it runs at nice 19 in an idle cgroup, so foreground work
+/// takes the cores back whenever it wants them. `None` for other jobs.
+fn background_width(cfg: &WorkerConfig, job: &Job, governed: bool) -> Option<Job> {
+    if governed || !job.spec.background() {
+        return None;
+    }
+    let offered = resolve_presence_budget(cfg, now_ms())
+        .map(|b| b.cpu_and_memory_caps(cfg.millicores(), cfg.memory_bytes).0)
+        .unwrap_or_else(|| cfg.millicores());
+    let host = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
+    let milli = offered.min(host * 1000);
+    if milli <= job.spec.resources.millicores() {
+        return None;
+    }
+    let mut wide = job.clone();
+    wide.spec.resources.cpu_millicores = Some(milli);
+    wide.spec.resources.cpus = milli.div_ceil(1000);
+    Some(wide)
+}
+
 fn over_submitter_limit(cfg: &WorkerConfig, running: &Running, job: &Job) -> Option<String> {
     let limit = cfg.submitter_limits.get(&job.submitter)?;
     let why = limit.refusal(&job.spec).or_else(|| {
@@ -2420,12 +2476,12 @@ fn admit(
                 static_memory: cfg.memory_bytes,
                 disk: cfg.disk_bytes,
                 slots: cfg.slots,
-                soak_cap: None,
+                soak_cap: ungoverned_background(cfg).map(|(cap, _)| cap.min(cap_mem)),
                 reserve_bytes: 0,
                 foreground_cpu_milli: 1000,
                 foreground_memory_milli: 1000,
                 background_memory_milli: 1000,
-                background_concurrency: 128,
+                background_concurrency: ungoverned_background(cfg).map_or(0, |(_, jobs)| jobs),
             }
         });
     let mut used = governor::DeclaredWork::default();
@@ -3194,6 +3250,16 @@ pub fn run_with_token_file(
                 ctx.fetcher
                     .offered(serde_json::from_value(body["image"].clone()).ok());
             }
+            Err(e)
+                if give_up_refused_lane(
+                    &mut ctx.cfg,
+                    ctx.governor.is_some(),
+                    ad.soak.is_some(),
+                    &e,
+                ) =>
+            {
+                eprintln!("farmd worker: the farm server is too old for a background lane; running without one until restarted: {e}");
+            }
             Err(e) => {
                 // A down tunnel backs off (to 30 s) and logs once per
                 // streak, instead of journal spam every poll.
@@ -3600,13 +3666,34 @@ fn advertise_probed(
                 Some(b) => b.cpu_and_memory_caps(cfg.millicores(), cfg.memory_bytes),
                 None => (cfg.millicores(), cfg.memory_bytes),
             };
+            let held = presence_budget
+                .as_ref()
+                .is_some_and(|b| b.holds(true, false));
+            let soak = ungoverned_background(cfg)
+                .filter(|_| !held)
+                .map(|(cap, jobs)| {
+                    let cap = cap.min(cap_mem);
+                    SoakAd {
+                        memory_cap_bytes: cap,
+                        static_cpu_millicores: cfg.millicores(),
+                        static_memory_bytes: cfg.memory_bytes,
+                        running: raw.soak_slots,
+                        free_memory_bytes: cap
+                            .saturating_sub(raw.soak_memory)
+                            .min(cap_mem.saturating_sub(raw.memory())),
+                        concurrency: jobs,
+                        foreground_cpu_milli: 1000,
+                        foreground_memory_milli: 1000,
+                        background_memory_milli: 1000,
+                    }
+                });
             (
                 cfg.millicores(),
                 cfg.memory_bytes,
                 cap_milli.saturating_sub(raw.primary_cpu),
                 cap_mem.saturating_sub(raw.memory()),
                 None,
-                None,
+                soak,
             )
         }
     };
@@ -5648,6 +5735,7 @@ fn execute(
     // preflight starts for the same reason it did before: a job
     // waiting on another job's preflight is still setting up, and
     // a refusal never ran at all.
+    let wide = background_width(&ctx.cfg, job, ctx.governor.is_some());
     let plan = match plan_through_image_gate(
         &ctx.cfg,
         &ctx.images,
@@ -5658,7 +5746,7 @@ fn execute(
             executor::plan_check_with_mounts(
                 &profile.executor,
                 &profile.argv,
-                job,
+                wide.as_ref().unwrap_or(job),
                 &executor::AttemptDirs {
                     attempt: &attempt,
                     work: &work,
@@ -7326,6 +7414,117 @@ mod tests {
         prune_attempts(&cfg, &[]);
         assert!(!done.exists(), "cache quota not reserved from retention");
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn background_has_its_own_lane_beside_foreground_work() {
+        let image = format!("localhost/farm-image@sha256:{}", "a".repeat(64));
+        let gib = 1u64 << 30;
+        let cfg: WorkerConfig = serde_json::from_value(json!({
+            "state_dir": "/tmp/farmd-background-lane-test", "slots": 1, "cpus": 2,
+            "memory_bytes": 8 * gib, "disk_bytes": gib, "profiles": {},
+            "allowed_submitters": ["me"],
+            "oci_runner": {"classes": ["ci", "backfill"],
+                "placements": ["foreground", "background"],
+                "allowed_image_prefixes": ["localhost/farm-image@"]}}))
+        .unwrap();
+        let job = |id: &str, class: &str, placement: &str, memory: u64| -> Job {
+            serde_json::from_value(json!({
+                "schema": "farmd/job/v1", "id": id, "sequence": 1, "submitter": "me",
+                "body_sha256": "0".repeat(64), "state": "running", "submitted_ms": 0,
+                "updated_ms": 0, "attempts": [], "cancel_requested": false, "log_bytes": 0,
+                "log_truncated": false, "artifacts": [], "missing_outputs": [],
+                "stale_rejections": [], "result_reason": null, "exit_code": null, "progress": null,
+                "spec": {"idempotency_key": id, "label": id, "class": class,
+                    "placement": placement, "profile": "podman-oci", "oci_image": image,
+                    "input": {"kind": "none"},
+                    "resources": {"cpus": 1, "cpu_millicores": 1000, "memory_bytes": memory,
+                        "disk_bytes": 0, "exclusive": false},
+                    "requirements": [], "timeout_secs": 60, "max_attempts": 1, "outputs": []}}))
+            .unwrap()
+        };
+        let probes = HostProbes {
+            images: [("podman-oci".into(), warm_verdict())].into(),
+            ..Default::default()
+        };
+        let soak = |running: &[RunningJob]| {
+            advertise(&cfg, running, None, &[], &BTreeMap::new())
+                .soak
+                .expect("background offered")
+        };
+        assert_eq!((soak(&[]).running, soak(&[]).concurrency), (0, 1));
+        assert_eq!(soak(&[]).memory_cap_bytes, 4 * gib, "half by default");
+
+        let mut running = vec![];
+        let shard = job("shard", "backfill", "background", gib);
+        assert!(matches!(
+            admit(&cfg, None, &mut running, &shard, 1, &probes),
+            Admission::Admitted(_, _)
+        ));
+        let ad = advertise(&cfg, &running, None, &[], &BTreeMap::new());
+        assert_eq!(ad.running, 0, "the shard holds no foreground slot");
+        assert_eq!(ad.free_cpu_millicores, 2000, "nor any foreground CPU");
+        assert_eq!(ad.soak.unwrap().running, 1);
+        // Foreground runs beside it; a second shard waits for the first.
+        assert!(matches!(
+            admit(
+                &cfg,
+                None,
+                &mut running,
+                &job("fg", "ci", "foreground", gib),
+                1,
+                &probes
+            ),
+            Admission::Admitted(_, _)
+        ));
+        let next = job("next", "backfill", "background", gib);
+        match admit(&cfg, None, &mut running, &next, 1, &probes) {
+            Admission::Refused(e) => assert!(e.contains("background-concurrency"), "{e}"),
+            _ => panic!("two shards at once"),
+        }
+
+        // A shard gets every offered CPU; foreground keeps its declaration.
+        let wide = background_width(&cfg, &shard, false).unwrap();
+        let host = std::thread::available_parallelism().unwrap().get() as u64;
+        assert_eq!(wide.spec.resources.millicores(), 1000 * host.min(2));
+        assert!(background_width(&cfg, &job("f", "ci", "foreground", gib), false).is_none());
+
+        // An old server's refusal turns the lane off; other errors do not.
+        let mut old = cfg.clone();
+        assert!(!give_up_refused_lane(
+            &mut old,
+            false,
+            true,
+            "claim: timed out"
+        ));
+        assert!(!give_up_refused_lane(
+            &mut old,
+            true,
+            true,
+            "bad-advertisement: x"
+        ));
+        assert!(!give_up_refused_lane(
+            &mut old,
+            false,
+            false,
+            "bad-advertisement: x"
+        ));
+        assert_eq!(old.background_jobs, 1);
+        assert!(give_up_refused_lane(
+            &mut old,
+            false,
+            true,
+            "bad-advertisement: x"
+        ));
+        assert!(advertise(&old, &[], None, &[], &BTreeMap::new())
+            .soak
+            .is_none());
+
+        let mut off = cfg.clone();
+        off.background_jobs = 0;
+        assert!(advertise(&off, &[], None, &[], &BTreeMap::new())
+            .soak
+            .is_none());
     }
 
     #[test]
