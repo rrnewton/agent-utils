@@ -158,7 +158,27 @@ fn queue(text: &str) -> Option<(u32, u32)> {
     Some((run.parse().ok()?, all.parse().ok()?))
 }
 
-fn host_load(state: &Path, meminfo: &str) -> Option<HostLoad> {
+/// Extract a concise, single-line CPU model name from `/proc/cpuinfo`.
+pub(crate) fn parse_cpu_model(text: &str) -> Option<String> {
+    let raw = text.lines().find_map(|line| {
+        let (key, val) = line.split_once(':')?;
+        let k = key.trim();
+        if matches!(k, "model name" | "Model" | "Hardware") {
+            let v = val.trim();
+            (!v.is_empty()).then_some(v)
+        } else {
+            None
+        }
+    })?;
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = crate::clean_text(&collapsed);
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(crate::truncate_str(&cleaned, 128))
+}
+
+fn host_load(state: &Path, meminfo: &str, cpu_model: Option<&str>) -> Option<HostLoad> {
     let (run_queue, processes) = queue(&std::fs::read_to_string("/proc/loadavg").ok()?)?;
     let disk = crate::image_gc::statvfs(state).ok()?;
     Some(HostLoad {
@@ -168,6 +188,9 @@ fn host_load(state: &Path, meminfo: &str) -> Option<HostLoad> {
         memory_free_bytes: meminfo_kb(meminfo, "MemAvailable:")? * 1024,
         disk_free_bytes: disk.capacity_bytes().saturating_sub(disk.used_bytes()),
         pressure: pressure(|r| Path::new("/proc/pressure").join(r)),
+        memory_total_bytes: meminfo_kb(meminfo, "MemTotal:").map(|kb| kb.saturating_mul(1024)),
+        disk_total_bytes: Some(disk.capacity_bytes()),
+        cpu_model: cpu_model.map(str::to_string),
     })
 }
 
@@ -298,6 +321,7 @@ pub(crate) struct Sampler {
     last: Instant,
     previous: Option<Counters>,
     machine: Option<String>,
+    cpu_model: Option<String>,
     latest: Option<MachineUse>,
 }
 impl Sampler {
@@ -314,10 +338,14 @@ impl Sampler {
             .map(|id| {
                 crate::sha256_hex(format!("farmd/usage/v1/{server}/{}", id.trim()).as_bytes())
             });
+        let cpu_model = std::fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .and_then(|text| parse_cpu_model(&text));
         Self {
             last: Instant::now(),
             previous: counters(soak, state, Vec::new()),
             machine,
+            cpu_model,
             latest: None,
         }
     }
@@ -353,7 +381,7 @@ impl Sampler {
                 .ok()
                 .map(|d| percent(d.used_bytes(), d.capacity_bytes())),
             gpu: gpu(),
-            host: host_load(state, &meminfo),
+            host: host_load(state, &meminfo, self.cpu_model.as_deref()),
             farm: Some(farm_load(prev, next, elapsed)),
         });
         if let Err(e) = crate::atomic_write(
@@ -469,7 +497,26 @@ mod tests {
         assert!(u.valid(), "{u:?}");
         let host = u.host.expect("host values");
         assert!(host.processes > 0 && host.memory_free_bytes > 0 && host.disk_free_bytes > 0);
+        assert!(host
+            .memory_total_bytes
+            .is_some_and(|m| m >= host.memory_free_bytes));
+        assert!(host
+            .disk_total_bytes
+            .is_some_and(|d| d >= host.disk_free_bytes));
         assert_eq!(last(&temp).unwrap().unwrap().farm, u.farm);
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn cpu_model_parses_x86_and_arm_cpuinfo() {
+        assert_eq!(
+            parse_cpu_model("processor\t: 0\nmodel name\t: AMD  Ryzen 7  9800X3D\n").as_deref(),
+            Some("AMD Ryzen 7 9800X3D")
+        );
+        assert_eq!(
+            parse_cpu_model("Hardware\t: Raspberry Pi 5\n").as_deref(),
+            Some("Raspberry Pi 5")
+        );
+        assert_eq!(parse_cpu_model("processor\t: 0\n"), None);
     }
 }

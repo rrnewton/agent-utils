@@ -129,7 +129,7 @@ class FleetReader:
         # A page past the end shows the last one: the list can shrink between
         # two clicks.
         page = min(page, pages)
-        return {
+        reply: Reply = {
             "now_ms": fleet.get("now_ms"),
             "load": fleet.get("load"),
             "workers": workers[(page - 1) * size : page * size],
@@ -138,3 +138,8 @@ class FleetReader:
             "page_size": size,
             "total": len(workers),
         }
+        if "waiting_for_approval" in fleet:
+            reply["waiting_for_approval"] = fleet["waiting_for_approval"]
+        if "registers_again" in fleet:
+            reply["registers_again"] = fleet["registers_again"]
+        return reply

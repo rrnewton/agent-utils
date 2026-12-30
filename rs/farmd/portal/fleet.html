@@ -16,6 +16,7 @@
       --muted: #9aa4af;
       --accent: #58a6ff;
       --ok: #3fb950;
+      --warn: #d29922;
       --err: #f85149;
       /* Chart series, checked together for colour-blind separation on --panel. */
       --series-1: #338ced;
@@ -68,8 +69,39 @@
     td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
     td.wrap { white-space: normal; min-width: 12rem; }
     tr[aria-current="true"] { background: var(--panel-alt); }
+    tr.worker-row, tr.machine-row { cursor: pointer; transition: background-color 120ms ease; }
+    tr.worker-row:hover, tr.machine-row:hover { background: rgba(88, 166, 255, 0.08); }
+    tr.worker-row[aria-current="true"], tr.machine-row[aria-current="true"] {
+      background: rgba(88, 166, 255, 0.14);
+      box-shadow: inset 3px 0 0 var(--accent);
+    }
+    tr.worker-row.host-shared td:first-child { padding-left: 0.55rem; border-left: 3px solid var(--host-accent, var(--accent)); }
+    .worker-cell { display: inline-flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }
+    .worker-trigger {
+      display: inline-flex; align-items: center; gap: 0.35rem;
+      background: none; border: 0; padding: 0.1rem 0.2rem; margin: -0.1rem -0.2rem;
+      border-radius: 5px; color: var(--text); font: inherit; text-align: left; cursor: pointer;
+    }
+    .worker-trigger code { color: var(--accent); font-family: var(--mono); font-size: 0.85rem; }
+    .worker-trigger:hover code, tr.worker-row:hover .worker-trigger code { text-decoration: underline; }
+    .row-cue { color: var(--muted); font-size: 0.95rem; line-height: 1; transition: transform 120ms ease, color 120ms ease; }
+    tr.worker-row:hover .row-cue, .worker-trigger:focus-visible .row-cue { color: var(--accent); transform: translateX(2px); }
+    .host-pill {
+      display: inline-flex; align-items: center; gap: 0.25rem;
+      padding: 0.08rem 0.42rem; border-radius: 999px; font-size: 0.72rem;
+      font-family: var(--mono); color: var(--text);
+      background: rgba(88, 166, 255, 0.12); border: 1px solid var(--host-accent, var(--border));
+    }
+    .machine-workers { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; }
+    .worker-chip {
+      display: inline-flex; align-items: center; gap: 0.25rem;
+      padding: 0.14rem 0.5rem; border-radius: 999px; font-family: var(--mono); font-size: 0.8rem;
+      background: var(--panel-alt); border: 1px solid var(--border); color: var(--accent); cursor: pointer;
+    }
+    .worker-chip:hover { border-color: var(--accent); background: rgba(88, 166, 255, 0.12); }
     .state::before { content: "●"; margin-right: 0.35rem; color: var(--muted); }
     .state.good::before { color: var(--ok); }
+    .state.warn::before { color: var(--warn); }
     .state.bad::before { content: "✕"; color: var(--err); }
     .attention { margin: 0 0 0.8rem; padding: 0.6rem 0.9rem 0.6rem 1.9rem; border: 1px solid var(--grid); border-radius: 8px; overflow-wrap: anywhere; }
     .attention li + li { margin-top: 0.35rem; }
@@ -82,6 +114,108 @@
     .fg { background: #4653c9; }
     .bg { background: #138570; }
     .idle { background: #b6c3ce; }
+
+    /* Hardware & live details drawer */
+    .drawer-backdrop {
+      position: fixed; inset: 0; background: rgba(1, 4, 9, 0.68); z-index: 40;
+    }
+    .drawer {
+      position: fixed; top: 0; right: 0; bottom: 0;
+      width: min(680px, 94vw); max-width: 100vw;
+      background: var(--bg); border-left: 1px solid var(--border);
+      box-shadow: -12px 0 36px rgba(0, 0, 0, 0.55);
+      z-index: 50; display: flex; flex-direction: column;
+      overflow: hidden;
+    }
+    .drawer-head {
+      display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem;
+      padding: 1rem 1.2rem 0.85rem; background: var(--panel); border-bottom: 1px solid var(--border);
+    }
+    .drawer-title-wrap { min-width: 0; flex: 1; }
+    .drawer-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+    .drawer-title-row h2 { margin: 0; font-size: 1.15rem; font-family: var(--mono); word-break: break-word; }
+    .drawer-meta { margin-top: 0.3rem; font-size: 0.8rem; color: var(--muted); display: flex; flex-wrap: wrap; gap: 0.25rem 0.8rem; }
+    .drawer-close {
+      flex-shrink: 0; min-width: 2rem; min-height: 2rem; padding: 0.25rem 0.55rem;
+      font-size: 1.15rem; line-height: 1; border-radius: 6px;
+    }
+    .drawer-body {
+      flex: 1; overflow-y: auto; padding: 1rem 1.2rem 2rem;
+      display: flex; flex-direction: column; gap: 1rem;
+    }
+    .drawer-peers {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem;
+      padding: 0.6rem 0.8rem; border-radius: 8px;
+      background: var(--panel); border: 1px solid var(--border); font-size: 0.82rem;
+    }
+    .peer-btn {
+      font-family: var(--mono); font-size: 0.78rem; padding: 0.2rem 0.55rem; border-radius: 999px;
+    }
+    .peer-btn[aria-pressed="true"] {
+      background: var(--accent); color: #0b0f14; border-color: var(--accent); font-weight: 600;
+    }
+    .drawer-callout {
+      padding: 0.7rem 0.9rem; border-radius: 8px;
+      border: 1px solid var(--warn); background: rgba(210, 153, 34, 0.1);
+      font-size: 0.84rem;
+    }
+    .drawer-callout.bad { border-color: var(--err); background: rgba(248, 81, 73, 0.1); }
+    .drawer-callout ul { margin: 0.35rem 0 0; padding-left: 1.2rem; }
+    .drawer-callout li + li { margin-top: 0.25rem; }
+    .drawer-section-title {
+      margin: 0 0 0.45rem; font-size: 0.8rem; text-transform: uppercase;
+      letter-spacing: 0.04em; color: var(--muted); font-weight: 650;
+    }
+    .spec-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.65rem; }
+    .spec-card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+      padding: 0.75rem 0.85rem; min-width: 0;
+    }
+    .spec-card.full { grid-column: 1 / -1; }
+    .spec-label { font-size: 0.76rem; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }
+    .spec-main { font-size: 0.98rem; font-weight: 650; margin-top: 0.2rem; word-break: break-word; }
+    .spec-sub { font-size: 0.8rem; color: var(--muted); margin-top: 0.2rem; }
+    .kv-list { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.22rem 0.75rem; margin-top: 0.45rem; font-size: 0.81rem; }
+    .kv-list dt { color: var(--muted); }
+    .kv-list dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; word-break: break-word; }
+    .kv-list dd .pills { justify-content: flex-end; margin-top: 0; }
+    .cpu-legend { display: flex; flex-wrap: wrap; gap: 0.2rem 0.75rem; font-size: 0.8rem; color: var(--muted); margin-top: 0.35rem; }
+    .cpu-legend span { white-space: nowrap; }
+    .meter { height: 7px; border-radius: 999px; background: var(--grid); overflow: hidden; margin-top: 0.45rem; display: flex; }
+    .meter-fill { height: 100%; background: var(--accent); }
+    .meter-fill.warn { background: var(--warn); }
+    .meter-fill.bad { background: var(--err); }
+    .meter-fill.fg { background: #4653c9; }
+    .meter-fill.bg { background: #138570; }
+    .meter-fill.idle { background: #4a5562; }
+    .pills { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.4rem; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 0.25rem;
+      padding: 0.14rem 0.5rem; border-radius: 999px; font-size: 0.76rem;
+      background: var(--panel-alt); border: 1px solid var(--border); color: var(--text);
+      font-family: var(--mono); white-space: nowrap;
+    }
+    .pill.isa { border-color: rgba(88, 166, 255, 0.55); background: rgba(88, 166, 255, 0.12); color: #a5d6ff; }
+    .pill.good { border-color: rgba(63, 185, 80, 0.55); background: rgba(63, 185, 80, 0.14); color: #7ee787; }
+    .pill.warn { border-color: rgba(210, 153, 34, 0.6); background: rgba(210, 153, 34, 0.16); color: #e3b341; }
+    .pill.bad { border-color: rgba(248, 81, 73, 0.6); background: rgba(248, 81, 73, 0.16); color: #ffa198; }
+    .pill.plain { font-family: var(--sans); }
+    .pressure-row { display: flex; flex-wrap: wrap; gap: 0.45rem; margin-top: 0.35rem; }
+    .drawer-jobs table { font-size: 0.8rem; }
+    .drawer-jobs th, .drawer-jobs td { padding: 0.32rem 0.5rem 0.32rem 0; }
+    .drawer-jobs th:last-child, .drawer-jobs td:last-child { padding-right: 0; }
+    @media (max-width: 640px) {
+      .drawer {
+        top: auto; left: 0; right: 0; bottom: 0; width: 100vw; max-height: 92dvh;
+        border-left: 0; border-top: 1px solid var(--border); border-radius: 14px 14px 0 0;
+      }
+      .drawer-head { padding: 0.85rem 0.95rem 0.75rem; }
+      .drawer-body { padding: 0.85rem 0.95rem 1.5rem; }
+      .spec-grid { grid-template-columns: 1fr; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      tr.worker-row, tr.machine-row, .row-cue { transition: none; }
+    }
   </style>
 </head>
 <body>
@@ -114,6 +248,7 @@
     <section aria-labelledby="workers-title">
       <h2 id="workers-title">Workers</h2>
       <ul id="attention" class="attention" hidden></ul>
+      <p class="hint">Click any worker or machine row to inspect hardware specs, live host pressure, active jobs, and runner capabilities. Workers sharing a physical host carry a matching host badge.</p>
       <p class="muted">To pause your own computer, enter <code>touch ~/.config/farmd/VETO</code> in its Linux terminal. To let it continue, enter <code>rm ~/.config/farmd/VETO</code>.</p>
       <div class="panel">
         <div class="scroll"><table id="workers"></table></div>
@@ -157,6 +292,20 @@
       </div>
     </section>
   </main>
+  <div id="worker-drawer-backdrop" class="drawer-backdrop" hidden></div>
+  <aside id="worker-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" hidden>
+    <div class="drawer-head">
+      <div class="drawer-title-wrap">
+        <div class="drawer-title-row">
+          <h2 id="drawer-title">Machine details</h2>
+          <span id="drawer-status"></span>
+        </div>
+        <div id="drawer-meta" class="drawer-meta"></div>
+      </div>
+      <button type="button" id="drawer-close" class="drawer-close" aria-label="Close machine details">&times;</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
 <!--/email_off-->
   <script>
     "use strict";
@@ -170,7 +319,36 @@
       pageSize: 25,
       window: start.get("window") === "7d" ? "7d" : "24h",
       category: start.get("category") || "",
+      worker: start.get("worker") || "",
     };
+    const state = {
+      workersById: new Map(),
+      machinesByWorker: new Map(),
+      machinesNowMs: 0,
+      workersNowMs: 0,
+      lastFocus: null,
+    };
+    const HOST_PALETTE = ["#58a6ff", "#d29922", "#3fb950", "#bc8cff", "#f778ba", "#39c5cf"];
+    const ISA_PATTERNS = [
+      /^x86[-_]64/i, /^amd64$/i, /^arm64$/i, /^aarch64$/i, /^avx/i, /^sse/i,
+      /^cuda/i, /^gpu/i, /^nvidia/i, /^rocm/i, /^rtx/i, /^linux$/i, /^wsl/i,
+    ];
+    function hostColor(machineId) {
+      if (!machineId) return HOST_PALETTE[0];
+      let h = 0;
+      for (let i = 0; i < machineId.length; i += 1) h = (h * 31 + machineId.charCodeAt(i)) >>> 0;
+      return HOST_PALETTE[h % HOST_PALETTE.length];
+    }
+    function isHardwareLabel(label) {
+      return ISA_PATTERNS.some((re) => re.test(label));
+    }
+    function formatBytes(bytes) {
+      if (bytes === null || bytes === undefined) return "—";
+      if (bytes === 0) return "0 GB";
+      const g = gib(bytes);
+      if (g >= 1024) return figure(g / 1024, 2) + " TB";
+      return figure(g, g < 10 ? 1 : 0) + " GB";
+    }
 
     // Every name from the farm goes in as text, never as markup.
     function el(tag, props = {}, ...children) {
@@ -226,14 +404,17 @@
     }
 
     // columns: [title, numeric, cell(row) -> string or node]
-    function table(target, columns, rows, empty, mark) {
+    function table(target, columns, rows, empty, mark, rowProps) {
       const head = el("tr", {}, ...columns.map(([title, numeric]) =>
         el("th", { class: numeric ? "n" : null, scope: "col", text: title })));
-      const body = rows.map((row) => el("tr", { "aria-current": mark && mark(row) ? "true" : null },
-        ...columns.map(([, numeric, cell]) => {
-          const made = cell(row);
-          return el("td", { class: numeric ? "n" : null }, made instanceof Node ? made : String(made));
-        })));
+      const body = rows.map((row) => {
+        const extra = rowProps ? rowProps(row) : {};
+        return el("tr", { "aria-current": mark && mark(row) ? "true" : null, ...extra },
+          ...columns.map(([, numeric, cell]) => {
+            const made = cell(row);
+            return el("td", { class: numeric ? "n" : null }, made instanceof Node ? made : String(made));
+          }));
+      });
       if (!rows.length) {
         body.push(el("tr", {}, el("td", { colspan: columns.length, class: "muted", text: empty })));
       }
@@ -393,7 +574,7 @@
       return r.update.checked_ms ? `${said}, checked ${when(r.update.checked_ms, true)}` : said;
     }
     // Which jobs a machine runs. Its limits decide, not a list, unless it has no Podman.
-    function jobs(w) {
+    function runsSummary(w) {
       if (!w.oci_runner) return w.profiles.join(", ") || "—";
       const graphics = w.gpu_memory_bytes ? ` and ${figure(gib(w.gpu_memory_bytes), 1)} GB of graphics memory` : "";
       return `Any farm job in a sealed container, up to ${figure(w.cpu_millicores / 1000, 1)} CPUs, ` +
@@ -442,15 +623,439 @@
       return el("div", {}, plot, detail);
     }
 
+    function syncHash() {
+      const hash = new URLSearchParams({ window: view.window });
+      if (view.category) hash.set("category", view.category);
+      if (view.worker) hash.set("worker", view.worker);
+      window.history.replaceState(null, "", "#" + hash);
+    }
+
+    function pill(text, kind) {
+      return el("span", { class: "pill" + (kind ? " " + kind : ""), text });
+    }
+
+    function meterBar(percent) {
+      const clamped = Math.max(0, Math.min(100, percent || 0));
+      const tone = clamped >= 90 ? " bad" : clamped >= 75 ? " warn" : "";
+      return el("div", { class: "meter", role: "progressbar",
+        "aria-valuenow": String(clamped), "aria-valuemin": "0", "aria-valuemax": "100" },
+        el("div", { class: "meter-fill" + tone, style: `width:${clamped}%` }));
+    }
+
+    function kv(rows) {
+      const list = el("dl", { class: "kv-list" });
+      for (const [k, v] of rows) {
+        if (v === null || v === undefined) continue;
+        list.append(el("dt", { text: k }), el("dd", {}, v instanceof Node ? v : String(v)));
+      }
+      return list;
+    }
+
+    function pressurePills(p) {
+      if (!p) return el("span", { class: "muted", text: "Not reported" });
+      const items = [["CPU", p.cpu], ["Memory", p.memory], ["IO", p.io]];
+      return el("div", { class: "pressure-row" }, ...items.map(([name, val]) => {
+        if (val === null || val === undefined) return pill(`${name}: —`, "plain");
+        const kind = val >= 40 ? "bad" : val >= 20 ? "warn" : "good";
+        return pill(`${name}: ${val}%`, kind);
+      }));
+    }
+
+    function updateRowSelection() {
+      for (const tr of document.querySelectorAll("#workers tbody tr[data-worker-id]")) {
+        const active = tr.dataset.workerId === view.worker;
+        if (active) tr.setAttribute("aria-current", "true");
+        else tr.removeAttribute("aria-current");
+        const btn = tr.querySelector(".worker-trigger");
+        if (btn) btn.setAttribute("aria-expanded", String(active));
+      }
+      for (const tr of document.querySelectorAll("#machines tbody tr[data-workers]")) {
+        const ids = (tr.dataset.workers || "").split(",").filter(Boolean);
+        if (view.worker && ids.includes(view.worker)) tr.setAttribute("aria-current", "true");
+        else tr.removeAttribute("aria-current");
+      }
+    }
+
+    function renderDrawer(w) {
+      const now = state.workersNowMs || Date.now();
+      $("drawer-title").textContent = w.id;
+      const statusText = !w.online ? "Offline"
+        : w.paused ? "Paused / Vetoed"
+        : w.working ? `Working (${w.jobs_running})`
+        : "Online · Idle";
+      const statusTone = !w.online ? "bad" : w.paused ? "warn" : "good";
+      $("drawer-status").replaceChildren(pill(statusText, statusTone + " plain"));
+
+      const metaBits = [
+        w.last_seen_ms ? `Last seen ${when(w.last_seen_ms, true)} (${span(Math.max(0, now - w.last_seen_ms))} ago)` : null,
+        w.self_report ? `farmd v${w.self_report.version}` : "farmd version unknown",
+        w.machine_id ? `Host ${w.machine_id}` : null,
+        w.net_zone ? `Zone ${w.net_zone}` : null,
+        w.data_tier ? `Tier ${w.data_tier}` : null,
+      ].filter(Boolean);
+      $("drawer-meta").replaceChildren(...metaBits.map((t) => el("span", { text: t })));
+
+      const body = [];
+
+      // Multi-daemon physical host switcher
+      const peers = Array.isArray(w.peers_on_machine) ? w.peers_on_machine : [];
+      if (peers.length > 0) {
+        const allOnHost = [w.id, ...peers].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+        body.push(el("div", { class: "drawer-peers" },
+          el("span", { class: "muted", text: `Physical host ${w.machine_id || ""} (${allOnHost.length} daemons):` }),
+          ...allOnHost.map((id) => el("button", {
+            type: "button",
+            class: "peer-btn",
+            "aria-pressed": String(id === w.id),
+            text: id,
+            onclick: () => openWorkerDetail(id),
+          }))));
+      }
+
+      // Warnings / veto / budget / image / next steps
+      const warnings = [];
+      let severe = false;
+      if (w.paused) {
+        warnings.push(w.pause_note ? `Paused / vetoed: ${w.pause_note}` : "Paused / vetoed by local pause file or desktop policy.");
+      }
+      if (w.budget_reason && w.budget_reason !== "desktop-idle") {
+        const pct = w.budget_percent != null ? ` (${w.budget_percent}% budget)` : "";
+        warnings.push(`Desktop budget policy: ${w.budget_reason}${pct}.`);
+      }
+      if (w.cuda_probe_status === "failed") {
+        severe = true;
+        warnings.push("CUDA smoke-test probe failed; GPU jobs are gated off on this worker.");
+      }
+      if (w.image) {
+        if (w.image.state === "failed") {
+          severe = true;
+          warnings.push(`Image fetch failed: ${w.image.reason || "no reason given"}.`);
+        } else {
+          const part = w.image.total_bytes ? Math.floor(100 * w.image.done_bytes / w.image.total_bytes) : 0;
+          warnings.push(`Image ${w.image.state}: ${part}% of ${formatBytes(w.image.total_bytes)}.`);
+        }
+      }
+      for (const step of (w.next_steps || [])) warnings.push(step);
+      if (warnings.length) {
+        body.push(el("div", { class: "drawer-callout" + (severe ? " bad" : "") },
+          el("strong", { text: severe ? "Needs attention" : "Status notes" }),
+          el("ul", {}, ...warnings.map((line) => el("li", { text: line })))));
+      }
+
+      // Hardware specs
+      const u = w.utilization || null;
+      const host = u && u.host ? u.host : null;
+      const farm = u && u.farm ? u.farm : null;
+
+      const cpuCard = el("div", { class: "spec-card" },
+        el("div", { class: "spec-label", text: "CPU" }),
+        el("div", { class: "spec-main", text: (host && host.cpu_model) ? host.cpu_model : `${figure(w.cpu_millicores / 1000, 1)} offered cores` }),
+        el("div", { class: "spec-sub", text: host && host.threads ? `${figure(host.threads)} logical threads on host` : "Host thread count not reported" }),
+        kv([
+          ["Offered to farm", `${figure(w.cpu_millicores / 1000, 1)} cores`],
+          ["Allocated by jobs", `${figure((w.cpu_allocated_millicores || 0) / 1000, 1)} cores`],
+          ["Free for claims", w.free_cpu_millicores != null ? `${figure(w.free_cpu_millicores / 1000, 1)} cores` : null],
+          ["Job slots", w.slots != null ? `${figure(w.jobs_running || 0)} / ${figure(w.slots)}` : `${figure(w.jobs_running || 0)} running`],
+        ]));
+
+      const memPct = u && u.memory != null ? u.memory : null;
+      const ramHeadline = host && host.memory_total_bytes
+        ? `${formatBytes(host.memory_total_bytes)} host RAM`
+        : `${formatBytes(w.memory_bytes)} offered RAM`;
+      const ramSub = host
+        ? `${formatBytes(host.memory_free_bytes)} available on host` + (memPct != null ? ` (${memPct}% used)` : "")
+        : `${formatBytes(w.memory_allocated_bytes || 0)} reserved by jobs`;
+      const ramCard = el("div", { class: "spec-card" },
+        el("div", { class: "spec-label", text: "Memory (RAM)" }),
+        el("div", { class: "spec-main", text: ramHeadline }),
+        el("div", { class: "spec-sub", text: ramSub }),
+        ...(memPct != null ? [meterBar(memPct)] : []),
+        kv([
+          ["Offered to farm", formatBytes(w.memory_bytes)],
+          ["Reserved by jobs", formatBytes(w.memory_allocated_bytes || 0)],
+          ["Free for claims", w.free_memory_bytes != null ? formatBytes(w.free_memory_bytes) : null],
+        ]));
+
+      const hasGpu = Boolean(w.gpu_model || w.gpu_memory_bytes || w.gpu_tflops || w.cuda_probe_status || (u && u.gpu != null));
+      const gpuCard = el("div", { class: "spec-card" },
+        el("div", { class: "spec-label", text: "GPU" }),
+        hasGpu
+          ? el("div", { class: "spec-main", text: w.gpu_model || (w.gpu_memory_bytes ? `${formatBytes(w.gpu_memory_bytes)} GPU` : "GPU configured") })
+          : el("div", { class: "spec-main muted", text: "None configured" }),
+        ...(hasGpu ? [
+          el("div", { class: "spec-sub", text: [
+            w.gpu_memory_bytes ? `${formatBytes(w.gpu_memory_bytes)} VRAM` : null,
+            w.gpu_tflops ? `${figure(w.gpu_tflops)} TFLOPS` : null,
+          ].filter(Boolean).join(" · ") || "No VRAM/TFLOPS declared" }),
+          ...(u && u.gpu != null ? [meterBar(u.gpu)] : []),
+          kv([
+            ["VRAM total", w.gpu_memory_bytes ? formatBytes(w.gpu_memory_bytes) : "—"],
+            ["VRAM free", w.free_gpu_memory_bytes != null ? formatBytes(w.free_gpu_memory_bytes) : null],
+            ["Declared TFLOPS", w.gpu_tflops ? figure(w.gpu_tflops) : "Not declared"],
+            ["Live GPU busy", u && u.gpu != null ? `${u.gpu}%` : null],
+            ["CUDA probe", w.cuda_probe_status
+              ? pill(w.cuda_probe_status, w.cuda_probe_status === "passed" ? "good" : w.cuda_probe_status === "failed" ? "bad" : "warn")
+              : null],
+          ]),
+        ] : [el("div", { class: "spec-sub", text: "Worker does not advertise GPU capacity." })]));
+
+      const diskPct = u && u.disk != null ? u.disk : null;
+      const diskHeadline = host && host.disk_total_bytes
+        ? `${formatBytes(host.disk_total_bytes)} volume`
+        : w.disk_bytes > 0 ? `${formatBytes(w.disk_bytes)} quota`
+        : diskPct != null ? `${diskPct}% disk used`
+        : "Not reported";
+      const diskSub = host
+        ? `${formatBytes(host.disk_free_bytes)} free` + (diskPct != null ? ` (${diskPct}% used)` : "")
+        : w.disk_bytes > 0 ? `${formatBytes(w.free_disk_bytes)} free of quota` : "Host volume size not reported";
+      const diskCard = el("div", { class: "spec-card" },
+        el("div", { class: "spec-label", text: "Disk" }),
+        el("div", { class: "spec-main", text: diskHeadline }),
+        el("div", { class: "spec-sub", text: diskSub }),
+        ...(diskPct != null ? [meterBar(diskPct)] : []),
+        kv([
+          ["Host total", host && host.disk_total_bytes ? formatBytes(host.disk_total_bytes) : null],
+          ["Host free", host ? formatBytes(host.disk_free_bytes) : null],
+          ["Worker quota", w.disk_bytes > 0 ? `${formatBytes(w.free_disk_bytes)} free / ${formatBytes(w.disk_bytes)}` : "Unbounded"],
+        ]));
+
+      const labels = Array.isArray(w.labels) ? w.labels : [];
+      const isaLabels = labels.filter(isHardwareLabel);
+      const otherLabels = labels.filter((l) => !isHardwareLabel(l));
+      const labelsCard = el("div", { class: "spec-card full" },
+        el("div", { class: "spec-label", text: "Architecture, ISA & labels" }),
+        labels.length
+          ? el("div", { class: "pills" },
+              ...isaLabels.map((l) => pill(l, "isa")),
+              ...otherLabels.map((l) => pill(l)))
+          : el("div", { class: "spec-sub", text: "No labels configured." }));
+
+      body.push(el("section", {},
+        el("h3", { class: "drawer-section-title", text: "Hardware" }),
+        el("div", { class: "spec-grid" }, cpuCard, ramCard, gpuCard, diskCard, labelsCard)));
+
+      // Live utilization & host pressure
+      const liveCards = [];
+      if (u) {
+        const fg = u.foreground || 0;
+        const bg = u.background || 0;
+        const idle = Math.max(0, 100 - fg - bg);
+        const stacked = el("div", { class: "meter", role: "img",
+          "aria-label": `CPU ${fg}% foreground, ${bg}% background, ${idle}% idle` },
+          el("div", { class: "meter-fill fg", style: `width:${fg}%` }),
+          el("div", { class: "meter-fill bg", style: `width:${bg}%` }),
+          el("div", { class: "meter-fill idle", style: `width:${idle}%` }));
+        const throttled = farm
+          ? `${figure(farm.throttled_ms / Math.max(1, farm.sample_ms), 2)} s/s`
+          : null;
+        liveCards.push(el("div", { class: "spec-card full" },
+          el("div", { class: "spec-label", text: "Live CPU & farm cgroup load" }),
+          el("div", { class: "spec-sub", text: `Measured ${when(u.at_ms, true)} (${span(Math.max(0, now - u.at_ms))} ago)` }),
+          stacked,
+          el("div", { class: "cpu-legend" },
+            el("span", {}, el("span", { class: "key fg" }), `Foreground ${fg}%`),
+            el("span", {}, el("span", { class: "key bg" }), `Background ${bg}%`),
+            el("span", {}, el("span", { class: "key idle" }), `Idle ${idle}%`)),
+          kv([
+            ["Farm CPU used", farm ? `${figure(farm.cpu_millicores / 1000, 2)} cores (${figure(farm.cpu_millicores)} m)` : null],
+            ["Farm throttled", throttled],
+            ["Farm processes", farm ? figure(farm.processes) : null],
+            ["Host run queue", host ? `${figure(host.run_queue)} runnable / ${figure(host.threads)} threads (${figure(host.processes)} total)` : null],
+          ])));
+
+        if (host && host.pressure) {
+          liveCards.push(el("div", { class: "spec-card" },
+            el("div", { class: "spec-label", text: "Host PSI pressure (60s avg)" }),
+            pressurePills(host.pressure)));
+        }
+        if (farm && farm.pressure) {
+          liveCards.push(el("div", { class: "spec-card" },
+            el("div", { class: "spec-label", text: "Farm cgroup PSI pressure" }),
+            pressurePills(farm.pressure)));
+        }
+      } else {
+        liveCards.push(el("div", { class: "spec-card full" },
+          el("div", { class: "spec-sub", text: "No live host utilization snapshot reported yet (offline or worker older than farmd 0.67.0)." })));
+      }
+
+      if (w.governor) {
+        const g = w.governor;
+        liveCards.push(el("div", { class: "spec-card full" },
+          el("div", { class: "spec-label", text: "Foreground governor" }),
+          el("div", { class: "spec-sub", text: g.reason || `${g.profile} · ${g.state}` }),
+          kv([
+            ["Profile / state", `${g.profile} · ${g.state}`],
+            ["User presence", g.presence],
+            ["CPU / RAM target", `${g.cpu_percent}% CPU · ${g.memory_percent}% RAM`],
+            ["External host CPU", `${g.external_cpu_percent}%`],
+            ["Status flags", [g.frozen ? "frozen" : null, g.memory_shedding ? "memory-shedding" : null].filter(Boolean).join(", ") || "normal"],
+          ])));
+      }
+
+      const machineRow = state.machinesByWorker.get(w.id);
+      if (machineRow && Array.isArray(machineRow.samples) && machineRow.samples.length > 0) {
+        liveCards.push(el("div", { class: "spec-card full" },
+          el("div", { class: "spec-label", text: "Host CPU over last 24 hours" }),
+          timeline(machineRow.samples, state.machinesNowMs || now)));
+      }
+
+      body.push(el("section", {},
+        el("h3", { class: "drawer-section-title", text: "Live utilization & host pressure" }),
+        el("div", { class: "spec-grid" }, ...liveCards)));
+
+      // Active jobs running on this worker
+      const activeJobs = Array.isArray(w.active_jobs) ? w.active_jobs : [];
+      const jobsBox = el("div", { class: "spec-card full drawer-jobs" });
+      if (activeJobs.length > 0) {
+        const jTable = el("table");
+        table(jTable, [
+          ["Job", false, (j) => el("span", { title: j.id, text: j.label })],
+          ["Category", false, (j) => j.category || "—"],
+          ["Profile / class", false, (j) => `${j.profile} (${j.class})`],
+          ["Resources", true, (j) => `${figure(j.cpu_millicores / 1000, 1)}c · ${formatBytes(j.memory_bytes)}${j.gpu ? " · GPU" : ""}`],
+          ["Elapsed", true, (j) => span(Math.max(0, now - j.started_ms))],
+        ], activeJobs, "No active jobs.");
+        jobsBox.append(el("div", { class: "scroll" }, jTable));
+      } else if (w.jobs_running > 0) {
+        jobsBox.append(el("div", { class: "spec-sub", text: `${figure(w.jobs_running)} job(s) running (per-job list requires farmd server 0.70.0+).` }));
+      } else {
+        jobsBox.append(el("div", { class: "spec-sub", text: "No active jobs running on this worker." }));
+      }
+      body.push(el("section", {},
+        el("h3", { class: "drawer-section-title", text: `Active jobs (${figure(w.jobs_running || 0)})` }),
+        jobsBox));
+
+      // Runtime, security, updates & OCI runner capabilities
+      const r = w.self_report || null;
+      const encVal = r ? r.disk_encrypted : "unknown";
+      const encPill = pill(
+        { yes: "Encrypted", no: "Not encrypted", unknown: "Unknown" }[encVal] || "Unknown",
+        { yes: "good plain", no: "bad plain", unknown: "warn plain" }[encVal] || "plain"
+      );
+      const secCard = el("div", { class: "spec-card" },
+        el("div", { class: "spec-label", text: "Agent, updates & security" }),
+        kv([
+          ["farmd version", r ? r.version : "—"],
+          ["Auto-updates", updates(w)],
+          ["Drive encryption", encPill],
+          ["Can claim now", w.can_claim === undefined ? "—" : w.can_claim ? "Yes" : "No"],
+          ["Environment", r ? [r.wsl ? "WSL2" : "Linux", r.laptop ? "Laptop" : "Desktop/Server"].join(" · ") : "—"],
+          ["Podman", r ? (r.podman ? "Available" : "Missing") : "—"],
+          ["Release key", r ? (r.release_key ? "Present" : "Missing") : "—"],
+        ]));
+
+      const oci = w.oci_capabilities || null;
+      const ociCard = el("div", { class: "spec-card" },
+        el("div", { class: "spec-label", text: "OCI runner & profiles" }),
+        ...(oci ? [
+          kv([
+            ["Runtime", oci.runtime],
+            ["Isolation limits", oci.limits],
+            ["GPU containers", oci.allow_gpu ? pill("Allowed", "good plain") : pill("Disabled", "plain")],
+            ["Allowed networks", el("div", { class: "pills" }, ...(oci.networks || []).map((n) => pill(n, n === "egress" ? "warn" : "good")))],
+            ["Classes", el("div", { class: "pills" }, ...(oci.classes || []).map((c) => pill(c)))],
+            ["Placements", (oci.placements || []).join(", ") || "—"],
+            ["Cache pools", oci.cache_pools && Object.keys(oci.cache_pools).length
+              ? el("div", { class: "pills" }, ...Object.entries(oci.cache_pools).map(([k, m]) => pill(`${k}:${m}`)))
+              : "None"],
+          ]),
+        ] : [
+          kv([
+            ["OCI runner", w.oci_runner ? "Enabled (podman-oci)" : "Disabled"],
+            ["Named profiles", (w.profiles && w.profiles.length) ? w.profiles.join(", ") : "None"],
+          ]),
+        ]),
+        ...(oci && w.profiles && w.profiles.length ? [
+          el("div", { class: "spec-sub", text: `Extra profiles: ${w.profiles.join(", ")}` }),
+        ] : []));
+
+      body.push(el("section", {},
+        el("h3", { class: "drawer-section-title", text: "Runtime, security & capabilities" }),
+        el("div", { class: "spec-grid" }, secCard, ociCard)));
+
+      $("drawer-body").replaceChildren(...body);
+    }
+
+    async function ensureWorkerLoaded(workerId) {
+      if (state.workersById.has(workerId)) return state.workersById.get(workerId);
+      try {
+        let page = 1;
+        while (page <= 10) {
+          const data = await get(`/api/fleet/workers?page=${page}&page_size=100`);
+          state.workersNowMs = data.now_ms || state.workersNowMs;
+          for (const w of (data.workers || [])) state.workersById.set(w.id, w);
+          if (state.workersById.has(workerId) || page >= (data.pages || 1)) break;
+          page += 1;
+        }
+      } catch (_) { /* keep best available */ }
+      return state.workersById.get(workerId) || null;
+    }
+
+    async function openWorkerDetail(workerOrId, triggerEl) {
+      const id = typeof workerOrId === "string" ? workerOrId : workerOrId.id;
+      const wasOpen = !$("worker-drawer").hidden;
+      if (!wasOpen) {
+        state.lastFocus = triggerEl || document.activeElement;
+      }
+      view.worker = id;
+      syncHash();
+      updateRowSelection();
+
+      let w = typeof workerOrId === "object" ? workerOrId : state.workersById.get(id);
+      if (!w) {
+        $("drawer-title").textContent = id;
+        $("drawer-status").replaceChildren();
+        $("drawer-meta").replaceChildren(el("span", { text: "Loading hardware details…" }));
+        $("drawer-body").replaceChildren(el("p", { class: "muted", text: "Loading…" }));
+      }
+      $("worker-drawer-backdrop").hidden = false;
+      $("worker-drawer").hidden = false;
+      document.body.style.overflow = "hidden";
+      if (!wasOpen) $("drawer-close").focus();
+
+      if (!w) w = await ensureWorkerLoaded(id);
+      if (view.worker !== id) return;
+      if (!w) {
+        $("drawer-meta").replaceChildren(el("span", { text: "Worker details not found." }));
+        $("drawer-body").replaceChildren(el("p", { class: "muted", text: `No worker record found for "${id}".` }));
+        return;
+      }
+      renderDrawer(w);
+    }
+
+    function closeWorkerDetail() {
+      if ($("worker-drawer").hidden) return;
+      $("worker-drawer").hidden = true;
+      $("worker-drawer-backdrop").hidden = true;
+      document.body.style.overflow = "";
+      view.worker = "";
+      syncHash();
+      updateRowSelection();
+      if (state.lastFocus && typeof state.lastFocus.focus === "function" && document.contains(state.lastFocus)) {
+        state.lastFocus.focus();
+      }
+      state.lastFocus = null;
+    }
+
     async function loadMachines() {
       const data = await get("/api/fleet/machines");
       const pct = (p) => p == null ? "—" : p + "%";
+      state.machinesNowMs = data.now_ms || 0;
+      state.machinesByWorker.clear();
       for (const row of data.machines) {
         const last = row.samples.at(-1);
         row.now = last && data.now_ms - last.t_ms < 120000 ? last : null;
+        for (const wid of (row.workers || [])) state.machinesByWorker.set(wid, row);
       }
       table($("machines"), [
-        ["Machine / workers", false, (r) => r.workers.join(" · ")],
+        ["Machine / workers", false, (r) => el("div", { class: "machine-workers" },
+          ...(r.workers || []).map((wid) => el("button", {
+            type: "button",
+            class: "worker-chip",
+            "aria-haspopup": "dialog",
+            "aria-label": `Inspect hardware details for ${wid}`,
+            onclick: (ev) => { ev.stopPropagation(); openWorkerDetail(wid, ev.currentTarget); },
+          }, wid, el("span", { class: "row-cue", "aria-hidden": "true", text: "›" }))))],
         ["Last report", false, (r) => when(r.samples.at(-1)?.t_ms ?? r.last_seen_ms, true)],
         ["CPU busy", true, (r) => r.now ? pct(r.now.foreground + r.now.background) : "—"],
         ["Foreground", true, (r) => pct(r.now?.foreground)],
@@ -460,13 +1065,28 @@
         ["Disk used", true, (r) => pct(r.now?.disk)],
         ["GPU busy", true, (r) => pct(r.now?.gpu)],
         ["CPU over 24 hours", false, (r) => timeline(r.samples, data.now_ms)],
-      ], data.machines, "No machines have reported yet.");
+      ], data.machines, "No machines have reported yet.",
+      (r) => Boolean(view.worker && (r.workers || []).includes(view.worker)),
+      (r) => ({
+        class: "machine-row",
+        "data-workers": (r.workers || []).join(","),
+        onclick: (ev) => {
+          if (ev.target.closest("button, a, canvas")) return;
+          const targetId = (r.workers || [])[0];
+          if (targetId) openWorkerDetail(targetId, ev.currentTarget.querySelector(".worker-chip"));
+        },
+      }));
+      if (view.worker && !$("worker-drawer").hidden && state.workersById.has(view.worker)) {
+        renderDrawer(state.workersById.get(view.worker));
+      }
     }
 
     async function loadWorkers() {
       const data = await get(`/api/fleet/workers?page=${view.page}&page_size=${view.pageSize}`);
       const l = data.load;
       view.page = data.page;
+      state.workersNowMs = data.now_ms || Date.now();
+      for (const w of data.workers) state.workersById.set(w.id, w);
       const offline = data.total - l.workers_online;
       const missing = l.gpu_workers - l.gpu_workers_with_tflops;
       $("now-tiles").replaceChildren(
@@ -481,11 +1101,37 @@
       $("gpu-note").textContent = missing > 0
         ? `GPU TFLOPS covers ${l.gpu_workers_with_tflops} of ${l.gpu_workers} online GPU workers: the others don't declare gpu_tflops in their worker config.`
         : "";
+      const hostCounts = new Map();
+      for (const w of data.workers) {
+        if (w.machine_id) hostCounts.set(w.machine_id, (hostCounts.get(w.machine_id) || 0) + 1);
+      }
       table($("workers"), [
-        ["Worker", false, (w) => el("code", { text: w.id })],
+        ["Worker", false, (w) => {
+          const peerCount = (w.peers_on_machine && w.peers_on_machine.length)
+            ? w.peers_on_machine.length + 1
+            : (w.machine_id ? (hostCounts.get(w.machine_id) || 1) : 1);
+          const trigger = el("button", {
+            type: "button",
+            class: "worker-trigger",
+            "aria-haspopup": "dialog",
+            "aria-expanded": String(w.id === view.worker),
+            "aria-label": `Inspect hardware details for ${w.id}`,
+            onclick: (ev) => { ev.stopPropagation(); openWorkerDetail(w, ev.currentTarget); },
+          }, el("code", { text: w.id }), el("span", { class: "row-cue", "aria-hidden": "true", text: "›" }));
+          if (peerCount > 1 && w.machine_id) {
+            return el("div", { class: "worker-cell" }, trigger,
+              el("span", {
+                class: "host-pill",
+                style: `--host-accent:${hostColor(w.machine_id)}`,
+                title: `Shares physical host ${w.machine_id} with ${(w.peers_on_machine || []).join(", ")}`,
+                text: `host ${w.machine_id.slice(0, 6)} · ${peerCount}`,
+              }));
+          }
+          return el("div", { class: "worker-cell" }, trigger);
+        }],
         ["Status", false, (w) => el("span", {
-          class: "state" + (w.online ? " good" : ""),
-          text: w.online ? "Online" : `Offline, seen ${span(data.now_ms - w.last_seen_ms)} ago` })],
+          class: "state" + (w.online ? (w.paused ? " warn" : " good") : ""),
+          text: w.online ? (w.paused ? "Online (paused)" : "Online") : `Offline, seen ${span(data.now_ms - w.last_seen_ms)} ago` })],
         ["farmd version", false, (w) => w.self_report ? w.self_report.version : "—"],
         ["Updates", false, updates],
         ["Drive encrypted", false, (w) => ({ yes: "Yes", no: "No" }[w.self_report && w.self_report.disk_encrypted] || "Unknown")],
@@ -494,9 +1140,25 @@
         ["RAM", true, (w) => figure(gib(w.memory_bytes), 1) + " GB"],
         ["GPU memory", true, (w) => w.gpu_memory_bytes ? figure(gib(w.gpu_memory_bytes), 1) + " GB" : "—"],
         ["GPU TFLOPS", true, (w) => w.gpu_tflops ? figure(w.gpu_tflops) : "—"],
-        ["Runs", false, jobs],
+        ["Runs", false, runsSummary],
         ["Labels", false, (w) => w.labels.join(", ") || "—"],
-      ], data.workers, "No workers registered yet.");
+      ], data.workers, "No workers registered yet.",
+      (w) => w.id === view.worker,
+      (w) => {
+        const peerCount = (w.peers_on_machine && w.peers_on_machine.length)
+          ? w.peers_on_machine.length + 1
+          : (w.machine_id ? (hostCounts.get(w.machine_id) || 1) : 1);
+        const shared = peerCount > 1 && w.machine_id;
+        return {
+          class: "worker-row" + (shared ? " host-shared" : ""),
+          "data-worker-id": w.id,
+          style: shared ? `--host-accent:${hostColor(w.machine_id)}` : null,
+          onclick: (ev) => {
+            if (ev.target.closest("button, a")) return;
+            openWorkerDetail(w, ev.currentTarget.querySelector(".worker-trigger"));
+          },
+        };
+      });
       const notes = (data.waiting_for_approval || []).map((id) => el("li", {}, el("code", { text: id }),
         (data.registers_again || []).includes(id)
           ? " registers again and waits for approval by the farm's operator. The computer registered before works on until then; approving replaces it."
@@ -509,6 +1171,16 @@
         ? `${first + 1}–${first + data.workers.length} of ${data.total} · page ${data.page} of ${data.pages}` : "";
       $("prev").disabled = data.page <= 1;
       $("next").disabled = data.page >= data.pages;
+      if (view.worker) {
+        const current = state.workersById.get(view.worker);
+        if (current) {
+          if ($("worker-drawer").hidden) {
+            openWorkerDetail(current);
+          } else {
+            renderDrawer(current);
+          }
+        }
+      }
     }
 
     async function loadHistory() {
@@ -625,15 +1297,22 @@
     function choose(change) {
       const windowChanged = "window" in change && change.window !== view.window;
       Object.assign(view, change);
-      const hash = new URLSearchParams({ window: view.window });
-      if (view.category) hash.set("category", view.category);
-      window.history.replaceState(null, "", "#" + hash);
+      syncHash();
       for (const b of document.querySelectorAll("[data-window]")) {
         b.setAttribute("aria-pressed", String(b.dataset.window === view.window));
       }
       if (windowChanged) history();
       jobs();
     }
+
+    $("drawer-close").addEventListener("click", closeWorkerDetail);
+    $("worker-drawer-backdrop").addEventListener("click", closeWorkerDetail);
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && !$("worker-drawer").hidden) {
+        ev.preventDefault();
+        closeWorkerDetail();
+      }
+    });
 
     for (const b of document.querySelectorAll("[data-window]")) {
       b.addEventListener("click", () => choose({ window: b.dataset.window }));

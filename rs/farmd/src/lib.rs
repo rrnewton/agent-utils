@@ -1571,6 +1571,15 @@ pub struct HostLoad {
     pub(crate) memory_free_bytes: u64,
     pub(crate) disk_free_bytes: u64,
     pub(crate) pressure: Pressure,
+    /// Total host RAM in bytes (`MemTotal`), absent on workers older than 0.70.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) memory_total_bytes: Option<u64>,
+    /// Total host disk capacity in bytes on the worker's state volume, absent before 0.70.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) disk_total_bytes: Option<u64>,
+    /// Human-readable CPU model string from `/proc/cpuinfo`, absent before 0.70.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cpu_model: Option<String>,
 }
 
 /// The farm's control groups, over the time between two samples.
@@ -1603,10 +1612,15 @@ impl MachineUse {
                 .into_iter()
                 .flatten()
                 .all(|p| p <= 100)
-            && self
-                .host
-                .as_ref()
-                .is_none_or(|h| h.threads > 0 && h.pressure.valid())
+            && self.host.as_ref().is_none_or(|h| {
+                h.threads > 0
+                    && h.pressure.valid()
+                    && h.memory_total_bytes.is_none_or(|m| m <= 1 << 55)
+                    && h.disk_total_bytes.is_none_or(|d| d <= 1 << 55)
+                    && h.cpu_model
+                        .as_deref()
+                        .is_none_or(|s| !s.is_empty() && bounded(s, 128))
+            })
             && self.farm.as_ref().is_none_or(|f| f.pressure.valid())
     }
 }
@@ -1684,6 +1698,9 @@ pub struct Advertisement {
     /// Compute rate the worker's owner declared for its GPUs, in TFLOPS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_tflops: Option<u32>,
+    /// Human-readable GPU model name (declared or observed), absent before 0.70.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_model: Option<String>,
     /// Network locality zone advertised for content-addressed DAG artifact
     /// routing (e.g. `eu-hel1`, `home-lan-<hash8>`, `us-ash`). Absent on
     /// legacy workers so wire serialization stays backward-compatible.
@@ -2361,6 +2378,10 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
         || ad.disk_bytes > 1 << 55
         || ad.gpu_memory_bytes.is_some_and(|g| g > 1 << 50)
         || ad.gpu_tflops.is_some_and(|t| !(1..=100_000).contains(&t))
+        || ad
+            .gpu_model
+            .as_deref()
+            .is_some_and(|s| s.is_empty() || !bounded(s, 128))
         || ad
             .free_gpu_memory_bytes
             .is_some_and(|f| f > ad.gpu_memory_bytes.unwrap_or(0))

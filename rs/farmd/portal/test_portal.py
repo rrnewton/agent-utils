@@ -1086,5 +1086,71 @@ def test_fleet_page_loads_nothing_from_elsewhere(portal_env: PortalEnv) -> None:
     assert "innerHTML" not in page, "farm data must reach the page as text"
     for outside in ("src=", "@import", "url(", "https://"):
         assert outside not in page, outside
+    assert 'id="worker-drawer"' in page
+    assert 'role="dialog"' in page
+    assert 'class: "worker-trigger"' in page
+    assert 'ev.key === "Escape"' in page
     _, _, home = _http_request(portal_env.base_url, "/", headers=auth)
     assert b'href="/farm"' in home
+
+
+def test_fleet_workers_forwards_hardware_details_and_approval_lists(tmp_path: Path) -> None:
+    """`/api/fleet/workers` forwards enriched hardware, host-peer, and approval fields."""
+    allowlist_path = tmp_path / "allowlist.txt"
+    allowlist_path.write_text("alice@example.com\n", encoding="utf-8")
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    fake = tmp_path / "fake-farmd-rich"
+    fake.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if len(args) >= 2 and args[0] == "fleet" and args[1] == "now":
+    print(json.dumps({
+        "now_ms": 1_800_000_000_000,
+        "load": {"workers_online": 2, "workers_working": 1, "workers_idle": 1},
+        "waiting_for_approval": ["new-box"],
+        "registers_again": [],
+        "workers": [{
+            "id": "fedora-gpu",
+            "online": True,
+            "working": True,
+            "paused": False,
+            "machine_id": "a1b2c3d4e5f6",
+            "peers_on_machine": ["fedora-bg"],
+            "gpu_model": "NVIDIA GeForce RTX 5090",
+            "utilization": {"machine": "a1b2c3d4e5f6" + "0" * 52, "at_ms": 1_799_999_995_000,
+                            "foreground": 25, "background": 50,
+                            "host": {"threads": 32, "run_queue": 4, "processes": 800,
+                                     "memory_total_bytes": 64 << 30, "memory_free_bytes": 24 << 30,
+                                     "disk_total_bytes": 1000 << 30, "disk_free_bytes": 400 << 30,
+                                     "cpu_model": "AMD Ryzen 9 7950X",
+                                     "pressure": {"cpu": 2, "memory": 0, "io": 5}}},
+            "active_jobs": [{"id": "job-1", "label": "train-step", "category": "training",
+                             "profile": "podman-oci", "class": "batch",
+                             "cpu_millicores": 8000, "memory_bytes": 16 << 30,
+                             "gpu": True, "started_ms": 1_799_999_900_000}],
+            "oci_capabilities": {"runtime": "podman-oci", "classes": ["ci", "batch"],
+                                 "placements": ["foreground"], "networks": ["none"],
+                                 "limits": "cgroup", "allow_gpu": True},
+        }],
+    }))
+    sys.exit(0)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    reader = portal_server.FleetReader(fake, state_dir)
+    reply = reader.answer("workers", {"page": ["1"], "page_size": ["25"]})
+    assert reply is not None
+    assert reply["waiting_for_approval"] == ["new-box"]
+    assert reply["registers_again"] == []
+    workers = cast("list[dict[str, object]]", reply["workers"])
+    assert len(workers) == 1
+    w = workers[0]
+    assert w["gpu_model"] == "NVIDIA GeForce RTX 5090"
+    assert w["machine_id"] == "a1b2c3d4e5f6"
+    assert w["peers_on_machine"] == ["fedora-bg"]
+    assert isinstance(w["active_jobs"], list) and len(w["active_jobs"]) == 1
+    assert isinstance(w["oci_capabilities"], dict)

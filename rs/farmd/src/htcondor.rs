@@ -1760,6 +1760,7 @@ impl HtCondorScheduler {
                     soak,
                     gpu_memory_bytes,
                     gpu_tflops: None,
+                    gpu_model: None,
                     free_gpu_memory_bytes,
                     budget_percent,
                     budget_reason,

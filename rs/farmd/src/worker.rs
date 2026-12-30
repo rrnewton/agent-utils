@@ -138,6 +138,8 @@ struct HostProbes {
     /// Latest CUDA smoke-test capability probe status (`passed | failed | pending`),
     /// present only when `cfg.cuda_probe` is configured and enabled.
     cuda_status: Option<&'static str>,
+    /// GPU model observed from the default `nvidia-smi` CUDA smoke-test probe, if any.
+    cuda_gpu_model: Option<String>,
     /// Locally warm OCI image SHA-256 digests (`64` lowercase hex, sorted, capped at 256)
     /// queried from Podman when `cfg.oci_runner` is configured.
     cached_oci_digests: Vec<String>,
@@ -410,6 +412,7 @@ pub(crate) fn oci_runner_ad(oci: &shared::OciRunnerConfig) -> OciRunnerAd {
 struct CudaProbeState {
     status: &'static str,
     last_checked: Option<Instant>,
+    gpu_model: Option<String>,
 }
 
 impl Default for CudaProbeState {
@@ -417,8 +420,65 @@ impl Default for CudaProbeState {
         Self {
             status: "pending",
             last_checked: None,
+            gpu_model: None,
         }
     }
+}
+
+/// Extract a clean GPU model name from the first line of
+/// `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader`.
+pub(crate) fn parse_nvidia_smi_gpu_model(line: &str) -> Option<String> {
+    let raw = line.split(',').next()?.trim();
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = clean_text(&collapsed);
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(truncate_str(&cleaned, 128))
+}
+
+/// Passively read GPU model name(s) from `/proc/driver/nvidia/gpus/*/information`
+/// without spawning `nvidia-smi` or touching CUDA contexts.
+pub(crate) fn detect_nvidia_proc_gpu_model(gpus_dir: &Path) -> Option<String> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(gpus_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for dir in entries {
+        let Ok(text) = std::fs::read_to_string(dir.join("information")) else {
+            continue;
+        };
+        if let Some(model) = text.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            (k.trim() == "Model").then(|| {
+                let c = v.split_whitespace().collect::<Vec<_>>().join(" ");
+                clean_text(&c)
+            })
+        }) {
+            if !model.is_empty() {
+                *counts.entry(model).or_default() += 1;
+            }
+        }
+    }
+    if counts.is_empty() {
+        return None;
+    }
+    let summary = counts
+        .into_iter()
+        .map(|(m, n)| if n > 1 { format!("{n}x {m}") } else { m })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(truncate_str(&summary, 128))
+}
+
+fn cached_nvidia_proc_gpu_model() -> Option<String> {
+    static MODEL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    MODEL
+        .get_or_init(|| detect_nvidia_proc_gpu_model(Path::new("/proc/driver/nvidia/gpus")))
+        .clone()
 }
 
 /// Execute one bounded CUDA smoke-test probe with strict wall-clock timeout.
@@ -512,6 +572,9 @@ fn maybe_refresh_cuda_probe(ctx: &Ctx, running: &[RunningJob]) {
     match res {
         Ok(detail) => {
             st.status = "passed";
+            if probe.argv.is_empty() {
+                st.gpu_model = parse_nvidia_smi_gpu_model(&detail);
+            }
             if prev != "passed" {
                 eprintln!("farmd worker: CUDA smoke-test probe PASSED ({detail})");
             }
@@ -1236,6 +1299,13 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
     }
     if cfg.net_zone.as_deref().is_some_and(|z| !safe_id(z)) {
         return Err("bad-config: net_zone must be a safe identifier".into());
+    }
+    if cfg
+        .gpu_model
+        .as_deref()
+        .is_some_and(|m| m.trim().is_empty() || !bounded(m.trim(), 128))
+    {
+        return Err("bad-config: gpu_model must be non-empty and at most 128 bytes".into());
     }
     if let Some(u) = cfg.cas_peer_url.as_deref() {
         crate::cas_resolver::validate_peer_base_url(u).map_err(|e| format!("bad-config: {e}"))?;
@@ -1977,10 +2047,11 @@ fn start_image_probes(cfg: &WorkerConfig, cache: Arc<Mutex<ImageCache>>) {
 /// minute, which is what the device cache already did.
 fn host_snapshot(ctx: &Ctx) -> HostProbes {
     let container_host = executor::container_host_set();
-    let cuda_status = if ctx.cfg.cuda_probe.as_ref().is_some_and(|p| p.enabled) {
-        Some(lock_recover(&ctx.cuda_probe).status)
+    let (cuda_status, cuda_gpu_model) = if ctx.cfg.cuda_probe.as_ref().is_some_and(|p| p.enabled) {
+        let st = lock_recover(&ctx.cuda_probe);
+        (Some(st.status), st.gpu_model.clone())
     } else {
-        None
+        (None, None)
     };
     // The image probes ride along under a service too: the probe
     // goes through the same CLI and endpoint a job would, so its
@@ -2009,6 +2080,7 @@ fn host_snapshot(ctx: &Ctx) -> HostProbes {
             images,
             container_host,
             cuda_status,
+            cuda_gpu_model,
             cached_oci_digests,
             self_report,
         };
@@ -2041,6 +2113,7 @@ fn host_snapshot(ctx: &Ctx) -> HostProbes {
         images,
         container_host,
         cuda_status,
+        cuda_gpu_model,
         cached_oci_digests,
         self_report,
     }
@@ -2971,6 +3044,16 @@ pub fn run_with_token_file(
         ctx.fetcher.round(ad.vetoed);
         ad.cached_oci_digests = probes.cached_oci_digests.clone();
         ctx.fetcher.hide_withheld(&mut ad.cached_oci_digests);
+        if ad.gpu_model.is_none()
+            && (ctx.cfg.gpu_memory_bytes.is_some()
+                || ctx.cfg.gpu_tflops.is_some()
+                || probes.cuda_status == Some("passed"))
+        {
+            ad.gpu_model = probes
+                .cuda_gpu_model
+                .clone()
+                .or_else(cached_nvidia_proc_gpu_model);
+        }
         ad.self_report = probes.self_report.clone();
         if let Some(why) = ad.self_report.as_ref().and_then(SelfReport::at_risk) {
             // As if paused: what runs goes on, nothing new is taken.
@@ -3656,6 +3739,12 @@ fn advertise_probed(
         budget_reason,
         mode_offer,
         gpu_tflops: cfg.gpu_tflops,
+        gpu_model: cfg
+            .gpu_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_str(&clean_text(s), 128)),
         net_zone: cfg.net_zone.clone(),
         cas_peer_url: if cfg.cas_peer_bind.is_some() {
             cfg.cas_peer_url.clone()
@@ -10831,6 +10920,35 @@ mod tests {
         assert!(mf[1].2);
         assert!(mf[1].0.is_dir());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_model_parses_nvidia_smi_and_proc_information() {
+        assert_eq!(
+            parse_nvidia_smi_gpu_model("NVIDIA GeForce RTX 5090, 32607 MiB").as_deref(),
+            Some("NVIDIA GeForce RTX 5090")
+        );
+        assert_eq!(parse_nvidia_smi_gpu_model(" , 12000 MiB"), None);
+
+        let dir = std::env::temp_dir().join(format!("farmd-gpu-proc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("0000:01:00.0")).unwrap();
+        std::fs::create_dir_all(dir.join("0000:02:00.0")).unwrap();
+        std::fs::write(
+            dir.join("0000:01:00.0/information"),
+            "Model: \t\t NVIDIA GeForce RTX 4090\nIRQ: \t\t 145\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("0000:02:00.0/information"),
+            "Model: \t\t NVIDIA GeForce RTX 4090\nIRQ: \t\t 146\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_nvidia_proc_gpu_model(&dir).as_deref(),
+            Some("2x NVIDIA GeForce RTX 4090")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
