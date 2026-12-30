@@ -2076,6 +2076,12 @@ file (`veto_file`) with `farm:`, for example `farm: training until 5 PM`. The
 summary shows up to 120 characters of it. Without `farm:` the text stays on
 the machine.
 
+Every other view prints JSON unless you add `--human`, which gives the same
+facts as tables: `fleet now` lists each worker's state, hardware, load, running
+jobs and warnings, `fleet machines` the 24-hour averages and alarms, `fleet
+load` the history by hour, and `fleet jobs` the finished-job counts. `--human`
+and `--json` can't be combined.
+
 The fleet page and `farmd --json adv fleet machines --state DIR` show the
 last 24 hours by machine, one sample a minute. An operator can use
 `--client-config FILE` instead of local server state. On the worker,

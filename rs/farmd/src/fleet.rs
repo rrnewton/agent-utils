@@ -559,6 +559,26 @@ impl Thresholds {
     }
 }
 
+/// Mean percentages over the recorded samples; `null` where nothing was read.
+/// Takes the reply's own rows, so the table view can work the same figures out
+/// from a server that doesn't send them.
+pub(crate) fn day_average(samples: &Value) -> Value {
+    let samples = samples.as_array().map_or(&[][..], Vec::as_slice);
+    let mean = |key: &str| {
+        let values: Vec<u64> = samples.iter().filter_map(|s| s[key].as_u64()).collect();
+        let sum: u64 = values.iter().sum();
+        (!values.is_empty()).then(|| (sum as f64 * 10.0 / values.len() as f64).round() / 10.0)
+    };
+    json!({
+        "samples": samples.len(),
+        "foreground": mean("foreground"),
+        "background": mean("background"),
+        "memory": mean("memory"),
+        "disk": mean("disk"),
+        "gpu": mean("gpu"),
+    })
+}
+
 pub(crate) fn machines(state: &Path, workers: &[WorkerRecord], now: u64) -> Result<Value, String> {
     let limits = Thresholds::load(state)?;
     let mut hosts: BTreeMap<String, Vec<&WorkerRecord>> = BTreeMap::new();
@@ -598,8 +618,11 @@ pub(crate) fn machines(state: &Path, workers: &[WorkerRecord], now: u64) -> Resu
         }
         let samples: Vec<_> = samples.into_values().collect();
         let alarms = limits.alarms(&samples, now, last_seen);
+        let samples = json!(samples);
+        let average = day_average(&samples);
         output.push(
-            json!({"workers":names,"last_seen_ms":last_seen,"samples":samples, "alarms":alarms}),
+            json!({"workers":names,"last_seen_ms":last_seen,"samples":samples, "alarms":alarms,
+                   "average_24h":average}),
         );
     }
     Ok(
