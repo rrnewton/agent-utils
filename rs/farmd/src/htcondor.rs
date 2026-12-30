@@ -4134,7 +4134,10 @@ impl Scheduler for HtCondorScheduler {
                 (self.fetch_ads(&[r])?, None)
             }
             Some(_) => (ScheddAds::default(), None),
-            None => (ScheddAds::default(), Some(self.workers()?)),
+            None => {
+                crate::require_job_category(&spec)?;
+                (ScheddAds::default(), Some(self.workers()?))
+            }
         };
         let lock = self.lock()?;
         let mut all = self.records()?;
@@ -4205,6 +4208,7 @@ impl Scheduler for HtCondorScheduler {
             }
             return Ok(json!({"job": r.job, "duplicate": true}));
         }
+        crate::require_job_category(&spec)?;
         // The whole view, ambiguity never an error: the fit guard
         // below runs only when no listed node is ambiguous. An
         // ambiguous node's claims cannot establish fit honestly, so
@@ -4687,6 +4691,9 @@ impl Scheduler for HtCondorScheduler {
             }));
         }
 
+        for spec in normalized_specs.values() {
+            crate::require_job_category(spec)?;
+        }
         let all = self.records()?;
         let mut next_seq = all
             .iter()

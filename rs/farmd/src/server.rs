@@ -299,10 +299,10 @@ fn worker_job_row(j: &Job, now: u64) -> Value {
     let last = j.attempts.last().filter(|_| j.state == "running");
     json!({
         "id": j.id,
-        "label": j.spec.label,
+        "label": shared::job_name(&j.spec.label, &j.id, j.spec.category.as_deref()),
         "profile": j.spec.profile,
         "class": j.spec.class,
-        "category": j.spec.category,
+        "category": shared::effective_category(j.spec.category.as_deref(), &j.spec.profile, &j.spec.class),
         "state": j.state,
         "worker": last.map(|a| &a.worker),
         "started_ms": last.map(|a| a.started_ms),
@@ -3105,6 +3105,7 @@ fn handle(
                     spec.idempotency_key, j.id
                 ));
             }
+            crate::require_job_category(&spec)?;
             let queued = all
                 .iter()
                 .filter(|j| matches!(j.state.as_str(), "queued" | "waiting"))
@@ -3266,6 +3267,7 @@ fn handle(
                         spec.outputs.push(ao.name.clone());
                     }
                 }
+                crate::require_job_category(&spec)?;
                 validate_submit(state, &all, &who, &mut spec, &blob)?;
                 if !seen_keys.insert(spec.idempotency_key.clone()) {
                     return Err(format!(
@@ -3933,7 +3935,10 @@ fn fleet_view(
         .as_deref()
         .is_some_and(|c| !crate::valid_category(c))
     {
-        return Err("bad-category: 1 to 64 of a-z A-Z 0-9 . _ -".into());
+        return Err(format!(
+            "bad-category: expected {}",
+            crate::JOB_CATEGORIES.join(", ")
+        ));
     }
     match body.view.as_str() {
         "now" => {

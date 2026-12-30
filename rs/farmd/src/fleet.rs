@@ -22,8 +22,6 @@ const MAX_SAMPLES: usize = 8 * 24 * 12;
 /// The job history file is cut to its newest half past this size.
 const MAX_HISTORY_BYTES: u64 = 16 << 20;
 const RECENT_JOBS: usize = 50;
-#[cfg(test)]
-use crate::shared::UNCATEGORIZED;
 /// How jobs submitted without a category are shown.
 use crate::shared::{effective_category, priority_bucket};
 const HOUR_MS: u64 = 3_600_000;
@@ -159,7 +157,12 @@ fn survey(
             if details {
                 h.active.push(RunningJob {
                     id: job.id.clone(),
-                    label: job.spec.label.clone(),
+                    label: crate::shared::job_name(
+                        &job.spec.label,
+                        &job.id,
+                        job.spec.category.as_deref(),
+                    )
+                    .into_owned(),
                 });
             }
             h.cpu = h.cpu.saturating_add(job.spec.resources.millicores());
@@ -975,7 +978,7 @@ impl JobSummary {
         }
     }
 
-    fn category(&self) -> &str {
+    fn category(&self) -> &'static str {
         effective_category(self.category.as_deref(), &self.profile, &self.class)
     }
 
@@ -1147,6 +1150,11 @@ pub(crate) fn jobs_view(
         .take(RECENT_JOBS)
         .map(|j| {
             let mut v = serde_json::to_value(j).unwrap();
+            v["label"] = json!(crate::shared::job_name(
+                &j.label,
+                &j.id,
+                j.category.as_deref()
+            ));
             v["category"] = json!(j.category());
             v["priority_bucket"] = json!(j.priority_bucket());
             v
@@ -1580,7 +1588,7 @@ mod tests {
         let jobs = [
             job("a", "succeeded", "gpu-train", Some("training"), HOUR_MS),
             job("b", "failed", "check", Some("ci"), 2 * HOUR_MS),
-            job("c", "succeeded", "check", None, 3 * HOUR_MS),
+            job("c", "succeeded", "check", Some("other"), 3 * HOUR_MS),
             job("old", "succeeded", "check", Some("ci"), 30 * HOUR_MS),
             job("r", "running", "check", Some("ci"), 0),
         ];
@@ -1609,10 +1617,7 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(
-            names,
-            [("ci", 1, 1), ("training", 1, 0), (UNCATEGORIZED, 1, 0)]
-        );
+        assert_eq!(names, [("ci", 1, 1), ("other", 1, 0), ("training", 1, 0)]);
         let finished: u64 = before["timeline"]
             .as_array()
             .unwrap()
@@ -1626,7 +1631,7 @@ mod tests {
         assert_eq!(ci["recent"][0]["id"], "b");
         assert_eq!(ci["recent"].as_array().unwrap().len(), 2);
         assert_eq!(ci["categories"].as_array().unwrap().len(), 3);
-        let bare = jobs_view(&state, &jobs, NOW, 24, Some(UNCATEGORIZED)).unwrap();
+        let bare = jobs_view(&state, &jobs, NOW, 24, Some("other")).unwrap();
         assert_eq!(bare["recent"][0]["id"], "c");
 
         // Archive twice, as a crash between the two steps would.
@@ -1639,39 +1644,65 @@ mod tests {
     }
 
     #[test]
+    fn legacy_names_and_categories_match_across_live_and_archived_results() {
+        for (old, category) in [
+            ("self-play", "selfplay"),
+            ("sample-check", "ci"),
+            ("sample-build", "build"),
+            ("checkout-guard-test", "ci"),
+            ("memory-soak", "benchmark"),
+        ] {
+            let state = state_dir(old);
+            let mut job = job(old, "succeeded", "generic", Some(old), 0);
+            job.spec.label = "Run 42".into();
+            let live =
+                jobs_view(&state, std::slice::from_ref(&job), NOW, 24, Some(category)).unwrap();
+            assert_eq!(live["recent"][0]["label"], format!("Run 42 · {old}"));
+            assert_eq!(live["recent"][0]["category"], category);
+            assert_eq!(live["overall"]["total"], 1);
+            archive(&state, &[&job]).unwrap();
+            let archived = jobs_view(&state, &[], NOW, 24, Some(category)).unwrap();
+            let equivalent = archived["recent"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == old)
+                .unwrap();
+            assert_eq!(equivalent, &live["recent"][0]);
+            std::fs::remove_dir_all(state).unwrap();
+        }
+    }
+
+    #[test]
     fn infers_workload_categories_and_separates_background_priority() {
         assert_eq!(
             effective_category(None, "selfplay-podman-v1", "backfill"),
-            "self-play"
+            "selfplay"
         );
         assert_eq!(
             effective_category(None, "nn-train-cuda", "batch"),
             "training"
         );
-        assert_eq!(
-            effective_category(None, "validate-shard-v1", "ci"),
-            "ci-validation"
-        );
+        assert_eq!(effective_category(None, "validate-shard-v1", "ci"), "ci");
         assert_eq!(
             effective_category(None, "primary-us-bg-bench", "backfill"),
-            "benchmarks-soak"
+            "benchmark"
         );
         assert_eq!(
             effective_category(None, "soak-v09", "backfill"),
-            "benchmarks-soak"
+            "benchmark"
         );
         assert_eq!(
             effective_category(Some("custom"), "selfplay-podman-v1", "backfill"),
-            "custom"
+            "selfplay"
         );
-        // Legacy "selfplay" category collapses into canonical "self-play".
         assert_eq!(
             effective_category(Some("selfplay"), "probe", "backfill"),
-            "self-play"
+            "selfplay"
         );
         assert_eq!(
             effective_category(Some("SelfPlay"), "probe", "backfill"),
-            "self-play"
+            "selfplay"
         );
 
         assert_eq!(
@@ -1709,7 +1740,7 @@ mod tests {
             .iter()
             .map(|c| c["category"].as_str().unwrap())
             .collect();
-        assert_eq!(cats, ["self-play", "training"]);
+        assert_eq!(cats, ["selfplay", "training"]);
         let pcs: Vec<&str> = jobs_v["priority_classes"]
             .as_array()
             .unwrap()

@@ -18,7 +18,7 @@ from typing import Optional, cast
 
 LOGGER = logging.getLogger("farm_portal")
 WORKER_RE = re.compile(r"[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,127}")
-CATEGORY_RE = re.compile(r"[a-zA-Z0-9._-]{1,64}")
+CATEGORIES = ("ci", "benchmark", "training", "selfplay", "build", "other")
 WINDOWS = ("1h", "6h", "24h", "7d")
 CACHE_SECS = 10.0
 COMMAND_TIMEOUT_SECS = 20
@@ -124,8 +124,8 @@ class FleetReader:
         args = [route, "--window", window]
         category = query.get("category", [""])[-1]
         if route == "jobs" and category:
-            if not CATEGORY_RE.fullmatch(category):
-                raise FleetError(400, "category must be 1 to 64 of a-z A-Z 0-9 . _ -")
+            if category not in CATEGORIES:
+                raise FleetError(400, "category must be one of " + ", ".join(CATEGORIES) + ".")
             args += ["--category", category]
         return self._read(*args)
 

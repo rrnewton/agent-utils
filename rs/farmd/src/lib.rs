@@ -528,8 +528,8 @@ pub struct SubmitBody {
     /// Foreground band or memory-bound background.
     #[serde(default = "foreground", skip_serializing_if = "is_foreground")]
     pub placement: String,
-    /// The submitter's own word for this kind of work, such as `training`.
-    /// Farmd only groups and filters by it; it means nothing to scheduling.
+    /// One of [`JOB_CATEGORIES`] on a new submission. Stored records can
+    /// also carry the older free-form labels for backward compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
     /// Digest-pinned OCI image (`name@sha256:<64hex>`) for jobs submitted
@@ -586,8 +586,26 @@ pub(crate) fn is_gpu_spec(profile_name: &str, requirements: &[String]) -> bool {
     })
 }
 
-/// Whether `s` can be a job category: 1 to 64 of `[a-zA-Z0-9._-]`.
+/// The categories accepted for new job submissions and fleet filters.
+pub const JOB_CATEGORIES: [&str; 6] = ["ci", "benchmark", "training", "selfplay", "build", "other"];
+
+/// Whether `s` can be used as a category on a new submission.
 pub fn valid_category(s: &str) -> bool {
+    JOB_CATEGORIES.contains(&s)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn require_job_category(spec: &SubmitBody) -> Result<(), String> {
+    if spec.category.as_deref().is_some_and(|c| !valid_category(c)) {
+        return Err(format!(
+            "bad-category: expected {}; use the job label for its name",
+            JOB_CATEGORIES.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn valid_legacy_category(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
@@ -2085,8 +2103,14 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
     if spec.background() && r.exclusive {
         return Err(bad("background work never takes a worker alone"));
     }
-    if spec.category.as_deref().is_some_and(|c| !valid_category(c)) {
-        return Err(bad("job category (1 to 64 of a-z A-Z 0-9 . _ -)"));
+    if spec.category.as_deref().is_some_and(|c| {
+        if stored {
+            !valid_legacy_category(c)
+        } else {
+            !valid_category(c)
+        }
+    }) {
+        return Err(bad("job category"));
     }
     if spec.profile == shared::GENERIC_OCI_PROFILE {
         let Some(img) = spec.oci_image.as_deref() else {

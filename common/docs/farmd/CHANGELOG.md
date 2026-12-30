@@ -5,6 +5,14 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.71.0] - 2026-12-29
+
+### Changed
+
+- The machine dashboard puts the worker name in the header and lists active jobs with their category and CPU, RAM and GPU requests.
+- Recent fleet jobs show ten per page. Their categories match the finished job totals, including jobs archived before the category change.
+- Breaking for new submissions that set a custom category. Use `ci`, `benchmark`, `training`, `selfplay`, `build`, or `other`, and set names with `--label`. Existing stored jobs stay readable and their previous category labels appear as part of the job name.
+
 ## [0.70.0] - 2026-12-29
 
 ### Added

@@ -428,9 +428,10 @@ one by hand is unsupported, and none of them appears in help.
   leg owed. Outputs travel as bytes only, whatever their mode, owner,
   or set-id bits were inside, so evidence that turns on those has to
   be a listing the wrapper writes down rather than a tree it ships.
-  `--category NAME` (1 to 64 of `a-z A-Z 0-9 . _ -`) sorts the job into a
-  group for the statistics. The name means nothing to farmd: it changes no
-  scheduling, and the worker isn't told it.
+  `--category` accepts `ci`, `benchmark`, `training`, `selfplay`, `build`, or
+  `other`. Use `--label` for the job's name. Categories group statistics and
+  do not affect scheduling. The dashboards infer a category when none is
+  supplied and display older free-form categories as part of the job name.
 - `status`, `queue --explain`, `cancel`, `wait` (`--timeout-ms 600000`,
   exit 0 only on `succeeded`), `collect --out DIR` (writes `job.json`,
   `job.log`, and artifacts at their declared paths, hash-checked). On
@@ -2047,8 +2048,10 @@ down, which is most of the point.
 
 A worker or client token sees one machine: its own worker, or the one an
 admin bound it to with `adv token bind-worker-view`. Its health counts that
-worker and that worker's jobs, and no other machine is named to it. The page
-lists those jobs, with the queued ones the machine could run. Click a column
+worker and that worker's jobs, and no other machine is named to it. The header
+names the machine once. The current job list shows each running job's name,
+category, allotted CPU and RAM, and whether it requested a GPU. The jobs table
+also includes queued work the machine could run. Click a column
 to sort. The controls above the list narrow it by text, state, class,
 profile, category, and GPU use. The operator's view of every machine is
 `farmd adv fleet`, and the portal's fleet page drawn from it.

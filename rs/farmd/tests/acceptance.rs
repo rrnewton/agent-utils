@@ -1511,15 +1511,23 @@ fn categories_and_load_reach_the_operators_fleet_view_only() {
         s["category"] = json!(category);
         s
     };
-    for bad in ["", "two words", "a/b", &"x".repeat(65)] {
+    for bad in [
+        "",
+        "self-play",
+        "sample-build",
+        "CI",
+        "two words",
+        "a/b",
+        &"x".repeat(65),
+    ] {
         let e = f.call("me", "submit", tagged("bad", bad), &[]).unwrap_err();
         assert!(e.contains("category"), "{e}");
     }
     let mut ids = vec![];
     for body in [
-        tagged("k1", "self-play"),
+        tagged("k1", "selfplay"),
         tagged("k2", "ci"),
-        spec("k3", "check"),
+        tagged("k3", "other"),
     ] {
         ids.push(
             f.submit(body, &[])["job"]["id"]
@@ -1531,7 +1539,7 @@ fn categories_and_load_reach_the_operators_fleet_view_only() {
     for id in &ids {
         f.wait_state(id, &["succeeded"]);
     }
-    assert_eq!(f.status(&ids[0])["job"]["spec"]["category"], "self-play");
+    assert_eq!(f.status(&ids[0])["job"]["spec"]["category"], "selfplay");
 
     // Foreground work starts a little nicer than the worker itself, unless
     // the worker is already nicer than that.
@@ -1607,7 +1615,7 @@ fn categories_and_load_reach_the_operators_fleet_view_only() {
         .iter()
         .map(|c| c["category"].as_str().unwrap())
         .collect();
-    for name in ["self-play", "ci", "uncategorized"] {
+    for name in ["selfplay", "ci", "other"] {
         assert!(names.contains(&name), "{names:?}");
     }
 
@@ -1653,14 +1661,14 @@ fn bound_desktop_sees_only_its_workers_job_metadata() {
         String::from_utf8(client.stdout).unwrap().trim().into(),
     );
     let mut tagged = spec("local-batch", "check");
-    tagged["category"] = json!("self-play");
+    tagged["category"] = json!("selfplay");
     let local = f.submit(tagged, &[])["job"]["id"].clone();
     let remote = f.submit(spec("remote-batch", "check"), &[])["job"]["id"].clone();
     // The worker gets the job without its category: one that predates the
     // field would refuse the whole claim.
     let claim = f.call("w1", "claim", raw_ad(), &[]).unwrap().0;
     assert_eq!(claim["job"]["id"], local);
-    assert!(!claim.to_string().contains("self-play"), "{claim}");
+    assert!(!claim.to_string().contains("selfplay"), "{claim}");
     assert_eq!(
         f.call("w2", "claim", raw_ad(), &[]).unwrap().0["job"]["id"],
         remote
@@ -1701,7 +1709,7 @@ fn bound_desktop_sees_only_its_workers_job_metadata() {
     assert_eq!(rows[0]["id"], local);
     assert_eq!(rows[0]["label"], "local-batch");
     assert_eq!(rows[0]["cpu_millicores"], 1000);
-    assert_eq!(rows[0]["category"], "self-play");
+    assert_eq!(rows[0]["category"], "selfplay");
     let listed = queue();
     assert_eq!(listed["worker_id"], "w1");
     let listed = listed["jobs"].as_array().unwrap();
