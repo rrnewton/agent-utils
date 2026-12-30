@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.73.0] - 2026-12-30
+
+### Added
+
+- `farmd-portal` supports an optional one-time contributor NDA gate (`--nda-text-file`, `--nda-title`, `--nda-exempt-email`, `--nda-exempt-emails-file`, `--nda-email-webhook-url`, `--nda-email-webhook-token-file`, `--nda-email-subject`). When enabled, non-exempt users must review the agreement and sign with their typed full name before registering a machine or minting a connection code; signed records persist atomically (`0600`) per email and NDA version SHA-256, and optionally post a copy to the configured email webhook.
+
 ## [0.72.0] - 2026-12-30
 
 ### Added

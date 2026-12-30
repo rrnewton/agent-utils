@@ -6,6 +6,7 @@ Zero cloud or network access required. Every guard includes a negative control.
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
 import hashlib
 import importlib
@@ -1167,3 +1168,263 @@ sys.exit(1)
     assert w["peers_on_machine"] == ["fedora-bg"]
     assert isinstance(w["active_jobs"], list) and len(w["active_jobs"]) == 1
     assert isinstance(w["oci_capabilities"], dict)
+
+
+@contextlib.contextmanager
+def _start_nda_portal(
+    tmp_path: Path,
+    *,
+    nda_text: str = "Thanks for helping with compute farm research! Keep all weights and code confidential.",
+    exempt_emails: tuple[str, ...] = ("bob@example.com",),
+    webhook_url: str = "",
+    webhook_token: str = "",
+) -> Iterator[tuple[PortalEnv, Path]]:
+    allowlist_path = tmp_path / "allowlist.txt"
+    allowlist_path.write_text("alice@example.com\nbob@example.com\n", encoding="utf-8")
+    priv_key, jwks_path = _make_rsa_jwks(tmp_path)
+    fake_farmd = _make_fake_farmd(tmp_path)
+    state_dir = tmp_path / "farmd-state"
+    state_dir.mkdir()
+    authz_path = tmp_path / "authorized_keys"
+    fake_download = tmp_path / "farmd-dist"
+    fake_download.write_bytes(b"\x7fELFfake-static-farmd-binary-payload")
+    nda_file = tmp_path / "nda.txt"
+    nda_file.write_text(nda_text, encoding="utf-8")
+
+    fixed_now = 1_500_000_000.0
+    authenticator = portal_auth.PortalAuthenticator(
+        allowlist=portal_auth.Allowlist.from_file(allowlist_path),
+        cf_team_domain=TEAM_DOMAIN,
+        cf_audience=AUDIENCE,
+        jwks_file=jwks_path,
+        wall_clock=lambda: fixed_now,
+    )
+    config = portal_server.PortalConfig(
+        portal_url="https://farm.example.com",
+        ssh_host="farm-server.example.com",
+        ssh_user="farmd",
+        ssh_host_fingerprint=SSH_FP,
+        ssh_known_hosts_line=f"farm-server.example.com {_make_ed25519_pubkey(42, '')}",
+        farmd_server_key=SERVER_KEY,
+        farmd_bin=fake_farmd,
+        farmd_state_dir=state_dir,
+        authorized_keys_path=authz_path,
+        farmd_download_path=fake_download,
+        nda_text_path=nda_file,
+        nda_title="Compute Farm Contributor Confidentiality Agreement",
+        nda_exempt_emails=exempt_emails,
+        nda_email_webhook_url=webhook_url,
+        nda_email_webhook_token=webhook_token,
+    )
+    httpd = portal_server.FarmPortalServer(("127.0.0.1", 0), config, authenticator)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    host_raw, port_raw = httpd.server_address[:2]
+    host = host_raw.decode("ascii") if isinstance(host_raw, bytes) else str(host_raw)
+    port = int(port_raw)
+    env = PortalEnv(
+        httpd=httpd,
+        base_url=f"http://{host}:{port}",
+        priv_key=priv_key,
+        authz_path=authz_path,
+        fake_download=fake_download,
+        allowlist_path=allowlist_path,
+        fake_farmd=fake_farmd,
+        state_dir=state_dir,
+    )
+    try:
+        yield env, nda_file
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_nda_gate_blocks_registration_until_signed_and_emails_copy(tmp_path: Path) -> None:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    received: list[tuple[str, str, dict[str, object]]] = []
+
+    class _WebhookHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            assert isinstance(body, dict)
+            received.append(
+                (
+                    self.headers.get("Authorization", ""),
+                    self.headers.get("User-Agent", ""),
+                    cast("dict[str, object]", body),
+                )
+            )
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+    hook = HTTPServer(("127.0.0.1", 0), _WebhookHandler)
+    hook_thread = threading.Thread(target=hook.serve_forever, daemon=True)
+    hook_thread.start()
+    hook_port = int(hook.server_address[1])
+    nda_text = "Thanks for helping with compute farm research! Keep all weights and code confidential."
+    expected_hash = hashlib.sha256(nda_text.encode("utf-8")).hexdigest()
+
+    try:
+        with _start_nda_portal(
+            tmp_path,
+            nda_text=nda_text,
+            webhook_url=f"http://127.0.0.1:{hook_port}/send",
+            webhook_token="hook-secret-token",
+        ) as (env, nda_file):
+            auth = {"Cf-Access-Jwt-Assertion": _sign_cf_jwt(env.priv_key, email="alice@example.com")}
+            status, _, raw = _http_request(env.base_url, "/api/nda", headers=auth)
+            assert status == 200
+            nda_info = cast("dict[str, object]", json.loads(raw.decode("utf-8")))
+            assert nda_info["enabled"] is True
+            assert nda_info["required"] is True
+            assert nda_info["nda_version_sha256"] == expected_hash
+
+            # Registration endpoints must refuse until NDA is signed.
+            st_cc, _, cc_body = _http_request(
+                env.base_url,
+                "/api/connection-code",
+                method="POST",
+                headers=auth,
+                json_body={"worker_name": "alice-box", "role": "worker"},
+            )
+            assert st_cc == 403
+            assert json.loads(cc_body.decode("utf-8"))["nda_required"] is True
+
+            st_reg, _, _ = _http_request(
+                env.base_url,
+                "/api/register",
+                method="POST",
+                headers=auth,
+                json_body={"worker_name": "alice-box", "ssh_public_key": _make_ed25519_pubkey()},
+            )
+            assert st_reg == 403
+
+            # Invalid typed names fail with 400.
+            for bad_name in ("", " ", "A", "Alice\nBob"):
+                st_bad, _, _ = _http_request(
+                    env.base_url,
+                    "/api/nda/sign",
+                    method="POST",
+                    headers=auth,
+                    json_body={"typed_name": bad_name},
+                )
+                assert st_bad == 400
+
+            # Valid signature succeeds, persists 0600 JSON, and invokes email webhook.
+            st_ok, _, sign_body = _http_request(
+                env.base_url,
+                "/api/nda/sign",
+                method="POST",
+                headers=auth,
+                json_body={"typed_name": "  Alice Researcher  "},
+            )
+            assert st_ok == 200
+            signed_resp = cast("dict[str, object]", json.loads(sign_body.decode("utf-8")))
+            assert signed_resp["signed"] is True
+            rec = cast("dict[str, object]", signed_resp["signed_record"])
+            assert rec["email"] == "alice@example.com"
+            assert rec["typed_name"] == "Alice Researcher"
+            assert rec["nda_version_sha256"] == expected_hash
+            assert rec["email_sent"] is True
+            assert rec["email_delivery_status"] == "sent"
+            assert isinstance(rec["signed_at_utc"], str) and rec["signed_at_utc"].endswith("Z")
+
+            rec_files = list((env.httpd.config.effective_owners_dir() / "nda").glob("*.json"))
+            assert len(rec_files) == 1
+            assert stat.S_IMODE(rec_files[0].stat().st_mode) == 0o600
+
+            assert len(received) == 1
+            auth_hdr, ua_hdr, mail_payload = received[0]
+            assert auth_hdr == "Bearer hook-secret-token"
+            assert ua_hdr == "farmd-portal/1.0"
+            assert mail_payload["to"] == "alice@example.com"
+            assert "Alice Researcher" in str(mail_payload["body"])
+            assert nda_text in str(mail_payload["body"])
+
+            # Second visit skips prompt; idempotent re-sign does not re-send email.
+            _, _, raw2 = _http_request(env.base_url, "/api/nda", headers=auth)
+            nda_info2 = cast("dict[str, object]", json.loads(raw2.decode("utf-8")))
+            assert nda_info2["required"] is False
+            assert nda_info2["signed"] is True
+
+            st_cc2, _, cc_body2 = _http_request(
+                env.base_url,
+                "/api/connection-code",
+                method="POST",
+                headers=auth,
+                json_body={"worker_name": "alice-box", "role": "worker"},
+            )
+            assert st_cc2 == 200
+            assert "connection_code" in json.loads(cc_body2.decode("utf-8"))
+
+            st_idem, _, _ = _http_request(
+                env.base_url,
+                "/api/nda/sign",
+                method="POST",
+                headers=auth,
+                json_body={"typed_name": "Alice Researcher"},
+            )
+            assert st_idem == 200
+            assert len(received) == 1
+
+            # Updating NDA text changes hash and re-prompts.
+            nda_file.write_text(nda_text + "\nUpdated clause.", encoding="utf-8")
+            _, _, raw3 = _http_request(env.base_url, "/api/nda", headers=auth)
+            nda_info3 = cast("dict[str, object]", json.loads(raw3.decode("utf-8")))
+            assert nda_info3["required"] is True
+    finally:
+        hook.shutdown()
+        hook.server_close()
+
+
+def test_nda_exempt_email_and_webhook_failure_graceful(tmp_path: Path) -> None:
+    # Point webhook at an unreachable localhost port to verify graceful failure handling.
+    with _start_nda_portal(
+        tmp_path,
+        exempt_emails=("bob@example.com",),
+        webhook_url="http://127.0.0.1:1/unreachable",
+    ) as (env, _):
+        bob_auth = {"Cf-Access-Jwt-Assertion": _sign_cf_jwt(env.priv_key, email="Bob@Example.com")}
+        st_bob, _, bob_nda = _http_request(env.base_url, "/api/nda", headers=bob_auth)
+        assert st_bob == 200
+        bob_info = cast("dict[str, object]", json.loads(bob_nda.decode("utf-8")))
+        assert bob_info["required"] is False
+        assert bob_info["exempt"] is True
+
+        st_bob_cc, _, _ = _http_request(
+            env.base_url,
+            "/api/connection-code",
+            method="POST",
+            headers=bob_auth,
+            json_body={"worker_name": "bob-box", "role": "worker"},
+        )
+        assert st_bob_cc == 200
+
+        # Non-exempt user signs while webhook is down: signature still persists cleanly.
+        alice_auth = {"Cf-Access-Jwt-Assertion": _sign_cf_jwt(env.priv_key, email="alice@example.com")}
+        st_sign, _, sign_raw = _http_request(
+            env.base_url,
+            "/api/nda/sign",
+            method="POST",
+            headers=alice_auth,
+            json_body={"typed_name": "Alice Offline"},
+        )
+        assert st_sign == 200
+        rec = cast("dict[str, object]", json.loads(sign_raw.decode("utf-8"))["signed_record"])
+        assert rec["email_sent"] is False
+        assert str(rec["email_delivery_status"]).startswith("failed:")
+
+        st_alice_cc, _, _ = _http_request(
+            env.base_url,
+            "/api/connection-code",
+            method="POST",
+            headers=alice_auth,
+            json_body={"worker_name": "alice-box", "role": "worker"},
+        )
+        assert st_alice_cc == 200
