@@ -5,6 +5,16 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.70.1] - 2026-12-30
+
+### Changed
+
+- `/farm` is split into four tabs (Machines, Utilization, History, Finished jobs) with the tab kept in the address. Each worker's warnings moved from one long list into a warning button beside its name, which opens its details at the warnings.
+
+### Fixed
+
+- Tapping the 24-hour CPU chart in a Machine utilization row now opens the machine's details; it used to do nothing. `/farm` is also sent with `no-cache, must-revalidate`.
+
 ## [0.70.0] - 2026-12-30
 
 ### Added
