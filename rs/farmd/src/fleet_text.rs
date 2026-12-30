@@ -82,7 +82,7 @@ fn percent(v: &Value) -> String {
 }
 
 fn ratio(part: u64, whole: u64) -> Option<f64> {
-    (whole > 0).then(|| 100.0 * part as f64 / whole as f64)
+    (whole > 0).then_some(100.0 * part as f64 / whole as f64)
 }
 
 fn span(ms: u64) -> String {
