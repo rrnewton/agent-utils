@@ -940,7 +940,7 @@ test("`#3469 system-messages-page`: an act capture stands for no token and a ref
   const session = createCredentialSession(() => token, () => {});
   const standing = session.captureAct();
   session.refuse(session.capture(), 401, "unauthenticated");
-  assert.equal(standing(), false, "a refusal mid-act left the act standing");
+  assert.equal(standing(), false, "an invalid refusal mid-act left the act standing");
   const refused = session.captureAct();
   assert.equal(refused(), true, "a refused token's navigation didn't stand");
   session.adopt("old-token");

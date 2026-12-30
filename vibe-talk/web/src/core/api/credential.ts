@@ -161,7 +161,7 @@ export interface CredentialSession {
    * therefore remembers the generation, the token and the refusal as
    * they stood, empty and refused included. An act that notices a
    * replacement at its start never stands, and one whose state moves
-   * underneath it — a swap another helper noticed first, a refusal,
+   * underneath it — a swap another helper noticed first, an invalid refusal,
    * an invalidation, a local adoption — stops standing at its next
    * ask. A state that simply hasn't changed stands, so the reads
    * inside an ordinary signed-out act still stand down on their own

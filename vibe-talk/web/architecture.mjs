@@ -260,10 +260,13 @@ function importsOf(ts, file, text, source = parseModule(ts, file, text)) {
  * file's imports and the re-exports behind them — an import alias, a renamed re-export behind an
  * `export *` barrel, a namespace member however the re-export renamed it, a namespace behind any
  * number of those hops or nested under another namespace, and a default export in either spelling
- * are each judged as the factory they name. A factory handed around as a
- * value isn't: a local alias (`const makePanel = createDiscussPanel`), one destructured out of a
- * namespace, `(0, make)({})` and `make.call(null, {})` all walk past this, which is the price of
- * reading syntax rather than running a type checker over it. The other direction fails closed
+ * are each judged as the factory they name, a namespace the default carries included. What walks
+ * past is anything whose identity a value settles rather than the syntax at the call: a factory
+ * or a namespace handed around as a value, however it travelled — a local alias or a destructure
+ * of either, one passed, returned or stored, `(0, make)({})`, `make.call(null, {})` — and a
+ * member whose name isn't statically written there, by a key, a concatenation or a template
+ * substitution. That's the price of reading syntax rather than running a type checker over it,
+ * and the checker doesn't track values to chase it. The other direction fails closed
  * instead, since a parameter that shadows an imported alias is judged as the factory it shadows,
  * exactly as a bare factory name always was. This also doesn't prove the module asks a capture it
  * received in the right places, and it deliberately leaves required captures to the type checker,
@@ -405,10 +408,11 @@ function captureWiringOf(src, ts, parsed = null) {
     }
   }
 
-  /** An expression with the spellings that change nothing taken off: parentheses, `as`, `satisfies`. */
+  /** An expression with the spellings that change nothing taken off: parentheses, `as`, `satisfies`, `!`. */
   const unwrap = (node) => {
     while (node && (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) ||
-        ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node))) node = node.expression;
+        ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node) ||
+        ts.isNonNullExpression(node))) node = node.expression;
     return node;
   };
 
@@ -543,16 +547,33 @@ function captureWiringOf(src, ts, parsed = null) {
     return null;
   };
   const originalName = (module, name) => exportedName(module, name) ?? name;
+  // Whether a binding name binds `name`, through the patterns a destructure nests.
+  const bindsName = (nameNode, name) => ts.isIdentifier(nameNode) ? nameNode.text === name
+    : nameNode.elements.some((one) => !ts.isOmittedExpression(one) && bindsName(one.name, name));
   // The module an exported namespace name stands for, recursing the way `exportedName` does
   // (`#3469` fca3 delta review). Taking one hop here while names took any number let a namespace
   // behind an `export *` barrel, or renamed by a named re-export, walk past beside a wired first
   // construction — exactly the index-file evolution that produces a second construction. Explicit
   // exports answer before stars, a local export of an imported namespace keeps it, an explicit
   // export that isn't a namespace shadows a star behind it, and a cycle terminates on `seen`.
+  // Defaults answer the way `exportedName` has them (5e35 delta review): an export assignment of
+  // a namespace is that namespace, a named default declaration answers for `default` alone
+  // rather than shadowing a real namespace of its name behind a star, and a star never carries
+  // a default.
   const exportedNamespace = (module, name, seen = new Set()) => {
     if (!module || seen.has(`${module.file}:${name}`)) return undefined;
     seen.add(`${module.file}:${name}`);
+    const local = (held) => {
+      const direct = module.namespaces.get(held);
+      if (direct) return direct;
+      const imported = module.imports.get(held);
+      return imported ? exportedNamespace(imported.target, imported.imported, new Set(seen)) : undefined;
+    };
     for (const statement of module.source.statements) {
+      if (name === "default" && ts.isExportAssignment(statement) && !statement.isExportEquals) {
+        const expression = unwrap(statement.expression);
+        return ts.isIdentifier(expression) ? local(expression.text) : undefined;
+      }
       if (!ts.isExportDeclaration(statement)) continue;
       const from = statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier)
         ? targetOf(module, statement.moduleSpecifier.text) : undefined;
@@ -566,21 +587,23 @@ function captureWiringOf(src, ts, parsed = null) {
       if (!element) continue;
       const held = (element.propertyName ?? element.name).text;
       if (from) return exportedNamespace(from, held, new Set(seen));
-      const direct = module.namespaces.get(held);
-      if (direct) return direct;
-      const imported = module.imports.get(held);
-      return imported ? exportedNamespace(imported.target, imported.imported, new Set(seen)) : undefined;
+      return local(held);
     }
     // A declaration the module exports itself under this name isn't a namespace, and it shadows
-    // whatever a star behind it holds.
+    // whatever a star behind it holds — a destructured binding and a `namespace` declaration
+    // included, since both compile beside the star and both used to leave it answering.
     for (const statement of module.source.statements) {
       if (!hasModifier(statement, ts.SyntaxKind.ExportKeyword)) continue;
-      if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) ||
-          ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement) ||
-          ts.isEnumDeclaration(statement)) && statement.name?.text === name) return undefined;
+      if (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) {
+        const answers = hasModifier(statement, ts.SyntaxKind.DefaultKeyword) ? "default" : statement.name?.text;
+        if (answers === name) return undefined;
+      } else if ((ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement) ||
+          ts.isEnumDeclaration(statement) || ts.isModuleDeclaration(statement)) &&
+          statement.name?.text === name) return undefined;
       if (ts.isVariableStatement(statement) && statement.declarationList.declarations
-          .some((one) => ts.isIdentifier(one.name) && one.name.text === name)) return undefined;
+          .some((one) => bindsName(one.name, name))) return undefined;
     }
+    if (name === "default") return undefined;
     for (const statement of module.source.statements) {
       if (!ts.isExportDeclaration(statement) || statement.exportClause ||
           !statement.moduleSpecifier || !ts.isStringLiteral(statement.moduleSpecifier)) continue;

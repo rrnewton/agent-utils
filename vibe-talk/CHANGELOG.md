@@ -18,6 +18,16 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.47.18 — 2026-12-29
+
+The wiring checker's defaults mirror its names, and its limit covers a namespace as a value (`#3469 system-messages-page`). 0.47.15's recursion worked well past its own cases, and the delta review found the claim around it untrue in three small places rather than the mechanism unsound. Namespace resolution had no case for an export assignment, so `import * as p; export default p` left an unwired second construction unjudged. A destructured binding and a `namespace` declaration didn't shadow a star, so the checker judged an unrelated `make` in code TypeScript accepts cleanly. The remaining-limit sentence covered a factory handed around as a value, while a namespace handed around the same way walked past too — and a destructured namespace import is a more ordinary spelling than several of the barrels now judged.
+
+An export assignment resolves through the local namespace and import maps, parenthesised and behind `idx.default.make` included. A named default function or class answers for `default` alone with no star behind it, the way name resolution already explained it, so it no longer shadows a real namespace of its name, and the non-null assertion unwraps at every hop. The shadow loop walks binding patterns for their bound names and recognises a module declaration, which closes both false positives. The real tree doesn't move at sixty-one interfaces, sixty-one factories, sixty-two constructions and no problems, because it still holds no `export * as`.
+
+What walks past is anything whose identity a value settles rather than the syntax at the call: a factory or a namespace handed around as a value, however it travelled, and a member whose name isn't statically written there. The checker doesn't track values to chase that, and the tests now price a namespace aliased and destructured, beside a member named by a key and by concatenation, rather than leaving the sentence to stand alone. Every default and shadowing case runs beside a wired first construction with its wired twin, since sole and unwired a spelling fails closed for a different reason.
+
+One surface still said a bare refusal stops an act, so `credential.ts` names an invalid refusal now, in a comment and nowhere else. No page runtime code moved in this commit, so the stills packets weren't retaken; the checker has tests and no pixels, and a comment has neither. The residual list stands as 0.47.4 named it. Nothing here enables Daily, restarts a service, or changes a live asking switch.
+
 ## 0.47.17 — 2026-12-29
 
 The repair allowance is a property of the count, and numbers stand only as far as the system the code holds (`#3464 daily-repair-pass`). 0.47.14 got the mechanism and its prescribed pins right, and honest repairs hadn't regressed, but its residual still enumerated fewer powers than three foreign words have. One word in the same frame as denial makes a fact uncertain or required instead, `for everyone` moves a claim the other way from `pinned`, and `and so` causes one clause from another while charging the count nothing. Each round had been adding the power somebody just probed, which is why the next ordinary word kept falling outside the sentence.
