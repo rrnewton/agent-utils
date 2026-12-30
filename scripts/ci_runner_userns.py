@@ -10,9 +10,10 @@ was 1 and the shards' own `unshare` failed with "write failed /proc/self/uid_map
 permitted", and `sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` made the same
 command succeed. That is one image on one day, and no real shard had run on it.
 
-A hosted job that chooses any step labelled `needs-user-namespace` runs this first (`ci_plan.py`
-and `nightly_partition.py` decide that from the plan, and the MSRV test job asks per crate shard,
-so no other job reaches it). The script
+A hosted job that chooses any step labelled `needs-user-namespace` runs this first.
+`ci_plan.py` and `nightly_partition.py` decide that from the plan. MSRV tests ask per crate
+shard. The minimum-Python matrix shards the whole tree, including namespace cases, so it
+runs this before pytest on every runner. The script
 
   * prints the runner image, the kernel and the sysctl before and after, in the log and the job
     summary;

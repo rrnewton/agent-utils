@@ -591,9 +591,16 @@ def test_the_runner_setup_runs_only_where_the_plan_asks_for_it() -> None:
     test_step = next(i for i, s in enumerate(msrv) if "cargo test" in str(s.get("run", "")))
     assert msrv.index(shard_setup) == test_step - 1
     assert any(str(s.get("uses", "")).startswith("actions/setup-python@") for s in msrv[:test_step])
+    # The minimum lane shards the complete tree, including namespace users.
+    minimum = flow["python-minimum-tests"]["steps"]
+    [preflight] = [s for s in minimum if "ci_runner_userns.py" in str(s.get("run", ""))]
+    assert preflight["run"] == "python3 scripts/ci_runner_userns.py"
+    assert not {"if", "continue-on-error", "env"} & preflight.keys()
+    assert flow["python-minimum-tests"]["runs-on"] == "ubuntu-latest"
+    assert "run_pytest_shard.py" in minimum[minimum.index(preflight) + 1]["run"]
     # No other job of this workflow touches the runner's sysctl.
     for name, job in flow.items():
-        if name not in ("validate", "rust-msrv-tests"):
+        if name not in ("validate", "rust-msrv-tests", "python-minimum-tests"):
             assert "ci_runner_userns" not in str(job), name
     night = yaml.safe_load((root/".github/workflows/nightly-all.yml").read_text())["jobs"]
     contract = night["contract"]["steps"]
