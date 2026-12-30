@@ -2450,8 +2450,7 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
         || ad.free_memory_bytes > ad.memory_bytes
         || ad.free_disk_bytes > ad.disk_bytes
         || ad.soak.as_ref().is_some_and(|s| {
-            ad.governor.is_none()
-                || s.memory_cap_bytes == 0
+            s.memory_cap_bytes == 0
                 || s.memory_cap_bytes > s.static_memory_bytes
                 || s.static_memory_bytes > 1 << 55
                 || !(1..=100_000_000).contains(&s.static_cpu_millicores)
@@ -3891,6 +3890,10 @@ mod tests {
             mutate(&mut a);
             assert!(validate_ad(&a).is_err());
         }
+        // A worker without a governor may offer a background lane too.
+        let mut plain = ad.clone();
+        plain.governor = None;
+        validate_ad(&plain).unwrap();
     }
 
     #[test]

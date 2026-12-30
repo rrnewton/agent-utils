@@ -107,6 +107,15 @@ pub struct WorkerConfig {
     /// Tighter bounds for some of them, by submitter id.
     #[serde(default)]
     pub submitter_limits: BTreeMap<String, SubmitterLimit>,
+    /// Background jobs an ungoverned worker runs beside its foreground
+    /// `slots` (default 1; 0 turns background off). A governed worker
+    /// takes this from `governor.background` instead.
+    #[serde(default = "background_jobs_default")]
+    pub background_jobs: u64,
+    /// Memory those background jobs may declare together, at most
+    /// `memory_bytes` (default: half of it).
+    #[serde(default)]
+    pub background_memory_bytes: Option<u64>,
     /// Claim poll interval, milliseconds (default 500).
     #[serde(default = "poll_default")]
     pub poll_ms: u64,
@@ -252,6 +261,9 @@ impl ImageLimits {
 /// Canonical profile name for jobs routed to the generic signed-OCI runner.
 pub const GENERIC_OCI_PROFILE: &str = "podman-oci";
 
+fn background_jobs_default() -> u64 {
+    1
+}
 fn cuda_probe_enabled_default() -> bool {
     true
 }

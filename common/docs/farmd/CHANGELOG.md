@@ -5,6 +5,16 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.72.0] - 2026-12-30
+
+### Added
+
+- A worker with no governor takes background jobs through its OCI runner, in a lane of their own: `background_jobs` (default 1) and `background_memory_bytes` (default half of `memory_bytes`). A background job holds no foreground slot or CPU, so foreground jobs run beside it, and its container gets every CPU the worker offers at nice 19 in an idle cgroup.
+
+### Upgrading
+
+- Update the server first. An older server refuses the lane; a worker then runs without it until it restarts.
+
 ## [0.71.0] - 2026-12-30
 
 ### Added
