@@ -68,8 +68,8 @@ NAMESPACE_ALLOWANCES: dict[str, str] = {
     "py/wrkslots/tests/test_lifecycle.py":
         "the cases that probe skip; the pidns holder and the private-mount recovery cases assert, "
         "but they carry no ordinary_environment mark, so they run inside the labelled namespace "
-        "shards and in no job of their own (the minimum-Python lanes run the whole tree bare and "
-        "aren't relaxed)",
+        "shards in the graph. The separate minimum-Python matrix also needs the runner preflight "
+        "because those tests create their own namespaces",
     "py/wrkslots/tests/e2e_coordinator_images.sh": "skips without a user namespace; not a graph "
                                                    "step",
     "py/wrkslots/tests/e2e_foreign_namespace.sh": "skips without a user namespace; not a graph "
