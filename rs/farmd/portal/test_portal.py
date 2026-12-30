@@ -85,6 +85,7 @@ PORTAL_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(PORTAL_DIR))
 
 import auth as portal_auth  # noqa: E402
+import fleet as portal_fleet  # noqa: E402
 import server as portal_server  # noqa: E402
 import validation as portal_validation  # noqa: E402
 
@@ -1141,7 +1142,7 @@ sys.exit(1)
         encoding="utf-8",
     )
     fake.chmod(0o755)
-    reader = portal_server.FleetReader(fake, state_dir)
+    reader = portal_fleet.FleetReader(fake, state_dir)
     reply = reader.answer("workers", {"page": ["1"], "page_size": ["25"]})
     assert reply is not None
     assert reply["waiting_for_approval"] == ["new-box"]
