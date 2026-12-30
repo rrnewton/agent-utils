@@ -293,7 +293,18 @@ pub const RECORD_VERSION: u32 = 9;
 /// listed and outright denial stay priced in tests. What counts as
 /// repaired moved again, so this bump keeps the series apart, and
 /// it's still the whole of what does; no field changes.
-pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v18";
+/// `v19` (`#3463 glossary-reference-classes`) closes the small sets
+/// the reference rules had sampled — the determiners behind a
+/// question's auxiliary, the pronoun wholes, `or` in an adjective
+/// list, and a letter hex in a declaration, which the hashtag
+/// parser counted as a label — while the remainder becomes a
+/// property of the reader: an issue is missed wherever the code
+/// still sees an unfilled colour slot, a colour leaks wherever no
+/// readable declaration claims it, and a label goes either way
+/// wherever the bounded rules can reach a plural or can't find an
+/// anchor. The shapes move to `shown-reference-shapes/v6` with it;
+/// no field changes.
+pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v19";
 /// The aggregate export's own schema name (`#3457`). A report
 /// generator refuses a schema it doesn't know rather than formatting
 /// counts whose meaning moved under it. `v2` is the drafts too large
@@ -2201,7 +2212,7 @@ pub fn export_window(
             "Term names stay in the authenticated glossary panel and the local text report. Whether they may also appear in a private report is still the owner's decision, so this export doesn't carry them.",
             "Candidates are glossary terms in the shown bodies plus what the model reported unknown, so pidgin outside the kept register still isn't a candidate, though its label shapes get counts of their own.",
             "A repaired term passed the sentence check; it isn't a judgement that the gloss means the right thing. The check keeps the draft's claim in its order and counts what a gloss adds by shape, by immediate position and by a list of load-bearing words, but up to three foreign words can still narrow, attribute or deny a claim, stand a short one beside it, or condition or date it where the list doesn't reach, and definition words can attach in the wrong sense, and a gloss that re-supplies a word can cover the claim trading its own. Free paraphrase pays the other way, so a refusal can be an incidental word rather than a changed claim.",
-            "Reference shapes count spellings, not meanings, and shape can't tell every family apart. A label doing an ordinary thing (Python 3 ships, row 7 blocked lanes), one behind a separator or a lone capital, and Windows 11 read as misses, while a bare imperative, a collective subject, a question whose subject runs longer than a determiner and its noun, a wordier partitive and a two-letter initial can invent a label; an issue standing where a stylesheet's next comma layer or a gradient's own colour would is missed, and a wrapped declaration, a rarer keyword or a Tailwind colour can leak one. The extractor's corpus aims at those seams and prices both sides, so its fixture counts aren't an estimate of live precision.",
+            "Reference shapes count spellings, not meanings, and shape can't tell every family apart. A real label is missed whenever the same spelling also reads as an ordinary count, verb or status to the bounded rules, a plural in the next clause reachable through the punctuation and conjunctions those rules step over included, while ordinary English invents one whenever it gives the rules no anchor or shape they know. An issue is missed wherever the code still sees an unfilled colour slot in a declaration it can read, whether CSS would really take a colour there or not, and a colour leaks wherever no declaration the code can read claims it. The extractor's corpus aims at those seams and prices both sides, so its fixture counts aren't an estimate of live precision.",
         ]
         .iter()
         .map(|held| (*held).to_owned())
@@ -3102,7 +3113,7 @@ mod tests {
         }
         let text = run_report(std::slice::from_ref(&r), 7, false, 86_400_000);
         assert!(
-            text.contains("reference shapes [shown-reference-shapes/v5] 1 labels"),
+            text.contains("reference shapes [shown-reference-shapes/v6] 1 labels"),
             "{text}"
         );
         let json = run_report(std::slice::from_ref(&r), 7, true, 86_400_000);

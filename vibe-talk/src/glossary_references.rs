@@ -50,13 +50,19 @@
 //! degree adverbs included, or on an auxiliary behind one subject
 //! token (or a determiner and its noun) where a question inverted
 //! them; an adverb alone still isn't an anchor, so `the nightly
-//! build 5` keeps its label. Partitives take a counted or spelled
-//! whole, a pronoun whole, and `3 more of`, and an adjective list
-//! keeps its commas or a conjunction between adjectives. CSS
-//! really does own its vocabulary, so a declaration answers to
-//! closed keywords, colours, units and functions beside its own
-//! arity — one colour a layer for a list property, custom
-//! properties excepted, and a CSS-wide keyword as the whole value —
+//! build 5` keeps its label. Determiners and pronoun wholes really
+//! are small sets, so those lists hold their ordinary members
+//! rather than a sample of them, curly contractions included.
+//! Partitives take a counted or spelled whole, a pronoun whole the
+//! clause ends after or a known adverb follows, and `3 more of`,
+//! and an adjective list keeps its commas or `and`, `but` or `or`
+//! between adjectives. CSS really does own its vocabulary, so a
+//! declaration answers to closed keywords, colours, units and
+//! functions beside its own arity — one colour a layer for a list
+//! property, custom properties excepted, and a CSS-wide keyword as
+//! the whole value — and a letter hex there is a colour, which the
+//! hashtag parser asks the declaration about instead of counting
+//! `#fff` as a label.
 //! and an unlisted scheme
 //! qualifies by the address shape behind its colon rather than by
 //! its name, with a colon straight in front of an issue reading as
@@ -69,20 +75,26 @@
 //! label mid-sentence still counts. Bare imperatives, collective
 //! and coordinated subjects, elliptical plurals in front of a real
 //! label, `Windows 11`, `Series 3`, hyphenated counts and
-//! two-letter initials stand beside them, with a question whose
+//! two-letter initials stand beside them, with anything that gives
+//! the bounded rules no anchor or shape they know: a question whose
 //! subject runs longer than a determiner and its noun, a wordier
-//! partitive (`out of a total of five`), a pronoun whole a verb
-//! follows, and `News 3` from the singular exception list. On the
-//! bare side a comma list really does take another layer, so an
-//! issue standing where that layer would — or where a gradient's
-//! own colour would — is a miss, while a plain wrap, a query
-//! string's `=`, an unknown variable, a rarer keyword and a
-//! Tailwind arbitrary value leak a colour. `ref:agent-utils#3463` masks as an app link and a
+//! partitive, a pronoun whole other content follows, and `News 3`
+//! from the singular exception list. The conjunction walk pays the
+//! other way too, since a plural in the next clause is reachable
+//! through the punctuation and conjunctions it steps over, so
+//! `build 5 landed and green lanes restarted` loses its label the
+//! way the comma spelling already did. On the bare side the
+//! remainder is one property rather than pictured shapes: an issue
+//! is missed wherever the code still sees an unfilled colour slot
+//! in a declaration it can read, whether CSS would really take a
+//! colour there or something the code doesn't count as a colour
+//! already stood in front of it, and a colour leaks wherever no
+//! declaration the code can read claims it. `ref:agent-utils#3463` masks as an app link and a
 //! capitalised `Intent:scan#42` doesn't.
 //!
-//! On the fixtures as they stand, labels read 151 hits with 27 false
-//! positives and 55 misses, linked references 12 with none of
-//! either, bare references 47 with 12 invented and 7 missed, and
+//! On the fixtures as they stand, labels read 151 hits with 29 false
+//! positives and 59 misses, linked references 12 with none of
+//! either, bare references 47 with 12 invented and 11 missed, and
 //! deictic phrases 20 with a grammar example invented. Those are
 //! fixture counts on a corpus aimed at the seams on purpose, so
 //! they look worse than a friendlier corpus would make them and
@@ -123,7 +135,7 @@ use crate::glossary_dynamic::normalize;
 /// that changes the counts moves this and the metric's series with
 /// it, since an aggregate sums one series and mustn't pool two ideas
 /// of what a label is.
-pub const REFERENCE_EXTRACTOR: &str = "shown-reference-shapes/v5";
+pub const REFERENCE_EXTRACTOR: &str = "shown-reference-shapes/v6";
 
 /// Every shape one set of shown bodies held, occurrences in the order
 /// they stood. The metric stores counts alone; the names exist so the
@@ -1285,11 +1297,16 @@ fn css_number(token: &str) -> bool {
 /// or a shadow really does take a comma list, but each layer takes
 /// one colour of its own: the comma is what earns another, so
 /// `background: red #3463`, `background: red, blue #3463` and a
-/// shadow's second colour with no comma behind it keep the issue,
-/// while a four-digit issue standing where the next layer would —
-/// or where a gradient's own colour would, as in `background:
-/// linear-gradient(…) #3463` — is a priced miss there rather than
-/// a rule this code pretends to have. A custom property is the
+/// shadow's second colour with no comma behind it keep the issue.
+/// What still goes missing is a property of this reader rather than
+/// a pictured list: an issue wherever the code still sees an
+/// unfilled colour slot in a declaration it can read. A `var()`
+/// doesn't count as a colour stood, because it may hold a length
+/// as readily as a colour, and the property set includes image
+/// properties whose top level takes no colour at all, so both
+/// leave a slot open beside the honest comma and gradient cases;
+/// the corpus prices each spelling rather than this code pretending
+/// to a rule it doesn't have. A custom property is the
 /// exception, since `--palette: #111111 #222222` is legitimate,
 /// and a CSS-wide keyword (`inherit`, `initial`, `unset`,
 /// `revert`, `revert-layer`) is a complete value, so no colour
@@ -1306,12 +1323,26 @@ fn css_number(token: &str) -> bool {
 /// value (`bg-[#123456]`), none of which is a declaration this
 /// reader can see.
 fn stylesheet_colour(chars: &[char], masked: &[bool], at: usize) -> bool {
-    // The hash itself has to be a colour's shape first.
+    // The hash itself has to be a colour's shape first, letters
+    // included: `#fff` and `#abcdef` are colours where a colour may
+    // stand, and the hashtag parser asks this same question rather
+    // than counting them as labels. A longer word behind the hex
+    // (`#abcdefg`, `#abc-def`) isn't the colour it starts with.
     let digits: String = chars[at + 1..]
         .iter()
-        .take_while(|c| c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_hexdigit())
         .collect();
-    if !hex_colour(&digits) {
+    let behind = at + 1 + digits.len();
+    if !hex_colour(&digits)
+        || chars.get(behind).is_some_and(|c| {
+            c.is_ascii_alphanumeric()
+                || *c == '_'
+                || (*c == '-'
+                    && chars
+                        .get(behind + 1)
+                        .is_some_and(char::is_ascii_alphanumeric))
+        })
+    {
         return false;
     }
     let mut start = at;
@@ -2300,19 +2331,65 @@ const NUMBER_WORDS: &[&str] = &[
     "billion",
 ];
 
+/// A word English slips between the parts of a clause, which the
+/// verb lookback steps over and a pronoun whole may end in front of:
+/// negation and its kin, the degree adverbs chat uses most, `please`,
+/// and any lowercase `-ly` word. Adverbs aren't a closed class, so
+/// this names the ones the code knows rather than the class, and one
+/// it doesn't know stays part of the priced remainder wherever this
+/// is asked.
+fn steps_aside(core: &str) -> bool {
+    matches!(
+        core.to_lowercase().as_str(),
+        "not"
+            | "all"
+            | "both"
+            | "even"
+            | "still"
+            | "perhaps"
+            | "maybe"
+            | "indeed"
+            | "ever"
+            | "too"
+            | "rather"
+            | "soon"
+            | "again"
+            | "later"
+            | "once"
+            | "twice"
+            | "together"
+            | "instead"
+            | "meanwhile"
+            | "please"
+            | "very"
+            | "quite"
+            | "so"
+            | "pretty"
+            | "more"
+            | "most"
+            | "less"
+            | "least"
+            | "much"
+            | "almost"
+            | "well"
+    ) || (core.len() >= 4 && core.ends_with("ly") && core.chars().all(|c| c.is_ascii_lowercase()))
+}
+
 /// Whether the digit at `tail` quantifies a noun behind it.
 /// `we test 3 lanes` is the plain shape, but chat puts modifiers in
 /// the way just as often (`3 new lanes`, `4 more checks`, `5 CI
 /// images`, `3 brand new freshly created gate lanes`), commas inside
 /// an adjective list included (`3 new, fast lanes`, and the same
-/// list joined by `and` or `but` where an adjective stands on both
-/// sides), and a partitive says it with `of` or `out of` (`3 of the
-/// lanes`, `3 of 5 lanes`, `3 out of five small hosts`, `4 of
-/// them`, a pronoun whole in `3 of those` or `3 of all`, `3 more
-/// of the lanes`, and a grouped whole in `3 of 5,000 lanes`). A
-/// wordier partitive (`3 out of a total of five lanes`) and a
-/// pronoun whole a verb follows (`3 of those failed`, where the
-/// verb reads as a modifier with no noun behind it) stay priced,
+/// list joined by `and`, `but` or `or` where an adjective stands
+/// on both sides), and a partitive says it with `of` or `out of`
+/// (`3 of the lanes`, `3 of 5 lanes`, `3 out of five small hosts`,
+/// `4 of them`, a pronoun whole in `3 of those` or `3 of mine`
+/// where the clause ends or a known adverb follows, `3 more of the
+/// lanes`, and a grouped whole in `3 of 5,000 lanes`). Anything
+/// that gives this shape no anchor it knows stays priced — a
+/// wordier partitive (`3 out of a total of five lanes`), or a
+/// pronoun whole other content follows (`3 of those failed`, where
+/// the verb reads as a modifier with no noun behind it) —
 /// since growing the shape list is what this rule exists to avoid. A digit whose own
 /// phrase a comma or a full stop already ended quantifies nothing
 /// behind it, which isn't the same comma as the adjective list's, and
@@ -2323,8 +2400,10 @@ const NUMBER_WORDS: &[&str] = &[
 /// the plural — keeps `Version 2 of the record carries Page 5` from
 /// borrowing a noun out of the next clause. A real label with a whole
 /// behind it pays for all of this (`Step 12 of 14 checks passed`), and
-/// so does one where the next clause opens with an adjective
-/// (`build 5 landed, green lanes restarted`); the corpus prices both, beside
+/// so does one whose next clause puts a plural within reach of the
+/// punctuation and conjunctions this walk steps over (`build 5
+/// landed, green lanes restarted`, and the same line joined by
+/// `and`, `but` or `or`); the corpus prices both sides, beside
 /// the comma-then-plural clause the rule doesn't borrow from. The search stays bounded
 /// at a handful of tokens, so a longer modifier run than that is a
 /// residual rather than a scan.
@@ -2378,12 +2457,13 @@ fn quantified_noun(raws: &[&str], cores: &[&str], tail: usize) -> bool {
     };
     if let Some(mut at) = partitive {
         // A pronoun is the whole on its own (`3 of those`, `3 of
-        // all`, `3 of all of them`'s shorter kin), where the clause
-        // ends or a function word follows. A noun behind it makes
-        // it a determiner instead, which the run below reads, and
-        // a verb behind it (`3 of those failed`) is the priced
-        // remainder: shape can't tell that verb from a modifier
-        // whose noun never came.
+        // mine`, `3 of all of them`'s shorter kin), where the clause
+        // ends or a function word or a known adverb follows. A noun
+        // behind it makes it a determiner instead, which the run
+        // below reads, and other content behind it (`3 of those
+        // failed`) is the priced remainder: shape can't tell that
+        // verb from a modifier whose noun never came, and adverbs
+        // aren't a closed class this could finish.
         {
             let pronoun = if cores
                 .get(at)
@@ -2398,10 +2478,26 @@ fn quantified_noun(raws: &[&str], cores: &[&str], tail: usize) -> bool {
             if cores.get(pronoun).is_some_and(|held| {
                 matches!(
                     held.to_lowercase().as_str(),
-                    "those" | "these" | "them" | "all"
+                    "those"
+                        | "these"
+                        | "them"
+                        | "all"
+                        | "both"
+                        | "each"
+                        | "either"
+                        | "neither"
+                        | "us"
+                        | "you"
+                        | "mine"
+                        | "yours"
+                        | "his"
+                        | "hers"
+                        | "ours"
+                        | "theirs"
                 )
             }) && cores.get(pronoun + 1).is_none_or(|next| {
                 NOUN_PHRASE_STOPS.contains(&next.to_lowercase().as_str())
+                    || steps_aside(next)
                     || ends(pronoun)
                     || raw_suffix(raws[pronoun], cores[pronoun]).contains(',')
             }) {
@@ -2472,7 +2568,7 @@ fn quantified_noun(raws: &[&str], cores: &[&str], tail: usize) -> bool {
             // adjective on both sides of it.
             if seen > 0
                 && !comma
-                && matches!(core.to_lowercase().as_str(), "and" | "but")
+                && matches!(core.to_lowercase().as_str(), "and" | "but" | "or")
                 && !ends(at)
                 && cores
                     .get(at + 1)
@@ -2499,7 +2595,7 @@ fn quantified_noun(raws: &[&str], cores: &[&str], tail: usize) -> bool {
         }
         if seen > 0
             && !comma
-            && matches!(core.to_lowercase().as_str(), "and" | "but")
+            && matches!(core.to_lowercase().as_str(), "and" | "but" | "or")
             && !ends(at)
             && cores
                 .get(at + 1)
@@ -2536,7 +2632,11 @@ fn quantified_noun(raws: &[&str], cores: &[&str], tail: usize) -> bool {
 /// subject, so a singular subject reaches a base verb there and
 /// almost nowhere else: an auxiliary behind one subject token, or
 /// behind a determiner and its noun, anchors `can someone test 3`,
-/// `will Bob build 5` and `does the team test 3`. A subject that
+/// `will Bob build 5` and `does the team test 3`; determiners are
+/// a small closed set, so the list holds the ordinary ones whole
+/// (`can each lane test 3`, `will no gate check 8`, `will which
+/// lane run 4`), and a curly contraction or an apostrophe in a name
+/// is the same token. A subject that
 /// runs longer (`can the team in Berlin test 3`, `can Alice and
 /// Bob test 3`) is priced rather than parsed. An
 /// adverb alone isn't an anchor, though, and that line is what keeps
@@ -2568,41 +2668,7 @@ fn verb_cued(raws: &[&str], cores: &[&str], head: usize) -> bool {
                 .chars()
                 .any(|c| matches!(c, '.' | '!' | '?' | ';'));
         }
-        let transparent = matches!(
-            lower.as_str(),
-            "not"
-                | "all"
-                | "both"
-                | "even"
-                | "still"
-                | "perhaps"
-                | "maybe"
-                | "indeed"
-                | "ever"
-                | "too"
-                | "rather"
-                | "soon"
-                | "again"
-                | "later"
-                | "once"
-                | "twice"
-                | "together"
-                | "instead"
-                | "meanwhile"
-                | "very"
-                | "quite"
-                | "so"
-                | "pretty"
-                | "more"
-                | "most"
-                | "less"
-                | "least"
-                | "much"
-                | "almost"
-                | "well"
-        ) || (core.len() >= 4
-            && core.ends_with("ly")
-            && core.chars().all(|c| c.is_ascii_lowercase()));
+        let transparent = steps_aside(core);
         if transparent && skipped < 4 && !opens_fragment_after(raws[at]) {
             skipped += 1;
             continue;
@@ -2615,8 +2681,9 @@ fn verb_cued(raws: &[&str], cores: &[&str], head: usize) -> bool {
         // determiner and its noun, is the whole of the rule, and no
         // separator may stand inside it.
         let auxiliary = |at: usize| {
+            // A curly apostrophe is the same contraction.
             matches!(
-                cores[at].to_lowercase().as_str(),
+                cores[at].to_lowercase().replace('\u{2019}', "'").as_str(),
                 "can"
                     | "could"
                     | "will"
@@ -2645,7 +2712,7 @@ fn verb_cued(raws: &[&str], cores: &[&str], head: usize) -> bool {
             !cores[at].is_empty()
                 && cores[at]
                     .chars()
-                    .all(|c| c.is_ascii_alphabetic() || c == '-')
+                    .all(|c| c.is_ascii_alphabetic() || matches!(c, '-' | '\'' | '\u{2019}'))
                 && !opens_fragment_after(raws[at])
         };
         if opens_fragment_after(raws[at]) || !word(at) {
@@ -2662,6 +2729,8 @@ fn verb_cued(raws: &[&str], cores: &[&str], head: usize) -> bool {
                     | "an"
                     | "this"
                     | "that"
+                    | "these"
+                    | "those"
                     | "our"
                     | "your"
                     | "my"
@@ -2669,6 +2738,20 @@ fn verb_cued(raws: &[&str], cores: &[&str], head: usize) -> bool {
                     | "her"
                     | "its"
                     | "their"
+                    | "each"
+                    | "every"
+                    | "any"
+                    | "another"
+                    | "one"
+                    | "some"
+                    | "no"
+                    | "either"
+                    | "neither"
+                    | "both"
+                    | "all"
+                    | "which"
+                    | "what"
+                    | "whose"
             )
             && word(at - 1)
             && auxiliary(at - 2);
@@ -3029,8 +3112,13 @@ pub fn reference_shapes(bodies: &[(&str, bool)], known: &BTreeSet<String>) -> Re
         // already masked beside the references above.
         let mut labels = Vec::new();
         for (start, end, slug) in crate::labels::hashtag_spans(&chars, &masked) {
+            // Masked either way, so a colour doesn't return as prose;
+            // only a hash no declaration claims is a hashtag label.
+            let colour = stylesheet_colour(&chars, &masked, start);
             mask_span(&mut masked, start, end);
-            labels.push(format!("#{slug}"));
+            if !colour {
+                labels.push(format!("#{slug}"));
+            }
         }
         let text = prose(&chars, &masked);
         out.deictic.extend(deictic_in(&text));
@@ -3430,6 +3518,29 @@ mod tests {
         line("Test 3 out of a total of five lanes and check 4 out of a possible eight hosts"),
         line("Test 3 of those failed and check 4 of these broke"),
         line("update and News 3 arrived and Errors 2 remained"),
+        // The 8d46 delta review's families. Determiners and pronoun
+        // wholes really are small sets, `or` joins an adjective list
+        // the way `and` does, a known adverb may follow a pronoun
+        // whole, and a letter hex in a declaration is a colour
+        // rather than a hashtag. The priced side stands beside
+        // them: an issue wherever the code still sees a colour slot,
+        // a colour no declaration claims, and the predicate labels
+        // the conjunction walk borrows a plural from.
+        line("color: #fff; --brand: #abcdef; background: linear-gradient(#abcdef, #fff); border: 1px solid #a1b2c3"),
+        line("the colour #abcdef and a #fff swatch"),
+        Line { bare: &["#3462", "#3463"], ..line("color: var(--brand) #3462; box-shadow: 0 0 4px var(--shadow) #3463") },
+        Line { bare: &["#3463", "#3462"], ..line("background-image: url(a.png) #3463 landed; mask-image: none #3462") },
+        line("can each lane test 3? will every gate check 8? does any lane run 4?"),
+        line("will another team check 8? can one lane test 3? can some lane run 4?"),
+        line("will no lane test 3? can either lane check 8? will neither gate run 4?"),
+        line("can\u{2019}t Priya test 3? can O'Brien check 8? will which lane run 4?"),
+        line("Test 3 of those later and check 4 of these soon and build 2 of those please"),
+        line("Test 3 of those quickly and check 4 of these manually"),
+        line("Test 3 of mine, check 2 of both, run 3 of each and test 3 of his"),
+        line("Test 3 of ours and check 3 of us and run 2 of theirs"),
+        line("Test 3 new or fast lanes and check 4 of the new or fast hosts"),
+        Line { labels: &["Build 5", "Python 3"], ..line("we saw build 5 landed and green lanes restarted and Python 3 landed and green lanes restarted") },
+        Line { labels: &["Build 5", "Zephyr 2"], ..line("we saw build 5 waited or green lanes restarted and Zephyr 2 landed but green lanes restarted") },
     ];
 
     fn multiset(shapes: &[&str]) -> BTreeMap<String, usize> {
@@ -3495,7 +3606,7 @@ mod tests {
             .collect();
         assert_eq!(
             counts,
-            vec![(151, 27, 55), (12, 0, 0), (47, 12, 7), (20, 1, 0)]
+            vec![(151, 29, 59), (12, 0, 0), (47, 12, 11), (20, 1, 0)]
         );
     }
 
