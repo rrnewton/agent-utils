@@ -343,6 +343,31 @@
     [hidden] { display: none !important; }
     details > summary { cursor: pointer; font-weight: 600; color: var(--muted); }
     details[open] > summary { margin-bottom: 0.8rem; }
+    .nda-body {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1rem 1.15rem;
+      margin-bottom: 1rem;
+      font-size: 0.94rem;
+      line-height: 1.6;
+      white-space: pre-wrap;
+    }
+    .nda-meta {
+      font-size: 0.82rem;
+      color: var(--muted);
+      font-family: var(--mono);
+      margin-bottom: 1rem;
+    }
+    .ok-banner {
+      background: rgba(63, 185, 80, 0.12);
+      border: 1px solid var(--ok);
+      color: #7ee787;
+      border-radius: 8px;
+      padding: 0.7rem 1rem;
+      margin-bottom: 1rem;
+      font-size: 0.9rem;
+    }
   </style>
 </head>
 <body>
@@ -356,8 +381,24 @@
       <div class="identity" id="user-email">__USER_EMAIL__</div>
     </header>
 
+    <section class="card step-card primary-step" id="nda-section" hidden>
+      <h2 id="nda-title">Contributor Confidentiality Agreement</h2>
+      <div id="nda-error-box" class="error-box" role="alert"></div>
+      <div id="nda-text" class="nda-body"></div>
+      <div class="nda-meta">Agreement version: <code id="nda-version-hash"></code></div>
+      <form id="nda-form">
+        <label for="nda-typed-name">Type your full name to sign</label>
+        <span class="hint">Signing as <code id="nda-signer-email">__USER_EMAIL__</code>. You will only be asked once for this agreement version.</span>
+        <input id="nda-typed-name" name="typed_name" type="text" required
+               minlength="2" maxlength="120"
+               placeholder="Jane Doe" autocomplete="name" spellcheck="false">
+        <button id="nda-submit-btn" type="submit">Sign &amp; Continue</button>
+      </form>
+    </section>
+
     <section class="card step-card primary-step" id="ask-section">
       <h2>Add this computer to the farm __VERSION_BADGES__</h2>
+      <div id="nda-signed-banner" class="ok-banner" hidden></div>
       <p class="hint">The farm runs its jobs on this computer when it has processor time to spare. Add only a computer that you trust.</p>
       <div id="error-box" class="error-box" role="alert"></div>
       <p><strong>This computer will store our neural network.</strong> Keep it private. You must not pass it on to anyone else.</p>
@@ -474,6 +515,7 @@
     </section>
   </main>
 
+  <script id="nda-state" type="application/json">__NDA_STATE_JSON__</script>
   <script>
     (function () {
       const $ = (id) => document.getElementById(id);
@@ -485,6 +527,52 @@
         errBox.style.display = msg ? "block" : "none";
         if (msg) errBox.scrollIntoView({ block: "nearest" });
       }
+      function showNdaError(msg) {
+        const box = $("nda-error-box");
+        box.textContent = msg;
+        box.style.display = msg ? "block" : "none";
+        if (msg) box.scrollIntoView({ block: "nearest" });
+      }
+      let ndaState = { enabled: false, required: false };
+      try {
+        const rawNda = ($("nda-state") && $("nda-state").textContent) || "";
+        if (rawNda && rawNda.trim().startsWith("{")) ndaState = JSON.parse(rawNda);
+      } catch (_) {}
+      if (ndaState.required) {
+        $("nda-title").textContent = ndaState.title || "Contributor Confidentiality Agreement";
+        $("nda-text").textContent = ndaState.text || "";
+        $("nda-version-hash").textContent = (ndaState.nda_version_sha256 || "").slice(0, 12);
+        $("nda-section").hidden = false;
+        $("ask-section").hidden = true;
+      }
+      $("nda-form").addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        showNdaError("");
+        const btn = $("nda-submit-btn");
+        btn.disabled = true;
+        try {
+          const resp = await fetch("/api/nda/sign", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ typed_name: $("nda-typed-name").value.trim() }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.error || `The farm answered with error ${resp.status}. Please reload the page and try again.`);
+          const rec = data.signed_record || {};
+          const banner = $("nda-signed-banner");
+          banner.textContent = rec.email_sent
+            ? `Agreement signed by ${rec.typed_name}. A copy has been sent to ${rec.email}.`
+            : `Agreement signed by ${rec.typed_name} and recorded.`;
+          banner.hidden = false;
+          $("nda-section").hidden = true;
+          $("ask-section").hidden = false;
+          $("ask-section").scrollIntoView({ block: "start" });
+        } catch (err) {
+          showNdaError(err instanceof TypeError ? "The farm can't be reached. Check your connection and try again." : err.message);
+        } finally {
+          btn.disabled = false;
+        }
+      });
       document.addEventListener("click", async (ev) => {
         const btn = ev.target.closest("[data-copy]");
         if (!btn) return;
