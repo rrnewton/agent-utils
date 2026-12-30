@@ -8,19 +8,19 @@ Daily Discuss over 7 ET days, 2026-12-23 to 2026-12-29, by period end. Torn reco
 - 2026-12-24 — 1 runs
   - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v7 · unattributed (configured model-a) · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
 - 2026-12-25 — 1 runs
-  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v17 · messages_api (anthropic)/model-a · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
+  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v18 · messages_api (anthropic)/model-a · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
 - 2026-12-26 — 2 runs
-  - Summarised, whole period shown, unknown list capped (summary) [shown-glossary-terms-plus-reported-unknowns/v17 · messages_api (anthropic)/model-a · prompt 111]: 1 runs, 4 shown messages, no language rate
-  - Summarised, truncated, unknowns reported (merge) [shown-glossary-terms-plus-reported-unknowns/v17 · messages_api (anthropic)/model-a · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
+  - Summarised, whole period shown, unknown list capped (summary) [shown-glossary-terms-plus-reported-unknowns/v18 · messages_api (anthropic)/model-a · prompt 111]: 1 runs, 4 shown messages, no language rate
+  - Summarised, truncated, unknowns reported (merge) [shown-glossary-terms-plus-reported-unknowns/v18 · messages_api (anthropic)/model-a · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
 - 2026-12-27 — 2 runs
-  - Quiet, unproven [shown-glossary-terms-plus-reported-unknowns/v17 · pending gemini_api/model-b · prompt 0]: 1 runs, 0 shown messages, no language rate
-  - Summarised, whole period shown, no unknown heading (summary) [shown-glossary-terms-plus-reported-unknowns/v17 · messages_api (anthropic)/model-a · prompt 111]: 1 runs, 4 shown messages, no language rate
+  - Quiet, unproven [shown-glossary-terms-plus-reported-unknowns/v18 · pending gemini_api/model-b · prompt 0]: 1 runs, 0 shown messages, no language rate
+  - Summarised, whole period shown, no unknown heading (summary) [shown-glossary-terms-plus-reported-unknowns/v18 · messages_api (anthropic)/model-a · prompt 111]: 1 runs, 4 shown messages, no language rate
 - 2026-12-28 — 2 runs
-  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v17 · gemini_api/model-b · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
-  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v17 · summary messages_api (anthropic)/model-a · mixed (gemini_api/model-b, messages_api (anthropic)/model-a) · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
+  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v18 · gemini_api/model-b · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
+  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v18 · summary messages_api (anthropic)/model-a · mixed (gemini_api/model-b, messages_api (anthropic)/model-a) · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
 - 2026-12-29 — 2 runs
-  - Empty, nothing substantive held [shown-glossary-terms-plus-reported-unknowns/v17 · no model answered · prompt 0]: 1 runs, 0 shown messages, no language rate
-  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v17 · gemini_api/model-b · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
+  - Empty, nothing substantive held [shown-glossary-terms-plus-reported-unknowns/v18 · no model answered · prompt 0]: 1 runs, 0 shown messages, no language rate
+  - Summarised, whole period shown, unknowns reported (summary) [shown-glossary-terms-plus-reported-unknowns/v18 · gemini_api/model-b · prompt 111]: 1 runs, 4 shown messages, 4 unknown terms, grounded 1/5 (20.0%)
 
 ### 7 days, series kept apart
 
@@ -41,7 +41,7 @@ Extractor `shown-glossary-terms-plus-reported-unknowns/v7`, record shape 5, prom
 
 > **Series break.** The extractor, the summary winner or winner set, the prompt or the caps differ from the summarised series above, so these rates aren't pooled with it and no headline spans the break.
 
-Extractor `shown-glossary-terms-plus-reported-unknowns/v17`, record shape 9, prompt fingerprint 111, reference extractor `shown-reference-shapes/v5`, learning cap 8, fetch bound 400. Period ends 2026-12-25 to 2026-12-27 ET.
+Extractor `shown-glossary-terms-plus-reported-unknowns/v18`, record shape 9, prompt fingerprint 111, reference extractor `shown-reference-shapes/v5`, learning cap 8, fetch bound 400. Period ends 2026-12-25 to 2026-12-27 ET.
 
 **Summarised, whole period shown, unknowns reported (summary)** — 1 runs in 1 channels, period ends 2026-12-25 to 2026-12-25 ET.
 - Denominators: 5 period messages held (40 words), 4 shown (3 unread, 1 settled, 0 owner, 0 bodies cut) carrying 31 shown words; 0 noise and 0 system messages hidden, 5 candidates in 7 occurrences, 3 of them defined and seen.
@@ -79,7 +79,7 @@ Extractor `shown-glossary-terms-plus-reported-unknowns/v17`, record shape 9, pro
 
 #### Series 3 — pending gemini_api/model-b
 
-Extractor `shown-glossary-terms-plus-reported-unknowns/v17`, record shape 9, prompt fingerprint 0, reference extractor `shown-reference-shapes/v5`, learning cap 8, fetch bound 400. Period ends 2026-12-27 to 2026-12-27 ET.
+Extractor `shown-glossary-terms-plus-reported-unknowns/v18`, record shape 9, prompt fingerprint 0, reference extractor `shown-reference-shapes/v5`, learning cap 8, fetch bound 400. Period ends 2026-12-27 to 2026-12-27 ET.
 
 **Quiet, unproven** — 1 runs in 1 channels, period ends 2026-12-27 to 2026-12-27 ET.
 - Denominators: 0 period messages held (0 words), 0 shown (0 unread, 0 settled, 0 owner, 0 bodies cut) carrying 0 shown words; 0 noise and 0 system messages hidden, 0 candidates in 0 occurrences, 0 of them defined and seen.
@@ -90,7 +90,7 @@ Extractor `shown-glossary-terms-plus-reported-unknowns/v17`, record shape 9, pro
 
 > **Series break.** The extractor, the summary winner or winner set, the prompt or the caps differ from the summarised series above, so these rates aren't pooled with it and no headline spans the break.
 
-Extractor `shown-glossary-terms-plus-reported-unknowns/v17`, record shape 9, prompt fingerprint 111, reference extractor `shown-reference-shapes/v5`, learning cap 8, fetch bound 400. Period ends 2026-12-28 to 2026-12-29 ET.
+Extractor `shown-glossary-terms-plus-reported-unknowns/v18`, record shape 9, prompt fingerprint 111, reference extractor `shown-reference-shapes/v5`, learning cap 8, fetch bound 400. Period ends 2026-12-28 to 2026-12-29 ET.
 
 **Summarised, whole period shown, unknowns reported (summary)** — 2 runs in 1 channels, period ends 2026-12-28 to 2026-12-29 ET.
 - Denominators: 10 period messages held (80 words), 8 shown (6 unread, 2 settled, 0 owner, 0 bodies cut) carrying 62 shown words; 0 noise and 0 system messages hidden, 10 candidates in 14 occurrences, 6 of them defined and seen.
@@ -105,7 +105,7 @@ Extractor `shown-glossary-terms-plus-reported-unknowns/v17`, record shape 9, pro
 
 > **Series break.** The extractor, the summary winner or winner set, the prompt or the caps differ from the summarised series above, so these rates aren't pooled with it and no headline spans the break.
 
-Extractor `shown-glossary-terms-plus-reported-unknowns/v17`, record shape 9, prompt fingerprint 111, reference extractor `shown-reference-shapes/v5`, learning cap 8, fetch bound 400. Period ends 2026-12-28 to 2026-12-28 ET.
+Extractor `shown-glossary-terms-plus-reported-unknowns/v18`, record shape 9, prompt fingerprint 111, reference extractor `shown-reference-shapes/v5`, learning cap 8, fetch bound 400. Period ends 2026-12-28 to 2026-12-28 ET.
 
 **Summarised, whole period shown, unknowns reported (summary)** — 1 runs in 1 channels, period ends 2026-12-28 to 2026-12-28 ET.
 - Denominators: 5 period messages held (40 words), 4 shown (3 unread, 1 settled, 0 owner, 0 bodies cut) carrying 31 shown words; 0 noise and 0 system messages hidden, 5 candidates in 7 occurrences, 3 of them defined and seen.
@@ -118,7 +118,7 @@ Extractor `shown-glossary-terms-plus-reported-unknowns/v17`, record shape 9, pro
 
 #### Series 6 — no model answered
 
-Extractor `shown-glossary-terms-plus-reported-unknowns/v17`, record shape 9, prompt fingerprint 0, reference extractor `shown-reference-shapes/v5`, learning cap 8, fetch bound 400. Period ends 2026-12-29 to 2026-12-29 ET.
+Extractor `shown-glossary-terms-plus-reported-unknowns/v18`, record shape 9, prompt fingerprint 0, reference extractor `shown-reference-shapes/v5`, learning cap 8, fetch bound 400. Period ends 2026-12-29 to 2026-12-29 ET.
 
 **Empty, nothing substantive held** — 1 runs in 1 channels, period ends 2026-12-29 to 2026-12-29 ET.
 - Denominators: 0 period messages held (0 words), 0 shown (0 unread, 0 settled, 0 owner, 0 bodies cut) carrying 0 shown words; 0 noise and 0 system messages hidden, 0 candidates in 0 occurrences, 0 of them defined and seen.
@@ -153,5 +153,5 @@ Logged reader presses alone. 1 Daily lookups, 1 probes and 1 lines that don't sa
 - No target and no alert stand on these numbers yet. A few weeks of quiet and busy days kept apart come first.
 - Term names stay in the authenticated glossary panel and the local text report. Whether they may also appear in a private report is still the owner's decision, so this export doesn't carry them.
 - Candidates are glossary terms in the shown bodies plus what the model reported unknown, so pidgin outside the kept register still isn't a candidate, though its label shapes get counts of their own.
-- A repaired term passed the sentence check; it isn't a judgement that the gloss means the right thing. The check keeps the draft's claim in its order and counts what a gloss adds by shape, position and closed class, but up to three foreign words can still narrow or attribute a claim or stand a short one beside it, definition words can attach in the wrong sense, and a gloss that re-supplies a word can cover the claim trading its own. Free paraphrase pays the other way, so a refusal can be an incidental word rather than a changed claim.
+- A repaired term passed the sentence check; it isn't a judgement that the gloss means the right thing. The check keeps the draft's claim in its order and counts what a gloss adds by shape, by immediate position and by a list of load-bearing words, but up to three foreign words can still narrow, attribute or deny a claim, stand a short one beside it, or condition or date it where the list doesn't reach, and definition words can attach in the wrong sense, and a gloss that re-supplies a word can cover the claim trading its own. Free paraphrase pays the other way, so a refusal can be an incidental word rather than a changed claim.
 - Reference shapes count spellings, not meanings, and shape can't tell every family apart. A label doing an ordinary thing (Python 3 ships, row 7 blocked lanes), one behind a separator or a lone capital, and Windows 11 read as misses, while a bare imperative, a collective subject, a question whose subject runs longer than a determiner and its noun, a wordier partitive and a two-letter initial can invent a label; an issue standing where a stylesheet's next comma layer or a gradient's own colour would is missed, and a wrapped declaration, a rarer keyword or a Tailwind colour can leak one. The extractor's corpus aims at those seams and prices both sides, so its fixture counts aren't an estimate of live precision.

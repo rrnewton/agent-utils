@@ -256,9 +256,9 @@ pub const RECORD_VERSION: u32 = 9;
 /// from case, `-ly` and marks past the gloss's glue answer by shape,
 /// a word in front of `to`, beside a number or in front of a colon
 /// has to be one the draft or packet held, and conditions, dates,
-/// ordinals and plural magnitudes join the genuinely closed classes
-/// with inflections travelling on the fold. Up to three foreign words
-/// can still narrow, attribute or add a short claim beside an honest
+/// ordinals and plural magnitudes join the listed words, with
+/// inflections travelling on the fold. Up to three foreign words
+/// can still narrow, attribute, deny or add a short claim beside an honest
 /// gloss, and the gloss can still spend the draft's grammar where it
 /// re-supplies a token, so what counts as repaired moved without
 /// becoming a judgement of sense. The prompt fingerprint doesn't
@@ -281,7 +281,19 @@ pub const RECORD_VERSION: u32 = 9;
 /// The shapes move to `shown-reference-shapes/v5` with it, so the
 /// new counts don't pool with `v16`'s; no field changes, so the
 /// record shape and export schema stay put.
-pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v17";
+/// `v18` (`#3464 daily-repair-pass`) brings the repair claim down
+/// to listed words and immediate adjacency, because 0.47.11 called
+/// conditions and dates genuinely closed while `as long as`, `on
+/// Fri` and `at midnight` walked past, and its residual gave three
+/// foreign words three powers where one word can deny a claim. The
+/// unambiguous condition words, date abbreviations and times of day,
+/// a quantity's closers, a determiner in front of a number and a
+/// spaced sign now refuse; an inversion, a date spelled some other
+/// way, open quantifiers, a qualifier one noun away that nobody
+/// listed and outright denial stay priced in tests. What counts as
+/// repaired moved again, so this bump keeps the series apart, and
+/// it's still the whole of what does; no field changes.
+pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v18";
 /// The aggregate export's own schema name (`#3457`). A report
 /// generator refuses a schema it doesn't know rather than formatting
 /// counts whose meaning moved under it. `v2` is the drafts too large
@@ -2188,7 +2200,7 @@ pub fn export_window(
             "No target and no alert stand on these numbers yet. A few weeks of quiet and busy days kept apart come first.",
             "Term names stay in the authenticated glossary panel and the local text report. Whether they may also appear in a private report is still the owner's decision, so this export doesn't carry them.",
             "Candidates are glossary terms in the shown bodies plus what the model reported unknown, so pidgin outside the kept register still isn't a candidate, though its label shapes get counts of their own.",
-            "A repaired term passed the sentence check; it isn't a judgement that the gloss means the right thing. The check keeps the draft's claim in its order and counts what a gloss adds by shape, position and closed class, but up to three foreign words can still narrow or attribute a claim or stand a short one beside it, definition words can attach in the wrong sense, and a gloss that re-supplies a word can cover the claim trading its own. Free paraphrase pays the other way, so a refusal can be an incidental word rather than a changed claim.",
+            "A repaired term passed the sentence check; it isn't a judgement that the gloss means the right thing. The check keeps the draft's claim in its order and counts what a gloss adds by shape, by immediate position and by a list of load-bearing words, but up to three foreign words can still narrow, attribute or deny a claim, stand a short one beside it, or condition or date it where the list doesn't reach, and definition words can attach in the wrong sense, and a gloss that re-supplies a word can cover the claim trading its own. Free paraphrase pays the other way, so a refusal can be an incidental word rather than a changed claim.",
             "Reference shapes count spellings, not meanings, and shape can't tell every family apart. A label doing an ordinary thing (Python 3 ships, row 7 blocked lanes), one behind a separator or a lone capital, and Windows 11 read as misses, while a bare imperative, a collective subject, a question whose subject runs longer than a determiner and its noun, a wordier partitive and a two-letter initial can invent a label; an issue standing where a stylesheet's next comma layer or a gradient's own colour would is missed, and a wrapped declaration, a rarer keyword or a Tailwind colour can leak one. The extractor's corpus aims at those seams and prices both sides, so its fixture counts aren't an estimate of live precision.",
         ]
         .iter()

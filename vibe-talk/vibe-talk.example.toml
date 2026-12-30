@@ -731,11 +731,12 @@ enabled = true
 # every sentence without a target copied exactly, the draft's every word, mark and
 # citation kept as it wrote them and in their order inside a changed sentence, and
 # what a gloss adds counted against the draft and the definitions by shape, by the
-# position it stands in and by closed class, with each target glossed with its
+# position it stands in and by a list of load-bearing words, with each target glossed with its
 # definition's substance or replaced by plain words where the reader first meets
 # it -- before it replaces the draft. That check doesn't judge sense. A few foreign
-# words can still narrow or attribute a claim or stand a short one beside an honest
-# gloss, and a gloss that re-supplies a word can cover the claim trading its own,
+# words can still narrow, attribute or deny a claim, stand a short one beside an
+# honest gloss, or condition or date it where the list doesn't reach, and a gloss
+# that re-supplies a word can cover the claim trading its own,
 # while a gloss paraphrased in words of its own often refuses on an incidental one
 # and leaves the draft standing. A draft
 # too large to check is counted as one, since a check that never ran holds no terms of
