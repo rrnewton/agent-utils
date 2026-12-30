@@ -3227,7 +3227,13 @@ MemAvailable: 1248 kB"
         assert!(page.contains("Can't reach the farm at"), "{page}");
         assert!(page.contains("backend-unreachable"), "{page}");
         let busy = render(&fixture_doc("busy"));
-        assert!(busy.contains("dot green"), "{busy}");
+        let busy_header = busy.split_once("</header>").unwrap().0;
+        // Live presence can put a busy machine in either Full or Light mode.
+        assert!(
+            busy_header.contains("class=\"dot green\"")
+                || busy_header.contains("class=\"dot amber\""),
+            "{busy_header}"
+        );
         assert!(busy.contains("<span>CPU</span>"), "{busy}");
         assert!(busy.contains("Local storage tiers"), "{busy}");
         let deg = render(&fixture_doc("degraded"));
