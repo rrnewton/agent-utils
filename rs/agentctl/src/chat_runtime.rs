@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chat_subscription::{
     BackendConfiguration, ChannelId, ChatSubscription, CommittableEvent, DeliveryBatch, DeliveryId,
-    ProviderCursor, SenderId, SubscribeRequest, SubscriptionError, SubscriptionItem,
+    ProviderCursor, SenderId, SubscribeRequest, SubscriptionError, SubscriptionItem, SystemSender,
 };
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,7 @@ pub(crate) mod reply_windows;
 pub(crate) mod short_refs_push;
 pub(crate) mod who;
 pub use reply_windows::{ReplyWindowSettings, RequestCapacityHold};
+pub mod definition_request;
 pub(crate) mod deregister;
 mod rebind;
 mod repoint;
@@ -68,6 +69,7 @@ mod retire;
 pub(crate) mod screen_layout;
 
 pub use authorship::{AuthorKind, AuthorOrigin, PostContext};
+pub use definition_request::SystemSenderConfig;
 pub use held_replies::{parse_held_handle, HeldReply, HoldReason, DEFAULT_HOLD_REPLIES_OLDER_THAN};
 
 pub use grants::{parse_grant_duration, SenderGrant, DEFAULT_MAX_GRANT_SECONDS};
@@ -902,6 +904,12 @@ pub struct BridgeConfiguration {
     /// never typed. See [`RelayChannelConfig`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relay_channels: Vec<RelayChannelConfig>,
+    /// System senders, one infrastructure bot per channel, whose
+    /// validated glossary definition requests may reach the agent and
+    /// whose other posts may not (#3454 chat-system-sender-class).
+    /// Absent, the class doesn't exist on this bridge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_senders: Vec<SystemSenderConfig>,
     /// Names a request prompt's header line prints for senders and channels in place of their
     /// provider IDs: see [`PromptLabels`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1038,6 +1046,43 @@ impl BridgeConfiguration {
         self.relay_channels
             .iter()
             .any(|entry| entry.channel == channel_id)
+    }
+
+    /// The system entry for `sender_id` in `channel_id`, when that
+    /// sender holds this channel's narrow class.
+    #[must_use]
+    pub fn system_sender(&self, channel_id: &str, sender_id: &str) -> Option<&SystemSenderConfig> {
+        self.system_senders
+            .iter()
+            .find(|entry| entry.channel == channel_id && entry.sender == sender_id)
+    }
+
+    /// Whether `sender_id` is a system sender anywhere. Admission asks
+    /// this before it asks about channels, because the bot speaking
+    /// outside its entries must gain nothing from an old grant or a
+    /// bound thread.
+    #[must_use]
+    pub fn is_system_sender(&self, sender_id: &str) -> bool {
+        self.system_senders
+            .iter()
+            .any(|entry| entry.sender == sender_id)
+    }
+
+    /// Whether `sender_id` holds a narrow class, relay or system, and
+    /// therefore can't also hold a sender grant.
+    #[must_use]
+    pub fn narrow_sender_class(&self, sender_id: &str) -> Option<&'static str> {
+        if self
+            .relay_channels
+            .iter()
+            .any(|entry| entry.peer_senders.contains_key(sender_id))
+        {
+            Some("relay peer")
+        } else if self.is_system_sender(sender_id) {
+            Some("system sender")
+        } else {
+            None
+        }
     }
 }
 
@@ -1260,6 +1305,74 @@ impl BridgeConfiguration {
                 }
             }
         }
+        // The system class follows the relay precedent and then stops
+        // short of it (#3454). One bot per channel, never an owner, a
+        // relay peer, or a speaker in a relay channel, and only where
+        // the agent's answer can land back in the weekly thread.
+        {
+            let mut channels = BTreeSet::new();
+            for entry in &self.system_senders {
+                validate_single_line(&entry.channel, "system channel", MAX_AGENT_LABEL_BYTES)?;
+                validate_single_line(&entry.sender, "system sender", MAX_AGENT_LABEL_BYTES)?;
+                if !self
+                    .channel_ids
+                    .iter()
+                    .any(|channel| channel == &entry.channel)
+                {
+                    return Err(ChatRuntimeError::invalid(format!(
+                        "system sender channel {:?} must also be one of channel_ids, or the bridge never subscribes to it",
+                        entry.channel
+                    )));
+                }
+                if !channels.insert(entry.channel.as_str()) {
+                    return Err(ChatRuntimeError::invalid(format!(
+                        "channel {:?} names two system senders: one infrastructure bot per channel is required",
+                        entry.channel
+                    )));
+                }
+                if self
+                    .allowed_senders
+                    .iter()
+                    .any(|owner| owner == &entry.sender)
+                {
+                    return Err(ChatRuntimeError::invalid(format!(
+                        "system sender {:?} is also in allowed_senders: infrastructure traffic must never hold owner authority; remove it from one of the two",
+                        entry.sender
+                    )));
+                }
+                if self
+                    .relay_channels
+                    .iter()
+                    .any(|relay| relay.peer_senders.contains_key(&entry.sender))
+                {
+                    return Err(ChatRuntimeError::invalid(format!(
+                        "system sender {:?} is also a relay peer: one bot holds one narrow class",
+                        entry.sender
+                    )));
+                }
+                if self.is_relay_channel(&entry.channel) {
+                    return Err(ChatRuntimeError::invalid(format!(
+                        "system sender channel {:?} is also a relay channel, where owner posts aren't requests and a definition request couldn't be answered in place",
+                        entry.channel
+                    )));
+                }
+                if !(1..=definition_request::MAX_DAILY_REQUEST_CAP)
+                    .contains(&entry.daily_request_cap)
+                {
+                    return Err(ChatRuntimeError::invalid(format!(
+                        "system sender daily_request_cap for {:?} must be 1 to {}, not {}",
+                        entry.channel,
+                        definition_request::MAX_DAILY_REQUEST_CAP,
+                        entry.daily_request_cap
+                    )));
+                }
+            }
+            if !self.system_senders.is_empty() && !self.outbound_enabled {
+                return Err(ChatRuntimeError::invalid(
+                    "system_senders needs outbound enabled, or the agent's definitions couldn't land back in the weekly thread",
+                ));
+            }
+        }
         // The provider plugin's peer list is derived from this bridge's:
         // a backend_configuration relay peer list that disagrees would let
         // the provider admit a sender the bridge classifies differently.
@@ -1345,6 +1458,9 @@ impl BridgeConfiguration {
         for (index, relay) in self.relay_channels.iter().enumerate() {
             add(&format!("relay_channels[{index}]."), &relay.unknown.0);
         }
+        for (index, system) in self.system_senders.iter().enumerate() {
+            add(&format!("system_senders[{index}]."), &system.unknown.0);
+        }
         found
     }
 
@@ -1365,6 +1481,9 @@ impl BridgeConfiguration {
         }
         for relay in &mut self.relay_channels {
             relay.unknown.0.clear();
+        }
+        for system in &mut self.system_senders {
+            system.unknown.0.clear();
         }
     }
 
@@ -1437,6 +1556,24 @@ impl BridgeConfiguration {
             .map_err(ChatRuntimeError::invalid)?;
         let request = request
             .with_relay_channels(relay_channels)
+            .map_err(|error| ChatRuntimeError::invalid(error.to_string()))?;
+        // System pairs travel on the subscription itself, unlike the
+        // relay peer list that backend configuration also repeats. One
+        // source means the provider can't drift from the bridge, and
+        // the core refuses the bot speaking outside its channel.
+        let system_senders = self
+            .system_senders
+            .iter()
+            .map(|entry| {
+                Ok(SystemSender::new(
+                    ChannelId::new(entry.channel.clone()).map_err(|error| error.to_string())?,
+                    SenderId::new(entry.sender.clone()).map_err(|error| error.to_string())?,
+                ))
+            })
+            .collect::<std::result::Result<Vec<_>, String>>()
+            .map_err(ChatRuntimeError::invalid)?;
+        let request = request
+            .with_system_senders(system_senders)
             .map_err(|error| ChatRuntimeError::invalid(error.to_string()))?;
         match self.backend_configuration.as_ref() {
             Some(document) => {
@@ -2342,7 +2479,9 @@ struct RetirementRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     evicted_request_key: Option<String>,
     /// The closed request's first line and thread, for the retired-request
-    /// refusal after its record is gone (#2455). Local state only.
+    /// refusal after its record is gone (#2455), from
+    /// [`reply_windows::request_first_line`], so a definition request
+    /// keeps a synthetic line rather than the bot's. Local state only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_line: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2418,7 +2557,9 @@ struct RetiredRouteIndex {
     retired_at_millis: u64,
     /// The retired request's first line and thread for the refusal that
     /// names it (#2455); absent in tombstones written before they were
-    /// recorded. Chat content: local state only, never a fixture.
+    /// recorded. Chat content for an ordinary request, and the bridge's
+    /// synthetic summary for a definition request (#3454): local state
+    /// only, never a fixture.
     #[serde(default)]
     first_line: String,
     #[serde(default)]
@@ -3228,6 +3369,13 @@ struct RequestRecord {
     /// (#658). Absent in records written before numbers were assigned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     message_number: Option<u64>,
+    /// The validated envelope a system sender earned this request with
+    /// (#3454). The prompt comes from these fields alone, so a later
+    /// pass never reparses chat text and the human line beside the
+    /// fence can't reach a pane. Present only for that class, and a
+    /// retained request can finish after the class leaves configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    definition_request: Option<definition_request::DefinitionRequest>,
     /// Keys a newer agentctl added, kept when this record is written back (#809
     /// chat-bridge-json-forward-compat).
     #[serde(flatten)]
@@ -3355,6 +3503,7 @@ impl RequestRecord {
             raw_text: None,
             raw_ignored: None,
             message_number: None,
+            definition_request: None,
             key,
             message: source,
         })
@@ -3387,6 +3536,29 @@ impl RequestRecord {
             {
                 return Err(ChatRuntimeError::invalid(
                     "saved request was not admitted within its sender grant",
+                ));
+            }
+        }
+        if let Some(envelope) = &self.definition_request {
+            // A saved system request revalidates in full and holds none
+            // of the ordinary class's standing. Configuration isn't
+            // consulted here, because a retained request should finish
+            // after an operator removes the class.
+            if envelope.validate().is_err()
+                || envelope.channel_id != self.message.channel_id
+                || envelope.thread_id != self.message.thread_id
+                || !self.message.thread_reply
+                || self.sender_grant.is_some()
+                || self.target_agent.is_some()
+                || self.target_token.is_some()
+                || self.raw_text.is_some()
+                || self.raw_ignored.is_some()
+                || self.message_number.is_some()
+                || self.ack_phase != AckPhase::Disabled
+                || self.receipt_saved_at_millis.is_some()
+            {
+                return Err(ChatRuntimeError::invalid(
+                    "saved definition request doesn't validate or holds ordinary standing",
                 ));
             }
         }
@@ -3735,26 +3907,24 @@ pub(crate) struct DeliveryEntry {
     /// composer draft removed as [`without_composer_preview`] removes it. `None` once the prompt
     /// is typed, and while no attempt has recorded a reason.
     pub(crate) reason: Option<String>,
-    /// The start of the owner's message, on one line, cut short, for a notice to the owner that
-    /// must say which message it means (#720 agentctl-muse-stale-draft).
+    /// The start of what a listing may quote for the request, on one line, cut short, for a
+    /// notice to the owner that must say which message it means (#720
+    /// agentctl-muse-stale-draft). A definition request quotes the bridge's synthetic summary
+    /// here rather than the unvalidated human line beside its fence (#3454).
     pub(crate) excerpt: String,
     /// Whether an operator settled the request (`chat settle`): one written off as abandoned
     /// keeps its `delivery_uncertain` phase, but is no longer waiting on anything.
     pub(crate) settled: bool,
 }
 
-/// Characters of an owner's message a [`DeliveryEntry`] keeps.
+/// Characters of a request's listing text a [`DeliveryEntry`] keeps.
 const ENTRY_EXCERPT_CHARS: usize = 80;
 
 impl DeliveryEntry {
     fn new(record: &RequestRecord) -> Self {
         let typed = record.phase == RequestPhase::Delivered;
-        let words = record
-            .message
-            .text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let text = reply_windows::listing_text(record);
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut excerpt: String = words.chars().take(ENTRY_EXCERPT_CHARS).collect();
         if words.chars().count() > ENTRY_EXCERPT_CHARS {
             excerpt.push('…');
@@ -7045,6 +7215,9 @@ pub struct BatchAdmission {
     pub new_request_keys: Vec<String>,
     /// Relay posts dispatched to their configured command (never requests).
     pub relay_dispatches: Vec<RelayDispatch>,
+    /// System posts that earned no request, with stable reasons and no
+    /// chat text (#3454). The chat itself stays silent about them.
+    pub system_refusals: Vec<definition_request::SystemRefusalRecord>,
     /// Deterministic `!` answers admitted in this batch, pending posting.
     pub bang_posts: Vec<BangPost>,
     /// Thread bindings opened in this batch (#917).
@@ -8034,6 +8207,10 @@ impl BridgeState {
             (
                 root.join(RECEIPT_REACTION_DIRECTORY),
                 "chat receipt reaction directory",
+            ),
+            (
+                root.join("definition-requests"),
+                "chat definition request ledger",
             ),
         ] {
             if fs::symlink_metadata(&directory).is_ok() {
@@ -9316,7 +9493,14 @@ impl BridgeState {
     fn senders_from_grants(&self, grants: &[SenderGrant], now: u64) -> Vec<String> {
         let mut senders = self.config.allowed_senders.clone();
         for grant in grants {
-            if grant.active_at(now) && !senders.contains(&grant.sender_id) {
+            // A grant written before its sender gained a narrow class
+            // doesn't put the bot back among the owners. The
+            // subscription would refuse the overlap anyway, and
+            // admission judges the narrow class first.
+            if grant.active_at(now)
+                && self.config.narrow_sender_class(&grant.sender_id).is_none()
+                && !senders.contains(&grant.sender_id)
+            {
                 senders.push(grant.sender_id.clone());
             }
         }
@@ -10701,6 +10885,8 @@ impl BridgeState {
         let mut candidate_messages = BTreeMap::new();
         let mut rejection_candidates = Vec::new();
         let mut relay_dispatches: Vec<RelayDispatch> = Vec::new();
+        let mut system_refusals = Vec::new();
+        let mut definition_ledger = None;
         let mut bang_candidates: Vec<BangPost> = Vec::new();
         let mut binding_candidates: Vec<bang::ThreadBinding> = Vec::new();
         let mut binding_endings: Vec<String> = Vec::new();
@@ -10866,6 +11052,54 @@ impl BridgeState {
                         return Err(ChatRuntimeError::invalid(
                             "message is outside configured channel authority",
                         ));
+                    }
+                    // The system class, before everything ordinary
+                    // (#3454). The sender check comes first and the
+                    // channel check lives inside, so the bot speaking
+                    // outside its entries can't fall through to an old
+                    // grant, a bound thread, a bang command, or a relay
+                    // quarantine. A refusal joins the replay boundary
+                    // like any ignored message and earns only a log
+                    // line: no reaction, post, binding, or request.
+                    if self.config.is_system_sender(&source.sender_id) {
+                        let refusal = definition_request::SystemRefusalRecord {
+                            channel_id: source.channel_id.clone(),
+                            sender_id: source.sender_id.clone(),
+                            reason: definition_request::SystemRefusal::NoEnvelope,
+                        };
+                        match self.admit_system_post(
+                            source,
+                            &key,
+                            &mut definition_ledger,
+                            host_batch_sequence,
+                            batch,
+                        )? {
+                            Ok(record) => {
+                                let encoded_bytes = encoded_document_bytes(&record)?;
+                                if encoded_bytes > MAX_REQUEST_RECORD_BYTES {
+                                    return Err(ChatRuntimeError::invalid(format!(
+                                        "request record exceeds {MAX_REQUEST_RECORD_BYTES} bytes"
+                                    )));
+                                }
+                                request_bytes = request_bytes.saturating_add(
+                                    u64::try_from(encoded_bytes).unwrap_or(u64::MAX),
+                                );
+                                candidate_records.push(record);
+                            }
+                            Err(reason) => {
+                                eprintln!(
+                                    "{} agentctl: definition request refused in {}: {}",
+                                    log_timestamp(),
+                                    refusal.channel_id,
+                                    reason.as_str()
+                                );
+                                system_refusals.push(definition_request::SystemRefusalRecord {
+                                    reason,
+                                    ..refusal
+                                });
+                            }
+                        }
+                        continue;
                     }
                     // `!nobots` anywhere in the message the provider
                     // offered (#3171 chat-nobots-token), judged on that
@@ -11601,6 +11835,11 @@ impl BridgeState {
                         continue;
                     }
                     let sender_id = message.sender_id().as_str();
+                    if self.config.is_system_sender(sender_id) {
+                        // Infrastructure earns no rejection reaction,
+                        // whatever an older provider made of its post.
+                        continue;
+                    }
                     let rejected_at_millis = unix_millis();
                     let allowed_now = self
                         .config
@@ -11887,6 +12126,7 @@ impl BridgeState {
         Ok(BatchAdmission {
             new_request_keys: new_records,
             relay_dispatches,
+            system_refusals,
             bang_posts,
             new_bindings: binding_candidates,
             rejection_saves,
@@ -12237,6 +12477,16 @@ impl BridgeState {
         // Beside `phases`, outside the literal above, which is at the macro's recursion limit.
         status["stages"] = Value::Object(stages);
         status["relay_alarms"] = relay_alarms;
+        status["system_senders"] = serde_json::json!(self
+            .config
+            .system_senders
+            .iter()
+            .map(|entry| serde_json::json!({
+                "channel": entry.channel,
+                "sender": entry.sender,
+                "daily_request_cap": entry.daily_request_cap,
+            }))
+            .collect::<Vec<_>>());
         // The provider gap the bridge kept running through, for a day (#2440 D5).
         status["gap_reconcile"] = self.gap_reconcile_status(now_millis);
         status["repoint"] = self.repoint_status_locked();
@@ -13509,10 +13759,13 @@ impl BridgeState {
     /// for any other message, and for a headless coordinator, which has no composer to take a
     /// harness command. The sender was authorized at admission like any other.
     fn goal_command(&self, record: &RequestRecord) -> Option<String> {
-        (!(self.command_only_replies || self.headless_target))
-            .then(|| crate::goal_command::argument(&record.message.text))
-            .flatten()
-            .map(|_| record.message.text.trim().to_owned())
+        // A definition request is never a harness command, whatever
+        // its envelope or excerpts hold.
+        (!(self.command_only_replies || self.headless_target)
+            && record.definition_request.is_none())
+        .then(|| crate::goal_command::argument(&record.message.text))
+        .flatten()
+        .map(|_| record.message.text.trim().to_owned())
     }
 
     /// [`Self::prompt`] as it is queued for the coordinator: its `sent:` field is left for the
@@ -13543,12 +13796,22 @@ impl BridgeState {
         if !sent.is_empty() {
             fields.push(sent);
         }
-        let body = self.prompt_body(message);
+        // The bridge writes a system prompt from the validated
+        // envelope alone. Reparsing the post here would put chat text
+        // back in charge of what reaches the pane.
+        let system = record.definition_request.is_some();
+        if system {
+            fields.push("system: glossary definition request, not the owner".to_owned());
+        }
+        let body = match &record.definition_request {
+            Some(envelope) => definition_request::render_prompt(envelope),
+            None => self.prompt_body(message),
+        };
         if !self.config.outbound_enabled {
             return Ok(format!(
                 "{}\n\n{body}\n\nOutbound chat is off for this bridge: nothing you write reaches \
 the chat, so write no reply markers.",
-                self.prompt_header(message, &fields),
+                self.prompt_header(message, &fields, system),
             ));
         }
         // A request first prompted by a release without reply aliases keeps its long ID. So does
@@ -13633,7 +13896,9 @@ adding one to the last number in both lines for each later reply.",
                 .and_then(|_| self.short_reply_command(executable(), &reply_id))
         };
         let mut footer = Vec::new();
-        if message.thread_reply {
+        // A definition request carries its bounded sources, so its
+        // prompt doesn't offer the whole thread beside them.
+        if message.thread_reply && !system {
             if let Some(thread) =
                 self.thread_history_command(executable(), key, &message.thread_id, &reply_id)
             {
@@ -13690,7 +13955,7 @@ and running this, once per reply: {command}{sent}"
         }
         Ok(format!(
             "{}\n\n{body}\n\n{}",
-            self.prompt_header(message, &fields),
+            self.prompt_header(message, &fields, system),
             footer.join("\n")
         ))
     }
@@ -13926,14 +14191,21 @@ and running this, once per reply: {command}{sent}"
     /// The prompt's header line: `[from SENDER via PROVIDER CHANNEL · FIELD ...]`, with the
     /// sender's and channel's labels from the configuration's `labels`, or their provider IDs.
     /// Fields that would break the header's grammar are left out.
-    fn prompt_header(&self, message: &SavedMessage, fields: &[String]) -> String {
+    fn prompt_header(&self, message: &SavedMessage, fields: &[String], system: bool) -> String {
         let labels = self.config.labels.as_ref();
-        let mut sender = labels
-            .and_then(|labels| labels.senders.get(&message.sender_id))
-            .map_or_else(
-                || header_words(&message.sender_id),
-                |label| header_words(label),
-            );
+        // Infrastructure keeps its own name whatever `labels` says. A
+        // label is operator display text, and one naming the owner
+        // for the bot would undo the class at the pane.
+        let mut sender = if system {
+            "vibe-talk infrastructure".to_owned()
+        } else {
+            labels
+                .and_then(|labels| labels.senders.get(&message.sender_id))
+                .map_or_else(
+                    || header_words(&message.sender_id),
+                    |label| header_words(label),
+                )
+        };
         // A provider ID holding ` via ` would end SENDER early; a label holding it is refused.
         if sender.contains(" via ") {
             sender = sender.replace(' ', "-");
@@ -13994,7 +14266,7 @@ and running this, once per reply: {command}{sent}"
     fn prompt_context(&self, message: &SavedMessage) -> String {
         format!(
             "{}\n{}",
-            self.prompt_header(message, &[]),
+            self.prompt_header(message, &[], false),
             quoted_parent(message).unwrap_or_default()
         )
     }
@@ -14382,7 +14654,15 @@ complete record.\n",
                         utc_timestamp(admitted),
                         format_age(now, admitted),
                         single_line(&request.message.sender_id),
-                        quote_lines(&terminal_safe_text(&request.message.text)),
+                        // History doesn't reprint an envelope as chat
+                        // text. The validated terms stand in the
+                        // request's own prompt, quoted as data.
+                        match &request.definition_request {
+                            Some(envelope) => {
+                                quote_lines(&definition_request::synthetic_summary(envelope))
+                            }
+                            None => quote_lines(&terminal_safe_text(&request.message.text)),
+                        },
                     ),
                 ));
                 for ordinal in 1..=request.reply_count {
@@ -17402,7 +17682,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 .as_ref()
                 .filter(|route| route.request_key != key)
                 .map(|route| route.request_key.clone()),
-            first_line: Some(reply_windows::first_line(&request.message.text)),
+            first_line: Some(reply_windows::request_first_line(&request)),
             channel_id: Some(request.message.channel_id.clone()),
             thread_id: Some(request.message.thread_id.clone()),
             prepared_at_millis,
@@ -18126,8 +18406,16 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             }
             // A reply over the part bound is stored as consecutive parts, never refused (#2439
             // chat-never-truncate, C5). A block captured again splits the same way, so its first
-            // part already stored means the whole block is.
-            let parts = split_reply_body(body);
+            // part already stored means the whole block is. An agent's answer to a definition
+            // request is the one case sized by more than its own text (#3455), because
+            // `publish_one` escapes its response fences and a full part could grow past the
+            // transport limit; the bridge's own notices and every ordinary request split as
+            // they always did.
+            let parts = if origin == ReplyOrigin::Agent && request.definition_request.is_some() {
+                split_definition_reply_body(body)
+            } else {
+                split_reply_body(body)
+            };
             if parts.len() > 1
                 && known
                     .find(self, key, &ReplyIdentity::of(&parts[0]))?
@@ -18498,9 +18786,11 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         None
     }
 
-    /// The wire bodies a build before the bridge tag could have sent for
-    /// `reply`, likeliest first (#2817): the agent-labelled body, that
-    /// body with the late line an attempt at the recorded failure time,
+    /// The wire bodies an earlier build could have sent for `reply`
+    /// from `linked_body`, likeliest first (#2817, and #3455 for a
+    /// definition answer's unescaped rendering): the agent-labelled
+    /// body, that body with the late line an attempt at the recorded
+    /// failure time,
     /// or now, would have carried, and then one body of every length
     /// the late line could have had between its first appearance and
     /// now. The attempt's own time is not always recorded (a crash
@@ -18569,7 +18859,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         key: &str,
         transport: &mut dyn ReplyTransport,
     ) -> Result<Option<String>> {
-        let (request_snapshot, mut reply, post_context) = {
+        let (request_snapshot, mut reply, post_context, was_sending) = {
             let state_lock = self.state_lock_for_mutation()?;
             state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
             let state_lock = agent_queue::fsio::HeldLock::new(state_lock);
@@ -18588,6 +18878,12 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             let original_send_ordinal = request.next_send_ordinal;
             let mut held = false;
             let mut post_context = None;
+            // Whether the reply already stood in `sending` when this
+            // pass found it. The write below puts every attempted
+            // reply there, so the phase read back afterwards can't
+            // tell an attempt a previous build may have made from
+            // this pass's own (#3455).
+            let mut was_sending = false;
             while request.next_send_ordinal < request.next_reply_ordinal {
                 let mut reply = self.read_reply(key, request.next_send_ordinal)?;
                 if reply.phase != ReplyPhase::Sent && reply.phase != ReplyPhase::Failed {
@@ -18619,6 +18915,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                     if reply.phase == ReplyPhase::Pending && reply.origin.is_none() {
                         reply.origin = self.reply_bridge_origin(&request, &reply);
                     }
+                    was_sending = reply.phase == ReplyPhase::Sending;
                     reply.phase = ReplyPhase::Sending;
                     write_document(&self.reply_path(key, reply.ordinal), &reply)?;
                     break;
@@ -18651,7 +18948,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             FileExt::unlock(&*state_lock).map_err(ChatRuntimeError::Io)?;
             let post_context =
                 post_context.unwrap_or_else(|| stored_reply_context(&reply, &request));
-            (request, reply, post_context)
+            (request, reply, post_context, was_sending)
         };
 
         // Send the reply in its thread, or, once that has failed permanently, at the top
@@ -18701,38 +18998,117 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         // so they take no late tag and no agent label below. The durable
         // origin tells them from an agent reply, whose warning line may
         // carry the same bridge tag; only a record without the field is
-        // recognised by its old text, and only it can meet a ledger
-        // entry an older wording bound.
+        // recognised by its old text.
         let bridge_origin = self.reply_bridge_origin(&request_snapshot, &reply);
-        let mut legacy_bodies = if bridge_origin.is_some() && reply.origin.is_none() {
+        // A definition answer's fences travel escaped, on the wire
+        // only (#3455). The link renderer above leaves code fences
+        // alone on purpose, which is right for ordinary code and
+        // exactly how Slack got to auto-link an href, a `moonbase.rs`
+        // label and a bare date inside one. This is the one path every
+        // agent reply takes, whether it came from `chat reply`, a
+        // capture or a bound agent, and the bridge's own notices
+        // aren't answers, so they don't pass through it. Neither does
+        // an ordinary request: only a definition request opens this
+        // gate, and inside it every parseable response fence goes,
+        // because extraction scans the whole thread and an agent may
+        // answer two envelopes in one reply. The stored reply keeps
+        // the agent's text, so retries render the same.
+        let escaped_body = (bridge_origin.is_none()
+            && request_snapshot.definition_request.is_some())
+        .then(|| definition_request::escape_response_fences(&linked_body));
+        // #2817's candidates, plus the same upgrade hazard for a
+        // definition answer (#3455). A reply already in `sending` may
+        // have been attempted by a build that didn't escape, and
+        // the Slack helper binds an operation ID to the body's
+        // byte length. Offering only
+        // the escaped body would earn a permanent
+        // `operation_conflict`, which reads as a threaded refusal and
+        // posts the answer at the top of the channel, where extraction
+        // never looks. The unescaped renderings therefore join the
+        // candidates under the same ID, late-line lengths included. A
+        // `pending` reply was never attempted, so it needs none, and
+        // neither does a body escaping didn't move.
+        // One rendering deliberately isn't a candidate, though:
+        // the escaper this stack carried before it learned to scan
+        // a token for linkable cores. That one stripped a named
+        // set of marks from a token's ends and left `2026-12-21:`
+        // bare, so its body can have a third length, and a reply
+        // it had left in `sending` could conflict on every body
+        // offered here and post at the top of the channel. No such
+        // reply can exist, because no trial bridge ever ran that
+        // escaper. The definition class wasn't on main while the
+        // stack carried it, so no deployed bridge admitted these
+        // requests, and live asking stayed off throughout. This
+        // is a waiver resting on deployment history rather than
+        // on anything the code can prove, so it doesn't carry
+        // forward: once a bridge has run an escaper, changing
+        // that escaper means offering its renderings here.
+        let mut legacy_bodies = if (bridge_origin.is_some() && reply.origin.is_none())
+            || (was_sending
+                && escaped_body
+                    .as_deref()
+                    .is_some_and(|escaped| escaped != linked_body))
+        {
             self.legacy_reply_wire_bodies(&reply, &linked_body, now)
         } else {
             Vec::new()
         };
-        let linked_body = if bridge_origin.is_some() {
-            linked_body
-        } else if let Some(prefix) =
-            late_reply_prefix(reply.late_block, reply.captured_at_millis, now)
-        {
-            format!("{prefix}\n\n{linked_body}")
-        } else {
-            match self.late_reply_after {
-                Some(after)
-                    if u128::from(now.saturating_sub(reply.captured_at_millis))
-                        >= after.as_millis() =>
-                {
-                    format!(
-                        "[late reply: written {}, sent only now]\n\n{linked_body}",
-                        format_age(now, reply.captured_at_millis)
-                    )
+        // The wire text of one rendering: the late line where an agent
+        // reply earns one, then the bridge tag or the agent label.
+        let wire_text = |body: String| {
+            let body = if bridge_origin.is_some() {
+                body
+            } else if let Some(prefix) =
+                late_reply_prefix(reply.late_block, reply.captured_at_millis, now)
+            {
+                format!("{prefix}\n\n{body}")
+            } else {
+                match self.late_reply_after {
+                    Some(after)
+                        if u128::from(now.saturating_sub(reply.captured_at_millis))
+                            >= after.as_millis() =>
+                    {
+                        format!(
+                            "[late reply: written {}, sent only now]\n\n{body}",
+                            format_age(now, reply.captured_at_millis)
+                        )
+                    }
+                    _ => body,
                 }
-                _ => linked_body,
+            };
+            match bridge_origin.and_then(ReplyOrigin::bridge_level) {
+                // Idempotent on a current notice; renames a pre-#2817 one.
+                Some(level) => bridge_post_text(level, &body),
+                None => outbound_text(&self.config.agent_label, &body),
             }
         };
-        let mut body_text = match bridge_origin.and_then(ReplyOrigin::bridge_level) {
-            // Idempotent on a current notice; renames a pre-#2817 one.
-            Some(level) => bridge_post_text(level, &linked_body),
-            None => outbound_text(&self.config.agent_label, &linked_body),
+        let mut body_text = match escaped_body {
+            Some(escaped) => {
+                let escaped = wire_text(escaped);
+                if escaped.len() > MAX_REPLY_BYTES {
+                    // Storage sizes a definition part by its escaped
+                    // length now, so a part only arrives here from an
+                    // older build, or after link rendering grew the
+                    // prose. Sending it anyway earns a permanent
+                    // refusal at both levels and loses the answer,
+                    // while the plain rendering at least lands in the
+                    // thread for the prose fallback.
+                    let plain = wire_text(linked_body);
+                    if plain.len() <= MAX_REPLY_BYTES {
+                        eprintln!(
+                            "agentctl: chat reply definition fence left unescaped: \
+                             {} escaped bytes pass the {MAX_REPLY_BYTES}-byte transport limit",
+                            escaped.len()
+                        );
+                        plain
+                    } else {
+                        escaped
+                    }
+                } else {
+                    escaped
+                }
+            }
+            None => wire_text(linked_body),
         };
         // #2629: every reply post names the message it answers, where that
         // message's stored id gives a Slack `ts`; never a reason to fail.
@@ -18769,11 +19145,11 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 context: post_context.clone(),
             };
             let had_metadata = submission.metadata.is_some();
-            // A conflict on a legacy bridge reply is the helper ledger
-            // naming the old body's length, so an old wording of that
-            // length reconciles the same ID here, before any
-            // permanent-refusal fallback can post under a fresh one
-            // (#2817).
+            // A conflict on a reply with legacy candidates is the
+            // helper ledger naming the old body's length, so an old
+            // rendering of that length reconciles the same ID here,
+            // before any permanent-refusal fallback can post under a
+            // fresh one (#2817, #3455).
             let sent =
                 send_with_legacy_reconciliation(transport, submission, &legacy_bodies, fallback);
             if let Err(failure) = &sent {
@@ -19071,7 +19447,11 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 .config
                 .allowed_senders
                 .contains(&record.message.sender_id)
-                && record.sender_grant.is_none())
+                && record.sender_grant.is_none()
+                // A retained definition request finishes after the
+                // class leaves configuration, as a granted request
+                // finishes after its grant.
+                && record.definition_request.is_none())
         {
             return Err(ChatRuntimeError::invalid(
                 "saved request is outside configured channel or sender authority",
@@ -22355,7 +22735,12 @@ pub(crate) fn deliver_request_with(
             }
         }
         None => {
-            offer_approval_answer(delivery, agent_name, &record);
+            // Infrastructure answers no approval. The envelope text
+            // wouldn't parse as one anyway, but the class shouldn't
+            // depend on a parser staying strict.
+            if record.definition_request.is_none() {
+                offer_approval_answer(delivery, agent_name, &record);
+            }
             match prompt_screen(state, delivery, agent_name) {
                 Ok(screen) => match guard_typing(state, delivery, agent_name, Some(&screen)) {
                     Ok(()) => delivery
@@ -22363,9 +22748,15 @@ pub(crate) fn deliver_request_with(
                             agent_name,
                             &state.queued_prompt(key, &screen)?,
                             message_id,
-                            // A bridge request is the owner's prompt, as
-                            // the queue's own owner test reads its ID.
-                            options.with_send_kind(SendKind::OwnerPrompt),
+                            // A bridge request is the owner's prompt,
+                            // unless infrastructure asked. A definition
+                            // request is real work that waits its turn
+                            // behind the owner (#3454).
+                            options.with_send_kind(if record.definition_request.is_some() {
+                                SendKind::SystemRequest
+                            } else {
+                                SendKind::OwnerPrompt
+                            }),
                         )
                         .err(),
                     Err(error) => Some(error),
@@ -23246,11 +23637,17 @@ pub(crate) fn valid_key(value: &str) -> bool {
 /// same opening line, at the start of the next, so every part renders on its own. The same text
 /// always splits the same way, so a block captured again matches the parts already stored.
 fn split_reply_body(body: &str) -> Vec<String> {
-    if body.len() <= MAX_REPLY_PART_BYTES {
+    split_reply_body_within(body, MAX_REPLY_PART_BYTES)
+}
+
+/// [`split_reply_body`] against a smaller stored-part budget, which
+/// is how a definition reply leaves room for its escaping.
+fn split_reply_body_within(body: &str, max_part_bytes: usize) -> Vec<String> {
+    if body.len() <= max_part_bytes {
         return vec![body.to_owned()];
     }
     // Room for the part line and a closing fence.
-    let limit = MAX_REPLY_PART_BYTES - 200;
+    let limit = max_part_bytes.saturating_sub(200).max(1);
     let mut pieces: Vec<(&str, bool)> = Vec::new();
     for line in body.split_inclusive('\n') {
         let mut rest = line;
@@ -23304,6 +23701,55 @@ fn split_reply_body(body: &str) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// `body` as a definition reply is stored (#3455): the ordinary split,
+/// shrunk until every part still fits [`MAX_REPLY_PART_BYTES`] once
+/// its response fences are escaped.
+///
+/// Escaping happens at send time, so sizing a part by the agent's own
+/// text alone let a full part grow past the transport's permanent
+/// [`MAX_REPLY_BYTES`] refusal. Measuring the escaped parts here keeps
+/// the same headroom an ordinary part has for the label and a late tag,
+/// while the stored text stays exactly what the agent wrote. The split
+/// is deterministic, which a recaptured block's dedupe depends on. A
+/// reply whose fences already fit splits exactly as an ordinary one
+/// does, and a fence too large to travel escaped in any part is cut by
+/// the ordinary line rules rather than refused whole: extraction can't
+/// read it either way, but the prose around it still lands.
+fn split_definition_reply_body(body: &str) -> Vec<String> {
+    let mut max_part_bytes = MAX_REPLY_PART_BYTES;
+    loop {
+        let parts = split_reply_body_within(body, max_part_bytes);
+        // The part that grew furthest past the budget, with its stored
+        // length: shrinking by the overflow alone can pack the same
+        // lines into the same part again, so the next budget also has
+        // to come in under that part.
+        let worst = parts
+            .iter()
+            .map(|part| {
+                (
+                    definition_request::escape_response_fences(part).len(),
+                    part.len(),
+                )
+            })
+            .max()
+            .unwrap_or((0, 0));
+        if worst.0 <= MAX_REPLY_PART_BYTES {
+            return parts;
+        }
+        let next = max_part_bytes
+            .saturating_sub(worst.0 - MAX_REPLY_PART_BYTES)
+            .min(worst.1.saturating_sub(1))
+            .max(1_000);
+        if next >= max_part_bytes {
+            // Nothing smaller to try. `publish_one` sends such a part
+            // plain where that fits, so this only means the fence
+            // travels unescaped.
+            return parts;
+        }
+        max_part_bytes = next;
+    }
 }
 
 /// The checks [`BridgeState::submit_reply_authored`] makes of a reply's text before it takes any lock: the
@@ -27756,6 +28202,8 @@ pub(crate) mod tests {
         queue_state: Mutex<Option<QueueMessageState>>,
         submitted_prompts: Mutex<Vec<String>>,
         submitted_agents: Mutex<Vec<String>>,
+        submitted_kinds: Mutex<Vec<SendKind>>,
+        approval_offers: Mutex<Vec<String>>,
         drains: Mutex<u64>,
         submit_error: Mutex<Option<String>>,
         /// What a read of the pane returns before a prompt is written.
@@ -27858,8 +28306,12 @@ pub(crate) mod tests {
             agent_name: &str,
             prompt: &str,
             _message_id: &str,
-            _options: DrainOptions,
+            options: DrainOptions,
         ) -> std::result::Result<(), String> {
+            self.submitted_kinds
+                .lock()
+                .expect("kind lock")
+                .push(options.send_kind);
             self.submitted_agents
                 .lock()
                 .expect("agent lock")
@@ -27908,6 +28360,20 @@ pub(crate) mod tests {
             *self.queue_state.lock().expect("queue state lock") =
                 Some(QueueMessageState::Processed);
             Ok(())
+        }
+
+        fn approval_reply(
+            &self,
+            _agent_name: &str,
+            text: &str,
+            sender: &str,
+            _message_id: &str,
+        ) -> std::result::Result<Option<Value>, String> {
+            self.approval_offers
+                .lock()
+                .expect("approval lock")
+                .push(format!("{sender}: {text}"));
+            Ok(None)
         }
 
         fn screen(&self, _agent_name: &str) -> std::result::Result<String, String> {
@@ -30508,6 +30974,7 @@ pub(crate) mod tests {
             slack_format_by_channel: std::collections::BTreeMap::new(),
             long_markdown_route: false,
             relay_channels: Vec::new(),
+            system_senders: Vec::new(),
             labels: None,
             reply_windows: None,
             command_only_replies: false,
@@ -61239,6 +61706,7 @@ them.\n❯\u{a0}\n"
 
     mod authorship_tests;
     mod bridge_tag_replay_tests;
+    pub(crate) mod definition_request_tests;
     mod deregister_matrix_tests;
     mod deregister_tests;
     mod gap_reconcile_tests;

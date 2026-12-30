@@ -606,6 +606,16 @@ impl ChatSubscriptionBackend for DiscordBackend {
             allowed: strings(request.allowed_senders()),
             relay_senders: strings(request.relay_senders()),
             relay_channels,
+            system_senders: request
+                .system_senders()
+                .iter()
+                .map(|system| {
+                    (
+                        system.channel_id().as_str().to_owned(),
+                        system.sender_id().as_str().to_owned(),
+                    )
+                })
+                .collect(),
             needs_boundary: request.resume_from().is_none(),
             cursor,
             pending: VecDeque::new(),
@@ -730,6 +740,9 @@ struct DiscordDriver {
     allowed: HashSet<String>,
     relay_senders: HashSet<String>,
     relay_channels: HashSet<String>,
+    // One infrastructure sender per channel, from the subscription
+    // itself (#3454).
+    system_senders: std::collections::BTreeMap<String, String>,
     needs_boundary: bool,
     /// The held position per physical channel: each configured channel, and each native
     /// thread read so far. Thread entries leave with their thread when it archives, so
@@ -1103,6 +1116,44 @@ impl DiscordDriver {
             // never requests.
             return Classified::checkpoint();
         }
+        let author = message.author_id.to_string();
+        let channel = queued.channel.to_string();
+        // The system class comes before addressing (#3454), because
+        // the bot may be this bridge's own and its envelope addresses
+        // nobody in prose. Only a thread post carrying the schema is
+        // delivered, verbatim; roots, summaries and replies become
+        // checkpoints, and the bridge validates the whole envelope.
+        if self
+            .system_senders
+            .get(&channel)
+            .is_some_and(|sender| sender == &author)
+        {
+            let in_thread = queued.thread.is_some_and(|thread| thread != message.id)
+                || message.reply_to.is_some();
+            if message.webhook
+                || message.author_is_system
+                || !in_thread
+                || !message
+                    .content
+                    .contains(chat_subscription::DEFINITION_REQUEST_SCHEMA)
+            {
+                return Classified::checkpoint();
+            }
+            let admission = Admission {
+                origin: Origin::System {
+                    bot: message.author_id,
+                },
+                host: self.policy.host.clone(),
+                target: None,
+                channel: queued.channel,
+                message: message.id,
+            };
+            return self.inbound(queued, admission, message.content.clone());
+        }
+        // The same bot outside its channel gains nothing from addressing.
+        if self.system_senders.values().any(|sender| sender == &author) {
+            return Classified::checkpoint();
+        }
         let post = Post {
             author: message.author_id,
             // A webhook or system post is never a person, whatever its author fields say. A bot
@@ -1133,8 +1184,6 @@ impl DiscordDriver {
         {
             return Classified::checkpoint();
         }
-        let author = message.author_id.to_string();
-        let channel = queued.channel.to_string();
         let (origin, target, text) = match verdict {
             Verdict::Ignore(_) => return Classified::checkpoint(),
             Verdict::Reject(reason) => {
@@ -1201,6 +1250,13 @@ impl DiscordDriver {
             channel: queued.channel,
             message: message.id,
         };
+        self.inbound(queued, admission, text)
+    }
+
+    fn inbound(&mut self, queued: &Queued, admission: Admission, text: String) -> Classified {
+        let message = &queued.message;
+        let author = message.author_id.to_string();
+        let channel = queued.channel.to_string();
         let key = admission.dedupe_key();
         let root = match queued.thread {
             Some(thread) => thread,

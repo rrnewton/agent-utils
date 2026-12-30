@@ -6,11 +6,11 @@
 // unanswered-thread group stays with the page until the reply-counts move.
 
 import type { Message } from "../../contract/index.ts";
-import { namedRecord, threadOf } from "../../core/channels/index.ts";
+import { namedRecord, systemKind, threadOf } from "../../core/channels/index.ts";
 import { bindingKey, filedThreadSlug, firstLineOf, snippetLineOf, threadChoice, threadFacts, withoutSpeakerTag } from "../../present/rows/index.ts";
 import type { ThreadChoice } from "../../present/rows/index.ts";
 import { nodeWithin, replyRowOf } from "../../view/dom/index.ts";
-import { noteRowBuilt } from "./rows.ts";
+import { dressSystemMark, noteRowBuilt, systemChip } from "./rows.ts";
 import { OLDER_EMPTY_RECHECK_MS, OLDER_RECHECK_ATTACHED_MS, OLDER_RECHECK_UNATTACHED_MS, emptyOlderRetry } from "./readcore.ts";
 import type { ClockPort } from "../../ports/index.ts";
 
@@ -132,6 +132,8 @@ export interface ThreadListDependencies {
   /** `#3207`: the pending step's recheck timers, and whether the stream can hear its event. */
   clock: ClockPort;
   streamAttached(): boolean;
+  /** `#3469`: the credential one act belongs to. Optional for doubles. */
+  captureCredential?(): () => boolean;
 }
 
 /** The thread list's commands and questions. */
@@ -149,7 +151,7 @@ export interface ThreadList {
   refreshOpenPicker(): void;
   renderThreadHeading(): unknown;
   onThreadSelect(): unknown;
-  refreshThreadDirectory(): Promise<void>;
+  refreshThreadDirectory(): Promise<boolean>;
   openThread(id: unknown, summary?: unknown, drill?: { id: string; top: number } | null): unknown;
   closeThread(): unknown;
   olderThreadsToRead(): boolean;
@@ -170,6 +172,17 @@ export interface ThreadList {
   readonly directoryReadAt: Map<string, number>;
   threadListLandedAt(channel: string): number | undefined;
   forgetDirectoryRead(channel: string): void;
+  /**
+   * Forget everything the list was read into (`#3469`): each channel's throttle, the walk's
+   * cursor and every channel's picker pages. Only the reader's Pinned choice survives, since
+   * that's theirs and not the server's answer, and a Pinned filter standing open is read
+   * again from its first page rather than left saying there are none. The thread-pin records
+   * stay too — that route excludes system traffic always, so they didn't change. A
+   * `credential` forget is the same owner without those two mercies (`#3469` review):
+   * the records were read with that token, the picker states name its channels, and
+   * nothing is read again until a credential has been proved.
+   */
+  forgetReadState(how?: "toggle" | "credential"): void;
 }
 
 /** No thread list read, no walk back under way. */
@@ -187,6 +200,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
       isFor: (channel: string): boolean => current === channel,
       begin: (channel: string): void => { current = channel; },
       end: (channel: string): void => { if (current === channel) current = ""; },
+      clear: (): void => { current = ""; },
     };
   })();
   const threadListFailures = new Map<string, string>();
@@ -203,6 +217,19 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
    * answers them all; it is forgotten as the turn ends, never across one.
    */
   let indexThisTurn: { canon: unknown; byId: Map<string, ThreadChoice> } | null = null;
+  /** Moved by `forgetReadState`, so a directory read asked before it neither lands nor blocks
+   * the read that replaces it (`#3469`). */
+  let directoryGeneration = 0;
+  // `#3469`: a generation (or a picker state's identity) only moves once
+  // a forget runs, so neither can see another tab's swap that nothing
+  // has captured yet, and neither is asked again by itself after a
+  // call that doesn't look like a request -- ensuring pins, invalidating
+  // pinned pages, saving the scope -- takes a capture and runs the
+  // whole forget nested inside a landing. Every act here therefore
+  // captures the credential where it starts and re-asks that capture
+  // after each such call, before it folds, saves, arms or draws.
+  // Asking is itself what notices an unnoticed swap.
+  const capture = (): (() => boolean) => deps.captureCredential?.() ?? (() => true);
 
   function noteThreadListLanded(channel: string): void {
     threadListFailures.delete(channel);
@@ -276,7 +303,10 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     // `#2812`: at most the agent's name joins the visible label — the state sentence is
     // for title/aria only, never the select's or picker's text.
     const bound = choice.binding ? `@${choice.binding.agent}` : "";
-    return [threadFacts(choice as never) as string, bound, name].filter((part) => part !== "").join(" · ");
+    // `#3469`: the native select can't hold a chip, so the word itself joins
+    // the label — which is also what the pop-up row's aria says, beside its chip.
+    const system = systemKind(choice) === null ? "" : "System";
+    return [threadFacts(choice as never) as string, system, bound, name].filter((part) => part !== "").join(" · ");
   }
 
   // Thread pins (`#1550 thread-list-pins`). The server's store is the truth:
@@ -329,33 +359,51 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
   function ensureThreadPins(): void {
     const channel = String(deps.selectedChannelId());
     if (!channel || pinChannel === channel || pinLoadInFlight === channel) return;
+    const stands = capture();
+    if (!stands()) return;
     pinLoadInFlight = channel;
+    // The directory generation covers the records too (`#3469` review): a load a
+    // forget overtook neither lands its records nor clears its replacement's mark.
+    const generation = directoryGeneration;
     void readThreadPins(channel).then((payload) => {
+      if (generation !== directoryGeneration || !stands()) return;
       pinRecords = new Map((payload.records || []).map((r) => [String(r.thread_id), Boolean(r.pinned)]));
       pinChannel = channel;
       // `#2919`: the records moved (or first landed): fetched pinned pages are stale.
+      // Invalidating can start the open filter's refetch, whose capture
+      // can forget nested here (`#3469`), so the draw asks again.
       invalidatePinnedPages();
-      renderThreadSelect();
+      if (generation === directoryGeneration && stands()) renderThreadSelect();
     }).catch(() => {
       // No list: defaults alone (bang-bound pinned) still order the picker.
     }).finally(() => {
-      if (pinLoadInFlight === channel) pinLoadInFlight = "";
+      if (generation === directoryGeneration && pinLoadInFlight === channel) pinLoadInFlight = "";
     });
   }
 
   /** Pin or unpin `choice` on the server, then re-draw. */
   function toggleThreadPin(choice: ThreadChoice): void {
+    const stands = capture();
+    if (!stands()) return;
     const channel = String(deps.selectedChannelId());
     const next = !threadIsPinned(choice);
     pinRecords.set(choice.id, next);
     renderThreadSelect();
+    // The directory generation covers the write as it covers the load
+    // above (`#3469`): a write a forget overtook mustn't invalidate the
+    // standing picker, and its catch mustn't delete a record from
+    // whichever map stands by then — over a recovery, that record is
+    // the replacement's own.
+    const generation = directoryGeneration;
     void writeThreadPin(channel, choice.id, next).then(() => {
+      if (generation !== directoryGeneration || !stands()) return;
       // `#2919`: the server's pinned set moved; the filtered pages refetch.
       invalidatePinnedPages();
     }).catch(() => {
+      if (generation !== directoryGeneration || !stands()) return;
       pinRecords.delete(choice.id);
       invalidatePinnedPages();
-      renderThreadSelect();
+      if (generation === directoryGeneration && stands()) renderThreadSelect();
     });
   }
 
@@ -401,6 +449,19 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
       pickerStates.set(channel, state);
     }
     return state;
+  }
+
+  /**
+   * Whether `state` is still the picker the reader stands in (`#3469`).
+   * The channel can't say: both forgets can leave the reader on the
+   * same channel, the credential's by clearing the map and the toggle's by
+   * putting a fresh object in the old one's place, so identity is the
+   * whole of the question and no generation is needed beside it.
+   * Looked up rather than asked of `pickerState`, which would make a
+   * state for a channel a forget had just emptied — or for `""`.
+   */
+  function pickerStands(state: PickerState): boolean {
+    return pickerStates.get(String(deps.selectedChannelId())) === state;
   }
 
   function pickerFiltered(state: PickerState): boolean {
@@ -469,7 +530,9 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
 
   /** Fetch pinned pages up to `target`, walking the route's keyset cursors. */
   async function loadPinnedPage(state: PickerState, target: number, refresh = false): Promise<void> {
-    if (!deps.readPinnedThreads) return;
+    if (!deps.readPinnedThreads || !pickerStands(state)) return;
+    const stands = capture();
+    if (!stands()) return;
     const channel = String(deps.selectedChannelId());
     state.loading = "pinned";
     state.failure = "";
@@ -480,7 +543,12 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
         const before = page === 1 ? null : state.pinnedPages.get(page - 1)?.nextBefore ?? null;
         if (page > 1 && !before) break;
         const payload = await deps.readPinnedThreads(channel, before, THREAD_SELECT_LIMIT);
-        if (String(deps.selectedChannelId()) !== channel) return;
+        // `#3469`: a forget inside the wait leaves the channel standing
+        // and this state held by nobody, so the channel test that stood
+        // here let the loop walk its remaining pages under the
+        // replacement. Identity covers the channel too — this state is
+        // filed under it alone.
+        if (!pickerStands(state) || !stands()) return;
         if (refresh) {
           for (const held of [...state.pinnedPages.keys()]) {
             if (held > page) state.pinnedPages.delete(held);
@@ -504,14 +572,32 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
         state.pagePinned -= 1;
       }
     } catch (error) {
-      const detail = ((error as { detail?: string; message?: string })?.detail
-        || (error as { message?: string })?.message) || "the server did not answer";
-      state.failure = `Could not load pinned threads: ${detail.replace(/[.\s]+$/, "")}.`;
-    } finally {
-      if (String(deps.selectedChannelId()) === channel) {
-        state.loading = "";
-        renderThreadSelect();
+      // A failure for a picker a forget replaced isn't the standing
+      // picker's to wear (`#3469`), and neither is its redraw below.
+      if (pickerStands(state) && stands()) {
+        const detail = ((error as { detail?: string; message?: string })?.detail
+          || (error as { message?: string })?.message) || "the server did not answer";
+        state.failure = `Could not load pinned threads: ${detail.replace(/[.\s]+$/, "")}.`;
       }
+    } finally {
+      // The loading mark goes either way, since it's this state's alone
+      // and clearing it can't unlock a replacement. Leaving it standing
+      // would strand a channel the reader merely left mid-load, whose
+      // state the map still holds, saying it loads for good.
+      state.loading = "";
+      if (pickerStands(state) && stands()) renderThreadSelect();
+    }
+  }
+
+  /**
+   * Read `state`'s pinned page again while the filter stands open, which is the one
+   * surface a forgotten page strands: a closed filter refetches when it reopens, and
+   * the unfiltered choices come from the store. `loadPinnedPage` marks the loading
+   * before its first wait, so the pane never flashes "No pinned threads" on the way.
+   */
+  function refetchOpenPinnedFilter(state: PickerState): void {
+    if (pickerFiltered(state) && pickerPopup && !pickerPopup.hidden) {
+      void loadPinnedPage(state, state.pagePinned);
     }
   }
 
@@ -519,19 +605,24 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
   function invalidatePinnedPages(): void {
     const state = pickerState();
     state.pinnedPages.clear();
-    if (pickerFiltered(state) && pickerPopup && !pickerPopup.hidden) {
-      void loadPinnedPage(state, state.pagePinned);
-    }
+    refetchOpenPinnedFilter(state);
   }
 
   /** Back: further back in the history — fill a short page first, then turn. */
   async function pickerBack(): Promise<void> {
+    const stands = capture();
+    if (!stands()) return;
     const state = pickerState();
     if (state.loading) return;
     state.failure = "";
     if (pickerFiltered(state)) {
       const next = state.pagePinned + 1;
       if (!state.pinnedPages.has(next)) await loadPinnedPage(state, next);
+      // `#3469`: the load standing down isn't the act standing down. A
+      // page another load of this state held before the forget would
+      // still turn a picker nobody holds, and leave its scroll intent
+      // standing for the replacement's next draw.
+      if (!pickerStands(state) || !stands()) return;
       if (state.pinnedPages.get(next)?.choices.length) {
         state.pagePinned = next;
         pickerScrollIntent = "bottom";
@@ -556,6 +647,18 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     for (;;) {
       const heldBefore = threadChoices().length;
       await loadOlderThreads();
+      // `#3469`: the walk a forget overtook lands nothing of its own, so
+      // this loop then read the replacement's store as though the walk
+      // had filled it — went on reading older pages for the old page
+      // where the recovery left it short, or turned it and left the
+      // scroll intent behind where the recovery filled it. The pending
+      // and failure tests below are the standing walk's, not this one's.
+      // The mark goes as `loadPinnedPage`'s does, for a channel left
+      // mid-load rather than forgotten.
+      if (!pickerStands(state) || !stands()) {
+        state.loading = "";
+        return;
+      }
       // `#3207`: pending stops without turning or claiming failure; the retake's
       // render fills a short page in place (a full page will not auto-turn).
       if (olderThreadsPending()) {
@@ -843,7 +946,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     pickerFixedBar.style.setProperty("--fixed-count", String(fixed.length));
     // Derive the thread rows once: the signature below and the build under
     // it read the same values, so a pin or an unread change still redraws.
-    interface DrawnChoice { choice: ThreadChoice; pinned: boolean; unread: string; read: boolean; facts: string; slug: string; title: string; hue: string; label: string }
+    interface DrawnChoice { choice: ThreadChoice; pinned: boolean; unread: string; read: boolean; system: string | null; facts: string; slug: string; title: string; hue: string; label: string }
     const drawn: DrawnChoice[] = [];
     const state = pickerState();
     const view = pickerPageView(state);
@@ -865,7 +968,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
         const unread = deps.sideCardUnread(choice, tally);
         const serverHue = (choice.summary as { hue?: unknown } | null)?.hue;
         drawn.push({ choice, pinned: threadIsPinned(choice), unread,
-          read: deps.threadIsRead(choice, unread), facts: threadFacts(choice as never) as string,
+          read: deps.threadIsRead(choice, unread), system: systemKind(choice), facts: threadFacts(choice as never) as string,
           slug: threadSlug(choice), title: threadTitle(choice),
           hue: typeof serverHue === "number" ? String(serverHue) : deps.threadHue(choice.id),
           label: threadLabel(choice, Infinity) });
@@ -874,7 +977,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     const signature = JSON.stringify([current, fixed, state.pinnedOnly, view.label, view.canBack,
       view.canForward, view.showPager, view.loading, view.failure, view.emptyText,
       typeof deps.readPinnedThreads === "function", drawn.map((d) =>
-      [d.choice.id, d.pinned, d.unread, d.read, d.facts, d.slug, d.title, d.hue, d.label])]);
+      [d.choice.id, d.pinned, d.unread, d.read, d.system, d.facts, d.slug, d.title, d.hue, d.label])]);
     if (signature === pickerDrawnSignature && pickerThreadsPane.childElementCount > 0) return;
     pickerDrawnSignature = signature;
     pickerFixedBar.replaceChildren(...fixed.map(([value, label]) => {
@@ -945,7 +1048,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
         heading.append(pager);
       }
       rows.push(heading);
-      for (const { choice, pinned, unread, read, facts, slug, title, hue, label } of drawn) {
+      for (const { choice, pinned, unread, read, system, facts, slug, title, hue, label } of drawn) {
         const row = document.createElement("div");
         row.className = "thread-picker-row thread-picker-thread";
         row.setAttribute("role", "option");
@@ -982,9 +1085,14 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
         titleEl.className = "thread-picker-title";
         titleEl.textContent = title || (slug ? "" : "Thread");
         openButton.append(titleEl);
+        // `#3469`: marked in the picker too, and `data-read` above is what
+        // dims a row to 0.6 — `threadIsRead` never sets it for infrastructure.
+        openButton.append(document.createTextNode(" "), systemChip());
         openButton.setAttribute("aria-label", unread ? `${label}, ${unread}` : label);
         openButton.addEventListener("click", () => choosePickerValue(select, `thread:${choice.id}`));
         row.append(pinButton(choice, unread), openButton);
+        // After the append, where the dress can find the chip in the row.
+        dressSystemMark(row, system);
         if (unread) {
           const badge = document.createElement("span");
           badge.className = "thread-picker-unread";
@@ -1104,13 +1212,22 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
         closeThreadPickerPopup();
         return;
       }
+      // Ensuring the pins can notice a swap and forget nested here
+      // (`#3469`); a picker the forget just put away isn't reopened
+      // over the cleared page, and its filter isn't refetched.
+      const stands = capture();
+      const stood = stands();
       ensureThreadPins();
+      // A picker already refused still opens empty; only a forget
+      // this press ran nested in itself stops the draw.
+      if (stood && !stands()) return;
       drawThreadPickerPopup(select);
       // `#2919`: reopening with the filter kept on draws the kept page at once
       // and refetches it behind the draw, so pins changed on another device
       // show without a blank pane.
       const state = pickerState();
       if (pickerFiltered(state)) void loadPinnedPage(state, state.pagePinned, true);
+      if (stood && !stands()) return;
       const rect = select.getBoundingClientRect();
       popup.hidden = false;
       popup.style.width = "min(560px, calc(100vw - 16px))";
@@ -1209,12 +1326,29 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     return value === "columns" || value.startsWith("thread:") ? holdingPendingReply(choose) : choose();
   }
 
-  async function refreshThreadDirectory(): Promise<void> {
+  /**
+   * Read the thread list behind its cards, at most once a minute.
+   * Answers whether the credential it captured still stands, so a
+   * caller arming a timer behind it can tell a read that lost its
+   * token from one that merely had nothing to do (`#3469`).
+   */
+  async function refreshThreadDirectory(): Promise<boolean> {
     const channel = String(deps.selectedChannelId());
-    if (!deps.threading() || !channel || deps.currentCanon().scope) return;
-    if (threadDirectoryInFlight.isFor(channel)) return;
-    if (Date.now() - (threadDirectoryReadAt.get(channel) || 0) < THREAD_DIRECTORY_REFRESH_MS) return;
+    if (!deps.threading() || !channel || deps.currentCanon().scope) return true;
+    if (threadDirectoryInFlight.isFor(channel)) return true;
+    if (Date.now() - (threadDirectoryReadAt.get(channel) || 0) < THREAD_DIRECTORY_REFRESH_MS) return true;
+    // The capture first (`#3469`): taking it is what can notice
+    // another tab's swap and run the forget, generation included, and
+    // asking it at the landing is what notices a swap nothing captured
+    // during the read. The generation alone couldn't, since an
+    // unnoticed swap never moved it -- the client's last stands check
+    // and this landing aren't one step, so the old list folded and
+    // saved scoped to the replacement.
+    const stands = capture();
+    if (!stands()) return false;
     threadDirectoryInFlight.begin(channel);
+    const generation = directoryGeneration;
+    const standing = (): boolean => generation === directoryGeneration && stands();
     threadDirectoryReadAt.set(channel, Date.now());
     const base = `/api/v1/channels/${encodeURIComponent(channel)}/timeline?view=threads&limit=${deps.pageLimit}` +
       "&reason=side";
@@ -1243,10 +1377,13 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
           break;
         } catch (error) {
           // `#3207`: the retry is for blips; a timeout re-asked at once is 2x the bound.
-          if (attempt >= 1 || (error as { timedOut?: boolean }).timedOut) throw error;
+          // A generation the toggle ended gets no retry either (`#3469` review):
+          // its answer would land nothing, so the second read is spent for nobody.
+          if (attempt >= 1 || !standing() ||
+              (error as { timedOut?: boolean }).timedOut) throw error;
         }
       }
-      if (String(deps.selectedChannelId()) !== channel) return;
+      if (!standing() || String(deps.selectedChannelId()) !== channel) return stands();
       // `#1986`: envelope facts on the same answer: a moved thread-pin revision re-reads the
       // pin records; the channel summary feeds the picker's Thread list label below.
       const revision = (payload as { thread_pins_revision?: unknown }).thread_pins_revision;
@@ -1258,10 +1395,19 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
           ensureThreadPins();
         }
       }
+      // Ensuring the pins doesn't look like a request, but its read
+      // goes through the central client, so its capture runs
+      // synchronously and can run the whole forget nested inside this
+      // landing (`#3469`). Nothing below may then take the summary,
+      // fold the old threads into the store the clear just opened,
+      // stamp the list landed, or save it into the replacement's
+      // cache envelope. Asked whatever the revision did, since a swap
+      // in the same stretch needs no pin read to be real.
+      if (!standing()) return stands();
       const said = (payload as { channel_summary?: unknown }).channel_summary;
       channelSummarySeen = said && typeof said === "object" ? said as { unread_reply_count?: unknown } : channelSummarySeen;
       if (sent && (payload as { delta?: boolean }).delta) {
-        if (!deps.foldTimelineDelta(payload, sent as string, "threads", null)) return;
+        if (!deps.foldTimelineDelta(payload, sent as string, "threads", null)) return stands();
       } else {
         const notice = (payload as { notice?: unknown }).notice;
         if (typeof notice === "string" && notice) listNotices.set(channel, notice);
@@ -1275,6 +1421,8 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
       if (deps.refreshFailed(payload)) threadDirectoryReadAt.delete(channel);
       else noteThreadListLanded(channel);
       deps.saveChannelScope();
+      // The save asks whose screen it is, so it too can run the forget.
+      if (!standing()) return stands();
       renderThreadSelect();
       renderThreadHeading();
       // `#1985`: the summaries this read brought are what the mounted rows'
@@ -1283,14 +1431,18 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
       if (deps.renderChannelRows) deps.renderChannelRows();
       deps.syncUnreadReplies();
     } catch (_error) {
+      if (!standing()) return stands();
       threadDirectoryReadAt.delete(channel);
       if (String(deps.selectedChannelId()) === channel) {
         threadListFailures.set(channel, (_error as { network?: boolean })?.network ? "offline" : "failed");
         deps.renderSideFreshness();
       }
     } finally {
-      threadDirectoryInFlight.end(channel);
+      // Only this generation's read may clear the mark: a forgotten one would otherwise let
+      // a second read of the same channel start beside the read that replaced it.
+      if (generation === directoryGeneration) threadDirectoryInFlight.end(channel);
     }
+    return stands();
   }
 
   /**
@@ -1365,13 +1517,18 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
   async function loadOlderThreads(): Promise<void> {
     const channel = String(deps.selectedChannelId());
     if (!deps.threading() || !channel || deps.currentCanon().scope) return;
+    const stands = capture();
+    if (!stands()) return;
     const pages = threadPagesFor(channel);
     if (pages.loading || (pages.cursor !== null && pages.pendingAt === pages.cursor)) return;
     const generation = ++pages.generation;
     Object.assign(pages, { loading: true, failed: false, error: "", walkEndedAt: null, walkEndedOk: false });
     deps.renderSideColumn();
     const base = `/api/v1/channels/${encodeURIComponent(channel)}/timeline?view=threads&limit=${deps.pageLimit}`;
-    const stale = (): boolean => generation !== pages.generation || String(deps.selectedChannelId()) !== channel;
+    // The capture beside the generation (`#3469`): an unnoticed swap
+    // moved neither, and the retake timer asks this too, so a walk
+    // the swap overtook arms nothing and retakes nothing.
+    const stale = (): boolean => generation !== pages.generation || String(deps.selectedChannelId()) !== channel || !stands();
     try {
       if (!pages.cursor) {
         const newest = await deps.fetchTimeline(`${base}&reason=threads`) as { has_more?: boolean; next_before?: string };
@@ -1438,6 +1595,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
   /** `#3207`: the `older` event for this list's step, as the column takes its own. */
   function takeOlderEvent(event: { channel_id?: unknown; view?: unknown; thread_id?: unknown; before?: unknown; ok?: unknown }): void {
     if (event.view !== "threads" || typeof event.before !== "string") return;
+    if (!capture()()) return;
     const pages = threadPages;
     if (pages.channel !== String(event.channel_id) || pages.channel !== String(deps.selectedChannelId())) return;
     if (pages.cursor !== event.before) return;
@@ -1469,6 +1627,10 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     } | null;
     if (!landed || String(landed.channel_id) !== String(deps.selectedChannelId())) return;
     if (!Array.isArray(landed.threads)) return;
+    const stands = capture();
+    if (!stands()) return;
+    const generation = directoryGeneration;
+    const standing = (): boolean => generation === directoryGeneration && stands();
     const payload = {
       messages: [],
       threads: landed.threads,
@@ -1488,14 +1650,68 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     listNotices.delete(String(landed.channel_id));
     // `#2919`: the copy now holds this list, so fetched pinned pages may miss a
     // pinned thread it brought; refetch them while the filter stands open.
+    // Invalidating can refetch the open filter, and that capture can
+    // forget nested here (`#3469`): the fold above went with the
+    // clear, and the save and the draw of this payload must not put
+    // it back under the replacement. The save can forget the same way.
     invalidatePinnedPages();
+    if (!standing()) return;
     deps.saveChannelScope();
+    if (!standing()) return;
     renderThreadSelect();
     renderThreadHeading();
     deps.renderSideColumn();
     if (deps.renderChannelRows) deps.renderChannelRows();
     deps.syncUnreadReplies();
     deps.drawThreadsPage?.(payload);
+  }
+
+  function forgetReadState(how: "toggle" | "credential" = "toggle"): void {
+    // The generation first, whichever forget this is: a directory read, a walk and
+    // a pin load already on the wire all belong to what is about to go.
+    directoryGeneration += 1;
+    pinLoadInFlight = "";
+    threadDirectoryInFlight.clear();
+    threadDirectoryReadAt.clear();
+    threadListFailures.clear();
+    listNotices.clear();
+    threadListLandedAt.clear();
+    channelSummarySeen = null;
+    // This turn's index was built from a store the toggle has just purged or is about to refill.
+    indexThisTurn = null;
+    Object.assign(threadPages, { channel: "", cursor: null, loading: false, failed: false, error: "",
+      pendingAt: null, walkEndedAt: null, walkEndedOk: false, emptyAt: null, emptySteps: 0 });
+    threadPages.generation += 1;
+    pickerScrollIntent = null;
+    pickerDrawnSignature = "";
+    // Every channel, not only the open one: a pinned page fetched under the old flag would
+    // otherwise stand for a channel the reader comes back to. Fresh state objects, so a page
+    // still on the wire fills the one nobody holds any more.
+    if (how === "credential") {
+      // Records, revision and picker places whole, and the popup put away with its
+      // rows: reopening Pinned used to draw the kept page first, beside a failure
+      // note about the very token that had just been refused.
+      pinRecords = new Map();
+      pinChannel = "";
+      threadPinsRevisionSeen = null;
+      pickerStates.clear();
+      closeThreadPickerPopup();
+      pickerThreadsPane?.replaceChildren();
+      pickerFixedBar?.replaceChildren();
+      return;
+    }
+    for (const [channel, state] of pickerStates) {
+      pickerStates.set(channel, { pinnedOnly: state.pinnedOnly, pageAll: 1, pagePinned: 1,
+        pinnedPages: new Map(), pinnedById: new Map(), pinnedTotal: null, loading: "", failure: "" });
+    }
+    // `#3469` review: a synced toggle can move while the Pinned popup stands open —
+    // the reader's own can't, since reaching Settings closes it — and nothing else
+    // would read this channel's filter again until they reopened it. Page 1, not the
+    // kept page, because the loop just reset it: a toggle asks a new question, where
+    // a pin changing doesn't. Looked up rather than made, so a toggle with no channel
+    // selected invents no state for "".
+    const open = pickerStates.get(String(deps.selectedChannelId()));
+    if (open) refetchOpenPinnedFilter(open);
   }
 
   function olderThreadsFailure(): string {
@@ -1590,8 +1806,12 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
         deps.toggleLitCard(id, row);
       });
     }
-    foot.append(open);
+    // `#3469`: in the foot beside the replies chip, where this card's facts
+    // stand. The card's stamp stringifies the whole summary, so a
+    // classification change already builds it again.
+    foot.append(systemChip(), open);
     row.append(button, foot);
+    dressSystemMark(row, systemKind(choice));
     const size = deps.cardMessageCount(choice, tally);
     (row as { cardMessages?: number }).cardMessages = size.messages;
     (row as { cardMessagesExact?: boolean }).cardMessagesExact = size.exact;
@@ -1678,5 +1898,6 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     threadListFailure: (channel: string) => threadListFailures.get(channel) || "",
     threadListNotice: () => listNotices.get(String(deps.selectedChannelId())) || "",
     threadListLandedAt: (channel: string) => threadListLandedAt.get(channel),
+    forgetReadState,
   };
 }

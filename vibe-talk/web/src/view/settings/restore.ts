@@ -21,6 +21,8 @@ export interface StoredSettingsDependencies {
   ownRead(): unknown;
   combine(): unknown;
   hideEmpty(): unknown;
+  /** `#3469`. Drawn as it stands before the server has said anything: disabled, unticked. */
+  showSystem(): unknown;
   richHeaders(): unknown;
   inAppLinks(): unknown;
   openInView(): unknown;
@@ -42,6 +44,7 @@ export function restoreStoredSettings(deps: StoredSettingsDependencies): void {
   deps.ownRead();
   deps.combine();
   deps.hideEmpty();
+  deps.showSystem();
   deps.richHeaders();
   deps.inAppLinks();
   deps.openInView();

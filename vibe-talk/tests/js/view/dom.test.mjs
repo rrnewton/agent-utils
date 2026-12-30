@@ -1772,7 +1772,7 @@ test("`#624 voice-page-modularity`: n goes to the next unread row below the sele
     rowForAct: (_target, runLine, stay) => { log.push(`rowForAct ${runLine} ${stay}`); return { pane: state.row ? "pane" : null, row: state.row, took: state.took }; },
     paneRows: () => rows,
     rowInView: (_pane, row) => state.inView.has(row.id),
-    rowIsRead: (row) => state.read.has(row.id),
+    rowIsUnread: (row) => !state.read.has(row.id),
     selectRow: (...args) => log.push(`select ${args.slice(1).map((one) => one.id).join(" ")}`),
     setStatus: (text) => log.push(`say ${text}`),
     paneRowFor: (_pane, id, card) => (state.again ? rows.find((row) => row.id === id && row.hasAttribute("data-card") === card) || null : null),
@@ -1835,7 +1835,7 @@ test("`#1314 unread-step-keys`: Shift+arrows step the selection through unread r
     rowForAct: () => ({ pane: null, row: null, took: false }),
     paneRows: () => rows,
     rowInView: () => true,
-    rowIsRead: (row) => state.read.has(row.id),
+    rowIsUnread: (row) => !state.read.has(row.id),
     selectRow: (_pane, row) => { state.row = row; log.push(`select ${row.id}`); },
     setStatus: (text) => log.push(`say ${text}`),
     paneRowFor: () => null,
@@ -1874,7 +1874,7 @@ test("`#1321 after-done-setting`: e stays, goes to the next message, or goes to 
     rowForAct: () => ({ pane: "pane", row: state.row, took: true }),
     paneRows: () => rows,
     rowInView: () => true,
-    rowIsRead: (row) => state.read.has(row.id),
+    rowIsUnread: (row) => !state.read.has(row.id),
     selectRow: () => {},
     setStatus: (text) => log.push(`say ${text}`),
     paneRowFor: (_pane, id, card) => rows.find((row) => row.id === id && row.hasAttribute("data-card") === card) || null,
@@ -2783,10 +2783,11 @@ test("`#624 voice-page-modularity`, `#892 voice-page-optimistic-done`: Shift+E f
   const { createReadCollapse } = VIEW_SHELL;
   const log = [];
   const pane = { name: "channel" };
-  const row = { id: "row" };
+  const row = { id: "row", getAttribute: () => null };
   const state = { act: { pane, row, took: false }, ids: ["3", "4"], channel: "c1", thread: "t1", doneMoves: false, done: new Set(), saved: true, folded: true, moveTo: null, fail: null, line: { text: "", up: false }, sayOver: null };
   const quiet = [];
   const shiftE = createReadCollapse({
+    captureCredential: () => () => true,
     rowForAct: (target) => { log.push(`row for ${target.id}`); return state.act; },
     idsOf: (of) => {
       if (of === null) log.push("ids of nothing");
@@ -3224,7 +3225,7 @@ test("`#624 voice-page-modularity`: the page hidden pauses and notes a call; bac
     refreshQuietly: (run) => () => { log.push("quiet"); void run(); },
     refreshAfterLiveMutation: () => log.push("mutation"),
     replayStarted: () => "since",
-    loadDiscordVisible: async () => { log.push("loadDiscord"); },
+    loadDiscordVisible: async () => { log.push("loadDiscord"); return true; },
     readSideColumn: async (reason, since) => { log.push(`side ${reason} ${since}`); },
     resumeLiveStream: () => log.push("resumeStream"),
     resumePolling: (mode) => log.push(`poll ${mode}`),

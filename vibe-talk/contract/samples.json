@@ -175,7 +175,7 @@
   "CatchupRecordResponse": [
     {
       "current_summary": {
-        "backend": "meta-gateway",
+        "backend": "messages_api",
         "cited_addresses": [
           "?c=chan&v=all&m=discord:chan:1010"
         ],
@@ -186,6 +186,7 @@
           "1010"
         ],
         "created_ms": 1700000000000,
+        "dialect": "vertex",
         "footer_links": [
           {
             "id": "1010",
@@ -309,7 +310,7 @@
   ],
   "CatchupResponse": [
     {
-      "backend": "meta-gateway",
+      "backend": "messages_api",
       "channel": {
         "added": false,
         "alias": null,
@@ -321,6 +322,7 @@
       "cited_ids": [
         "1010"
       ],
+      "dialect": "vertex",
       "footer_links": [
         {
           "id": "1010",
@@ -369,7 +371,7 @@
       }
     },
     {
-      "backend": "messages-api",
+      "backend": "",
       "channel": {
         "added": false,
         "alias": null,
@@ -380,7 +382,7 @@
       },
       "footer_links": [],
       "markable_ids": [],
-      "model": "some-model",
+      "model": "",
       "stamp": {
         "context_ms": 3,
         "first_token_ms": null,
@@ -1031,6 +1033,302 @@
     {
       "at_ms": 1790000000000,
       "detail": "fetch failed: not found"
+    }
+  ],
+  "GlossaryGroundingResponse": [
+    {
+      "grounding": {
+        "at_ms": 1770000000000,
+        "dependencies": [
+          {
+            "definition": "the nightly cleanup of old files",
+            "depth": 1,
+            "origin": "dynamic",
+            "reason": null,
+            "source": {
+              "href": "?c=100&v=main&m=discord:100:300",
+              "kind": "message",
+              "label": "message, Tue 09:51"
+            },
+            "status": "grounded",
+            "term": "beta sweep"
+          },
+          {
+            "definition": null,
+            "depth": 1,
+            "origin": null,
+            "reason": "no_definition",
+            "source": null,
+            "status": "dangling",
+            "term": "wave three"
+          },
+          {
+            "definition": "the validation gate a change passes",
+            "depth": 2,
+            "origin": "reviewed",
+            "reason": "closure_bound",
+            "source": null,
+            "status": "unattempted",
+            "term": "gate"
+          }
+        ],
+        "reason": "missing_dependency",
+        "status": "dangling",
+        "unattempted": 2
+      },
+      "term": "alpha lane"
+    },
+    {
+      "grounding": {
+        "at_ms": null,
+        "dependencies": [],
+        "reason": null,
+        "status": "grounded",
+        "unattempted": 0
+      },
+      "term": "gate"
+    }
+  ],
+  "GlossaryLookupRequest": [
+    {
+      "context": "the alpha lane ran cleanly",
+      "message_id": "300",
+      "selected": "alpha lane"
+    },
+    {
+      "context": null,
+      "message_id": null,
+      "selected": "alpha lane"
+    }
+  ],
+  "GlossaryLookupResponse": [
+    {
+      "cached": false,
+      "definition": "the crew that runs the beta sweep",
+      "grounding": {
+        "at_ms": null,
+        "dependencies": [
+          {
+            "definition": "the nightly cleanup of old files",
+            "depth": 1,
+            "origin": "dynamic",
+            "reason": null,
+            "source": {
+              "href": "?c=100&v=main&m=discord:100:300",
+              "kind": "message",
+              "label": "message, Tue 09:51"
+            },
+            "status": "grounded",
+            "term": "beta sweep"
+          },
+          {
+            "definition": null,
+            "depth": 1,
+            "origin": null,
+            "reason": "no_definition",
+            "source": null,
+            "status": "dangling",
+            "term": "wave three"
+          },
+          {
+            "definition": "the validation gate a change passes",
+            "depth": 2,
+            "origin": "reviewed",
+            "reason": "closure_bound",
+            "source": null,
+            "status": "unattempted",
+            "term": "gate"
+          }
+        ],
+        "reason": "missing_dependency",
+        "status": "dangling",
+        "unattempted": 2
+      },
+      "reason": null,
+      "saved": true,
+      "source": {
+        "href": "paste:synthetic-runbook",
+        "kind": "document",
+        "label": "document: Synthetic runbook"
+      },
+      "state": "found",
+      "term": "alpha lane"
+    },
+    {
+      "cached": false,
+      "definition": null,
+      "grounding": null,
+      "reason": "Searched recent messages.",
+      "saved": false,
+      "source": null,
+      "state": "not_found",
+      "term": "wave three"
+    },
+    {
+      "cached": false,
+      "definition": null,
+      "grounding": null,
+      "reason": "the resolution's model budget ran out before this term",
+      "saved": false,
+      "source": null,
+      "state": "unattempted",
+      "term": "wave three"
+    }
+  ],
+  "GlossaryTermsResponse": [
+    {
+      "terms": [
+        {
+          "case_sensitive": false,
+          "definition": "the crew that runs the beta sweep",
+          "first_seen": {
+            "at_ms": 1767312000000,
+            "source": {
+              "href": "?c=100&v=main&m=discord:100:300",
+              "kind": "message",
+              "label": "message 300"
+            }
+          },
+          "grounding": {
+            "at_ms": null,
+            "dependencies": [
+              {
+                "definition": "the nightly cleanup of old files",
+                "depth": 1,
+                "origin": "dynamic",
+                "reason": null,
+                "source": {
+                  "href": "?c=100&v=main&m=discord:100:300",
+                  "kind": "message",
+                  "label": "message, Tue 09:51"
+                },
+                "status": "grounded",
+                "term": "beta sweep"
+              },
+              {
+                "definition": null,
+                "depth": 1,
+                "origin": null,
+                "reason": "no_definition",
+                "source": null,
+                "status": "dangling",
+                "term": "wave three"
+              },
+              {
+                "definition": "the validation gate a change passes",
+                "depth": 2,
+                "origin": "reviewed",
+                "reason": "closure_bound",
+                "source": null,
+                "status": "unattempted",
+                "term": "gate"
+              }
+            ],
+            "reason": "missing_dependency",
+            "status": "dangling",
+            "unattempted": 2
+          },
+          "latest_seen": null,
+          "meanings": [
+            {
+              "definition": "the nightly crew",
+              "dependencies": [],
+              "from_date": null,
+              "from_ms": 1767744000000,
+              "origin": "dynamic",
+              "source": null,
+              "start_known": false,
+              "until_date": "2026-03-15",
+              "until_known": true,
+              "until_ms": 1773532800000,
+              "uses": 2
+            },
+            {
+              "definition": "the crew that runs the beta sweep",
+              "dependencies": [
+                "wave three"
+              ],
+              "from_date": "2026-03-15",
+              "from_ms": 1773532800000,
+              "origin": "dynamic",
+              "source": null,
+              "start_known": true,
+              "until_date": null,
+              "until_known": false,
+              "until_ms": null,
+              "uses": 1
+            }
+          ],
+          "origin": "dynamic",
+          "proposals": [
+            {
+              "definition": null,
+              "requires_person": false,
+              "signals": [
+                "stale_press"
+              ],
+              "source": null
+            }
+          ],
+          "source": {
+            "href": "https://example.test/alpha#L12",
+            "kind": "link",
+            "label": "alpha.rs"
+          },
+          "term": "alpha lane"
+        }
+      ]
+    },
+    {
+      "terms": []
+    }
+  ],
+  "GlossaryUnderstandingResponse": [
+    {
+      "days": 7,
+      "runs": [
+        {
+          "attribution": "summary gemini_api/model-b · chunks messages_api (vertex)/model-a",
+          "candidates": 9,
+          "day": "2026-12-29",
+          "extractor": "shown-glossary-terms-plus-reported-unknowns/v20",
+          "measurement": "reported",
+          "outcome": "summarised",
+          "period_end_ms": 1798563600000,
+          "period_start_ms": 1798477200000,
+          "shown_messages": 400,
+          "terms": [
+            {
+              "in_warmup": false,
+              "occurrences": 4,
+              "origin": null,
+              "reason": "no_definition",
+              "status": "dangling",
+              "term": "wave three",
+              "unknown": true
+            },
+            {
+              "in_warmup": null,
+              "occurrences": 1,
+              "origin": "reviewed",
+              "reason": null,
+              "status": "reported_unknown_defined",
+              "term": "quiesce",
+              "unknown": true
+            }
+          ],
+          "terms_omitted": 3,
+          "truncated": true,
+          "unknown_terms": 2,
+          "unknowns_source": "merge"
+        }
+      ],
+      "torn_lines": 1
+    },
+    {
+      "days": 7,
+      "runs": [],
+      "torn_lines": 0
     }
   ],
   "HistoryModeRequest": [

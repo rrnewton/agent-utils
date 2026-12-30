@@ -48,12 +48,13 @@ dependencies = [
 
 [[package]]
 name = "agentctl"
-version = "0.59.3"
+version = "0.61.4"
 dependencies = [
  "agent-harness",
  "agent-queue",
  "base64",
  "chat-subscription",
+ "chat-subscription-fake",
  "chat-subscription-plugin",
  "chrono",
  "chrono-tz",
@@ -252,6 +253,7 @@ dependencies = [
 name = "chat-subscription-discord"
 version = "0.1.1"
 dependencies = [
+ "agentctl",
  "chat-subscription",
  "chat-subscription-plugin",
  "libc",

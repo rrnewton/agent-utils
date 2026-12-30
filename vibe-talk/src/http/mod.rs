@@ -397,6 +397,19 @@ fn routes(state: AppState) -> Router {
             post(api::glossary_delete),
         )
         .route("/api/v1/glossary/terms", get(api::glossary_terms))
+        // `#3462 wtf-grounding-page`. READ scope: a dated closure over
+        // the glossary this server holds, with no retrieval or model call.
+        .route(
+            "/api/v1/channels/{channel_id}/glossary/grounding",
+            get(api::glossary_grounding),
+        )
+        // `#3457 understanding-metric-report`. WRITE scope: this
+        // channel's own unknown words, behind the daily page's
+        // aggregate rather than in it.
+        .route(
+            "/api/v1/channels/{channel_id}/glossary/understanding",
+            get(api::glossary_understanding),
+        )
         // `discuss-summarize-button`. WRITE scope, as the read's: its unread preview.
         .route(
             "/api/v1/channels/{channel_id}/catchup/preview",

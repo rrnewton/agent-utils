@@ -307,7 +307,7 @@ function apiOnPorts(answers = []) {
   };
   const server = SERVER_API.createApi(ports, {
     token: () => "tok",
-    readRefused: () => { record.refused += 1; },
+    credentialInvalid: () => { record.refused += 1; },
     asking: (type) => { record.asked.push({ type, sentBefore: record.sent.length }); },
   });
   return { server, record };
@@ -324,16 +324,22 @@ test("`#624 voice-page-modularity`: the requests module sends through its transp
     { method: "POST", headers: { Authorization: "Bearer tok", "Content-Type": "application/json" }, body: '{"b":2}' });
 });
 
-test("`#624 voice-page-modularity`: the requests module keeps the error taxonomy, and ends the device's copy only on a refused token or read", async () => {
-  const refusal = (status) => ({ status, text: JSON.stringify({ error: "nope", detail: "Not yours." }) });
-  for (const [status, method, refused] of [[401, "POST", 1], [403, "GET", 1], [403, "POST", 0], [500, "GET", 0]]) {
-    const { server, record } = apiOnPorts([refusal(status)]);
+test("`#624 voice-page-modularity`: the requests module keeps the error taxonomy, and ends the device's copy only on a gone token", async () => {
+  // `#3469` review: the code decides, whatever the method. A scoped 403 keeps
+  // what the token may read, and a code this server never sends names nothing.
+  const refusal = (status, code = "nope") => ({ status, text: JSON.stringify({ error: code, detail: "Not yours." }) });
+  // `refused` is the same judgement since the fold: a 401 carrying a code this
+  // server never sends isn't one, so sign-in won't blame the token for a proxy.
+  for (const [status, method, code, refused, named] of [[401, "POST", "unauthenticated", 1, true],
+      [401, "GET", "nope", 0, false], [403, "GET", "forbidden", 0, true],
+      [403, "POST", "channel_not_writable", 0, true], [500, "GET", "nope", 0, false]]) {
+    const { server, record } = apiOnPorts([refusal(status, code)]);
     const error = await server.request("/api/v1/x", { method }).then(() => null, (e) => e);
     assert.ok(error, `HTTP ${status} to a ${method} succeeded`);
-    assert.equal(error.message, `HTTP ${status} nope: Not yours.`);
+    assert.equal(error.message, `HTTP ${status} ${code}: Not yours.`);
     assert.deepStrictEqual([error.status, error.code, error.detail, error.refused],
-      [status, "nope", "Not yours.", status === 401 || status === 403]);
-    assert.deepStrictEqual(error.body, { error: "nope", detail: "Not yours." });
+      [status, code, "Not yours.", named]);
+    assert.deepStrictEqual(error.body, { error: code, detail: "Not yours." });
     assert.equal(record.refused, refused, `HTTP ${status} to a ${method}: the page's copy was dropped ${record.refused} times`);
   }
   // Not this server speaking: a proxy's page, a gateway's JSON, the network.
@@ -378,16 +384,22 @@ test("`#624 voice-page-modularity`: a request given up on by `within` times out 
     "a channel read's own actor wasn't the one named");
   assert.equal(signal.aborted, true, "the request given up on was not aborted");
   assert.deepStrictEqual(record.cleared, [1], "the timer was not cleared");
-  // Kept: no cancellation at all, and the request still on the wire handed back.
+  // Kept: the request still on the wire handed back, and the attempt given up on not
+  // aborted. It does carry a signal since `#3469`, because the signal is how a request
+  // the toggle re-issues finds the bound it was given, and a replacement sent after the
+  // page gave up has to be abortable at its own.
   const kept = apiOnPorts();
   const still = new Promise(() => {});
   let handed = null;
-  const keptWait = kept.server.within(1_500, (s) => { assert.equal(s, undefined); return still; }, (answer) => { handed = answer; })
+  let keptSignal = null;
+  const keptWait = kept.server.within(1_500, (s) => { keptSignal = s; return still; }, (answer) => { handed = answer; })
     .catch((e) => e);
   kept.record.timers[0].run();
   assert.match((await keptWait).message, /within 2 seconds/);
   assert.equal(handed, still, "the request still on the wire was not handed to the caller");
-  assert.equal(kept.record.cancellations.length, 0, "a request the caller keeps was given a cancellation");
+  assert.equal(keptSignal, kept.record.cancellations[0].signal,
+    "a kept request wasn't handed the signal its bound is keyed by");
+  assert.equal(keptSignal.aborted, false, "the attempt the caller keeps was aborted at the limit");
   // Answered in time: the answer, and the timer cleared.
   const quick = apiOnPorts();
   assert.equal(await quick.server.within(5_000, async () => "ok"), "ok");

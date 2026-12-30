@@ -18558,6 +18558,7 @@ mod tests {
                 slack_format_by_channel: std::collections::BTreeMap::new(),
                 long_markdown_route: false,
                 relay_channels: Vec::new(),
+                system_senders: Vec::new(),
                 labels: None,
                 reply_windows: None,
                 command_only_replies: false,

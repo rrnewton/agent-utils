@@ -4,6 +4,27 @@
 // Shared by the reader and the list, so a failed card and a failed reader say the
 // same thing. Pure: the wording is testable without a page.
 
+/**
+ * Whether one failure is the credential session saying the answer
+ * belongs to a credential that no longer stands (`#3469` review). The
+ * view may not import `core/api`, so it reads the mark the session left
+ * on the error, as the channel scope and the sign-in panel already do.
+ * A stale answer isn't a failure to draw or say: the forget that
+ * followed the invalidation already cleared what it would have named.
+ */
+export function credentialStale(error: unknown): boolean {
+  return typeof error === "object" && error !== null
+    && (error as { credentialStale?: unknown }).credentialStale === true;
+}
+
+/** The same mark, for a run this package stops itself where no answer carried one. */
+export function credentialStaleError(): Error & { credentialStale: true } {
+  const error = new Error("The credential these documents were read with is gone.") as
+    Error & { credentialStale: true };
+  error.credentialStale = true;
+  return error;
+}
+
 /** Who answered the failed load: what the reader's sentence has to tell apart (`#2241`). */
 export type DocumentFailureSource =
   /** vibe-talk itself answered, with its own error and cause. */

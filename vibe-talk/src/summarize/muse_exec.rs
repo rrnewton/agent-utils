@@ -538,6 +538,7 @@ impl Summarizer for MuseExecSummarizer {
         Ok(super::PromptCompletion {
             text,
             backend: self.backend().to_owned(),
+            dialect: None,
             model: Some(model),
         })
     }

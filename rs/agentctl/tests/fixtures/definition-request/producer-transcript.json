@@ -1,0 +1,138 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "slack-default",
+      "provider": "slack",
+      "channel_id": "C0000MAIN1",
+      "sender_id": "UBOTSELF1",
+      "envelope_budget": 16,
+      "runs": [
+        {
+          "day": "2026-09-21",
+          "posts": [
+            {
+              "kind": "root",
+              "message_id": "C0000MAIN1/messages/1789992420.000000",
+              "thread_id": null,
+              "provider_message_id": "1789992420.000000",
+              "provider_thread_id": null,
+              "timestamp": "2026-09-21T12:07:00Z",
+              "is_thread_reply": false,
+              "text": "vibe-talk glossary definitions, week of 2026-09-21"
+            },
+            {
+              "kind": "envelope",
+              "message_id": "C0000MAIN1/messages/1789992421.000000",
+              "thread_id": "C0000MAIN1/threads/1789992420.000000",
+              "provider_message_id": "1789992421.000000",
+              "provider_thread_id": "1789992420.000000",
+              "timestamp": "2026-09-21T12:07:01Z",
+              "is_thread_reply": true,
+              "text": "vibe-talk couldn't ground 1 term from cheap evidence; it's asking the coding agent for sourced definitions.\n```vibe-talk-definition-request\n{\"channel_id\":\"C0000MAIN1\",\"extractor_version\":\"shown-glossary-terms-plus-reported-unknowns/v20\",\"id\":\"daily-glossary-a968054747f2c79e-1789992000000-1\",\"idempotency_key\":\"daily-glossary-a968054747f2c79e-1789992000000-1\",\"resolver_version\":\"wtf-engine-7\",\"schema\":\"vibe-talk-definition-request/v1\",\"sha256\":\"e57f155ef1972823edcc2bc81cf0479aac3dd9ceac176cc19497ad7f9cebe2cd\",\"terms\":[{\"attempt\":1,\"correlation_id\":\"daily-glossary-a968054747f2c79e-1789992000000-t1\",\"dangling_reason\":\"no_definition\",\"met_on\":\"\\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0032\\u0031\",\"normalized\":\"gate lease\",\"period\":{\"from\":\"2026-09-20T12\\u003a00\\u003a00Z\",\"until\":\"2026-09-21T12\\u003a00\\u003a00Z\"},\"scope\":{\"channel_id\":\"C0000MAIN1\"},\"sources\":[{\"at\":\"2026-09-21T08\\u003a05\\u003a00Z\",\"channel_id\":\"C0000MAIN1\",\"excerpt\":\"The gate lease expired before validation finished, so the lane went back behind three others and the afternoon's landing slipped\\u002e The status line it pasted read queued\\tgate lease\\texpired, which tells us the order and nothing about the rule\\u002e On \\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0031\\u0038 the same lane waited twice for a gate lease it had already held once, and nobody in the thread said what ends one\\u002e\",\"message_id\":\"C0000MAIN1/messages/1789977900\\u002e000000\",\"permalink\":\"https\\u003a//acme\\u002eslack\\u002ecom/archives/C0000MAIN1/p1789977900000000\",\"thread_id\":\"C0000MAIN1/threads/1789977900\\u002e000000\"},{\"at\":\"2026-09-21T09\\u003a10\\u003a00Z\",\"channel_id\":\"C0000MAIN1\",\"excerpt\":\"\\u003c\\u0040UADA00001\\u003e asked whether a gate lease survives a restart of the machine that granted it\\u002e The run under discussion kept its place, but the log only shows the gate lease being read back, never granted\\u002e Until somebody says which process owns a gate lease, every restart is a guess about which lanes are still allowed to validate at once\\u002e\",\"message_id\":\"C0000MAIN1/messages/1789981800\\u002e000000\",\"permalink\":\"https\\u003a//acme\\u002eslack\\u002ecom/archives/C0000MAIN1/p1789981800000000\",\"thread_id\":\"C0000MAIN1/threads/1789981800\\u002e000000\"}],\"term\":\"gate lease\"}],\"thread_id\":\"C0000MAIN1/threads/1789992420\\u002e000000\",\"week\":\"\\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0032\\u0031\"}\n```"
+            },
+            {
+              "kind": "envelope",
+              "message_id": "C0000MAIN1/messages/1789992422.000000",
+              "thread_id": "C0000MAIN1/threads/1789992420.000000",
+              "provider_message_id": "1789992422.000000",
+              "provider_thread_id": "1789992420.000000",
+              "timestamp": "2026-09-21T12:07:02Z",
+              "is_thread_reply": true,
+              "text": "vibe-talk couldn't ground 2 terms from cheap evidence; it's asking the coding agent for sourced definitions.\n```vibe-talk-definition-request\n{\"channel_id\":\"C0000MAIN1\",\"extractor_version\":\"shown-glossary-terms-plus-reported-unknowns/v20\",\"id\":\"daily-glossary-a968054747f2c79e-1789992000000-2\",\"idempotency_key\":\"daily-glossary-a968054747f2c79e-1789992000000-2\",\"resolver_version\":\"wtf-engine-7\",\"schema\":\"vibe-talk-definition-request/v1\",\"sha256\":\"1574a3aa48a1e65fad9ab8aae96a2cd486b7d9140befbb6463bf416c89322b11\",\"terms\":[{\"attempt\":1,\"correlation_id\":\"daily-glossary-a968054747f2c79e-1789992000000-t2\",\"dangling_reason\":\"usage_only\",\"met_on\":\"\\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0032\\u0031\",\"normalized\":\"moonbase\",\"period\":{\"from\":\"2026-09-20T12\\u003a00\\u003a00Z\",\"until\":\"2026-09-21T12\\u003a00\\u003a00Z\"},\"scope\":{\"channel_id\":\"C0000MAIN1\"},\"sources\":[{\"at\":\"2026-09-21T10\\u003a05\\u003a00Z\",\"channel_id\":\"C0000MAIN1\",\"excerpt\":\"The cache that moonbase filed overnight held every thread the morning read asked for, so nothing went back to the provider\\u002e The earlier report is https\\u003a//acme\\u002eslack\\u002ecom/archives/C0000MAIN1/p1789983300000000 and it uses moonbase the same way, as the thing that decides when a sweep may start\\u002e Neither message says whether moonbase is a service, a schedule, or the machine both run on\\u002e\",\"message_id\":\"C0000MAIN1/messages/1789985100\\u002e000000\",\"permalink\":\"https\\u003a//acme\\u002eslack\\u002ecom/archives/C0000MAIN1/p1789985100000000\",\"thread_id\":\"C0000MAIN1/threads/1789985100\\u002e000000\"},{\"at\":\"2026-09-21T09\\u003a35\\u003a00Z\",\"channel_id\":\"C0000MAIN1\",\"excerpt\":\"Moonbase still owns the nightly cache sweep, and the sweep ran before the first validation of the day again\\u002e The runbook at www\\u002eexample\\u002ecom doesn't name moonbase at all, which is why the summary keeps tripping over it\\u002e Whoever moved the sweep into moonbase left the schedule in a unit file and the reasoning nowhere a reader can find it\\u002e\",\"message_id\":\"C0000MAIN1/messages/1789983300\\u002e000000\",\"permalink\":\"https\\u003a//acme\\u002eslack\\u002ecom/archives/C0000MAIN1/p1789983300000000\",\"thread_id\":\"C0000MAIN1/threads/1789983300\\u002e000000\"}],\"term\":\"moonbase\"},{\"attempt\":1,\"correlation_id\":\"daily-glossary-a968054747f2c79e-1789992000000-t3\",\"dangling_reason\":\"usage_only\",\"met_on\":\"\\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0032\\u0031\",\"normalized\":\"zephyr\",\"period\":{\"from\":\"2026-09-20T12\\u003a00\\u003a00Z\",\"until\":\"2026-09-21T12\\u003a00\\u003a00Z\"},\"scope\":{\"channel_id\":\"C0000MAIN1\"},\"sources\":[{\"at\":\"2026-09-21T10\\u003a40\\u003a00Z\",\"channel_id\":\"C0000MAIN1\",\"excerpt\":\"Zephyr went green on the second try after the disk filled, and zephyr is the lane that had been waiting since Friday\\u002e The name turns up in three reports this week and means the same branch in each of them\\u002e Nothing here suggests zephyr outlives the landing it was created for, but the summary couldn't tell a lane name from a term of art\\u002e\",\"message_id\":\"C0000MAIN1/messages/1789987200\\u002e000000\",\"permalink\":\"https\\u003a//acme\\u002eslack\\u002ecom/archives/C0000MAIN1/p1789987200000000\",\"thread_id\":\"C0000MAIN1/threads/1789987200\\u002e000000\"},{\"at\":\"2026-09-21T11\\u003a05\\u003a00Z\",\"channel_id\":\"C0000MAIN1\",\"excerpt\":\"When zephyr lands, the two lanes stacked behind it need a fresh validation each, because both touched the cache writer\\u002e The coordinator moved zephyr ahead of them for that reason alone\\u002e Readers keep asking what zephyr is, and the thread answers with a branch and a deadline rather than a definition anyone could reuse next month\\u002e\",\"message_id\":\"C0000MAIN1/messages/1789988700\\u002e000000\",\"permalink\":\"https\\u003a//acme\\u002eslack\\u002ecom/archives/C0000MAIN1/p1789988700000000\",\"thread_id\":\"C0000MAIN1/threads/1789988700\\u002e000000\"}],\"term\":\"zephyr\"}],\"thread_id\":\"C0000MAIN1/threads/1789992420\\u002e000000\",\"week\":\"\\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0032\\u0031\"}\n```"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "discord-tight-cap",
+      "provider": "discord",
+      "channel_id": "2222222222",
+      "sender_id": "333333333333333333",
+      "envelope_budget": 2,
+      "runs": [
+        {
+          "day": "2026-09-21",
+          "posts": [
+            {
+              "kind": "root",
+              "message_id": "2222222222/messages/1551382456827904000",
+              "thread_id": null,
+              "provider_message_id": "1551382456827904000",
+              "provider_thread_id": null,
+              "timestamp": "2026-09-21T00:00:01Z",
+              "is_thread_reply": false,
+              "text": "vibe-talk glossary definitions, week of 2026-09-21"
+            }
+          ]
+        },
+        {
+          "day": "2026-09-22",
+          "posts": [
+            {
+              "kind": "envelope",
+              "message_id": "1551382456827904000/messages/1551744844693504000",
+              "thread_id": "2222222222/threads/1551382456827904000",
+              "provider_message_id": "1551744844693504000",
+              "provider_thread_id": "1551382456827904000",
+              "timestamp": "2026-09-22T00:00:01Z",
+              "is_thread_reply": true,
+              "text": "vibe-talk couldn't ground 1 term from cheap evidence; it's asking the coding agent for sourced definitions.\n```vibe-talk-definition-request\n{\"channel_id\":\"\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\",\"extractor_version\":\"shown-glossary-terms-plus-reported-unknowns/v20\",\"id\":\"daily-glossary-8ad262ec952a5bc5-1789948800000-1\",\"idempotency_key\":\"daily-glossary-8ad262ec952a5bc5-1789948800000-1\",\"resolver_version\":\"wtf-engine-7\",\"schema\":\"vibe-talk-definition-request/v1\",\"sha256\":\"a7e63faf53b55301b237a6107c3b6ee6d248b46a4c48364a838a6c70686241c2\",\"terms\":[{\"attempt\":1,\"correlation_id\":\"daily-glossary-8ad262ec952a5bc5-1789948800000-t1\",\"dangling_reason\":\"usage_only\",\"met_on\":\"\\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0032\\u0030\",\"normalized\":\"moonbase\",\"period\":{\"from\":\"2026-09-20T00\\u003a00\\u003a00Z\",\"until\":\"2026-09-21T00\\u003a00\\u003a00Z\"},\"scope\":{\"channel_id\":\"\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\",\"thread_id\":\"2222222222/threads/1551035164262400000\"},\"sources\":[{\"at\":\"2026-09-20T01\\u003a00\\u003a00Z\",\"channel_id\":\"\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\",\"excerpt\":\"moonbase came up again while the lane waited on the cache, and moonbase still decides when the sweep may start\\u002e Nobody in the thread said what moonbase owns, which is why the summary kept tripping over moonbase and the gate waited\\u002e\",\"message_id\":\"2222222222/messages/1551035164262400000\",\"thread_id\":\"2222222222/threads/1551035164262400000\"}],\"term\":\"moonbase\"}],\"thread_id\":\"2222222222/threads/1551382456827904000\",\"week\":\"\\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0032\\u0031\"}\n```"
+            },
+            {
+              "kind": "envelope",
+              "message_id": "1551382456827904000/messages/1551744848887808000",
+              "thread_id": "2222222222/threads/1551382456827904000",
+              "provider_message_id": "1551744848887808000",
+              "provider_thread_id": "1551382456827904000",
+              "timestamp": "2026-09-22T00:00:02Z",
+              "is_thread_reply": true,
+              "text": "vibe-talk couldn't ground 1 term from cheap evidence; it's asking the coding agent for sourced definitions.\n```vibe-talk-definition-request\n{\"channel_id\":\"\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\",\"extractor_version\":\"shown-glossary-terms-plus-reported-unknowns/v20\",\"id\":\"daily-glossary-8ad262ec952a5bc5-1789948800000-2\",\"idempotency_key\":\"daily-glossary-8ad262ec952a5bc5-1789948800000-2\",\"resolver_version\":\"wtf-engine-7\",\"schema\":\"vibe-talk-definition-request/v1\",\"sha256\":\"17a2800244fba0c3afd7cc829b32f5a7d2abe4b734ab81a0a2e0350217f24675\",\"terms\":[{\"attempt\":1,\"correlation_id\":\"daily-glossary-8ad262ec952a5bc5-1789948800000-t2\",\"dangling_reason\":\"usage_only\",\"met_on\":\"\\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0032\\u0030\",\"normalized\":\"zephyr\",\"period\":{\"from\":\"2026-09-20T00\\u003a00\\u003a00Z\",\"until\":\"2026-09-21T00\\u003a00\\u003a00Z\"},\"scope\":{\"channel_id\":\"\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\",\"thread_id\":\"2222222222/threads/1551050263756800000\"},\"sources\":[{\"at\":\"2026-09-20T02\\u003a00\\u003a00Z\",\"channel_id\":\"\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\",\"excerpt\":\"zephyr came up again while the lane waited on the cache, and zephyr still decides when the sweep may start\\u002e Nobody in the thread said what zephyr owns, which is why the summary kept tripping over zephyr and the gate waited\\u002e\",\"message_id\":\"2222222222/messages/1551050263756800000\",\"thread_id\":\"2222222222/threads/1551050263756800000\"}],\"term\":\"zephyr\"}],\"thread_id\":\"2222222222/threads/1551382456827904000\",\"week\":\"\\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0032\\u0031\"}\n```"
+            }
+          ]
+        },
+        {
+          "day": "2026-09-23",
+          "posts": [
+            {
+              "kind": "envelope",
+              "message_id": "1551382456827904000/messages/1552107232559104000",
+              "thread_id": "2222222222/threads/1551382456827904000",
+              "provider_message_id": "1552107232559104000",
+              "provider_thread_id": "1551382456827904000",
+              "timestamp": "2026-09-23T00:00:01Z",
+              "is_thread_reply": true,
+              "text": "vibe-talk couldn't ground 1 term from cheap evidence; it's asking the coding agent for sourced definitions.\n```vibe-talk-definition-request\n{\"channel_id\":\"\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\",\"extractor_version\":\"shown-glossary-terms-plus-reported-unknowns/v20\",\"id\":\"daily-glossary-8ad262ec952a5bc5-1790035200000-1\",\"idempotency_key\":\"daily-glossary-8ad262ec952a5bc5-1790035200000-1\",\"resolver_version\":\"wtf-engine-7\",\"schema\":\"vibe-talk-definition-request/v1\",\"sha256\":\"ba6356a4254e75cd6e85ce430dba633c078406f2189041e2df1c36a61dd188ee\",\"terms\":[{\"attempt\":1,\"correlation_id\":\"daily-glossary-8ad262ec952a5bc5-1790035200000-t1\",\"dangling_reason\":\"usage_only\",\"met_on\":\"\\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0032\\u0031\",\"normalized\":\"harbor\",\"period\":{\"from\":\"2026-09-21T00\\u003a00\\u003a00Z\",\"until\":\"2026-09-22T00\\u003a00\\u003a00Z\"},\"scope\":{\"channel_id\":\"\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\",\"thread_id\":\"2222222222/threads/1551397552128000000\"},\"sources\":[{\"at\":\"2026-09-21T01\\u003a00\\u003a00Z\",\"channel_id\":\"\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\",\"excerpt\":\"harbor came up again while the lane waited on the cache, and harbor still decides when the sweep may start\\u002e Nobody in the thread said what harbor owns, which is why the summary kept tripping over harbor and the gate waited\\u002e\",\"message_id\":\"2222222222/messages/1551397552128000000\",\"thread_id\":\"2222222222/threads/1551397552128000000\"}],\"term\":\"harbor\"}],\"thread_id\":\"2222222222/threads/1551382456827904000\",\"week\":\"\\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0032\\u0031\"}\n```"
+            },
+            {
+              "kind": "envelope",
+              "message_id": "1551382456827904000/messages/1552107236753408000",
+              "thread_id": "2222222222/threads/1551382456827904000",
+              "provider_message_id": "1552107236753408000",
+              "provider_thread_id": "1551382456827904000",
+              "timestamp": "2026-09-23T00:00:02Z",
+              "is_thread_reply": true,
+              "text": "vibe-talk couldn't ground 1 term from cheap evidence; it's asking the coding agent for sourced definitions.\n```vibe-talk-definition-request\n{\"channel_id\":\"\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\",\"extractor_version\":\"shown-glossary-terms-plus-reported-unknowns/v20\",\"id\":\"daily-glossary-8ad262ec952a5bc5-1790121600000-1\",\"idempotency_key\":\"daily-glossary-8ad262ec952a5bc5-1790121600000-1\",\"resolver_version\":\"wtf-engine-7\",\"schema\":\"vibe-talk-definition-request/v1\",\"sha256\":\"f64728492a287e17a3f1b71da8c6f2f37c12c418959f9b3dacc945c676dfafbd\",\"terms\":[{\"attempt\":1,\"correlation_id\":\"daily-glossary-8ad262ec952a5bc5-1790121600000-t1\",\"dangling_reason\":\"usage_only\",\"met_on\":\"\\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0032\\u0032\",\"normalized\":\"splice\",\"period\":{\"from\":\"2026-09-22T00\\u003a00\\u003a00Z\",\"until\":\"2026-09-23T00\\u003a00\\u003a00Z\"},\"scope\":{\"channel_id\":\"\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\",\"thread_id\":\"2222222222/threads/1551759939993600000\"},\"sources\":[{\"at\":\"2026-09-22T01\\u003a00\\u003a00Z\",\"channel_id\":\"\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\",\"excerpt\":\"splice came up again while the lane waited on the cache, and splice still decides when the sweep may start\\u002e Nobody in the thread said what splice owns, which is why the summary kept tripping over splice and the gate waited\\u002e\",\"message_id\":\"2222222222/messages/1551759939993600000\",\"thread_id\":\"2222222222/threads/1551759939993600000\"}],\"term\":\"splice\"}],\"thread_id\":\"2222222222/threads/1551382456827904000\",\"week\":\"\\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0032\\u0031\"}\n```"
+            }
+          ]
+        },
+        {
+          "day": "2026-09-24",
+          "posts": [
+            {
+              "kind": "envelope",
+              "message_id": "1551382456827904000/messages/1552469620424704000",
+              "thread_id": "2222222222/threads/1551382456827904000",
+              "provider_message_id": "1552469620424704000",
+              "provider_thread_id": "1551382456827904000",
+              "timestamp": "2026-09-24T00:00:01Z",
+              "is_thread_reply": true,
+              "text": "vibe-talk couldn't ground 1 term from cheap evidence; it's asking the coding agent for sourced definitions.\n```vibe-talk-definition-request\n{\"channel_id\":\"\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\",\"extractor_version\":\"shown-glossary-terms-plus-reported-unknowns/v20\",\"id\":\"daily-glossary-8ad262ec952a5bc5-1790121600000-2\",\"idempotency_key\":\"daily-glossary-8ad262ec952a5bc5-1790121600000-2\",\"resolver_version\":\"wtf-engine-7\",\"schema\":\"vibe-talk-definition-request/v1\",\"sha256\":\"41d0723159ac1415eb1c3e328910f2409d24fd796d7b6ffda7313d3730cf673a\",\"terms\":[{\"attempt\":1,\"correlation_id\":\"daily-glossary-8ad262ec952a5bc5-1790121600000-t2\",\"dangling_reason\":\"usage_only\",\"met_on\":\"\\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0032\\u0032\",\"normalized\":\"quiesce\",\"period\":{\"from\":\"2026-09-22T00\\u003a00\\u003a00Z\",\"until\":\"2026-09-23T00\\u003a00\\u003a00Z\"},\"scope\":{\"channel_id\":\"\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\",\"thread_id\":\"2222222222/threads/1551775039488000000\"},\"sources\":[{\"at\":\"2026-09-22T02\\u003a00\\u003a00Z\",\"channel_id\":\"\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\\u0032\",\"excerpt\":\"quiesce came up again while the lane waited on the cache, and quiesce still decides when the sweep may start\\u002e Nobody in the thread said what quiesce owns, which is why the summary kept tripping over quiesce and the gate waited\\u002e\",\"message_id\":\"2222222222/messages/1551775039488000000\",\"thread_id\":\"2222222222/threads/1551775039488000000\"}],\"term\":\"quiesce\"}],\"thread_id\":\"2222222222/threads/1551382456827904000\",\"week\":\"\\u0032\\u0030\\u0032\\u0036\\u002d\\u0030\\u0039\\u002d\\u0032\\u0031\"}\n```"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

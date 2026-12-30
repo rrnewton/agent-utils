@@ -13,7 +13,7 @@ import { CHANNEL, CSS, RETRY_FIRST_MS, SEND_UNDO_MS, SLOW_SEND, THREADS_MAIN_STO
   putBackOf, reReadChannel, reloadWith, reopenedChannel, replyButton, replyInStream, retryWait,
   retryingFirst, rowOf, savedOutgoing, sendBehind, sendChannel, sentOk, serviceOf, settleSend, showDiscord,
   optionalSourceConstant, shownIds, signIn, sourceConstant, sseMessage, sseUpdate, test, threadBadge, threadData, threadedService,
-  unpackedRow } from "./fixture.mjs";
+  unpackedRow, TOKEN_STORAGE_KEY, storageChanged, recoverCredential, requestsUnder, wireFrom } from "./fixture.mjs";
 
 const RETRY_FLOOR_MS = sourceConstant("OUTGOING_RETRY_FLOOR_MS");
 
@@ -1512,4 +1512,223 @@ test("`#468 send-dedupe`: a send left unconfirmed by a closed page is asked abou
   assert.equal(saved.state, "unconfirmed");
   assert.ok(saved.detail, "the unconfirmed send lost what was said of it");
   assert.equal(saved.detail, savedOutgoing(page)[0].detail, "asking changed what is said of the send");
+});
+
+test("`#3469` fold: an unconfirmed send is asked about after a credential change, and a never-left answer still doesn't post it", async () => {
+  const page = await unkeyedChannel();
+  page.replyResponse = gatewayLost;
+  await sendChannel(page, "sent under the first token");
+  assert.equal(savedOutgoing(page)[0].state, "unconfirmed",
+    "fixture: the send wasn't left unconfirmed");
+  const asks = page.outcomeAsks.length;
+  // The same server process now proves it never received the post. On the
+  // load's settle that would free the attempt to post fresh, which is exactly
+  // why a plain latch reset couldn't be the fix here.
+  page.outcomeResponse = async () => json(404, {
+    error: "post_unknown", detail: "no record of that post", boot_id: "boot-1", never_received: true,
+  });
+  const TOKEN_B = "write-token-bbbbbbbbbbbbbbbb";
+  page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+  const from = page.requests.length;
+  await storageChanged(page);
+  await recoverCredential(page);
+  await settleSend(page);
+  assert.equal(page.outcomeAsks.length, asks + 1,
+    "the next proved token didn't ask about the unconfirmed send");
+  assert.ok(requestsUnder(page, TOKEN_B, from).some((request) => request.includes("/reply/outcome")),
+    "the ask didn't carry the replacement");
+  assert.equal(page.repliesPosted.length, 1,
+    "a never-left answer posted an old send fresh under the replacement");
+  // The hold a confirmation or a remainder would take, not the ask's own
+  // deadline: expiring 120000 fired a delay nothing had armed, so it proved
+  // nothing about whether anything was waiting (`#3469` fold review).
+  assert.equal(page.expireTimers(RETRY_FIRST_MS), 0,
+    "the ask armed a hold for its own answer");
+  await settleSend(page);
+  assert.equal(page.repliesPosted.length, 1, "an automatic retry followed the ask");
+  assert.deepEqual(wireFrom(page, from).filter((one) => /^POST .*\/reply(\?| \[)/.test(one)), [],
+    "a post reached the wire under some credential, or none");
+  assert.equal(page.outcomeAsks.length, asks + 1, "the ask held to ask again");
+  assert.equal(savedOutgoing(page)[0].state, "unconfirmed",
+    "the entry didn't stay the reader's");
+  // Their Retry is their act, under the token standing when they press it.
+  page.replyResponse = sentOk;
+  page.outcomeResponse = null;
+  const row = outgoingRows(page)[0];
+  assert.ok(row, "fixture: no outgoing row stood to retry");
+  await outgoingRetry(row).click();
+  await settleSend(page);
+  assert.equal(page.repliesPosted.length, 2, "the reader's Retry didn't post it");
+  assert.ok(requestsUnder(page, TOKEN_B, from)
+    .some((request) => /POST .*\/reply(\?|$)/.test(request)),
+    "the Retry didn't go under the replacement");
+});
+
+// --- ask-only is the entry's, not one settle's (`#3469` fold) ----------------------------------
+//
+// Dispatch honoured the forget's settle, and that wasn't the whole boundary:
+// its 207 left an unconfirmed send with no hold, which is exactly what a
+// stream echo settles plainly, so the replayed echo asked again, armed the
+// remainder and posted it under the replacement. Dismiss-then-Undo dropped
+// the flag from the hold it restored. The forget marks the entry itself now,
+// so every door meets the same entry. Each test below stages that 207, then
+// the door, and reads the whole wire — a negative over one token's share
+// can't see the old token or an empty bearer going out.
+
+const TOKEN_B = "write-token-bbbbbbbbbbbbbbbb";
+/** The outcome route's 207: part landed, a resumable remainder the page may retry on its own. */
+const partlyPosted = async () => json(207, {
+  error: "partially_posted", posted: 1, unsent: "the remainder", uncertain: true,
+  retryable: true, resumable: true, detail: "part failed",
+});
+/** Every reply POST on the whole wire from `from`, whatever credential it carried. */
+const replyPosts = (page, from = 0) =>
+  wireFrom(page, from).filter((one) => /^POST .*\/reply(\?| \[)/.test(one));
+/** Another tab saved the replacement; this page notices, forgets and proves it. */
+async function replaceToken(page) {
+  page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+  const from = page.requests.length;
+  await storageChanged(page);
+  await recoverCredential(page);
+  await settleSend(page);
+  return from;
+}
+
+test("`#3469` fold: a stream echo after an ask-only 207 asks again and posts no remainder, and Retry then does", async () => {
+  const page = await unkeyedChannel();
+  page.replyResponse = gatewayLost;
+  await sendChannel(page, "the whole of it");
+  assert.equal(savedOutgoing(page)[0].state, "unconfirmed", "fixture: the send wasn't unconfirmed");
+  const key = posted(page)[0].idempotency_key;
+  const asks = page.outcomeAsks.length;
+  page.outcomeResponse = partlyPosted;
+  const from = await replaceToken(page);
+  assert.equal(page.outcomeAsks.length, asks + 1, "fixture: the forget's settle didn't ask");
+  assert.equal(savedOutgoing(page)[0].askOnly, true, "the forget didn't mark the entry itself");
+  assert.equal(savedOutgoing(page)[0].remaining, "the remainder");
+  assert.equal(page.expireTimers(RETRY_FIRST_MS), 0, "the ask-only 207 armed its own remainder");
+
+  // The channel stream replays the part that landed, under this send's key.
+  // Positive control first: the echo really reaches the settle, because it
+  // asks the outcome route once more.
+  await deliver(page, page.stream(), sseMessage(
+    message({ id: "9448000000000000077", content: "the part that landed" }),
+    { self_posted: true, client_key: key }));
+  await settleSend(page);
+  assert.equal(page.outcomeAsks.length, asks + 2, "the echo didn't ask, so this test proves nothing");
+  assert.equal(page.expireTimers(RETRY_FIRST_MS), 0, "the echo armed the remainder to go on its own");
+  await settleSend(page);
+  assert.deepEqual(replyPosts(page, from), [], "the remainder posted under the replacement");
+  assert.equal(savedOutgoing(page)[0].state, "unconfirmed", "the entry didn't stay the reader's");
+
+  // Their Retry clears the mark and posts the remainder, under the
+  // replacement. Without this the test above would also pass on a page
+  // that had simply broken sending.
+  page.replyResponse = sentOk;
+  page.outcomeResponse = null;
+  await outgoingRetry(outgoingRows(page)[0]).click();
+  await settleSend(page);
+  const posts = replyPosts(page, from);
+  assert.equal(posts.length, 1, `the reader's Retry didn't post exactly once: ${posts}`);
+  assert.ok(posts[0].includes(`Bearer ${TOKEN_B}`), `the Retry didn't go under the replacement: ${posts[0]}`);
+  assert.equal(page.repliesPosted.at(-1).body.text, "the remainder");
+});
+
+test("`#3469` fold: Dismiss then Undo keeps a confirmation hold ask-only, so its 207 posts no remainder", async () => {
+  const page = await unkeyedChannel();
+  page.replyResponse = gatewayLost;
+  await sendChannel(page, "dismissed while confirming");
+  const asks = page.outcomeAsks.length;
+  // The forget's ask can't reach the server, so the entry holds to ask again.
+  // That hold is the only kind Undo can put back here, and it's the one whose
+  // restored shape used to leave the flag behind.
+  page.outcomeResponse = async () => { throw new TypeError("Failed to fetch"); };
+  const from = await replaceToken(page);
+  assert.equal(page.outcomeAsks.length, asks + 1, "fixture: the forget's settle didn't ask");
+  assert.equal([...page.timers.values()].filter((timer) => timer.ms === RETRY_FIRST_MS).length, 1,
+    "fixture: no confirmation hold was armed to dismiss");
+  await outgoingDismiss(outgoingRows(page)[0]).click();
+  await page.settle();
+  assert.equal(outgoingRows(page).length, 0, "fixture: the send wasn't dismissed");
+  await page.el("undo-send-dismiss").click();
+  await page.settle();
+  assert.equal(savedOutgoing(page)[0].askOnly, true,
+    "the saved copy Undo read back had lost the entry's mark");
+  // The hold really came back, and firing it gets the 207.
+  page.outcomeResponse = partlyPosted;
+  assert.equal(page.expireTimers(RETRY_FIRST_MS), 1, "Undo didn't put the confirmation hold back");
+  await settleSend(page);
+  assert.equal(page.outcomeAsks.length, asks + 2, "the restored hold didn't ask, so this test proves nothing");
+  assert.equal(page.expireTimers(RETRY_FIRST_MS), 0, "the restored hold's 207 armed the remainder");
+  await settleSend(page);
+  assert.deepEqual(replyPosts(page, from), [], "Undo posted the remainder under the replacement");
+  assert.equal(savedOutgoing(page)[0].state, "unconfirmed");
+});
+
+test("`#3469` fold: Edit takes an ask-only send back as a draft, and sending those words posts them", async () => {
+  const page = await unkeyedChannel();
+  page.replyResponse = errorResponse(403, "refused", "You cannot post to this channel.");
+  await sendChannel(page, "refused under the first token");
+  assert.equal(savedOutgoing(page)[0].state, "failed", "fixture: the send wasn't refused");
+  const from = await replaceToken(page);
+  assert.equal(savedOutgoing(page)[0].askOnly, true,
+    "a failed send wasn't marked, so Edit below would clear nothing");
+  assert.deepEqual(replyPosts(page, from), [], "the recovery sent the failed entry on its own");
+  await outgoingEdit(outgoingRows(page)[0]).click();
+  await page.settle();
+  assert.equal(savedOutgoing(page).length, 0, "Edit left the marked entry in the outbox");
+  assert.ok(page.el("channel-compose-text").value.includes("refused under the first token"),
+    `Edit didn't put the words back: ${page.el("channel-compose-text").value}`);
+  // A new send of the reader's, under the token standing now.
+  page.replyResponse = sentOk;
+  await page.el("channel-send").click();
+  await settleSend(page);
+  const posts = replyPosts(page, from);
+  assert.equal(posts.length, 1, `sending the edited draft didn't post exactly once: ${posts}`);
+  assert.ok(posts[0].includes(`Bearer ${TOKEN_B}`), `it didn't go under the replacement: ${posts[0]}`);
+  assert.equal(page.repliesPosted.at(-1).body.text, "refused under the first token");
+});
+
+test("`#3469` fold: a reload keeps an ask-only entry ask-only, and an ordinary one still recovers its remainder", async () => {
+  const page = await unkeyedChannel();
+  page.replyResponse = gatewayLost;
+  await sendChannel(page, "left behind by a closed page");
+  assert.equal(savedOutgoing(page)[0].state, "unconfirmed");
+  const ordinary = new Map(page.storage);
+
+  // Nobody changed the credential: the load's settle gets the 207 and its
+  // remainder goes on its own, exactly as it always did. This is the control
+  // the persisted mark mustn't break.
+  const again = reloadWith(ordinary, [], (p) => { p.chatProviderName = "Other Chat"; });
+  again.outcomeResponse = partlyPosted;
+  again.replyResponse = sentOk;
+  await signIn(again);
+  await settleSend(again);
+  assert.equal(again.outcomeAsks.length, 1, "the reload didn't ask about the unconfirmed send");
+  assert.deepEqual(replyPosts(again), [], "the remainder went before its wait");
+  assert.equal(again.expireTimers(RETRY_FIRST_MS), 1, "no remainder was armed for an ordinary entry");
+  await settleSend(again);
+  assert.equal(replyPosts(again).length, 1, "the ordinary remainder never went");
+  assert.equal(again.repliesPosted.at(-1).body.text, "the remainder");
+
+  // The same entry after a credential change, reloaded with the replacement
+  // already saved. The credential changed whether this page saw it or not,
+  // so the load's settle asks and stops there.
+  page.outcomeResponse = partlyPosted;
+  await replaceToken(page);
+  assert.equal(savedOutgoing(page)[0].askOnly, true, "fixture: the entry wasn't marked before the reload");
+  const marked = reloadWith(new Map(page.storage), [], (p) => { p.chatProviderName = "Other Chat"; });
+  marked.outcomeResponse = partlyPosted;
+  marked.replyResponse = sentOk;
+  // Save the token already standing, since `signIn` would save the first
+  // one and make this another credential change rather than a reload.
+  marked.el("api-token").value = TOKEN_B;
+  await marked.el("save-token").click();
+  await marked.settle();
+  await settleSend(marked);
+  assert.equal(marked.outcomeAsks.length, 1, "the reload didn't ask, so this half proves nothing");
+  assert.equal(marked.expireTimers(RETRY_FIRST_MS), 0, "the load's settle armed a marked remainder");
+  await settleSend(marked);
+  assert.deepEqual(replyPosts(marked), [], "a reload posted a marked remainder");
+  assert.equal(savedOutgoing(marked)[0].state, "unconfirmed");
 });

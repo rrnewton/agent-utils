@@ -30,7 +30,9 @@ export interface ReadCollapseDependencies<Pane, Mark> {
   /** The thread message `id` of `row` stands in, by the row's own messages, or null. */
   threadOfRow(row: HTMLElement, id: string): string | null;
   /** Ask the server to move the chat service's read marker of `channel` through the message `id`, which stands in `threadId`. */
-  markReadInService(channel: string, id: string, threadId: string | null): Promise<Mark>;
+  markReadInService(channel: string, id: string, threadId: string | null, stands: () => boolean): Promise<Mark>;
+  /** Capture the credential an act belongs to (`#3469` fold); required. */
+  captureCredential(): () => boolean;
   /** What the status line says of the service's `mark` for a message that was Done already; `also` follows it. */
   doneReadWords(mark: Mark, also: string): string;
   /** What the status line says of the service's `mark` for a message Shift+E marked Done; `also` follows it. */
@@ -102,6 +104,10 @@ export interface ReadCollapse<Pane> {
 
 export function createReadCollapse<Pane, Mark>(deps: ReadCollapseDependencies<Pane, Mark>): ReadCollapse<Pane> {
   async function readAndCollapse(pane: Pane, row: HTMLElement, ids: string[]): Promise<void> {
+    // One capture for the fold's Done and the service marker behind it. A
+    // dead one still folds infrastructure below, since the reader's hand
+    // isn't refused the room back; it simply marks nothing.
+    const stands = deps.captureCredential();
     const channel = String(deps.channelId());
     const id = ids[ids.length - 1] as string;
     // Captured from the row itself, before the fold and before any await (`#3470
@@ -110,6 +116,19 @@ export function createReadCollapse<Pane, Mark>(deps: ReadCollapseDependencies<Pa
     // row or its cards in the first place.
     const threadId = deps.threadOfRow(row, id);
     const folded = deps.foldForRead(pane, row);
+    // `#3469 system-messages-page`: Shift+E folds infrastructure and stops
+    // there, in its own words. The reader's hand isn't refused the room back,
+    // but there's no Done to save and no automatic upstream mark to ask for —
+    // and letting the central filter decide would leave `doneSaved` answering
+    // false, so the key would silently unsay a collapse it had just made.
+    // "In Slack only" in the ⋯ menu stays, since that's an explicit mark.
+    if (row.getAttribute("data-system") === "true") {
+      deps.setStatus(folded
+        ? "Collapsed. System messages carry no read state, so nothing was marked."
+        : "System messages carry no read state, so nothing was marked.");
+      return;
+    }
+    if (!stands()) return;
     const wasDone = ids.every((id) => deps.isDone(id));
     // Marked Done here and drawn so before this returns; only its write is still on its way.
     const marking = wasDone ? null : deps.markRowDone(ids, row);
@@ -127,8 +146,9 @@ export function createReadCollapse<Pane, Mark>(deps: ReadCollapseDependencies<Pa
     };
     if (marking) await marking.catch(unsaying);
     if (!(await deps.doneSaved(ids))) return unsay();
-    const mark = await deps.markReadInService(channel, id, threadId);
-    if (channel !== String(deps.channelId()) || !deps.statusSays(said)) return;
+    if (!stands()) return unsay();
+    const mark = await deps.markReadInService(channel, id, threadId, stands);
+    if (!stands() || channel !== String(deps.channelId()) || !deps.statusSays(said)) return;
     deps.setStatus(wasDone ? deps.doneReadWords(mark, also) : deps.serviceReadWords(mark, also));
   }
 

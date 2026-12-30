@@ -221,6 +221,7 @@ SEND_KINDS = (
     "ordinary", "watcher-notice", "restore", "charter", "orientation",
     "raw", "status-request", "recovery-continue", "restart-notice",
     "handoff", "brief", "goal", "bridge-notice", "owner-prompt",
+    "system-request",
 )
 
 
@@ -8618,6 +8619,10 @@ def _pacing_due(identifier: str, document: dict[str, object],
 def _is_owner_prompt(identifier: str, document: dict[str, object]) -> bool:
     """Whether a queued prompt came from the owner (Rust `owner_prompt` parity)."""
     if "raw_slash" in document:
+        return False
+    # A definition request carries a chat request id without holding
+    # the owner's place in the queue (#3454).
+    if document.get("send_kind") == "system-request":
         return False
 
     def is_request(value: object) -> bool:

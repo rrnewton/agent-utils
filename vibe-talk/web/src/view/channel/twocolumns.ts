@@ -142,6 +142,8 @@ export interface TwoColumnsDependencies {
    * Optional: a page or test without a reader carries nothing.
    */
   readerSnapshot?(): ReaderCarry | null;
+  /** `#3469`: the credential the widening carry belongs to, as the view switch takes it. Optional for doubles. */
+  captureCredential?(): () => boolean;
   resumeReader?(snapshot: ReaderCarry): boolean;
   stopReading?(): void;
   shelveReaderCarry?(snapshot: ReaderCarry): void;
@@ -1028,6 +1030,16 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
     // keeps playing (or stays held, where it was held) in the column
     // that draws it. Only that thread: a remembered side thread, and a
     // read in Main or All, keep the view switch's own rules.
+    // Whose read it is gets asked before the snapshot (`#3469`), as the view
+    // switch's carry asks it. The landing check below reads the screen, and
+    // a forget during the landing turns reading mode off and clears the
+    // side threads, so that check alone took the shelve branch — where
+    // `saveReaderPlace` stamps the record with the identity standing at save
+    // time. The old credential's ids, digest and place therefore came back
+    // under the replacement, in memory and in both storages, after the
+    // forget had taken them away. A capture that no longer stands drops the
+    // carry whole: no resume, and no shelve either.
+    const credentialStands = deps.captureCredential?.() ?? (() => true);
     const moving = deps.selection().view === "thread" && open !== null &&
       String(deps.selection().threadId) === open.id
       ? deps.readerSnapshot?.() ?? null : null;
@@ -1040,11 +1052,13 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
         opened = deps.guardQuietly(() => deps.selectSideThread(open.id, open.summary))();
       } catch (error) {
         // `guardQuietly` catches a rejected read, not a throw on the way
-        // to it, and the capture is the read's only copy by now.
-        if (moving !== null) deps.shelveReaderCarry?.(moving);
+        // to it, and the capture is the read's only copy by now — where its
+        // credential still stands, since a throw behind a forget nested in
+        // the select would otherwise shelve the old read under the new token.
+        if (moving !== null && credentialStands()) deps.shelveReaderCarry?.(moving);
         throw error;
       }
-      if (moving !== null) {
+      if (moving !== null && credentialStands()) {
         // Both switches saw nothing to carry and turned reading mode off;
         // this carry is the read going on, so the mode stands through the
         // landing unless the reader leaves it there, as autoplay's thread
@@ -1060,7 +1074,11 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
           // the layout, channel and thread — otherwise channel sound
           // starts over a call, or kills a summary read docked beside it.
           // A read of their own standing drops the capture rather than
-          // shelving it over that read's one kept place.
+          // shelving it over that read's one kept place, and so does a
+          // credential that went while the thread was landing (`#3469`):
+          // the forget's own clearing is what would send this down the
+          // shelve branch below, under the replacement's identity.
+          if (!credentialStands()) return;
           if (deps.readerBusy?.()) return;
           if (!layoutShown.columns() || deps.screen() !== "main" || deps.view() !== "discord" ||
               deps.readingMode?.() === false ||

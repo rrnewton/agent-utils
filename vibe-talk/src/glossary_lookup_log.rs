@@ -38,10 +38,51 @@ pub const KEEP_DAYS: i64 = 30;
 /// Engine tag written into every record, so runs of two engines compare.
 /// `wtf-engine-3` (`#3452`) is the resolver: a source must explicitly
 /// define the term, so its hit rate isn't comparable with engine 2's,
-/// which counted usage the model dressed up as a hit.
-pub const ENGINE: &str = "wtf-engine-3";
-/// Record shape version.
-pub const RECORD_VERSION: u32 = 1;
+/// which counted usage the model dressed up as a hit. `wtf-engine-4`
+/// (`#3463`) ranks this channel's evidence first and lets only it
+/// define a term, so a definition another channel carries reads as
+/// `miss_cross_channel_definition` rather than a hit. `wtf-engine-5`
+/// (the same issue's review fix) searches this channel and the rest
+/// apart, so ranking no longer happens after a merged limit already
+/// cut a local definition, and it gives a seed one bounded second
+/// model attempt over eligible sources alone where the first chose
+/// context beside an eligible gloss. A lookup can therefore find
+/// definitions engine 4 turned away or never saw, and its hit rate
+/// isn't comparable with engine 4's. `wtf-engine-6` (`#3457`) finds
+/// the same definitions engine 5 did and names the backend and model
+/// that actually answered, where engine 5 stamped the configured
+/// first backend's model before the call ran. A row grouped by model
+/// therefore means something different on each side of the line, so
+/// the tag moves rather than letting a fallback week pool under the
+/// primary's name. `wtf-engine-7` (`#3457` again) finds the same
+/// definitions once more, and its rows still don't compare with
+/// engine 6's. A scope retry that then failed on every backend
+/// kept the first attempt's provider in engine 6, so an error
+/// stood in a model row; the dialect also rides beside
+/// `messages_api` now, which splits Anthropic from Vertex, and
+/// a lone backend spells its slug the way failover does. Lines
+/// engine 6 already wrote keep the winner it filed, wrong retry
+/// included, because nothing in them can tell that case from one
+/// the first provider really answered.
+pub const ENGINE: &str = "wtf-engine-7";
+/// Record shape version. Version 2 (`#3457
+/// understanding-metric-report`) says who asked, because Daily files
+/// its unattended lookups in this same log through the same resolver
+/// and a counter-measure built on the old shape would have read the
+/// server's own homework as the reader pressing WTF?. Version 3
+/// (`#3463`) names the bounded scope retry, because how often the
+/// model disobeys the scope rule is the whole justification for
+/// keeping or dropping that second call later. Version 4 (`#3457`)
+/// carries the winning backend beside the model, and the first
+/// attempt's winner where a retry ran, because two calls can land on
+/// two providers as quota runs out between them and one field can't
+/// say that even in principle. A version 3 line's model is the
+/// configured one and its absent backend is what tells a reader so.
+/// Version 5 (`#3457`) carries the dialect beside the backend,
+/// the first attempt's included. An older build reads every shape
+/// fine, since nothing here denies unknown fields; it simply
+/// doesn't see the dialect, which is what it wrote anyway.
+pub const RECORD_VERSION: u32 = 5;
 /// The longest selection, context, term or definition kept, in characters.
 pub const MAX_TEXT_CHARS: usize = 500;
 /// The most searches one record lists.
@@ -56,7 +97,9 @@ pub struct LoggedQuery {
     pub q: String,
     /// `head`, `qualifier`, `full`, `window`, `word` or `link`.
     pub kind: String,
-    /// Hits the search returned before filtering.
+    /// Hits the search returned before filtering, summed over the
+    /// two scopes it ran apart (this channel, and the rest). One
+    /// planned query is still one search against the budget.
     pub hits: usize,
     /// New candidates it added after filtering and dedupe.
     #[serde(default)]
@@ -120,7 +163,7 @@ pub struct Timings {
     /// Document search.
     #[serde(default)]
     pub docs: u64,
-    /// The model step.
+    /// The model step, both attempts summed where a scope retry ran.
     #[serde(default)]
     pub model: u64,
     /// The whole lookup.
@@ -138,6 +181,19 @@ pub struct LoggedSource {
     /// The message's channel (empty for a document).
     #[serde(default)]
     pub channel: String,
+    /// The in-app address or document key, so a replayed definition
+    /// site can be cited without asking the server again (`#3456`).
+    #[serde(default)]
+    pub href: String,
+    /// The source's human label.
+    #[serde(default)]
+    pub label: String,
+    /// When the source was written, where that's known. A message
+    /// carries its instant; a fetched document carries no date this
+    /// server may claim, which is why detection can't call a different
+    /// document a later definition site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<i64>,
 }
 
 /// One lookup, as logged.
@@ -168,9 +224,15 @@ pub struct LookupRecord {
     /// `retrieval` or `full` for an operator probe; absent for a reader's press.
     #[serde(default)]
     pub probe: Option<String>,
+    /// Who asked: `reader` for a WTF? press or a probe of one,
+    /// `daily` for the unattended cycle (`#3457`). Absent from a
+    /// version 1 line, which therefore can't be counted as either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
     /// `reviewed_hit`, `learned_hit`, `found`, `evidence`, `miss_no_evidence`,
     /// `miss_model_declined`, `miss_unlinked_source`, `miss_usage_only`,
-    /// `miss_term_not_in_seed`, `unattempted_model_budget` or `error`.
+    /// `miss_cross_channel_definition`, `miss_term_not_in_seed`,
+    /// `unattempted_model_budget` or `error`.
     pub outcome: String,
     /// The term answered.
     #[serde(default)]
@@ -187,7 +249,7 @@ pub struct LookupRecord {
     /// The searches run, in order.
     #[serde(default)]
     pub queries: Vec<LoggedQuery>,
-    /// The candidates handed to the model, in evidence order.
+    /// The message candidates handed to the model, this channel's first.
     #[serde(default)]
     pub candidates: Vec<LoggedCandidate>,
     /// Document keys found.
@@ -196,9 +258,42 @@ pub struct LookupRecord {
     /// Why searching stopped early (`strong`, `query_budget`, `time_budget`).
     #[serde(default)]
     pub stopped: Option<String>,
-    /// Model that answered.
+    /// Backend that answered the call this outcome rests on
+    /// (`#3457`). Absent where no model answered that call — a hit
+    /// settled before a model call, no evidence, an unattempted
+    /// seed, a call every backend failed, a scope retry included —
+    /// and absent from a line that predates attribution, whose
+    /// `model` is the configured one instead. A reviewed or learned
+    /// hit the model discovered, by naming a term the short-circuit
+    /// never tried, keeps its winner, because the press did reach
+    /// the model and the outcome rests on that answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Wire dialect that call spoke, where its backend has one.
+    /// Absent from an older `messages_api` line, whose dialect
+    /// nobody recorded and whose row therefore keeps apart from a
+    /// known Anthropic or Vertex one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<String>,
+    /// Model that answered that call, where its backend named one.
+    /// An unknown model stays absent rather than borrowing the
+    /// configured name.
     #[serde(default)]
     pub model: Option<String>,
+    /// Who answered the first attempt, where a scope retry ran and
+    /// the outcome therefore rests on a second call. The two can
+    /// differ, and this is the only place that fact survives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_attempt: Option<crate::summarize::CallWinner>,
+    /// Whether the seed spent its one bounded scope retry (`#3463`):
+    /// the first attempt chose a definition from elsewhere while an
+    /// eligible source carried an explicit gloss, so the model was
+    /// asked once more over eligible sources alone. The candidates
+    /// and documents above stay the retrieval set the first attempt
+    /// saw, and `ms.model` sums both calls. Absent where no retry
+    /// ran, which is also how every older line reads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scope_retry: bool,
     /// Error code for an `error` outcome (a short code, never upstream text).
     #[serde(default)]
     pub error: Option<String>,
@@ -400,6 +495,13 @@ pub fn day_files(dir: &Path) -> Vec<PathBuf> {
 /// holding it, oldest first. Malformed lines are skipped, never an error.
 #[must_use]
 pub fn read_records(path: &Path) -> Vec<LookupRecord> {
+    read_records_counted(path).0
+}
+
+/// The same read with its malformed lines counted (`#3457`), because
+/// a report that quietly drops them can't say what its log is missing.
+#[must_use]
+pub fn read_records_counted(path: &Path) -> (Vec<LookupRecord>, usize) {
     let files = if path.is_file() {
         vec![path.to_path_buf()]
     } else if path.join(LOG_SUBDIR).is_dir() {
@@ -407,18 +509,20 @@ pub fn read_records(path: &Path) -> Vec<LookupRecord> {
     } else {
         day_files(path)
     };
-    let mut out = Vec::new();
+    let (mut out, mut torn) = (Vec::new(), 0);
     for file in files {
         let Ok(text) = std::fs::read_to_string(&file) else {
+            torn += 1;
             continue;
         };
-        out.extend(
-            text.lines()
-                .filter(|line| !line.trim().is_empty())
-                .filter_map(|line| serde_json::from_str::<LookupRecord>(line).ok()),
-        );
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            match serde_json::from_str::<LookupRecord>(line) {
+                Ok(record) => out.push(record),
+                Err(_) => torn += 1,
+            }
+        }
     }
-    out
+    (out, torn)
 }
 
 /// File one glossary lookup in the private WTF log, redacted. The page and
@@ -605,5 +709,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_records(&dir).len(), 1);
+    }
+
+    #[test]
+    fn a_scope_retry_names_itself_and_older_lines_still_read() {
+        // Shape 3 (`#3463`), carried into 5 (`#3457`): the retry
+        // flag and the first attempt's winner ride only where a retry
+        // ran, so a version 2 line reads as none and an ordinary
+        // lookup's line doesn't grow a field saying nothing happened.
+        assert_eq!(RECORD_VERSION, 5);
+        assert_eq!(ENGINE, "wtf-engine-7");
+        let plain = serde_json::to_string(&record("alpha", "found")).unwrap();
+        assert!(!plain.contains("scope_retry"), "{plain}");
+        let mut retried = record("alpha", "found");
+        retried.scope_retry = true;
+        retried.backend = Some("gemini_api".to_owned());
+        retried.model = Some("model-b".to_owned());
+        retried.first_attempt = Some(crate::summarize::CallWinner {
+            backend: "messages_api".to_owned(),
+            dialect: Some("vertex".to_owned()),
+            model: Some("model-a".to_owned()),
+        });
+        let line = serde_json::to_string(&retried).unwrap();
+        assert!(line.contains("\"scope_retry\":true"), "{line}");
+        let back: LookupRecord = serde_json::from_str(&line).unwrap();
+        assert!(back.scope_retry);
+        assert_eq!(back.backend.as_deref(), Some("gemini_api"));
+        assert_eq!(back.model.as_deref(), Some("model-b"));
+        assert_eq!(
+            back.first_attempt.as_ref().map(|held| held.label()),
+            Some("messages_api (vertex)/model-a".to_owned()),
+            "the two calls landed on two providers, and the line says so"
+        );
+        // An engine-6 line kept no dialect. It reads as one nobody
+        // recorded rather than as Anthropic, and its hyphenated
+        // lone-backend slug folds to the one spelling readers use.
+        let engine6: LookupRecord = serde_json::from_str(
+            "{\"v\":4,\"ts\":\"2026-09-20T10:00:00Z\",\"engine\":\"wtf-engine-6\",\
+             \"channel\":\"c1\",\"selected\":\"alpha\",\"caller\":\"reader\",\
+             \"outcome\":\"found\",\"backend\":\"messages-api\",\"model\":\"model-a\"}",
+        )
+        .unwrap();
+        assert_eq!(engine6.dialect, None);
+        assert_eq!(
+            crate::summarize::CallWinner {
+                backend: engine6.backend.clone().unwrap(),
+                dialect: engine6.dialect.clone(),
+                model: engine6.model.clone(),
+            }
+            .label(),
+            "messages_api (dialect unknown)/model-a"
+        );
+        let older: LookupRecord = serde_json::from_str(
+            "{\"v\":2,\"ts\":\"2026-09-20T10:00:00Z\",\"engine\":\"wtf-engine-4\",\
+             \"channel\":\"c1\",\"selected\":\"alpha\",\"outcome\":\"found\"}",
+        )
+        .unwrap();
+        assert_eq!(older.v, 2);
+        assert!(!older.scope_retry);
+        assert_eq!(older.backend, None, "an older line names no winner");
+        assert_eq!(older.first_attempt, None);
     }
 }

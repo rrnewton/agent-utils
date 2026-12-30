@@ -98,6 +98,14 @@ export interface CardLines {
   rootInward(choice: CardChoice): boolean;
   cardSplit(choice: CardChoice | null): CardCut | null;
   watchPendingSummaries(choices: CardChoice[], source: string): void;
+  /**
+   * The credential is gone (`#3469` review): the summary watch stops, since its
+   * firing would re-read the Threads list for cards nobody holds any more.
+   * The cuts stand — they're keyed by the message objects themselves, so a
+   * message the forget dropped takes its cut with it — and so do K and the
+   * quote share, which are the reader's.
+   */
+  forgetSummaryWatch(): void;
 }
 
 const SUMMARY_WAIT_MS = 60000;
@@ -272,5 +280,6 @@ export function createCardLines(deps: CardLinesDependencies): CardLines {
     cardMaxLinesChanged, stepCardMaxLines, quoteReadPercentChanged, stepQuoteReadPercent,
     replyMarksRead, rootOverflowsCard, cardCut, cutForCard, cardHead, continuationOf, cardPending,
     cardView, rootInward, cardSplit, watchPendingSummaries,
+    forgetSummaryWatch: () => summaryWatch.forget(),
   };
 }

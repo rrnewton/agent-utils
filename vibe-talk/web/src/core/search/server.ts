@@ -52,6 +52,7 @@ export interface ServerSearchDependencies {
   render(): void;
   /** Run `fn`, reporting a failure quietly rather than letting it escape a timer. */
   guard(fn: () => Promise<void>): void;
+  captureCredential?(): () => boolean;
 }
 
 /** The server search's commands. */
@@ -68,7 +69,12 @@ export interface ServerSearch {
   run(more: boolean): Promise<void>;
   /** The next page, where there is one and nothing is being asked already. */
   more(): Promise<void>;
-  /** Forget which search this answers, so the next `schedule` starts it afresh (the copy it searched grew). */
+  /**
+   * Forget the search whole — ticket, timer, hits and cursor — so the next `schedule`
+   * starts it afresh and an answer already on the wire lands nothing (`#3469` review).
+   * The ticket used to move only through `schedule`, which left a closed search's
+   * hits standing and an in-flight ask free to rebuild them after a forget.
+   */
   forget(): void;
   /** Whether the search covers every channel the server answers for, not only the one on screen. Off at first. */
   allChannels(): boolean;
@@ -89,14 +95,23 @@ export function createServerSearch(deps: ServerSearchDependencies): ServerSearch
   let searchAllChannels = false;
 
   async function run(more: boolean): Promise<void> {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     const state = serverSearch;
     const ticket = state.ticket;
     const path = deps.pathFor(more, state.resume);
     state.loading = true;
     deps.render();
+    // `#3469`: the ticket again after the render, not only after the answer.
+    // Drawing the search measures its far seams, and a measure's capture can
+    // notice a replacement and run the forget nested inside that render; the
+    // fetch below would then go out with a path chosen under the old
+    // credential, travelling under the replacement. The answer already
+    // landed nothing, but the ask itself shouldn't be sent.
+    if (serverSearch.ticket !== ticket || !stands()) return;
     try {
       const answer = await deps.fetchAnswer(path);
-      if (serverSearch.ticket !== ticket) return;
+      if (serverSearch.ticket !== ticket || !stands()) return;
       const known = new Set(state.hits.map((hit) => `${hit.channel_id} ${hit.id}`));
       state.hits = [...state.hits, ...answer.hits.filter((hit) => !known.has(`${hit.channel_id} ${hit.id}`))];
       const knownTranscripts = new Set(state.transcriptHits.map((hit) => `${hit.channel_id} ${hit.id}`));
@@ -114,11 +129,11 @@ export function createServerSearch(deps: ServerSearchDependencies): ServerSearch
       state.resume = typeof answer.resume_below_ms === "number" ? answer.resume_below_ms : null;
       state.failed = "";
     } catch (error) {
-      if (serverSearch.ticket !== ticket) return;
+      if (serverSearch.ticket !== ticket || !stands()) return;
       const said = error as { detail?: unknown; message?: unknown } | null;
       state.failed = String((said && (said.detail || said.message)) || "the server did not answer");
     } finally {
-      if (serverSearch.ticket === ticket) {
+      if (serverSearch.ticket === ticket && stands()) {
         state.loading = false;
         deps.render();
       }
@@ -153,7 +168,10 @@ export function createServerSearch(deps: ServerSearchDependencies): ServerSearch
     },
     run,
     forget() {
-      serverSearch.key = "";
+      if (serverSearchTimer !== null) deps.clock.clearTimeout(serverSearchTimer);
+      serverSearchTimer = null;
+      serverSearch = { key: "", ticket: serverSearch.ticket + 1, loading: false, failed: "",
+        hits: [], transcriptHits: [], scopes: [], dismissed: new Map(), examined: 0, resume: null };
     },
     allChannels: () => searchAllChannels,
     chooseAllChannels(on) {

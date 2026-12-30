@@ -264,7 +264,8 @@ declare namespace VibeTalk {
    */
   interface CatchupResponse {
     /**
-     * Which backend answered, said out loud so a page can never imply a model it did not get.
+     * Which backend wrote the standing text, said out loud so a page can never imply a model it
+     * did not get. Empty where the server wrote the words itself and called no model (`#3457`).
      */
     backend: string;
     /**
@@ -279,6 +280,12 @@ declare namespace VibeTalk {
      */
     cited_ids?: MessageId[];
     /**
+     * The wire dialect that call spoke, where its backend has one: `anthropic` or `vertex` on
+     * `messages_api` (`#3457`). Absent elsewhere, and absent from an answer an older server
+     * gave, whose dialect nobody recorded — a page mustn't call that one Anthropic.
+     */
+    dialect?: string | null;
+    /**
      * One link per unread message covered, oldest first.
      */
     footer_links: CatchupFooterLink[];
@@ -292,7 +299,7 @@ declare namespace VibeTalk {
      */
     markable_ids: MessageId[];
     /**
-     * The model it asked.
+     * The model that answered, empty where its backend named none.
      */
     model: string;
     /**
@@ -1386,7 +1393,7 @@ declare namespace VibeTalk {
    */
   interface DiscussSummary {
     /**
-     * Which backend answered.
+     * Which backend wrote the standing text.
      */
     backend: string;
     /**
@@ -1408,6 +1415,11 @@ declare namespace VibeTalk {
      */
     created_ms: number;
     /**
+     * The wire dialect that call spoke, where its backend has one (`#3457`). Absent in records
+     * saved before the field existed, whose `messages_api` therefore names no provider.
+     */
+    dialect?: string | null;
+    /**
      * One link per covered message, oldest first.
      */
     footer_links: CatchupFooterLink[];
@@ -1422,7 +1434,7 @@ declare namespace VibeTalk {
      */
     markable_ids: MessageId[];
     /**
-     * The model it asked.
+     * The model that answered, empty where its backend named none.
      */
     model: string;
     /**
@@ -1514,6 +1526,484 @@ declare namespace VibeTalk {
    * Which composer a synced draft belongs to. `#1840 vibe-talk-draft-sync-across-devices`.
    */
   type DraftScope = "main" | "discuss";
+
+  /**
+   * One dependency the server checked for a definition
+   * (`#3462 wtf-grounding-page`).
+   */
+  interface GlossaryDependencyView {
+    /**
+     * Its one-line definition, where one stands, so the row opens
+     * in place without another request.
+     */
+    definition: string | null;
+    /**
+     * One for a term the definition itself names, and so on.
+     */
+    depth: number;
+    /**
+     * `reviewed` or `dynamic`, where a definition stands.
+     */
+    origin: string | null;
+    /**
+     * Why it dangles or wasn't finished: `no_definition`, `cycle`,
+     * `missing_dependency`, `inaccessible_source` or
+     * `closure_bound`. Absent where it holds.
+     */
+    reason: string | null;
+    /**
+     * Its source, where the definition names one. The row's status
+     * says whether the server could still link it; a message the
+     * disposable cache dropped may still open upstream, so the
+     * address isn't thrown away with the verdict.
+     */
+    source: GlossarySourceView | null;
+    /**
+     * `grounded`, `dangling` or `unattempted`. A checked term can
+     * still read unattempted where the bound left its own
+     * dependencies unchecked.
+     */
+    status: string;
+    /**
+     * The term the definition leans on, as written.
+     */
+    term: string;
+  }
+
+  /**
+   * The answer of `GET /api/v1/channels/{channel_id}/glossary/grounding`:
+   * whether one term's dependencies held at one instant (`#3462`).
+   */
+  interface GlossaryGroundingResponse {
+    /**
+     * The bounded closure, with the instant its meanings were
+     * selected at.
+     */
+    grounding: GlossaryGroundingView;
+    /**
+     * The term as displayed.
+     */
+    term: string;
+  }
+
+  /**
+   * Whether a definition's dependencies hold, checked by the server
+   * over a bounded closure (`#3462 wtf-grounding-page`).
+   *
+   * The page can't rebuild this: a term nobody defined isn't in the
+   * term list at all, and which meaning of a dependency stood depends
+   * on the instant being asked about. `grounded` means no registered
+   * or answer-named term is left in the closure, which still
+   * undercounts pidgin nobody has registered yet.
+   */
+  interface GlossaryGroundingView {
+    /**
+     * The instant the meanings were selected at, in Unix
+     * milliseconds, where a dated check asked for one. Absent for
+     * the standing glossary. Source links are checked now either
+     * way, since the cache can't say what it held then.
+     */
+    at_ms: number | null;
+    /**
+     * Dependencies checked, direct ones first and each once, at
+     * most the server's bound of them.
+     */
+    dependencies: GlossaryDependencyView[];
+    /**
+     * Why it dangles or wasn't finished, in the dependency rows'
+     * vocabulary. Absent where it holds.
+     */
+    reason: string | null;
+    /**
+     * `grounded`, `dangling` or `unattempted`. A proven dangling
+     * dependency decides the verdict even where the bound left
+     * other work unchecked, because checking more couldn't close
+     * that one; only an otherwise-clean closure reads unattempted.
+     */
+    status: string;
+    /**
+     * Distinct dependencies the walk reached the name of and the
+     * bound left unchecked. Their own dependencies weren't read,
+     * so this is the known remainder rather than everything more
+     * checking would have found.
+     */
+    unattempted: number;
+  }
+
+  /**
+   * The body of `POST /api/v1/channels/{channel_id}/glossary/lookup`.
+   * `#2156 vibe-talk-wtf-glossary-lookup`.
+   */
+  interface GlossaryLookupRequest {
+    /**
+     * The containing line as rendered, bounded by the server.
+     */
+    context: string | null;
+    /**
+     * The message the selection stands in, when known.
+     */
+    message_id: string | null;
+    /**
+     * The words the reader selected (at most 200 characters, 8 words).
+     */
+    selected: string;
+  }
+
+  /**
+   * The answer of one WTF lookup.
+   */
+  interface GlossaryLookupResponse {
+    /**
+     * True when an existing entry answered with no model call.
+     */
+    cached: boolean;
+    /**
+     * The one-line definition, when found.
+     */
+    definition: string | null;
+    /**
+     * Whether the found definition's dependencies hold (`#3462`).
+     * The press checks a bounded closure over the glossary as it
+     * stands, the definition it just filed included, and spends no
+     * model call on a dependency: the selected term comes back as
+     * soon as it's sourced, with what its words lean on said beside
+     * it rather than a one-step result reading as understood.
+     * Absent where nothing was found.
+     */
+    grounding: GlossaryGroundingView | null;
+    /**
+     * Why nothing was found, when `state` is `not_found`.
+     */
+    reason: string | null;
+    /**
+     * True when this press persisted a new dynamic entry.
+     */
+    saved: boolean;
+    /**
+     * The best source link, when found.
+     */
+    source: GlossarySourceView | null;
+    /**
+     * `found`, `not_found`, `evidence` for a retrieval probe, or
+     * `unattempted` where the model budget ran out first. The last
+     * one isn't a miss: it says nothing about whether a definition
+     * stands (`#3462`; it used to travel as `not_found`).
+     */
+    state: string;
+    /**
+     * The chosen logical term (may be shorter than the selection).
+     */
+    term: string;
+  }
+
+  /**
+   * One dated meaning of a term (`#3456 dated-glossary-definitions`).
+   */
+  interface GlossaryMeaningView {
+    /**
+     * One-line definition.
+     */
+    definition: string;
+    /**
+     * Terms this meaning's own text depends on.
+     */
+    dependencies: string[];
+    /**
+     * The date an answer named, `YYYY-MM-DD`, where the interval
+     * starts there. Shown as written.
+     */
+    from_date: string | null;
+    /**
+     * Where the interval starts, in Unix milliseconds. Absent for a
+     * reviewed entry, which stands at every date.
+     */
+    from_ms: number | null;
+    /**
+     * `reviewed` or `dynamic`.
+     */
+    origin: string;
+    /**
+     * The definition site, when one can still be named.
+     */
+    source: GlossarySourceView | null;
+    /**
+     * Whether `from_ms` is a definition date rather than the instant
+     * recording started.
+     */
+    start_known: boolean;
+    /**
+     * The next meaning's named date, where its interval starts there.
+     */
+    until_date: string | null;
+    /**
+     * Whether `until_ms` is the next meaning's definition date rather
+     * than the instant a clamped replacement was recorded, so the
+     * page doesn't call a recording a redefinition.
+     */
+    until_known: boolean;
+    /**
+     * Where the next meaning takes over, where one does.
+     */
+    until_ms: number | null;
+    /**
+     * Observed uses inside this interval. Endpoints per Daily run,
+     * so this counts observations, never every message.
+     */
+    uses: number;
+  }
+
+  /**
+   * A proposed redefinition nobody has decided.
+   */
+  interface GlossaryProposalView {
+    /**
+     * The proposed meaning, where a signal carried one.
+     */
+    definition: string | null;
+    /**
+     * Whether a person has to decide it.
+     */
+    requires_person: boolean;
+    /**
+     * Why it was proposed, strongest first.
+     */
+    signals: string[];
+    /**
+     * The site it rests on.
+     */
+    source: GlossarySourceView | null;
+  }
+
+  /**
+   * The source link of one glossary entry, for the popover.
+   */
+  interface GlossarySourceView {
+    /**
+     * In-app href, document key or `https` address, as `kind` says.
+     */
+    href: string;
+    /**
+     * `message`, `document`, or `link` for an outside definition site.
+     */
+    kind: string;
+    /**
+     * Human label, e.g. `message, Tue 09:51`.
+     */
+    label: string;
+  }
+
+  /**
+   * One known glossary term as served to the page.
+   */
+  interface GlossaryTermView {
+    /**
+     * Only the exact case links in message text.
+     */
+    case_sensitive: boolean;
+    /**
+     * The standing one-line definition.
+     */
+    definition: string;
+    /**
+     * The first use this server observed in this channel.
+     */
+    first_seen: GlossaryUseView | null;
+    /**
+     * Whether the standing meaning's dependencies hold (`#3462`).
+     * A term whose source moved, or whose definition leans on a
+     * term nobody defined, still serves — the reader may want its
+     * history, or to delete it — but it doesn't serve as known:
+     * this is what the link in a message, the popover and the
+     * glossary panel read before saying anything about it. An
+     * earlier meaning's verdict isn't in here, because which
+     * meaning of a dependency stood changes inside an interval;
+     * the grounding route answers for one instant.
+     */
+    grounding: GlossaryGroundingView;
+    /**
+     * The latest use this server observed in this channel.
+     */
+    latest_seen: GlossaryUseView | null;
+    /**
+     * Every dated meaning, oldest first, the standing one last. A
+     * reviewed term carries exactly one, undated, because reviewed
+     * wins at every date.
+     */
+    meanings: GlossaryMeaningView[];
+    /**
+     * `reviewed` (committed or per-channel file) or `dynamic` (WTF-learned).
+     */
+    origin: string;
+    /**
+     * Proposed redefinitions awaiting a decision. A proposal is
+     * never a meaning, so it stands beside them rather than in them.
+     */
+    proposals: GlossaryProposalView[];
+    /**
+     * The standing meaning's source, when it has one.
+     */
+    source: GlossarySourceView | null;
+    /**
+     * The term as displayed.
+     */
+    term: string;
+  }
+
+  /**
+   * The answer of `GET /api/v1/glossary/terms`: every term the page links.
+   */
+  interface GlossaryTermsResponse {
+    /**
+     * Known terms, reviewed first, then dynamic, each once by identity.
+     */
+    terms: GlossaryTermView[];
+  }
+
+  /**
+   * The answer of `GET
+   * /api/v1/channels/{channel_id}/glossary/understanding`: what this
+   * channel's recent Daily runs couldn't understand, newest first
+   * (`#3457`). Write scope, like the Discuss record itself, because
+   * these are the channel's own unknown words rather than definitions
+   * already served at read scope.
+   */
+  interface GlossaryUnderstandingResponse {
+    /**
+     * ET days the window covers.
+     */
+    days: number;
+    /**
+     * Runs in the window, newest first. Empty is no Daily run, not
+     * a week everything was understood.
+     */
+    runs: GlossaryUnderstandingRunView[];
+    /**
+     * Record lines that didn't parse.
+     */
+    torn_lines: number;
+  }
+
+  /**
+   * One Daily run in the drill-down.
+   */
+  interface GlossaryUnderstandingRunView {
+    /**
+     * Who answered the run's model calls, by role where they
+     * differed (`#3457`). A record that predates attribution reads
+     * as unattributed beside its configured model, because nobody
+     * can reconstruct the winner from it.
+     */
+    attribution: string;
+    /**
+     * Candidates the run judged, grounded ones included.
+     */
+    candidates: number;
+    /**
+     * ET day the period ended on, `YYYY-MM-DD`.
+     */
+    day: string;
+    /**
+     * Extractor the run was counted under.
+     */
+    extractor: string;
+    /**
+     * `reported`, `capped`, `unreported` or `not_applicable`.
+     */
+    measurement: string;
+    /**
+     * `summarised`, `empty`, `quiet_unproven` or `other`.
+     */
+    outcome: string;
+    /**
+     * Period end, Unix milliseconds.
+     */
+    period_end_ms: number;
+    /**
+     * Period start, Unix milliseconds.
+     */
+    period_start_ms: number;
+    /**
+     * Bodies the model was shown.
+     */
+    shown_messages: number;
+    /**
+     * Terms that need attention, bounded. Grounded terms aren't
+     * here; the glossary list beside this section carries them.
+     */
+    terms: GlossaryUnderstandingTermView[];
+    /**
+     * Attention terms past the bound, counted rather than dropped
+     * in silence.
+     */
+    terms_omitted: number;
+    /**
+     * A fetch or chunk bound cut the period.
+     */
+    truncated: boolean;
+    /**
+     * Unknown terms the run kept, meaningful only where it reported.
+     */
+    unknown_terms: number;
+    /**
+     * `summary` or `merge`, where a summary stood.
+     */
+    unknowns_source: string;
+  }
+
+  /**
+   * One term a Daily run couldn't call understood (`#3457
+   * understanding-metric-report`), as the authenticated drill-down
+   * names it. The daily page's export carries none of this: a rate
+   * says there's a problem, and these names are for the person who
+   * has to fix it, behind the page's own credential.
+   */
+  interface GlossaryUnderstandingTermView {
+    /**
+     * Whether the warm-up the model saw carried it. Absent from a
+     * record an older build wrote, which didn't say.
+     */
+    in_warmup: boolean | null;
+    /**
+     * Occurrences in the bodies the model was shown.
+     */
+    occurrences: number;
+    /**
+     * `reviewed` or `learned`, where a definition stands.
+     */
+    origin: string | null;
+    /**
+     * Why it dangles, where it does.
+     */
+    reason: string | null;
+    /**
+     * The metric's exact status: `reported_unknown_defined`,
+     * `dangling`, `capped`, `ineligible` or
+     * `unmeasured_no_unknown_heading`.
+     */
+    status: string;
+    /**
+     * The term as the run met it.
+     */
+    term: string;
+    /**
+     * Whether the model itself reported it unknown.
+     */
+    unknown: boolean;
+  }
+
+  /**
+   * One observed use of a term, as the page shows it.
+   */
+  interface GlossaryUseView {
+    /**
+     * When the message was written, in Unix milliseconds.
+     */
+    at_ms: number;
+    /**
+     * The message, linked in-app.
+     */
+    source: GlossarySourceView;
+  }
 
   /**
    * What a message's first line says about it, lifted out for the row's header. `#242
@@ -5107,6 +5597,11 @@ declare namespace VibeTalk {
     DocumentFetchError: DocumentFetchError;
     RenderedBodiesRequest: RenderedBodiesRequest;
     RenderedBodiesResponse: RenderedBodiesResponse;
+    GlossaryLookupRequest: GlossaryLookupRequest;
+    GlossaryLookupResponse: GlossaryLookupResponse;
+    GlossaryTermsResponse: GlossaryTermsResponse;
+    GlossaryGroundingResponse: GlossaryGroundingResponse;
+    GlossaryUnderstandingResponse: GlossaryUnderstandingResponse;
   }
 
   /** A contract type a peer may extend with new `type` tags. */

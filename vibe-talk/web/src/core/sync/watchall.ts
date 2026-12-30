@@ -7,7 +7,9 @@
 // only a call, is told where the legacy script opens the section.
 
 import type { ClockPort } from "../../ports/index.ts";
-import { readEventStream } from "./events.ts";
+import { createCredentialSession } from "../api/index.ts";
+import type { CredentialSession } from "../api/index.ts";
+import { letGoOfStreamBody, readEventStream, streamRefusal } from "./events.ts";
 import type { EventFrame, TextChunkDecoder } from "./events.ts";
 import type { StreamResponse } from "./follow.ts";
 import { LIVE_RETRY_MS, createStreamGeneration } from "./streams.ts";
@@ -38,6 +40,8 @@ export interface WatchAllDependencies<A extends Abortable = Abortable> {
   unsupported(): void;
   /** Run the read loop, its failures caught quietly (`guardQuietly`). */
   guard(run: () => Promise<void>): void;
+  /** The credential every transport captures (`#3469` review), as the channel stream's. */
+  credential?: CredentialSession;
 }
 
 /** The stream of every channel: its commands and questions. */
@@ -58,6 +62,7 @@ export interface WatchAll {
 
 /** Following nothing, on a server not yet known to lack the stream. */
 export function createWatchAll<A extends Abortable>(deps: WatchAllDependencies<A>): WatchAll {
+  const credential = deps.credential ?? createCredentialSession(deps.token, () => {});
   /** Bumped on every start and stop, as the channel stream's is (`createChannelFollow`). */
   const watchAllGeneration = createStreamGeneration();
   /** The cursor of the last event it delivered, sent back as `Last-Event-ID` on a reconnect. */
@@ -100,7 +105,10 @@ export function createWatchAll<A extends Abortable>(deps: WatchAllDependencies<A
         if (generation !== watchAllGeneration.current()) return;
         deps.dropped((error as Error).message);
       }
-      if (generation !== watchAllGeneration.current() || ended === "unsupported") return;
+      if (generation !== watchAllGeneration.current() || ended === "unsupported" || ended === "refused") {
+        watchAllAttached = false;
+        return;
+      }
       watchAllAttached = false;
       // A reset is answered at once, from now: the gap has been said, and waiting would widen it.
       if (ended === "reset") continue;
@@ -113,31 +121,68 @@ export function createWatchAll<A extends Abortable>(deps: WatchAllDependencies<A
 
   /**
    * One attach of the stream of every channel, until it ends. Answers how: `unsupported` for a server
-   * without it, `reset` when it said the gap cannot be filled, `ended` otherwise.
+   * without it, `reset` when it said the gap cannot be filled, `refused` where the
+   * credential may not or no longer stands, `ended` otherwise.
    */
-  async function readWatchAll(generation: number): Promise<"unsupported" | "reset" | "ended"> {
-    const headers: Record<string, string> = { Authorization: `Bearer ${deps.token()}` };
+  async function readWatchAll(generation: number): Promise<"unsupported" | "reset" | "ended" | "refused"> {
+    const capture = credential.capture();
+    // As the channel stream's: a replacement just noticed, no token, or a
+    // refused one attaches nothing, and the loop ends on refused.
+    if (!capture) return "refused";
+    const headers: Record<string, string> = { Authorization: `Bearer ${capture.token}` };
     if (watchAllLastEventId) headers["Last-Event-ID"] = watchAllLastEventId;
     const resumed = Boolean(watchAllLastEventId);
     const abort = deps.abortable();
     watchAllAbort = abort;
-    const response = await deps.open("/api/v1/live/stream", headers, abort);
-    if (generation !== watchAllGeneration.current()) return "ended";
+    // `#3469`: deliberately never flagged with `include_system`, whatever the toggle says.
+    // This stream draws nothing — it relays other channels' news into a call and nothing else —
+    // so flagging it would only feed infrastructure to a call the reader never asked to hear it in.
+    let response: StreamResponse;
+    try {
+      response = await deps.open("/api/v1/live/stream", headers, abort);
+    } catch (error) {
+      if (!credential.stands(capture)) return "refused";
+      throw error;
+    }
+    // `stopWatchAll` usually aborts this attach, but a browser without one leaves the
+    // same held-open connection the channel stream did (`#3469` review).
+    if (generation !== watchAllGeneration.current() || !credential.stands(capture)) {
+      letGoOfStreamBody(response.body);
+      return generation === watchAllGeneration.current() ? "refused" : "ended";
+    }
     if (response.status === 404) {
       watchAllSupported = false;
       deps.unsupported();
       return "unsupported";
     }
     if (!response.ok) {
+      // As the channel stream's refusal: an invalid token ends the session here,
+      // and a scoped one isn't retried — nor remembered as a server without the
+      // stream, since a credential proved later may use it.
+      const refusal = await streamRefusal(response, credential, capture);
+      if (refusal || !credential.stands(capture)) {
+        if (refusal === "scoped") deps.dropped(`it was refused (HTTP ${response.status})`);
+        return "refused";
+      }
       throw new Error(`it was refused (HTTP ${response.status})`);
     }
+    credential.noteAnswered(capture);
     const body = response.body;
     if (!body || typeof body.getReader !== "function") {
       throw new Error("this browser cannot read a streaming response");
     }
     watchAllAttached = true;
     watchAllResumed = resumed;
-    return readEventStream(body.getReader(), () => generation === watchAllGeneration.current(), onWatchAllFrame, deps.decoder());
+    let ended: "reset" | "ended";
+    try {
+      ended = await readEventStream(body.getReader(),
+        () => generation === watchAllGeneration.current() && credential.stands(capture),
+        onWatchAllFrame, deps.decoder());
+    } catch (error) {
+      if (!credential.stands(capture)) return "refused";
+      throw error;
+    }
+    return credential.stands(capture) ? ended : "refused";
   }
 
   /**

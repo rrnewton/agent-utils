@@ -55,6 +55,7 @@ export interface ChannelDirectoryDependencies {
   lookup(id: string): HTMLElement;
   /** A request to the page's server (`api`). */
   request(path: string, options?: { method: string; body?: unknown }): Promise<unknown>;
+  captureCredential?(): () => boolean;
   /** Whether the channel with this id is on the list (`knownChannel`). */
   known(id: string): boolean;
   /** Open one of the channel box's panels, or none (`showChannelPanel`). */
@@ -142,6 +143,7 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
    * a new number, and an answer for an older number is dropped when it arrives. Typing "rel", then
    * "release", must end showing the "release" results however the two requests race.
    */
+  const capture = (): (() => boolean) => deps.captureCredential?.() ?? (() => true);
   const channelDirectory: {
     query: string; entries: DirectoryEntry[]; nextCursor: string | null; truncated: boolean; partial: boolean;
     asOfMs: number | null; loading: boolean;
@@ -292,6 +294,7 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
    * than saying page three failed.
    */
   async function load(more: boolean): Promise<void> {
+    if (!capture()()) return;
     if (!more) channelDirectory.generation += 1;
     const cursor = more ? channelDirectory.nextCursor : null;
     if (more && !cursor) return;
@@ -321,12 +324,12 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
   }
 
   /** Arm the one repoll of a pending request (`#3201`): unseen, it asks nothing and waits again. */
-  function armPending(request: OwedDirectoryRequest, generation: number): void {
+  function armPending(request: OwedDirectoryRequest, generation: number, stands: () => boolean): void {
     stopPending();
     channelDirectory.pendingTimer = deps.setTimeout(() => {
       channelDirectory.pendingTimer = null;
-      if (generation !== channelDirectory.generation || channelDirectory.owed !== request) return;
-      if (!deps.listShown()) return armPending(request, generation);
+      if (generation !== channelDirectory.generation || !stands() || channelDirectory.owed !== request) return;
+      if (!deps.listShown()) return armPending(request, generation, stands);
       void loadPage(request, true);
     }, DIRECTORY_TICK_MS);
   }
@@ -341,6 +344,8 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
    * standing instead of counting a local read every second.
    */
   async function loadPage(request: OwedDirectoryRequest, quiet: boolean): Promise<void> {
+    const stands = capture();
+    if (!stands()) return;
     const generation = channelDirectory.generation;
     channelDirectory.loading = true;
     channelDirectory.failed = false;
@@ -353,7 +358,7 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
       const startedAt = deps.now();
       const tick = (): void => {
         channelDirectory.ticker = null;
-        if (generation !== channelDirectory.generation || !channelDirectory.loading) return;
+        if (generation !== channelDirectory.generation || !stands() || !channelDirectory.loading) return;
         said.textContent = directoryWaitWords(request.asking, deps.now() - startedAt, deps.serviceName());
         channelDirectory.ticker = deps.setTimeout(tick, DIRECTORY_TICK_MS);
       };
@@ -363,7 +368,7 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     try {
       payload = await deps.request(request.path) as DirectoryPage;
     } catch (error) {
-      if (generation !== channelDirectory.generation) return;
+      if (generation !== channelDirectory.generation || !stands()) return;
       stopTicker();
       channelDirectory.loading = false;
       channelDirectory.failed = true;
@@ -375,7 +380,7 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
       deps.lookup("channel-directory-retry").hidden = directoryFailureIsFinal(error as DirectoryFailure);
       return;
     }
-    if (generation !== channelDirectory.generation) return;
+    if (generation !== channelDirectory.generation || !stands()) return;
     stopTicker();
     channelDirectory.loading = false;
     const entries = Array.isArray(payload && payload.entries) ? (payload as { entries: DirectoryEntry[] }).entries : [];
@@ -402,7 +407,7 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
       }
       render();
       said.textContent = directorySummary(channelDirectory, deps.serviceName());
-      armPending(request, generation);
+      armPending(request, generation, stands);
       return;
     }
     channelDirectory.owed = null;
@@ -413,6 +418,7 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     // More, bounded so a listing that never completes cannot loop the page.
     if (directoryShouldContinue(channelDirectory) && deps.listShown()
       && channelDirectory.autoContinues < DIRECTORY_AUTO_CONTINUES) {
+      if (!stands()) return;
       channelDirectory.autoContinues += 1;
       await load(true);
     }
@@ -432,7 +438,7 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
    * once more. One retry, as a send makes (`#2614 vibe-talk-send-auto-retry`): if it is refused too,
    * the row offers Try again.
    */
-  function scheduleRetry(entry: DirectoryEntry, failure: AddFailure, delay: number, provider: string | null): void {
+  function scheduleRetry(entry: DirectoryEntry, failure: AddFailure, delay: number, provider: string | null, stands: () => boolean): void {
     const said = deps.lookup("channel-directory-add-state");
     const retry: AddRetry = { entry, failure, at: deps.now() + delay, provider, timer: null, ticker: null };
     channelDirectory.retrying.set(entry.source, retry);
@@ -441,7 +447,7 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     };
     const tick = (): void => {
       retry.ticker = null;
-      if (channelDirectory.retrying.get(entry.source) !== retry) return;
+      if (!stands() || channelDirectory.retrying.get(entry.source) !== retry) return;
       // Left unseen (Settings closed), the retry stops: it never goes where nobody can Cancel it.
       if (!deps.listShown()) return cancelRetry(entry);
       render();
@@ -450,7 +456,7 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     };
     retry.timer = deps.setTimeout(() => {
       retry.timer = null;
-      if (channelDirectory.retrying.get(entry.source) !== retry) return;
+      if (!stands() || channelDirectory.retrying.get(entry.source) !== retry) return;
       if (!deps.listShown()) return cancelRetry(entry);
       dropRetry(entry.source);
       void deps.guard(() => addEntry(entry, true, retry.provider))();
@@ -488,16 +494,31 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
    * answer) only when the picker has the channel; not added, or "could not be confirmed" when the
    * list could not be read again, otherwise, and never a claim the picker cannot show.
    */
-  async function settleFromServer(entry: DirectoryEntry, failure: AddFailure): Promise<void> {
+  async function settleFromServer(entry: DirectoryEntry, failure: AddFailure, stands: () => boolean): Promise<void> {
     const resets = channelDirectory.resets;
     let listRead = true;
+    let list: unknown = null;
     try {
-      deps.adoptChannelList(await deps.request("/api/v1/channels"));
+      list = await deps.request("/api/v1/channels");
     } catch (_error) {
       listRead = false;
     }
+    // `#3469` surfaces review: whose work this is, asked between the two
+    // requests and before anything is adopted. The catch used to swallow
+    // whatever the list read threw and read the directory anyway, so a
+    // token another tab swapped while the first read travelled got a fresh
+    // directory read under the unproven replacement — entries drawn and
+    // all, since the check after the load only stopped what came next. A
+    // refused token was quieter: the client stood the load down, and its
+    // failure path left an owed request and a failure sentence over the
+    // clear. A reset landing in the microtask after the client's last
+    // check is the same crossing on the success path, which is why the
+    // list isn't adopted inside the try either.
+    if ((resets !== channelDirectory.resets || !stands())) return;
+    if (listRead) deps.adoptChannelList(list);
+    if ((resets !== channelDirectory.resets || !stands())) return;
     await load(false);
-    if (resets !== channelDirectory.resets) return;
+    if ((resets !== channelDirectory.resets || !stands())) return;
     const fresh = channelDirectory.entries.find((one) => one.source === entry.source);
     const said = deps.lookup("channel-directory-add-state");
     if (fresh && fresh.channel_id && deps.known(String(fresh.channel_id))) {
@@ -510,6 +531,10 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
       // channel, so the picker draws again.
       deps.pickerHidden.set(String(fresh.channel_id), false);
       deps.fillReadingSelect();
+      // The second fill can forget nested here (`#3469`), as the adoption
+      // above could: no refusal is cleared, no entry marked added and no
+      // line written for a credential that went inside it.
+      if ((resets !== channelDirectory.resets || !stands())) return;
       channelDirectory.refused.delete(entry.source);
       const lost = addOutcomeUnknown(failure);
       if (lost) channelDirectory.addedHere.add(entry.source);
@@ -541,6 +566,8 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     dropRetry(entry.source);
     channelDirectory.refused.delete(entry.source);
     channelDirectory.unsure.delete(entry.source);
+    const stands = capture();
+    if (!stands()) return;
     const resets = channelDirectory.resets;
     const leaves = channelDirectory.leaves;
     // `#2797` (ui-rules R12): what an add says goes on its own line BELOW the list, so a sentence
@@ -566,27 +593,41 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
       // carrying the list does, or the list read again. The list emptied for another service while
       // this was on its way: nothing of it is drawn there. The reader left the list: no retry, and
       // nothing read again for a list nobody is looking at.
-      if (resets !== channelDirectory.resets) return render();
+      if ((resets !== channelDirectory.resets || !stands())) return render();
       const failure = error as AddFailure;
       const looking = leaves === channelDirectory.leaves && deps.listShown();
       const delay = retried || !looking ? null : addRetryDelay(failure);
       if (delay !== null) {
-        scheduleRetry(entry, failure, delay, provider);
+        scheduleRetry(entry, failure, delay, provider, stands);
       } else if (looking && (addConflictClaimsListed(failure) || addOutcomeUnknown(failure))) {
-        await settleFromServer(entry, failure);
+        await settleFromServer(entry, failure, stands);
       } else {
         refuse(entry, failure);
       }
       return;
     }
     channelDirectory.adding.delete(entry.source);
+    // `#3469` surfaces review: the same order the settle path takes. This
+    // used to clear the hide and adopt the list before asking whose list
+    // it still was, so a forget landing in the microtask after the
+    // client's last check got the old credential's channel list adopted
+    // over it. The price is the service switch, which resets Browse too:
+    // an add answered after one no longer adopts its list or clears a
+    // stale hide here, so the next client-config carries the list and a
+    // hide that landed after a removal can still keep the channel under
+    // Hidden until the reader puts it back.
+    if ((resets !== channelDirectory.resets || !stands())) return render();
     // `#3418`: a browsed add does what Put back does, as Help says, so it clears a hide that
     // landed after another device removed the channel. Before the list is adopted, and
     // whoever is looking by now, because the channel is back on the server's list either way.
     if (payload.channel && payload.channel.id) deps.pickerHidden.set(String(payload.channel.id), false);
-    // The server's list is the truth whoever is looking; the rest is this list's, if it still is.
     deps.adoptChannelList(payload);
-    if (resets !== channelDirectory.resets) return render();
+    // The settle's order behind the adoption too (`#3469`): filling the
+    // reading picker can run the whole forget nested in this landing,
+    // and the row state, the point and the box behind it aren't the
+    // replacement's. Plainly, not `render()` — the forget cleared the
+    // directory, and drawing it only puts furniture back.
+    if ((resets !== channelDirectory.resets || !stands())) return;
     channelDirectory.addedHere.add(entry.source);
     entry.tracked = true;
     entry.channel_id = payload.channel && payload.channel.id ? String(payload.channel.id) : null;
@@ -606,12 +647,19 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     }
     keepingListInPlace(() => {
       if (entry.channel_id) deps.pointSettingsAt(entry.channel_id);
+      // Choosing a service redraws the box itself (`#3469`), so the point
+      // gets its own check rather than only the box getting one.
+      if (!stands()) return;
       // The box onto the channel just added, as the add form does: with one chat service
       // `pointSettingsAt` only sets the picker, which fires nothing, and who is who names its channel
       // (`#402 who-is-who-channel-box`), so a box left drawn for the last channel says so in words.
       deps.renderChannelBox();
       render();
     });
+    // No check between the box and `render()`: the rows are local, and a
+    // forget inside the box reset them empty, so drawing them puts
+    // nothing back. The sentence is the act that answers to the capture.
+    if (!stands()) return;
     // Named from the answer, for the reason the add form gives.
     const added = deps.channelName(payload.channel || { label });
     said.textContent = `Added. "${added}" is now in the channel picker.`;

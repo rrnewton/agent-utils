@@ -8,7 +8,9 @@ import type { Message } from "../../contract/index.ts";
 import type { UnpackChoice } from "../../core/channels/index.ts";
 import { UNPACK_MODE_NAMES, UNPACK_MODE_SAID, UNPACK_SCOPE_NAMES } from "../../present/rows/index.ts";
 import type { CardBinding } from "../../present/rows/index.ts";
-import { rowShown } from "./rows.ts";
+import { dressSystemMark, rowShown, systemChip } from "./rows.ts";
+import { systemKind } from "../../core/channels/index.ts";
+import type { SystemMark } from "../../core/channels/index.ts";
 import { childByClass, nodeWithin, setAttributeIfChanged, setTextIfChanged } from "../dom/index.ts";
 import { fillCardText, markCardLayout } from "./cards.ts";
 
@@ -472,7 +474,7 @@ function sideCard({ choice, view = cardView(choice), text, summarized, root, age
   const ageSpan = document.createElement("span");
   ageSpan.className = "side-card-age";
   ageSpan.textContent = age;
-  facts.append(ageSpan);
+  facts.append(ageSpan, systemChip());
   (row as HTMLLIElement & { cardAge?: HTMLElement }).cardAge = ageSpan;
   // `#479 message-time-full-date`. Hovering a card's age says the day it last moved, whole.
   const lastMoved = Number.isFinite(choice.at) ? choice.at : choice.started;
@@ -487,6 +489,11 @@ function sideCard({ choice, view = cardView(choice), text, summarized, root, age
     // `#2691`: where the cards unpack, "N unread" stands every unread open under the card.
     cardsCycle() ? () => unpackUnreads(now().id) : undefined);
   row.append(button, facts, open);
+  // `#3469`: marked where it stands, in the facts line, and neither unread
+  // nor thread-read above — the two attributes a card's consumers read.
+  // After the append: the dress finds the chip in the row, and dressed
+  // before it, a fresh card carried `data-system` with no word beside it.
+  dressSystemMark(row, systemKind(choice as SystemMark));
   // A press on the card's facts, or on its edge round the buttons, is a press on the card. Its two
   // buttons answer their own.
   row.addEventListener("click", (event) => {
@@ -541,6 +548,7 @@ function countSideCard(row: HTMLElement, { choice, age, replies, unread, read, s
   }
   if (row.hasAttribute("data-unread") !== Boolean(unread)) row.toggleAttribute("data-unread", Boolean(unread));
   if (row.hasAttribute("data-thread-read") !== Boolean(read)) row.toggleAttribute("data-thread-read", Boolean(read));
+  dressSystemMark(row, systemKind(choice as SystemMark));
   const was = childByClass(row, "side-card-open");
   if (was) was.replaceWith(cardOpener("side-card", replies, unread, () => guardQuietly(() => enterCard(choice.id, choice.summary, row))(), choice.binding || null,
     cardsCycle() ? () => unpackUnreads(choice.id) : undefined));

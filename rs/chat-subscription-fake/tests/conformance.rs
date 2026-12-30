@@ -141,6 +141,8 @@ fn statically_linked_backend_obeys_conformance_contract() {
         [FakeSubscriptionAuthority {
             channel_ids: vec!["channels/conformance".to_owned()],
             allowed_senders: vec!["users/owner".to_owned()],
+            relay_senders: Vec::new(),
+            system_senders: Vec::new(),
             resume_from: Some("durable-before".to_owned()),
             backend_configuration: request().backend_configuration().cloned(),
         }]

@@ -344,6 +344,10 @@ export interface ElementById {
   "glossary-popover-close": HTMLButtonElement;
   "glossary-popover-define": HTMLButtonElement;
   "glossary-popover-delete": HTMLButtonElement;
+  "glossary-popover-dependencies": HTMLUListElement;
+  "glossary-popover-grounding": HTMLDivElement;
+  "glossary-popover-grounding-more": HTMLParagraphElement;
+  "glossary-popover-grounding-state": HTMLParagraphElement;
   "glossary-popover-hide": HTMLButtonElement;
   "glossary-popover-link": HTMLAnchorElement;
   "glossary-popover-open": HTMLButtonElement;
@@ -397,6 +401,7 @@ export interface ElementById {
   "help-link-speech-prep": HTMLButtonElement;
   "help-link-storage": HTMLButtonElement;
   "help-link-summaries": HTMLButtonElement;
+  "help-link-system-messages": HTMLButtonElement;
   "help-link-voice-instructions": HTMLButtonElement;
   "help-link-voice-send": HTMLButtonElement;
   "help-live-messages": HTMLDetailsElement;
@@ -412,6 +417,7 @@ export interface ElementById {
   "help-speech-prep": HTMLDetailsElement;
   "help-storage": HTMLDetailsElement;
   "help-summaries": HTMLDetailsElement;
+  "help-system-messages": HTMLDetailsElement;
   "help-voice-instructions": HTMLDetailsElement;
   "help-voice-send": HTMLDetailsElement;
   "hidden-channel-list": HTMLUListElement;
@@ -762,6 +768,7 @@ export interface ElementById {
   "settings-voice-agent-title": HTMLHeadingElement;
   "settings-wit-audio": HTMLOptionElement;
   "settings-wit-voice": HTMLSelectElement;
+  "show-system-messages": HTMLInputElement;
   "side-cancel": HTMLButtonElement;
   "side-cards": HTMLUListElement;
   "side-clear-backlog": HTMLButtonElement;
@@ -847,6 +854,7 @@ export interface ElementById {
   "summarizer-health-full-text": HTMLSpanElement;
   "summarizer-health-marker": HTMLButtonElement;
   "summary-note": HTMLParagraphElement;
+  "system-messages-unavailable": HTMLParagraphElement;
   "talk": HTMLButtonElement;
   "talk-label": HTMLSpanElement;
   "talk-note": HTMLSpanElement;

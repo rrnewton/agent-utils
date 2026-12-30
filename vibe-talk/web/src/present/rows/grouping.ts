@@ -4,7 +4,7 @@
 // one" note). Only drawn: the data model stays one-to-one with the chat service.
 
 import type { Message } from "../../contract/index.ts";
-import { threadOf } from "../../core/channels/index.ts";
+import { isSystemMessage, threadOf } from "../../core/channels/index.ts";
 import { messageDate } from "../time/index.ts";
 
 /** How close two messages have to be to be shown as one. */
@@ -72,6 +72,14 @@ function joinsGroup(previous: Message | null | undefined, message: Message, comb
   if (isNoise(previous) !== isNoise(message)) {
     return false;
   }
+  // `#3469 system-messages-page`: infrastructure and ordinary work are two
+  // rows for the same reason. A thread keeps most of them apart already,
+  // but an unanswered weekly root and an ordinary message from the same
+  // bridge account can fall inside the window, and a mixed row would have
+  // no honest System mark, Done button or read state.
+  if (isSystemMessage(previous) !== isSystemMessage(message)) {
+    return false;
+  }
   // `#3216 vibe-talk-archive-comes-back`: as with noise, an archived message and an unread
   // one are two rows. Combined, the row is archived only when every part is, so a delayed
   // second half (a lagging stream, a reply a later page brings) put a message the reader
@@ -88,4 +96,7 @@ function joinsGroup(previous: Message | null | undefined, message: Message, comb
   return gap >= 0 && gap <= GLOM_WINDOW_MS;
 }
 
-export { GLOM_WINDOW_MS, isNoise, joinsGroup };
+// Re-exported for the views that may name present/rows but not core/channels
+// (the voice call's relay, read-aloud's preparation), so the stamp still has
+// one reader rather than a copy per layer.
+export { GLOM_WINDOW_MS, isNoise, isSystemMessage, joinsGroup };

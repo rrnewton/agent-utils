@@ -88,8 +88,21 @@ export interface PullToRefreshDependencies {
   takeDeferredOlder(): void;
   /** A step back owed is forgotten: the refresh reads instead. */
   undeferOlder(): void;
-  /** Read the channel. */
-  loadDiscord(options: { reason?: string; keepPosition?: boolean; readAs?: string }): Promise<unknown>;
+  /**
+   * Read the channel. False where the credential went before or during
+   * the read (`#3469`): the page was cleared under the pull, so there's
+   * no refresh to report. Every other way out is true, a queued read
+   * included, and an ordinary failure throws while the credential stands.
+   */
+  loadDiscord(options: { reason?: string; keepPosition?: boolean; readAs?: string }): Promise<boolean>;
+  /**
+   * Capture the credential one pull belongs to (`#3469`); absent in
+   * doubles, where no credential can go. The wait on a read in flight
+   * gets no boolean back, so without this a recovery landing during
+   * its polling could still produce an "Updated" read off the
+   * replacement's freshness against the old newest row.
+   */
+  captureCredential?(): () => boolean;
   /** The id of the newest message the list holds, or null. */
   newestId(): unknown;
   /** Say `text` on the status line. */
@@ -331,12 +344,19 @@ export function createPullToRefresh(deps: PullToRefreshDependencies): PullToRefr
     // Held where it armed, rather than snapping back to the edge as the finger lifts.
     renderPull("busy", { travel: PULL_ARM_PX });
     const before = deps.newestId();
+    let stood = false;
     try {
       // No `keepPosition`: a user-initiated refresh goes to the newest message. See the note above.
-      await deps.loadDiscord({ reason: "pull" });
+      stood = await deps.loadDiscord({ reason: "pull" });
     } finally {
       renderPull(null);
     }
+    // `#3469`: the credential went, so the clear took the rows this pull
+    // was about and the newest id with them. Compared against nothing,
+    // that read as "nothing new since the last read" — a refresh reported
+    // over a page nobody had refreshed. The refusal or the sign-in says
+    // what happened; the pull has nothing to add.
+    if (!stood) return;
     // ...and SAYS what it found. A refresh that finds nothing looks exactly like a refresh that
     // never happened, which is the half of this the issue is most explicit about.
     deps.setStatus(
@@ -362,8 +382,15 @@ export function createPullToRefresh(deps: PullToRefreshDependencies): PullToRefr
       newest: deps.newestId(),
     };
     let failure: unknown = null;
+    // Whose pull this is, before the wait that answers no boolean
+    // (`#3469`): a capture that doesn't stand at once noticed the swap
+    // and ran the forget, so there's nothing to refresh or report.
+    const stands = deps.captureCredential ? deps.captureCredential() : () => true;
+    let stoodDown = !stands();
     try {
-      if (deps.fetchInFlight()) {
+      if (stoodDown) {
+        // The clear owns the page; the check below takes the affordance away.
+      } else if (deps.fetchInFlight()) {
         // A poll, the live stream's catch-up or the cold start's re-read — on the wire when the
         // finger landed, or begun while it was down. It is reading the view on screen now, which is
         // what the reader asked for; a second read queued behind it would only ask again.
@@ -371,10 +398,18 @@ export function createPullToRefresh(deps: PullToRefreshDependencies): PullToRefr
           await new Promise((resolve) => setTimeout(resolve, PULL_WAIT_MS));
         }
       } else {
-        await deps.loadDiscord({ keepPosition: true, readAs: "pull" });
+        stoodDown = !(await deps.loadDiscord({ keepPosition: true, readAs: "pull" }));
       }
     } catch (error) {
       failure = error;
+    }
+    // `#3469`: as at the top. The freshness the result would be read off
+    // is whatever stands after the clear, not this read's, so standing
+    // down takes the affordance away rather than stamping "Updated", or
+    // "Refresh failed", over a page this pull never read.
+    if (stoodDown || !stands()) {
+      renderPull(null);
+      return;
     }
     showPullResult(failure !== null, asked);
     if (failure !== null) {

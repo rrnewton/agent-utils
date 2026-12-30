@@ -18,7 +18,7 @@ import { cycleView, CALL, CAPTURE_RESUME_MS, CHANNEL, CLEAR_ARMED_MS, DEFAULT_PO
   sourceStringTable, speakRelay, speech, spokenDraft, sseMessage, startChatting, startNeutralCall,
   startTalking, startTalkingNamed, state, statusText, test, threadData, turnDone, untilDeepLink,
   vendorAccepts, voicePostPrefixView, voicePromptView, watchTurns, withEarlierConversation, words,
-  enterVoice, youSay } from "./fixture.mjs";
+  enterVoice, youSay, TOKEN_STORAGE_KEY, storageChanged, recoverCredential, requestsUnder, wireFrom } from "./fixture.mjs";
 
 const proposalWatches = (page) => page.requests.filter((r) => r.startsWith("GET /api/v1/post-proposals"));
 
@@ -4724,4 +4724,100 @@ test("`#303 voice-post-prefix`: a tagged draft freezes into a card showing what 
   assert.ok(card, "the direct send left no frozen card");
   assert.match(wordsOf(card), /sent without asking/);
   assert.equal(card.children.find((kid) => kid.className === "body").textContent, `${DEFAULT_POST_PREFIX}rebase onto main`);
+});
+
+// --- `#3469` fold: a call whose credential went -------------------------------------------------
+
+test("`#3469` fold: the call goes on and its recording doesn't, and the next call records cleanly", async () => {
+  const page = newPage();
+  const socket = await recordingCall(page, "conv_old");
+  await watchTurns(page);
+  const say = (on, text) => on.onmessage({ data: JSON.stringify({
+    type: "user_transcript", user_transcription_event: { user_transcript: text } }) });
+  const answer = (on, text) => on.onmessage({ data: JSON.stringify({
+    type: "agent_response", agent_response_event: { agent_response: text } }) });
+  // A turn the store wouldn't keep, so it's sitting in the unrecorded list, and a
+  // proposal card standing with its handle.
+  page.storeStatus = 503;
+  answer(socket, "said while the store was down");
+  await watchTurns(page);
+  assert.match(page.el("storage-state").textContent, /Not recording yet/);
+  page.storeStatus = null;
+  page.propose(proposal({ reply_to: null, text: "a draft from the old call" }));
+  await page.settle();
+  assert.equal(page.el("post-confirm").hidden, false, "fixture: no card stood");
+
+  const TOKEN_B = "write-token-bbbbbbbbbbbbbbbb";
+  page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+  const from = page.requests.length;
+  await storageChanged(page);
+  assert.equal(page.el("post-confirm").hidden, true,
+    "the proposal card stood over the clear, its handle a write waiting for a tap");
+  await recoverCredential(page);
+  // No final sends read, no poll, no claim: the watch stopped its own way rather
+  // than through `stopPostWatch`, which starts a read.
+  page.publishSend(proposal({ serial: 31, handle: "oLd", text: "sent in the old call" }), "direct");
+  await watchTurns(page, 8);
+  // The whole wire, not one token's share of it: an old token or an empty
+  // bearer would be the same crossing and `requestsUnder` can't see either.
+  assert.deepEqual(wireFrom(page, from)
+    .filter((request) => request.includes("post-proposals")), [],
+    "the proposal watch asked again after the credential went");
+  assert.deepEqual(page.claims, [], "a send from the old call was filed under the replacement");
+
+  // The call itself is still up, and its words still draw. None of them are filed,
+  // and the turn kept from the outage doesn't ride in with them.
+  const heard = page.heardPosts.length;
+  say(socket, "said after the token changed");
+  answer(socket, "answered after the token changed");
+  await watchTurns(page, 8);
+  assert.ok(page.el("transcript").text().includes("answered after the token changed"),
+    "fixture: the call was torn down, which this change deliberately doesn't do");
+  assert.deepEqual(wireFrom(page, from)
+    .filter((request) => /conversations|voice-heard|voice-end|voice-health|voice-timing/.test(request)), [],
+    "the stood-down call filed a record or a diagnostic after the credential went");
+  assert.equal(page.heardPosts.length, heard, "heard words went out under the replacement");
+  assert.ok(![...page.storedTurns.values()].flat()
+    .some((turn) => /store was down|token changed/.test(turn.text)),
+    "the old call's turns reached the store");
+
+  // Hanging up files nothing either, and the next call — a new socket, a new
+  // conversation — starts clean, card and all. The old draft isn't offered again.
+  const next = await callAgain(page, "conv_new");
+  await watchTurns(page);
+  assert.equal(page.el("post-confirm").hidden, true,
+    "the next call offered the old call's draft again");
+  say(next, "the next call's first words");
+  await watchTurns(page, 8);
+  const stored = (page.storedTurns.get("conv_new") || []).map((turn) => turn.text);
+  assert.ok(stored.includes("the next call's first words"),
+    `the next call didn't record: ${stored}`);
+  assert.ok(requestsUnder(page, TOKEN_B, from)
+    .some((request) => request.includes("/conversations/conv_new/turns")),
+    "the next call's record didn't carry the replacement");
+});
+
+test("`#3469` fold: a turn on the wire when the credential goes isn't retried as a transient failure", async () => {
+  const page = newPage();
+  const socket = await recordingCall(page, "conv_held");
+  await watchTurns(page);
+  page.holdTurnPosts = true;
+  socket.onmessage({ data: JSON.stringify({
+    type: "agent_response", agent_response_event: { agent_response: "held on the wire" } }) });
+  await watchTurns(page);
+  assert.ok(page.pendingTurnPosts.length > 0, "fixture: no turn was held on the wire");
+  const TOKEN_B = "write-token-bbbbbbbbbbbbbbbb";
+  page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+  const from = page.requests.length;
+  await storageChanged(page);
+  await recoverCredential(page);
+  // The held request answers now. The client calls it stale, and a status-only
+  // transient test used to count that transient and retry at once under the
+  // replacement, which would have accepted the old call's record.
+  page.holdTurnPosts = false;
+  for (const release of page.pendingTurnPosts.splice(0)) release();
+  await watchTurns(page, 8);
+  assert.deepEqual(wireFrom(page, from)
+    .filter((request) => request.includes("/conversations/")), [],
+    "a stale turn was retried after the credential went");
 });

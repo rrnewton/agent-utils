@@ -203,7 +203,7 @@ test("`#624 voice-page-modularity`: a pull past the top arms after PULL_ARM_PX a
   const pull = createPullToRefresh({
     byId: () => affordance, scrollArea: () => area, onChannelList: () => true, inChannelView: () => true,
     atBottom: () => false, fetchInFlight: () => false, olderInFlight: () => false, takeDeferredOlder: () => read.push("older"),
-    undeferOlder: () => {}, loadDiscord: async (options) => { read.push(options.reason); }, newestId: () => null,
+    undeferOlder: () => {}, loadDiscord: async (options) => { read.push(options.reason); return true; }, newestId: () => null,
     setStatus: (text) => read.push(text), channelContextKey: () => "C", freshness: () => ({ freshness: "fresh", freshAt: 0 }),
     renderFreshness: () => {},
   });
@@ -374,6 +374,7 @@ test("`#624 voice-page-modularity`: pins are read only for a revision not held, 
   let list = { channel_id: "C1", revision: 3, limit: 50, pins: [] };
   const guarded = [];
   const sync = createPinSync({
+    captureCredential: () => () => true,
     pins,
     channel: () => "C1",
     forget: (channel) => pins.forget(channel),
@@ -1770,9 +1771,15 @@ test("`#624 voice-page-modularity`: the cards keep what they drew only under the
   assert.equal(drawn.redraw("s2", "w1"), true, "under the same whole, what was drawn is kept");
   assert.equal(drawn.kept().threads.get("t1"), "card");
   assert.equal(drawn.redraw("s3", "w2"), false, "under another whole it is not");
+  drawn.setCount(4, 1);
   drawn.forget();
   assert.equal(drawn.changed("s3"), true, "forgotten: the next pass draws whatever it is");
   assert.equal(drawn.redraw("s3", "w1"), false, "and keeps nothing");
+  // Retention, not only reuse (`#3469` fold): retrying the whole the cards
+  // were drawn under can't bring an element back, because the forget took
+  // what the last pass drew rather than only the signature over it.
+  assert.deepStrictEqual([drawn.kept().whole, drawn.kept().threads.size, drawn.kept().main.size],
+    ["", 0, 0], "every thread's card stayed in memory for nobody");
   assert.deepStrictEqual(drawn.count(), { cards: 0, shown: 0 });
   drawn.setCount(5, 2);
   assert.deepStrictEqual(drawn.count(), { cards: 5, shown: 2 });
@@ -3946,7 +3953,8 @@ test("`#624 voice-page-modularity`: a sent reply marks what it answers Done on t
     doneArchived: () => new Set(),
     inboxLedger: () => ({ add: (...args) => { log.push(["add", ...args.slice(0, 3)]); return "kept"; }, settle: (kept) => log.push(["settle", kept]) }),
     inboxWriteOwner: () => "owner",
-    queueInboxWrite: async (act) => { await act(); },
+    queueInboxWrite: async (_stands, act) => act(),
+    captureCredential: () => () => true,
     inboxPost: async (path, body) => { log.push(["post", path, body]); },
     toggleArchived: async () => { log.push(["toggle"]); },
     bookmarkAnchor: () => null,
@@ -4005,6 +4013,7 @@ test("`#624 voice-page-modularity`: entering a thread lands on its first unread 
     openThreadRootId: () => null,
     isOpenThreadRoot: () => false,
     rowIsRead: (row) => row.read === true,
+    rowIsUnread: (row) => row.read !== true,
     toFoot: () => log.push("foot"),
     nudge: (area, delta) => { area.scrollTop += delta; }, toPosition: (area, top) => { area.scrollTop = top; },
     setJumpNewest: (wanted) => log.push(`jump:${wanted}`),
@@ -4047,6 +4056,7 @@ test("`#1818 vibe-talk-thread-drill-in-keeps-anchor`: a drill-in anchor is resto
     openThreadRootId: () => null,
     isOpenThreadRoot: () => false,
     rowIsRead: (row) => row.read === true,
+    rowIsUnread: (row) => row.read !== true,
     toFoot: () => log.push("foot"),
     nudge: (scroller, delta) => { scroller.scrollTop += delta; }, toPosition: (scroller, top) => { scroller.scrollTop = top; },
     setJumpNewest: (wanted) => log.push(`jump:${wanted}`),
@@ -4101,6 +4111,7 @@ test("`#1856 vibe-talk-read-aloud-follow-not-yanked-up`: while Read is following
     openThreadRootId: () => null,
     isOpenThreadRoot: () => false,
     rowIsRead: () => true,
+    rowIsUnread: () => false,
     toFoot: () => {},
     nudge: (scroller, delta) => { scroller.scrollTop += delta; }, toPosition: (scroller, top) => { scroller.scrollTop = top; },
     setJumpNewest: () => {},
@@ -4140,6 +4151,7 @@ test("`#1880 vibe-talk-no-programmatic-scroll-after-user-scroll`: the drill anch
     openThreadRootId: () => null,
     isOpenThreadRoot: () => false,
     rowIsRead: () => true,
+    rowIsUnread: () => false,
     toFoot: () => {},
     nudge: (scroller, delta) => { scroller.scrollTop += delta; }, toPosition: (scroller, top) => { scroller.scrollTop = top; },
     setJumpNewest: () => {},
@@ -4255,6 +4267,7 @@ test("`#1839 vibe-talk-composer-stays-in-view-while-dictating`: the drill keeper
     openThreadRootId: () => null,
     isOpenThreadRoot: () => false,
     rowIsRead: (row) => row.read === true,
+    rowIsUnread: (row) => row.read !== true,
     toFoot: () => log.push("foot"),
     nudge: (scroller, delta) => { scroller.scrollTop += delta; }, toPosition: (scroller, top) => { scroller.scrollTop = top; },
     setJumpNewest: (wanted) => log.push(`jump:${wanted}`),
@@ -4294,6 +4307,7 @@ test("`#1585 linked-message-always-expanded`: a thread landing opens the row it 
     openThreadRootId: () => null,
     isOpenThreadRoot: () => false,
     rowIsRead: () => true,
+    rowIsUnread: () => false,
     toFoot: () => {},
     nudge: (scroller, delta) => { scroller.scrollTop += delta; }, toPosition: (scroller, top) => { scroller.scrollTop = top; },
     setJumpNewest: () => {},
@@ -4774,7 +4788,8 @@ test("`#624 voice-page-modularity`: Done's state, saving wait and refused-write 
     columnWork: () => ({ active: () => ({ done: a }), side: () => false }),
     columns: () => ({ side: { mode: "thread" } }),
     readModes: () => ({ hiding: () => false, mode: () => "show" }),
-    readLedger: () => ({ writtenIds: () => [] }),
+    readLedger: () => ({ writtenIds: () => [], forget: noop }),
+    captureCredential: () => () => true,
     lastDismissal: () => ({ current: () => null, set: noop }),
     inboxLedger: () => ({ add: () => 1, settle: noop, beat: noop, takeLeftOver: () => [] }),
   });
@@ -4833,7 +4848,8 @@ test("#1820 vibe-talk-summary-strikethrough-live: Done, put back and landed read
     columnWork: () => ({ active: () => ({ done: state }), side: () => false }),
     columns: () => ({ side: { mode: "thread" } }),
     readModes: () => ({ hiding: () => false, mode: () => "show" }),
-    readLedger: () => ({ writtenIds: () => [] }),
+    readLedger: () => ({ writtenIds: () => [], forget: noop }),
+    captureCredential: () => () => true,
     lastDismissal: () => ({ current: () => null, set: noop }),
     inboxLedger: () => ({ add: () => 1, settle: noop, beat: noop, takeLeftOver: () => [] }),
     onReadStateChanged: () => { notices += 1; },
@@ -5050,6 +5066,154 @@ test("`#1838 vibe-talk-reader-continues-into-thread`: a view switch into or out 
   transcripts = false;
   owner.renderChannelNavigation();
   assert.equal(el("discord-log").hidden, false);
+});
+
+test("`#3469 system-messages-page`: a view switch stops behind whichever step lost the credential, the composer included", async () => {
+  // The switch already held one capture, but nobody asked it until
+  // the held-rows branches. Clearing Pinned captures in the pin read
+  // and syncing pending replies is a second noticing point, so a
+  // forget at either left the switch writing the old entry state over
+  // the clear, moving the fresh generation itself, and falling
+  // through to a timeline read whose fresh capture stood. Restoring
+  // the composer is the worst of them, because the draft offer
+  // captures while the switch is still holding rows it took earlier,
+  // and the held branch then redraws the old credential's rows over
+  // the clear. Each case flips the token inside one named step; a
+  // fresh capture would stand from then on, so only the held one can
+  // stop what follows.
+  const { createChannelViews } = CHANNEL_VIEW;
+  const run = async ({ flipAt = null, branch = "held" } = {}) => {
+    const calls = [];
+    let token = "old";
+    const hook = (name, answer) => (..._args) => {
+      calls.push(name);
+      if (flipAt === name) token = "new";
+      return answer;
+    };
+    const nodes = new Map();
+    const el = (id = "") => {
+      if (!nodes.has(id)) nodes.set(id, { hidden: false, children: [], scrollTop: 0, clientHeight: 100, placeholder: "",
+        setAttribute: () => {}, replaceChildren: (...rows) => calls.push(["replace", id, rows.length]),
+        getBoundingClientRect: () => ({ top: 0, bottom: 100, height: 100 }) });
+      return nodes.get(id);
+    };
+    const selection = { view: "main", threadId: null, thread: null, origin: null };
+    const entry = { threadOwed: "before", threadAwaitsRead: false, heldRead: new Set(), readOwed: null, landing: null, backGesture: null, drill: null, drillPlaced: false };
+    const load = { freshAt: 0, freshness: "fresh", generation: 0 };
+    const contexts = new Map();
+    if (branch === "held") contexts.set(JSON.stringify(["C1", "flat", null]),
+      { messages: [{ id: "m1" }], threads: [], selected: null, rows: [{ id: "row" }], cards: [], seam: [],
+        more: false, cursor: null, newest: null, position: null, top: 0, freshness: "fresh",
+        freshAt: 0, dismissed: new Set(), readMode: "show" });
+    const canon = { channel: "C1", threads: [], messages: [],
+      views: new Map(branch === "held" ? [["flat", { live: true }]] : []), dismissed: new Set() };
+    const rows = { messages: [], threads: [] };
+    const older = { moreAbove: false, cursor: null };
+    const done = { archived: new Set() };
+    const list = { newestId: null };
+    const owner = createChannelViews({
+      el, leftEl: (id) => (id === "post-confirm" ? { hidden: true, getAttribute: () => null } : el(id)),
+      columnSide: () => false, transcriptsOpen: () => false,
+      channelCanon: () => canon, view: () => "discord", threading: () => true,
+      entryState: () => entry, selection: () => selection, readMode: () => "show",
+      transcriptShown: () => false, selectedChannelId: () => "C1", heldMessage: () => null,
+      providerOfChannel: () => null, providersSize: () => 0, repliesInThreadCapability: () => false,
+      threadOf: () => null, rowMessages: () => [],
+      renderSideColumn: () => {}, renderThreadSelect: () => {}, renderThreadHeading: () => {},
+      followReplyStore: () => {}, markListView: () => {}, paintAllThreadFocus: () => {},
+      pinsView: () => ({ only: false }),
+      renderOutgoingMessages: () => {}, syncCanonDismissed: () => {}, invalidateDock: () => {},
+      timelineRows: () => rows, olderPages: () => older, captureScroll: () => null,
+      loadState: () => load, doneState: () => done,
+      idsOf: () => [], shownRowFor: () => null, atBottom: () => true,
+      noteDeepLinkReaderMove: () => {}, putDockedReplyAway: () => {},
+      replyDocked: () => false, replyColumn: () => null, activeColumn: () => null,
+      putRepliesBack: () => {}, dropReplyArrowTap: () => {}, rememberChannelDraft: () => {},
+      setPinnedOnly: hook("pinned"),
+      viewOnScreen: () => ({ view: selection.view, thread: selection.threadId, summary: null, origin: null }),
+      saveUiState: () => {}, scheduleBackSync: () => {}, voiceCall: () => ({ renderControls: () => {} }),
+      threadOutrunsStore: () => false,
+      heldViewRows: () => (branch === "heldRows" ? [{ id: "m1" }] : []),
+      drawProjection: hook("projection", false),
+      drawHeldRows: hook("drawHeldRows", branch === "heldRows"),
+      setChannelFreshness: () => {}, saveChannelScope: hook("saveScope"),
+      walkCursorOwed: () => false, maybeLoadOlder: hook("maybeOlder"),
+      allReachesThread: () => false, storeLacksReplies: () => false,
+      projectView: () => null, channelReadPosition: () => ({}),
+      readFilterKeeps: () => () => true, settleAfterRead: () => {},
+      hiddenEmpty: () => false, hidingRead: () => false,
+      renderChannelLoading: () => {}, restoreChannelComposer: hook("composer"),
+      renderOlderControl: hook("olderControl"), restoreScroll: () => {},
+      renderCachedTimeline: hook("cached"), syncUnreadReplies: hook("syncUnread"),
+      renderChannelFreshness: () => {}, payThreadEntry: hook("payEntry"),
+      syncPendingReplies: hook("sync"), refilterSearch: hook("refilter"),
+      captureCredential: () => { const held = token; return () => token === held; },
+      rowsMissDone: () => false, scrollToNewest: () => {}, renderJumpNewest: () => {},
+      nudge: () => {}, toPosition: () => {}, threadCards: () => [],
+      loadDiscordTimeline: async () => { calls.push("load"); },
+      api: async () => null, deviceStorage: () => ({}), tokenScope: () => "read",
+      channelRecord: () => null, timeOfRecord: () => 0, threadOfMessage: () => null,
+      layoutShown: () => ({ columns: () => false, threadList: () => false, restoring: () => false }),
+      stopReading: () => {}, setReadingMode: () => {}, readRunsForget: () => {},
+      viewKey: (view = selection.view, threadId = selection.threadId) =>
+        (view === "thread" && threadId ? `thread:${threadId}` : view),
+      rememberView: () => {}, forgetChosenView: () => {}, settleUiState: () => {},
+      payReadCursor: hook("cursor"), readsBusy: () => false, readContext: () => "ctx",
+      channelContexts: () => contexts, listState: () => list,
+    });
+    await owner.changeChannelView("flat");
+    return { calls, selection, entry, load,
+      count: (name) => calls.filter((call) => call === name).length,
+      named: (...names) => calls.filter((call) => names.includes(call)) };
+  };
+  // The controls first, so a case below can't pass on a switch that
+  // never did the work in the first place.
+  const whole = await run();
+  assert.deepStrictEqual(whole.named("sync", "composer", "syncUnread", "payEntry", "refilter"),
+    ["sync", "composer", "syncUnread", "sync", "payEntry", "refilter"],
+    "fixture: an ordinary held switch didn't run whole");
+  const bare = await run({ branch: "nothing" });
+  assert.equal(bare.count("load"), 1, "fixture: a view with nothing to draw wasn't read");
+
+  const pinned = await run({ flipAt: "pinned" });
+  assert.deepStrictEqual(pinned.calls, ["pinned"],
+    "a switch whose pin read forgot went on switching");
+  assert.deepStrictEqual([pinned.selection.view, pinned.load.generation], ["main", 0],
+    "the old switch wrote its selection or moved the fresh generation");
+
+  const synced = await run({ flipAt: "sync" });
+  assert.deepStrictEqual(synced.calls, ["pinned", "sync"]);
+  assert.deepStrictEqual([synced.entry.threadOwed, synced.load.generation], ["before", 0],
+    "a forget in the pending-reply sync still let the entry state and generation move");
+
+  const cursor = await run({ flipAt: "cursor" });
+  assert.ok(!cursor.calls.some((call) => Array.isArray(call) && call[0] === "replace"),
+    "held rows were drawn over a clear that ran before them");
+  assert.equal(cursor.count("composer"), 0);
+
+  // The composer, with rows held: nothing of the held branch runs,
+  // and the one sync is the switch's opening one.
+  const composer = await run({ flipAt: "composer" });
+  assert.deepStrictEqual(
+    composer.named("olderControl", "cached", "syncUnread", "payEntry", "refilter", "load"), [],
+    "a forget inside the draft offer still let the held branch redraw the old rows");
+  assert.equal(composer.count("sync"), 1, "the held branch synced pending replies under the replacement");
+  // And with nothing held, which is the fallthrough the review named:
+  // the branches can't be taken after a forget, so the read at the
+  // tail is where an unasked switch read the channel unproved.
+  const composerBare = await run({ flipAt: "composer", branch: "nothing" });
+  assert.equal(composerBare.count("load"), 0, "the switch fell through to an unproved timeline read");
+
+  // Inside the branches, where the guard has to sit in front of the
+  // helper that captures afresh rather than behind it.
+  const entry = await run({ flipAt: "payEntry" });
+  assert.deepStrictEqual(entry.named("refilter", "load"), [],
+    "paying the entry forgot, and the search was re-filtered under the replacement");
+  const behind = await run({ flipAt: "payEntry", branch: "heldRows" });
+  assert.equal(behind.count("load"), 0,
+    "paying the entry forgot, and the read behind the held rows went out anyway");
+  const behindWhole = await run({ branch: "heldRows" });
+  assert.equal(behindWhole.count("load"), 1, "fixture: held rows weren't read behind");
 });
 
 test("`#624 voice-page-modularity`: reply counts by pointer and the unanswered root, from the module alone", () => {
@@ -6081,6 +6245,7 @@ test("`#624 voice-page-modularity`: the right column's thread — selected, clos
     endRepliesWalk: () => {}, forgetRepliesNote: () => {}, clearSideSearchNote: () => {},
     rememberCardPlace: () => log.push("remember-place"), activeIsSide: () => false,
     resetSideRecords: () => log.push("reset-records"), forgetCards: () => {},
+    nameSideRegion: (name) => log.push(["name-region", name]),
     sideColumnUp: () => true, threadListShown: () => false,
     loadSideDiscord: async (options) => { log.push(["load", options]); },
     channelContextKey: () => "ctx", activeColumn: () => "side-col",
@@ -6293,6 +6458,7 @@ test("`#624` channel rows: the render pass runs its acts in order, held where th
   };
   const record = (name) => () => calls.push(name);
   const rows = createChannelRows({
+    captureCredential: () => () => true,
     byId: (id) => lists[id],
     side: () => false,
     quickReplyHolds: () => false,
@@ -6346,6 +6512,7 @@ test("`#2276` channel rows: with the debug hooks the dress loop is one span, its
   const lists = { "discord-log": { children: [rowAt(1), rowAt(2), rowAt(3)] }, "pinned-log": { children: [rowAt(4)] }, "settings-channel": { value: "c1" } };
   const nothing = () => {};
   const rows = createChannelRows({
+    captureCredential: () => () => true,
     byId: (id) => lists[id], side: () => true, quickReplyHolds: () => false, filterChanging: () => false, currentFilterHold: () => null,
     holdingRows: (act) => act(), syncPinnedList: nothing, arrangeChannelRows: nothing, selectedChannelId: () => "c1",
     answeredBy: () => new Set(), noteAuthor: () => false, keepSeenAuthors: nothing, settingsChannelValue: () => "c1",
@@ -7290,7 +7457,7 @@ function islandElement(tag) {
 }
 
 /** One view's page: 20 rows drawn with `gaps` in Main's cover, the hold and the saves counted. */
-async function makeIslandPage(gaps, measureAnswer) {
+async function makeIslandPage(gaps, measureAnswer, over = () => ({})) {
   const { createIslandView } = await moduleForTests("src/view/channel/islandview.ts");
   const priorDocument = globalThis.document;
   globalThis.document = { createElement: islandElement };
@@ -7332,6 +7499,7 @@ async function makeIslandPage(gaps, measureAnswer) {
     trimTop: () => {},
     save: () => { state.saves += 1; },
     now: () => 0,
+    ...over(state),
   });
   const restore = () => { globalThis.document = priorDocument; };
   return { view, list, cover, state, seamsNow, restore };
@@ -7408,6 +7576,216 @@ test("`#2426` R5b (liaison 1373): a copy's 0 that may hold fewer keeps the seam 
   } finally { page.restore(); }
 });
 
+test("`#3469 system-messages-page`: a forgotten layout, fill and measure land nothing, and a fill doesn't unlock its replacement", async () => {
+  // Three generation guards the toggle added and nothing staged. Each owner
+  // drops its records whole on the toggle while a read is still on the wire,
+  // and the same thread or gap can be asked for again in the new state beside
+  // it, so the old answer has somewhere plausible to land.
+  const { createPendingReplies } = CHANNEL_VIEW;
+  const was = globalThis.document;
+  class El {
+    constructor(tag, height = 0) {
+      Object.assign(this, { tagName: tag.toUpperCase(), className: "", textContent: "", hidden: false, children: [], style: {}, attrs: new Map(), fixed: height });
+    }
+    setAttribute(name, value) { this.attrs.set(name, String(value)); }
+    getAttribute(name) { return this.attrs.has(name) ? this.attrs.get(name) : null; }
+    removeAttribute(name) { this.attrs.delete(name); }
+    append(...kids) { this.children.push(...kids); }
+    replaceChildren(...kids) { this.children = [...kids]; }
+    getBoundingClientRect() { return { height: parseFloat(this.style.height || "") || this.fixed, top: 0, bottom: 0 }; }
+  }
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  const flush = () => new Promise((done) => setTimeout(done, 0));
+  try {
+    const reply = new El("li", 70);
+    reply.setAttribute("data-id", "r1");
+    const log = new El("ol");
+    log.append(reply);
+    const box = new El("div");
+    const layouts = [];
+    const owner = createPendingReplies({
+      el: (id) => (id === "pending-replies" ? box : id === "discord-log" ? log : null),
+      enabled: () => true,
+      openThread: () => "T",
+      missingReplies: () => 2,
+      readComing: () => true,
+      oweRead: () => {},
+      readThread: () => {},
+      isThreadRoot: () => false,
+      readLayout: () => new Promise((done) => layouts.push(done)),
+      heldIds: () => new Set(["r1"]),
+      preservingScroll: (mutate) => mutate(),
+      scroller: () => ({ scrollHeight: 1000, clientHeight: 800, scrollTop: 0 }),
+    });
+    const entry = (id, length) => ({ id, length_utf16: length, lines: 1, flags: { attachments: false, long: false } });
+    const heights = () => (box.children.find((kid) => kid.className.includes("pending-replies-list"))?.children || [])
+      .map((item) => parseFloat(item.style.height));
+    owner.sync();
+    assert.equal(layouts.length, 1, "fixture: no layout was asked");
+    owner.forget();
+    owner.sync();
+    assert.equal(layouts.length, 2, "fixture: the new state's boxes asked no layout");
+    const standing = heights();
+    // The shown layout knew a long reply the hidden thread doesn't hold.
+    layouts[0]({ entries: [entry("r1", 10), entry("r2", 4000), entry("r3", 4000)] });
+    await flush();
+    assert.deepStrictEqual(heights(), standing,
+      "a forgotten layout priced the new state's boxes");
+    assert.equal(box.getAttribute("data-priced"), "count",
+      "a forgotten layout marked the boxes priced");
+    layouts[1]({ entries: [entry("r1", 10), entry("r2", 12), entry("r3", 12)] });
+    await flush();
+    assert.ok(String(box.getAttribute("data-priced")).startsWith("layout:"),
+      "the standing layout never priced its boxes");
+  } finally { globalThis.document = was; }
+
+  // The island measure, held on the wire and then put back from the counts:
+  // both paths carry the generation, the queued microtask included.
+  let answerMeasure;
+  const measured = await makeIslandPage([islandGapAt(9, 500, null, null)],
+    new Promise((done) => { answerMeasure = done; }));
+  try {
+    measured.view.placeGaps();
+    await islandFlush();
+    assert.equal(measured.state.asked.length, 1, "fixture: no measure was asked");
+    measured.view.forget();
+    answerMeasure({ count: 42, exact: true, heightPx: null, capped: true });
+    await islandFlush();
+    assert.equal(measured.cover.gaps[0].count, null,
+      "a forgotten measure counted a gap from covers nobody holds");
+    assert.equal(measured.state.holds, 0, "a forgotten measure redrew its seam");
+  } finally { measured.restore(); }
+
+  // And the measure put back from the counts, outside the pass that found it:
+  // the toggle lands in the same task, before that microtask runs.
+  const queued = await makeIslandPage([islandGapAt(9, 500, null, null)],
+    { count: 42, exact: true, heightPx: null, capped: true });
+  try {
+    queued.view.placeGaps();
+    await islandFlush();
+    assert.equal(queued.cover.gaps[0].count, 42, "fixture: the measure never landed");
+    // The gap stands unmeasured again, as a redraw over a fresh cover leaves it.
+    queued.cover.gaps = [islandGapAt(9, 500, null, null)];
+    queued.view.onScroll();
+    queued.view.forget();
+    await islandFlush();
+    assert.equal(queued.cover.gaps[0].count, null,
+      "a queued measure put its count back behind the toggle");
+  } finally { queued.restore(); }
+
+  // The fill: the replacement starts for the same gap, so the old fill's
+  // `finally` clearing `filling` would let a third scroll start another.
+  const fills = [];
+  const folded = [];
+  const page = await makeIslandPage([islandGapAt(9, 500, 490, 120)], null, () => ({
+    readAround: () => new Promise((done) => fills.push(done)),
+    foldAround: (payload) => { folded.push(payload); return []; },
+  }));
+  try {
+    page.view.placeGaps();
+    page.view.onScroll();
+    assert.equal(fills.length, 1, "fixture: no fill was asked");
+    page.view.forget();
+    page.view.placeGaps();
+    page.view.onScroll();
+    assert.equal(fills.length, 2, "fixture: the replacement fill didn't start");
+    fills[0]({ around: { held: true, more_above: true, more_below: true }, messages: [] });
+    await islandFlush();
+    assert.deepStrictEqual(folded, [], "a forgotten fill folded its rows over the reset");
+    page.view.onScroll();
+    assert.equal(fills.length, 2,
+      "a forgotten fill unlocked its replacement, and a scroll started a third");
+    fills[1]({ around: { held: true, more_above: true, more_below: true }, messages: [] });
+    await islandFlush();
+    assert.equal(folded.length, 1, "the standing fill never landed");
+  } finally { page.restore(); }
+});
+
+test("`#3469 system-messages-page`: a forgotten thread directory and thread walk land nothing and keep their replacements locked", async () => {
+  // The other two guards, in the owner with no module test of its own: the
+  // directory's generation and the thread list's walk back. Both reads go
+  // through the central client, so a request the toggle overtook is asked
+  // again unflagged from a cursor the toggle dropped — landing it would fold
+  // a delta over covers nobody holds, and its `finally` would clear the mark
+  // the replacement is running under. The replacements stay on the wire here,
+  // since the lock is what the guard has to prove.
+  const { createThreadList } = CHANNEL_VIEW;
+  const flush = () => new Promise((done) => setTimeout(done, 0));
+  const harness = () => {
+    const fetches = [];
+    const folded = [];
+    const known = {
+      selectedChannelId: () => "c1",
+      threading: () => true,
+      currentCanon: () => ({ scope: null, channel: "c1", views: new Map(), messages: [] }),
+      threadsViewKey: () => "threads",
+      currentComplete: () => true,
+      reconcileMs: () => 60000,
+      pageLimit: 50,
+      fetchTimeline: (path) => new Promise((resolve, reject) => fetches.push({ path, resolve, reject })),
+      foldTimelinePage: (payload) => folded.push(payload),
+      foldTimelineDelta: () => true,
+      refreshFailed: () => false,
+      isCursorRefusal: () => false,
+      clock: { setTimeout: () => 1, clearTimeout: () => {} },
+      guardQuietly: (run) => run,
+      byId: () => null,
+      leftById: () => null,
+    };
+    // Everything else this owner can reach is a render or a save, and neither
+    // read under test gets far enough to want one.
+    const deps = new Proxy(known, {
+      get: (target, name) => (name in target ? target[name] : () => undefined),
+    });
+    return { owner: createThreadList(deps), fetches, folded };
+  };
+
+  const directory = harness();
+  void directory.owner.refreshThreadDirectory();
+  await flush();
+  assert.equal(directory.fetches.length, 1, "fixture: no directory read went out");
+  directory.owner.forgetReadState();
+  void directory.owner.refreshThreadDirectory();
+  await flush();
+  assert.equal(directory.fetches.length, 2, "fixture: the replacement directory didn't start");
+  directory.fetches[0].resolve({ threads: [{ id: "weekly" }], messages: [], has_more: true, next_before: "shown" });
+  await flush();
+  assert.deepStrictEqual(directory.folded, [], "a forgotten directory folded over the reset");
+  void directory.owner.refreshThreadDirectory();
+  await flush();
+  assert.equal(directory.fetches.length, 2,
+    "a forgotten directory cleared its replacement's mark, and a third read went out");
+
+  // A failure gets no retry either, once its generation has ended: the second
+  // read would be spent for nobody.
+  const failed = harness();
+  void failed.owner.refreshThreadDirectory();
+  await flush();
+  failed.owner.forgetReadState();
+  failed.fetches[0].reject(new Error("blip"));
+  await flush();
+  assert.equal(failed.fetches.length, 1, "a forgotten directory retried its blip");
+
+  const walk = harness();
+  void walk.owner.loadOlderThreads();
+  await flush();
+  assert.equal(walk.fetches.length, 1, "fixture: no thread walk went out");
+  walk.owner.forgetReadState();
+  void walk.owner.loadOlderThreads();
+  await flush();
+  assert.equal(walk.fetches.length, 2, "fixture: the replacement walk didn't start");
+  walk.fetches[0].resolve({ threads: [{ id: "weekly" }], messages: [], has_more: true, next_before: "shown" });
+  await flush();
+  assert.deepStrictEqual(walk.folded, [], "a forgotten thread walk folded over the reset");
+  assert.equal(walk.fetches.length, 2, "a forgotten walk went on to its older page");
+  void walk.owner.loadOlderThreads();
+  await flush();
+  assert.equal(walk.fetches.length, 2,
+    "a forgotten walk unlocked its replacement, and a third walk went out");
+  assert.equal(walk.owner.threadPagesLoading(), true,
+    "the replacement walk stopped reporting itself loading");
+});
+
 test("`#3214 vt-drafts-trash`: the trashcan deletes that draft from its store and ledger, menu staying open", async () => {
   const { createDraftsList } = CHANNEL_VIEW;
   const { createChannelDrafts, createDraftLedger } = await moduleForTests("src/core/outbox/index.ts");
@@ -7477,6 +7855,7 @@ test("`#1838`/`#3505`: two columns carry a thread's read to the right, and a rea
       columns: false, screen: "main", view: "discord", channel: "C1",
       selection: { view: "thread", threadId: "t1", thread: { id: "t1" }, origin: null },
       mode: true, busy: false, snapshot: carry, log: [], land: null, owner: null,
+      credential: 0, select: null,
     };
     const shown = {
       columns: () => state.columns, threadList: () => false, layout: () => "one",
@@ -7509,11 +7888,13 @@ test("`#1838`/`#3505`: two columns carry a thread's read to the right, and a rea
       viewOnScreen: () => null, rememberView: () => {}, settleUiState: () => {}, saveUiState: () => {},
       configApplied: () => true, hydrateChannelScope: () => {}, restoreChannelComposer: () => {},
       selectSideThread: (id, summary) => {
+        if (state.select) return state.select(id, summary);
         state.owner.sideThreads.set("C1", { id, summary });
         state.mode = false;
         return new Promise((resolve) => { state.land = resolve; });
       },
       readerSnapshot: () => state.snapshot,
+      captureCredential: () => { const standing = state.credential; return () => state.credential === standing; },
       resumeReader: (snapshot) => { state.log.push(["resume", snapshot]); return true; },
       stopReading: () => { state.log.push("stop"); state.snapshot = null; },
       shelveReaderCarry: (snapshot) => state.log.push(["shelve", snapshot]),
@@ -7585,6 +7966,38 @@ test("`#1838`/`#3505`: two columns carry a thread's read to the right, and a rea
   await settle(state);
   assert.deepStrictEqual(state.log, ["stop", "view:main"]);
 
+  // A forget during the landing drops the carry whole (`#3469`). Left to the
+  // screen check alone, the forget's own clearing — reading mode off, the
+  // side threads gone — took the shelve branch above, and the place was
+  // stamped with the replacement's identity at save time. The second shape
+  // leaves the screen exactly where a resume wants it, so neither branch can
+  // pass on the other's clearing.
+  for (const forget of [
+    (s) => { s.credential += 1; s.mode = false; s.owner.sideThreads.clear(); },
+    (s) => { s.credential += 1; },
+  ]) {
+    state = make();
+    state.owner.enterColumns("one", null);
+    forget(state);
+    await settle(state);
+    assert.deepStrictEqual(state.log, ["stop", "view:main"],
+      `a dead capture resumed or shelved the old read: ${JSON.stringify(state.log)}`);
+  }
+
+  // The throw on the way to the read answers the same way. Standing, the
+  // capture is the read's only copy and it shelves; behind a forget nested
+  // in the select, the same throw shelves nothing and still travels.
+  state = make();
+  state.select = () => { throw new Error("the select threw"); };
+  assert.throws(() => state.owner.enterColumns("one", null), /the select threw/);
+  assert.deepStrictEqual(state.log.at(-1), ["shelve", carry],
+    "fixture: a standing throw didn't shelve, so the dead one proves nothing");
+  state = make();
+  state.select = () => { state.credential += 1; throw new Error("the select threw"); };
+  assert.throws(() => state.owner.enterColumns("one", null), /the select threw/);
+  assert.deepStrictEqual(state.log, ["stop", "view:main"],
+    `a throw behind the forget shelved the old read: ${JSON.stringify(state.log)}`);
+
   // A read in Main keeps the view switch's own rules: no capture at all.
   state = make();
   state.selection = { view: "main", threadId: null, thread: null, origin: null };
@@ -7592,4 +8005,1103 @@ test("`#1838`/`#3505`: two columns carry a thread's read to the right, and a rea
   state.owner.enterColumns("one", null);
   await settle(state);
   assert.deepStrictEqual(state.log, []);
+});
+
+// ---- `#3469` review: the credential forget, surface by surface ----------------------------------
+//
+// One fake element for the glossary and label surfaces below: what they touch and no more, with
+// `textContent` reading through children so a blanking can be judged whole.
+
+class ForgetNode {
+  constructor(tagName = "div") {
+    this.tagName = String(tagName).toUpperCase();
+    this.nodeType = 1;
+    this.className = "";
+    this.children = [];
+    this.parentNode = null;
+    this.hidden = false;
+    this.disabled = false;
+    this.value = "";
+    this.title = "";
+    this.scrollTop = 0;
+    this.isConnected = true;
+    this.attributes = new Map();
+    this.listeners = new Map();
+    this.style = { setProperty() {}, removeProperty() {} };
+    this._text = "";
+  }
+  get textContent() { return this._text + this.children.map((kid) => kid.textContent ?? "").join(""); }
+  set textContent(value) { this._text = String(value ?? ""); this.children = []; }
+  get classList() {
+    const node = this;
+    return { contains: (name) => node.className.split(/\s+/).includes(name) };
+  }
+  setAttribute(name, value) { this.attributes.set(name, String(value)); }
+  getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null; }
+  hasAttribute(name) { return this.attributes.has(name); }
+  removeAttribute(name) { this.attributes.delete(name); }
+  append(...kids) { for (const kid of kids) { kid.parentNode = this; this.children.push(kid); } }
+  replaceChildren(...kids) { this._text = ""; this.children = []; this.append(...kids); }
+  replaceWith(next) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    next.parentNode = parent;
+    parent.children[parent.children.indexOf(this)] = next;
+    this.parentNode = null;
+  }
+  addEventListener(type, fn) { this.listeners.set(type, [...(this.listeners.get(type) || []), fn]); }
+  removeEventListener(type, fn) { this.listeners.set(type, (this.listeners.get(type) || []).filter((one) => one !== fn)); }
+  fire(type, event = {}) {
+    for (const fn of [...(this.listeners.get(type) || [])]) {
+      fn({ target: this, currentTarget: this, preventDefault() {}, stopPropagation() {}, ...event });
+    }
+  }
+  focus() {}
+  getBoundingClientRect() { return { top: 100, left: 100, bottom: 140, right: 300, width: 200, height: 40 }; }
+  contains(node) { return node === this || this.children.some((kid) => kid.contains?.(node)); }
+  closest() { return null; }
+  all() { return this.children.flatMap((kid) => [kid, ...(kid.all?.() || [])]); }
+  querySelectorAll(selector) {
+    const wanted = selector.startsWith(".") ? selector.slice(1) : null;
+    return this.all().filter((one) => wanted ? one.classList?.contains(wanted)
+      : one.tagName === selector.toUpperCase());
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+}
+
+/** A page of forgotten surfaces: elements made on first ask, and the globals they read. */
+function forgetPage() {
+  const els = new Map();
+  const byId = (id) => {
+    if (!els.has(id)) { const node = new ForgetNode("div"); node.id = id; els.set(id, node); }
+    return els.get(id);
+  };
+  const documentNode = new ForgetNode("document");
+  documentNode.createElement = (tag) => new ForgetNode(tag);
+  documentNode.createTextNode = (text) => ({ nodeType: 3, textContent: String(text), parentNode: null });
+  documentNode.getElementById = (id) => els.get(id) ?? null;
+  documentNode.documentElement = Object.assign(new ForgetNode("html"), { clientWidth: 1200, clientHeight: 800 });
+  documentNode.body = new ForgetNode("body");
+  documentNode.activeElement = null;
+  return { els, byId, document: documentNode };
+}
+
+async function forgetSettle() {
+  for (let at = 0; at < 5; at += 1) await new Promise((resolve) => setImmediate(resolve));
+}
+
+test("`#3469` review: the summary watch stops and a card re-read already under way draws nothing behind itself", async () => {
+  const { createSummaryWatch, createCardRefresh } = CHANNEL_VIEW;
+  const timers = [];
+  let fired = 0;
+  const watch = createSummaryWatch({
+    setTimer: (run, ms) => { const timer = { run, ms, cleared: false }; timers.push(timer); return timer; },
+    clearTimer: (timer) => { timer.cleared = true; },
+    fired: () => { fired += 1; },
+  });
+  watch.owe("cards", 5000, 1000);
+  watch.forget();
+  assert.deepStrictEqual([timers[0].cleared, watch.at()], [true, Infinity]);
+  timers[0].run();
+  assert.equal(fired, 0, "a firing already queued re-read the channel");
+  // Cards drawn since say what they're owed again.
+  watch.owe("cards", 9000, 1000);
+  timers[1].run();
+  assert.equal(fired, 1);
+
+  // The re-read itself is the thread list's; the renders behind it are this owner's.
+  const log = [];
+  let land;
+  const refresh = createCardRefresh({
+    notePageBuild: () => false,
+    pageBuildChanged: () => {},
+    view: () => "discord",
+    selectedChannelId: () => "c1",
+    forgetThreadRead: () => {},
+    refreshThreadDirectory: () => new Promise((resolve) => { land = resolve; }),
+    renderThreadHeading: () => log.push("heading"),
+    renderSideColumn: () => log.push("side"),
+    selectionView: () => "thread",
+    renderReplyLinks: () => log.push("links"),
+    isTextField: () => false,
+    collapsedCurrent: () => 3,
+    collapsedChanged: (n) => n,
+    setStatus: () => {},
+  });
+  const under = refresh.summaryWatchFired();
+  refresh.forget();
+  land();
+  await under;
+  assert.deepStrictEqual(log, [], "a forgotten re-read drew the heading, side column or links back");
+});
+
+test("`#3469` review: the glossary goes whole, the agent check stands down before its next ask, and the reader's hidden terms stand", async () => {
+  const { createGlossaryView } = CHANNEL_VIEW;
+  const page = forgetPage();
+  const calls = [];
+  const timers = [];
+  let lookups = 0;
+  const api = async (path) => {
+    calls.push(path);
+    if (path.startsWith("/api/v1/glossary/terms")) {
+      return { terms: [{ term: "zephyr", definition: "the runner cache", source: null, origin: "dynamic" }] };
+    }
+    if (path.endsWith("/glossary/candidate")) return { term: "zephyr" };
+    if (path.endsWith("/glossary/lookup")) {
+      lookups += 1;
+      return lookups === 1
+        ? { state: "found", term: "zephyr", definition: "the runner cache", saved: true,
+            source: { kind: "message", href: "?m=discord:C1:204", label: "ada in #lead" } }
+        : { state: "missing", reason: "nothing said it" };
+    }
+    if (path.endsWith("/reply")) return { posted: { id: "q1" } };
+    return { state: "waiting" };
+  };
+  const row = new ForgetNode("li");
+  row.textContent = "the zephyr is warm again";
+  const range = {
+    toString: () => "zephyr",
+    startContainer: row,
+    getBoundingClientRect: () => ({ top: 100, left: 100, bottom: 120 }),
+    cloneRange() { return range; },
+  };
+  const was = { document: globalThis.document, window: globalThis.window,
+    getSelection: globalThis.getSelection, setTimeout: globalThis.setTimeout };
+  globalThis.document = page.document;
+  globalThis.window = { document: page.document, innerHeight: 800, scrollY: 0, scrollX: 0 };
+  globalThis.getSelection = () => ({ isCollapsed: false, rangeCount: 1, getRangeAt: () => range });
+  globalThis.setTimeout = (run, ms) => { timers.push({ run, ms }); return timers.length; };
+  try {
+    page.byId("discord-log");
+    page.byId("glossary-panel").hidden = true;
+    page.byId("glossary-popover").hidden = true;
+    const view = createGlossaryView({
+      byId: page.byId,
+      api,
+      selectedChannelId: () => "C1",
+      glossaryAvailable: () => true,
+      idsOf: () => ["m1"],
+      openDocument: () => {},
+      tokenKnown: () => true,
+      jumpToMessage: () => {},
+      storage: () => ({ getItem: () => JSON.stringify(["moonbase"]), setItem() {} }),
+    });
+    // The first selection loads the terms, lazily, and only once for the channel.
+    page.document.fire("selectionchange");
+    await forgetSettle();
+    page.document.fire("selectionchange");
+    await forgetSettle();
+    assert.equal(calls.filter((path) => path.startsWith("/api/v1/glossary/terms")).length, 1);
+    // A linked term in the list, as a linking pass would have left it.
+    const linked = new ForgetNode("button");
+    linked.className = "glossary-term";
+    linked.setAttribute("data-glossary-term", "zephyr");
+    linked.textContent = "zephyr";
+    page.byId("discord-log").append(linked);
+    // The popover with a definition and its source, then the full-screen glossary
+    // opened and closed again: `close()` keeps its list for a reopen.
+    page.byId("selection-chip-wtf").fire("click");
+    await forgetSettle();
+    page.byId("glossary-popover-define").fire("click");
+    await forgetSettle();
+    assert.match(page.byId("glossary-popover-body").textContent, /runner cache/);
+    assert.equal(page.byId("glossary-popover-link").getAttribute("href"), "?m=discord:C1:204");
+    page.byId("glossary-popover-open").fire("click");
+    await forgetSettle();
+    assert.match(page.byId("glossary-panel-list").textContent, /zephyr/);
+    assert.equal(view.closePanel(), true);
+    assert.match(page.byId("glossary-panel-list").textContent, /zephyr/, "a close emptied what it keeps");
+    // A second lookup finds nothing, the reader asks the agent, and the check
+    // is waiting out its fifteen seconds when the credential goes.
+    page.byId("selection-chip-wtf").fire("click");
+    await forgetSettle();
+    page.byId("glossary-popover-define").fire("click");
+    await forgetSettle();
+    page.byId("glossary-popover-ask").fire("click");
+    await forgetSettle();
+    assert.equal(calls.filter((path) => path.endsWith("/glossary/extract")).length, 1);
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].ms, 15000);
+
+    view.forget();
+    assert.deepStrictEqual(
+      [page.byId("glossary-popover").hidden, page.byId("glossary-popover-term").textContent,
+        page.byId("glossary-popover-body").textContent, page.byId("glossary-popover-state").textContent,
+        page.byId("glossary-candidate").value, page.byId("glossary-popover-link").textContent,
+        page.byId("glossary-popover-link").getAttribute("href")],
+      [true, "", "", "", "", "", null], "the hidden popover kept the term, its words or its source");
+    assert.deepStrictEqual(
+      [page.byId("glossary-panel").hidden, page.byId("glossary-panel-list").children.length,
+        page.byId("glossary-panel-count").textContent, page.byId("glossary-panel-search").value],
+      [true, 0, "", ""], "the hidden glossary kept its terms");
+    assert.equal(page.byId("discord-log").querySelectorAll(".glossary-term").length, 0,
+      "a glossary link still names its term in the list");
+    assert.match(page.byId("glossary-hidden-list").textContent, /moonbase/,
+      "the terms the reader hid went with the credential");
+    // The check's timer fires and asks nothing, however often it would have.
+    const askedAtForget = calls.length;
+    timers[0].run();
+    await forgetSettle();
+    assert.equal(calls.length, askedAtForget, "the agent check re-asked under the next credential");
+    // `termsAskedFor` went too, so the same channel loads again.
+    page.document.fire("selectionchange");
+    await forgetSettle();
+    assert.ok(calls.slice(askedAtForget).some((path) => path.startsWith("/api/v1/glossary/terms")),
+      "the same channel never loaded its terms again");
+  } finally {
+    Object.assign(globalThis, was);
+  }
+});
+
+test("`#3469` review: the label picker forgets its messages whole and a write run stops where it stands; the filter's drawn rows go", async () => {
+  const { createLabelPicker, createLabelsFilter } = CHANNEL_VIEW;
+  const page = forgetPage();
+  const entries = [{ name: "kvm", count: 3 }, { name: "merge queue", count: 2, plain: true }];
+  const writes = [];
+  const applied = [];
+  let refreshes = 0;
+  let landWrite;
+  const was = { document: globalThis.document, window: globalThis.window };
+  globalThis.document = page.document;
+  globalThis.window = { document: page.document };
+  try {
+    const picker = createLabelPicker({
+      byId: page.byId,
+      entries: () => entries,
+      refreshLabels: async () => { refreshes += 1; },
+      channel: () => "C1",
+      held: (id, fallback) => fallback,
+      isPinned: () => false,
+      togglePin: async () => {},
+      write: (channel, id, name, present) => {
+        writes.push([channel, id, name, present]);
+        return new Promise((resolve) => { landWrite = resolve; });
+      },
+      apply: (answer) => applied.push(answer),
+      online: () => true,
+      narrow: () => false,
+      visibleViewport: () => ({ top: 0, left: 0, panTop: 0, panLeft: 0, height: 800, width: 1200 }),
+      guard: (run) => { void run(); },
+    });
+    const messages = ["m1", "m2"].map((id) => ({
+      id, channel_id: "C1", content: `whole words of ${id}`,
+      labels: ["kvm"], plain_labels: [], manual_labels: ["#kvm"],
+    }));
+    picker.open(messages, new ForgetNode("li"), new ForgetNode("button"));
+    await forgetSettle();
+    assert.match(page.byId("label-picker-list").textContent, /merge queue/);
+    assert.equal(refreshes, 1);
+    // Closed first, as the toggle leaves it: `close()` is where the messages
+    // used to survive, so reopening isn't what this forget is judged on.
+    picker.close();
+    picker.open(messages, new ForgetNode("li"), new ForgetNode("button"));
+    await forgetSettle();
+    // Removing #kvm writes both messages, one at a time; the first is held.
+    const remove = page.byId("label-picker-current").all()
+      .find((node) => node.className === "label-picker-remove");
+    remove.fire("click");
+    await forgetSettle();
+    assert.deepStrictEqual(writes, [["C1", "m1", "#kvm", false]]);
+    const refreshesAtForget = refreshes;
+    picker.forget();
+    assert.deepStrictEqual(
+      [picker.isOpen(), page.byId("label-picker").hidden, page.byId("label-picker-list").children.length,
+        page.byId("label-picker-current").children.length, page.byId("label-picker-note").textContent,
+        page.byId("label-picker-input").value],
+      [false, true, 0, 0, "", ""], "the hidden picker kept the row's labels");
+    landWrite({ event: { channel_id: "C1", message_id: "m1", revision: 9 }, name: "#kvm", changed: true });
+    await forgetSettle();
+    assert.deepStrictEqual(writes, [["C1", "m1", "#kvm", false]],
+      "the run wrote the rest of its messages under the next credential");
+    assert.deepStrictEqual([applied, refreshes], [[], refreshesAtForget],
+      "a forgotten write folded its answer in, or re-read the labels behind itself");
+    // Not left busy: the next credential's picker opens and draws.
+    picker.open(messages, new ForgetNode("li"), new ForgetNode("button"));
+    await forgetSettle();
+    assert.equal(picker.isOpen(), true);
+
+    // The filter: drawn names and counts, the pin count included, and a labels
+    // read the opening started that lands after the forget.
+    let query = "label:#kvm";
+    let landLabels;
+    const word = new ForgetNode("span");
+    word.className = "labels-filter-word";
+    page.byId("labels-button").append(word);
+    const filter = createLabelsFilter({
+      byId: page.byId,
+      entries: () => entries.map((entry) => ({ ...entry, grouped: false, spellings: [entry.name] })),
+      refreshLabels: () => new Promise((resolve) => { landLabels = resolve; }),
+      pinCount: () => 7,
+      pinLoaded: () => true,
+      pinnedOnly: () => false,
+      setPinnedOnly: () => {},
+      query: () => query,
+      filterToLabel: () => {},
+      clearLabelQuery: () => { query = ""; },
+      guard: (run) => { void run(); },
+    });
+    page.byId("labels-filter-input").value = "kv";
+    filter.setOpen(true);
+    assert.match(page.byId("labels-listbox").textContent, /7 in this channel/);
+    // The page clears its own search first, which is what leaves the button
+    // saying only "Labels" once the filter restates it.
+    query = "";
+    filter.forget();
+    landLabels();
+    await forgetSettle();
+    assert.deepStrictEqual(
+      [filter.open(), page.byId("labels-panel").hidden, page.byId("labels-listbox").children.length,
+        page.byId("labels-panel-state").textContent, word.textContent,
+        page.byId("labels-button").getAttribute("data-active-label")],
+      [false, true, 0, "", "Labels", null],
+      "the hidden listbox kept its rows, or a late read drew them back");
+    assert.equal(page.byId("labels-filter-input").value, "kv", "the reader's filter words went");
+  } finally {
+    Object.assign(globalThis, was);
+  }
+});
+
+test("`#3469` review: the folds blank every summary they drew and both notes, and a redraw already scheduled draws nothing back", async () => {
+  const { createFolding } = CHANNEL_VIEW;
+  const page = forgetPage();
+  const frames = [];
+  let column = "main";
+  const tools = { held: 1, owed: false };
+  const was = { document: globalThis.document, requestAnimationFrame: globalThis.requestAnimationFrame };
+  globalThis.document = page.document;
+  globalThis.requestAnimationFrame = (run) => { frames.push(run); return frames.length; };
+  try {
+    const folding = createFolding({
+      clock: { setTimeout: () => 1, clearTimeout() {} },
+      byId: (id) => page.byId(column === "side" && id === "summary-note" ? "side-summary-note" : id),
+      leftById: page.byId,
+      inThisColumn: (fn) => fn,
+      inOtherColumn: () => {},
+      eachColumn: (fn) => { for (const one of ["main", "side"]) { column = one; fn(); } column = "main"; },
+      preservingScroll: (fn) => fn(),
+      collapsedLines: { current: () => 3 },
+      api: async (path) => ({ summary: `words for ${path.split("/").at(-2)}`, backend: "a model" }),
+      withThreadQuery: (path) => path,
+      selectedChannelId: () => "C1",
+      threadForMessageId: () => null,
+      setStatus: () => {},
+      view: () => "discord",
+      searchLinks: () => false,
+      threadOf: () => null,
+      rowMessages: () => [],
+      currentScope: () => "",
+      threadHue: () => 0,
+      activeTools: () => tools,
+    });
+    // One folded row in a list the reader isn't looking at, as a hidden column leaves it.
+    const li = new ForgetNode("li");
+    li.setAttribute("data-collapsed", "true");
+    const entry = {
+      li, body: new ForgetNode("div"), fold: new ForgetNode("button"), foldText: "long",
+      id: "m1", also: [], note: new ForgetNode("div"), mark: new ForgetNode("span"),
+      said: new ForgetNode("span"), elided: new ForgetNode("div"),
+    };
+    entry.note.append(entry.mark, entry.said);
+    li.foldEntry = entry;
+    li.append(entry.body, entry.note);
+    page.byId("side-log").append(li);
+    folding.summaryRows.setMode(true);
+    folding.expandedIds.add("m9");
+    folding.summaryRows.ask([{ id: "m1" }]);
+    await forgetSettle();
+    frames.shift()();
+    assert.match(entry.said.textContent, /words for m1/);
+    assert.equal(entry.body.hidden, true, "the summary didn't cover the opening lines");
+    assert.match(page.byId("summary-note").textContent, /a model/);
+    page.byId("side-summary-note").textContent = page.byId("summary-note").textContent;
+    folding.summaryRows.setDisabledByServer("no key here");
+    page.byId("summarise").disabled = true;
+    page.byId("summarise").title = "Summaries are unavailable on this server: no key here";
+    // Another answer lands and schedules its redraw; the credential goes first.
+    folding.summaryRows.ask([{ id: "m2" }]);
+    await forgetSettle();
+    assert.equal(frames.length, 1);
+    folding.forgetSummaries();
+    frames.shift()();
+    assert.deepStrictEqual(
+      [entry.said.textContent, entry.note.hidden, entry.body.hidden, li.getAttribute("data-summarised"),
+        li.getAttribute("title"), page.byId("summary-note").textContent, page.byId("summary-note").hidden,
+        page.byId("side-summary-note").textContent, page.byId("summarise").disabled,
+        page.byId("summarise").title, folding.summaryRows.held("m1")],
+      ["", true, false, "false", "", "", true, "", false, "", undefined],
+      "a summary, a note or the disabled reason survived, or the scheduled redraw put one back");
+    assert.deepStrictEqual(
+      [folding.summaryRows.mode(), li.getAttribute("data-collapsed"), folding.expandedIds.has("m9")],
+      [true, "true", true], "the reader's mode, fold or opened messages went with the credential");
+  } finally {
+    Object.assign(globalThis, was);
+  }
+});
+
+test("`#3469` fold: a multi-message pin loop stops at the credential it captured", async () => {
+  const { createPinSync } = CHANNEL_VIEW;
+  const { createPins } = await moduleForTests("src/core/annotations/index.ts");
+  const pins = createPins();
+  let generation = 0;
+  const writes = [];
+  const said = [];
+  let drawn = 0;
+  let hold = null;
+  const sync = createPinSync({
+    captureCredential: () => { const at = generation; return () => generation === at; },
+    pins,
+    channel: () => "C1",
+    forget: (channel) => pins.forget(channel),
+    read: async () => ({ channel_id: "C1", revision: 3, limit: 50, pins: [] }),
+    write: async (channel, id, request, stands) => {
+      // The page's queue in miniature.
+      if (!stands()) throw Object.assign(new Error("stale"), { credentialStale: true });
+      writes.push(id);
+      if (hold) await hold;
+      return { revision: 9, pin: { message_id: id, ...request(), content_html: "", truncated: false, pinned_at_ms: 1 }, unpinned: [] };
+    },
+    drawn: () => { drawn += 1; },
+    guard: (run) => run(),
+    online: () => true,
+    status: (text) => said.push(text),
+    service: () => "Slack",
+    now: () => 1000,
+  });
+  const message = (id) => ({ id, author: "Ada", author_id: "U1", content: id, timestamp: "2026-11-02T00:00:00Z" });
+  pins.forget("C1");
+
+  // The first write is on the wire when the credential goes, and the
+  // replacement's read rebinds the same channel meanwhile. The channel check
+  // alone would have taken the answer and gone on to the next message.
+  let release;
+  hold = new Promise((resolve) => { release = resolve; });
+  const toggling = sync.toggle([message("M1"), message("M2"), message("M3")]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepStrictEqual(writes, ["M1"], "fixture: the loop wasn't waiting on its first write");
+  generation += 1;
+  pins.forget("C1");
+  const drawnBefore = drawn;
+  release();
+  await toggling;
+  assert.deepStrictEqual(writes, ["M1"],
+    "the pin loop enqueued the next message under the replacement");
+  assert.equal(pins.isPinned("C1", "M1"), false,
+    "a stale pin answer landed in the replacement's list");
+  assert.equal(drawn, drawnBefore, "a stale pin redrew the rows");
+  assert.deepStrictEqual(said, [], "a stale pin said something");
+
+  // The replacement's own tap still pins.
+  await sync.toggle([message("M4")]);
+  assert.deepStrictEqual(writes, ["M1", "M4"], "a live tap didn't pin");
+});
+
+test("`#3469` fold: forgetting the floating reply takes a Documents reply, the held selection with it", async () => {
+  await withReplyWindow(async () => {
+    const page = await replyRoutePage();
+    const sent = [];
+    // A Documents reply is the one the Documents forget can't reach: its
+    // send is a closure over the document it quoted.
+    page.quoting.openDocumentReply("the words only that token read", null, "Notes",
+      async (text) => { sent.push(text); }, "C1");
+    page.element("quick-reply-text").value = "my unsent words";
+    page.element("quick-reply-to-main").checked = true;
+    const row = page.element("held-row");
+    row.messages = [{ id: "m1" }];
+    row.replyButton = page.element("held-button");
+    const timer = setTimeout(() => {}, 60000);
+    timer.unref?.();
+    page.quoting.holdQuote({ row, button: row.replyButton, text: "held words", timer });
+    assert.equal(page.quoting.quickReplyOpen(), true, "fixture: no box stands");
+
+    // The clearing itself (`#3469` surfaces review). This used to assert a
+    // 60-second timer hadn't fired by the next line, which a forget that
+    // left it armed would have passed just as well.
+    const realClear = globalThis.clearTimeout;
+    const cleared = [];
+    globalThis.clearTimeout = (one) => { cleared.push(one); return realClear(one); };
+    try {
+      page.quoting.forget();
+    } finally {
+      globalThis.clearTimeout = realClear;
+    }
+
+    assert.equal(page.quoting.quickReplyOpen(), false);
+    assert.equal(page.quoting.held(), null, "the held selection stood");
+    assert.ok(cleared.includes(timer), "the held selection's timer wasn't cleared");
+    assert.deepStrictEqual([page.element("quick-reply").hidden,
+      page.element("quick-reply-quote").textContent,
+      page.element("quick-reply-state").textContent,
+      page.element("quick-reply-text").value,
+      page.element("quick-reply-to-main").checked],
+      [true, "", "", "", false], "the hidden DOM still held the document");
+    // Words back in the box first, as on the page: an empty box answers
+    // "nothing to send" whether the record went or not.
+    page.element("quick-reply-text").value = "words typed after the forget";
+    await page.quoting.sendQuickReply();
+    assert.deepStrictEqual(sent, [], "Send posted through the forgotten document's closure");
+    assert.deepStrictEqual(page.queued, []);
+
+    // A box closed before the credential went holds just as much, so the
+    // forget empties the DOM whether anything stood open or not.
+    page.quoting.openDocumentReply("closed words", null, "Notes", async () => {}, "C1");
+    page.element("quick-reply-text").value = "closed draft";
+    page.quoting.closeQuickReply();
+    assert.equal(page.element("quick-reply-quote").textContent, "closed words",
+      "fixture: closing already emptied it, so the forget has nothing to prove");
+    page.quoting.forget();
+    assert.deepStrictEqual([page.element("quick-reply-quote").textContent,
+      page.element("quick-reply-state").textContent, page.element("quick-reply-text").value],
+      ["", "", ""]);
+  });
+});
+
+test("`#3469` surfaces review: the forget takes whichever reply record stands, and a document reply on the wire touches no later box", async () => {
+  await withReplyWindow(async () => {
+    // A quoted reply opened over a Documents one, through the owner's own
+    // openers. The owner keeps the two exclusive itself now (the test
+    // below), and closing still takes both records down rather than
+    // trusting that, so no record survives this either way.
+    const page = await replyRoutePage();
+    const sent = [];
+    page.quoting.openDocumentReply("the document's words", null, "Notes",
+      async (text) => { sent.push(text); }, "C1");
+    const message = { id: "m1", author: "ada" };
+    page.canon().messages = [message];
+    const row = { messages: [message], parentNode: null,
+      getBoundingClientRect: () => ({ top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }) };
+    page.quoting.openSentenceReply(row, "m1", "the message's words", null);
+    assert.equal(page.quoting.quickReplyOpen(), true, "fixture: no box stands");
+    assert.equal(page.element("quick-reply-quote").textContent, "the message's words",
+      "fixture: the quoted reply didn't open over the document's");
+
+    page.quoting.forget();
+
+    assert.equal(page.quoting.quickReplyOpen(), false,
+      "one record stood behind the box the forget emptied");
+    assert.equal(page.quoting.quickReplyOpenKey(), null);
+    page.element("quick-reply-text").value = "words typed after the forget";
+    await page.quoting.sendQuickReply();
+    assert.deepStrictEqual(sent, [], "Send posted through the document's closure");
+    assert.deepStrictEqual(page.queued, [], "Send queued the quoted reply that stood beside it");
+
+    // A document reply already on the wire when the credential goes, on
+    // both endings. Its send is held here, which is the position a real
+    // one is in when the answer returns after the client's last check:
+    // the closure settles whole, and only the box's identity keeps it
+    // from closing or wording the box that came next.
+    for (const ending of ["answered", "refused"]) {
+      const flying = await replyRoutePage();
+      let settle;
+      flying.quoting.openDocumentReply("the old document", null, "Notes",
+        () => new Promise((resolve, reject) => { settle = { resolve, reject }; }), "C1");
+      flying.element("quick-reply-text").value = "my answer to the old one";
+      const sending = flying.quoting.sendQuickReply();
+      assert.ok(settle, `fixture: the ${ending} send never went out`);
+      flying.quoting.forget();
+      flying.quoting.openDocumentReply("the replacement's document", null, "Notes",
+        async () => {}, "C1");
+      flying.element("quick-reply-text").value = "words under the replacement";
+      if (ending === "answered") settle.resolve();
+      else settle.reject(new Error("the credential changed while the request was on the wire"));
+      await sending;
+      assert.equal(flying.quoting.quickReplyOpen(), true,
+        `${ending}: a send on the wire closed the replacement's box`);
+      assert.deepStrictEqual([flying.element("quick-reply-quote").textContent,
+        flying.element("quick-reply-state").textContent,
+        flying.element("quick-reply-text").value],
+        ["the replacement's document", "Notes", "words under the replacement"],
+        `${ending}: a send on the wire worded or emptied the replacement's box`);
+    }
+  });
+});
+
+test("`#3469` surfaces follow-up: Quoting's openers keep one record behind the box, each draft under its own key", async () => {
+  await withReplyWindow(async () => {
+    // Every quoted opener — the chip, a draft, React, a floated reply —
+    // comes through `openQuickReplyFor`, and the Documents React through
+    // its own, so the two directions here are the whole surface. The
+    // page's outside-tap handler used to be what kept them apart, which
+    // left the owner able to stand both records behind the one box and
+    // kept the standing words under each key when it closed.
+    const page = await replyRoutePage();
+    const sent = [];
+    const message = { id: "m1", author: "ada" };
+    page.canon().messages = [message];
+    const row = { messages: [message], parentNode: null,
+      getBoundingClientRect: () => ({ top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }) };
+    const openDocument = () => page.quoting.openDocumentReply("the document's words", null, "Notes",
+      async (text) => { sent.push(text); }, "C1");
+    const openQuoted = () => page.quoting.openSentenceReply(row, "m1", "the message's words", null);
+
+    openDocument();
+    page.element("quick-reply-text").value = "words for the document";
+    assert.equal(page.element("quick-reply-dock").hidden, true,
+      "fixture: a Documents reply offers the dock");
+    openQuoted();
+    assert.equal(page.quoting.quickReplyOpenKey(),
+      page.quoting.quickReplyKey("C1", "m1", "the message's words"));
+    assert.deepStrictEqual([page.element("quick-reply-quote").textContent,
+      page.element("quick-reply-text").value,
+      page.element("quick-reply-dock").hidden],
+      ["the message's words", "", false],
+      "the quoted reply inherited the document's words, or its missing dock");
+    page.element("quick-reply-text").value = "words for the message";
+
+    // Back to the document: its own draft, not the message's, which is
+    // what standing both records behind one box used to blur on close.
+    openDocument();
+    assert.equal(page.quoting.quickReplyOpenKey(),
+      page.quoting.quickReplyKey("document", "the document's words", "the document's words"));
+    assert.deepStrictEqual([page.element("quick-reply-text").value,
+      page.element("quick-reply-dock").hidden], ["words for the document", true],
+      "the document's draft wasn't kept under its own key");
+    openQuoted();
+    assert.equal(page.element("quick-reply-text").value, "words for the message",
+      "the quoted draft wasn't kept under its own key");
+
+    // Send acts on the record the reader sees, and only that one.
+    await page.quoting.sendQuickReply();
+    assert.deepStrictEqual(sent, [], "Send posted through the document's closure");
+    assert.equal(page.queued.length, 1, "the quoted reply didn't send");
+    assert.equal(page.quoting.quickReplyOpen(), false,
+      "a record stood behind the box Send closed");
+
+    // The other direction, on a fresh owner: a Documents React over a
+    // quoted reply, sent through the document alone.
+    const other = await replyRoutePage();
+    const posted = [];
+    other.canon().messages = [message];
+    other.quoting.openSentenceReply(row, "m1", "the message's words", null);
+    other.element("quick-reply-text").value = "words for the message";
+    other.quoting.openDocumentReply("the document's words", null, "Notes",
+      async (text) => { posted.push(text); }, "C1");
+    assert.equal(other.element("quick-reply-text").value, "",
+      "the Documents reply inherited the message's words");
+    other.element("quick-reply-text").value = "words for the document";
+    await other.quoting.sendQuickReply();
+    assert.equal(posted.length, 1, "the Documents reply didn't send");
+    assert.deepStrictEqual(other.queued, [], "Send queued the quoted reply that stood beside it");
+    assert.equal(other.quoting.quickReplyOpen(), false);
+    // The quoted draft is still where its key keeps it.
+    other.quoting.openSentenceReply(row, "m1", "the message's words", null);
+    assert.equal(other.element("quick-reply-text").value, "words for the message");
+  });
+});
+
+test("`#3469`: a seek whose credential goes mid-walk reads nothing more and says nothing final", async () => {
+  const { createReplyArrows, freshReplyArrows } = CHANNEL_VIEW;
+  const make = (state) => {
+    const active = freshReplyArrows();
+    const area = { hidden: false, children: [], scrollTop: 0, clientHeight: 100, getBoundingClientRect: () => ({ top: 0, bottom: 100, height: 100 }) };
+    return createReplyArrows({
+      el: (id) => (id === "discord-log" ? { children: [] } : id === "scroll-area" ? area : { hidden: true, children: [] }),
+      leftEl: () => ({ hidden: true, getBoundingClientRect: () => ({ top: 0, bottom: 0, height: 0 }) }),
+      inThisColumn: (fn) => fn, guardQuietly: (fn) => fn, gatherFromReply: () => {},
+      filterState: () => ({ hold: null }),
+      endFilterWalk: () => state.calls.push("endFilter"), endSearchWalks: () => state.calls.push("endSearch"),
+      selectLanded: () => {}, setSearchOpen: () => {}, openReadRun: () => {},
+      renderScrollTools: () => {}, nudge: () => {},
+      setStatus: (text) => state.status.push(text),
+      channelContextKey: () => "ctx", heldMessage: () => null, inView: () => true,
+      selection: () => ({ view: state.view, threadId: null }), threading: () => true,
+      olderPages: () => ({ moreAbove: state.moreAbove, cursor: state.moreAbove ? "c1" : null, inFlight: state.inFlight }),
+      viewKey: () => state.view,
+      channelCanon: () => ({ views: new Map([["flat", {}]]) }),
+      selectedChannelId: () => "C1",
+      changeChannelView: async () => { state.calls.push("changeView"); state.view = "flat"; if (state.flipOnChange) state.stands = false; },
+      channelReadsBusy: () => false,
+      loadOlder: async () => { state.calls.push("loadOlder"); },
+      jumpAround: async () => { state.calls.push("jumpAround"); if (state.flipOnJump) state.stands = false; return false; },
+      captureCredential: () => () => state.stands,
+      walkCursorOwed: () => false, hidingRead: () => false,
+      timelineMessages: () => [], hiddenEmpty: () => false, readHiding: () => false,
+      layoutColumns: () => false,
+      columnSteps: () => ({ pause: () => {}, resume: () => {} }),
+      activeArrows: () => active,
+      replyJumpTicket: () => { let n = 0; return { current: () => n, bump: () => { n += 1; } }; },
+    });
+  };
+  const fresh = (over = {}) => ({ stands: true, view: "main", moreAbove: true, inFlight: false, calls: [], status: [], ...over });
+
+  // A capture that doesn't stand at once: the tap noticed the replacement
+  // itself, so it ends no walk, arrives nowhere and says nothing.
+  const atOnce = fresh({ stands: false });
+  let arrived = 0;
+  await make(atOnce).seekMessage("p1", () => { arrived += 1; return false; }, () => false);
+  assert.deepStrictEqual([atOnce.calls, atOnce.status, arrived], [[], [], 0]);
+
+  // Waiting on a step back when the forget replaces the older record: the
+  // fresh record isn't in flight, so the wait simply exits. Nothing else
+  // would notice, and the island read must not go out under the replacement.
+  const waiting = fresh({ inFlight: true });
+  const seek = make(waiting).seekMessage("p1", () => false, () => false);
+  setTimeout(() => { waiting.stands = false; waiting.inFlight = false; }, 10);
+  await seek;
+  assert.deepStrictEqual(waiting.calls, ["endFilter", "endSearch"],
+    "a seek waiting on a forgotten step read around its target anyway");
+  assert.deepStrictEqual(waiting.status, [], "a forgotten seek said something on the status line");
+
+  // The island read itself goes stale, which reads here as an ordinary
+  // miss, with the replacement's cursor already standing. The walk doesn't
+  // read older pages for the old target, and its only line is the one it
+  // said before the credential went.
+  const island = fresh({ flipOnJump: true });
+  await make(island).seekMessage("p1", () => false, () => false);
+  assert.deepStrictEqual(island.calls, ["endFilter", "endSearch", "jumpAround"],
+    "a stale island miss walked older pages under the replacement");
+  assert.deepStrictEqual(island.status, ["Loading the message…"]);
+
+  // Opening All, where the forget reopens All itself: the view alone can't
+  // tell whose All it is, so no second island attempt follows the change.
+  const opening = fresh({ flipOnChange: true });
+  await make(opening).seekMessage("p1", () => false, () => true);
+  assert.deepStrictEqual(opening.calls, ["endFilter", "endSearch", "jumpAround", "changeView"],
+    "a seek whose All was the replacement's read on after the change");
+  assert.deepStrictEqual(opening.status, ["Loading the message…", "Not in this view — opening All…"]);
+});
+
+test("`#3469`: a standing query isn't asked until the config applies, and then exactly once", async () => {
+  const { mountOlderWalks } = CHANNEL_VIEW;
+  const { createServerSearch } = await moduleForTests("src/core/search/index.ts");
+  // The real search owner, so "the gate didn't poison the key" is the
+  // owner's own same-key rule answering, not a double's.
+  const timers = new Map();
+  let next = 1;
+  const clock = {
+    setTimeout: (run, ms) => { timers.set(next, { run, ms }); return next++; },
+    clearTimeout: (handle) => { timers.delete(handle); },
+    fire: () => { const due = [...timers.values()]; timers.clear(); for (const { run } of due) run(); },
+  };
+  let asked = 0;
+  const owner = createServerSearch({
+    clock, pathFor: () => "/search",
+    fetchAnswer: async () => { asked += 1; return { hits: [], scopes: [], resume_below_ms: null }; },
+    render: () => {}, guard: (fn) => { fn(); },
+  });
+  const elements = new Map();
+  const element = (id) => {
+    if (!elements.has(id)) {
+      const attrs = new Map();
+      elements.set(id, {
+        id, children: [], hidden: true, disabled: false, textContent: "", className: "", checked: false,
+        scrollTop: 0, clientHeight: 100, clientWidth: 300, style: {},
+        getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        removeAttribute: (k) => attrs.delete(k),
+        hasAttribute: (k) => attrs.has(k),
+        toggleAttribute: (k, on) => { if (on) attrs.set(k, ""); else attrs.delete(k); },
+        replaceChildren() { this.children = []; },
+        getBoundingClientRect: () => ({ top: 0, bottom: 100, height: 100, left: 0, right: 300 }),
+      });
+    }
+    return elements.get(id);
+  };
+  let applied = false;
+  const gathers = [];
+  const column = { searchWalk: null, searchNote: null, searched: null };
+  const walks = mountOlderWalks({
+    el: element, leftEl: element,
+    selection: () => ({ view: "main", threadId: null }), selectedChannelId: () => "C1",
+    channelContextKey: () => "ctx", viewKey: (view = "main") => view,
+    olderPages: () => ({ moreAbove: false, cursor: null, inFlight: false, step: null }),
+    channelStore: { current: () => ({ channel: "C1", scope: null, views: new Map(), messages: [], threads: [] }) },
+    providerFacts: { threading: () => true }, readModes: { hiding: () => false, mode: () => "show" },
+    searchField: { open: () => true, query: () => "kestrel", links: () => false },
+    searchIdentity: (q) => q, searchTyped: () => true, filterKey: () => "filter",
+    linkKindsHidden: () => [], authorChoosing: () => "everyone", pinsOnly: () => false,
+    readRunsSuspended: () => false, screensView: () => "discord", screensScreen: () => "main",
+    columnWork: { active: () => column, side: () => false },
+    columns: { main: column, side: { ...column, mode: "list" } },
+    sideShowing: () => false, inColumn: (_c, fn) => fn(),
+    columnSteps: () => ({ pause: () => {}, resume: () => {} }),
+    filterChanges: { walking: () => false }, replyJumpCurrent: () => 0,
+    endFilterWalk: () => {}, readerActed: () => {}, guardQuietly: (fn) => fn,
+    renderJumpNewest: () => {}, applySearch: () => {},
+    preservingScroll: (mutate) => mutate(), toPosition: () => {}, setStatus: () => {},
+    walkCursorOwed: () => false, loadOlder: async () => {}, pullFingerDown: () => false,
+    idsOf: () => [], rowMessages: () => [], rowDay: () => 0,
+    plainReach: { saved: () => false, gapFrom: () => null },
+    replyTally: () => ({ threads: new Map() }), threadPresenceAny: () => false,
+    chatServiceOf: () => "vibe-talk", serverSearchOwner: owner,
+    // An older server says no scope at all: the gate is the config, so this
+    // search still asks once the config applies and reads the refusal.
+    serverFactsTokenScope: () => "", serverCopyOpen: () => true,
+    historyReadToStart: () => false, keepingCardPlace: (change) => change(),
+    api: async () => ({}), channelName: () => "chan", channelDirectoryChannels: () => [],
+    jumpToMessageLink: () => {}, messageBody: () => ({}), heldMessagesById: () => new Map(),
+    markSearchHits: () => {}, searchParsed: () => ({ terms: [] }),
+    gathering: { stop: () => {}, start: async (c) => { gathers.push(c); }, state: () => ({ channel: "", failed: "", state: null }) },
+    searchFurtherRunning: () => false,
+    repliesWalks: { current: () => null, search: () => {}, end: () => {}, holds: () => false, noteFor: () => "", forgetNote: () => {} },
+    sideCardsShown: () => true, layoutColumnsShown: () => false, sidePaneValue: null,
+    lastPaneCurrent: () => null, configApplied: () => applied,
+  });
+  // Whatever render asks before the proof — the deferred full pass, the
+  // mark timer — registers no key and arms nothing. The cards don't offer
+  // their walk either, and a stale gathering press sends nothing.
+  walks.scheduleServerSearch();
+  walks.scheduleServerSearch();
+  walks.renderServerSearch();
+  assert.equal(owner.state().key, "", "the gate registered the query it stood down");
+  assert.equal(timers.size, 0);
+  assert.equal(walks.repliesSearchOffered(), false, "the cards offered a walk before the proof");
+  await walks.searchFurtherPressed();
+  assert.deepStrictEqual(gathers, [], "a gathering was asked for before the proof");
+  // The proof's channel read redraws the tools: the same query asks once,
+  // and later renders see its own key and ask nothing more.
+  applied = true;
+  assert.equal(walks.repliesSearchOffered(), true);
+  walks.scheduleServerSearch();
+  walks.scheduleServerSearch();
+  assert.notEqual(owner.state().key, "");
+  clock.fire();
+  await new Promise((done) => setImmediate(done));
+  walks.scheduleServerSearch();
+  clock.fire();
+  await new Promise((done) => setImmediate(done));
+  assert.equal(asked, 1, "the standing query wasn't asked exactly once after the proof");
+  await walks.searchFurtherPressed();
+  assert.deepStrictEqual(gathers, ["C1"]);
+});
+
+
+test("`#3469`: a pull whose read lost the credential reports no refresh at either end", async () => {
+  const { createPullToRefresh, PULL_ARM_PX } = CHANNEL_VIEW;
+  const affordance = { hidden: true, attrs: {}, style: { setProperty() {} }, textContent: "",
+    setAttribute(name, value) { this.attrs[name] = value; }, getAttribute(name) { return this.attrs[name] ?? null; } };
+  // What the clear and a recovery after it leave behind, staged at its
+  // worst: the rows gone at the top, and at the foot a freshness current
+  // since the release with a different newest row. Either one read as a
+  // result for this pull before the answer was looked at.
+  let atEnd = false;
+  let answer = false;
+  let newest = "m1";
+  let freshAt = 0;
+  const said = [];
+  const pull = createPullToRefresh({
+    byId: () => affordance, scrollArea: () => ({ scrollTop: 0 }), onChannelList: () => true,
+    inChannelView: () => true, atBottom: () => atEnd, fetchInFlight: () => false,
+    olderInFlight: () => false, takeDeferredOlder: () => {}, undeferOlder: () => {},
+    loadDiscord: async () => answer, newestId: () => newest,
+    setStatus: (text) => said.push(text), channelContextKey: () => "C",
+    freshness: () => ({ freshness: "fresh", freshAt }), renderFreshness: () => {},
+  });
+  const touch = (y) => ({ touches: [{ clientX: 10, clientY: y }], target: null });
+  pull.pullStart(touch(100));
+  pull.pullMove(touch(100 + PULL_ARM_PX));
+  newest = null;
+  await pull.pullEnd();
+  assert.deepStrictEqual(said, [], "a cleared page was told nothing new had arrived");
+  assert.deepStrictEqual([affordance.hidden, affordance.attrs["data-state"]], [true, "idle"]);
+
+  atEnd = true;
+  newest = "m2";
+  pull.pullStart(touch(100));
+  pull.pullMove(touch(100 - PULL_ARM_PX));
+  freshAt = Date.now() + 1000;
+  await pull.pullEnd();
+  assert.deepStrictEqual([affordance.hidden, affordance.attrs["data-state"], affordance.textContent],
+    [true, "idle", ""], "Updated was stamped for a read this pull never made");
+
+  // The credential standing, the same freshness is still a result.
+  answer = true;
+  pull.pullStart(touch(100));
+  pull.pullMove(touch(100 - PULL_ARM_PX));
+  await pull.pullEnd();
+  assert.equal(affordance.attrs["data-state"], "done");
+  assert.match(affordance.textContent, /^Updated /);
+  pull.renderPull(null);
+});
+
+test("`#3469`: thread hues forget the server's colours and its offer, keeping what the device drew", async () => {
+  const { createThreadHues, THREAD_HUES_KEY, THREAD_HUES_SEEDED_KEY } = CHANNEL_VIEW;
+  const make = () => {
+    const store = new Map();
+    const posts = [];
+    const hues = createThreadHues({
+      storage: { getItem: (key) => store.get(key) ?? null, setItem: (key, value) => store.set(key, value),
+        removeItem: (key) => store.delete(key) },
+      now: () => 1000, channelRecord: () => ({ provider: "slack" }), selected: () => "C1",
+      writeToken: () => true, held: () => ({ channel: "C1", threads: [], messages: [] }),
+      timeOf: () => NaN, threadOf: () => null,
+      post: (where, offered) => new Promise((resolve) => posts.push({ where, offered, resolve })),
+    });
+    return { hues, store, posts };
+  };
+  const turn = () => new Promise((resolve) => setImmediate(resolve));
+  const scope = JSON.stringify(["slack", "C1"]);
+
+  // The server's map is the sharp edge: its first colour stands, so the
+  // replacement's different one has to be taken after the forget. What
+  // the device drew stands beside it as a fallback, server colours it
+  // stored as drawn included.
+  const drawn = make();
+  const fallback = drawn.hues.hue("T1");
+  drawn.hues.hue("T2");
+  await turn();
+  drawn.hues.noteServerIn([{ thread: { id: "T2", hue: 33 } }], [], "C1");
+  drawn.hues.noteServerIn([{ thread: { id: "T2", hue: 99 } }], [], "C1");
+  assert.equal(drawn.hues.hue("T2"), 33, "fixture: the first server colour didn't stand");
+  const seeding = drawn.hues.seed("C1");
+  drawn.posts[0].resolve({ hues: { T2: 33 } });
+  await seeding;
+  assert.ok(JSON.parse(drawn.store.get(THREAD_HUES_SEEDED_KEY)).scopes[scope] !== undefined);
+  await drawn.hues.seed("C1");
+  assert.equal(drawn.posts.length, 1, "fixture: a seeded scope was offered again in one load");
+  drawn.hues.forget();
+  assert.equal(drawn.store.has(THREAD_HUES_SEEDED_KEY), false, "the seeded record stood in storage");
+  assert.equal(JSON.parse(drawn.store.get(THREAD_HUES_KEY)).channels[scope].T1[0], fallback,
+    "what the device drew went with the credential");
+  drawn.hues.noteServerIn([{ thread: { id: "T2", hue: 99 } }], [], "C1");
+  assert.equal(drawn.hues.hue("T2"), 99, "the old server colour refused the replacement's");
+  assert.equal(drawn.hues.hue("T1"), fallback, "an uncoloured thread lost its remembered colour");
+  // And the replacement can offer, which the seeded record in storage
+  // would have stopped on its own. (The draw above owes a save; the
+  // offer reads storage, so nothing here waits on it.)
+  const reoffer = drawn.hues.seed("C1");
+  assert.equal(drawn.posts.length, 2, "the replacement never offered its colours");
+  drawn.posts[1].resolve({ hues: {} });
+  await reoffer;
+
+  // An offer already on the wire when the forget runs: its answer puts
+  // no colours back, marks nothing seeded, and takes down no entry but
+  // its own, so the replacement's offer still holds its readers.
+  const late = make();
+  late.hues.hue("T1");
+  await turn();
+  const first = late.hues.seed("C1");
+  assert.equal(late.posts.length, 1);
+  late.hues.forget();
+  const second = late.hues.seed("C1");
+  assert.equal(late.posts.length, 2, "the tried record blocked the replacement's offer");
+  late.posts[0].resolve({ hues: { T1: 17 } });
+  await first;
+  assert.equal(late.store.has(THREAD_HUES_SEEDED_KEY), false,
+    "a forgotten offer marked its scope seeded behind the replacement");
+  assert.notEqual(late.hues.hue("T1"), 17, "a forgotten offer adopted the old server's colour");
+  const shared = late.hues.seed("C1");
+  assert.equal(late.posts.length, 2,
+    "the forgotten offer took down the replacement's entry, and a third offer went out");
+  late.posts[1].resolve({ hues: { T1: 99 } });
+  await Promise.all([second, shared]);
+  assert.equal(late.hues.hue("T1"), 99);
+  assert.ok(JSON.parse(late.store.get(THREAD_HUES_SEEDED_KEY)).scopes[scope] !== undefined);
+
+  // A save the draw owed goes with the forget rather than writing the
+  // old credential's last thread into the device's memory.
+  const owed = make();
+  owed.hues.hue("T9");
+  owed.hues.forget();
+  await turn();
+  assert.equal(owed.store.has(THREAD_HUES_KEY), false, "the owed save ran behind the clear");
+});
+
+test("`#3469`: a picker read a forget overtook reads no older or pinned page for the page it left", async () => {
+  const { createThreadList } = CHANNEL_VIEW;
+  const summaries = (count, from = 0) => Array.from({ length: count }, (_, at) => ({
+    id: `t${from + at}`, reply_count: 1,
+    updated_at: new Date(1700000000000 - (from + at) * 1000).toISOString(),
+  }));
+  const canonOf = (threads, more) => ({ scope: null, channel: "C1", threads, messages: [],
+    views: new Map([["threads", { more, cursor: null, floor: null }]]) });
+  const harness = (threads, more) => {
+    const page = forgetPage();
+    const fetches = [];
+    const pinned = [];
+    const state = { canon: canonOf(threads, more) };
+    const known = {
+      byId: page.byId, leftById: page.byId, inThisColumn: (fn) => fn, side: () => false,
+      threading: () => true, currentCanon: () => state.canon, selectedChannelId: () => "C1",
+      selection: () => ({ view: "main", threadId: null, thread: null, origin: "main" }),
+      pendingThreadTimes: () => new Map(), messageText: () => "", timeOf: () => 0,
+      sideColumnUp: () => false, renderSideColumn: () => {}, threadListOffered: () => true,
+      layoutFit: () => false, layoutColumns: () => false, layoutThreadList: () => false,
+      threadsViewKey: () => "threads", pageLimit: 50, replyTally: () => ({}),
+      sideCardUnread: () => "", threadIsRead: () => false, threadHue: () => "210",
+      rootOverflowsCard: () => false, setTextIfChanged: (el, text) => { el.textContent = text; },
+      fetchTimeline: (path) => new Promise((resolve, reject) => fetches.push({ path, resolve, reject })),
+      foldTimelinePage: () => {}, refreshFailed: () => false,
+      readThreadPins: async () => ({ records: [] }),
+      readPinnedThreads: (channel, before) => new Promise((resolve, reject) => pinned.push({ channel, before, resolve, reject })),
+      clock: { setTimeout: () => 1, clearTimeout: () => {} }, streamAttached: () => false,
+      guardQuietly: (run) => run,
+      // Optional owners stay absent, so no proxy answer offers a surface.
+      openTranscripts: undefined, transcriptsOpen: undefined, closeTranscripts: undefined,
+      holdingPendingReply: undefined, renderSearchScope: undefined, renderChannelRows: undefined,
+      drawThreadsPage: undefined,
+    };
+    const deps = new Proxy(known, { get: (target, name) => (name in target ? target[name] : () => undefined) });
+    const owner = createThreadList(deps);
+    const popup = () => page.document.documentElement.children[0];
+    const find = (wanted) => popup().all().find((one) => one.getAttribute && wanted(one));
+    return { page, fetches, pinned, state, owner, popup,
+      back: () => find((one) => one.getAttribute("aria-label") === "Older threads"),
+      toggle: () => find((one) => one.className === "thread-picker-pinned-toggle"),
+      label: () => find((one) => one.className === "thread-picker-pagelabel")?.textContent };
+  };
+  const was = { document: globalThis.document, window: globalThis.window };
+  try {
+    // A short unfiltered page, which is the case that reads on: the walk
+    // itself lands nothing, and the recovery beside it leaves the store
+    // fuller than the loop counted but still short, so an unguarded loop
+    // takes that for its own progress and reads another older page for a
+    // picker nobody holds.
+    const older = harness(summaries(4), true);
+    globalThis.document = older.page.document;
+    globalThis.window = { document: older.page.document, scrollY: 0, scrollX: 0 };
+    older.owner.renderThreadSelect();
+    older.page.byId("thread-select").fire("pointerdown");
+    await forgetSettle();
+    assert.equal(older.label(), "Page 1", "fixture: the picker didn't open on its first page");
+    older.back().fire("click");
+    await forgetSettle();
+    assert.equal(older.fetches.length, 1, "fixture: Back read no older page");
+    older.owner.forgetReadState("credential");
+    older.state.canon = canonOf(summaries(6, 20), true);
+    older.owner.renderThreadSelect();
+    older.fetches[0].resolve({ has_more: true, next_before: "gone", messages: [], threads: [] });
+    await forgetSettle();
+    assert.equal(older.fetches.length, 1,
+      "the forgotten loop read another older page under the replacement");
+    older.page.byId("thread-select").fire("pointerdown");
+    await forgetSettle();
+    assert.equal(older.label(), "Page 1", "the standing picker wasn't left on its own first page");
+
+    // The pinned filter, reopened on its second page, so the refresh
+    // walks two pages and a forget inside the first leaves a second
+    // still to ask for. Same channel throughout, which is why the
+    // channel test that stood here couldn't see it.
+    const held = harness(summaries(2), false);
+    globalThis.document = held.page.document;
+    globalThis.window = { document: held.page.document, scrollY: 0, scrollX: 0 };
+    held.owner.renderThreadSelect();
+    held.page.byId("thread-select").fire("pointerdown");
+    await forgetSettle();
+    held.toggle().fire("click");
+    await forgetSettle();
+    assert.equal(held.pinned.length, 1, "fixture: the filter read no pinned page");
+    held.pinned[0].resolve({ threads: summaries(2), has_more: true, next_before: "c1", total: 16, revision: 1 });
+    await forgetSettle();
+    held.back().fire("click");
+    await forgetSettle();
+    held.pinned[1].resolve({ threads: summaries(1, 9), has_more: false, next_before: null, total: 16, revision: 1 });
+    await forgetSettle();
+    assert.equal(held.label(), "Page 2 of 2", "fixture: Back didn't turn to the pinned second page");
+    held.page.byId("thread-select").fire("pointerdown");
+    held.page.byId("thread-select").fire("pointerdown");
+    await forgetSettle();
+    assert.equal(held.pinned.length, 3, "fixture: reopening didn't refresh the kept page");
+    assert.equal(held.pinned[2].before, null);
+    held.owner.forgetReadState("credential");
+    held.state.canon = canonOf(summaries(2, 20), false);
+    held.owner.renderThreadSelect();
+    held.pinned[2].resolve({ threads: summaries(2), has_more: true, next_before: "gone", total: 16, revision: 1 });
+    await forgetSettle();
+    assert.equal(held.pinned.length, 3,
+      "the forgotten refresh walked its second pinned page under the replacement");
+    assert.equal(held.popup().children[1].children.length, 0,
+      "the forgotten refresh drew its pages back into the cleared pane");
+  } finally {
+    Object.assign(globalThis, was);
+  }
 });

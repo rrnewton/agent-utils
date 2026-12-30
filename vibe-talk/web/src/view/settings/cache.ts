@@ -42,6 +42,13 @@ export interface ServerCacheDependencies {
   renderFolds(): void;
   /** Redraw the channel box's history, which follows whether a file is open (`channelHistoryBox.render`). */
   renderHistory(): void;
+  /**
+   * Capture the credential one act belongs to (`#3469`); absent in
+   * doubles. This box had no generation of its own, so a swap behind
+   * the client's last check let an erase's answer — or its stale
+   * error, worded as unconfirmed — stand over the cleared page.
+   */
+  captureCredential?(): () => boolean;
 }
 
 /** The group's read surface and named commands. */
@@ -58,6 +65,12 @@ export interface ServerCache {
   ask(act: "erase"): void;
   /** The answer to the question: its own button sends; Keep sends nothing and goes back where it asked. */
   answer(yes: boolean): Promise<void>;
+  /**
+   * The credential went (`#3469` surfaces follow-up): the erase question
+   * goes with it. The status itself stays, which is the named residual in
+   * `forgetCredential`.
+   */
+  forget(): void;
 }
 
 /** No status reported, nothing asked or sent. Made where the page keeps the server's settings. */
@@ -111,6 +124,9 @@ export function mountServerCache(deps: ServerCacheDependencies): ServerCache {
 
   function ask(act: "erase"): void {
     if (serverCache === null || serverCacheSending !== null) return;
+    // A press that's the first to notice a replacement asks nothing
+    // (`#3469`): the forget it ran has just taken this question down.
+    if (deps.captureCredential && !deps.captureCredential()()) return;
     if (!serverCache.available) return;
     serverCacheAsking = act;
     render();
@@ -120,6 +136,8 @@ export function mountServerCache(deps: ServerCacheDependencies): ServerCache {
   /** Send one act, then draw what the server says it LEFT; on failure, what it last said, and why. */
   async function send(act: ServerCacheAct): Promise<void> {
     if (serverCacheSending !== null) return;
+    const stands = deps.captureCredential ? deps.captureCredential() : () => true;
+    if (!stands()) return;
     serverCacheSending = act;
     render();
     let status: MessageCacheStatus | null = null;
@@ -131,10 +149,15 @@ export function mountServerCache(deps: ServerCacheDependencies): ServerCache {
       );
     } catch (error) {
       serverCacheSending = null;
+      if (!stands()) { render(); return; }
       render(serverCacheUnconfirmed((error as RequestFailure).detail || (error as RequestFailure).message));
       return;
     }
     serverCacheSending = null;
+    // The status the box already held stays the named residual it was
+    // (`#3469`); this answer doesn't join it, and "Erased." isn't said
+    // for a credential that went while the erase was on its way.
+    if (!stands()) { render(); return; }
     serverCache = status;
     render(act === "erase" ? "Erased." : "");
   }
@@ -164,6 +187,18 @@ export function mountServerCache(deps: ServerCacheDependencies): ServerCache {
         return;
       }
       await send(act);
+    },
+    forget() {
+      // This box arms no timer, so it looked safe beside the ones that do,
+      // and its question stood until client-config next applied. A
+      // recovery that fails offline applies none, which left a destructive
+      // confirmation the reader could still answer under a token nothing
+      // had proved. Drawn again beside the record, since a question still
+      // on screen over a disarmed press doesn't say what a tap does; the
+      // status stays as the named residual it was, because what a
+      // deployment fact is isn't this question's to settle.
+      serverCacheAsking = null;
+      render();
     },
   };
 }

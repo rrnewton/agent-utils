@@ -166,14 +166,15 @@ export interface KeyboardCompositionDependencies<
   entryLandingHolds(): boolean;
   entryLandingFirst(): HTMLElement | null;
   setStatus(text: string): void;
-  rowIsRead(row: HTMLElement): boolean;
+  rowIsUnread(row: HTMLElement): boolean;
   isDone(id: string): boolean;
   toggleArchived(ids: string[], row: HTMLElement): unknown;
   guardQuietly(run: () => unknown): () => unknown;
   selectedChannelId(): string;
   markRowDone(ids: string[], row: HTMLElement): Promise<unknown>;
   doneSaved(ids: string[]): Promise<boolean>;
-  markReadInService(channel: string, id: string, threadId: string | null): Promise<ReadMark>;
+  markReadInService(channel: string, id: string, threadId: string | null, stands: () => boolean): Promise<ReadMark>;
+  captureCredential(): () => boolean;
   doneReadWords(mark: ReadMark, also: string): string;
   serviceReadWords(mark: ReadMark, also: string): string;
   localReadWords(wasDone: boolean, also: string): string;
@@ -262,7 +263,7 @@ export interface KeyboardCompositionDependencies<
   chooseDocumentsChannel?(value: string): void;
   allChannels?: string;
   // Search, Settings, help and Escape.
-  showScreen(name: string): void;
+  showScreen(name: string, stands?: () => boolean): boolean;
   showHelp(entry: string): void;
   openMenus(): Iterable<string>;
   closeOpenMenu(name: string): boolean;
@@ -604,7 +605,7 @@ export function createKeyboardComposition<
     rowForAct: (target, runLine, stay) => rowForAct(target, runLine, stay),
     paneRows: (pane) => paneRows(pane),
     rowInView: (pane, row) => rowInView(pane, row),
-    rowIsRead: (row) => deps.rowIsRead(row),
+    rowIsUnread: (row) => deps.rowIsUnread(row),
     selectRow: (pane, row) => selectRow(pane, row),
     setStatus: (text) => deps.setStatus(text),
     paneRowFor: (pane, id, card) => paneRowFor(pane, id, card),
@@ -632,7 +633,8 @@ export function createKeyboardComposition<
       const thread = deps.rowMessages(row).find((message) => String(message.id) === id)?.thread;
       return thread && typeof thread.id === "string" ? thread.id : null;
     },
-    markReadInService: (channel, id, threadId) => deps.markReadInService(channel, id, threadId),
+    markReadInService: (channel, id, threadId, stands) => deps.markReadInService(channel, id, threadId, stands),
+    captureCredential: () => deps.captureCredential(),
     doneReadWords: (mark, also) => deps.doneReadWords(mark, also),
     serviceReadWords: (mark, also) => deps.serviceReadWords(mark, also),
     localReadWords: (wasDone, also) => deps.localReadWords(wasDone, also),
@@ -829,7 +831,7 @@ export function createKeyboardComposition<
 
   const screenKeys = createScreenKeys<KeyPane>({
     screens: deps.screens,
-    showScreen: (name) => deps.showScreen(name),
+    showScreen: (name, stands) => deps.showScreen(name, stands),
     closeSettings: () => deps.closeSettings(),
     showHelp: (entry) => deps.showHelp(entry),
     byId: (id) => deps.el(id),

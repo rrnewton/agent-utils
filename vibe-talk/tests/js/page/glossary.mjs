@@ -43,8 +43,10 @@ function frame(page) {
     ["screen-main", "discuss-panel", "glossary-panel", "scroll-area"],
     ["glossary-panel", "glossary-panel-close", "glossary-panel-search", "glossary-panel-state", "glossary-panel-retry",
       "glossary-panel-list"],
-    ["glossary-popover", "glossary-popover-term", "glossary-popover-body", "glossary-popover-source", "glossary-popover-open",
-      "glossary-popover-close"],
+    ["glossary-popover", "glossary-popover-term", "glossary-popover-body", "glossary-popover-source",
+      "glossary-popover-grounding", "glossary-popover-open", "glossary-popover-close"],
+    ["glossary-popover-grounding", "glossary-popover-grounding-state", "glossary-popover-dependencies",
+      "glossary-popover-grounding-more"],
     ["dock", "read-speed"],
   ];
   page.document.body.append(page.el("topbar"), page.el("frame-body"), page.el("selection-chip-row"),
@@ -246,6 +248,30 @@ test("`#2233 vibe-talk-glossary-popup`: learned entries are text only: markup in
   assert.equal(page.el("glossary-popover-term").textContent, "img trap", "fixture: the lookup did not find the hostile term");
   assert.equal(page.el("glossary-popover-source").hidden, true, "the popover linked a javascript: source");
   assert.notEqual(page.el("glossary-popover-link").getAttribute("href"), "javascript:window.__glossaryPwned=1");
+});
+
+test("`#3455 definition-requests-weekly-thread`: an outside definition site links in a new tab, and only an https one does", async () => {
+  const terms = [
+    { term: "moonbase", definition: "The nightly cache sweep.", origin: "dynamic",
+      source: { kind: "link", href: "https://example.test/moonbase#L12", label: "moonbase.rs" } },
+    { term: "splice", definition: "A synthetic join.", origin: "dynamic",
+      source: { kind: "link", href: "javascript:window.__glossaryPwned=1", label: "click me" } },
+    { term: "harbor", definition: "A synthetic wait.", origin: "dynamic",
+      source: { kind: "link", href: "https://reader:secret@example.test/harbor", label: "credentials" } },
+  ];
+  const page = await glossaryPage(DESK, { terms });
+  await pressWtf(page, "about the moonbase");
+  const popoverLink = page.el("glossary-popover-link");
+  assert.equal(page.el("glossary-popover-source").hidden, false, "the popover hid the site");
+  assert.equal(popoverLink.getAttribute("href"), "https://example.test/moonbase#L12");
+  assert.equal(popoverLink.getAttribute("target"), "_blank");
+  assert.equal(popoverLink.getAttribute("rel"), "noopener noreferrer");
+  await openGlossary(page);
+  const links = page.el("glossary-panel-list").descendants().filter((node) => node.tagName === "a");
+  assert.equal(links.length, 1, "only the https site became a link");
+  assert.equal(links[0].getAttribute("href"), "https://example.test/moonbase#L12");
+  assert.equal(links[0].getAttribute("target"), "_blank");
+  assert.equal(links[0].getAttribute("rel"), "noopener noreferrer");
 });
 
 test("`#2233 vibe-talk-glossary-popup`: while the glossary is up nothing under it takes a tap, a key or the focus, and closing gives back exactly what was there: Discuss open, the list where it was", async () => {
@@ -553,4 +579,316 @@ test("`#3233`: glossary terms stay in their channel, and a same-channel refetch 
   await page.documentEvent("click", tap(moon)); await page.settle();
   assert.equal(page.el("glossary-popover-term").textContent, "moonbase");
   assert.match(page.el("glossary-popover-body").textContent, /other channel's job/);
+});
+
+test("`#3456 dated-glossary-definitions`: a term tapped inside an old message is glossed by the meaning that stood then, and the glossary shows both meanings, first seen and the pending proposal", async () => {
+  // The fixture's messages stand on Aug 19, 2026, between the two meanings.
+  const at = (iso) => Date.parse(iso);
+  const terms = [{
+    term: "deploy", definition: "A synthetic release train the crew runs.", origin: "dynamic",
+    source: { kind: "document", href: "paste:synthetic-runbook", label: "Synthetic runbook" },
+    meanings: [
+      { definition: "Shipping a synthetic build to the test fleet.", origin: "dynamic",
+        source: { kind: "message", href: `?c=${CHANNEL.id}&v=main&m=discord:${CHANNEL.id}:1000000000000000001`, label: "the defining message" },
+        from_ms: at("2026-01-10T12:00:00Z"), from_date: null, start_known: true,
+        until_ms: at("2026-09-01T00:00:00Z"), until_date: "2026-09-01", until_known: true, dependencies: [], uses: 2 },
+      { definition: "A synthetic release train the crew runs.", origin: "dynamic",
+        source: { kind: "document", href: "paste:synthetic-runbook", label: "Synthetic runbook" },
+        from_ms: at("2026-09-01T00:00:00Z"), from_date: "2026-09-01", start_known: true,
+        until_ms: null, until_date: null, until_known: false, dependencies: [], uses: 1 },
+    ],
+    proposals: [{ definition: "A synthetic train nobody has accepted yet.", source: null,
+      signals: ["explicit_later_site"], requires_person: false }],
+    first_seen: { at_ms: at("2026-01-05T12:00:00Z"),
+      source: { kind: "message", href: `?c=${CHANNEL.id}&v=main&m=discord:${CHANNEL.id}:1000000000000000001`, label: "first use" } },
+    latest_seen: { at_ms: at("2026-09-20T12:00:00Z"),
+      source: { kind: "message", href: `?c=${CHANNEL.id}&v=main&m=discord:${CHANNEL.id}:1000000000000000002`, label: "latest use" } },
+  }];
+  const page = await glossaryPage(DESK, { terms });
+  await tapDefinedTerm(page, "deploy");
+  assert.equal(page.el("glossary-popover-body").textContent, "Shipping a synthetic build to the test fleet.",
+    "the old message was glossed with today's meaning");
+  assert.match(page.el("glossary-popover-state").textContent,
+    /What it meant when this message was written\. Redefined Sep 1, 2026\./);
+  assert.equal(page.el("glossary-popover-link").textContent, "the defining message",
+    "the source is the standing meaning's, not the earlier one's");
+
+  await openGlossary(page);
+  const list = page.el("glossary-panel-list");
+  assert.equal(list.descendants().find((node) => node.className === "glossary-entry-definition").textContent,
+    "A synthetic release train the crew runs.", "the glossary's standing definition moved");
+  const history = list.descendants().filter((node) => node.className === "glossary-entry-history")
+    .map((node) => node.text());
+  assert.ok(history.some((line) => /Earlier, Jan 10, 2026 – Sep 1, 2026: Shipping a synthetic build/.test(line)),
+    `no earlier meaning with its dates: ${history.join(" | ")}`);
+  assert.ok(history.some((line) => /First seen Jan 5, 2026 · latest Sep 20, 2026/.test(line)),
+    `no first seen: ${history.join(" | ")}`);
+  assert.ok(history.some((line) => /Proposed redefinition, not accepted: A synthetic train nobody has accepted yet\./.test(line)),
+    `a proposal read as a meaning, or vanished: ${history.join(" | ")}`);
+});
+
+test("`#3456 dated-glossary-definitions`: an undated learned meaning says it carries no date, in the popover and the glossary", async () => {
+  // A legacy row with no recording instant. The server can't place it
+  // against any message, and silence in the popover read exactly as a
+  // reviewed gloss does.
+  const terms = [{
+    term: "deploy", definition: "Shipping a synthetic build to the test fleet.", origin: "dynamic",
+    source: null,
+    meanings: [{ definition: "Shipping a synthetic build to the test fleet.", origin: "dynamic",
+      source: null, from_ms: null, from_date: null, start_known: false,
+      until_ms: null, until_date: null, until_known: false, dependencies: [], uses: 0 }],
+    proposals: [], first_seen: null, latest_seen: null,
+  }];
+  const page = await glossaryPage(DESK, { terms });
+  await tapDefinedTerm(page, "deploy");
+  assert.equal(page.el("glossary-popover-body").textContent, "Shipping a synthetic build to the test fleet.");
+  assert.match(page.el("glossary-popover-state").textContent,
+    /This learned meaning carries no date, so the server can't say it stood when this message was written\./,
+    "an undated learned gloss read as reviewed");
+  await openGlossary(page);
+  const history = page.el("glossary-panel-list").descendants()
+    .filter((node) => node.className === "glossary-entry-history").map((node) => node.text());
+  assert.ok(history.some((line) => /This learned meaning carries no date; when it was recorded wasn't kept\./.test(line)),
+    `the glossary didn't say the meaning is undated: ${history.join(" | ")}`);
+});
+
+/** `#3462`: one verdict with a dependency of each kind, as the server sends it. */
+const DANGLING = {
+  status: "dangling", reason: "missing_dependency", unattempted: 2, at_ms: null,
+  dependencies: [
+    { term: "beta sweep", status: "grounded", reason: null, origin: "dynamic",
+      definition: "The nightly cleanup of old files.",
+      source: { kind: "link", href: "https://example.test/beta", label: "beta site" }, depth: 1 },
+    { term: "wave three", status: "dangling", reason: "no_definition", origin: null,
+      definition: null, source: null, depth: 1 },
+    { term: "gate", status: "unattempted", reason: "closure_bound", origin: "reviewed",
+      definition: "The validation gate a change passes.", source: null, depth: 2 },
+  ],
+};
+const HOLDS = { status: "grounded", reason: null, unattempted: 0, at_ms: null, dependencies: [] };
+
+/** The dependency rows on show, as `[chip, words]` apiece. */
+const dependencyRows = (page) => page.el("glossary-popover-dependencies").descendants()
+  .filter((node) => node.tagName === "li")
+  .map((row) => [row.descendants().find((kid) => kid.className === "glossary-dependency-chip")?.textContent,
+    row.getAttribute("data-status"), row.text()]);
+
+test("`#3462 wtf-grounding-page`: a definition explaining pidgin with more pidgin never reads as understood, and each dependency opens in place", async () => {
+  const terms = [
+    { term: "runner", definition: "The crew that runs the beta sweep after wave three.", origin: "dynamic",
+      source: null, grounding: DANGLING },
+    { term: "deploy", definition: "Shipping a synthetic build.", origin: "dynamic", source: null,
+      grounding: { status: "dangling", reason: "inaccessible_source", unattempted: 0, at_ms: null, dependencies: [] } },
+  ];
+  const page = await glossaryPage(PHONE, { terms });
+  await pressWtf(page);
+  assert.equal(page.el("glossary-popover-grounding").hidden, false, "the popover says nothing about the dependencies");
+  assert.equal(page.el("glossary-popover-grounding").getAttribute("data-grounding"), "dangling");
+  assert.match(page.el("glossary-popover-grounding-state").textContent, /^Not grounded —/,
+    "a dangling definition wasn't called not grounded outright");
+  const rows = dependencyRows(page);
+  assert.deepStrictEqual(rows.map(([chip, status]) => [chip, status]),
+    [["Grounded", "grounded"], ["Dangling", "dangling"], ["Unattempted", "unattempted"]],
+    `the rows don't carry one of each: ${JSON.stringify(rows)}`);
+  // "Stood", not "in this glossary": under an old message the term may be defined today,
+  // and it's the date the check couldn't satisfy.
+  assert.match(rows[1][2], /wave three.*no definition stood for it/,
+    "the term nobody defined isn't named, which is the whole point of the server sending it");
+  assert.match(rows[2][2], /gate.*Reviewed · its own dependencies weren't checked/);
+  assert.match(page.el("glossary-popover-grounding-more").text(),
+    /Unattempted 2 more dependencies weren't checked in this request\./,
+    "the bound's remainder was dropped rather than labelled");
+
+  // One click opens a dependency where it stands, definition and source together, and the
+  // source gets the same https-only check the definition's own does.
+  const open = page.el("glossary-popover-dependencies").descendants()
+    .find((node) => node.className === "glossary-dependency-open" && node.textContent === "beta sweep");
+  assert.ok(open, "a defined dependency doesn't open");
+  const detail = page.el("glossary-popover-dependencies").descendants()
+    .find((node) => node.className === "glossary-dependency-detail" && node.text().includes("nightly cleanup"));
+  assert.equal(detail.hidden, true, "the detail stood open before anyone asked");
+  await open.click();
+  await page.settle();
+  assert.equal(detail.hidden, false, "one click didn't open the dependency");
+  assert.equal(open.getAttribute("aria-expanded"), "true");
+  const link = detail.descendants().find((node) => node.tagName === "a");
+  assert.equal(link.getAttribute("href"), "https://example.test/beta");
+  assert.equal(link.getAttribute("target"), "_blank");
+  await open.click();
+  assert.equal(detail.hidden, true, "the row wouldn't close again");
+
+  // The panel and the link read the same verdict. A button the linker drew before this read
+  // takes the warning underline where it stands, because the linker never revisits it.
+  const button = await tapDefinedTerm(page, "deploy");
+  assert.match(page.el("glossary-popover-grounding-state").textContent,
+    /Not grounded — the server can't still link this definition's source\./,
+    "a moved source read as known in the popover");
+  await openGlossary(page);
+  assert.equal(button.className, "glossary-term glossary-term-ungrounded",
+    "the kept link kept its plain underline through the refetch");
+  assert.equal(button.getAttribute("data-grounding"), "dangling");
+  const badges = page.el("glossary-panel-list").descendants()
+    .filter((node) => node.getAttribute("data-grounding") && node.className.includes("badge"))
+    .map((node) => node.textContent);
+  assert.deepStrictEqual(badges, ["Not grounded", "Not grounded"], "the panel lists dangling rows plain");
+});
+
+test("`#3462 wtf-grounding-page`: a tapped term is checked at its message's instant, and a check nobody could read doesn't borrow today's verdict", async () => {
+  const terms = [{ term: "deploy", definition: "A synthetic release train.", origin: "dynamic",
+    source: null, grounding: HOLDS }];
+  const page = await glossaryPage(DESK, { terms, arrange: (p) => {
+    // Grounded today, dangling when the fixture's August message was written: its dependency
+    // hadn't been defined yet, which no per-meaning verdict in the term list could have said.
+    p.glossaryGrounding = (term, atMs) => ({ term, grounding: { ...DANGLING, at_ms: atMs } });
+  } });
+  await tapDefinedTerm(page, "deploy");
+  assert.equal(page.glossaryGroundingReads.length, 1, "the tap didn't ask for a dated check");
+  assert.equal(page.glossaryGroundingReads[0].term, "deploy");
+  assert.ok(Number.isFinite(page.glossaryGroundingReads[0].atMs), "the check named no instant");
+  assert.equal(page.el("glossary-popover-grounding").getAttribute("data-grounding"), "dangling",
+    "today's grounded verdict stood under an old message");
+  assert.match(page.el("glossary-popover-grounding-state").textContent, /^Not grounded —/);
+
+  // The same tap where the check can't be read: unchecked, never the standing verdict.
+  const failed = await glossaryPage(DESK, { terms, arrange: (p) => { p.glossaryGrounding = () => null; } });
+  await tapDefinedTerm(failed, "deploy");
+  assert.equal(failed.el("glossary-popover-grounding").getAttribute("data-grounding"), "unchecked");
+  assert.match(failed.el("glossary-popover-grounding-state").textContent,
+    /Dependencies weren't checked for this message\./);
+  assert.deepStrictEqual(dependencyRows(failed), []);
+
+  // And an older server, which sends no verdict and has no route to ask.
+  const older = await glossaryPage(DESK, {
+    terms: [{ term: "deploy", definition: "A synthetic release train.", origin: "dynamic", source: null }],
+  });
+  await tapDefinedTerm(older, "deploy");
+  assert.equal(older.glossaryGroundingReads.length, 0, "an older server was asked for a route it hasn't got");
+  assert.match(older.el("glossary-popover-grounding-state").textContent, /Dependencies weren't checked/);
+});
+
+test("`#3462 wtf-grounding-page`: a slow dated check doesn't land under the next popover, and an unattempted lookup isn't a miss", async () => {
+  let release;
+  const terms = [
+    { term: "deploy", definition: "A synthetic release train.", origin: "dynamic", source: null, grounding: HOLDS },
+    { term: "runner", definition: "A synthetic build worker.", origin: "reviewed", source: null, grounding: HOLDS },
+  ];
+  const page = await glossaryPage(PHONE, { terms, arrange: (p) => {
+    p.glossaryGroundingHold = new Promise((done) => { release = done; });
+    p.glossaryGrounding = (term, atMs) => ({ term, grounding: { ...DANGLING, at_ms: atMs } });
+  } });
+  await tapDefinedTerm(page, "deploy");
+  assert.match(page.el("glossary-popover-grounding-state").textContent, /Checking its dependencies/,
+    "the definition waited on the check, or the check said nothing while it ran");
+  await pressWtf(page);
+  assert.equal(page.el("glossary-popover-term").textContent, "runner", "fixture: the press didn't find the runner");
+  release();
+  await page.settle();
+  assert.equal(page.el("glossary-popover-grounding").getAttribute("data-grounding"), "grounded",
+    "the deploy's late verdict landed under the runner");
+
+  // A press whose budget ran out says it wasn't checked. It used to travel as not_found, which
+  // is a claim about history nobody searched.
+  page.glossaryLookup = () => ({ state: "unattempted", term: "zzz", definition: null, source: null,
+    cached: false, saved: false, reason: "the resolution's model budget ran out before this term", grounding: null });
+  await pressWtf(page, "about the zzz");
+  assert.match(page.el("glossary-popover-body").textContent, /wasn't checked just now/);
+  assert.equal(page.el("glossary-popover-grounding").hidden, true, "a definition nobody found got a verdict");
+  assert.equal(page.el("glossary-popover-ask").hidden, false);
+});
+
+/** `#3457`: two runs and a quiet day, as the authenticated route serves them. */
+const UNDERSTANDING = {
+  days: 7,
+  torn_lines: 1,
+  runs: [
+    {
+      day: "2026-12-29", period_start_ms: 1798477200000, period_end_ms: 1798563600000,
+      outcome: "summarised", truncated: true, measurement: "reported", unknowns_source: "merge",
+      extractor: "shown-glossary-terms-plus-reported-unknowns/v8", attribution: "summary gemini_api/model-b · chunks messages_api/model-a",
+      shown_messages: 400, unknown_terms: 3, candidates: 9, terms_omitted: 2,
+      terms: [
+        { term: "wave three", occurrences: 4, unknown: true, origin: null,
+          status: "dangling", reason: "no_definition", in_warmup: false },
+        { term: "quiesce", occurrences: 1, unknown: true, origin: "reviewed",
+          status: "reported_unknown_defined", reason: null, in_warmup: true },
+        { term: "<img src=x onerror=boom>", occurrences: 1, unknown: true, origin: null,
+          status: "capped", reason: null, in_warmup: null },
+      ],
+    },
+    {
+      day: "2026-12-28", period_start_ms: 1798390800000, period_end_ms: 1798477200000,
+      outcome: "quiet_unproven", truncated: false, measurement: "not_applicable",
+      unknowns_source: "", extractor: "shown-glossary-terms-plus-reported-unknowns/v8",
+      attribution: "no model answered", shown_messages: 0, unknown_terms: 0, candidates: 0, terms: [], terms_omitted: 0,
+    },
+  ],
+};
+
+const understandingBox = (page) => page.el("glossary-panel-list").descendants()
+  .find((node) => String(node.className).split(/\s+/).includes("glossary-understanding"));
+
+for (const size of [PHONE, DESK]) {
+  test(`\`#3457 understanding-metric-report\`: the glossary carries what Daily didn't understand, folded, with the terms as text (${size.name})`, async () => {
+    const page = await glossaryPage(size, {
+      arrange: (p) => { p.glossaryUnderstanding = UNDERSTANDING; },
+    });
+    await pressWtf(page);
+    await openGlossary(page);
+    assert.equal(page.glossaryUnderstandingReads.length, 1, "the panel didn't read the drill-down");
+    assert.match(page.glossaryUnderstandingReads[0], /glossary\/understanding\?days=7$/);
+    const box = understandingBox(page);
+    assert.ok(box, "no drill-down stands in the glossary");
+    assert.equal(box.tagName, "details");
+    assert.ok(!box.open, "a week of runs pushed the glossary off the screen by default");
+    const words = box.text();
+    assert.match(words, /What Daily didn't understand/);
+    assert.match(words, /2026-12-29 Summarised, truncated, unknowns reported \(merge\)/);
+    assert.match(words, /400 shown messages, 9 candidates, 3 unknown terms kept/);
+    assert.match(words, /summary gemini_api\/model-b · chunks messages_api\/model-a/,
+      "the run named a configured model instead of who answered each role");
+    assert.match(words, /wave three/);
+    assert.match(words, /not grounded · no definition · 4 shown occurrences · missed the warm-up/);
+    assert.match(words, /quiesce/);
+    assert.match(words, /defined, but the model still reported it unknown · 1 shown occurrence · reached the warm-up/);
+    assert.match(words, /2 more terms need attention/);
+    assert.match(words, /2026-12-28 Quiet, unproven/);
+    assert.match(words, /No model answered, so this run judged no terms/);
+    assert.match(words, /1 record lines didn't parse/);
+    assert.ok(!box.descendants().some((node) => node.tagName === "img"),
+      "channel text became markup in the drill-down");
+    assert.deepStrictEqual(shownTerms(page).filter((term) => ALPHABETICAL.includes(term)),
+      ALPHABETICAL, "the drill-down moved the glossary under it");
+    // A search is a search of the glossary.
+    const search = page.el("glossary-panel-search");
+    search.value = "runner";
+    await search.dispatch("input", tap(search));
+    await page.settle();
+    assert.ok(!understandingBox(page), "the drill-down stood over a search");
+  });
+}
+
+test("`#3457 understanding-metric-report`: no Daily run, an older server and a malformed run each say so, and none costs the glossary", async () => {
+  const empty = await glossaryPage(DESK);
+  await pressWtf(empty);
+  await openGlossary(empty);
+  assert.match(understandingBox(empty).text(), /No data: no Daily run ended in this window/);
+  assert.deepStrictEqual(shownTerms(empty), ALPHABETICAL);
+
+  const older = await glossaryPage(DESK, { arrange: (p) => { p.glossaryUnderstanding = null; } });
+  await pressWtf(older);
+  await openGlossary(older);
+  assert.match(understandingBox(older).text(), /couldn't be read here\. The glossary below still stands/);
+  assert.deepStrictEqual(shownTerms(older), ALPHABETICAL);
+
+  const broken = await glossaryPage(DESK, {
+    arrange: (p) => {
+      p.glossaryUnderstanding = { days: 7, torn_lines: 0,
+        runs: [{ ...UNDERSTANDING.runs[0], terms: [{ term: "x" }] }] };
+    },
+  });
+  await pressWtf(broken);
+  await openGlossary(broken);
+  assert.match(understandingBox(broken).text(), /couldn't be read here/,
+    "a half-read run drew as a week with fewer unknown words");
+  assert.deepStrictEqual(shownTerms(broken), ALPHABETICAL);
 });

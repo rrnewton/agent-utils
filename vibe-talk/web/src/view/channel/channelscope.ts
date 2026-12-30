@@ -4,13 +4,13 @@
 // the script. The store, the cache and the directory are core/channels', made in the script
 // and handed in; how old the rows look (the freshness pill) stays in the script for now.
 
-import { MESSAGE_CACHE_ROWS, savedTimelineOf, tokenFingerprint, withoutStaleHtml } from "../../core/channels/index.ts";
+import { MESSAGE_CACHE_ROWS, isSystemMessage, savedTimelineOf, tokenFingerprint, withoutStaleHtml } from "../../core/channels/index.ts";
 import type { CacheEntry, ChannelDirectory, ChannelStore, MessageCache, MessageCacheEnvelope, ProviderFacts } from "../../core/channels/index.ts";
 import type { Message, ProviderDescription } from "../../contract/index.ts";
 
 /** A channel read failure, as the page annotates it on its way to the reader. */
 export interface MutableFailure {
-  message?: string; refused?: unknown; status?: unknown; code?: unknown; network?: unknown; shownInPill?: boolean;
+  message?: string; refused?: unknown; refusal?: unknown; credentialStale?: unknown; status?: unknown; code?: unknown; network?: unknown; shownInPill?: boolean;
 }
 
 /** The rows state of the working column, as this owner uses it. */
@@ -82,6 +82,10 @@ export interface ChannelScopeDependencies {
   voiceCall(): { renderControls(): void };
   renderColumns(): void;
   saveUiState(): void;
+  /** The kept system-messages choice (`#3469`), before the server has said anything. */
+  systemMessagesWanted?(): boolean;
+  /** Another tab replaced the token: the page's one credential forget (`#3469` review). */
+  credentialReplaced?(): void;
 }
 
 /** Saving, drawing back and clearing a channel's scope. */
@@ -140,8 +144,11 @@ export function createChannelScope(deps: ChannelScopeDependencies): ChannelScope
       // In time order, gathered replies or not (`#215 reply-coalesce`): a reload draws these as they
       // are saved, and nothing it draws is gathered.
       const render = deps.flatRender(key);
+      // `#3469`: a system row isn't saved here either, so showing them again is a refetch and
+      // not an unhiding. What's left is truthful hidden — the gap below may only be careful.
       // `#3510`: as a timeline entry, a row a moved stamp left behind keeps its words alone.
-      const messages = deps.listedMessages().map((message) => withoutStaleHtml(message, render.stale));
+      const messages = deps.listedMessages().filter((message) => !isSystemMessage(message))
+        .map((message) => withoutStaleHtml(message, render.stale));
       const shown = new Set(messages.map((message) => String(message.id)));
       entry = {
         mode: "page",
@@ -170,7 +177,10 @@ export function createChannelScope(deps: ChannelScopeDependencies): ChannelScope
   function hydrateChannelScope(): boolean {
     const channel = deps.selectedChannelId();
     if (!channel || (deps.readModes().hiding() && !deps.providerFacts.threading())) return false;
-    screenBelongsToToken();
+    // Its answer counts (`#3469`): noticing a swap here runs the whole
+    // forget, and hydrating on would draw the replacement's cache
+    // before anything proved its token.
+    if (!screenBelongsToToken()) return false;
     if (deps.providerFacts.threading()) {
       if (deps.channelStore.current().channel !== String(channel)) deps.loadCanon(channel);
       deps.inheritAllCover(deps.selection().view, deps.selection().threadId, deps.selection().thread);
@@ -180,13 +190,21 @@ export function createChannelScope(deps: ChannelScopeDependencies): ChannelScope
     const key = String(channel);
     const entry = cache ? cache.scopes[key] : undefined;
     if (!entry || entry.mode !== "page") return false;
+    // `#3469`: with the switch on the saved page isn't drawn at all. A channel with threads can
+    // keep its rows and drop its covers, but this one has no cover to drop — the read that follows
+    // keeps every row older than the newest page and leaves the cursor where the walk left it, so
+    // system rows further back would never arrive and the list would claim a stretch it lacks.
+    // The price is only the saved rows on screen until the first read lands; the bookmark comes
+    // back with that read.
+    if (deps.systemMessagesWanted && deps.systemMessagesWanted()) return false;
     entry.usedAt = Date.now();
     deps.messageCache.writeMessageCache(cache as MessageCacheEnvelope, key);
     deps.restoreSavedBookmark(key, entry.bookmark);
     deps.noteFlatRender(key, entry.renderStamp);
+    const standing = entry.messages.filter((message) => !isSystemMessage(message));
     const payload = {
       channel: deps.knownChannel(channel),
-      messages: entry.messages,
+      messages: standing,
       has_more: entry.more,
       next_before: entry.cursor || null,
       dismissed: entry.dismissed,
@@ -201,7 +219,7 @@ export function createChannelScope(deps: ChannelScopeDependencies): ChannelScope
       deps.messageCache.forgetChannelScopes((id) => id === key);
       return false;
     }
-    const rows = entry.messages;
+    const rows = standing;
     deps.listState().newestId = rows.length > 0 ? String(rows[rows.length - 1]!.id) : null;
     deps.loadState().freshAt = entry.savedAt;
     deps.setChannelFreshness("saved");
@@ -285,6 +303,13 @@ export function createChannelScope(deps: ChannelScopeDependencies): ChannelScope
    */
   function screenBelongsToToken(): boolean {
     if (deps.screenIdentity.belongsTo(tokenFingerprint(deps.token()))) return true;
+    // Not only the screen: every surface the old token read is another
+    // credential's now, and the one owner knows them all.
+    if (deps.credentialReplaced) {
+      deps.credentialReplaced();
+      deps.messageCache.readMessageCache();
+      return false;
+    }
     clearChannelScreen();
     deps.forgetBookmarks();
     // Reading the envelope deletes it when it, too, belongs to the previous token.
@@ -292,7 +317,12 @@ export function createChannelScope(deps: ChannelScopeDependencies): ChannelScope
     return false;
   }
 
-  /** Sign-out, another token, or a refusal: nothing this credential read may stay behind. */
+  /**
+   * The channel's share of a credential forget: screen, device cache, bookmarks,
+   * inbox ledger and place. The whole forget is the page's one owner (`#3469`
+   * review), which calls this beside every other surface; on its own this was
+   * never credential-wide, whatever its old comment claimed.
+   */
   function forgetMessages(): void {
     if (deps.columnWork.side()) return deps.inColumn(deps.columns().main, forgetMessages);
     // `#277 reply-in-column`. A reply open in a column answers a message that is going; its words are
@@ -315,10 +345,11 @@ export function createChannelScope(deps: ChannelScopeDependencies): ChannelScope
     // `#195 send-resilience`. Whatever reports this — the banner, for a read the reader asked for —
     // says what it means rather than the server's diagnosis of it.
     if (error) error.message = deps.readableChannelFailure(error);
-    if (error && error.refused) {
-      forgetMessages();
-      return;
-    }
+    // `#3469` review: only the code's invalid token took the rows, and the central
+    // forget has already done it by the time this runs. A scoped 403 — the test
+    // credential's cache-only timeline above all — is a failed read over rows that
+    // token may still read, so it gets the pill below like any other failure.
+    if (error && (error.refusal === "invalid" || error.credentialStale)) return;
     if (error && error.status === 404 && error.code === "unknown_channel") {
       const channel = String(deps.selectedChannelId());
       deps.messageCache.forgetChannelScopes((id) => id === channel);

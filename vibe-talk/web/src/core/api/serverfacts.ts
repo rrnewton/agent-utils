@@ -15,6 +15,14 @@ export interface ServerFacts {
   /** Whether this server names threads (`thread_names_supported`): whether a summary may be on its way. */
   threadNames(): boolean;
   setThreadNames(on: boolean): void;
+  /**
+   * Whether this server understands system messages (`system_messages_supported`, `#3469`):
+   * it classes its own infrastructure and takes `include_system` on its reads. Server-wide
+   * rather than per provider, as thread names are, and absent means false, so an older
+   * server needs no special case.
+   */
+  systemMessages(): boolean;
+  setSystemMessages(on: boolean): void;
   /** Whether Discuss can run here (`discuss_available`): a direct LLM summarizer is configured. */
   discussAvailable(): boolean;
   setDiscussAvailable(on: boolean): void;
@@ -45,12 +53,20 @@ export interface ServerFacts {
   pageBuild(): string;
   /** A read said the server serves `build`: whether that is news, a build said and not the one held. */
   notePageBuild(build: string): boolean;
+  /**
+   * The credential went (`#3469` review): its scope and the proof client-config
+   * made go with it, which stands the draft sync, the visibility refresh and
+   * the glossary's lazy loader down at once. What the server is — thread names,
+   * system messages, the page build — isn't the credential's, and stays.
+   */
+  forgetCredential(): void;
 }
 
 /** Nothing said yet. */
 export function createServerFacts(): ServerFacts {
   let tokenScope: "read" | "write" | null = null;
   let threadNamesSupported = false;
+  let systemMessagesSupported = false;
   let discussSupported = false;
   let glossarySupported = false;
   let clientConfigApplied = false;
@@ -66,6 +82,10 @@ export function createServerFacts(): ServerFacts {
     threadNames: () => threadNamesSupported,
     setThreadNames(on) {
       threadNamesSupported = on;
+    },
+    systemMessages: () => systemMessagesSupported,
+    setSystemMessages(on) {
+      systemMessagesSupported = on;
     },
     discussAvailable: () => discussSupported,
     setDiscussAvailable(on) {
@@ -102,6 +122,10 @@ export function createServerFacts(): ServerFacts {
       if (!build || build === serverPageBuild) return false;
       serverPageBuild = build;
       return true;
+    },
+    forgetCredential() {
+      tokenScope = null;
+      clientConfigApplied = false;
     },
   };
 }

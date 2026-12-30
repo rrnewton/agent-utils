@@ -73,6 +73,7 @@ export interface ThreadEntryDependencies {
   openThreadRootId(): string | null;
   isOpenThreadRoot(row: HTMLElement, id: string | null): boolean;
   rowIsRead(row: HTMLElement): boolean;
+  rowIsUnread(row: HTMLElement): boolean;
   toFoot(area: HTMLElement): void;
   /** Move the list by a measured delta, or put it at a measured position, through the scroll owner (`#1251 scroll-single-owner`). */
   nudge(area: HTMLElement, delta: number): void;
@@ -409,9 +410,11 @@ export function createThreadEntry(deps: ThreadEntryDependencies): ThreadEntry {
     const first = onBox ? replyAfter(rows, mark.after as string) : rowFor(mark.first);
     if (!first || first.hidden) return false;
     const fold = childByClass(first, "fold");
-    // A landing on a box was a landing on the first unread reply it stood for: that reply is shown
+    // A landing on a box was a landing on the first reply it stood for: that reply is shown
     // unfolded, as `landOnFirstUnread` shows the first unread (its top stays where the box's was).
-    if ((mark.open || onBox) && fold && !first.hasAttribute("data-read-run") && first.getAttribute("data-collapsed") === "true") {
+    // `#3469`: not in a system thread, where the landing is a place rather than
+    // news (`landOnFirstUnread`) — the envelope keeps the fold it was drawn with.
+    if ((mark.open || (onBox && first.getAttribute("data-system") !== "true")) && fold && !first.hasAttribute("data-read-run") && first.getAttribute("data-collapsed") === "true") {
       fold.click();
     }
     const head = entryHeadRow(first);
@@ -466,10 +469,20 @@ export function createThreadEntry(deps: ThreadEntryDependencies): ThreadEntry {
   /**
    * Put the first unread message of the list on screen, unfolded. False, and nothing moved, when the
    * list holds nothing unread that is drawn.
+   *
+   * A system thread lands deliberately, rather than by falling out of the
+   * predicates (`#3469`). Nothing in it is unread, so a thread held whole
+   * opens exactly as a thread with nothing unread does: where the switch
+   * left it, on its newest message, nothing unfolded for the reader. Where
+   * boxes stand for replies the store hasn't brought, the entry lands on
+   * the first box below, because the reader opened this thread on purpose
+   * and the newest of the exchange is what they came for — but the reply
+   * that takes the box's place keeps its ordinary fold (`keepEntryLanding`),
+   * since it isn't news and a long envelope shouldn't unfold itself at them.
    */
   function landOnFirstUnread(heldRead: ReadonlySet<string> = new Set()): boolean {
     const first = ([...deps.el("discord-log").children] as HTMLElement[]).find((row) =>
-      drawnOnItsOwn(row) && !deps.rowIsRead(row) && !idsOf(row).some((id) => heldRead.has(id)));
+      drawnOnItsOwn(row) && deps.rowIsUnread(row) && !idsOf(row).some((id) => heldRead.has(id)));
     if (!first) return landOnPendingBox();
     // Opened by its own control, as a tap opens it. (It went by the control when the page also kept a
     // list of folds, which a view held and drawn again came back missing from; the rows are the one
@@ -489,6 +502,9 @@ export function createThreadEntry(deps: ThreadEntryDependencies): ThreadEntry {
    * fits, else the box — and the read keeps the landing on the reply that takes the box's place
    * (`keepEntryLanding`, by `after`). The box starts right below the rows held, where that reply
    * will start, so the landing is the one the read would have made. False with no box.
+   * A box itself carries no read state and no `data-id` (`#3469`): it's a place
+   * held for a reply, in a system thread as in any other, and the thread's stamp
+   * arrives with the thread read rather than on the placeholder.
    */
   function landOnPendingBox(): boolean {
     const box = deps.pendingBox ? deps.pendingBox() : null;

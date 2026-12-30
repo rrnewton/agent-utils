@@ -126,6 +126,7 @@ export interface ReplySessionDependencies {
   jumpToDrawnMessage(ref: unknown, opts?: DraftJumpOptions): Promise<boolean>;
   /** `#2815`: the `:thread:` jump into a thread; resolves whether the jump stands. */
   jumpToThread(channel: string, thread: string, opts?: DraftJumpOptions): Promise<boolean>;
+  captureCredential?(): () => boolean;
   /**
    * `#2884`: the channel link's jump to another channel (no message, no thread), for a main box's
    * draft there; resolves whether the jump stands. Same-channel main boxes stay `#2819`'s.
@@ -566,6 +567,8 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
    * @param {import("./src/core/outbox/index.ts").DraftEntry} draft
    */
   async function openDraft(draft: OfferedDraft, opts: DraftJumpOptions = {}): Promise<void> {
+    const held = deps.captureCredential?.() ?? (() => true);
+    if (!held()) return;
     const jumpOpts: DraftJumpOptions = opts.drafts ? { drafts: true } : {};
     const here = String(deps.selectedChannelId() || "");
     if (draft.kind === "composer") {
@@ -596,6 +599,7 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
         column = shows();
       }
       // The box at the foot stands aside while a reply is open in the stream: that reply put down, its draft kept.
+      if (!held()) return;
       if (column && replyState.docked) closeReply({ restore: false, refocus: false });
       if (column) deps.inColumn(column, () => deps.focusAtEnd(deps.el("channel-compose-text")));
       return;
@@ -607,7 +611,7 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     const stands = drawn
       ? await deps.inColumn(drawn.column, () => deps.jumpToDrawnMessage(draftRef(id, channel), jumpOpts))
       : await deps.jumpToMessageLink(draftRef(id, channel), jumpOpts);
-    if (!stands) return;
+    if (!stands || !held()) return;
     const found = draftRow(id);
     if (!found) {
       deps.setStatus("That draft's message is not in this channel's list now; it is kept until it is.");
@@ -653,9 +657,12 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
       // Drawn but kept out of sight by what the list shows now: a jump would land on nothing seen.
       return "React could not open a reply: a filter or a fold is keeping that message out of the list right now.";
     }
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return "React could not open a reply: the sign-in changed.";
     return (async () => {
       // Not drawn at all (the list's window let it go): brought back by the page's one jump, in this view.
       await deps.jumpToMessageInPlace({ service: "", channel: String(deps.selectedChannelId() || ""), message: id, thread: null });
+      if (!stands()) return "React could not open a reply: the sign-in changed.";
       const shown = draftRow(id);
       if (!shown) return "React could not open a reply: that message is not on screen, and it could not be brought back.";
       const landed = shown;

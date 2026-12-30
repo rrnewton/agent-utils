@@ -4932,6 +4932,54 @@ impl Sink {
             .unwrap_or_default()
     }
 
+    /// Which of `ids` the cache holds whole in `channel`
+    /// (`#3462 wtf-grounding-page`): the batch behind a glossary snapshot's
+    /// source checks, one blocking task and one ids-only query for the
+    /// channel where each learned row used to pay its own.
+    ///
+    /// The gates are [`Self::held_message`]'s, which this replaces for that
+    /// caller: an open cache, the channel routed to it, the cache's own
+    /// blocks, and no text a push brought that no read has proven whole.
+    /// Deliberately without [`Self::held_messages`]' account check, for
+    /// [`Self::threads_of`]'s reason and one more — nothing here is served,
+    /// and borrowing the stricter gate would silently change which
+    /// glossary sources count as linked. An id an open cache can't answer
+    /// for is absent, a failing file and an unrouted channel included,
+    /// exactly as the per-message read came back with no message.
+    ///
+    /// `None` is the one answer only this layer can give honestly: no
+    /// cache stood open when the channel was asked about, the read
+    /// itself coming back [`Read::Off`] included. The caller used to
+    /// sample [`Self::cache_open`] once ahead of a whole snapshot, so a
+    /// cache that closed next dangled every message source in it and one
+    /// that opened next left them all linked unchecked; deciding here,
+    /// per channel and at the query, narrows that to the query itself. It
+    /// doesn't close it — a cache opening just after this answer leaves
+    /// the channel unchecked, and one closing mid-query interrupts the
+    /// SQL and dangles it — because a batch is a point in time and no
+    /// lock here spans the lifecycle.
+    pub async fn held_whole_ids(
+        &self,
+        channel: &ChannelId,
+        ids: &[String],
+    ) -> Option<HashSet<String>> {
+        if ids.is_empty() {
+            return Some(HashSet::new());
+        }
+        let cache = self.cache().filter(|cache| cache.is_open())?;
+        let Some(chan) = self.chan_key(channel) else {
+            return Some(HashSet::new());
+        };
+        let ids = ids.to_vec();
+        tokio::task::spawn_blocking(move || match cache.held_whole_ids(&chan, &ids) {
+            Read::Off => None,
+            Read::Served(held) => Some(held),
+            Read::Moved | Read::Blocked | Read::Failed(_) => Some(HashSet::new()),
+        })
+        .await
+        .unwrap_or_else(|_| Some(HashSet::new()))
+    }
+
     /// `channel` as the cache names it, under the provider the latest routes give it: for a
     /// caller reading the cache back beside the sink (a served answer's corrections).
     #[must_use]
@@ -6778,6 +6826,29 @@ mod tests {
                 transcripts: &Excluded::default(),
             },
         )
+    }
+
+    /// `#3462`: the glossary's batch tells a closed cache from an open
+    /// one that holds nothing, at the query rather than ahead of the
+    /// snapshot. Only the first keeps a configured channel's sources
+    /// linked; an unrouted channel under an open cache dangles them.
+    #[tokio::test]
+    async fn held_whole_ids_tells_no_cache_from_an_empty_one() {
+        let sink = Sink::off();
+        let channel = ChannelId("1000000000000000001".to_owned());
+        let ids = ["whole".to_owned()];
+        assert_eq!(sink.held_whole_ids(&channel, &ids).await, None);
+        let dir = crate::testing::TempDir::new("sink-held-whole");
+        sink.install(open(&dir));
+        assert_eq!(
+            sink.held_whole_ids(&channel, &ids).await,
+            Some(HashSet::new()),
+            "an open cache that doesn't route the channel still answered"
+        );
+        assert_eq!(
+            sink.held_whole_ids(&channel, &[]).await,
+            Some(HashSet::new())
+        );
     }
 
     #[tokio::test]

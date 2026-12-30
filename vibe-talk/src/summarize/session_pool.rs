@@ -265,6 +265,7 @@ impl<F: SessionFactory> Summarizer for SessionPoolSummarizer<F> {
         Ok(super::PromptCompletion {
             text,
             backend: self.backend().to_owned(),
+            dialect: None,
             model: Some(model),
         })
     }

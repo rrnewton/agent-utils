@@ -211,19 +211,45 @@ export function inboxRetryWait(attempt: number): number {
 }
 
 export interface RetryDependencies {
+  /**
+   * Whether the credential the act captured as it started still stands
+   * (`#3469` fold). Required, with no permissive default: a retry loop that
+   * isn't told whose work it is would send its next attempt under whatever
+   * token stands when it wakes.
+   */
+  stands(): boolean;
   /** Wait `ms`; the page's clock. */
   wait(ms: number): Promise<void>;
   /** Attempt `attempt` failed with `error`, which goes again; said quietly, once or as often as it likes. */
   waiting(error: unknown, attempt: number): void;
 }
 
+/** The mark the credential session leaves, made here where this package may not name it. */
+function credentialStaleError(): Error & { credentialStale: true } {
+  const error = new Error("the credential changed while the write was waiting") as
+    Error & { credentialStale: true };
+  error.name = "AbortError";
+  error.credentialStale = true;
+  return error;
+}
+
 /**
  * `send`, again after each transient failure (`transientWriteFailure`) until it is answered: its answer, or the
- * server's refusal thrown. Never gives up on its own: the write is the reader's act, drawn already, and the
- * writes behind it wait in order behind it.
+ * server's refusal thrown. Never gives up on its own while its credential stands: the write is the reader's
+ * act, drawn already, and the writes behind it wait in order behind it.
+ *
+ * The credential is asked at the top of every attempt (`#3469` fold), which is
+ * the one check that covers a write sleeping between retries and every later
+ * batch of a long one. A stale error was never retried as such, so the hole
+ * was timing alone: a transient failure landed before the forget, the loop
+ * slept as long as half a minute, and the next `send()` captured whatever
+ * credential stood then. An answer the wire itself judged keeps its own
+ * shape, a direct refusal included: the caller's catch asks the same closure
+ * and draws nothing either way.
  */
 export async function retryingWrite<T>(send: () => Promise<T>, deps: RetryDependencies): Promise<T> {
   for (let attempt = 1; ; attempt += 1) {
+    if (!deps.stands()) throw credentialStaleError();
     try {
       return await send();
     } catch (error) {

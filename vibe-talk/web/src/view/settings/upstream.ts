@@ -45,6 +45,7 @@ export interface UpstreamClearDependencies {
   lookup(id: string): HTMLElement;
   /** A request to the page's server, its answer checked against the contract (`apiDecoded`). */
   decoded<K extends keyof Contract>(type: K, path: string, options?: { method: string; body?: unknown }): Promise<Contract[K]>;
+  captureCredential?(): () => boolean;
   /** Whether the box offers the control for the channel `id` (`upstreamClearOffered`). */
   offered(id: string): boolean;
   /** The channels All channels reaches (`upstreamClearAllChannels`). */
@@ -74,6 +75,8 @@ export interface UpstreamClearBox {
   save(): Promise<void>;
   /** "Mark read now", or "Try it now" in a dry run: the server pushes the channel's newest message at once. */
   push(): Promise<void>;
+  /** The credential went (`#3469` fold): the follow timer, both answers and what's drawn of them. */
+  forget(): void;
 }
 
 /** Nothing read, nothing pressed. Made once, where the page wires its Settings. */
@@ -111,6 +114,13 @@ export function mountUpstreamClear(deps: UpstreamClearDependencies): UpstreamCle
   } | null = null;
   /** Counts the box's reads of every channel, so an answer to an older one is dropped. */
   let upstreamClearAllReads = 0;
+  /**
+   * Which credential the writes on the wire belong to (`#3469` fold). The
+   * read counters above can't say it, because an ordinary read moves them
+   * too; only `forget` moves this.
+   */
+  let generation = 0;
+  const capture = (): (() => boolean) => deps.captureCredential?.() ?? (() => true);
 
   const picked = (): string => (deps.lookup("settings-channel") as HTMLSelectElement).value;
   const modeSelect = (): HTMLSelectElement => deps.lookup("upstream-clear-mode") as HTMLSelectElement;
@@ -143,7 +153,8 @@ export function mountUpstreamClear(deps: UpstreamClearDependencies): UpstreamCle
       timer: 0,
     };
     upstreamClearFollowing = press;
-    const here = (): boolean => upstreamClearFollowing === press && Boolean(upstreamClear) &&
+    const stands = capture();
+    const here = (): boolean => stands() && upstreamClearFollowing === press && Boolean(upstreamClear) &&
       (upstreamClear as NonNullable<typeof upstreamClear>).channel === channel && !deps.lookup("screen-settings").hidden;
     const ask = async (): Promise<void> => {
       if (!here()) {
@@ -270,15 +281,17 @@ export function mountUpstreamClear(deps: UpstreamClearDependencies): UpstreamCle
 
   /** Ask the server what it does for `channel`. */
   async function load(channel: string): Promise<void> {
+    const stands = capture();
+    if (!stands()) return;
     const read = ++upstreamClearReads;
     try {
       const view = await deps.decoded(
         "UpstreamClearState",
         clearPath(channel)
       );
-      if (read === upstreamClearReads) adopt(channel, view);
+      if (read === upstreamClearReads && stands()) adopt(channel, view);
     } catch (error) {
-      if (read !== upstreamClearReads || !upstreamClear || upstreamClear.channel !== channel) return;
+      if (read !== upstreamClearReads || !stands() || !upstreamClear || upstreamClear.channel !== channel) return;
       upstreamClear = {
         channel,
         view: null,
@@ -340,21 +353,24 @@ export function mountUpstreamClear(deps: UpstreamClearDependencies): UpstreamCle
 
   /** Ask the server what it does for every channel All channels reaches, one channel after another. */
   async function loadAll(): Promise<void> {
+    const stands = capture();
+    if (!stands()) return;
     const held = upstreamClearAll;
     if (!held) return;
     const read = ++upstreamClearAllReads;
     held.failures.clear();
     for (const id of held.ids) {
+      if (!stands()) return;
       try {
         const view = await deps.decoded("UpstreamClearState", clearPath(id));
-        if (read !== upstreamClearAllReads || upstreamClearAll !== held) return;
+        if ((read !== upstreamClearAllReads || !stands() || upstreamClearAll !== held)) return;
         held.views.set(id, view);
       } catch (error) {
-        if (read !== upstreamClearAllReads || upstreamClearAll !== held) return;
+        if ((read !== upstreamClearAllReads || !stands() || upstreamClearAll !== held)) return;
         held.failures.set(id, failureOf(error) as string);
       }
     }
-    if (deps.allChannelsChosen()) drawAll();
+    if (stands() && deps.allChannelsChosen()) drawAll();
   }
 
   /**
@@ -362,6 +378,8 @@ export function mountUpstreamClear(deps: UpstreamClearDependencies): UpstreamCle
    * that refuses keeps what it had, and is named.
    */
   async function saveAll(): Promise<void> {
+    const stands = capture();
+    if (!stands()) return;
     const held = upstreamClearAll;
     const mode = modeSelect().value;
     if (!held || held.saving || !Object.prototype.hasOwnProperty.call(UPSTREAM_CLEAR_MODE_WORDS, mode) ||
@@ -371,16 +389,24 @@ export function mountUpstreamClear(deps: UpstreamClearDependencies): UpstreamCle
     state("Saving…");
     const refused: string[] = [];
     for (const id of held.ids) {
+      if (!stands()) return;
       try {
         const view = await deps.decoded("UpstreamClearState", clearPath(id),
           { method: "PUT", body: { mode } });
+        // Identity inside the loop, as `loadAll` already checks it
+        // (`#3469` fold). Without it a Save the forget interrupted carried
+        // on down the list, PUTting the old credential's choice on every
+        // remaining channel under the replacement; checking only at the
+        // end kept the drawing honest and none of the writes.
+        if (!stands() || upstreamClearAll !== held) return;
         held.views.set(id, view);
       } catch (error) {
+        if (!stands() || upstreamClearAll !== held) return;
         refused.push(`${deps.nameOf(id)} (${failureOf(error)})`);
       }
     }
     held.saving = false;
-    if (upstreamClearAll !== held || !deps.allChannelsChosen()) return;
+    if (!stands() || upstreamClearAll !== held || !deps.allChannelsChosen()) return;
     held.chose = false;
     drawAll();
     state(upstreamClearAllSavedWords(refused, held.ids.length, allSentence));
@@ -419,6 +445,9 @@ export function mountUpstreamClear(deps: UpstreamClearDependencies): UpstreamCle
       state("Saving…");
       // A save is the owner's newest word on the channel: a press still being asked about is not.
       stopFollowing();
+      const stands = capture();
+      if (!stands()) return;
+      const gen = generation;
       let view: UpstreamClearState;
       try {
         view = await deps.decoded(
@@ -427,10 +456,12 @@ export function mountUpstreamClear(deps: UpstreamClearDependencies): UpstreamCle
           { method: "PUT", body: { mode } }
         );
       } catch (error) {
+        if ((gen !== generation || !stands())) return;
         state(`Not saved: ${failureOf(error)}`);
         renderChoice();
         return;
       }
+      if ((gen !== generation || !stands())) return;
       upstreamClearReads += 1;
       adopt(String(channel), view);
     },
@@ -446,6 +477,9 @@ export function mountUpstreamClear(deps: UpstreamClearDependencies): UpstreamCle
       if (!view || view.mode === "off" || upstreamClearPushing !== null || !deps.offered(channel)) return;
       const service = view.provider_name || deps.serviceOf(channel);
       stopFollowing();
+      const stands = capture();
+      if (!stands()) return;
+      const gen = generation;
       upstreamClearPushing = channel;
       renderChoice();
       state(upstreamClearPushingWords(view.mode, service));
@@ -460,6 +494,10 @@ export function mountUpstreamClear(deps: UpstreamClearDependencies): UpstreamCle
       } catch (error) {
         failure = `Not done: ${failureOf(error)}`;
       }
+      // Forgotten while the press was on the wire: its answer draws
+      // nothing and arms no follow timer, and the pushing slot isn't this
+      // press's to clear any more.
+      if ((gen !== generation || !stands())) return;
       upstreamClearPushing = null;
       const here = Boolean(upstreamClear && upstreamClear.channel === channel);
       if (!answer) {
@@ -476,6 +514,28 @@ export function mountUpstreamClear(deps: UpstreamClearDependencies): UpstreamCle
       state(upstreamClearNowSentence(answer, service));
       // The server stopped waiting before the push landed; ask again until something answers it.
       if (answer.outcome === "waiting") follow(channel, answer, service);
+    },
+    forget() {
+      // The follow timer is the sharp one (`#3469` fold). Its ask catches
+      // everything, reads the failure as unread this time and re-arms, so
+      // with the box's state standing a refused token was asked about seven
+      // times over thirty seconds. The counters move beside the timer, so a
+      // read already on the wire can't land its answer afterwards, and the
+      // generation does the same for a Save or a press.
+      generation += 1;
+      stopFollowing();
+      upstreamClearReads += 1;
+      upstreamClearAllReads += 1;
+      upstreamClear = null;
+      upstreamClearAll = null;
+      upstreamClearPushing = null;
+      state("");
+      modeSelect().value = "off";
+      deps.lookup("upstream-clear-mixed").hidden = true;
+      // Save grey and the press hidden, from the nulls above: `refresh`
+      // already renders afresh where nothing stands, so reopening Settings
+      // reads the new credential's answer rather than drawing the old one.
+      renderChoice();
     },
   };
 }

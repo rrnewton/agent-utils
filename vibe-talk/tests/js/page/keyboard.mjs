@@ -1365,7 +1365,7 @@ const readCollapseMarked = (script = SCRIPT, arrange = null) =>
   readCollapseOnThree(script, (page) => { page.upstreamReadMarkSupported = true; if (arrange) arrange(page); });
 
 /** The line in `readAndCollapse` that asks the chat service, taken out for a negative control. */
-const ASKS_SERVICE = "    const mark = await deps.markReadInService(channel, id, threadId);\n";
+const ASKS_SERVICE = "    const mark = await deps.markReadInService(channel, id, threadId, stands);\n";
 
 /**
  * Shift+E on message 3 with the server's floor, then again on it once opened, then e on message 4 and
@@ -1447,7 +1447,7 @@ test("Shift+E ON A MESSAGE ALREADY DONE writes no second Done, and asks the serv
     "with the already-Done check taken out the second press wrote no second Done, so this test cannot see it");
   const skipped = await readCollapseTwice(await brokenModule([{ file: "src/view/shell/readcollapse.ts", find: ASKS_SERVICE,
     replace: "    const mark = wasDone ? { service: \"Discord\", asked: false, marked: false, already: false, why: \"\" } " +
-    ": await deps.markReadInService(channel, id, threadId);\n" }]));
+    ": await deps.markReadInService(channel, id, threadId, stands);\n" }]));
   assert.deepStrictEqual(skipped.asked, ["3"],
     "with a Done message asking nothing the message e marked was read in the service, so this test cannot see it");
   const owner = await readCollapseTwice(await brokenModule([{ file: "src/view/channel/sentread.ts", find: ", after_reply: true }", replace: " }" }]));

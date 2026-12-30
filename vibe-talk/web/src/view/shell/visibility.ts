@@ -23,6 +23,13 @@ export interface PageVisibilityDependencies {
   awayMs(at: number): number;
   /** A send whose wait ran out while the reader was away goes now. */
   resumeOutgoingRetries(): void;
+  /**
+   * A proof is owed or armed (`#3469` fold, core review): another tab
+   * replaced the token while the page was hidden, or a transient failure's
+   * retry is waiting. A hidden page doesn't read in a pocket, so either one
+   * waits for this return and goes now rather than a further wait after it.
+   */
+  recoverCredential?(): void;
   /** What the stream delivered while the page was hidden, or null. */
   catchUpHiddenArrivals(): string | null;
   /** Whether reply arrows are owed a measure. */
@@ -54,9 +61,10 @@ export interface PageVisibilityDependencies {
   /** When replay began. */
   replayStarted(): unknown;
   /** Read the channel again, keeping the reader's place. */
-  loadDiscordVisible(): Promise<void>;
+  loadDiscordVisible(): Promise<boolean>;
   /** Read the side column again. */
-  readSideColumn(reason: string, since: unknown): Promise<void>;
+  readSideColumn(reason: string, since: unknown): Promise<boolean>;
+  captureCredential?(): () => boolean;
   /** Bring the live stream back from what it held. */
   resumeLiveStream(resume: unknown): void;
   /** Resume polling, fresh, now or at rest. */
@@ -88,12 +96,27 @@ export function createPageVisibility(deps: PageVisibilityDependencies): PageVisi
     const visibleAt = deps.now();
     deps.noteVisibleAt(visibleAt);
     const away = deps.awayMs(visibleAt);
+    // Before anything resumes: where a replacement is owed its proof, the
+    // forget has already stopped the stream and the poll and taken what
+    // arrived while hidden, so the resumes below find nothing of the old
+    // credential's to take up, and sign-in reads for itself.
+    deps.recoverCredential?.();
+    // This return's own capture (`#3469`), behind recovery: resuming
+    // the stream, starting the refresh and catching up arrivals can
+    // each take a capture and forget nested in this stretch, and
+    // nothing behind one of them may read or re-arm the poll the
+    // forget stopped. Where a proof is running the config hasn't
+    // applied, so the refresh branch below doesn't run anyway.
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     // `#195 send-resilience`. A phone holds a hidden page's timers; a send whose wait ran out
     // while the reader was away goes now, not a further wait after they are back.
     deps.resumeOutgoingRetries();
+    if (!stands()) return;
     // `#226 page-energy-profile`. What the stream delivered while the page was hidden is drawn
     // now, from the store, and the arrows a hidden page did not measure are measured.
     const owed = deps.catchUpHiddenArrivals();
+    if (!stands()) return;
     if (deps.replyArrowsOwed()) deps.measureReplyArrows();
     deps.inOtherColumn(() => {
       if (deps.replyArrowsOwed()) deps.measureReplyArrows();
@@ -112,21 +135,25 @@ export function createPageVisibility(deps: PageVisibilityDependencies): PageVisi
       // extra cache-priced read for a tail mutation the visible read cannot
       // answer for; that is the price, stated.
       deps.resumeLiveStream(resume);
+      if (!stands()) return;
       deps.refreshQuietly(async () => {
+        if (!stands()) return;
         if (owed === "mutation") deps.refreshAfterLiveMutation();
         else {
           const since = deps.replayStarted();
-          await deps.loadDiscordVisible();
-          await deps.readSideColumn("visible", since);
+          if (await deps.loadDiscordVisible()) await deps.readSideColumn("visible", since);
         }
       })();
-      deps.resumePolling("fresh");
+      // Starting the refresh can forget nested here, since its read
+      // captures synchronously; the poll isn't resumed behind it.
+      if (stands()) deps.resumePolling("fresh");
       return;
     }
     // An edit the stream delivered is read for wherever the reader is, as it was when it arrived.
     if (owed === "mutation") deps.refreshAfterLiveMutation();
+    if (!stands()) return;
     deps.resumeLiveStream(resume);
-    deps.resumePolling(pollDue ? "now" : "rest");
+    if (stands()) deps.resumePolling(pollDue ? "now" : "rest");
   }
 
   return { onVisibility };

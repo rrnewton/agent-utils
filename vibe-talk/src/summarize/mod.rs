@@ -94,6 +94,7 @@ pub mod threads;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{ElevenLabsConfig, SummariesConfig};
 use crate::elevenlabs::TextChatProvider;
@@ -464,15 +465,120 @@ impl SummaryError {
     }
 }
 
+/// The one spelling an attribution slug keeps (`#3457`): the
+/// configuration's, `messages_api` and `meta_gateway` included.
+///
+/// The hyphenated forms stay where they already were, in the summary
+/// cache key ([`messages_api::BACKEND`], [`meta_gateway::BACKEND`]),
+/// because moving those would throw every cached summary away for a
+/// spelling. They don't belong in a winner, though: a lone backend
+/// used to report `messages-api` where the same entry inside failover
+/// reported `messages_api`, so one provider read as two. Records an
+/// older build wrote keep whichever spelling they hold, and readers
+/// fold them here rather than pooling them apart.
+#[must_use]
+pub fn canonical_backend(backend: &str) -> &str {
+    match backend {
+        "messages-api" => "messages_api",
+        "meta-gateway" => "meta_gateway",
+        held => held,
+    }
+}
+
 /// One completed prompt answer paired with the backend and model that produced it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptCompletion {
     /// Model text response.
     pub text: String,
-    /// Backend slug that actually produced this response.
+    /// Backend slug that actually produced this response, in
+    /// [`canonical_backend`]'s spelling.
     pub backend: String,
+    /// Wire dialect it spoke, where the backend has one:
+    /// `anthropic` or `vertex` on `messages_api`, absent elsewhere.
+    pub dialect: Option<String>,
     /// Model name that actually produced this response, when known.
     pub model: Option<String>,
+}
+
+/// The backend, dialect and model that actually answered one call
+/// (`#3457 understanding-metric-report`).
+///
+/// Failover makes this a fact only the completion holds: the
+/// configured model is the first backend's, fixed at startup, while a
+/// quota-exhausted primary can have a fallback write every word for a
+/// week. An unknown model stays unknown rather than borrowing the
+/// configured name, because a backend that didn't name its model
+/// hasn't told anybody which one answered.
+///
+/// `messages_api` alone doesn't name a provider, which is why the
+/// dialect rides along. The dialect is already part of what changes
+/// the wording in the summary cache key, and an Anthropic primary
+/// with a Vertex fallback serving the same Claude model is a
+/// plausible failover pair: without it the two produced identical
+/// winners, pooled seamlessly, and the panel called both Anthropic.
+/// Reasoning effort doesn't ride along, and the price is narrower
+/// than it sounds. The catch-up agent every attributed call runs on
+/// forces medium effort for `meta_gateway` and `muse_exec`, while
+/// `messages_api` and `gemini_api` send none, so only two
+/// `claude_session` or `codex_session` entries differing in their
+/// configured effort — or an operator changing one mid-window — can
+/// pool where they shouldn't. The output budget has the same shape
+/// and the same standing.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CallWinner {
+    /// Backend slug that produced the answer.
+    pub backend: String,
+    /// Wire dialect it spoke, where the backend has one. Absent from
+    /// a `messages_api` winner an older build wrote, which therefore
+    /// reads as a dialect nobody recorded rather than as Anthropic,
+    /// and never pools with a known one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<String>,
+    /// Model that produced it, where the backend named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl CallWinner {
+    /// This winner with its slug in the one spelling readers compare.
+    #[must_use]
+    pub fn normalized(&self) -> Self {
+        Self {
+            backend: canonical_backend(&self.backend).to_owned(),
+            dialect: self.dialect.clone().filter(|held| !held.trim().is_empty()),
+            model: self.model.clone(),
+        }
+    }
+
+    /// `backend/model`, with the dialect in parentheses where the
+    /// backend has one — or said to be unknown where an older record
+    /// didn't keep it.
+    #[must_use]
+    pub fn label(&self) -> String {
+        let held = self.normalized();
+        let backend = match (&held.dialect, held.backend.as_str()) {
+            (Some(dialect), _) => format!("{} ({dialect})", held.backend),
+            (None, "messages_api") => "messages_api (dialect unknown)".to_owned(),
+            (None, _) => held.backend.clone(),
+        };
+        held.model.as_ref().map_or_else(
+            || format!("{backend} (model unknown)"),
+            |model| format!("{backend}/{model}"),
+        )
+    }
+}
+
+impl PromptCompletion {
+    /// Who answered this call, without its text.
+    #[must_use]
+    pub fn winner(&self) -> CallWinner {
+        CallWinner {
+            backend: self.backend.clone(),
+            dialect: self.dialect.clone(),
+            model: self.model.clone(),
+        }
+        .normalized()
+    }
 }
 
 /// Something that can turn one message into one line.
@@ -588,7 +694,11 @@ pub trait Summarizer: Send + Sync {
         let text = self.complete_prompt(system, prompt).await?;
         Ok(PromptCompletion {
             text,
-            backend: self.backend().to_owned(),
+            // The cache-key slug isn't the attribution spelling
+            // (`#3457`), and a backend with a dialect overrides this
+            // to name it.
+            backend: canonical_backend(self.backend()).to_owned(),
+            dialect: None,
             model: self.active_model(),
         })
     }
@@ -938,6 +1048,8 @@ mod tests {
             daily_max_messages: _,
             daily_glossary_terms: _,
             daily_ask_coding_agent: _,
+            daily_definition_request_channels: _,
+            daily_definition_request_envelopes: _,
             llm: _,
         } = config();
         vec![
@@ -1030,7 +1142,20 @@ mod tests {
             (
                 "daily_ask_coding_agent",
                 false,
-                moved(|c| c.daily_ask_coding_agent = !c.daily_ask_coding_agent),
+                moved(|c| c.daily_ask_coding_agent = Some(c.daily_ask_coding_agent != Some(true))),
+            ),
+            (
+                "daily_definition_request_channels",
+                false,
+                moved(|c| {
+                    c.daily_definition_request_channels
+                        .push("*team*".to_owned())
+                }),
+            ),
+            (
+                "daily_definition_request_envelopes",
+                false,
+                moved(|c| c.daily_definition_request_envelopes += 1),
             ),
         ]
     }

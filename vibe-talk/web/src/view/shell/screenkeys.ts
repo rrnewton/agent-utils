@@ -17,7 +17,7 @@ export interface ScreenKeysDependencies<Pane> {
   /** Which screen is up, the screen Help returns to, and setting where it returns. */
   readonly screens: Pick<Screens, "screen" | "beforeSettings" | "helpReturn" | "setHelpReturn" | "view">;
   /** Show the screen `name`. */
-  showScreen(name: string): void;
+  showScreen(name: string, stands?: () => boolean): boolean;
   /** Leave Settings or Help, as their Back button does. */
   closeSettings(): void;
   /** Show the Help screen at its entry `entry`. */
@@ -149,8 +149,13 @@ export interface ScreenKeys {
    * keeps its value the moment it changes, so leaving is all that "save and exit" needs.
    */
   settingsFromKeyboard(): boolean;
-  /** Leave Help: back to Settings, or to wherever `?` was pressed (`helpReturn`). */
-  closeHelp(): void;
+  /**
+   * Leave Help: back to Settings, or to wherever `?` was pressed
+   * (`helpReturn`). `stands` is Back's act capture where Back is the
+   * caller (`#3469`); Help's own Back and Escape hand none, and a
+   * Settings opening captures for itself then.
+   */
+  closeHelp(stands?: () => boolean): void;
   /**
    * "?" and Ctrl+? (Cmd+?, which is Cmd+Shift+/): the list of every key, the Keyboard entry of the Help
    * screen, and Escape back to where it was pressed with the place of the reader kept. From the screens
@@ -254,8 +259,8 @@ export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): Scre
     return !searchRefused() && openSearch();
   }
 
-  function closeHelp(): void {
-    deps.showScreen(screens.helpReturn());
+  function closeHelp(stands?: () => boolean): void {
+    deps.showScreen(screens.helpReturn(), stands);
   }
 
   function replyOnScreen(): boolean {

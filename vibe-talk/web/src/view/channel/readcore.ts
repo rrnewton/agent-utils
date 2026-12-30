@@ -33,7 +33,7 @@ import {
 import type { ChannelCanon, ChannelStore, CopyOrder, PageBoundary, PageFold, Removals, ReplyTally, ResidencyBudgetShape, SavedTimeline } from "../../core/channels/index.ts";
 /** The reader (core/sync `createTimelineReader`), as this view uses it. */
 export interface TimelineReaderLike {
-  readTimeline(path: string, options?: { signal?: CancelSignal }): Promise<TimelineResponse>;
+  readTimeline(path: string, options?: { signal?: CancelSignal; asking?: () => void }): Promise<TimelineResponse>;
   timelinePath(before?: string | null, after?: string | null, reason?: string | null): string;
   readReasonOf(options: { readAs?: string; reason?: string | readonly (string | undefined)[] } | null | undefined): string | null;
   withReadReason(path: string, options: { readAs?: string; reason?: string | readonly (string | undefined)[] } | null | undefined): string;
@@ -51,7 +51,7 @@ import { cardRunIds, threadCardId } from "./cards.ts";
 import { childByClass } from "../dom/index.ts";
 import { neighbourStayed, rowNeighbours } from "./cardplace.ts";
 import { answeredThread } from "../../core/channels/index.ts";
-import { gapCountFrom, gapHeightFromLayout } from "../../core/channels/index.ts";
+import { gapCountFrom, gapHeightFromLayout, isSystemMessage, newestNewsId, newsRows } from "../../core/channels/index.ts";
 import { READ_RUN_PEEL_SIZE, foldedRunText, isNoise, joinsGroup } from "../../present/rows/index.ts";
 import type { CancelSignal, Cancellation, ClockPort } from "../../ports/index.ts";
 
@@ -152,6 +152,8 @@ export interface TimelineAbandonedRead {
   live: number;
   news: number;
   number: number;
+  /** `#3469`: the credential this read captured where it started. */
+  stands?: () => boolean;
 }
 
 /** What the timeline view asks of the page: the legacy names, each asked as it is needed. */
@@ -198,6 +200,8 @@ export interface TimelineViewDependencies {
     held(key: string, options?: TimelineReadOptions | null): boolean;
     holdKey(): string;
     abandon<T>(answer: Promise<T>, read: { key: string; channel: string; sentAt: number; live: number; news: number; canon: unknown; generation?: number; number?: number }, land: (payload: T) => void, settled?: ((landed: boolean, unused: T | null) => void) | null): void;
+    /** The toggle re-issued this read (`#3469`); absent in doubles. */
+    askedAgain?(read: { key: string; channel: string; sentAt: number }, sentAt: number): void;
   };
   channelReads: {
     claim(context: string | null, holder?: ReadHolder<TimelineColumn>): boolean;
@@ -247,7 +251,7 @@ export interface TimelineViewDependencies {
   gatheredParent(): string | null;
   observeOutgoingMessages(messages: readonly Message[]): void;
   noteArchived(payload: TimelineResponse, replace: boolean): void;
-  noteFreshRead(payload: TimelineResponse): void;
+  noteFreshRead(payload: TimelineResponse, stands?: () => boolean): boolean;
   noteChannelReadFailure(error: unknown): void;
   renderChannelLoading(on: boolean, quiet?: boolean, background?: boolean): void;
   backgroundRead(options?: TimelineReadOptions): boolean;
@@ -348,9 +352,18 @@ export interface TimelineViewDependencies {
   searchTyped(query: string): boolean;
   stillToDo(message: Message, done?: ReadonlySet<string>): boolean;
   screenBelongsToToken(): boolean;
+  /**
+   * Capture the credential one read belongs to (`#3469`); absent in
+   * doubles, where no credential can go. The toggle's epoch can't
+   * answer this: a forget moves the load generation instead, so a
+   * threaded read that lost its credential swallowed the stale error
+   * and answered true, and its caller read the side column under an
+   * unproved replacement and re-armed the poll the forget stopped.
+   */
+  captureCredential?(): () => boolean;
   readModes: { hiding(): boolean; mode(): string };
   readLedger: { epoch(): number; noteSent(payload: unknown, sent: number): void };
-  api(path: string, options?: { signal?: CancelSignal }): Promise<TimelineResponse>;
+  api(path: string, options?: { signal?: CancelSignal; asking?: () => void }): Promise<TimelineResponse>;
   currentDiscordLoad(generation: number, channel: string, readingTodo: boolean): boolean;
   noChannelWords: string;
   notePinsRevision(revision: unknown): void;
@@ -396,6 +409,12 @@ export interface TimelineViewDependencies {
   loading?(): { olderTriggerPx: number; gapFillMarginPx: number } | null;
   screensView(): string;
   renderJumpNewest(): void;
+  /** Whether system messages are effectively shown (`#3469`). Absent: shown, so no fold scrubs. */
+  systemShown?(): boolean;
+  /** The toggle's epoch (`#3469`): a read made of several requests answers for one epoch only. */
+  systemEpoch?(): number;
+  /** The kept choice, before the server has said anything: a load with it on drops restored covers. */
+  systemMessagesWanted?(): boolean;
 }
 
 /** What folding a late page asks: the view it read, its store and what it held. */
@@ -408,6 +427,7 @@ export interface TimelineFoldRead {
   column?: unknown;
   sent?: string | null;
   held?: Map<string, Message> | null;
+  stands?: () => boolean;
 }
 
 /** The timeline view's commands and questions: the legacy names, unchanged. */
@@ -444,6 +464,13 @@ export interface TimelineView {
   /** `#2426` R4: the time of the oldest message the current view holds (its own rows), or null. */
   viewOldestMs(): number | null;
   loadCanon(channel: string): void;
+  /**
+   * Drop every cover, cursor and measure the reads drew (`#3469`): the store's views, the
+   * residency boundaries, the plain channel's reach and the islands' seams. The rows stay —
+   * ordinary rows are the same rows in either state, and the read that follows proves a new
+   * stretch over them.
+   */
+  forgetReadState(): void;
   drawProjection(): boolean;
   walkCursorOwed(): boolean;
   heldViewRows(): Message[];
@@ -463,7 +490,13 @@ export interface TimelineView {
    * nothing. Hidden, the store takes it and nothing paints. True where it applied.
    */
   applyLiveMutation(edit: Message | null, removedId: string | null, channel: string, fromTail: boolean, hidden: boolean): boolean;
-  loadDiscord(options?: TimelineReadOptions): Promise<void>;
+  /**
+   * False where the screen wasn't the token's, or the credential went during
+   * the read — a failure that lost it in its own catch included (`#3469`).
+   * Throws are ordinary failures while it stands, plus the invalid refusal
+   * that ended it, whose words the reader is owed.
+   */
+  loadDiscord(options?: TimelineReadOptions): Promise<boolean>;
   placeReplyTarget(entry: { replyTo?: unknown; channel?: string }): Promise<string | null>;
   loadOlder(signal?: CancelSignal): Promise<void> | null;
   maybeLoadOlder(): void;
@@ -486,6 +519,7 @@ export interface TimelineView {
   settleAfterRead(messages: readonly Message[], how: { area: HTMLElement; keepPosition: boolean; ownAct?: boolean; wasAtNewest: boolean; previousTop: number; anchorId?: string | null; anchorTop?: number; around?: { marks: { id: string; top: number }[]; near: ReturnType<typeof rowNeighbours> } | null; heldPlaceAt?: number; composerTop?: number | null }): void;
   landedReadPosition(area: HTMLElement, keepPosition: boolean, sentAtNewest: boolean): { wasAtNewest: boolean; keepPosition: boolean; previousTop: number; anchorId: string | null; anchorTop: number; around: { marks: { id: string; top: number }[]; near: ReturnType<typeof rowNeighbours> } | null; composerTop: number | null };
   rowIsRead(row: Element): boolean;
+  rowIsUnread(row: Element): boolean;
   cycleReadMode(): void;
   inView(message: Message, view: string, thread: string | null, scope?: string | null): boolean;
   foldTimelinePage(payload: TimelineResponse, older: boolean, view?: string, thread?: string | null, held?: Map<string, Message> | null): void;
@@ -613,6 +647,7 @@ export function createTimelineView(deps: TimelineViewDependencies): TimelineView
   const settleReplays = deps.settleReplays;
   const unplacedArrivals = { count: () => deps.unplacedCount(), next: () => deps.unplacedNext() };
   const noteServerPageBuild = deps.noteServerPageBuild;
+  const capture = (): (() => boolean) => deps.captureCredential?.() ?? (() => true);
   const noteServerThreadHuesIn = deps.noteServerThreadHuesIn;
   const renderColumns = deps.renderColumns;
   const foldReadState = deps.foldReadState;
@@ -634,9 +669,27 @@ export function createTimelineView(deps: TimelineViewDependencies): TimelineView
   // newer message): load-invariant, never per frame.
   const measureBetween = async (olderId: string, newerId: string, basePx: number, capPx: number):
     Promise<{ count: number; exact: boolean; heightPx: number | null; capped: boolean } | null> => {
+    // `#3469`: one measure is two or three reads, and the central client re-issues only the
+    // one that was on the wire when the toggle moved. An edge answered before it and an edge
+    // answered after would count a stretch that exists in neither state, so the whole measure
+    // goes again — the same rule the client applies to one request, at this size.
+    const stands = capture();
+    if (!stands()) return null;
+    for (;;) {
+      const epoch = deps.systemEpoch ? deps.systemEpoch() : 0;
+      const measured = await measureOnce(olderId, newerId, basePx, capPx, stands);
+      // A credential that went isn't measured again (`#3469`): the
+      // toggle's re-issue would read the layout under its replacement.
+      if (!stands()) return null;
+      if (!deps.systemEpoch || deps.systemEpoch() === epoch) return measured;
+    }
+  };
+  const measureOnce = async (olderId: string, newerId: string, basePx: number, capPx: number, stands: () => boolean):
+    Promise<{ count: number; exact: boolean; heightPx: number | null; capped: boolean } | null> => {
     const view = selection().view;
     if (!deps.readChannelLayout || (view !== "main" && view !== "flat")) return null;
     const [older, newer] = await Promise.all([deps.readChannelLayout(view, olderId), deps.readChannelLayout(view, newerId)]);
+    if (!stands()) return null;
     if (!older || !newer || older.total === null || newer.total === null) return null;
     const count = gapCountFrom(older.newer, newer.newer);
     if (count === null) return null;
@@ -647,6 +700,7 @@ export function createTimelineView(deps: TimelineViewDependencies): TimelineView
     let entries = newer.entries;
     if (needed > 1) {
       const chunk = await deps.readChannelLayout(view, newerId, Math.min(count, needed));
+      if (!stands()) return null;
       if (chunk && chunk.total !== null) entries = chunk.entries;
     }
     const priced = gapHeightFromLayout(entries, count, basePx, capPx);
@@ -722,6 +776,7 @@ export function createTimelineView(deps: TimelineViewDependencies): TimelineView
       olderPages().aroundSeed = firstId;
     },
     save: () => saveChannelScope(),
+    captureCredential: deps.captureCredential,
     now: () => Date.now(),
   });
 
@@ -864,6 +919,7 @@ function foldTimelinePage(payload: TimelineResponse, older: boolean, view: strin
       foldReadState(payload, view);
     },
     noteReplyGaps: (before) => noteReplyGaps(payload, view, older, false, before),
+    systemShown: () => (deps.systemShown ? deps.systemShown() : true),
   });
   notePageBoundary(payload, view, viewKey(view, thread));
 }
@@ -896,6 +952,7 @@ function foldTimelineDelta(payload: TimelineResponse, sent: string | null, view:
     noteReplyGaps: (before) => noteReplyGaps(payload, view, false, true, before),
     markUnchanged: () => { unchangedDeltas.add(payload); },
     staleAsOf: () => timelineReader.staleAsOf(payload),
+    systemShown: () => (deps.systemShown ? deps.systemShown() : true),
   });
 }
 
@@ -925,7 +982,8 @@ function foldLiveMessage(message: Message, live = false, replayed = false, read:
  * patched in place under the same hold.
  */
 function applyLiveMutation(edit: Message | null, removedId: string | null, channel: string, fromTail: boolean, hidden: boolean): boolean {
-  if (String(channel) !== String(selectedChannelId())) return false;
+  const stands = capture();
+  if (!stands() || String(channel) !== String(selectedChannelId())) return false;
   const id = String(edit ? edit.id : removedId);
   if (providerFacts.threading()) {
     const canon = channelStore.current();
@@ -944,7 +1002,7 @@ function applyLiveMutation(edit: Message | null, removedId: string | null, chann
     }
     if (hidden) saveChannelScope();
     else deps.followPlacement();
-    return true;
+    return stands();
   }
   return inColumn(columns.main, () => {
     const list = el("discord-log");
@@ -1008,12 +1066,37 @@ function loadCanon(channel: string): void {
   if (!entry || entry.mode !== "timeline") return;
   // What the device kept of it (web/src/core/channels `restoreCanon`).
   restoreCanon(channelStore.current(), entry as SavedTimeline);
+  // `#3469`: a load with the switch on keeps the saved rows and drops every restored cover.
+  // The device never saved a system row, so a cover here claims a stretch that's missing
+  // exactly the rows the reader asked for — and with a cover standing, the read that follows
+  // could be a delta, which would never bring them. Taken from the kept choice rather than
+  // the effective one, because the server hasn't said anything yet and the rows it may not
+  // be able to class are the same rows either way. The price is the saved list until that
+  // read lands, since nothing proves a view complete meanwhile.
+  if (deps.systemMessagesWanted && deps.systemMessagesWanted()) channelStore.current().views.clear();
   restoreSavedBookmark(channel, entry.bookmark);
   // `#427 server-thread-hues`: the saved rows were saved as they were served, colours on them,
   // so a reload draws the server's colours before any read lands — not this browser's fallback.
   noteServerThreadHuesIn(channelStore.current().messages, channelStore.current().threads, String(channel), true);
   entry.usedAt = Date.now();
   messageCache.writeMessageCache(cache, String(channel));
+}
+
+/**
+ * `#3469`: everything a read proved goes, and nothing a read brought does. A cover is a claim
+ * about a stretch — complete, floored here, continuing from this cursor, with these gaps in it —
+ * and every word of that claim was drawn under one flag. Keeping one would let the next read be
+ * a delta from its cursor, which is precisely the read that can't bring the rows just shown or
+ * take away the ones just hidden. Residency boundaries and the plain reach are the same claim in
+ * other shapes, and a column's sent record would let a refresh soon after count this view as
+ * read already.
+ */
+function forgetReadState(): void {
+  channelStore.current().views.clear();
+  residencyBoundaries.clear();
+  columnReadsSent.clear();
+  plainReach.restore(null);
+  islands.forget();
 }
 
 /**
@@ -1048,7 +1131,7 @@ function drawProjection(): boolean {
     messageCache.forgetChannelScopes((id) => id === String(channel));
     return false;
   }
-  listState().newestId = timelineRows().messages.length > 0 ? String((timelineRows().messages[timelineRows().messages.length - 1] as Message).id) : null;
+  listState().newestId = newestNewsId(timelineRows().messages);
   loadState().freshAt = cover.at;
   delete cover.landedHidden;
   setChannelFreshness(cover.live ? "fresh" : "saved");
@@ -1269,7 +1352,7 @@ function drawHeldRows(rows: readonly Message[], freshAt: number, freshness: stri
     // Rows this version cannot draw: the read draws the view instead.
     return false;
   }
-  listState().newestId = timelineRows().messages.length > 0 ? String((timelineRows().messages[timelineRows().messages.length - 1] as Message).id) : null;
+  listState().newestId = newestNewsId(timelineRows().messages);
   loadState().freshAt = freshAt;
   setChannelFreshness(freshness);
   renderOutgoingMessages();
@@ -1436,10 +1519,14 @@ function renderCachedTimeline(): void {
         : channelName(knownChannel(selectedChannelId()))
     ));
   };
+  const stands = capture();
+  if (!stands()) return;
   holdingMessage(redraw);
   renderScrollTools();
   requestVisibleSummaries();
-  guardQuietly(readAloudOwner().prepareSpeech)();
+  // Asking for summaries can forget nested here (`#3469`); speech
+  // isn't then prepared for rows the clear took away.
+  if (stands()) guardQuietly(readAloudOwner().prepareSpeech)();
 }
 
 // --- reading only what changed -------------------------------------------------------------------
@@ -1485,6 +1572,12 @@ function mutationAwaitsRead(): boolean {
 
 async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
   if (disposed) return;
+  // Whose read this is (`#3469`), before anything is claimed: a capture
+  // that stands down here — a replacement it just noticed, a refusal —
+  // is a read the transport wouldn't send, and the forget it ran owns
+  // what happens next.
+  const stands = deps.captureCredential?.() ?? (() => true);
+  if (!stands()) return;
   // `remote-ops-audit` W7. No poll while a read of this view the page gave up on may still be running at
   // the server. Every other read goes.
   if (abandonedReads.held(abandonedReads.holdKey(), options)) return;
@@ -1508,6 +1601,13 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
     return;
   }
   const read = replayLedger.start();
+  // `#3469`: this chain answers for one toggle state only. The central client re-issues the
+  // request that was on the wire when the toggle moved, but it can't see a page this chain is
+  // already holding while it walks back, or a cursor an earlier delta page gave it. A chain
+  // the toggle overtook therefore folds nothing more and lets go of the lock: the read the
+  // toggle queued behind it does the work whole, from no cover.
+  const epoch = deps.systemEpoch ? deps.systemEpoch() : 0;
+  const overtaken = (): boolean => deps.systemEpoch !== undefined && deps.systemEpoch() !== epoch;
   const area = el("scroll-area");
   const position = channelReadPosition(area);
   const keepPosition = Boolean(options && options.keepPosition);
@@ -1540,6 +1640,7 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
     timelineRows().messages.length > 0;
   /** Draw the delta pages folded so far, as the one refresh they are. */
   const drawDeltas = (partial = false) => {
+    if (!stands()) return;
     // `#3206`: a chain of unchanged pages so far paints nothing (`#226`'s no-draw refresh).
     if (partial && deltas.every((page) => unchangedDeltas.has(page))) return;
     renderChannelLoading(false);
@@ -1549,8 +1650,9 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
         deltas.every((page) => unchangedDeltas.has(page)) && rowsAsDrawn(deltas)) {
       timelineRows().messages = projectView() || timelineRows().messages;
       observeOutgoingMessages(deltas.flatMap((page) => page.messages || []));
-      noteFreshRead(deltas[deltas.length - 1] as TimelineResponse);
+      if (!noteFreshRead(deltas[deltas.length - 1] as TimelineResponse, stands)) return;
       saveChannelScope();
+      if (!stands()) return;
       // The thread picker's ages ("13h · 16") are one thing on screen a clock moves; the days
       // between the rows, past midnight, are the other (`#250 date-separators`).
       renderChannelNavigation();
@@ -1570,17 +1672,23 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
     const landed = landedReadPosition(area, partial ? true : keepPosition, position.wasAtNewest);
     const at = partial ? { ...landed, keepPosition: true } : landed;
     // One pass over the scroll tools, at the end, however often settling asks. `#226`.
-    holdingScrollTools(() => {
+    const kept = holdingScrollTools(() => {
       const messages = applyTimelinePage(timelineReader.joinedDeltas(deltas), false, false, true);
       settleAfterRead(messages as readonly Message[], { area, ...at, ownAct: partial ? false : ownAct });
       // `#3206`: final-only — a page saying more claims no freshness and trims no store.
-      if (!partial) noteFreshRead(deltas[deltas.length - 1] as TimelineResponse);
+      // Noting it can forget nested here (`#3469`), as the save can.
+      if (!partial && !noteFreshRead(deltas[deltas.length - 1] as TimelineResponse, stands)) return false;
+      if (!stands()) return false;
       saveChannelScope();
+      if (!stands()) return false;
       // `#2427`: what the store keeps resident, once the read has landed and settled.
       if (!partial) applyResidency(at.wasAtNewest);
       renderScrollTools();
+      return true;
     });
+    if (!kept) return;
     requestVisibleSummaries();
+    if (!stands()) return;
     // `#2385`: the replies this read brought take their boxes' places; boxes go before the landing
     // is kept, so its measure is of the rows alone.
     syncPendingReplies();
@@ -1609,8 +1717,9 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
         steps.pause();
         // `remote-ops-audit` W7. Given up on, the read is kept, and its view held (`abandonRead`).
         const abandoned = { key: holdKey, context, channel, view, thread, canon, column: steps.column, sent, held,
-          sentAt: Date.now(), live: liveEvents.seen(channel), news: liveEvents.news(channel), number: 0 };
-        const asked = readWithin(path, (signal) => timelineReader.readTimeline(path, { signal }),
+          sentAt: Date.now(), live: liveEvents.seen(channel), news: liveEvents.news(channel), number: 0, stands };
+        const asked = readWithin(path, (signal) => timelineReader.readTimeline(path,
+          { signal, asking: () => abandonedReads.askedAgain?.(abandoned, Date.now()) }),
           // Once it settles, the placing read that waited for it goes (`placeUnplacedWaits`). `#308`.
           (answer) => abandonedReads.abandon(answer, abandoned, (late) => landAbandonedTimelineRead(late, abandoned),
             queuePlaceUnplaced), hold.cancellation);
@@ -1622,7 +1731,7 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
         if (hold.preempted) throw error;
         // A cursor the server can no longer continue is not a failed refresh. Forget it and read
         // the newest page now, in the same hold: the pill says "refreshing…" and nothing else.
-        if (sent && isCursorRefusal(error) && sameStore()) {
+        if (sent && isCursorRefusal(error) && sameStore() && stands()) {
           const cover = canon.views.get(viewKey(view, thread));
           if (cover && cover.newest === sent) cover.newest = null;
           sent = null;
@@ -1630,7 +1739,10 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
         }
         throw error;
       }
-      if (hold.preempted) return;
+      // The capture beside the epoch and generation (`#3469`): an
+      // unnoticed swap moved neither, and the client's last check and
+      // this landing aren't one step.
+      if (hold.preempted || overtaken() || !stands()) return;
       const current = generation === loadState().generation && context === channelContextKey();
       // Folded by what ARRIVED, never by what was asked: a bridge that ignored `after` answers
       // with the newest page it is, and that is folded as one.
@@ -1660,7 +1772,7 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
           // A read of All or of a thread brings replies, and their read state, that Main counts.
           syncUnreadReplies();
           followInOtherColumn();
-          saveChannelScope();
+          if (stands()) saveChannelScope();
           return;
         }
         deltas.push(payload);
@@ -1668,6 +1780,7 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
           // `#3206 vibe-talk-paint-landed-pages`: the page that landed paints now, the
           // overflow's fourth included; a failure behind it leaves it standing.
           drawDeltas(true);
+          if (!stands()) return;
           if (deltas.length < TIMELINE_DELTA_PAGES && payload.next_after) {
             sent = payload.next_after;
             continue;
@@ -1699,16 +1812,16 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
       const placeAt = timeOf(anchored, "timestamp");
       steps.pause();
       const walk = Number.isFinite(placeAt)
-        ? await inColumn(steps.column, () => pagesBackTo(payload, placeAt, stillCurrent, hold))
+        ? await inColumn(steps.column, () => pagesBackTo(payload, placeAt, () => stillCurrent() && stands(), hold))
         : { pages: [] as TimelineResponse[], heldAt: null as { cursor: string; pending: boolean } | null };
       const older = walk.pages;
       steps.resume();
       // `#3205`: the walk swallows its fetch errors, an abort included; a preempted holder
       // bails unfolded here rather than settling the reader at the top of a partial walk,
       // and the requeued read does it whole.
-      if (hold.preempted) return;
+      if (hold.preempted || overtaken() || !stands()) return;
       if (!current || !stillCurrent()) {
-        foldLateTimelinePage(payload, { context, channel, view, thread, canon, column: steps.column, held });
+        foldLateTimelinePage(payload, { context, channel, view, thread, canon, column: steps.column, held, stands });
         return;
       }
       // Remove the in-flow indicator before measuring or restoring scroll. In
@@ -1737,16 +1850,22 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
       // one entered on rows it held for replies they lack (`entryState().readOwed`, `#222 unread-replies`).
       const owed = entryState().readOwed === context;
       const landing = behindHeld || owed ? entryLandingMark() : null;
-      holdingScrollTools(() => {
+      const kept = holdingScrollTools(() => {
         let messages = applyTimelinePage(payload, false, false, false, null, sameStore() ? held : null);
         for (const page of older) messages = applyTimelinePage(page, true);
         settleAfterRead(messages as readonly Message[], { area, ...at, ownAct });
-        noteFreshRead(payload);
+        if (!noteFreshRead(payload, stands)) return false;
         saveChannelScope();
+        if (!stands()) return false;
         // `#2427`: what the store keeps resident, once the read has landed and settled.
         applyResidency(at.wasAtNewest);
         renderScrollTools();
+        return true;
       });
+      // A forget nested in the noting or the save (`#3469`): the walk's
+      // pending cursor, its recheck timer and the summary asks below
+      // aren't this read's to arm over the clear.
+      if (!kept) return;
       // `#3206`: a walk the server answered pending or backed-off is recorded now the newest
       // page is applied and its cursor is the column's, so the walk-end event (or the recheck
       // backstop, as a step back arms it) lands the anchor stretch instead of dropping it.
@@ -1756,7 +1875,7 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
         olderPages().failedAt = walk.heldAt.pending ? null : cursor;
         if (walk.heldAt.pending) {
           deps.clock.setTimeout(() => inColumn(steps.column, () => {
-            if (olderPages().pendingAt !== cursor || olderPages().cursor !== cursor) return;
+            if (!stands() || olderPages().pendingAt !== cursor || olderPages().cursor !== cursor) return;
             olderPages().pendingAt = null;
             guardQuietly(loadOlder)();
           }), deps.streamAttached() ? OLDER_RECHECK_ATTACHED_MS : OLDER_RECHECK_UNATTACHED_MS);
@@ -1764,6 +1883,7 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
         renderOlderControl();
       }
       requestVisibleSummaries();
+      if (!stands()) return;
       // `#2385`: the replies this read brought take their boxes' places; boxes go before the landing
       // is kept, so its measure is of the rows alone. Any still standing for replies this read did
       // not bring go once nothing is on its way for them (the second call).
@@ -1780,7 +1900,7 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
     }
   } catch (error) {
     // `#3205`: an aborted holder leaves quietly — no pill, no failure, no landing spent.
-    if (!hold.preempted && generation === loadState().generation && context === channelContextKey()) {
+    if (!hold.preempted && !overtaken() && stands() && generation === loadState().generation && context === channelContextKey()) {
       // A landing left to this read is not paid by a later one: that finds a reader who has been
       // reading the rows the failure left up. `#221 read-modes`.
       if (entryState().threadAwaitsRead) entryState().threadOwed = null;
@@ -1800,9 +1920,18 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
       const cover = canon.views.get(viewKey(view, thread));
       if (cover) cover.landedHidden = true;
     }
-    settleReplays(read, hold.preempted ? null : timelineReader.landedAnswer(landed));
+    // A chain whose credential went settles nothing at all (`#3469`).
+    // Waiting replay events were the old stream's, and settling them
+    // here queued a Main read that `finishDiscordLoad` then released
+    // under the unproved replacement; the forget clears the ledger,
+    // and this check keeps a chain the forget overtook from refilling
+    // the queue behind it. The lock still goes back below either way.
+    if (stands()) {
+      // `#3469`: a chain the toggle overtook settles the same way, and for the same reason.
+      settleReplays(read, hold.preempted || overtaken() ? null : timelineReader.landedAnswer(landed));
+    }
     // A read that brought nothing back answers for nothing.
-    if ((!landed.length || hold.preempted) && columnReadsSent.get(steps.column) === record) columnReadsSent.delete(steps.column);
+    if ((!landed.length || hold.preempted || overtaken() || !stands()) && columnReadsSent.get(steps.column) === record) columnReadsSent.delete(steps.column);
     steps.pause();
     await finishDiscordLoad(steps.column);
   }
@@ -1817,6 +1946,8 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
  */
 
 function foldLateTimelinePage(payload: TimelineResponse, read: TimelineFoldRead): void {
+  const stands = read.stands ?? capture();
+  if (!stands()) return;
   if (!providerFacts.threading() || channelStore.current() !== read.canon || read.canon.channel !== read.channel ||
       String(selectedChannelId()) !== read.channel) return;
   // Asked in the column the read was for, which is the one whose view it may be. `#229`.
@@ -1853,6 +1984,9 @@ function foldLateTimelinePage(payload: TimelineResponse, read: TimelineFoldRead)
   syncUnreadReplies();
   if (read.view !== "flat") followInOtherColumn();
   saveChannelScope();
+  // The save can forget (`#3469`), and the sync below can read a
+  // thread: it isn't read under the unproved replacement.
+  if (!stands()) return;
   // `#2385`: boxes this thread's own late read answered go (nothing is on its way for them now); and
   // a read of another view that raised the open thread's count above what is held (Main's first read,
   // landing after the reader went into a thread drawn from the saved copy) reads the thread now and
@@ -1914,20 +2048,41 @@ async function pagesBackTo(payload: TimelineResponse, placeAt: number, current: 
  * way meanwhile, as for any step. `#220 view-switch-instant`.
  */
 
+/**
+ * Whether `pages` is still the record this column walks with (`#3469` review).
+ * The toggle and a side reset replace the record whole rather than clearing
+ * it, so identity is the generation: a step asked before that holds the old
+ * object, and everything it used to write through `olderPages()` after its
+ * wait — the cursor check, `failedAt`, and above all the `finally` clearing
+ * `inFlight` — landed on the replacement instead. An overtaken step settling
+ * late therefore unlocked the step that replaced it, and a scroll could start
+ * a second walk beside that one. Its answer goes too: the central client
+ * re-issues the request under the new flag, but the cursor it was sent from
+ * belongs to covers the toggle dropped.
+ */
+function stepStanding(pages: ReturnType<typeof olderPages>): boolean {
+  return olderPages() === pages;
+}
+
 async function readWalkCursor(): Promise<void> {
+  const stands = capture();
+  if (!stands()) return;
   const steps = columnSteps();
-  olderPages().inFlight = true;
+  const pages = olderPages();
+  pages.inFlight = true;
   renderOlderControl();
   try {
     steps.pause();
-    await loadDiscord({ keepPosition: true, quiet: true, reason: "enter", readAs: timelineReader.olderReadReason() });
+    if (!(await loadDiscord({ keepPosition: true, quiet: true, reason: "enter", readAs: timelineReader.olderReadReason() }))) return;
     steps.resume();
   } catch (error) {
     steps.resume();
     if (!(error && (error as { shownInPill?: boolean }).shownInPill)) throw error;
   } finally {
-    olderPages().inFlight = false;
-    renderOlderControl();
+    if (stepStanding(pages) && stands()) {
+      pages.inFlight = false;
+      renderOlderControl();
+    }
     steps.pause();
   }
 }
@@ -1935,6 +2090,12 @@ async function readWalkCursor(): Promise<void> {
 /** @param {AbortSignal} [signal] Stops the read on the wire: see `loadOlder`. */
 
 async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promise<void> {
+  // Identity is the generation here, and an unnoticed swap replaces
+  // no record (`#3469`): this step's capture is asked beside it at
+  // every landing, retry and timer, and behind the search pass and
+  // the save, either of which can forget nested in the stretch.
+  const stands = capture();
+  if (!stands()) return;
   // `#2426` R2: after a top trim the walk goes on below the oldest row held, by one around read.
   const seed = !olderPages().cursor && olderPages().moreAbove ? olderPages().aroundSeed || null : null;
   if (!seed && !olderPages().cursor && olderPages().moreAbove && !olderPages().inFlight && walkCursorOwed()) {
@@ -1945,8 +2106,9 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
   // `#229 desktop-two-column`. The column this step is for, which its work after the wait is done in.
   const steps = columnSteps();
   const context = channelContextKey();
-  const sent = olderPages().cursor;
-  olderPages().inFlight = true;
+  const pages = olderPages();
+  const sent = pages.cursor;
+  pages.inFlight = true;
   renderOlderControl();
   try {
     const path = seed
@@ -1962,7 +2124,7 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
     } finally {
       steps.resume();
     }
-    if (context !== channelContextKey()) return;
+    if (!stepStanding(pages) || !stands() || context !== channelContextKey()) return;
     // `#2549 older-step-discarded-by-read`: what this answer depends on is the channel it was
     // read in and the cursor (or seed) it was sent from — not the global read generation, which
     // every unrelated read moves (a mutation delta, a poll) while the step is on the wire. Such
@@ -2021,7 +2183,7 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
         olderPages().failedAt = brought ? null : sent;
         if (brought) {
           deps.clock.setTimeout(() => inColumn(steps.column, () => {
-            if (olderPages().cursor !== sent || olderPages().pendingAt !== sent) return;
+            if (!stepStanding(pages) || !stands() || olderPages().cursor !== sent || olderPages().pendingAt !== sent) return;
             olderPages().pendingAt = null;
             guardQuietly(loadOlder)();
           }), 0);
@@ -2032,7 +2194,7 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
       olderPages().failedAt = pending ? null : sent;
       if (pending) {
         deps.clock.setTimeout(() => inColumn(steps.column, () => {
-          if (olderPages().pendingAt !== sent || olderPages().cursor !== sent) return;
+          if (!stepStanding(pages) || !stands() || olderPages().pendingAt !== sent || olderPages().cursor !== sent) return;
           olderPages().pendingAt = null;
           guardQuietly(loadOlder)();
         }), unmarked ? OLDER_EMPTY_RECHECK_MS : deps.streamAttached() ? OLDER_RECHECK_ATTACHED_MS : OLDER_RECHECK_UNATTACHED_MS);
@@ -2053,16 +2215,19 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
       // scrolled away from a walk for the search — would be moved by it, or dropped at the foot.
       if (readRunsSuspended()) applySearch();
     });
+    if (!stands()) return;
     saveChannelScope();
+    if (!stands()) return;
     // `#2426` R2: a reader this far back may hold more than the budgets: the middle breaks off. Never
     // at the cost of the step itself: a failure here is reported quietly, the step stands.
     guardQuietly(() => islands.maybeBreakOff())();
+    if (!stands()) return;
     renderScrollTools();
     requestVisibleSummaries();
   } catch (error) {
     // Stopped by the walk that asked for it: no failure, and nothing to draw. `#262 search-load-older`.
     if (signal && signal.aborted) return;
-    if (context !== channelContextKey()) return;
+    if (!stepStanding(pages) || !stands() || context !== channelContextKey()) return;
     // `#2549`: a read that failed for a step the walk no longer holds is stale the same way a
     // stale answer is: retaken once from the cursor now held, or shown as failed — never
     // silently swallowed because an unrelated read started while it was on the wire.
@@ -2084,7 +2249,7 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
       } finally {
         steps.resume();
       }
-      if (context === channelContextKey()) {
+      if (stepStanding(pages) && stands() && context === channelContextKey()) {
         setStatus("This history snapshot expired. Refreshed the newest messages; scroll up to load older history again.");
       }
       return;
@@ -2094,8 +2259,11 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
     if ((error as { timedOut?: boolean }).timedOut && sent !== null) olderPages().failedAt = sent;
     throw error;
   } finally {
-    olderPages().inFlight = false;
-    renderOlderControl();
+    // Only the standing record's own step unlocks it (`stepStanding`).
+    if (stepStanding(pages) && stands()) {
+      pages.inFlight = false;
+      renderOlderControl();
+    }
     steps.pause();
   }
 }
@@ -2197,13 +2365,18 @@ function loadOlder(signal?: CancelSignal): Promise<void> | null {
   if (olderPages().cursor !== null && olderPages().pendingAt === olderPages().cursor) return null;
   // A click's event is not a signal.
   const abort = signal && typeof signal === "object" && "aborted" in signal ? signal : undefined;
-  if (olderPages().step === null) {
+  const pages = olderPages();
+  if (pages.step === null) {
     // The step is this column's, and so is forgetting it, in the task it ends in. `#229`.
-    olderPages().step = (providerFacts.threading() ? loadOlderTimeline(abort) : loadOlderPage(abort)).finally(inThisColumn(() => {
-      olderPages().step = null;
+    // Forgotten on the record it was started on (`#3469` review): through
+    // `olderPages()` an overtaken step clearing `step` took the replacement's
+    // promise with it, so the next scroll started a walk beside that one.
+    const step = (providerFacts.threading() ? loadOlderTimeline(abort) : loadOlderPage(abort)).finally(inThisColumn(() => {
+      if (pages.step === step) pages.step = null;
     }));
+    pages.step = step;
   }
-  return olderPages().step;
+  return pages.step;
 }
 
 /**
@@ -2213,6 +2386,8 @@ function loadOlder(signal?: CancelSignal): Promise<void> | null {
  */
 
 async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<void> {
+  const stands = capture();
+  if (!stands()) return;
   const steps = columnSteps();
   if (olderPages().moreAbove !== true || !olderPages().cursor || olderPages().inFlight) {
     return;
@@ -2221,8 +2396,9 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
   if (!channel) {
     return;
   }
-  const sent = olderPages().cursor;
-  olderPages().inFlight = true;
+  const pages = olderPages();
+  const sent = pages.cursor;
+  pages.inFlight = true;
   renderOlderControl();
   try {
     let payload;
@@ -2237,6 +2413,7 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
     } catch (error) {
       // Stopped by the walk that asked for it: no failure, and nothing to draw. `#262`.
       if (signal && signal.aborted) return;
+      if (!stepStanding(pages) || !stands()) return;
       // `#2549`: a read that failed for a step the walk no longer holds: retaken once from the
       // cursor now held, or shown as failed on the control — as in `loadOlderTimeline`.
       if (channel === selectedChannelId() && olderPages().cursor !== sent) {
@@ -2252,6 +2429,7 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
       }
       throw error;
     }
+    if (!stepStanding(pages) || !stands()) return;
     if (payload && typeof payload === "object") readLedger.noteSent(payload, sentEpoch);
     if (channel !== selectedChannelId()) return;
     // `#2549 older-step-discarded-by-read`: as in `loadOlderTimeline`, the answer is stale
@@ -2295,7 +2473,7 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
         olderPages().failedAt = brought ? null : sent;
         if (brought) {
           deps.clock.setTimeout(() => inColumn(steps.column, () => {
-            if (olderPages().cursor !== sent || olderPages().pendingAt !== sent) return;
+            if (!stepStanding(pages) || !stands() || olderPages().cursor !== sent || olderPages().pendingAt !== sent) return;
             olderPages().pendingAt = null;
             guardQuietly(loadOlder)();
           }), 0);
@@ -2306,7 +2484,7 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
       olderPages().failedAt = pending ? null : sent;
       if (pending) {
         deps.clock.setTimeout(() => inColumn(steps.column, () => {
-          if (olderPages().pendingAt !== sent || olderPages().cursor !== sent) return;
+          if (!stepStanding(pages) || !stands() || olderPages().pendingAt !== sent || olderPages().cursor !== sent) return;
           olderPages().pendingAt = null;
           guardQuietly(loadOlder)();
         }), unmarked ? OLDER_EMPTY_RECHECK_MS : deps.streamAttached() ? OLDER_RECHECK_ATTACHED_MS : OLDER_RECHECK_UNATTACHED_MS);
@@ -2361,16 +2539,21 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
       // button on the one step where they have finally arrived at the beginning.
       renderOlderControl();
     });
+    if (!stands()) return;
     saveChannelScope();
+    if (!stands()) return;
     renderScrollTools();
     // The rows that just arrived above the viewport are candidates too, and the reader is right
     // at the top of them. `#49 cached-summaries`.
     requestVisibleSummaries();
   } finally {
     // The success path has already done both, and doing them again is a no-op. This is here for
-    // the FAILURE path, where the step must stop reporting itself in flight.
-    olderPages().inFlight = false;
-    renderOlderControl();
+    // the FAILURE path, where the step must stop reporting itself in flight — its own record's
+    // step, never a replacement's (`stepStanding`).
+    if (stepStanding(pages) && stands()) {
+      pages.inFlight = false;
+      renderOlderControl();
+    }
   }
 }
 
@@ -2504,6 +2687,8 @@ async function jumpAround(target: string, place?: (box: HTMLElement) => void): P
 }
 
 async function jumpAroundFrom(target: string, view: string, context: string, beforeLand?: () => boolean): Promise<boolean> {
+  const stands = capture();
+  if (!stands()) return false;
   const path = `${timelineReader.timelinePath(null, null, "older")}&around=${encodeURIComponent(target)}&below=${LINK_AROUND_EACH_WAY}&above=${LINK_AROUND_EACH_WAY}`;
   let payload: TimelineResponse;
   try {
@@ -2512,7 +2697,7 @@ async function jumpAroundFrom(target: string, view: string, context: string, bef
     return false;
   }
   const around = (payload as { around?: { held?: unknown; more_below?: unknown } }).around;
-  if (!around || around.held !== true || context !== channelContextKey() || selection().view !== view) return false;
+  if (!stands() || !around || around.held !== true || context !== channelContextKey() || selection().view !== view) return false;
   // `#2426` R4: what the caller measures in the same task as the landing, before it (a far card's place);
   // false: the caller no longer wants the stretch (a growth whose search the reader closed), and nothing lands.
   if (beforeLand && !beforeLand()) return false;
@@ -2526,8 +2711,9 @@ async function jumpAroundFrom(target: string, view: string, context: string, bef
     // their height away outside it and move the reader.
     if (readRunsSuspended()) applySearch();
   });
+  if (!stands()) return false;
   saveChannelScope();
-  return timelineRows().messages.some((row) => String(row.id) === target);
+  return stands() && timelineRows().messages.some((row) => String(row.id) === target);
 }
 
 /**
@@ -2582,7 +2768,8 @@ function canFoldAsIsland(hit: Message): boolean {
 }
 
 function foldHitAsIsland(hit: Message): boolean {
-  if (!canFoldAsIsland(hit)) return false;
+  const stands = capture();
+  if (!stands() || !canFoldAsIsland(hit)) return false;
   const id = String(hit.id);
   const held = () => timelineRows().messages.some((row) => String(row.id) === id);
   if (held()) return true;
@@ -2591,8 +2778,9 @@ function foldHitAsIsland(hit: Message): boolean {
     islandRedraw();
     if (readRunsSuspended()) applySearch();
   });
+  if (!stands()) return false;
   saveChannelScope();
-  return held();
+  return stands() && held();
 }
 
 /**
@@ -2646,11 +2834,17 @@ async function growAround(target: string, stillOn: () => boolean = () => true, w
 /** The reader has arrived at the top of what is loaded. Take the next step for them. */
 
 function maybeLoadOlder() {
+  // Each starter here can capture and forget nested in this scroll
+  // (`#3469`); no later one runs behind a forget an earlier one ran.
+  const stands = capture();
+  if (!stands()) return;
   // `#2426` R2: a seam the reader is reaching fills from their side (islandview.ts), at the head or not.
   if (screens.view() === "discord") guardQuietly(() => islands.onScroll())();
+  if (!stands()) return;
   // `#2867`: a far search seam the reader is reaching is measured (its count and blank), at the head or not.
   const measureFar = deps.measureFarSeams;
   if (screens.view() === "discord" && measureFar) guardQuietly(() => measureFar())();
+  if (!stands()) return;
   // `#2426` R3: a link's box stands at the head while its message is read: the head reached that
   // way is the link's place, not the reader asking for older history.
   if ([...el("discord-log").children].some((row) => row.hasAttribute("data-link-box"))) return;
@@ -2716,7 +2910,10 @@ function olderStepHeld(): boolean {
  * control says so and offers the retry.
  */
 function takeOlderEvent(event: { channel_id?: unknown; view?: unknown; thread_id?: unknown; before?: unknown; ok?: unknown }): void {
+  const stands = capture();
+  if (!stands()) return;
   const take = () => {
+    if (!stands()) return;
     const older = olderPages();
     if (typeof event.before !== "string" || older.cursor !== event.before) return;
     if (String(selectedChannelId()) !== String(event.channel_id) || selection().view !== event.view) return;
@@ -2856,15 +3053,24 @@ function takeDeferredOlder() {
 
 function settleAfterRead(messages: readonly Message[], how: { area: HTMLElement; keepPosition: boolean; ownAct?: boolean; wasAtNewest: boolean; previousTop: number; anchorId?: string | null; anchorTop?: number; around?: { marks: { id: string; top: number }[]; near: ReturnType<typeof rowNeighbours> } | null; heldPlaceAt?: number; composerTop?: number | null }): void {
   const previous = listState().newestId;
-  const newest = messages.length ? String((messages[messages.length - 1] as Message).id) : null;
+  // `#3469` review: infrastructure is never arrival news, in any channel. The whole
+  // computation runs over the rows that can be news, rather than the chip filtering
+  // afterwards, so a mixed read counts only its ordinary half and the toggle itself
+  // invents nothing — showing an old weekly thread whose reply stands newest leaves
+  // the baseline where it stood, and hiding it can't make `previousAt` negative.
+  // `newestId` holds that baseline everywhere it's written, and nothing else reads
+  // it as a display cursor. The rows themselves are all drawn either way, and the
+  // chip's count of rows below the reading position still follows them whole.
+  const news = newsRows(messages);
+  const newest = news.length ? String((news[news.length - 1] as Message).id) : null;
   const moved = newest !== null && listState().newestId !== null && newest !== listState().newestId;
   // `#2230 vibe-talk-reading-row-stays-put`: the reader's own sends among what this read brought (the
   // outbox's, `ownPostStands`, and a confirmed card's, `ownConfirmed`) are never counted as arrivals on
   // the jump, and a confirmed card's is followed at the foot as it always was (below). How many
   // arrived is counted from the message that was newest before; when it is not in the list any more
   // (more arrived than one read holds, or it was deleted) only that something did (`#207`).
-  const previousAt = previous === null ? -1 : messages.findIndex((message) => String(message.id) === previous);
-  const fresh = moved && previousAt >= 0 ? messages.slice(previousAt + 1).map((message) => String(message.id)) : [];
+  const previousAt = previous === null ? -1 : news.findIndex((message) => String(message.id) === previous);
+  const fresh = moved && previousAt >= 0 ? news.slice(previousAt + 1).map((message) => String(message.id)) : [];
   const confirmed = (id: string): boolean => deps.ownConfirmed?.(id) === true;
   const othersFresh = fresh.filter((id) => !ownPostStands(id) && !confirmed(id));
   const followsOwnSend = fresh.some(confirmed);
@@ -3095,18 +3301,64 @@ function heldRowAfter(position: { anchorId?: string | null; anchorTop?: number; 
  *   arrived. `readAs` is only the word the read sends the server (`readReasonOf`), and decides nothing.
  */
 
-async function loadDiscord(options?: TimelineReadOptions): Promise<void> {
-  screenBelongsToToken();
-  if (providerFacts.threading()) return loadTimeline(options);
+async function loadDiscord(options?: TimelineReadOptions): Promise<boolean> {
+  // The answer matters (`#3469` fold). A mismatch just ran the whole credential
+  // forget, so reading on would ask under a token nobody has proved — and,
+  // before the screen was claimed for a saved replacement, it was how a manual
+  // read cleared a session sign-in had just proved and then read behind the
+  // clear. It answers false for exactly that, because leaving quietly wasn't
+  // safe where every caller stood: one reading the side column in the same
+  // continuation read the cleared side under the unproven replacement before
+  // recovery's zero timer fired, the screen having been claimed for that
+  // token by the clear itself.
+  //
+  // A credential that goes DURING the read answers false too (`#3469`),
+  // which this comment used to promise without the code doing it. The
+  // threaded chain swallows its stale error wherever the generation
+  // moved, and a swap during the walk back doesn't even raise one, so
+  // no error can carry the news: the capture taken here is asked again
+  // on every way out. Every other way out still answers true, a queued
+  // or held read included, since the credential stands and the side is
+  // its to read.
+  //
+  // The boolean is the whole contract, throws included (`#3469`). The
+  // client's last check can pass, another tab can write the replacement
+  // while the catch words an ordinary failure, and the `finally`'s own
+  // capture then notices it and forgets — after which the error that
+  // reached the poll carried neither a refusal nor `credentialStale`,
+  // so the poll read it as the network and armed itself behind the
+  // clear. The wrapper below asks the capture once the chain's own
+  // `finally` has finished, which is the first moment that can tell,
+  // and a read that lost its credential answers false whatever ordinary
+  // failure it was about to throw. Ordinary failures still throw while
+  // the credential stands, so the poll and the pull keep the failure
+  // they word. The refusal that ended the credential is the one
+  // exception, and the page tests caught it: the capture doesn't stand
+  // precisely because that 401 ran the forget, but the reader is still
+  // owed its words on the error panel, and every caller already reads
+  // `refusal: "invalid"` as standing down without re-arming.
+  if (!screenBelongsToToken()) return false;
+  const stands = deps.captureCredential?.() ?? (() => true);
+  if (!stands()) return false;
+  try {
+    return await loadDiscordHeld(options, stands);
+  } catch (error) {
+    if (!stands() && (error as { refusal?: unknown } | null)?.refusal !== "invalid") return false;
+    throw error;
+  }
+}
+
+async function loadDiscordHeld(options: TimelineReadOptions | undefined, stands: () => boolean): Promise<boolean> {
+  if (providerFacts.threading()) { await loadTimeline(options); return stands(); }
   // `remote-ops-audit` W7. As for a timeline read (`loadTimeline`).
   const holdKey = abandonedReads.holdKey();
-  if (abandonedReads.held(holdKey, options)) return;
+  if (abandonedReads.held(holdKey, options)) return stands();
   const generation = ++loadState().generation;
   const keepPosition = Boolean(options && options.keepPosition);
   const channel = selectedChannelId();
   if (!channel) {
     setStatus(deps.noChannelWords);
-    return;
+    return stands();
   }
   // Not a timeline read: no view's read is out (`channelReads.readContext`). `#3205`: its
   // holder's identity is the channel, so switching channel preempts it and a poll does not.
@@ -3118,7 +3370,7 @@ async function loadDiscord(options?: TimelineReadOptions): Promise<void> {
   };
   if (!channelReads.claim(null, hold)) {
     if (!channelReads.preempt?.(column, String(channel), options)) queueDiscordLoad(options);
-    return;
+    return stands();
   }
   const area = el("scroll-area");
   const position = channelReadPosition(area);
@@ -3133,28 +3385,33 @@ async function loadDiscord(options?: TimelineReadOptions): Promise<void> {
     // only when asked. `#217 markdown-blocks`.
     const path = timelineReader.withReadReason(
       `/api/v1/channels/${encodeURIComponent(channel)}/page?limit=${DISCORD_PAGE_LIMIT}&render=html`, options);
-    const sent = readLedger.epoch();
+    // Per attempt, as a timeline read's is (`#3469` review): a bookmark settled between
+    // an overtaken read and its replacement doesn't speak over the replacement.
+    let sent = readLedger.epoch();
     // `remote-ops-audit` W7. Given up on, the read is kept, and its view held (`abandonRead`).
     const abandoned = { key: holdKey, channel: String(channel), sentAt: Date.now(),
       live: liveEvents.seen(String(channel)), news: liveEvents.news(String(channel)), canon: null,
       generation };
-    const payload = await readWithin(path, (signal) => api(path, { signal }),
+    const payload = await readWithin(path, (signal) => api(path, { signal, asking: () => {
+      sent = readLedger.epoch();
+      abandonedReads.askedAgain?.(abandoned, Date.now());
+    } }),
       (answer) => abandonedReads.abandon(answer, abandoned, (late) => {
         if (late && typeof late === "object") readLedger.noteSent(late, sent);
-        drawChannelPage(late, area, landedReadPosition(area, true, false));
+        drawChannelPage(late, area, landedReadPosition(area, true, false), stands);
       }), hold.cancellation);
-    if (hold.preempted) return;
+    if (hold.preempted || !stands()) return stands();
     // When it was sent, for `noteBookmark`: a bookmark write settled since speaks over it.
     if (payload && typeof payload === "object") readLedger.noteSent(payload, sent);
     if (!currentDiscordLoad(generation, channel, false)) {
-      return;
+      return stands();
     }
     renderChannelLoading(false);
     // Where the reader is now, not where they were when the read went out. `#280 scroll-stability`.
-    drawChannelPage(payload, area, landedReadPosition(area, keepPosition, position.wasAtNewest));
+    drawChannelPage(payload, area, landedReadPosition(area, keepPosition, position.wasAtNewest), stands);
   } catch (error) {
-    if (hold.preempted) return;
-    if (currentDiscordLoad(generation, channel, false)) {
+    if (hold.preempted) return stands();
+    if (stands() && currentDiscordLoad(generation, channel, false)) {
       noteChannelReadFailure(error);
       // `#3505`: the reading settled, though it brought nothing — an offline reopen still
       // cues its reader from the rows it left up, as a timeline failure already did.
@@ -3164,6 +3421,7 @@ async function loadDiscord(options?: TimelineReadOptions): Promise<void> {
   } finally {
     await finishDiscordLoad(column);
   }
+  return stands();
 }
 
 /**
@@ -3175,7 +3433,8 @@ async function loadDiscord(options?: TimelineReadOptions): Promise<void> {
  * @param {ReturnType<typeof landedReadPosition>} at
  */
 
-function drawChannelPage(payload: TimelineResponse, area: HTMLElement, at: ReturnType<typeof landedReadPosition>): void {
+function drawChannelPage(payload: TimelineResponse, area: HTMLElement, at: ReturnType<typeof landedReadPosition>, stands: () => boolean = capture()): void {
+  if (!stands()) return;
   // `#427 server-thread-hues`: this walk's messages carry their threads' colours too.
   noteServerThreadHuesIn(payload.messages || [], []);
   const loaded = applyNewestPage(payload);
@@ -3192,8 +3451,9 @@ function drawChannelPage(payload: TimelineResponse, area: HTMLElement, at: Retur
   // "fresh" by default: a warm copy is dated by its head check or its oldest held
   // observation, and a cold or gated copy's dated empty page must not claim to be
   // current while its read lands behind it.
-  noteFreshRead(payload);
+  if (!noteFreshRead(payload, stands)) return;
   saveChannelScope();
+  if (!stands()) return;
   renderScrollTools();
   // Every row here is new — `applyNewestPage` replaced the list — so the ones on screen have to
   // be asked about again. The summaries owner's `summariesAsked` is what stops that being a second
@@ -3259,7 +3519,9 @@ function drawChannelPage(payload: TimelineResponse, area: HTMLElement, at: Retur
  * `live` says which of the two it is: only the stream's copy can leave a message's thread unknown.
  */
 
-function appendChannelRow(arriving: Message, live = false, folded = false): boolean {
+function appendChannelRow(arriving: Message, live = false, folded = false, heldStands?: () => boolean): boolean {
+  const stands = heldStands ?? capture();
+  if (!stands()) return false;
   // The store's copy, which may keep a thread record this one arrived without. `folded`: the caller
   // folded it already, for every column at once (`appendToColumns`).
   const message = providerFacts.threading() && !folded ? foldLiveMessage(arriving, live) : arriving;
@@ -3296,7 +3558,7 @@ function appendChannelRow(arriving: Message, live = false, folded = false): bool
   // held with the rest of the channel, and the list — and its count — are not told about it.
   if (hidingRead() && isNoise(message)) {
     save();
-    noiseSettings.renderCount();
+    if (stands()) noiseSettings.renderCount();
     return true;
   }
   // `#386 hide-empty-messages`. An empty message is held with the rest and drawn nowhere.
@@ -3355,6 +3617,7 @@ function appendChannelRow(arriving: Message, live = false, folded = false): bool
   if (composerTop !== null && deps.keepComposer) deps.keepComposer(area, composerTop);
   // A live arrival and an acknowledged send are both what a reload should show next.
   save();
+  if (!stands()) return false;
   // `#2427`: an arrival grows the view at its foot; what it keeps resident is decided once it stands.
   if (providerFacts.threading() && !columnWork.side()) applyResidency(wasAtNewest);
   return before === null;
@@ -3367,9 +3630,13 @@ function appendChannelRow(arriving: Message, live = false, folded = false): bool
  */
 
 function appendToColumns(arriving: Message, live = false, replayed = false): Message {
+  const stands = capture();
+  if (!stands()) return arriving;
   const message = providerFacts.threading() ? foldLiveMessage(arriving, live, replayed) : arriving;
-  inColumn(columns.main, () => appendChannelRow(message, live, true));
-  if (sideShowing()) inColumn(columns.side, () => appendChannelRow(message, live, true));
+  inColumn(columns.main, () => appendChannelRow(message, live, true, stands));
+  // The main column's save can forget (`#3469`); the side column
+  // doesn't then draw the arrival the clear took away.
+  if (stands() && sideShowing()) inColumn(columns.side, () => appendChannelRow(message, live, true, stands));
   return message;
 }
 
@@ -3382,9 +3649,13 @@ function appendToColumns(arriving: Message, live = false, replayed = false): Mes
 
 function readRunPlan(rows: unknown, key: string, joins: unknown, idsFor: unknown = idsOf, forcedIds: Set<string> = new Set<string>()): Map<Element, { role: string; count: number; pinned: number; unread: number }> {
   // `#2691`: a run's unread count from its rows' real read state, so a Shift+O fold of unread
-  // rows says "M unread" and never calls them read.
+  // rows says "M unread" and never calls them read. Counted message by message rather than
+  // "not read, so all of it" (`#3469`): infrastructure the reader folded by hand, or Last K
+  // folded for them, isn't unread, and the old reading would have its line say so. A card
+  // holds no messages of its own and only a read card joins a card run, whose line counts
+  // none of what it folds as unread anyway (`foldCardRuns`).
   return readRuns.plan(rows, key, joins, idsFor, forcedIds, (id: string) => deps.isPinnedId(id),
-    (row: Element) => (rowIsRead(row) ? 0 : idsOf(row).length));
+    (row: Element) => rowMessages(row).filter((message) => stillToDo(message)).length);
 }
 
 /**
@@ -3655,7 +3926,28 @@ function rowIsRead(row: Element): boolean {
   // land on it, as they land on a thread card with unread replies (`data-thread-read`).
   // The root's own messages may all be read — the owner's own are read on arrival
   // (`#1881`) — while the agent's answers in its thread are not.
-  return held.length > 0 && !row.hasAttribute("data-unread-replies") && held.every((message) => !stillToDo(message));
+  // `#3469 system-messages-page`: infrastructure is not read, whatever else
+  // it isn't. It carries no read state at all, so "nothing here is still to
+  // do" mustn't fold it under Fold read or dim a card holding it; whoever
+  // wants the unread side asks `rowIsUnread`, which answers no for it too.
+  // A mixed row shouldn't exist (`joinsGroup` keeps the two apart), and if
+  // one ever slips through it's unread while ordinary work in it is
+  // outstanding and never wholly read, which is the honest pair.
+  return held.length > 0 && !row.hasAttribute("data-unread-replies") &&
+    held.every((message) => !isSystemMessage(message) && !stillToDo(message));
+}
+
+/**
+ * Whether `row` still wants the reader: a Main root whose thread holds
+ * unread replies (`#1906`), or a message in it still to do. Not the
+ * opposite of `rowIsRead` any more (`#3469`) — a system row is neither, so
+ * `n`, Shift+arrows, the Unread chip, thread entry and the long-message
+ * unread step all ask this, while folding goes on asking after read.
+ * Ordinary movement doesn't change: the keys take anything shown with a
+ * `data-id`, so a system row stays reachable, selectable and answerable.
+ */
+function rowIsUnread(row: Element): boolean {
+  return row.hasAttribute("data-unread-replies") || rowMessages(row).some((message) => stillToDo(message));
 }
 
 /** Is `row` the root of the thread on screen? By identity, never by position: older replies may not be loaded. */
@@ -3692,6 +3984,14 @@ function readRunsSuspended() {
    * behind the removal lands, is not a message placed on the main channel.
    */
   async function placeReplyTarget(entry: { replyTo?: unknown; channel?: string }): Promise<string | null> {
+    const stands = capture();
+    const stale = (): never => {
+      const error = new Error("the credential changed while the request was on the wire") as Error & { credentialStale: true };
+      error.name = "AbortError";
+      error.credentialStale = true;
+      throw error;
+    };
+    if (!stands()) stale();
     const id = String(entry.replyTo);
     const current = (): boolean => String(deps.selectedChannelId()) === String(entry.channel);
     const refuseRemoved = (): void => {
@@ -3703,10 +4003,18 @@ function readRunsSuspended() {
     refuseRemoved();
     const held = current() ? deps.heldMessage(id) : null;
     if (held && !deps.channelStore.current().unplaced.has(id)) return answeredThread(held);
-    const payload = await timelineReader.readTimeline(
-      `/api/v1/channels/${encodeURIComponent(String(entry.channel))}/timeline?view=flat&limit=${DISCORD_PAGE_LIMIT}` +
-        "&reason=reply-place"
-    );
+    // Bounded like every other timeline read here (`#3469`): this read
+    // owns a placing send until it ends, and an unbounded one left a
+    // stopped job holding its entry for as long as the server took.
+    // The timeout carries `timedOut`, which the outbox already reads
+    // as a transient hold and retries on its own, so nothing here has
+    // to word it as an answer about the message.
+    const path = `/api/v1/channels/${encodeURIComponent(String(entry.channel))}/timeline?view=flat&limit=${DISCORD_PAGE_LIMIT}` +
+      "&reason=reply-place";
+    const payload = await readWithin(path, (signal) => timelineReader.readTimeline(path, { signal }));
+    // Channel identity alone can't see an unnoticed swap (`#3469`),
+    // and this landing folds and saves what it read.
+    if (!stands()) stale();
     const messages = payload.messages || [];
     if (current()) {
       const number = deps.sentNumberOf(payload);
@@ -3729,11 +4037,11 @@ function readRunsSuspended() {
 
   return {
     placeReplyTarget,
-    jumpAround, foldHitAsIsland, canFoldAsIsland, growAround, viewGaps: () => channelStore.current().views.get(viewKey())?.gaps || [], viewOldestMs, measureBetween, loadCanon, drawProjection, walkCursorOwed, heldViewRows, drawHeldRows,
+    jumpAround, foldHitAsIsland, canFoldAsIsland, growAround, viewGaps: () => channelStore.current().views.get(viewKey())?.gaps || [], viewOldestMs, measureBetween, loadCanon, forgetReadState, drawProjection, walkCursorOwed, heldViewRows, drawHeldRows,
     rowsAsDrawn, applyTimelinePage,
     renderCachedTimeline, mutationAwaitsRead, loadTimeline, foldLateTimelinePage,
     loadOlderTimeline, foldLiveMessage, applyLiveMutation, inView, projectView, holdingMessage, foldTimelinePage, foldTimelineDelta,
-    loadDiscord, loadOlder, maybeLoadOlder, takeDeferredOlder, takeOlderEvent, olderStepHeld, appendChannelRow, appendToColumns, applyReadRuns, readRunPlan, readRunRows, cycleReadMode, readRunsSuspended, rowIsRead, openReadRun, openPinnedRun, peelReadRun, renderReadModeControl, applyNewestPage, channelReadPosition, settleAfterRead, landedReadPosition,
+    loadDiscord, loadOlder, maybeLoadOlder, takeDeferredOlder, takeOlderEvent, olderStepHeld, appendChannelRow, appendToColumns, applyReadRuns, readRunPlan, readRunRows, cycleReadMode, readRunsSuspended, rowIsRead, rowIsUnread, openReadRun, openPinnedRun, peelReadRun, renderReadModeControl, applyNewestPage, channelReadPosition, settleAfterRead, landedReadPosition,
     dispose() { disposed = true; },
   };
 }

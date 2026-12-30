@@ -590,7 +590,7 @@ def handler_for(api: FakeApi, web_root: Path) -> type[BaseHTTPRequestHandler]:
                 self.speech(ticket.group(1), query.get("selection", [""])[0],
                             None if block is None else int(block))
             elif self.headers.get("Authorization") != f"Bearer {TOKEN}":
-                self.json(401, {"error": "unauthorized", "detail": "unknown token"})
+                self.json(401, {"error": "unauthenticated", "detail": "unknown token"})
             elif path == "/api/v1/client-config":
                 self.json(200, api.client_config())
             elif path.endswith("/timeline"):
@@ -606,7 +606,7 @@ def handler_for(api: FakeApi, web_root: Path) -> type[BaseHTTPRequestHandler]:
             if re.fullmatch(r"/api/v1/speech/ticket-[0-9]+/timing", path):
                 self.json(204, {})
             elif self.headers.get("Authorization") != f"Bearer {TOKEN}":
-                self.json(401, {"error": "unauthorized", "detail": "unknown token"})
+                self.json(401, {"error": "unauthenticated", "detail": "unknown token"})
             elif path.endswith("/speech/prepare"):
                 self.json(200, api.prepared([str(i) for i in body.get("ids", [])]))
             elif path.endswith("/dismiss"):

@@ -864,20 +864,74 @@ pub struct SummariesConfig {
     /// vibe-talk-glossary-calibration`). Empty, the default, means the daily
     /// job spends nothing at all. Naming a channel is the operator's explicit
     /// decision to spend at most four summary chunks plus a merge per channel per 24 hours,
-    /// plus the bounded glossary lookups below.
+    /// plus the bounded glossary lookups below and at most one repair
+    /// call carrying the draft and a few verified definitions, never
+    /// the window again (`#3464 daily-repair-pass`).
     pub daily_channels: Vec<String>,
     /// The most messages one daily summary reads from its channel's cache.
     /// The context builder caps the body text again, so this bounds both the
     /// cache walk and what one model call can carry.
     pub daily_max_messages: usize,
-    /// The most unknown terms one daily run tries to define for one channel.
-    /// Zero keeps the summary and skips the glossary cycle.
+    /// The most terms one daily run looks up for one channel — the
+    /// unknowns the model reported first, then registered terms its
+    /// draft used without cheap grounding (`#3464 daily-repair-pass`) —
+    /// and also the size of the separate budget that run spends reading
+    /// standing terms' prose answers (`#3455`). A run can therefore
+    /// work on twice this many terms: the whole cap for learning, plus
+    /// up to a cap of standing terms at three model calls each for
+    /// prose extraction, so one unanswered batch can't stall the next
+    /// day's learning. Reading an answer fence and checking whether a
+    /// term already settled are free for every standing term, however
+    /// many stand, because neither spends a model call. Checking the
+    /// draft against its own terms is free in the same way, and its
+    /// one repair call runs only where a grounded definition the
+    /// warm-up didn't keep can gloss a term the draft used bare. Zero keeps the
+    /// summary and skips the glossary cycle, repair included.
     pub daily_glossary_terms: usize,
-    /// Whether terms the deeper search couldn't define may be put to the
-    /// channel's coding agent in one batched question per channel per day.
-    /// Off by default and separate from `daily_channels` on purpose: this one
-    /// posts unattended in the bot's name, and only to a writable channel.
-    pub daily_ask_coding_agent: bool,
+    /// Whether terms Discuss couldn't ground cheaply may be put to the
+    /// channel's coding agent, in one weekly thread per channel with a
+    /// daily batch of validated requests (`#3455`).
+    ///
+    /// Absent isn't a boolean, because enabling Daily enables the whole
+    /// cycle now and this switch is the kill switch rather than a second
+    /// opt-in. A deployment whose Daily state already exists was enabled
+    /// under the old default, though, so an absent key there keeps
+    /// asking off until an operator writes it; Daily records which
+    /// default a fresh state file began under, and no upgrade starts
+    /// posting unattended on its own. Asking still needs a writable
+    /// channel, a classable thread and the sender class below.
+    pub daily_ask_coding_agent: Option<bool>,
+    /// Daily channels whose chat bridge configures this bot in its
+    /// system sender class (`#3454 chat-system-sender-class`), by id or
+    /// `*` pattern as `daily_channels` names them. This is the
+    /// operator's assertion about the other side, because chat carries
+    /// no handshake: without it, asking posts nothing and the terms
+    /// stay unattempted for that stated reason, so an older bridge
+    /// beside a newer vibe-talk never receives a request it can't
+    /// classify. Naming a channel here while its bridge lacks the
+    /// class posts into silence, which the pending bound then clears.
+    pub daily_definition_request_channels: Vec<String>,
+    /// The most definition-request envelopes one UTC day may put in
+    /// front of the bridge for one channel, backlog and today's
+    /// batch together (`#3455`).
+    ///
+    /// This is the producer's model of the bridge's daily admission
+    /// cap, so it's counted the bridge's way and must not exceed its
+    /// `daily_request_cap`: a persisted ledger charges each UTC day
+    /// for fresh posts, failures that may have landed, and adopted
+    /// copies nobody had charged, because attempts stand 24 hours
+    /// apart by their frozen start while a slow pass can post after
+    /// midnight. An envelope the bridge refuses isn't re-offered, and
+    /// its terms would stand out their bound having spent an attempt.
+    /// Oldest work posts first and the rest stands unposted. It isn't
+    /// a guarantee either way — a bridge that was down yesterday
+    /// admits yesterday's posts against today's cap — but variable
+    /// pass latency is normal operation, and the ledger makes that
+    /// case right. Excerpts in an envelope stay
+    /// in the asking channel whatever this says: retrieval may cross
+    /// channels for a model, while a readable weekly thread may not
+    /// repost another channel's words.
+    pub daily_definition_request_envelopes: usize,
     /// A direct Messages API summariser, when `[summaries.llm]` is present. `#233 llm-summarizer`.
     ///
     /// When present it is THE summariser, and it is also the one that names threads; see
@@ -908,7 +962,9 @@ impl Default for SummariesConfig {
             daily_channels: Vec::new(),
             daily_max_messages: DEFAULT_DAILY_MAX_MESSAGES,
             daily_glossary_terms: DEFAULT_DAILY_GLOSSARY_TERMS,
-            daily_ask_coding_agent: false,
+            daily_ask_coding_agent: None,
+            daily_definition_request_channels: Vec::new(),
+            daily_definition_request_envelopes: DEFAULT_DAILY_DEFINITION_REQUEST_ENVELOPES,
             llm: None,
         }
     }
@@ -1281,11 +1337,19 @@ pub const DEFAULT_CATCHUP_WINDOW_MESSAGES: usize = 150;
 pub const DEFAULT_DAILY_MAX_MESSAGES: usize = 500;
 /// The hardest bound on `daily_max_messages`: the recap walk's own ceiling.
 pub const MAX_DAILY_MESSAGES: usize = 2_000;
-/// Unknown terms one daily run tries to define per channel, by default.
+/// Unknown terms one daily run looks up per channel, by default. The
+/// same number sizes the run's separate prose-extraction budget, so
+/// read `daily_glossary_terms` before treating it as the whole cost.
 pub const DEFAULT_DAILY_GLOSSARY_TERMS: usize = 3;
 /// The hardest bound on `daily_glossary_terms`, so one noisy day can't turn
 /// the glossary cycle into the expensive part of the job.
 pub const MAX_DAILY_GLOSSARY_TERMS: usize = 10;
+/// Definition-request envelopes one UTC day may carry per channel,
+/// by default: the bridge's own default daily admission cap.
+pub const DEFAULT_DAILY_DEFINITION_REQUEST_ENVELOPES: usize = 16;
+/// The hardest bound on `daily_definition_request_envelopes`, which
+/// is the largest daily cap the bridge's configuration may ask for.
+pub const MAX_DAILY_DEFINITION_REQUEST_ENVELOPES: usize = 32;
 
 /// The most warm-up reference one Discuss read carries when `[summaries]` names no
 /// `catchup_warmup_max_chars`: about 1,500 tokens of READMEs and glossary — small
@@ -2430,6 +2494,8 @@ struct FileSummaries {
     daily_max_messages: Option<usize>,
     daily_glossary_terms: Option<usize>,
     daily_ask_coding_agent: Option<bool>,
+    daily_definition_request_channels: Option<Vec<String>>,
+    daily_definition_request_envelopes: Option<usize>,
     llm: Option<FileLlm>,
 }
 
@@ -3879,9 +3945,16 @@ fn summaries_config(
         daily_glossary_terms: file
             .daily_glossary_terms
             .unwrap_or(defaults.daily_glossary_terms),
-        daily_ask_coding_agent: file
-            .daily_ask_coding_agent
-            .unwrap_or(defaults.daily_ask_coding_agent),
+        daily_ask_coding_agent: file.daily_ask_coding_agent,
+        daily_definition_request_channels: file
+            .daily_definition_request_channels
+            .unwrap_or_default()
+            .into_iter()
+            .map(|channel| channel.trim().to_owned())
+            .collect(),
+        daily_definition_request_envelopes: file
+            .daily_definition_request_envelopes
+            .unwrap_or(defaults.daily_definition_request_envelopes),
         llm,
     };
     for (index, rule) in summaries.catchup_glossaries.iter().enumerate() {
@@ -3928,7 +4001,30 @@ fn summaries_config(
             ),
         });
     }
-    if summaries.daily_ask_coding_agent
+    if summaries
+        .daily_definition_request_channels
+        .iter()
+        .any(|channel| channel.is_empty())
+    {
+        return Err(ConfigError::Invalid {
+            field: "summaries.daily_definition_request_channels".to_owned(),
+            detail: "every entry must name a channel id or a * name pattern".to_owned(),
+        });
+    }
+    if summaries.daily_definition_request_envelopes == 0
+        || summaries.daily_definition_request_envelopes > MAX_DAILY_DEFINITION_REQUEST_ENVELOPES
+    {
+        return Err(ConfigError::Invalid {
+            field: "summaries.daily_definition_request_envelopes".to_owned(),
+            detail: format!(
+                "must be from 1 to {MAX_DAILY_DEFINITION_REQUEST_ENVELOPES} envelopes per \
+                 channel per UTC day, and no more than the bridge's daily_request_cap, \
+                 not {}",
+                summaries.daily_definition_request_envelopes
+            ),
+        });
+    }
+    if summaries.daily_ask_coding_agent == Some(true)
         && (summaries.daily_channels.is_empty() || summaries.daily_glossary_terms == 0)
     {
         return Err(ConfigError::Invalid {

@@ -113,7 +113,7 @@ test("composer-no-autofill: the password field never holds the saved token", asy
 
 test("composer-no-autofill: a token the server refuses stays in the box, and Save on an empty box retries the saved one", async () => {
   const page = newPage();
-  page.clientConfig = async () => json(401, { error: "unauthorized", detail: "token revoked" });
+  page.clientConfig = async () => json(401, { error: "unauthenticated", detail: "token revoked" });
   page.el("api-token").value = "write-token-aaaaaaaaaaaaaaaa";
   await page.el("save-token").click();
   await page.settle();
@@ -125,7 +125,7 @@ test("composer-no-autofill: a token the server refuses stays in the box, and Sav
   const store = new Map([["vibe-talk.token", "write-token-aaaaaaaaaaaaaaaa"]]);
   const reloaded = reloadPage(store, (p) => {
     p.onlineConfig = p.clientConfig;
-    p.clientConfig = errorResponse(401, "unauthorized", "token revoked");
+    p.clientConfig = errorResponse(401, "unauthenticated", "token revoked");
   });
   await reloaded.settle();
   assert.equal(reloaded.screen(), "signin");

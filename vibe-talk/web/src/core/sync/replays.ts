@@ -40,6 +40,13 @@ export interface ReplayLedger {
   waiting(): number;
   /** Whether an edit or removal from the replay tail is waiting for a read to answer it. */
   mutationAwaits(): boolean;
+  /**
+   * The credential went (`#3469`): no event waits any more, because
+   * the stream that delivered them was that credential's and a read
+   * settling them would queue work for its replacement. The counts
+   * stay, since every comparison here depends on them moving one way.
+   */
+  forget(): void;
 }
 
 /** No read on the wire, none landed, nothing waiting. */
@@ -81,5 +88,6 @@ export function createReplayLedger(): ReplayLedger {
     },
     waiting: () => replaysAwaitingRead.size,
     mutationAwaits: () => [...replaysAwaitingRead.keys()].some(isMutationKey),
+    forget: () => { replaysAwaitingRead.clear(); },
   };
 }

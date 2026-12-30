@@ -179,6 +179,13 @@ function fixture({ selection = { view: "flat", threadId: null, thread: null }, r
     return Number.isFinite(px) ? Math.min(960, Math.max(320, px)) : 560;
   };
   const timers = [];
+  // `#3469`: a real capture, wired through the view as the page wires
+  // one. The fixture had none, which is how the view dropping it stayed
+  // invisible here. `moveCredential` is a nested capture noticing
+  // another tab's replacement and forgetting; `standCredentialDown` is
+  // a capture the session itself refuses, which answers false at once.
+  let credentialGeneration = 0;
+  let credentialStoodDown = false;
   let currentSelection = selection;
   let inDocs = false;
   const deps = {
@@ -217,6 +224,11 @@ function fixture({ selection = { view: "flat", threadId: null, thread: null }, r
     catchupFollowup: (channelId, scope, text) => {
       calls.followups.push({ channelId, scope, text });
       return Promise.resolve({ you: { speaker: "you", text, text_html: "", at_ms: T2 }, agent: { speaker: "agent", text: "followed up", text_html: "", at_ms: T2 }, stamp: null });
+    },
+    captureCredential: () => {
+      if (credentialStoodDown) return () => false;
+      const mine = credentialGeneration;
+      return () => mine === credentialGeneration;
     },
     selectedChannelId: () => "chan-1",
     selection: () => currentSelection,
@@ -281,6 +293,8 @@ function fixture({ selection = { view: "flat", threadId: null, thread: null }, r
   };
   return {
     els, calls, deps, kept, timers,
+    moveCredential() { credentialGeneration += 1; },
+    standCredentialDown() { credentialStoodDown = true; },
     setSelection(next) { currentSelection = next; },
     setInDocuments(next) { inDocs = next; },
     restore() {
@@ -1302,6 +1316,23 @@ test("catchup: the stamp line names chars without tokens and tokens with them", 
     "cache 9 ms · model 80 ms · total 95 ms · in 1400 tokens · out 210 tokens",
   );
   assert.equal(formatStampLine(null), "");
+  // #3457: the dialect names the provider. messages_api alone used
+  // to read "Anthropic", so a summary Vertex wrote whole said so to
+  // the reader, and an older record with no dialect still says
+  // nobody recorded one. The old hyphenated lone-backend slugs fold
+  // too, and a window that held nothing names no provider.
+  const stamp = { context_ms: 1, model_ms: 2, first_token_ms: null, total_ms: 3,
+    input_tokens: null, output_tokens: null, input_chars: 4, output_chars: 5 };
+  const who = (source) => formatStampLine(stamp, source).split(" · cache")[0];
+  assert.equal(who({ backend: "messages_api", dialect: "vertex", model: "model-a" }),
+    "Vertex (model-a)");
+  assert.equal(who({ backend: "messages_api", dialect: "anthropic", model: "model-a" }),
+    "Anthropic (model-a)");
+  assert.equal(who({ backend: "messages-api", model: "model-a" }),
+    "Messages API (dialect unknown) (model-a)");
+  assert.equal(who({ backend: "meta-gateway", model: "model-a" }),
+    who({ backend: "meta_gateway", model: "model-a" }));
+  assert.match(formatStampLine(stamp, { backend: "", model: "" }), /^cache /);
   const fx = fixture();
   try {
     const view = createDiscussView(fx.deps);
@@ -1597,6 +1628,102 @@ test("catchup: a daily summary names its day, current and in the timeline (#3233
     assert.ok(String(timeline[0].children[1].className).includes("discuss-daily"));
     assert.deepEqual(fx.calls.posts, [], "opening a daily summary asked the model");
   } finally { fx.restore(); }
+});
+
+test("catchup: Discuss and the Daily summary say how much system traffic they left out (#3469)", async () => {
+  // The server counts system messages inside the request's bounds and puts
+  // `system_hidden` on every window, and the panel narrowed that window a
+  // copy apiece — fresh answer, saved record, preview — with every copy
+  // dropping the count. Neither summary ingests infrastructure whatever the
+  // toggle says, so a channel whose weekly thread was busy read as a quieter
+  // channel than it was. One reader for the three bodies now, and the covers
+  // line says it beside the noise.
+  const fresh = fixture({ respond: () => Promise.resolve(answer({
+    window: { count: 12, unread_count: 2, read_count: 10, noise_hidden: 3, system_hidden: 5 },
+  })) });
+  try {
+    const view = createDiscussView(fresh.deps);
+    view.mountControls();
+    await openAndSummarize(view, fresh);
+    await flush();
+    assert.equal(fresh.els["discuss-current-covers"].textContent,
+      "2 unread summarised · 10 read as context · 3 noise hidden · 5 system messages left out",
+      "a fresh Discuss summary didn't say what it left out");
+  } finally { fresh.restore(); }
+
+  // The same window saved, with an earlier summary behind it: the record
+  // carries the count, and a reader comparing two days shouldn't have to
+  // reopen one to learn why it looks quieter.
+  const fx = fixture();
+  const record = savedRecord();
+  record.current_summary.window = { count: 12, unread_count: 2, read_count: 10, system_hidden: 1 };
+  record.timeline[0].summary.window = { count: 9, unread_count: 1, system_hidden: 4 };
+  fx.deps.catchupRecord = () => Promise.resolve(record);
+  try {
+    const view = createDiscussView(fx.deps);
+    view.mountControls();
+    view.open();
+    await flush();
+    assert.equal(fx.els["discuss-current-covers"].textContent,
+      "2 unread summarised · 10 read as context · 1 system message left out",
+      "a saved summary dropped the count its record carried");
+    assert.match(fx.els["discuss-timeline"].children[0].children[0].textContent,
+      /Earlier summary · .* · 1 unread.* · 4 system messages left out/,
+      "an earlier summary didn't say what it left out");
+  } finally { fx.restore(); }
+
+  // The Daily summary, and the day that needs the line most: its only traffic
+  // was one definition exchange, so its count is nothing and the covers line
+  // used to hide for that alone.
+  const daily = fixture();
+  const day = savedRecord();
+  day.current_summary = { ...day.current_summary, view: "daily",
+    window: { count: 42, unread_count: 3, read_count: 39, system_hidden: 6, truncated: true },
+    covered_ids: ["m1", "m2"], markable_ids: [], text: "today's daily point" };
+  day.timeline[0].summary = { ...day.timeline[0].summary, view: "daily",
+    window: { count: 37, unread_count: 1, read_count: 36, system_hidden: 2 }, markable_ids: [] };
+  daily.deps.catchupRecord = () => Promise.resolve(day);
+  try {
+    const view = createDiscussView(daily.deps);
+    view.mountControls();
+    view.open();
+    await flush();
+    assert.equal(daily.els["discuss-current-covers"].textContent,
+      "Daily summary · 42 messages over 24 hours · 6 system messages left out · older messages outside the bound");
+    assert.match(daily.els["discuss-timeline"].children[0].children[0].textContent,
+      /Daily summary · .* · 37 messages over 24 hours · 2 system messages left out/);
+  } finally { daily.restore(); }
+
+  const quiet = fixture();
+  const only = savedRecord();
+  only.current_summary = { ...only.current_summary, view: "daily",
+    window: { count: 0, unread_count: 0, read_count: 0, system_hidden: 3 },
+    covered_ids: [], markable_ids: [], footer_links: [], text: "Nothing to summarise." };
+  quiet.deps.catchupRecord = () => Promise.resolve(only);
+  try {
+    const view = createDiscussView(quiet.deps);
+    view.mountControls();
+    view.open();
+    await flush();
+    assert.equal(quiet.els["discuss-current-covers"].hidden, false,
+      "a day whose only traffic was system traffic hid the line that says so");
+    assert.equal(quiet.els["discuss-current-covers"].textContent,
+      "Daily summary · 0 messages over 24 hours · 3 system messages left out");
+  } finally { quiet.restore(); }
+
+  // Nothing left out says nothing: an older record with no count at all reads
+  // as none, and its line is the one it always had.
+  const older = fixture();
+  older.deps.catchupRecord = () => Promise.resolve(savedRecord());
+  try {
+    const view = createDiscussView(older.deps);
+    view.mountControls();
+    view.open();
+    await flush();
+    assert.equal(older.els["discuss-current-covers"].textContent,
+      "2 unread summarised · 10 read as context");
+    assert.doesNotMatch(older.els["discuss-timeline"].children[0].children[0].textContent, /left out/);
+  } finally { older.restore(); }
 });
 
 test("catchup: Update marks the standing terms stale and restores them on failure (#1787)", async () => {
@@ -3908,4 +4035,338 @@ test("catchup: Send acknowledges at once while the model thinks (#3319)", async 
     assert.equal(fx.els["discuss-send"].textContent, "Send");
     assert.equal(box.readOnly, false);
   } finally { fx.restore(); }
+});
+
+// ---- the credential forget (`#3469` review) ---------------------------------------------------
+// The panel's generation already turned most late answers away, but
+// nothing cleared what had landed, and a mark captured no generation
+// at all. These stage the surfaces `clearScopeBody` leaves standing,
+// then a forgotten mark and Summarize settling under newer ones.
+
+const staleAnswer = () => Object.assign(new Error("the credential is gone"), { credentialStale: true });
+
+test("catchup forget: summary, timeline, Latest and preview go; coverage, folds, layout and search words stand (#3469)", async () => {
+  const fx = fixture();
+  for (const id of ["discuss-latest", "discuss-timeline-section", "discuss-timeline-fold",
+    "discuss-timeline-count", "discuss-timeline-new", "discuss-split"]) {
+    fx.els[id] = fakeElement(id === "discuss-timeline-fold" ? "button" : "div");
+  }
+  const record = savedRecord({
+    timeline: [
+      { kind: "summary", summary: { view: "flat", window: { count: 9, unread_count: 1 }, covered_ids: ["m0"], markable_ids: ["m0"], footer_links: [], text: "older point", text_html: "", unknown_terms: [], stamp: null, created_ms: T1 } },
+      { kind: "turn", turn: { speaker: "you", text: "newest question", text_html: "", at_ms: T2 } },
+      { kind: "turn", turn: { speaker: "agent", text: "newest answer", text_html: "", at_ms: T2 } },
+    ],
+  });
+  record.current_summary.unknown_terms = ["secret term"];
+  fx.deps.catchupRecord = () => Promise.resolve(record);
+  // The reader's own device state, kept where the page keeps it.
+  const coverage = new Map([["chan-1:main", { ranges: [{ start: T1, end: T1 }] }]]);
+  const folds = { value: { record: `chan-1||${T2}`, open: ["Secret heading"] }, keeps: [] };
+  let keptPanel = null;
+  const panelKeeps = [];
+  const view = createDiscussView({
+    ...fx.deps,
+    storedCoverage: (key) => coverage.get(key) ?? null,
+    keepCoverage: (key, value) => coverage.set(key, value),
+    storedFolds: () => folds.value,
+    keepFolds: (state) => { folds.value = state; folds.keeps.push(state); },
+    storedPanelState: () => keptPanel,
+    keepPanelState: (state) => { keptPanel = state; panelKeeps.push(state); },
+  });
+  try {
+    view.mountControls();
+    view.open();
+    await flush();
+    assert.equal(fx.els["discuss-answer"].textContent, "saved point");
+    assert.match(fx.els["discuss-timeline"].textContent, /older point/);
+    assert.match(fx.els["discuss-latest"].textContent, /newest answer/);
+    assert.equal(fx.els["discuss-timeline-count"].textContent, " · 1");
+    assert.match(fx.els["discuss-links"].textContent, /09:51/);
+    // Search words standing, with hits cloned from the summaries, and
+    // a question in the box the draft owner already holds keyed.
+    fx.els["discuss-search"].hidden = false;
+    fx.els["discuss-search-input"].value = "point";
+    fireInput(fx.els["discuss-search-input"]);
+    assert.ok(fx.els["discuss-search-results"].children.length > 0, "the search drew no hits to forget");
+    fx.els["discuss-followup"].value = "and the deploy?";
+    view.setWidth(700);
+    const calls = [fx.calls.posts.length, fx.calls.previews.length, fx.calls.records.length];
+    const keeps = panelKeeps.length;
+
+    view.forget();
+    // The page runs its forgets in one pass, so a sync may well follow
+    // this view's: it mustn't aim the closed panel at the channel again.
+    view.sync();
+    await flush();
+
+    assert.equal(view.isOpen(), false);
+    assert.equal(view.boundScope(), null);
+    for (const id of ["discuss-answer", "discuss-timeline", "discuss-latest", "discuss-links",
+      "discuss-terms-list", "discuss-terms-summary", "discuss-current-covers", "discuss-stamp",
+      "discuss-stale-text", "discuss-uncovered-text", "discuss-search-results",
+      "discuss-search-status", "discuss-scope", "discuss-status", "discuss-timeline-count",
+      "discuss-timeline-new"]) {
+      assert.equal(fx.els[id].textContent, "", `${id} still says something after the forget`);
+      assert.equal(fx.els[id].children.length, 0, `${id} still holds children after the forget`);
+    }
+    assert.equal(fx.els["discuss-title"].textContent, "Discuss: main channel");
+    assert.equal(fx.els["discuss-timeline-section"].hidden, true);
+    assert.equal(fx.els["discuss-latest"].hidden, true);
+    assert.equal(fx.els["discuss-count"].value, "0", "the preview's bound stood");
+    assert.equal(fx.els["discuss-hours"].value, "");
+    assert.equal(fx.els["discuss-since"].value, "");
+    assert.equal(fx.els["discuss-followup"].value, "", "one scope's question stood for the next");
+    assert.equal(fx.els["discuss-send"].textContent, "Send");
+    assert.deepEqual([fx.calls.posts.length, fx.calls.previews.length, fx.calls.records.length], calls,
+      "the forget or the sync behind it read the server again");
+    // A history entry pushed before the forget can carry a whole
+    // answer and can't be reached to clear, so the restore refuses it.
+    assert.equal(view.restoreFromHistory({
+      discussOpen: true,
+      scope: { channelId: "chan-1", threadId: null, view: "flat", label: "Channel chan-1" },
+      recordKey: "chan-1:global",
+      snapshot: { scope: { channelId: "chan-1", threadId: null, view: "flat", label: "Channel chan-1" }, answer: answer() },
+    }), false, "a pre-forget history entry restored its answer");
+    assert.equal(fx.els["discuss-answer"].textContent, "");
+    // The reader's own state, whole.
+    assert.deepEqual(coverage.get("chan-1:main"), { ranges: [{ start: T1, end: T1 }] }, "the coverage went");
+    assert.deepEqual(folds.value, { record: `chan-1||${T2}`, open: ["Secret heading"] }, "the folds went");
+    assert.equal(panelKeeps.length, keeps, "the forget rewrote the kept panel state on its way out");
+    assert.equal(view.width(), 700, "the layout went");
+    assert.equal(fx.els["discuss-search-input"].value, "point", "the typed search words went");
+    assert.equal(fx.els["discuss-search"].hidden, false, "the search's open state went");
+  } finally { fx.restore(); }
+});
+
+test("catchup forget: a late mark and Summarize can't redraw, announce, or free a newer request's controls (#3469)", async () => {
+  const fx = fixture();
+  fx.deps.catchupRecord = () => Promise.resolve(savedRecord());
+  const posts = [];
+  const dismissals = [];
+  fx.deps.catchupPost = (channelId, body) => {
+    fx.calls.posts.push({ channelId, body });
+    const gate = deferred();
+    posts.push(gate);
+    return gate.promise;
+  };
+  fx.deps.dismissMessages = (body) => {
+    fx.calls.dismiss.push(body);
+    const gate = deferred();
+    dismissals.push(gate);
+    return gate.promise;
+  };
+  try {
+    const view = createDiscussView(fx.deps);
+    view.mountControls();
+    view.open();
+    await flush();
+    assert.equal(fx.els["discuss-answer"].textContent, "saved point");
+    click(fx.els["discuss-mark-read"]);
+    click(fx.els["discuss-summarize"]);
+    await flush();
+    assert.equal(dismissals.length, 1);
+    assert.equal(posts.length, 1);
+
+    view.forget();
+    // A new credential's panel, with its own mark and Summarize in
+    // flight: the controls the old ones mustn't free.
+    view.open();
+    await flush();
+    assert.equal(fx.els["discuss-answer"].textContent, "saved point");
+    click(fx.els["discuss-mark-read"]);
+    click(fx.els["discuss-summarize"]);
+    await flush();
+    assert.equal(dismissals.length, 2);
+    assert.equal(posts.length, 2);
+    assert.equal(fx.els["discuss-status"].textContent, "Reading…");
+    assert.equal(fx.els["discuss-answer"].textContent, "");
+
+    dismissals[0].reject(staleAnswer());
+    posts[0].reject(staleAnswer());
+    await flush();
+    assert.equal(fx.els["discuss-answer"].textContent, "",
+      "the forgotten Summarize's failure put the previous summary back whole");
+    assert.equal(fx.els["discuss-status"].textContent, "Reading…", "a late answer said something");
+    assert.deepEqual(fx.calls.statuses, [], "the forgotten mark announced itself");
+    assert.deepEqual(fx.calls.errors, [], "a stale error reached the reader");
+    assert.equal(fx.els["discuss-mark-read"].disabled, true, "the old mark freed the newer mark's buttons");
+    assert.equal(fx.els["discuss-summarize"].disabled, true, "the old request freed the newer request's controls");
+    assert.equal(fx.els["discuss-open"].getAttribute("aria-disabled"), "true", "the entry points freed up mid-request");
+
+    // The newer ones still finish as themselves.
+    dismissals[1].resolve();
+    posts[1].resolve(answer({ text: "fresh point" }));
+    await flush();
+    assert.deepEqual(fx.calls.statuses, ["Marked read."]);
+    assert.equal(fx.els["discuss-mark-read"].disabled, false);
+    assert.match(fx.els["discuss-answer"].textContent, /saved point|fresh point/);
+  } finally { fx.restore(); }
+});
+
+test("catchup forget: a preview retry timed before it asks nothing when it fires (#3469)", async () => {
+  const fx = fixture({
+    selection: { view: "thread", threadId: "t1", thread: { title: "Long thread" } },
+    previewBodies: [preview({ fetch_pending: true, window: { count: 99, unread_count: 2, truncated: true } })],
+  });
+  try {
+    const view = createDiscussView(fx.deps);
+    view.mountControls();
+    view.open();
+    await flush();
+    assert.equal(fx.timers.length, 1, "no retry was timed, so stopping one proves nothing");
+    view.forget();
+    fx.timers.shift().run();
+    await flush();
+    assert.equal(fx.calls.previews.length, 1, "the retry re-previewed a forgotten thread");
+    assert.deepEqual(fx.timers, [], "the retry timed another");
+    assert.equal(fx.els["discuss-status"].textContent, "");
+    assert.equal(fx.els["discuss-scope"].textContent, "");
+  } finally { fx.restore(); }
+});
+
+test("catchup: a follow-up landing after the panel closes clears its question, and a forgotten one keeps it (#3469 fold review)", async () => {
+  // Closing moves the generation, and the clear used to sit behind
+  // that check: the sent question stayed in the device copy and came
+  // back on the next open looking unsent, box still read-only beside
+  // it. Only the credential gets a say about the copy now.
+  const run = async (between) => {
+    const fx = fixture();
+    const cleared = [];
+    let release;
+    fx.deps.onFollowupCleared = (scope, text) => cleared.push([scope.channelId, text]);
+    fx.deps.catchupFollowup = (channelId, scope, text) => {
+      fx.calls.followups.push({ channelId, scope, text });
+      return new Promise((resolve) => { release = () => resolve({ you: { speaker: "you", text, text_html: "", at_ms: 1 }, agent: { speaker: "agent", text: "a", text_html: "", at_ms: 1 }, stamp: null }); });
+    };
+    try {
+      const view = createDiscussView(fx.deps);
+      view.mountControls(); view.open(); await flush();
+      click(fx.els["discuss-summarize"]); await flush();
+      fx.els["discuss-followup"].value = "and the deploy?";
+      click(fx.els["discuss-send"]);
+      assert.equal(fx.calls.followups.length, 1, "fixture: nothing was sent");
+      between(view);
+      release(); await flush();
+      return { fx, cleared };
+    } finally { fx.restore(); }
+  };
+
+  const closed = await run((view) => view.close());
+  assert.deepEqual(closed.cleared, [["chan-1", "and the deploy?"]],
+    "a question that landed after the close stayed in the device copy");
+  assert.equal(closed.fx.els["discuss-followup"].readOnly, false,
+    "the box stayed read-only for the next open");
+  assert.equal(closed.fx.els["discuss-send"].disabled, false);
+  assert.equal(closed.fx.els["discuss-send"].textContent, "Send");
+
+  // The credential going is the other way round: the words are the
+  // reader's, and a landing nobody may use doesn't take them.
+  const forgotten = await run((view) => view.forget());
+  assert.deepEqual(forgotten.cleared, [],
+    "a forgotten follow-up cleared the reader's words");
+});
+
+test("catchup: one capture covers the open, so a forget in the preview or the draft offer sends no record read (#3469)", async () => {
+  // Whole first, so the negatives can't pass against a fixture whose
+  // capture never reached the panel at all — which was the bug: the
+  // page passed one to the view, the view declared no such dependency
+  // and forwarded nothing, and the panel fell back to always true.
+  {
+    const fx = fixture();
+    try {
+      const view = createDiscussView(fx.deps);
+      view.mountControls();
+      view.open();
+      await flush();
+      assert.deepEqual([fx.calls.previews.length, fx.calls.records.length], [1, 1],
+        "fixture: a standing open didn't read both the preview and the record");
+    } finally { fx.restore(); }
+  }
+
+  // The credential goes inside the preview read itself, the way the
+  // client's own capture notices a swap on the way to the wire. The
+  // record behind it used to capture afresh, which validated the
+  // replacement the preview had just forgotten for.
+  {
+    const fx = fixture();
+    const preview = fx.deps.catchupPreview;
+    fx.deps.catchupPreview = (...args) => {
+      const answer = preview(...args);
+      fx.moveCredential();
+      return answer;
+    };
+    try {
+      const view = createDiscussView(fx.deps);
+      view.mountControls();
+      view.open();
+      await flush();
+      assert.equal(fx.calls.previews.length, 1, "fixture: the preview never went out");
+      assert.deepEqual(fx.calls.records, [],
+        "the record read went out under a replacement nothing had proved");
+    } finally { fx.restore(); }
+  }
+
+  // And inside the draft offer, which captures synchronously before
+  // either read: a capture taken at the reads would have validated
+  // the replacement just as happily, so the open takes its own first.
+  {
+    const fx = fixture();
+    fx.deps.onDiscussOpened = () => fx.moveCredential();
+    try {
+      const view = createDiscussView(fx.deps);
+      view.mountControls();
+      view.open();
+      await flush();
+      assert.deepEqual([fx.calls.previews, fx.calls.records], [[], []],
+        "a forget in the draft offer still let the open read");
+    } finally { fx.restore(); }
+  }
+
+  // Restoring a held answer offers the draft too, and draws behind
+  // it: the answer isn't put back over the clear the offer ran.
+  {
+    const fx = fixture();
+    try {
+      const view = createDiscussView(fx.deps);
+      view.mountControls();
+      view.open();
+      await flush();
+      click(fx.els["discuss-summarize"]);
+      await flush();
+      view.close();
+      fx.els["discuss-status"].textContent = "";
+      fx.deps.onDiscussOpened = () => fx.moveCredential();
+      view.open();
+      await flush();
+      assert.equal(fx.els["discuss-status"].textContent, "",
+        "a restored answer was drawn behind a forget in its draft offer");
+    } finally { fx.restore(); }
+  }
+});
+
+test("catchup: a read whose capture doesn't stand reaches no speech owner, and reports no read (#3469)", async () => {
+  const run = async (standDown) => {
+    const fx = fixture();
+    const reads = [];
+    fx.deps.readDocument = (doc) => reads.push(doc);
+    try {
+      const view = createDiscussView(fx.deps);
+      view.mountControls();
+      view.open();
+      await flush();
+      click(fx.els["discuss-summarize"]);
+      await flush();
+      if (standDown) fx.standCredentialDown();
+      return { reading: view.readSummary(), reads };
+    } finally { fx.restore(); }
+  };
+  const whole = await run(false);
+  assert.equal(whole.reading, true, "fixture: a standing summary didn't read");
+  assert.equal(whole.reads.length, 1, "fixture: the speech owner got nothing");
+  // A refused or absent token means no forget ran to clear the fields
+  // the read sets first, so the read undoes them itself.
+  const refused = await run(true);
+  assert.deepEqual(refused.reads, [], "the old summary reached the speech owner");
+  assert.equal(refused.reading, false, "readSummary reported a read that isn't happening");
 });

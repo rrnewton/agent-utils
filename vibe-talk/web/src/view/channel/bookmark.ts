@@ -124,7 +124,9 @@ export interface ReadingBookmarkDependencies {
   leftById(id: string): HTMLElement;
   bumpEpoch(): void;
   deviceStorage(): unknown;
-  queueWrite(write: () => Promise<unknown>): unknown;
+  queueWrite(stands: () => boolean, write: () => Promise<unknown>): unknown;
+  /** Capture the credential an act belongs to (`#3469` fold); required. */
+  captureCredential(): () => boolean;
   putBookmark(channel: string, body: unknown): Promise<unknown>;
   removeBookmark(channel: string, revision: unknown): Promise<unknown>;
   isBookmarkAnswer(body: unknown): boolean;
@@ -279,7 +281,8 @@ export function createReadingBookmark(deps: ReadingBookmarkDependencies): Readin
 
   const bookmarkWrites = createBookmarkWrites({
     bookmarks: bookmarkStore,
-    queue: (write: () => Promise<unknown>) => deps.queueWrite(write),
+    queue: (stands: () => boolean, write: () => Promise<unknown>) => deps.queueWrite(stands, write),
+    captureCredential: () => deps.captureCredential(),
     put: (channel: string, body: unknown) => deps.putBookmark(channel, body),
     remove: (channel: string, revision: unknown) => deps.removeBookmark(channel, revision),
     isAnswer: (body: unknown) => deps.isBookmarkAnswer(body),
@@ -341,6 +344,8 @@ export function createReadingBookmark(deps: ReadingBookmarkDependencies): Readin
 
   function adoptLegacyMarker(): void {
     if (legacyMarker.id() === null) return;
+    const stands = deps.captureCredential();
+    if (!stands()) return;
     const channel = deps.currentChannelId();
     const held = heldBookmark(channel);
     if (!held || !held.known || bookmarkStore.writing(channel as string)) return;
@@ -358,7 +363,7 @@ export function createReadingBookmark(deps: ReadingBookmarkDependencies): Readin
     if (!message) return;
     const move = stageBookmark(channel as string, anchorOfMessage(message as never, "above" as never) as BookmarkAnchorLike);
     redrawBookmark();
-    deps.guardQuietly(() => sendBookmark(move, { conditional: true, quiet: true }))();
+    deps.guardQuietly(() => sendBookmark(move, { conditional: true, quiet: true, stands }))();
   }
 
   function renderJumpBookmark(): void {
@@ -468,6 +473,8 @@ export function createReadingBookmark(deps: ReadingBookmarkDependencies): Readin
   }
 
   function toggleBookmarkAt(row: HTMLElement | null): void {
+    const stands = deps.captureCredential();
+    if (!stands()) return;
     const channel = deps.currentChannelId();
     if (!channel || !row) return;
     if (rowAmongCards(row) || bookmarksOffScreen()) {
@@ -485,7 +492,7 @@ export function createReadingBookmark(deps: ReadingBookmarkDependencies): Readin
     if (undo && undo.channel === channel) endBookmarkUndo();
     redrawBookmark();
     deps.setStatus("Bookmarked. b comes back here.");
-    deps.guardQuietly(() => sendBookmark(move))();
+    deps.guardQuietly(() => sendBookmark(move, { stands }))();
   }
 
   const { drawBookmarkLine } = createBookmarkLines({
@@ -507,6 +514,8 @@ export function createReadingBookmark(deps: ReadingBookmarkDependencies): Readin
   };
 
   function removeBookmark(channel: string | null): void {
+    const stands = deps.captureCredential();
+    if (!stands()) return;
     const before = bookmarkAnchor(channel);
     if (!channel || !before) return;
     const move = stageBookmark(channel, null) as { token: unknown };
@@ -515,7 +524,8 @@ export function createReadingBookmark(deps: ReadingBookmarkDependencies): Readin
     renderBookmarkUndo();
     deps.setStatus("Bookmark removed. Undo puts it back.");
     deps.guardQuietly(async () => {
-      const outcome = await sendBookmark(move);
+      const outcome = await sendBookmark(move, { stands });
+      if (!stands()) return;
       const undo = bookmarkUndos.current();
       if (outcome !== "saved" && undo && undo.token === move.token) endBookmarkUndo();
     })();
@@ -533,6 +543,8 @@ export function createReadingBookmark(deps: ReadingBookmarkDependencies): Readin
   }
 
   function undoBookmarkRemoval(): void {
+    const stands = deps.captureCredential();
+    if (!stands()) return;
     const undo = bookmarkUndos.current();
     if (!undo) return;
     endBookmarkUndo();
@@ -543,7 +555,7 @@ export function createReadingBookmark(deps: ReadingBookmarkDependencies): Readin
     const move = stageBookmark(undo.channel, undo.anchor);
     redrawBookmark();
     deps.setStatus("Bookmark put back.");
-    deps.guardQuietly(() => sendBookmark(move, { conditional: true }))();
+    deps.guardQuietly(() => sendBookmark(move, { conditional: true, stands }))();
   }
 
   function bookmarkFromKeyboard(target: unknown): boolean {
@@ -629,6 +641,10 @@ export function createReadingBookmark(deps: ReadingBookmarkDependencies): Readin
   }
 
   async function undoBookmarkBump(bump: unknown, restoring: Promise<unknown>): Promise<void> {
+    // Captured here rather than in the finally (`#3469` fold), since the
+    // restore it waits on is exactly the wait a credential can go during.
+    const stands = deps.captureCredential();
+    if (!stands()) { await restoring.catch(() => {}); return; }
     const held = bump as unknown as { channel: string; from: BookmarkAnchorLike | null; to: BookmarkAnchorLike };
     const back = (sameAnchor as (a: unknown, b: unknown) => boolean)(bookmarkAnchor(held.channel), held.to) ? stageBookmark(held.channel, held.from) : null;
     if (back) redrawBookmark();
@@ -640,7 +656,7 @@ export function createReadingBookmark(deps: ReadingBookmarkDependencies): Readin
       restored = Boolean(error && (error as { landed?: number }).landed as number > 0);
       throw error;
     } finally {
-      if (back) await sendBookmark(back, { conditional: true, after: Promise.resolve(restored), quiet: true });
+      if (back) await sendBookmark(back, { conditional: true, after: Promise.resolve(restored), quiet: true, stands });
     }
   }
 

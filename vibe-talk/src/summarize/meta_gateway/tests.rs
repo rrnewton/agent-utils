@@ -188,6 +188,20 @@ async fn summarise(under: &MetaGatewaySummarizer, text: &str) -> Result<String, 
 }
 
 #[tokio::test]
+async fn a_lone_gateway_keeps_the_configurations_spelling() {
+    // `#3457`: the hyphen stays in the cache key, and a winner says
+    // `meta_gateway` whether the entry ran alone or inside failover.
+    let mock = Mock::start(vec![]).await;
+    let under = MetaGatewaySummarizer::new(gateway(&mock));
+    assert_eq!(under.backend(), "meta-gateway");
+    let done = under
+        .complete_prompt_with_meta("system", "prompt")
+        .await
+        .expect("the mock answers");
+    assert_eq!(done.winner().label(), "meta_gateway/test-gateway-model");
+}
+
+#[tokio::test]
 async fn one_gateway_call_with_no_tools_and_no_credential_header() {
     let mock = Mock::start(vec![]).await;
     let mut config = gateway(&mock);

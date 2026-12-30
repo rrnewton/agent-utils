@@ -2983,7 +2983,7 @@ test("`#193 compose-draft-loss`: the Draft mark comes back with its draft after 
   assert.equal(draftMarkerOf(rowOf(reloaded, "1311")).hidden, false, "a reload lost the mark");
 
   // The token is refused at the reopen, and the reader signs in again.
-  const revoked = errorResponse(401, "unauthorized", "token revoked");
+  const revoked = errorResponse(401, "unauthenticated", "token revoked");
   const page = reloadPage(new Map(first.storage), (p) => {
     p.onlineConfig = p.clientConfig;
     p.clientConfig = revoked;
@@ -5417,7 +5417,7 @@ test("`#277 reply-in-column` with `#467 inline-send-in-place`: a reply sent from
 
   // THE CONTROL: nothing told. The walk above sees the status line and the chip only through it.
   const { page: control } = await tallReplyColumnsPage(await brokenModule([{ file: "src/core/outbox/dispatch.ts",
-    find: "if (columnReplies.has(entry.id) && !job.stopped && !unchanged) deps.reportColumnReply(entry);", replace: "" }]));
+    find: "if (columnReplies.has(entry.id) && !unchanged) deps.reportColumnReply(entry);", replace: "" }]));
   const area = control.el("scroll-area");
   area.scrollTop = 0;
   await area.dispatch("scroll");

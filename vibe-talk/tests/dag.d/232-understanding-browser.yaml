@@ -1,0 +1,20 @@
+steps:
+  # `#3457 understanding-metric-report` against the real server binary:
+  # understanding records in the state before it starts, because a fake
+  # API handing the page its own rows would let the page pass on names
+  # nobody serves.
+  - group: check
+    job: understanding-browser
+    desc: the glossary names what Daily didn't understand behind the sign-in — this channel's recent runs newest first in a folded ledger, a mixed truncated merge beside a capped day with no rate, a pending-only quiet one and an unattributed older run, each term with its status and whether it reached the warm-up — on a phone and a desk, with the read token refused and neither another channel's words nor last month's in the answer (#3457)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && python3 tests/understanding_browser.py
+    jobs_flag: ""
+    deps: [build.release, setup.contract-tools]
+    timeout: 960
+    cpu_timeout: 180
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 30
+      classification: latency-bound
+      preferred_inner_jobs: 4
+      rss_baseline_bytes: 1073741824

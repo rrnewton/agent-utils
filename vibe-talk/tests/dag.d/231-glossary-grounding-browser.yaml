@@ -1,0 +1,20 @@
+steps:
+  # `#3462 wtf-grounding-page` against the real server binary: dated
+  # definition events in the store before it starts, because a fake API
+  # handing the page its own verdicts would let the page pass on a mark
+  # nobody serves.
+  - group: check
+    job: glossary-grounding-browser
+    desc: the glossary popover says whether a definition's dependencies hold, in the server's bounded closure — grounded where the terms it leans on hold, not grounded with the missing term named and a dependency opening in place, and not fully checked where the bound stopped with the remainder counted — on a phone and a desk, with the message link and the glossary panel reading the same standing verdict and a moved source never listed as known (#3462)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && python3 tests/glossary_grounding_browser.py
+    jobs_flag: ""
+    deps: [build.release, setup.contract-tools]
+    timeout: 960
+    cpu_timeout: 180
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 30
+      classification: latency-bound
+      preferred_inner_jobs: 4
+      rss_baseline_bytes: 1073741824

@@ -262,7 +262,7 @@ test("the title is the name the server gives its app, and stays as served when i
 
 test("a token the server REFUSES sends you back to sign in, and says which thing was wrong", async () => {
   const page = newPage();
-  page.clientConfig = async () => json(401, { error: "unauthorized", detail: "unknown token" });
+  page.clientConfig = async () => json(401, { error: "unauthenticated", detail: "unknown token" });
   page.el("api-token").value = "write-token-aaaaaaaaaaaaaaaa";
 
   await page.el("save-token").click();
@@ -2345,7 +2345,7 @@ test("`#349 channel-settings-all`: a channel whose service cannot clear unread i
 test("`#349 channel-settings-all`: the Save check is not satisfied by a page that sets only the first channel (negative control)", async () => {
   // Without this, the test above could pass on a Save that stopped after one channel.
   const broken = newPage(new Map(), await brokenModule([{ file: "src/view/settings/upstream.ts",
-    find: "    for (const id of held.ids) {\n      try {\n        const view = await deps.decoded(\"UpstreamClearState\", clearPath(id),\n          { method: \"PUT\"",
+    find: "    for (const id of held.ids) {\n      if (!stands()) return;\n      try {\n        const view = await deps.decoded(\"UpstreamClearState\", clearPath(id),\n          { method: \"PUT\"",
     replace: "    for (const id of held.ids.slice(0, 1)) {\n      try {\n        const view = await deps.decoded(\"UpstreamClearState\", clearPath(id),\n          { method: \"PUT\"" }]));
   broken.chatProviderName = "Google Chat";
   broken.upstreamClearSupported = true;

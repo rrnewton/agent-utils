@@ -154,6 +154,7 @@ export interface FilterPlaceDependencies {
    * Optional for doubles: absent, the list itself is looked at for a placed hit.
    */
   farCardsStanding?(): boolean;
+  captureCredential?(): () => boolean;
 }
 
 /** The filter-kept place, as the page calls it. */
@@ -210,11 +211,25 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
   let substituteSaid: { text: string; selected: string; column: unknown } | null = null;
 
   /**
+   * `#3469`: which takeover a filter change belongs to, moved whenever
+   * something ends its walk from outside — another change, a jump, the
+   * reader's own act, and the credential forget, which ends the walk here
+   * even where none is under way. A change that reads places its anchor
+   * again when the read lands, and that continuation carried no generation
+   * at all: a plain channel's read-mode change slow enough for a recovery
+   * to repopulate the cursor started a fresh walk for the old anchor. Only
+   * the asynchronous place asks it, so local filtering under a refused
+   * token keeps working exactly as it did.
+   */
+  let filterPlaceGeneration = 0;
+
+  /**
    * End the walk back for a filter change, where it is: another change, a jump, a view or channel, or the
    * reader's own act has taken over. Its line on the status strip goes with it, unless something has
    * said something else there since.
    */
-  function endFilterWalk(): void {
+  function endFilterWalk(own = false): void {
+    if (!own) filterPlaceGeneration += 1;
     if (!filterChanges.endWalk()) return;
     deps.inColumn(deps.mainColumn(), deps.renderOlderControl);
     if (!deps.el("status-line").hidden && deps.el("status").textContent === FILTER_WALK_STATUS) deps.dismissStatus();
@@ -581,7 +596,8 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
   /**
    * Run `change`, a change of what the list shows, keeping the reader's message where it is on the
    * screen in every column showing messages. A `change` that returns a promise — a read — is waited
-   * for, and the reader placed when it lands. Returns what `change` returns.
+   * for, and the reader placed when it lands. Returns what `change` returns. A change whose
+   * credential went doesn't run at all (`#3469`), nested inside another change included.
    *
    * `tapped` (`#2285`, owner thread 168 and rule 370): the row whose label chip the reader tapped.
    * It is the anchor in the column showing it, whatever the reader had selected or scrolled to,
@@ -594,6 +610,19 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
    * @returns {T}
    */
   function keepingFilterPlace<T>(change: () => T, tapped: HTMLElement | null = null, clearing = false): T {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    // Asked before the change, and before the nested shortcut, so
+    // that path stands down too (`#3469`). The capture itself may be
+    // what noticed the swap and ran the forget; running the change
+    // anyway put an `applySearch`, a read-mode redraw or a pin
+    // refilter over the clear, and its own fresh captures validated
+    // the replacement. The cast is because the signature promises
+    // `T`, and it's honest in practice: the only caller that reads
+    // the value is `setReadMode`, where a falsy answer already means
+    // no read went out, and the rest discard it. A `T | undefined`
+    // signature would ripple through the dependency types in
+    // `pins.ts` and `rowlinks.ts` for no behavioral gain.
+    if (!stands()) return undefined as T;
     if (filterChanges.changing()) return change();
     /** @type {Array<[ColumnFields, FilterAnchor | null, boolean, boolean, FilterAnchor | null]>} */
     const kept: Array<[unknown, FilterAnchor | null, boolean, boolean, FilterAnchor | null]> = [];
@@ -633,6 +662,7 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
     // back where it stood.
     if (deps.clearTapRooms) deps.clearTapRooms();
     const place = (landed = false): void => {
+      if (!stands()) return;
       for (const [column, measured, wasEmptied, tappedRoom, found] of kept) {
         if (column === deps.sideColumn() && !deps.sideShowing()) continue;
         const anchor = cleared && found ? found : measured;
@@ -649,8 +679,15 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
     // At once, on the rows on screen; and for a change that reads, again on the rows the read drew.
     place();
     if (result && typeof (result as { then?: unknown }).then === "function") {
+      // `#3469`: taken after the change and its first place, so a landing
+      // the change itself made doesn't stand its own continuation down.
+      // Anything that takes over while the read is out — the forget above
+      // all, whose recovery can repopulate the cursor before this read
+      // settles — moves the generation, and the old anchor is then neither
+      // placed nor walked back to.
+      const generation = filterPlaceGeneration;
       return (result as unknown as Promise<unknown>).then((value) => {
-        place(true);
+        if (generation === filterPlaceGeneration && stands()) place(true);
         return value;
       }) as T;
     }
@@ -830,6 +867,8 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
    * scrolling while a page is read, ends the walk where it is: it never pulls them back.
    */
   async function walkToFilterAnchor(anchor: FilterAnchor): Promise<void> {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     // `#2557`: a far card standing since the walk was asked for ends it before any plain
     // older page is read; the reader is placed on the substitute instead.
     if (farCardsStanding()) {
@@ -840,7 +879,7 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
     deps.endSearchWalks();
     const walk = filterChanges.startWalk(deps.channelContextKey());
     const area = deps.el("scroll-area");
-    const current = () => filterChanges.isWalk(walk) && walk.context === deps.channelContextKey() && !deps.pinsView().only &&
+    const current = () => stands() && filterChanges.isWalk(walk) && walk.context === deps.channelContextKey() && !deps.pinsView().only &&
       deps.screen() === "main" && deps.view() === "discord";
     deps.toPosition(area, 0);
     deps.renderOlderControl();
@@ -869,8 +908,10 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
       }
     } finally {
       if (filterChanges.isWalk(walk)) {
-        const place = !scrolled && walk.context === deps.channelContextKey() && !deps.pinsView().only;
-        endFilterWalk();
+        const place = stands() && !scrolled && walk.context === deps.channelContextKey() && !deps.pinsView().only;
+        // `#3469`: the walk ending itself is no takeover, so the change
+        // that started it keeps its asynchronous place.
+        endFilterWalk(true);
         if (place) {
           placeFilterAnchor(anchor, false, true);
           // `#2453` filter-walk-landing-note-floats: announced, not floated, as `#2365` and `#2426` R3 have

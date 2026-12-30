@@ -512,6 +512,7 @@ impl Summarizer for GeminiApiSummarizer {
         Ok(super::PromptCompletion {
             text,
             backend: BACKEND.to_owned(),
+            dialect: None,
             model: Some(model),
         })
     }

@@ -25,7 +25,7 @@ import { cycleView, CANNED, CAPTURE_RESUME_MS, CHANNEL, CHARS_PER_LINE, COLLAPSE
   shownIds, signIn, sourceCalls, sourceConstant, sourceStringTable, speakRelay, speech, spokenDraft, sseMessage,
   startChatting, startNeutralCall, startTalking, startTalkingNamed, startV1Call, state, storedTexts,
   tapPin, test, threadBadge, turnDone, typedFrames, v1Minted, vendorAccepts, watchTurns,
-  enterDocs, enterVoice, withEarlierConversation, words, youSay } from "./fixture.mjs";
+  enterDocs, enterVoice, withEarlierConversation, words, youSay, TOKEN_STORAGE_KEY, storageChanged, recoverCredential, requestsUnder, wireFrom } from "./fixture.mjs";
 
 /** One buffer of microphone audio arriving from the browser's audio graph. */
 function speakInto(page) {
@@ -5565,7 +5565,7 @@ test("`#268 voice-call-drops`: a finished call's socket cannot end the call that
   assert.equal(page.el("hang-up").hidden, false);
 
   // THE CONTROL: without the check, the old socket's error frame hangs up the new call.
-  const control = newPage(new Map(), await brokenModule([{ file: "src/view/voice/call.ts", find: "    if (session.socket !== socket) return;\n    if (event.data instanceof ArrayBuffer) {", replace: "    if (event.data instanceof ArrayBuffer) {" }]));
+  const control = newPage(new Map(), await brokenModule([{ file: "src/view/voice/call.ts", find: "    if (session.socket !== socket) return;\n    // Deliberately", replace: "    // Deliberately" }]));
   const old = await startNeutralCall(control);
   await control.el("hang-up").click();
   await control.el("talk").click();
@@ -7432,7 +7432,7 @@ test("a dropped connection's episode ends: at its deadline, at refused credentia
 
   const refused = newPage();
   const refusedSocket = await startNeutralCall(refused);
-  refused.setFetch(errorResponse(401, "unauthorized", "the token is refused"));
+  refused.setFetch(errorResponse(401, "unauthenticated", "the token is refused"));
   refusedSocket.onclose({ code: 1006, reason: "" });
   await passTime(refused, 600);
   assert.match(refused.el("error").textContent, /^The voice connection dropped and the page could not reconnect:/);
@@ -7515,7 +7515,7 @@ test("`#352 voice-reconnect-on-bridge-error`: the bridge losing a turn keeps the
   assert.deepEqual(page.endPosts.map((r) => [r.ended_by, r.reconnects]), [["reconnected", undefined], ["hang_up", 1]]);
 
   // The negative control: the page before this change ends the call at the error.
-  const control = await run(await brokenModule([{ file: "src/view/voice/call.ts", find: "      if (reconnectAsked(said)) {\n", replace: "      if (false) {\n" }]));
+  const control = await run(await brokenModule([{ file: "src/view/voice/call.ts", find: "      if (reconnectAsked(said) && callStands()) {\n", replace: "      if (false) {\n" }]));
   assert.deepEqual(control.page.endPosts.map((r) => r.ended_by), ["error_frame"]);
   assert.equal(sessionsAsked(control.page), 1);
   assert.equal(control.page.el("error").hidden, false);
@@ -9050,4 +9050,465 @@ test("`#523 voice-self-hearing`: with echo cancellation refused, the microphone 
   const applied = await run(true);
   assert.equal(applied.during, 1, "with echo cancellation on, an answer could not be talked over");
   assert.doesNotMatch(applied.page.el("connection-detail").textContent, /echo cancellation is off/);
+});
+
+test("`#3469` fold: a recap watch stops on a stale answer, with no poll and no DELETE behind it", async () => {
+  const page = newPage();
+  await profileRecapCall(page, { fetches: false });
+  assert.equal(callRecap(page), "Handing the agent 11 words from earlier",
+    "fixture: the recap watch wasn't polling");
+  const TOKEN_B = "write-token-bbbbbbbbbbbbbbbb";
+  page.storage.set(TOKEN_STORAGE_KEY, TOKEN_B);
+  const from = page.requests.length;
+  const calls = page.recapCalls.length;
+  await storageChanged(page);
+  await recoverCredential(page);
+  // Well past the watch's deadline: stale read as null used to poll to here and
+  // finish with a DELETE under whatever credential stood then.
+  await passTime(page, PROFILE_RECAP_WAIT_MS + 4 * PROFILE_RECAP_POLL_MS);
+  assert.equal(page.recapCalls.length, calls,
+    `the recap watch kept asking: ${page.recapCalls.slice(calls)}`);
+  // The whole wire: one token's share can't see the old token or an empty bearer.
+  assert.deepEqual(wireFrom(page, from)
+    .filter((request) => request.includes("voice-recap")), [],
+    "a recap poll or withdrawal went out after the credential went");
+  assert.equal(page.recaps.get(1).state, "armed",
+    "the recap was withdrawn rather than left for the server's own minute to lapse");
+});
+
+// --- `#3469` fold: the call lifecycle ------------------------------------------------------------
+//
+// Standing down the work that already existed wasn't enough, because the
+// lifecycle could start more behind the forget: a start parked on the
+// microphone, a reconnect's jittered timer, a socket reaching
+// `session_started`. Each test below stages the real forget in one of
+// those gaps and then lets the gap close.
+
+/** Everything a call might ask the server for, on the whole wire from `from`. */
+const callWire = (page, from) => wireFrom(page, from)
+  .filter((request) => /voice-session|voice-recap|post-proposals|\/conversations|voice-heard|voice-end|voice-health|voice-timing|voice-settings/.test(request));
+
+/** Another tab saves the replacement, and the recovery signs in behind the forget. */
+async function swapToken(page, token = "write-token-bbbbbbbbbbbbbbbb") {
+  page.storage.set(TOKEN_STORAGE_KEY, token);
+  const from = page.requests.length;
+  await storageChanged(page);
+  await recoverCredential(page);
+  return from;
+}
+
+test("`#3469` fold: a forget during the microphone prompt stops the start, and the next call resumes nothing", async () => {
+  const page = newPage();
+  page.transcriptRecordsSupported = true;
+  page.replayViaProfile = true;
+  await withEarlierConversation(page, { resume: true });
+  page.setFetch(v1Minted);
+  // The browser still settling the microphone. The fixture's
+  // `enumerateDevices` answers `page.audioDevices.map(...)`, and the call
+  // asks it inside `openCallMicrophone`, after the prompt and before the
+  // stream comes back, so a map answering a held promise is a start parked
+  // exactly where the review found it: minted, resume read, no socket for
+  // the forget to stand down.
+  let grant;
+  const devices = new Promise((resolve) => { grant = resolve; });
+  page.audioDevices = { find: () => undefined, map: () => devices };
+  const starting = page.el("talk").click();
+  for (let step = 0; step < 40 && page.micRequests.length === 0; step += 1) await page.settle();
+  assert.equal(page.micRequests.length, 1, "fixture: the start never asked for the microphone");
+  assert.equal(page.el("status").textContent, "Asking for the microphone…");
+  assert.equal(page.sockets.length, 0, "fixture: a socket already stood for the forget to meet");
+  assert.deepEqual(page.replayCalls, ["/api/v1/conversations/conv_earlier/replay"],
+    "fixture: the start hadn't read the resume it would have sent");
+  assert.deepEqual(page.recapCalls, [], "fixture: the recap was armed before the microphone");
+
+  const from = await swapToken(page);
+  page.audioDevices = [];
+  grant([]);
+  await starting;
+  await watchTurns(page, 8);
+
+  assert.equal(page.sockets.length, 0, "the old-minted socket opened after the credential went");
+  assert.deepEqual(callWire(page, from), [],
+    "the parked start armed a recap, started a watch or recorded after the credential went");
+  assert.ok(page.tracks[0].stops >= 1, "the microphone a late prompt granted stayed open");
+  assert.equal(page.el("status").textContent, "The call did not start.");
+  assert.equal(page.el("hang-up").hidden, true, "Hang up stood over a call that never started");
+
+  // The next call is the reader's to start, and it's clean: the resume the
+  // forget cleared isn't read or armed again, and its own turn records.
+  const nextFrom = page.requests.length;
+  await page.el("talk").click();
+  await page.settle();
+  assert.equal(page.sockets.length, 1, "the next call didn't start");
+  assert.deepEqual(wireFrom(page, nextFrom).filter((request) =>
+    request.includes("/replay") || request.startsWith("POST /api/v1/voice-recap")), [],
+  "the next call read or armed the old credential's resume");
+  const socket = page.sockets[0];
+  socket.onopen();
+  socket.onmessage({ data: JSON.stringify({ type: "session_started", greeting: false, capabilities: ["replay"] }) });
+  await page.settle();
+  assert.deepEqual(replayFrames(socket), [], "the next call was sent the old record");
+  speech(socket, "user", 1, "the next call's words", true);
+  turnDone(socket, 1);
+  await watchTurns(page, 8);
+  const fresh = [...page.storedTurns.keys()].filter((id) => id !== "conv_earlier");
+  assert.equal(fresh.length, 1, `the next call recorded nowhere of its own: ${fresh}`);
+  assert.ok(page.storedTurns.get(fresh[0]).some((turn) => turn.text === "the next call's words"),
+    "the next call didn't record");
+});
+
+test("`#3469` fold: a socket that hasn't opened closes in the forget, and a session starting after it gets no record", async () => {
+  // Still connecting when the credential goes. There's nobody on the other
+  // end of this one, so the forget closes it rather than leaving its open
+  // to start the proposal watch, the relay and the resume behind the clear.
+  const connecting = newPage();
+  connecting.transcriptRecordsSupported = true;
+  await withEarlierConversation(connecting, { resume: true });
+  const unopened = await startV1Call(connecting, undefined, { started: false, opened: false });
+  assert.ok(unopened, "fixture: the start opened no socket");
+  assert.deepEqual(unopened.sent, [], "fixture: the socket had already been sent something");
+  const fromConnecting = await swapToken(connecting);
+  assert.equal(unopened.readyState, 3, "the unopened socket wasn't closed");
+  assert.equal(unopened.onopen, null, "the unopened socket kept the handler that starts the watches");
+  await watchTurns(connecting, 8);
+  assert.deepEqual(unopened.sent, [], "frames went down a socket the old credential minted");
+  assert.deepEqual(callWire(connecting, fromConnecting), [],
+    "the connecting call started a watch or recorded after the credential went");
+  assert.equal(connecting.el("hang-up").hidden, true, "Hang up stood over a call that never started");
+  assert.deepEqual([...connecting.storedTurns.keys()], ["conv_earlier"],
+    "a conversation was recorded for a call that never opened");
+
+  // Opened before the forget, started after it. This call does go on — the
+  // socket was working — but the record the old credential fetched doesn't
+  // go down it, and the watch the forget stopped doesn't start again.
+  const page = newPage();
+  page.transcriptRecordsSupported = true;
+  await withEarlierConversation(page, { resume: true });
+  const socket = await startV1Call(page, undefined, { started: false });
+  assert.deepEqual(page.replayCalls, ["/api/v1/conversations/conv_earlier/replay"],
+    "fixture: no resume was waiting for the session to start");
+  const from = await swapToken(page);
+  socket.onmessage({ data: JSON.stringify({ type: "session_started", greeting: false, capabilities: ["replay"] }) });
+  await watchTurns(page, 8);
+  assert.deepEqual(replayFrames(socket), [], "the old record went down the socket after the credential went");
+  assert.deepEqual(callWire(page, from), [],
+    "a session starting after the forget started a watch, asked about a recap or recorded");
+  // The recovery's sign-in sets the state dot idle over any call, so Hang up
+  // standing is what says this one is still up.
+  assert.equal(page.el("hang-up").hidden, false,
+    "the working call was torn down, which this change deliberately doesn't do");
+  speech(socket, "assistant", 1, "still talking here", true);
+  turnDone(socket, 1);
+  await watchTurns(page, 8);
+  assert.ok(page.el("transcript").text().includes("still talking here"),
+    "fixture: the call stopped drawing its words");
+  assert.deepEqual(callWire(page, from), [], "the stood-down call filed its late turn");
+});
+
+test("`#3469` fold: a reconnect timer doesn't survive the forget, and its attempt mints nothing", async () => {
+  const page = newPage();
+  page.transcriptRecordsSupported = true;
+  const socket = await startNeutralCall(page);
+  speech(socket, "user", 1, "what landed overnight", true);
+  turnDone(socket, 1);
+  await watchTurns(page, 8);
+  assert.equal(sessionsAsked(page), 1, "fixture: the call minted more than once before the drop");
+
+  // The timers the drop arms, by identity. The reconnect's wait is jittered
+  // under the base bound, so expiring a guessed delay would prove nothing;
+  // what's asserted is that the drop really armed one, and that the forget
+  // took that same timer away before any time passed.
+  const before = new Set(page.timers.keys());
+  socket.onclose({ code: 1006, reason: "" });
+  assert.equal(page.el("status").textContent, "Connection dropped — reconnecting…",
+    "fixture: the drop didn't start a reconnect");
+  const armed = [...page.timers.entries()].filter(([id]) => !before.has(id));
+  assert.ok(armed.some(([, timer]) => timer.ms < sourceConstant("DROP_RECONNECT_BASE_MS")),
+    `fixture: no jittered reconnect wait was armed: ${armed.map(([, timer]) => timer.ms)}`);
+
+  page.storage.set(TOKEN_STORAGE_KEY, "write-token-bbbbbbbbbbbbbbbb");
+  const from = page.requests.length;
+  await storageChanged(page);
+  for (const [id] of armed) {
+    assert.equal(page.timers.has(id), false, "a timer the drop armed survived the forget");
+  }
+  await recoverCredential(page);
+  // Well past the first wait and the retry behind it. A timer left standing
+  // used to mint under the replacement here, for the old conversation, and
+  // read its replay before opening a socket of its own.
+  await passTime(page, 10_000);
+  await watchTurns(page, 8);
+  assert.equal(sessionsAsked(page), 1, "the reconnect minted a session after the credential went");
+  assert.equal(page.sockets.length, 1, "the reconnect opened a socket after the credential went");
+  assert.deepEqual(callWire(page, from), [],
+    "the reconnect minted, read a replay or recorded after the credential went");
+  assert.equal(page.el("hang-up").hidden, true,
+    "\"Reconnecting…\" was left standing over a call with no session");
+
+  // A drop after the forget doesn't start one either. The call was left
+  // talking while it had a session, and the drop is where that ends.
+  const live = newPage();
+  const liveSocket = await startNeutralCall(live);
+  const liveFrom = await swapToken(live);
+  liveSocket.onclose({ code: 1006, reason: "" });
+  await passTime(live, 10_000);
+  await watchTurns(live, 8);
+  assert.equal(live.sockets.length, 1, "a drop after the forget reconnected the stood-down call");
+  assert.deepEqual(callWire(live, liveFrom), [],
+    "a drop after the forget minted for the old conversation");
+
+  // And an attempt already minting, which no timer clearing can reach: a
+  // lost turn launches at once, so the mint is on the wire when the
+  // credential goes, and its answer must not become a replay read, a
+  // recap or a socket.
+  const held = newPage();
+  held.transcriptRecordsSupported = true;
+  const heldSocket = await startNeutralCall(held);
+  await held.el("resume-toggle").setChecked(true);
+  speech(heldSocket, "user", 1, "what landed overnight", true);
+  turnDone(heldSocket, 1);
+  await watchTurns(held, 8);
+  let releaseMint;
+  held.setFetch(() => new Promise((resolve) => { releaseMint = () => resolve(v1Minted()); }));
+  loseTurn(heldSocket, 1);
+  await held.settle();
+  assert.equal(sessionsAsked(held), 2, "fixture: the reconnect never asked for its session");
+  const heldFrom = await swapToken(held);
+  releaseMint();
+  await watchTurns(held, 8);
+  assert.equal(held.sockets.length, 1, "a mint that answered after the forget opened a socket");
+  assert.deepEqual(callWire(held, heldFrom), [],
+    "a reconnect minting across the forget read a replay or armed a recap behind it");
+  assert.equal(held.el("hang-up").hidden, true, "the reconnecting call was left standing");
+});
+
+test("`#3469` fold: the next call doesn't resume the stood-down conversation its ending line named", async () => {
+  const page = newPage();
+  page.transcriptRecordsSupported = true;
+  page.replayViaProfile = true;
+  await withEarlierConversation(page, { resume: true });
+  const socket = await startV1Call(page, ["replay"]);
+  // The bridge took the record, which is what lets this call's first record
+  // go rather than wait its bound out.
+  socket.onmessage({ data: JSON.stringify({ type: "replay_ack", accepted: true }) });
+  await page.settle();
+  // A turn really recorded, so this call is exactly the one
+  // `noteConversationEnded` would hand the next call.
+  speech(socket, "user", 1, "words the old credential recorded", true);
+  turnDone(socket, 1);
+  await watchTurns(page, 8);
+  const old = [...page.storedTurns.keys()].filter((id) => id !== "conv_earlier");
+  assert.equal(old.length, 1, `fixture: the call recorded nowhere: ${old}`);
+  assert.ok(page.storedTurns.get(old[0]).some((turn) => turn.text === "words the old credential recorded"),
+    "fixture: the call's turn wasn't stored");
+
+  const from = await swapToken(page);
+  await page.el("hang-up").click();
+  await watchTurns(page, 8);
+  assert.deepEqual(callWire(page, from), [], "hanging up the stood-down call filed something");
+
+  const nextFrom = page.requests.length;
+  await page.el("talk").click();
+  await page.settle();
+  const next = page.sockets.at(-1);
+  assert.notEqual(next, socket, "the next call didn't start");
+  // No replay read for either conversation the old credential knew, and no
+  // recap armed for one. The DELETE a call handed no recap makes is the new
+  // call's own, so it isn't part of the claim.
+  assert.deepEqual(wireFrom(page, nextFrom).filter((request) =>
+    request.includes("/replay") || request.startsWith("POST /api/v1/voice-recap")), [],
+  "the next call read or armed a stood-down conversation's record");
+  next.onopen();
+  next.onmessage({ data: JSON.stringify({ type: "session_started", greeting: false, capabilities: ["replay"] }) });
+  await page.settle();
+  assert.deepEqual(replayFrames(next), [], "the next call was sent the stood-down record");
+  assert.match(callRecap(page), /^Started fresh/, "the line under the next call claimed a recap");
+  speech(next, "user", 1, "words under the replacement", true);
+  turnDone(next, 1);
+  await watchTurns(page, 8);
+  const fresh = [...page.storedTurns.keys()].filter((id) => id !== "conv_earlier" && id !== old[0]);
+  assert.equal(fresh.length, 1, `the next call recorded nowhere of its own: ${fresh}`);
+  assert.ok(page.storedTurns.get(fresh[0]).some((turn) => turn.text === "words under the replacement"),
+    "the next call didn't record");
+  assert.ok(requestsUnder(page, "write-token-bbbbbbbbbbbbbbbb", nextFrom)
+    .some((request) => request.includes(`/conversations/${fresh[0]}/turns`)),
+  "the next call's record didn't carry the replacement");
+});
+
+test("`#3469` fold: a forget during the first stored load lets sign-in load the record again", async () => {
+  const page = newPage();
+  page.transcriptRecordsSupported = true;
+  page.storedTurns.set("conv_stored", [
+    { speaker: "you", text: "what happened to the arm64 job", at_ms: 1 },
+    { speaker: "agent", text: "the mac runner stalled mid-deploy", at_ms: 2 },
+  ]);
+  // The first load files a dead page's unsettled turn before it reads
+  // anything, so holding that post parks the load with its once-flag set
+  // and no rows drawn, which is the gap the review found.
+  page.storage.set("vibe-talk.voice.unsettled", JSON.stringify({
+    "dead-page": {
+      conversation: "conv_dead", saved_at: 1,
+      turns: [{ who: "assistant", text: "still saying this when the app closed", at: 1 }],
+    },
+  }));
+  page.holdTurnPosts = true;
+  await signIn(page);
+  for (let step = 0; step < 40 && page.pendingTurnPosts.length === 0; step += 1) await page.settle();
+  assert.equal(page.pendingTurnPosts.length, 1, "fixture: the first stored load never parked");
+  assert.deepEqual(page.transcriptCalls, [], "fixture: the parked load had already read the record");
+  assert.ok(!page.el("transcript").text().includes("mac runner"),
+    "fixture: the parked load had already drawn its rows");
+
+  const from = await swapToken(page);
+  await watchTurns(page, 8);
+  // Sign-in loaded it again, under the replacement: the listing and the
+  // record both went out, and the rows are on screen once.
+  const loaded = wireFrom(page, from).filter((request) =>
+    request.includes("/api/v1/conversations [") || request.includes("/api/v1/transcript?"));
+  assert.equal(loaded.length, 2, `sign-in didn't load the record again: ${loaded}`);
+  assert.ok(loaded.every((request) => request.includes("Bearer write-token-bbbbbbbbbbbbbbbb")),
+    `the second load didn't carry the replacement: ${loaded}`);
+  assert.equal(page.el("transcript").text().split("mac runner stalled").length - 1, 1,
+    "the stored record wasn't drawn exactly once");
+
+  // The parked load answers last. Its capture went with the forget, so it
+  // draws nothing over the record that replaced it and doesn't clear the
+  // note the new load left.
+  page.holdTurnPosts = false;
+  for (const release of page.pendingTurnPosts.splice(0)) release();
+  await watchTurns(page, 8);
+  assert.equal(page.el("transcript").text().split("mac runner stalled").length - 1, 1,
+    "the parked load appended the record a second time");
+  assert.equal(wireFrom(page, from).filter((request) => request.includes("/api/v1/transcript?")).length, 1,
+    "the parked load read the record after the credential went");
+});
+
+test("`#3469` fold: the forget deletes this page's unsettled copy itself, and leaves another page's", async () => {
+  const page = newPage();
+  const socket = await startNeutralCall(page);
+  speech(socket, "user", 1, "summarize overnight", true);
+  speech(socket, "assistant", 1, "Overnight there were two releases and", false);
+  assert.ok(page.expireTimers(sourceConstant("UNSETTLED_SAVE_MS")) >= 1,
+    "fixture: no unsettled save was armed to expire");
+  const own = Object.keys(unsettledCopies(page));
+  assert.equal(own.length, 1, "fixture: this page hadn't written its copy down");
+  // Another page's copy beside it. Nothing in an entry says whose
+  // credential wrote it, so the forget can't tell a dead page's from a call
+  // still talking in another window; that one is the named residual.
+  const copies = unsettledCopies(page);
+  copies["other-page"] = {
+    conversation: "conv_other", saved_at: page.clock(),
+    turns: [{ who: "assistant", text: "another window is still saying this", at: page.clock() }],
+  };
+  page.storage.set("vibe-talk.voice.unsettled", JSON.stringify(copies));
+
+  page.storage.set(TOKEN_STORAGE_KEY, "write-token-bbbbbbbbbbbbbbbb");
+  const from = page.requests.length;
+  await storageChanged(page);
+  // Before any timer passes: only a three-second timer called the save that
+  // used to do this, and closing the page inside that window was the bug.
+  assert.deepEqual(Object.keys(unsettledCopies(page)), ["other-page"],
+    "this page's unsettled copy stood after the forget, or another page's went with it");
+  await recoverCredential(page);
+  speech(socket, "assistant", 1, "Overnight there were two releases and a rollback", false);
+  await passTime(page, 3 * sourceConstant("UNSETTLED_SAVE_MS"));
+  assert.deepEqual(Object.keys(unsettledCopies(page)), ["other-page"],
+    "a later turn of the stood-down call wrote a fresh copy");
+  assert.deepEqual(callWire(page, from), [], "the stood-down call filed something after the forget");
+});
+
+test("`#3469 system-messages-page` review: a hosted call that stands its recording down in onopen still gets its microphone", async () => {
+  // Both protocols set `session.connected` before the proposal watch,
+  // whose capture can notice a swap, and the checks behind the watch
+  // and the relay returned from `onopen` whole. Those helpers gate
+  // themselves, so the returns protected nothing; on the hosted path
+  // the initiation had already gone out, the forget kept the
+  // connected socket as a working session, and `startCapture` never
+  // ran. The agent could talk and nothing later built the
+  // microphone's graph.
+  //
+  // The swap has to happen inside `onopen`, after its first check.
+  // Before it, that first check notices and ends a call with no
+  // session, which is correct and stages nothing here. The socket's
+  // own `send` is the hook, since the initiation frame goes out
+  // first: another tab saves the replacement in that moment, with no
+  // storage event delivered, and the recap line's drawing is what
+  // notices it here — following the reader to the foot captures for
+  // the search — with the watch's ask right behind it. That order is
+  // why `connected` now goes up with the frames rather than after
+  // the drawing. While it didn't, the forget ended a call whose
+  // initiation had already gone out, and the rest of the handler
+  // built a microphone on a torn-down session.
+  const run = async (swaps) => {
+    const page = newPage();
+    page.transcriptRecordsSupported = true;
+    await signIn(page);
+    await enterVoice(page);
+    page.setFetch(MINTED);
+    await page.el("talk").click();
+    assert.equal(page.sockets.length, 1, "fixture: the start opened no socket");
+    const socket = page.sockets[0];
+    const send = socket.send.bind(socket);
+    let swapped = false;
+    socket.send = (frame) => {
+      send(frame);
+      if (swaps && !swapped && String(frame).includes("conversation_initiation_client_data")) {
+        swapped = true;
+        page.storage.set(TOKEN_STORAGE_KEY, "write-token-bbbbbbbbbbbbbbbb");
+      }
+    };
+    const from = page.requests.length;
+    const watchOpens = page.watchOpens.length;
+    socket.onopen();
+    const opened = {
+      status: page.el("status").textContent,
+      state: state(page),
+      processors: page.processors.length,
+      hangUp: page.el("hang-up").hidden,
+    };
+    await watchTurns(page, 8);
+    // The microphone, through the graph the page built: a processor
+    // standing isn't the claim, frames on the socket are.
+    if (page.processors.length > 0) speakInto(page);
+    const frames = audioFrames(socket).length;
+    // A named conversation and a turn in it, so recording has
+    // somewhere it would have filed.
+    vendorAccepts(socket, "conv_swap_in_onopen");
+    assistantSays(page, "I can still hear the room");
+    await watchTurns(page, 8);
+    return { page, socket, from, watchOpens, swapped, opened, frames };
+  };
+
+  // The control first: the same call without the swap starts the
+  // proposal watch, follows every channel for the relay, records its
+  // turn and sends audio, so none of the negatives below can pass on
+  // a fixture that never did that work.
+  const whole = await run(false);
+  assert.equal(whole.opened.status, "Connected — say something.");
+  assert.equal(whole.frames, 1, "fixture: an ordinary hosted call sent no microphone frame");
+  assert.ok(callWire(whole.page, whole.from).some((request) => request.includes("post-proposals")),
+    "fixture: an ordinary hosted call started no proposal watch");
+  assert.equal(whole.page.watchOpens.length, whole.watchOpens + 1,
+    "fixture: an ordinary hosted call didn't follow every channel for the relay");
+  assert.ok(callWire(whole.page, whole.from)
+    .some((request) => request.includes("/conversations/conv_swap_in_onopen/turns")),
+  "fixture: an ordinary hosted call didn't record its turn");
+
+  const lost = await run(true);
+  assert.equal(lost.swapped, true, "fixture: the initiation never went through the send hook");
+  assert.deepEqual(lost.opened,
+    { status: "Connected — say something.", state: "live", processors: 1, hangUp: false },
+    "standing the recording down left the hosted call half-open");
+  assert.equal(lost.frames, 1,
+    "the call stayed connected with no microphone: nothing reached the agent");
+  assert.ok(lost.page.el("transcript").text().includes("I can still hear the room"),
+    "the working call stopped drawing its words, which is what the missing check buys");
+  // The whole wire from the open, not one token's share: no proposal
+  // watch, no recording, no heard report or recap behind the forget.
+  assert.deepEqual(callWire(lost.page, lost.from), [],
+    "the stood-down call started a watch or recorded under the replacement");
+  assert.equal(lost.page.watchOpens.length, lost.watchOpens,
+    "the relay followed every channel for a call whose credential went");
+  assert.deepEqual([...lost.page.storedTurns.keys()], [],
+    "a conversation was recorded for the stood-down call");
 });

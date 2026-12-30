@@ -27,6 +27,7 @@ export interface UnpackReadsDependencies {
   ended(id: string): void;
   /** Run the read, its failures caught quietly (`guardQuietly`). */
   guard(run: () => Promise<void>): void;
+  captureCredential?(): () => boolean;
 }
 
 /** The reads' commands and questions. */
@@ -38,7 +39,8 @@ export interface UnpackReads {
   owed(choice: UnpackedThread, replies: number, cover: { readonly more?: unknown } | undefined): boolean;
   /** Queue thread `id`'s newest page for its block, `UNPACK_READS_AT_ONCE` at a time. */
   queue(id: string | null | undefined): void;
-  /** Forget every read: they were the last channel's. Reads on the wire still end. */
+  /** Forget every read: they were the last channel's, or the last toggle state's (`#3469`).
+   * A read still on the wire ends, but lands nothing and records nothing. */
   forget(): void;
   /** Where thread `id`'s read stands: "queued", "reading", "done", "failed", or undefined with none. */
   state(id: string): string | undefined;
@@ -60,32 +62,56 @@ export function createUnpackReads(deps: UnpackReadsDependencies): UnpackReads {
   /** Reads under way for unpacked blocks: `UNPACK_READS_AT_ONCE` at most. */
   let unpackReadsRunning = 0;
 
+  /** Moved by `forget`, so a read asked before it can't put a cover or a done back (`#3469`:
+   * the central client re-issues its request under the new flag, but the thread it was asked
+   * for may be one the reader just hid). */
+  let unpackGeneration = 0;
+
   /** Start queued unpack reads while fewer than `UNPACK_READS_AT_ONCE` are on the wire. */
-  function pumpUnpackReads(): void {
+  const capture = (): (() => boolean) => deps.captureCredential?.() ?? (() => true);
+  function pumpUnpackReads(stands: () => boolean = capture()): void {
+    if (!stands()) return;
     for (const [id, state] of unpackReads) {
+      if (!stands()) return;
       if (unpackReadsRunning >= UNPACK_READS_AT_ONCE) return;
       if (state !== "queued") continue;
       unpackReads.set(id, "reading");
       unpackReadsRunning += 1;
-      deps.guard(() => readUnpackThread(id));
+      deps.guard(() => readUnpackThread(id, stands));
     }
   }
 
   /** One thread's newest page, folded into the store, its block drawn again from what it brought. */
-  async function readUnpackThread(id: string): Promise<void> {
+  async function readUnpackThread(id: string, stands: () => boolean): Promise<void> {
+    const generation = unpackGeneration;
     try {
       const fetched = await deps.fetch(id);
+      if (generation !== unpackGeneration || !stands()) return;
+      if (!stands()) return;
       if (!deps.land(id, fetched)) {
         unpackReads.delete(id);
         unpackReadCounts.delete(id);
         return;
       }
-      unpackReads.set(id, "done");
+      if (stands()) unpackReads.set(id, "done");
     } catch (_error) {
-      unpackReads.set(id, "failed");
+      if (generation === unpackGeneration && stands()) unpackReads.set(id, "failed");
     } finally {
       unpackReadsRunning -= 1;
-      deps.ended(id);
+      // A read the credential or the toggle left behind draws nothing
+      // (`#3469`), but the queue still moves. The count goes back
+      // either way, since the forget doesn't reset it — the reads are
+      // still on the wire, and resetting would both break the cap and
+      // send the count negative when they end. Skipping the pump with
+      // the drawing stranded everything queued behind a full cap for
+      // good: the old reads freed the room without pumping, and no
+      // later render queued those ids again. The pump takes a fresh
+      // capture rather than this read's, so what starts belongs to
+      // the credential standing now. That also covers `ended`
+      // forgetting nested inside itself, since the fresh capture
+      // then belongs to the replacement and the forget cleared the
+      // queue anyway.
+      if (generation === unpackGeneration && stands()) deps.ended(id);
       pumpUnpackReads();
     }
   }
@@ -111,11 +137,16 @@ export function createUnpackReads(deps: UnpackReadsDependencies): UnpackReads {
       return !cover && replies === 0;
     },
     queue(id) {
-      if (!id || unpackReads.has(id)) return;
-      unpackReads.set(id, "queued");
+      if (!id) return;
+      // Pumped even where the id already stands: the `finally` above
+      // is what frees room, but a redraw should unstrand a queue
+      // however it got stranded, and the pump's own checks keep it
+      // honest.
+      if (!unpackReads.has(id)) unpackReads.set(id, "queued");
       pumpUnpackReads();
     },
     forget() {
+      unpackGeneration += 1;
       unpackReads.clear();
       unpackReadCounts.clear();
     },

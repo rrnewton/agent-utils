@@ -33,11 +33,27 @@
 //! rather than hidden.
 //!
 //! What this slice deliberately doesn't know: unregistered pidgin
-//! inside a definition, direct or deictic references, ambiguous
-//! cross-channel definitions, and edges at rest. Dependencies are the
-//! registered terms and the candidate names a caller supplies, edges
-//! are derived in memory per resolution, and global retrieval still
-//! crosses channels exactly as it did before the move.
+//! inside a definition, ambiguous definitions inside one channel,
+//! and edges at rest. Dependencies are the registered terms and the
+//! candidate names a caller supplies, and edges are derived in
+//! memory per resolution. Retrieval still crosses channels for
+//! context (`#3463`), because another channel's usage can tell a
+//! model what kind of thing it's looking at, but the scope travels
+//! with every source and only this channel's messages and documents
+//! mentioned here may define a term or land in its glossary. Each
+//! message search runs over this channel and the rest apart, so
+//! another channel can't spend this one's limit or row budget before
+//! ranking ever sees a local definition, though this channel's own
+//! newest-first limit still can. Where the model chooses context
+//! anyway and eligible evidence carries a defining shape, the seed
+//! gets one bounded second attempt over eligible sources alone; only
+//! a model that has judged that evidence, or a channel holding no
+//! eligible gloss at all, earns the miss that says where the
+//! definition stood. That miss is what sends Daily to the coding
+//! agent instead of filing another team's meaning as this channel's.
+//! Existing learned rows keep the
+//! source they were filed with; nothing here retroactively distrusts
+//! a row a person may already have read.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -77,21 +93,51 @@ pub struct Definition {
     pub origin: Origin,
     /// A source a reader can still open, or a reviewed file. For a
     /// learned row this is checked, not assumed from the row naming a
-    /// source: see [`source_still_links`].
+    /// source: see [`sources_still_link`].
     pub sourced: bool,
     /// Exact case only.
     pub case_sensitive: bool,
     /// The learned row's source, where it has one.
     pub source: Option<GlossarySource>,
+    /// Terms the answer that filed this definition said it leans on
+    /// (`#3455`), beside the registered terms its own words mention.
+    /// Reviewed entries carry none, because their file is the whole
+    /// statement a person reviewed.
+    pub dependencies: Vec<String>,
+}
+
+/// One glossary name a definition's words can mention, whether or not
+/// a definition stands for it in the snapshot being checked.
+///
+/// Discovery and presence are different questions, and the dated
+/// grounding check needs them apart (`#3462`): names come from the
+/// all-time glossary, while the definitions beside them hold only what
+/// stood at the instant asked about. Scanning the dated definitions
+/// for mentions, as the check first did, made a dependency defined
+/// next month vanish from a words-only definition altogether — the
+/// usual kind, since reviewed and model-learned definitions carry no
+/// explicit edges — and the popover called the result grounded. The
+/// spelling and the case rule travel with the name because they're
+/// what the word scan matches by, and they're the dated meaning's
+/// where one stood and the first meaning's where none had yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisteredName {
+    /// The term as written.
+    pub term: String,
+    /// Exact case only.
+    pub case_sensitive: bool,
 }
 
 /// The resources one resolution may spend, counted where they cost.
 ///
 /// The caps used to be a term count in Daily and constants scattered
 /// through the lookup. Calibration still decides how many terms it sends,
-/// because its sequencing isn't the resolver's to change. Model calls
-/// are enforced here across the seeds, because a call either happened
-/// or it didn't, so a shared count can't overrun. Retrieval searches
+/// because its sequencing isn't the resolver's to change. First model
+/// attempts are enforced here across the seeds, because a call either
+/// happened or it didn't, so a shared count can't overrun; a seed's
+/// one bounded scope retry ([`Budget::scope_retry`]) stands outside
+/// that pool, for the same starvation reason the retrieval caps do.
+/// Retrieval searches
 /// and retrieval time stay caps on each seed, as they were on each
 /// lookup before the resolver: the time cap is only consulted before
 /// a search starts, so a shared pool would let a slow first term —
@@ -105,9 +151,22 @@ pub struct Definition {
 /// bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
-    /// Model calls across the whole resolution.
+    /// First model attempts across the whole resolution. A scope
+    /// retry doesn't spend this pool (see [`Budget::scope_retry`]), so
+    /// the gate before each seed compares first attempts alone, while
+    /// [`Spend::model_calls`] still reports every call that happened.
     pub model_calls: usize,
-    /// All-channel searches one seed may run. The thread and
+    /// Whether each seed may make one bounded second model attempt
+    /// when the scope gate refuses a definition from elsewhere and an
+    /// eligible source carries an explicit gloss for the same term
+    /// (`#3463`). The allowance belongs to the seed, exactly as the
+    /// retrieval caps do: a pathological first term that needs its
+    /// retry can't spend a later term's first attempt, which a retry
+    /// charged to the shared pool plainly would. Only that provable
+    /// condition buys the call, so an ordinary press still spends one.
+    pub scope_retry: bool,
+    /// Planned message searches one seed may run; each runs over this
+    /// channel and the rest apart, and still counts once. The thread and
     /// recent-channel scans and the fetched-document search are
     /// cache-only reads of bounded windows, so they don't spend this,
     /// exactly as the query budget counted before.
@@ -120,23 +179,26 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// What one lookup spent before the resolver existed: one model
-    /// call, [`crate::glossary_query::QUERY_BUDGET`] searches, and the
-    /// state's retrieval time budget. WTF? sends this; Daily sends
-    /// [`Budget::for_terms`] of it, so neither surface got dearer or
-    /// cheaper in the move.
+    /// One lookup's budget: one first model attempt, the seed's one
+    /// bounded scope retry where the gate proves it's needed,
+    /// [`crate::glossary_query::QUERY_BUDGET`] searches, and the
+    /// state's retrieval time budget. WTF? sends this, an operator's
+    /// full probe included, since a probe exists to measure the real
+    /// lookup; Daily sends [`Budget::for_terms`] of it.
     #[must_use]
     pub fn lookup(state: &AppState) -> Self {
         Self {
             model_calls: 1,
+            scope_retry: true,
             retrieval_searches: crate::glossary_query::QUERY_BUDGET,
             retrieval_ms: state.glossary_time_budget_ms,
         }
     }
 
-    /// One lookup's budget for each of `terms` terms. Only the model
-    /// calls scale, because only they form a pool the batch shares;
-    /// the retrieval caps already belong to each seed, so a
+    /// One lookup's budget for each of `terms` terms. Only the first
+    /// model attempts scale, because only they form a pool the batch
+    /// shares; the scope retry and the retrieval caps already belong
+    /// to each seed, so a
     /// pathological first term can't spend the searches or retrieval
     /// time the later terms were given, however long its own scans
     /// and searches took.
@@ -160,11 +222,14 @@ impl Budget {
     }
 
     /// What reply extraction spent before: five search pages and three
-    /// candidate replies shown to the model.
+    /// candidate replies shown to the model. It reads one channel's
+    /// own thread, so no source it meets stands outside the scope and
+    /// it gets no scope retry.
     #[must_use]
     pub const fn reply() -> Self {
         Self {
             model_calls: 3,
+            scope_retry: false,
             retrieval_searches: 5,
             retrieval_ms: u64::MAX,
         }
@@ -172,14 +237,25 @@ impl Budget {
 }
 
 /// What a resolution actually spent of its [`Budget`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Spend {
-    /// Model calls made.
+    /// Model calls made, scope retries included. Receipts report
+    /// this true total; only the pool gate sets the retries aside.
     pub model_calls: usize,
-    /// All-channel searches run.
+    /// How many of [`Spend::model_calls`] were a seed's bounded scope
+    /// retry, which is also how often the model chose context the
+    /// prompt told it not to choose beside an eligible gloss.
+    pub scope_retries: usize,
+    /// Planned message searches run, each over this channel and the
+    /// rest apart and counted once.
     pub retrieval_searches: usize,
     /// Milliseconds spent retrieving.
     pub retrieval_ms: u64,
+    /// Who answered each model call that answered, in call order
+    /// (`#3457`). A call every backend failed has no winner here, so
+    /// this can stand shorter than [`Spend::model_calls`] and says so
+    /// by its length rather than naming the configured model.
+    pub winners: Vec<crate::summarize::CallWinner>,
 }
 
 /// An operator probe (`#2232`), as the route admits it.
@@ -216,6 +292,10 @@ pub struct Policy {
     pub probe: Option<Probe>,
     /// Whether a verified definition joins the learned glossary.
     pub persist: bool,
+    /// Who the lookup log says asked (`#3457`): `reader` or
+    /// `daily`. The scope beside it happens to agree today, and a
+    /// report shouldn't have to infer a person from a permission.
+    pub asked_by: &'static str,
 }
 
 impl Policy {
@@ -227,6 +307,7 @@ impl Policy {
             caller: Scope::Write,
             probe,
             persist: probe.is_none(),
+            asked_by: "reader",
         }
     }
 
@@ -238,6 +319,7 @@ impl Policy {
             caller: Scope::Read,
             probe: None,
             persist: true,
+            asked_by: "daily",
         }
     }
 }
@@ -260,6 +342,8 @@ pub enum SourceKind {
     Message,
     /// An already-fetched document.
     Document,
+    /// An outside definition site an answer cited.
+    Link,
 }
 
 impl SourceKind {
@@ -269,6 +353,7 @@ impl SourceKind {
         match self {
             Self::Message => "message",
             Self::Document => "document",
+            Self::Link => "link",
         }
     }
 }
@@ -290,11 +375,24 @@ pub struct EvidenceRef {
     pub href: String,
     /// Human label, as the popover shows it.
     pub label: String,
+    /// The message itself, where retrieval held one. A definition
+    /// request needs its thread, its instant and its permalink, and
+    /// none of those can be read back from an in-app href.
+    pub message: Option<Message>,
+    /// The part of the source the model was actually shown, after the
+    /// evidence cut. Empty where the cut left nothing or where the
+    /// reference came from a stored row, and a request carries only
+    /// sources whose excerpt stands and names the term (`#3455`):
+    /// the retrieval list alone includes link-target hits and
+    /// sources past the cut, which would point a coding agent at
+    /// messages that never used the words.
+    pub excerpt: String,
 }
 
 /// Why a reference dangles, where the resolver can prove one. Ambiguous
-/// scope, direct and deictic references aren't here because no
-/// extractor finds them yet; claiming them would be a lie in a type.
+/// scope isn't here because no extractor proves it yet, and direct or
+/// deictic shapes (`#3463`) are counts in the metric rather than
+/// closure verdicts; claiming either would be a lie in a type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dangling {
     /// No evidence held a definition, or none was supplied.
@@ -336,6 +434,22 @@ pub enum Unattempted {
     NoModel,
     /// A retrieval probe stops before the model on purpose.
     RetrievalOnly,
+    /// A bounded closure checked its stated number of dependencies
+    /// before this term's turn came (`#3462`).
+    ClosureBound,
+}
+
+impl Unattempted {
+    /// The wire's name for the reason.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ModelBudget => "model_budget",
+            Self::NoModel => "no_model",
+            Self::RetrievalOnly => "retrieval_only",
+            Self::ClosureBound => "closure_bound",
+        }
+    }
 }
 
 /// One node's closure verdict.
@@ -394,6 +508,34 @@ pub struct Closure {
     pub nodes: BTreeMap<TermKey, Node>,
     /// Dependency edges.
     pub edges: BTreeSet<Edge>,
+}
+
+/// One dependency a bounded closure checked, at the distance it was
+/// first reached from the root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedDependency {
+    /// The node, with its closure verdict.
+    pub node: Node,
+    /// One for a term the root's own definition names, and so on.
+    pub depth: usize,
+}
+
+/// What a bounded closure can honestly say about one definition
+/// (`#3462 wtf-grounding-page`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundedClosure {
+    /// The root's verdict. A proven dangling dependency decides it
+    /// even where the bound left other work unattempted, because
+    /// checking more couldn't close that one.
+    pub status: Status,
+    /// Dependencies checked, direct ones first and each once, at
+    /// most the caller's bound of them.
+    pub dependencies: Vec<CheckedDependency>,
+    /// Distinct dependencies the walk reached the name of and the
+    /// bound left unchecked. Their own dependencies weren't read at
+    /// all, so this counts the known remainder rather than claiming
+    /// the whole of what checking more would have found.
+    pub unattempted: usize,
 }
 
 /// How one seed came back, before a surface shapes its own answer.
@@ -470,9 +612,11 @@ pub struct Resolution {
     /// Resources spent.
     pub spend: Spend,
     /// One lookup record per seed, in caller order. An errored seed's
-    /// record keeps an empty outcome, as the old lookup left it, so the
-    /// caller stamps the error it answers with. Logging and redaction
-    /// stay with the caller.
+    /// record keeps an empty outcome, as the old lookup left it. Where
+    /// the resolver knows which way it failed its own code stands in
+    /// the record, and the caller stamps the error it answers with
+    /// only where nobody wrote one. Logging and redaction stay with
+    /// the caller.
     pub traces: Vec<crate::glossary_lookup_log::LookupRecord>,
 }
 
@@ -526,9 +670,9 @@ pub fn learned_entries(state: &AppState) -> Vec<crate::glossary_dynamic::Dynamic
         .unwrap_or_default()
 }
 
-/// Whether a learned row's source still links to something a reader
-/// can open, checked cache-only like every other piece of resolver
-/// evidence.
+/// Whether each learned row's source still links to something a
+/// reader can open, in the caller's order, checked cache-only like
+/// every other piece of resolver evidence.
 ///
 /// A message source links while its channel is still configured and
 /// the message cache still holds the message whole. That doesn't prove
@@ -547,21 +691,86 @@ pub fn learned_entries(state: &AppState) -> Vec<crate::glossary_dynamic::Dynamic
 /// cache file all come back as no message, and the routing case makes
 /// that channel-wide: every learned row for the channel dangles at
 /// once, and Daily relearns or asks about them again.
-pub async fn source_still_links(state: &AppState, source: &GlossarySource) -> bool {
-    match source {
-        GlossarySource::Message {
-            channel, message, ..
-        } => {
-            state.channel(channel).is_some()
-                && (!state.message_cache.cache_open()
-                    || state
-                        .message_cache
-                        .held_message(&ChannelId(channel.clone()), &MessageId(message.clone()))
-                        .await
-                        .is_some())
+///
+/// The batch is the point (`#3462`). Every caller checks a whole
+/// snapshot, and asking per source meant a blocking task, a reader
+/// checkout and a full-row query that materialised the message text
+/// for each row, serially, to answer an existence question — twice on
+/// a press, once for the resolver's snapshot and once for the page's
+/// verdict. Message sources now group by channel, each channel
+/// answers with one held-ids query that returns ids alone, and a
+/// source several rows share is asked about once. The sink decides
+/// whether a cache stood open, per channel and at its query, rather
+/// than this function sampling that once ahead of the snapshot. The
+/// gates are the ones the per-message read kept, not the served
+/// reads': this isn't
+/// [`crate::cache::sink::Sink::held_messages`], whose account check
+/// would silently change which sources count as linked, because no
+/// text travels here for that check to guard.
+pub async fn sources_still_link(state: &AppState, sources: &[GlossarySource]) -> Vec<bool> {
+    let mut out = vec![false; sources.len()];
+    let mut wanted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Asked once per channel rather than once per row, so one batch
+    // reads one answer and a snapshot names one channel anyway.
+    let mut configured: BTreeMap<String, bool> = BTreeMap::new();
+    for (at, source) in sources.iter().enumerate() {
+        match source {
+            GlossarySource::Message {
+                channel, message, ..
+            } => {
+                if !*configured
+                    .entry(channel.clone())
+                    .or_insert_with(|| state.channel(channel).is_some())
+                {
+                    continue;
+                }
+                wanted
+                    .entry(channel.clone())
+                    .or_default()
+                    .insert(message.clone());
+            }
+            GlossarySource::Document { key, .. } => {
+                out[at] = state.documents.index.get(key).is_some();
+            }
+            // Never fetched (`#3455`): the server holds no copy of an
+            // outside site and mustn't go and get one to judge a
+            // gloss, so the shape check the answer passed is re-run
+            // and that's the whole verdict. A site that later moves
+            // stays linked until a person or a newer answer replaces
+            // the row.
+            GlossarySource::Link { href, .. } => {
+                out[at] = crate::glossary_dynamic::valid_link(href);
+            }
         }
-        GlossarySource::Document { key, .. } => state.documents.index.get(key).is_some(),
     }
+    // One query per channel, each its own blocking task. Channels run
+    // in turn rather than together: a snapshot names one channel and
+    // whatever legacy rows cite, so there's rarely a second to wait
+    // for, and nothing here should fan out over the reader pool.
+    let mut held: BTreeMap<String, Option<std::collections::HashSet<String>>> = BTreeMap::new();
+    for (channel, ids) in wanted {
+        let ids: Vec<String> = ids.into_iter().collect();
+        let whole = state
+            .message_cache
+            .held_whole_ids(&ChannelId(channel.clone()), &ids)
+            .await;
+        held.insert(channel, whole);
+    }
+    for (at, source) in sources.iter().enumerate() {
+        if let GlossarySource::Message {
+            channel, message, ..
+        } = source
+        {
+            // `None` inside the map is the closed-cache carve-out, as
+            // above; a channel the map doesn't hold wasn't configured.
+            out[at] = match held.get(channel) {
+                Some(None) => true,
+                Some(Some(whole)) => whole.contains(message),
+                None => false,
+            };
+        }
+    }
+    out
 }
 
 /// One learned row in a snapshot, with its source already checked.
@@ -579,9 +788,14 @@ pub struct LearnedDefinition {
 /// Exact-channel scope is the rule the metric, the warm-up and the
 /// lookup already shared, because a slug from one project mustn't
 /// gloss the same words in another. Legacy unchannelled rows stay
-/// out here and still appear in page linking, which reads
-/// [`learned_entries`] directly; that survivor isn't this slice's to
-/// settle.
+/// out here and still appear in page linking, which reads the history
+/// directly; that survivor isn't this slice's to settle. A learned
+/// meaning of a reviewed term stays out whole (`#3456`): reviewed
+/// wins in every view, and leaving the row in beside it let the
+/// selection probe answer with the learned gloss wherever the
+/// reviewed name stood in the middle of a selection rather than at
+/// its start. The history keeps the meaning and any proposal; this
+/// snapshot is what the server may gloss with.
 #[derive(Clone, Debug, Default)]
 pub struct DefinitionSnapshot {
     /// Reviewed entries, first spelling winning across files.
@@ -618,27 +832,50 @@ impl DefinitionSnapshot {
 /// before — after pending replies, before summarising — so the
 /// metric's timing doesn't move with the code. Daily isn't the only
 /// caller, though, and the cost isn't Daily's alone: `resolve` and
-/// `extract_reply` take a snapshot too, each source check is its own
-/// `spawn_blocking`, and a snapshot pays one per learned row in the
-/// channel on every WTF? press, not just for the pressed term. The
-/// batch snapshot also can't see a row another surface files while
-/// Daily runs, where the old per-term reread could, so a concurrent
-/// press no longer short-circuits a later seed and Daily's append can
-/// land on top of it.
+/// `extract_reply` take a snapshot too, and a snapshot checks every
+/// learned row in the channel on every WTF? press, not just the
+/// pressed term. The checks go in one batch now (`#3462`,
+/// [`sources_still_link`]), where each row used to pay its own blocking
+/// task and full-row query in turn. The snapshot also can't see a row
+/// another surface files while Daily runs, where the old per-term
+/// reread could, so a concurrent press no longer short-circuits a
+/// later seed and Daily's append can land on top of it.
 pub async fn snapshot(state: &AppState, channel_id: &str) -> DefinitionSnapshot {
     let reviewed = reviewed_entries(state, Some(channel_id));
-    let rows = crate::glossary_dynamic::scoped_to_channel(learned_entries(state), channel_id);
-    let mut learned = Vec::with_capacity(rows.len());
-    for row in rows {
-        let source_still_links = match &row.source {
-            Some(source) => source_still_links(state, source).await,
-            None => false,
-        };
-        learned.push(LearnedDefinition {
+    let rows: Vec<_> =
+        crate::glossary_dynamic::scoped_to_channel(learned_entries(state), channel_id)
+            .into_iter()
+            .filter(|row| {
+                !reviewed
+                    .iter()
+                    .any(|entry| normalize(&entry.term) == row.norm)
+            })
+            .collect();
+    let sourced: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.source.is_some())
+        .map(|(at, _)| at)
+        .collect();
+    let sources: Vec<GlossarySource> = sourced
+        .iter()
+        .filter_map(|at| rows[*at].source.clone())
+        .collect();
+    let mut links = vec![false; rows.len()];
+    for (at, held) in sourced
+        .into_iter()
+        .zip(sources_still_link(state, &sources).await)
+    {
+        links[at] = held;
+    }
+    let learned = rows
+        .into_iter()
+        .zip(links)
+        .map(|(row, source_still_links)| LearnedDefinition {
             row,
             source_still_links,
-        });
-    }
+        })
+        .collect();
     DefinitionSnapshot { reviewed, learned }
 }
 
@@ -649,51 +886,91 @@ pub async fn snapshot(state: &AppState, channel_id: &str) -> DefinitionSnapshot 
 /// alike. Underscores and hyphens join words. The warm-up kept a
 /// substring count until `#3461`, which changed its ranking deliberately
 /// rather than leaving two meanings of a term occurring.
+///
+/// The scan lowercases the term alone and folds the text a character
+/// at a time where it looks (`#3464 daily-repair-pass`). Lowercasing
+/// the whole text here made every caller pay one full copy per
+/// definition, which is exactly the mature-glossary cost a check over
+/// a draft shouldn't have.
 pub fn occurrences(text: &str, term: &str, case_sensitive: bool) -> usize {
+    occurrence_spans(text, term, case_sensitive).len()
+}
+
+/// Where `term` occurs in `text` as its own words, by the same rule
+/// [`occurrences`] counts (`#3464 daily-repair-pass`).
+///
+/// The repair check needs the places rather than the count, because a
+/// draft sentence can hold `row` in front of a case-sensitive `Row`,
+/// or `gate` in front of `merge gate`. Removing the first word that
+/// folds the same way then sets aside the wrong token, and overlapping
+/// targets set aside more than any of them covered. Overlapping
+/// spellings still each keep their span here, exactly as they each
+/// kept their count.
+pub fn occurrence_spans(
+    text: &str,
+    term: &str,
+    case_sensitive: bool,
+) -> Vec<std::ops::Range<usize>> {
     let term = term.trim();
     if term.is_empty() {
-        return 0;
+        return Vec::new();
     }
-    let (haystack, needle) = if case_sensitive {
-        (text.to_owned(), term.to_owned())
+    let needle: Vec<char> = if case_sensitive {
+        term.chars().collect()
     } else {
-        (text.to_lowercase(), term.to_lowercase())
+        term.to_lowercase().chars().collect()
     };
-    let edge = |text: &str, first: bool| {
-        if first {
-            text.chars().next()
-        } else {
-            text.chars().last()
+    let guard_before = needle.first().is_some_and(|c| c.is_alphanumeric());
+    let guard_after = needle.last().is_some_and(|c| c.is_alphanumeric());
+    let joins = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    let mut spans = Vec::new();
+    let mut before: Option<char> = None;
+    for (at, first) in text.char_indices() {
+        // One match attempt per character, so overlapping spellings
+        // still count and a rejected match doesn't hide a later one.
+        // The character before the attempt is the text's own, not the
+        // remainder's: stepping past a rejected match used to lose it
+        // and let the second letter of a longer word count.
+        if !guard_before || before.is_none_or(|c| !joins(c)) {
+            let mut wanted = needle.iter();
+            let mut end = at;
+            let mut matched = true;
+            for held in text[at..].chars() {
+                if wanted.as_slice().is_empty() {
+                    break;
+                }
+                // Lowercasing one character can give several, so the
+                // fold is a short run rather than a character.
+                let mut folded = ['\0'; 3];
+                let mut folded_len = 0;
+                if case_sensitive {
+                    folded[0] = held;
+                    folded_len = 1;
+                } else {
+                    for c in held.to_lowercase() {
+                        folded[folded_len] = c;
+                        folded_len += 1;
+                    }
+                }
+                if folded[..folded_len]
+                    .iter()
+                    .any(|c| wanted.next() != Some(c))
+                {
+                    matched = false;
+                    break;
+                }
+                end += held.len_utf8();
+            }
+            if matched
+                && wanted.as_slice().is_empty()
+                && (!guard_after || text[end..].chars().next().is_none_or(|c| !joins(c)))
+            {
+                spans.push(at..end);
+            }
         }
-        .is_some_and(char::is_alphanumeric)
-    };
-    let (guard_before, guard_after) = (edge(&needle, true), edge(&needle, false));
-    let mut count = 0;
-    let mut rest = haystack.as_str();
-    while let Some(at) = rest.find(&needle) {
-        let after = &rest[at + needle.len()..];
-        let before_ok = !guard_before
-            || rest[..at]
-                .chars()
-                .last()
-                .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'));
-        let after_ok = !guard_after
-            || after
-                .chars()
-                .next()
-                .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'));
-        if before_ok && after_ok {
-            count += 1;
-        }
-        // Step past this match's first character, so overlapping spellings
-        // can't stall the scan and a rejected match doesn't hide a later one.
-        let step = at + rest[at..].chars().next().map_or(1, char::len_utf8);
-        rest = &rest[step.min(rest.len())..];
-        if rest.is_empty() {
-            break;
-        }
+        before = Some(first);
     }
-    count
+    spans
 }
 
 /// One candidate the pure extractor found.
@@ -799,8 +1076,60 @@ pub fn candidates(
     }
 }
 
-/// The terms one definition names: registered definitions first in key
-/// order, then supplied candidate or reported names it also mentions.
+/// The register a caller without a date reads: every definition's own
+/// name. The metric, the warm-up and a fresh resolution all close over
+/// one standing snapshot, where discovery and presence are the same
+/// set, so deriving the names here keeps their closure exactly the one
+/// they had before the dated check needed the two apart.
+fn names_of(definitions: &BTreeMap<TermKey, Definition>) -> BTreeMap<TermKey, RegisteredName> {
+    definitions
+        .iter()
+        .map(|(key, definition)| {
+            (
+                key.clone(),
+                RegisteredName {
+                    term: definition.term.clone(),
+                    case_sensitive: definition.case_sensitive,
+                },
+            )
+        })
+        .collect()
+}
+
+/// How the answers that filed these definitions spelled the
+/// dependencies they named outright, first spelling winning in key
+/// order. Collected once per closure or graph, because recovering one
+/// missing name's spelling used to scan every definition's edge list
+/// again, per missing node.
+fn explicit_spellings(definitions: &BTreeMap<TermKey, Definition>) -> BTreeMap<TermKey, String> {
+    let mut out: BTreeMap<TermKey, String> = BTreeMap::new();
+    for term in definitions
+        .values()
+        .flat_map(|held| held.dependencies.iter())
+    {
+        out.entry(normalize(term)).or_insert_with(|| term.clone());
+    }
+    out
+}
+
+/// The terms one definition names: registered names first in key
+/// order, then supplied candidate or reported names it also mentions,
+/// then the dependencies the answer that filed it named outright
+/// (`#3455`). Those last ones join even where nobody has defined them
+/// and the definition's words don't spell them, because the agent said
+/// the gloss leans on them; a missing one keeps the term dangling
+/// instead of letting it read as plain English.
+///
+/// The first scan reads names rather than definitions (`#3462`), and
+/// that separation is the whole fix for the dated check: a caller with
+/// a dated snapshot registers the all-time glossary's names beside the
+/// definitions that stood, so a dependency defined later is discovered
+/// in the words and then found absent, instead of never being
+/// discovered at all. Absent names spend the bound in key order with
+/// everything else and keep their case rule, which is why they don't go
+/// through `known` — that loop runs after the register and matches
+/// case-insensitively. Callers without a date derive the register from
+/// their definitions ([`names_of`]), and their edges don't move.
 ///
 /// Mentioning itself isn't a dependency, with one exception the metric
 /// already had: a term the model reported unknown today, sitting
@@ -809,14 +1138,14 @@ pub fn candidates(
 /// definition of it didn't match, exactly as the metric's unknown
 /// scan did.
 fn dependencies_of(
-    definitions: &BTreeMap<TermKey, Definition>,
+    names: &BTreeMap<TermKey, RegisteredName>,
     known: &BTreeMap<TermKey, String>,
     flagged: &BTreeSet<TermKey>,
     key: &str,
     definition: &Definition,
 ) -> Vec<TermKey> {
     let mut out: Vec<TermKey> = Vec::new();
-    for (dep_key, dep) in definitions {
+    for (dep_key, dep) in names {
         if dep_key == key {
             continue;
         }
@@ -835,13 +1164,30 @@ fn dependencies_of(
             out.push(dep_key.clone());
         }
     }
+    for term in &definition.dependencies {
+        let dep_key = normalize(term);
+        if dep_key.is_empty() || out.contains(&dep_key) {
+            continue;
+        }
+        if dep_key == key && !flagged.contains(&dep_key) {
+            continue;
+        }
+        out.push(dep_key);
+    }
     out
 }
 
 struct ClosureWalk<'a> {
     definitions: &'a BTreeMap<TermKey, Definition>,
+    names: &'a BTreeMap<TermKey, RegisteredName>,
+    spellings: &'a BTreeMap<TermKey, String>,
     known: &'a BTreeMap<TermKey, String>,
     flagged: &'a BTreeSet<TermKey>,
+    /// Edges a [`DependencyGraph`] already computed, where one is
+    /// asking. Those edges carry no supplied names, so a walk with any
+    /// in `known` or `flagged` mustn't be handed them; the full
+    /// closure passes an empty map and computes as it always did.
+    adjacency: &'a BTreeMap<TermKey, Vec<TermKey>>,
     nodes: BTreeMap<TermKey, Node>,
     edges: BTreeSet<Edge>,
     settled: BTreeMap<TermKey, Status>,
@@ -856,7 +1202,15 @@ impl ClosureWalk<'_> {
         let term = definition
             .as_ref()
             .map(|d| d.term.clone())
+            // A name the glossary registers and this snapshot doesn't
+            // hold — a term defined after the instant being checked —
+            // keeps the register's spelling, which is the meaning that
+            // hadn't arrived yet.
+            .or_else(|| self.names.get(key).map(|held| held.term.clone()))
             .or_else(|| self.known.get(key).cloned())
+            // A dependency an answer named and nobody has defined yet
+            // keeps the spelling that answer used.
+            .or_else(|| self.spellings.get(key).cloned())
             .unwrap_or_else(|| key.to_owned());
         self.nodes.insert(
             key.to_owned(),
@@ -896,7 +1250,13 @@ impl ClosureWalk<'_> {
             self.settled.insert(key.to_owned(), status);
             return status;
         }
-        let deps = dependencies_of(self.definitions, self.known, self.flagged, key, &definition);
+        // A graph's adjacency where one stands, so the verdict doesn't
+        // rescan the register for edges the bounded walk already read.
+        // Anything unlisted computes here, which is every node of a
+        // full closure and nothing a bounded walk expands.
+        let deps = self.adjacency.get(key).cloned().unwrap_or_else(|| {
+            dependencies_of(self.names, self.known, self.flagged, key, &definition)
+        });
         for dep in &deps {
             self.ensure(dep);
             self.edges.insert(Edge {
@@ -958,6 +1318,10 @@ impl ClosureWalk<'_> {
     }
 }
 
+/// The full closure over one standing snapshot, where the register is
+/// the definitions' own names and no edge is computed twice for a
+/// second caller to reuse. A dated or bounded check goes through
+/// [`DependencyGraph`] instead, which owns the register and the edges.
 fn closure_with(
     nodes: BTreeMap<TermKey, Node>,
     definitions: &BTreeMap<TermKey, Definition>,
@@ -965,14 +1329,26 @@ fn closure_with(
     flagged: &BTreeSet<TermKey>,
     seeds: &[TermKey],
 ) -> Closure {
-    let mut walk = ClosureWalk {
-        definitions,
-        known,
-        flagged,
-        nodes,
-        edges: BTreeSet::new(),
-        settled: BTreeMap::new(),
-    };
+    let names = names_of(definitions);
+    let spellings = explicit_spellings(definitions);
+    let adjacency = BTreeMap::new();
+    closure_over(
+        ClosureWalk {
+            definitions,
+            names: &names,
+            spellings: &spellings,
+            known,
+            flagged,
+            adjacency: &adjacency,
+            nodes,
+            edges: BTreeSet::new(),
+            settled: BTreeMap::new(),
+        },
+        seeds,
+    )
+}
+
+fn closure_over(mut walk: ClosureWalk<'_>, seeds: &[TermKey]) -> Closure {
     let mut keys: Vec<TermKey> = seeds.to_vec();
     for key in walk.nodes.keys() {
         if !keys.contains(key) {
@@ -995,7 +1371,8 @@ fn closure_with(
 /// This is the metric's old closure check with the edges and per-node
 /// status it never returned. Leaves are plain English, which here
 /// means a definition that names no term the glossary or the supplied
-/// unknowns hold; that undercounts pidgin nobody has registered yet,
+/// unknowns hold and that carries no dependency an answer named;
+/// that still undercounts pidgin nobody has registered or named yet,
 /// and the extractor version says so. A term in `undefined` can't
 /// ground another term even where a definition stands, because the
 /// day's model couldn't understand it.
@@ -1007,6 +1384,230 @@ pub fn closure(
 ) -> Closure {
     let flagged: BTreeSet<TermKey> = undefined.keys().cloned().collect();
     closure_with(BTreeMap::new(), definitions, undefined, &flagged, seeds)
+}
+
+/// One snapshot's definitions, the names their words can mention, and
+/// the edges between them as far as anyone has asked (`#3462`).
+///
+/// The graph owns the adjacency because the bound on a closure never
+/// bounded the work behind it. A term list asking for every root in
+/// turn rescanned the whole register for the root and each checked
+/// node, then rescanned it again for the verdict, so 2,000 chained
+/// definitions took about nine seconds of word matching to produce
+/// lists of at most twelve. Edges now compute once per sourced
+/// definition and stand for every root and every verdict after that,
+/// which leaves one honest pass of names against texts. That pass is
+/// still the cost — discovery inherently scans names against texts,
+/// and each match lowercases both sides afresh — so folding each text
+/// and name once is the next step if a real glossary ever shows this
+/// hot, rather than something to do on a synthetic one's say-so.
+///
+/// Names and definitions are separate maps on purpose. A dated check
+/// registers the all-time glossary and holds only the definitions that
+/// stood, so a name with no definition here is a dependency the walk
+/// discovers and finds absent. Only sourced definitions get edges: an
+/// untrusted definition's words don't become edges, as in the full
+/// closure, and an absent name has no words to read.
+#[derive(Clone, Debug)]
+pub struct DependencyGraph {
+    definitions: BTreeMap<TermKey, Definition>,
+    names: BTreeMap<TermKey, RegisteredName>,
+    spellings: BTreeMap<TermKey, String>,
+    adjacency: BTreeMap<TermKey, Vec<TermKey>>,
+}
+
+impl DependencyGraph {
+    /// A graph over `definitions`, discovering mentions of `names`.
+    /// The explicit edges' spellings are collected here, once; no edge
+    /// is computed until somebody asks for one.
+    #[must_use]
+    pub fn new(
+        definitions: BTreeMap<TermKey, Definition>,
+        names: BTreeMap<TermKey, RegisteredName>,
+    ) -> Self {
+        let spellings = explicit_spellings(&definitions);
+        Self {
+            definitions,
+            names,
+            spellings,
+            adjacency: BTreeMap::new(),
+        }
+    }
+
+    /// Every term a definition stands for, in key order. Absent names
+    /// aren't roots: there's no definition there to check.
+    #[must_use]
+    pub fn definition_keys(&self) -> Vec<TermKey> {
+        self.definitions.keys().cloned().collect()
+    }
+
+    /// Whether a definition stands for `key` in this snapshot.
+    #[must_use]
+    pub fn holds(&self, key: &str) -> bool {
+        self.definitions.contains_key(key)
+    }
+
+    /// One sourced definition's edges, computed on first asking and
+    /// kept. A term with no definition here, or one whose source moved,
+    /// has none and isn't remembered, so the adjacency holds exactly
+    /// the sourced nodes somebody expanded.
+    fn edges(&mut self, key: &str) -> Vec<TermKey> {
+        if let Some(held) = self.adjacency.get(key) {
+            return held.clone();
+        }
+        let Some(definition) = self.definitions.get(key).filter(|held| held.sourced) else {
+            return Vec::new();
+        };
+        // No supplied names: a bounded check judges the glossary alone,
+        // which is what makes these edges safe to share between roots.
+        let edges = dependencies_of(
+            &self.names,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            key,
+            definition,
+        );
+        self.adjacency.insert(key.to_owned(), edges.clone());
+        edges
+    }
+
+    /// Compute every sourced definition's edges now, for a caller about
+    /// to ask about most of them. The term list does this once and then
+    /// answers every root from the adjacency. A single dated check or
+    /// press shouldn't, since it expands at most the bound plus its
+    /// root, and eager adjacency would make the popover pay for the
+    /// whole glossary to fix the list; its walk memoizes the nodes it
+    /// actually visits instead.
+    pub fn build_adjacency(&mut self) {
+        let keys: Vec<TermKey> = self
+            .definitions
+            .iter()
+            .filter(|(_, held)| held.sourced)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            self.edges(&key);
+        }
+    }
+
+    /// Close one definition over at most `bound` dependencies, direct
+    /// ones first, and label the known remainder unattempted (`#3462`).
+    ///
+    /// A reader's popover can't carry a whole glossary, and a list the
+    /// server checked whole before cutting it for display would call work
+    /// it really did unattempted. So the bound is on the checking itself:
+    /// the walk expands the root, then the dependencies it took in the
+    /// order it reached them, and a name reached after the bound stands
+    /// in the closure as an unattempted node whose own words are never
+    /// read. A registered name with no definition in this snapshot is a
+    /// checked dependency like any other where the bound reaches it — it
+    /// dangles, and a proven dangling term decides its parent — while one
+    /// past the bound is unattempted, because the walk never looked. The
+    /// verdicts then come from the full closure's own walk, over that
+    /// seeded remainder and the same adjacency, so a cycle, a moved source
+    /// and a missing dependency mean here exactly what they mean to the
+    /// metric. A root nobody defined here, or one whose source moved, has
+    /// no dependencies to check: an untrusted definition's words don't
+    /// become edges, as in the full closure.
+    #[must_use]
+    pub fn bounded_closure(&mut self, root: &str, bound: usize) -> BoundedClosure {
+        let Some(held) = self.definitions.get(root) else {
+            return BoundedClosure {
+                status: Status::Dangling(Dangling::NoDefinition),
+                dependencies: Vec::new(),
+                unattempted: 0,
+            };
+        };
+        if !held.sourced {
+            return BoundedClosure {
+                status: Status::Dangling(Dangling::InaccessibleSource),
+                dependencies: Vec::new(),
+                unattempted: 0,
+            };
+        }
+        // Breadth first, so the bound spends itself on the terms nearest
+        // the definition the reader is looking at rather than on one
+        // deep chain. The root counts as visited without counting toward
+        // the bound, which is how a circle back to it stays a circle
+        // instead of the root listing itself as its own dependency.
+        let mut checked: Vec<(TermKey, usize)> = Vec::new();
+        let mut remainder: BTreeSet<TermKey> = BTreeSet::new();
+        let mut queue: Vec<(TermKey, usize)> = vec![(root.to_owned(), 0)];
+        let mut at = 0;
+        while at < queue.len() {
+            let (key, depth) = queue[at].clone();
+            at += 1;
+            // Memoized where the node is sourced, and empty where it isn't
+            // or where no definition stands for it here.
+            for dep in self.edges(&key) {
+                if dep == root
+                    || checked.iter().any(|(held, _)| held == &dep)
+                    || remainder.contains(&dep)
+                {
+                    continue;
+                }
+                if checked.len() < bound {
+                    checked.push((dep.clone(), depth + 1));
+                    queue.push((dep, depth + 1));
+                } else {
+                    remainder.insert(dep);
+                }
+            }
+        }
+        let seeded: BTreeMap<TermKey, Node> = remainder
+            .iter()
+            .map(|key| {
+                (
+                    key.clone(),
+                    Node {
+                        key: key.clone(),
+                        term: key.clone(),
+                        definition: None,
+                        status: Status::Unattempted(Unattempted::ClosureBound),
+                        evidence: Vec::new(),
+                        attempted: false,
+                        reported_unknown: false,
+                    },
+                )
+            })
+            .collect();
+        let empty_known = BTreeMap::new();
+        let empty_flagged = BTreeSet::new();
+        let closed = closure_over(
+            ClosureWalk {
+                definitions: &self.definitions,
+                names: &self.names,
+                spellings: &self.spellings,
+                known: &empty_known,
+                flagged: &empty_flagged,
+                adjacency: &self.adjacency,
+                nodes: seeded,
+                edges: BTreeSet::new(),
+                settled: BTreeMap::new(),
+            },
+            &[root.to_owned()],
+        );
+        BoundedClosure {
+            status: closed.nodes[root].status,
+            dependencies: checked
+                .into_iter()
+                .filter_map(|(key, depth)| {
+                    closed.nodes.get(&key).map(|node| CheckedDependency {
+                        // Checked against the snapshot, missing ones
+                        // included: the full closure leaves a missing node
+                        // unattempted because nobody looked it up, while
+                        // this walk's whole job was looking.
+                        node: Node {
+                            attempted: true,
+                            ..node.clone()
+                        },
+                        depth,
+                    })
+                })
+                .collect(),
+            unattempted: remainder.len(),
+        }
+    }
 }
 
 /// Status words. "Row 7: still broken" has a definitional cue and
@@ -1875,6 +2476,50 @@ fn bounded_gloss(gloss: &str) -> &str {
     &gloss[..end]
 }
 
+/// Every explicit gloss `source` carries for `term`, each bounded to
+/// its own sentence and line, in the order the term occurs.
+///
+/// This is the whole of [`explicit_definition`] except the last step,
+/// which compares a proposed definition's words with a gloss. The
+/// scope retry asks the same search whether an eligible source holds
+/// a defining shape at all (`#3463`), and sharing the code is what
+/// keeps that question from drifting away from the filing gate: a
+/// second, looser idea of a gloss would buy a model call wherever a
+/// usage looked promising, while a narrower one would refuse a retry
+/// beside a source the gate itself would have accepted. A gloss with
+/// no content words isn't returned, since no definition could ever
+/// draw its words from one.
+fn explicit_glosses(term: &str, source: &str) -> Vec<String> {
+    let text = pattern_text(source);
+    let needle = crate::glossary_query::match_fold(term);
+    bounded_spans(&text, &needle)
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let gloss = gloss_at(&text, start, end)?;
+            if clause_hedges(clause_before(&text, start))
+                || clause_asks_or_corrects(&text, end, &gloss)
+            {
+                return None;
+            }
+            let bounded = bounded_gloss(&gloss.text);
+            if gloss_refused(&gloss, bounded) || gloss_words(bounded).is_empty() {
+                return None;
+            }
+            Some(bounded.to_owned())
+        })
+        .collect()
+}
+
+/// Whether `source` carries an explicit gloss for `term`, whatever
+/// words a definition drawn from it might use. See
+/// [`explicit_glosses`]; the residuals named on
+/// [`explicit_definition`] stand here too, so a property copula
+/// counts, which is why this only ever buys a model another look
+/// rather than filing anything itself.
+fn has_explicit_gloss(term: &str, source: &str) -> bool {
+    !explicit_glosses(term, source).is_empty()
+}
+
 /// Whether `source` explicitly defines `term`, and `definition` is the
 /// gloss it carries rather than a meaning the model coined around it.
 ///
@@ -1911,8 +2556,6 @@ fn bounded_gloss(gloss: &str) -> &str {
 /// filed coinage can't, which is the trade this slice makes on purpose.
 #[must_use]
 pub fn explicit_definition(term: &str, definition: &str, source: &str) -> bool {
-    let text = pattern_text(source);
-    let needle = crate::glossary_query::match_fold(term);
     let term_words = gloss_words(term);
     // Distinct words, or one invention rides in behind repeats of the
     // gloss: "runner runner runner cache cache cache scheduler".
@@ -1923,32 +2566,15 @@ pub fn explicit_definition(term: &str, definition: &str, source: &str) -> bool {
     if wanted.is_empty() {
         return false;
     }
-    bounded_spans(&text, &needle)
-        .into_iter()
-        .any(|(start, end)| {
-            let Some(gloss) = gloss_at(&text, start, end) else {
-                return false;
-            };
-            if clause_hedges(clause_before(&text, start))
-                || clause_asks_or_corrects(&text, end, &gloss)
-            {
-                return false;
-            }
-            let bounded = bounded_gloss(&gloss.text);
-            if gloss_refused(&gloss, bounded) {
-                return false;
-            }
-            let held: BTreeSet<String> = gloss_words(bounded).into_iter().collect();
-            if held.is_empty() {
-                return false;
-            }
-            // A one-content-word gloss stands where it's exact, since
-            // "TBH means honestly" and "the AI cache" have no longer
-            // honest shape. More than two thirds everywhere else, so
-            // one invented word among three doesn't ride through.
-            let supported = wanted.iter().filter(|word| held.contains(*word)).count();
-            supported >= 1 && supported * 3 > wanted.len() * 2
-        })
+    explicit_glosses(term, source).iter().any(|bounded| {
+        let held: BTreeSet<String> = gloss_words(bounded).into_iter().collect();
+        // A one-content-word gloss stands where it's exact, since
+        // "TBH means honestly" and "the AI cache" have no longer
+        // honest shape. More than two thirds everywhere else, so
+        // one invented word among three doesn't ride through.
+        let supported = wanted.iter().filter(|word| held.contains(*word)).count();
+        supported >= 1 && supported * 3 > wanted.len() * 2
+    })
 }
 
 /// Whether the model's term is the seed's own words, on word boundaries
@@ -2028,6 +2654,7 @@ fn glossary_score(message: &Message, words: &[String], phrases: &[String]) -> i3
 }
 
 /// How one candidate fits the selection's head (`#2232`).
+#[derive(Clone)]
 struct HeadFit {
     score: i32,
     head_match: bool,
@@ -2164,10 +2791,21 @@ fn glossary_and_list(items: &[String]) -> String {
 /// global searches planned head-first ([`crate::glossary_query::plan`]),
 /// twelve candidates in all. Searching stops early once enough strong
 /// candidates are held, and never runs more than
-/// [`crate::glossary_query::QUERY_BUDGET`] all-channel searches or
+/// [`crate::glossary_query::QUERY_BUDGET`] planned message searches or
 /// this seed's own search cap, or past the tighter of the state's
-/// time budget and this seed's own retrieval time. Another seed's
-/// overrun never narrows either cap. Every
+/// time budget and this seed's own retrieval time. Each planned query
+/// and link token runs over this channel and the rest as two disjoint
+/// scopes, with today's limit per scope (`#3463`), and it still counts
+/// as one search with its hit counts summed. Ranking afterwards keeps
+/// its shape; it just stops being the only defence, because a merged
+/// search cut to its limit across channels and trimmed everything
+/// older than the newest point any channel stopped on, so a busy
+/// foreign channel could spend this one's limit and row budget before
+/// the resolver ranked anything. What partitioning doesn't promise is
+/// worth saying too: within one channel, search is still newest-first
+/// under a limit and a row budget, so this channel's own newer usages
+/// can still keep its older definition out of a twelve-hit answer.
+/// Another seed's overrun never narrows either cap. Every
 /// search and candidate is recorded in `trace`, and what it spent
 /// joins `spend`.
 #[allow(clippy::too_many_arguments)]
@@ -2195,26 +2833,43 @@ async fn glossary_retrieval(
     trace.head = split.head.clone();
     trace.qualifier = split.qualifier.clone();
     let target = HeadTarget::new(selected, &split);
-    let channels = state.all_channels();
+    // This channel and the rest, disjoint (`#3463`).
+    // `server_search::search` already takes the channel list, and
+    // reply extraction already hands it one channel, so a scoped
+    // search is neither a new API nor a new idea here. Each half keeps
+    // its own merge, which is the point: the merged answer cut to one
+    // limit across channels and discarded everything older than the
+    // newest point any channel stopped on, its row budget included.
+    // The duplicated work is parsing the query twice and rendering up
+    // to twice as many hits, both bounded and both small beside the
+    // cache search, since every channel still resolves its
+    // classification once and searches its copy once per query.
+    let (this_channel, the_rest): (Vec<_>, Vec<_>) = state
+        .all_channels()
+        .into_iter()
+        .partition(|channel| channel.id.as_str() == channel_id);
     let search = async |q: &str, limit: usize| -> Vec<Message> {
-        crate::server_search::search(
-            state,
-            caller,
-            channels.clone(),
-            &crate::server_search::Ask {
-                q: q.to_owned(),
-                tz: None,
-                below_ms: None,
-                limit: Some(limit),
-                // Evidence never comes from infrastructure (`#3468`): a
-                // definition answer teaches the glossary only through
-                // the thread recorded for its question.
-                include_system: false,
-            },
-        )
-        .await
-        .map(|answer| answer.hits)
-        .unwrap_or_default()
+        let ask = crate::server_search::Ask {
+            q: q.to_owned(),
+            tz: None,
+            below_ms: None,
+            limit: Some(limit),
+            // Evidence never comes from infrastructure (`#3468`): a
+            // definition answer teaches the glossary only through
+            // the thread recorded for its question.
+            include_system: false,
+        };
+        let (local, rest) = tokio::join!(
+            crate::server_search::search(state, caller, this_channel.clone(), &ask),
+            crate::server_search::search(state, caller, the_rest.clone(), &ask),
+        );
+        // Each scope fails on its own. One closure over every channel
+        // turned a single `Err` into no hits at all, so a store that
+        // couldn't answer a foreign channel's classification took
+        // this channel's answer down with it.
+        let mut hits = local.map(|answer| answer.hits).unwrap_or_default();
+        hits.extend(rest.map(|answer| answer.hits).unwrap_or_default());
+        hits
     };
     let mut strong = 0usize;
     // Thread-first: resolve the selected message from the cache alone.
@@ -2311,6 +2966,8 @@ async fn glossary_retrieval(
             break;
         }
         let began = std::time::Instant::now();
+        // Six hits per scope, one search against the budget, and the
+        // logged hit count sums both halves.
         let found = search(token, 6).await;
         searches += 1;
         let mut kept = 0;
@@ -2318,7 +2975,6 @@ async fn glossary_retrieval(
             let folded = crate::search_query::fold(&hit.content);
             if folded.contains(&token.to_lowercase())
                 && !held_ids(&[&thread_hits, &recent_hits, &link_hits], &hit.id)
-                && link_hits.len() < GLOSSARY_BUCKET_SLOTS
             {
                 link_hits.push((target.fit(hit), hit.clone()));
                 kept += 1;
@@ -2331,12 +2987,29 @@ async fn glossary_retrieval(
             kept,
             ms: elapsed(began),
         });
-        if link_hits.len() >= GLOSSARY_BUCKET_SLOTS {
+        // A bucket already full of this channel's hits needs no more
+        // tokens; foreign hits alone don't close it.
+        if link_hits
+            .iter()
+            .filter(|(_, m)| m.channel_id.as_str() == channel_id)
+            .count()
+            >= GLOSSARY_BUCKET_SLOTS
+        {
             break;
         }
     }
-    strong += link_hits.iter().filter(|(fit, _)| fit.strong).count();
-    // Global searches, head first, rarity-weighted by definitional fit.
+    // This channel's link hits take the bucket's slots first
+    // (`#3463`): another channel's message is context, and context
+    // shouldn't crowd out a source that may actually define the term.
+    link_hits.sort_by_key(|(_, m)| m.channel_id.as_str() != channel_id);
+    link_hits.truncate(GLOSSARY_BUCKET_SLOTS);
+    strong += link_hits
+        .iter()
+        .filter(|(fit, m)| fit.strong && m.channel_id.as_str() == channel_id)
+        .count();
+    // Global searches, head first, rarity-weighted by definitional
+    // fit. Twelve hits per scope, one search against the budget per
+    // planned query, and the logged hit count sums both halves.
     let mut global: Vec<(HeadFit, Message)> = Vec::new();
     let mut searched_for: Vec<String> = Vec::new();
     if trace.stopped.is_none() {
@@ -2356,12 +3029,15 @@ async fn glossary_retrieval(
                 if held_ids(&[&thread_hits, &recent_hits, &link_hits, &global], &hit.id) {
                     continue;
                 }
-                let mut fit = target.fit(hit);
+                let fit = target.fit(hit);
                 if fit.conflicts {
                     continue;
                 }
-                fit.score += i32::from(hit.channel_id.as_str() == channel_id) * 3;
-                if fit.strong {
+                // Only a local definition stops the searching. A
+                // strong hit elsewhere can't define the term here, so
+                // letting it spend the strong count would end the
+                // search before this channel's own answer turned up.
+                if fit.strong && hit.channel_id.as_str() == channel_id {
                     strong += 1;
                 }
                 global.push((fit, hit.clone()));
@@ -2376,28 +3052,46 @@ async fn glossary_retrieval(
             });
         }
     }
-    global.sort_by_key(|(fit, m)| (fit.score, m.created_ms().unwrap_or(0)));
+    global.sort_by_key(|(fit, m)| {
+        (
+            m.channel_id.as_str() == channel_id,
+            fit.score,
+            m.created_ms().unwrap_or(0),
+        )
+    });
     global.reverse();
-    trace.buckets.thread = thread_hits.len();
-    trace.buckets.channel_recent = recent_hits.len();
-    trace.buckets.link = link_hits.len();
     let mut hits: Vec<Message> = Vec::new();
     let mut meta = Vec::new();
-    for (bucket, list) in [
+    let lists = [
         ("thread", thread_hits),
         ("channel_recent", recent_hits),
         ("link", link_hits),
         ("global", global),
-    ] {
-        for (fit, message) in list {
-            if hits.len() >= GLOSSARY_MAX_CANDIDATES {
-                break;
+    ];
+    // Local candidates fill the twelve slots in bucket order, and
+    // another channel's context takes what's left. Bucket order alone
+    // let four foreign link hits close the list in front of this
+    // channel's older defining message.
+    for want_local in [true, false] {
+        for (bucket, list) in &lists {
+            for (fit, message) in list {
+                if (message.channel_id.as_str() == channel_id) != want_local
+                    || hits.len() >= GLOSSARY_MAX_CANDIDATES
+                {
+                    continue;
+                }
+                // Buckets count what the model was handed, since a
+                // foreign link hit a local global hit pushed out
+                // isn't a candidate in any honest sense.
+                match *bucket {
+                    "thread" => trace.buckets.thread += 1,
+                    "channel_recent" => trace.buckets.channel_recent += 1,
+                    "link" => trace.buckets.link += 1,
+                    _ => trace.buckets.global += 1,
+                }
+                meta.push(glossary_candidate(message, bucket, fit));
+                hits.push(message.clone());
             }
-            if bucket == "global" {
-                trace.buckets.global += 1;
-            }
-            meta.push(glossary_candidate(&message, bucket, &fit));
-            hits.push(message);
         }
     }
     // The honest not-found sentence: the searches that actually ran.
@@ -2447,6 +3141,20 @@ async fn glossary_retrieval(
 }
 
 /// A message as a reader would open it.
+/// One message as a glossary source, linked in-app. Definition sites
+/// and observed uses share this, so a use and a site naming the same
+/// message can't link it two ways.
+#[must_use]
+pub fn message_glossary_source(state: &AppState, message: &Message) -> GlossarySource {
+    let reference = message_evidence(state, message);
+    GlossarySource::Message {
+        channel: message.channel_id.as_str().to_owned(),
+        message: message.id.as_str().to_owned(),
+        href: reference.href,
+        label: reference.label,
+    }
+}
+
 fn message_evidence(state: &AppState, message: &Message) -> EvidenceRef {
     let provider = state
         .channel(message.channel_id.as_str())
@@ -2468,6 +3176,8 @@ fn message_evidence(state: &AppState, message: &Message) -> EvidenceRef {
         } else {
             format!("message, {}", message.spoken_time)
         },
+        message: Some(message.clone()),
+        excerpt: String::new(),
     }
 }
 
@@ -2478,6 +3188,8 @@ fn document_evidence(hit: &crate::documents::DocSearchHit) -> EvidenceRef {
         channel: String::new(),
         href: hit.key.clone(),
         label: format!("document: {}", hit.title),
+        message: None,
+        excerpt: String::new(),
     }
 }
 
@@ -2494,6 +3206,8 @@ fn source_evidence(source: &GlossarySource) -> EvidenceRef {
             channel: channel.clone(),
             href: href.clone(),
             label: label.clone(),
+            message: None,
+            excerpt: String::new(),
         },
         GlossarySource::Document {
             key, href, label, ..
@@ -2503,6 +3217,17 @@ fn source_evidence(source: &GlossarySource) -> EvidenceRef {
             channel: String::new(),
             href: href.clone(),
             label: label.clone(),
+            message: None,
+            excerpt: String::new(),
+        },
+        GlossarySource::Link { href, label } => EvidenceRef {
+            kind: SourceKind::Link,
+            id: href.clone(),
+            channel: String::new(),
+            href: href.clone(),
+            label: label.clone(),
+            message: None,
+            excerpt: String::new(),
         },
     }
 }
@@ -2591,6 +3316,39 @@ fn seed_error(node: Node, error: ResolveError) -> SeedResult {
     )
 }
 
+/// Where one evidence source stands beside the channel that asked
+/// (`#3463`). The scope travels in the prompt header and in code at
+/// once, because asking a model to prefer local sources isn't a
+/// boundary: the filing gate reads the same value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvidenceScope {
+    /// A message in the channel that asked.
+    ThisChannel,
+    /// A fetched document this channel mentioned, which is what makes
+    /// it the channel's document rather than the deployment's.
+    DocumentMentionedHere,
+    /// A message in another channel: context, never a definition.
+    AnotherChannel,
+    /// A document no surviving mention ties to this channel.
+    DocumentNotMentionedHere,
+}
+
+impl EvidenceScope {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ThisChannel => "this_channel",
+            Self::DocumentMentionedHere => "document_mentioned_here",
+            Self::AnotherChannel => "another_channel",
+            Self::DocumentNotMentionedHere => "document_not_mentioned_here",
+        }
+    }
+    /// Whether this source may define a term for the channel, and so
+    /// land in its glossary.
+    fn may_define(self) -> bool {
+        matches!(self, Self::ThisChannel | Self::DocumentMentionedHere)
+    }
+}
+
 /// One evidence source as the model was shown it. `check` is the part
 /// that survived the evidence cut, which is all that may define a term.
 struct ShownSource {
@@ -2598,81 +3356,100 @@ struct ShownSource {
     check: String,
     message: Option<Message>,
     document: Option<crate::documents::DocSearchHit>,
+    scope: EvidenceScope,
 }
 
-/// The evidence text and its sources, cut exactly as the old lookup cut
-/// them: 400 characters per source, 6,000 in all.
+/// The evidence text and its sources, cut as the old lookup cut them:
+/// 400 characters per source, 6,000 in all. What changed is the
+/// order the cut meets them in. This channel's messages and the
+/// documents it mentioned stand first, so context from elsewhere
+/// can't spend the room a defining source needed, and every header
+/// names its scope for the model beside the code that enforces it.
 fn shown_evidence(
     state: &AppState,
+    channel_id: &str,
     hits: &[Message],
-    docs: &[crate::documents::DocSearchHit],
+    docs: &[(crate::documents::DocSearchHit, bool)],
 ) -> (String, Vec<ShownSource>) {
     const EVIDENCE_CHARS: usize = 6000;
-    let mut evidence = String::new();
-    let mut pending: Vec<(ShownSource, usize, String, Option<String>)> = Vec::new();
+    let mut pending: Vec<(ShownSource, String, String, Option<String>)> = Vec::new();
     for message in hits {
+        let scope = if message.channel_id.as_str() == channel_id {
+            EvidenceScope::ThisChannel
+        } else {
+            EvidenceScope::AnotherChannel
+        };
         let label = if message.spoken_time.is_empty() {
             message.timestamp.clone()
         } else {
             message.spoken_time.clone()
         };
         let header = format!(
-            "[msg id={} channel={} at={} by={}] ",
+            "[msg id={} channel={} scope={} at={} by={}] ",
             message.id.as_str(),
             message.channel_id.as_str(),
+            scope.as_str(),
             label,
             message.author
         );
-        let body: String = message.content.chars().take(400).collect();
-        let start = evidence.chars().count() + header.chars().count();
-        evidence.push_str(&header);
-        evidence.push_str(&body);
-        evidence.push('\n');
         pending.push((
             ShownSource {
                 reference: message_evidence(state, message),
                 check: String::new(),
                 message: Some(message.clone()),
                 document: None,
+                scope,
             },
-            start,
-            body,
+            header,
+            message.content.chars().take(400).collect(),
             None,
         ));
     }
-    for hit in docs {
-        let header = format!("[doc key={} title={}] ", hit.key, hit.title);
-        let body: String = hit.snippet.chars().take(400).collect();
-        let start = evidence.chars().count() + header.chars().count();
-        evidence.push_str(&header);
-        evidence.push_str(&body);
-        evidence.push('\n');
+    for (hit, mentioned_here) in docs {
+        let scope = if *mentioned_here {
+            EvidenceScope::DocumentMentionedHere
+        } else {
+            EvidenceScope::DocumentNotMentionedHere
+        };
+        let header = format!(
+            "[doc key={} scope={} title={}] ",
+            hit.key,
+            scope.as_str(),
+            hit.title
+        );
         pending.push((
             ShownSource {
                 reference: document_evidence(hit),
                 check: String::new(),
                 message: None,
                 document: Some(hit.clone()),
+                scope,
             },
-            start,
-            body,
+            header,
+            hit.snippet.chars().take(400).collect(),
             Some(hit.title.clone()),
         ));
     }
-    let sources = pending
-        .into_iter()
-        .map(|(mut source, start, body, title)| {
-            let room = EVIDENCE_CHARS.saturating_sub(start);
-            let seen: String = body.chars().take(room).collect();
-            source.check = match title {
-                // A document's title stood in the evidence too, and a
-                // title over its snippet is a heading shape.
-                Some(title) if !seen.is_empty() => format!("{title}\n{seen}"),
-                _ => seen,
-            };
-            source
-        })
-        .collect();
+    // Stable, so retrieval order stands inside each scope.
+    pending.sort_by_key(|(source, _, _, _)| !source.scope.may_define());
+    let mut evidence = String::new();
+    let mut sources = Vec::new();
+    for (mut source, header, body, title) in pending {
+        let start = evidence.chars().count() + header.chars().count();
+        evidence.push_str(&header);
+        evidence.push_str(&body);
+        evidence.push('\n');
+        let room = EVIDENCE_CHARS.saturating_sub(start);
+        let seen: String = body.chars().take(room).collect();
+        source.check = match title {
+            // A document's title stood in the evidence too, and a
+            // title over its snippet is a heading shape.
+            Some(title) if !seen.is_empty() => format!("{title}\n{seen}"),
+            _ => seen,
+        };
+        source.reference.excerpt = source.check.clone();
+        sources.push(source);
+    }
     (evidence.chars().take(EVIDENCE_CHARS).collect(), sources)
 }
 
@@ -2697,6 +3474,75 @@ fn miss_reason(sources: &[ShownSource], term: &str, head: &str) -> Dangling {
     }
 }
 
+/// A verified definition the scope gate turned away, kept across the
+/// seed's second attempt so a retry that declines still answers with
+/// the same honest miss the first attempt would have earned, term,
+/// definition and scope included.
+struct RefusedDefinition {
+    term: String,
+    definition: String,
+    scope: EvidenceScope,
+}
+
+/// The cross-channel miss, in words bounded retrieval can stand
+/// behind. It used to say nothing in this channel defined the term,
+/// which a capped cache searched under limits has never been able to
+/// prove, and which was plainly false wherever eligible evidence
+/// stood in front of a model that chose context instead.
+fn cross_channel_miss(
+    selected: &str,
+    refused: &RefusedDefinition,
+    searched_reason: &str,
+    references: Vec<EvidenceRef>,
+    trace: &mut crate::glossary_lookup_log::LookupRecord,
+) -> SeedResult {
+    trace.outcome = "miss_cross_channel_definition".to_owned();
+    trace.term = Some(refused.term.clone());
+    trace.definition = Some(refused.definition.clone());
+    let where_it_stood = match refused.scope {
+        EvidenceScope::AnotherChannel => "another channel defines it",
+        _ => "a document this channel hasn't mentioned defines it",
+    };
+    miss(
+        selected,
+        Dangling::UsageOnly,
+        &format!(
+            "I didn't find a definition in this channel for {:?}, though {where_it_stood}; \
+             this channel keeps its own glossary, so I didn't file that meaning here. \
+             {searched_reason}",
+            refused.term
+        ),
+        references,
+    )
+}
+
+/// A scope retry that came back unusable. Code already knows a
+/// defining shape stood in front of the model, since that's what
+/// bought the call, so garbage, a term outside the seed, an unlinked
+/// source or usage dressed up can't read as a miss: none of them is a
+/// judgement that this channel holds no definition. Only an explicit
+/// decline is. The record keeps an empty outcome, as every errored
+/// seed's does, while the resolver's own code for which way the
+/// retry failed stands in it — the caller writes its API code only
+/// where the resolver didn't — and the node keeps its evidence,
+/// since Daily's lookup-error request
+/// still wants messages to point at.
+fn scope_retry_error(
+    selected: &str,
+    references: Vec<EvidenceRef>,
+    trace: &mut crate::glossary_lookup_log::LookupRecord,
+    code: &str,
+    why: &str,
+) -> SeedResult {
+    trace.error = Some(code.to_owned());
+    let mut node = bare_node(selected, Status::Dangling(Dangling::LookupError), true);
+    node.evidence = references;
+    seed_error(
+        node,
+        ResolveError::Summarizer(crate::summarize::SummaryError::Shape(why.to_owned())),
+    )
+}
+
 /// The first learned row a selection names, longest word span first, as
 /// the old selection probe chose it. A moved row still wins its
 /// span: the caller falls through to retrieval for that term rather
@@ -2717,7 +3563,7 @@ fn learned_for_selection<'a>(
     None
 }
 
-fn reviewed_definition(entry: &crate::glossary::GlossaryEntry) -> Definition {
+pub(crate) fn reviewed_definition(entry: &crate::glossary::GlossaryEntry) -> Definition {
     Definition {
         term: entry.term.clone(),
         definition: entry.definition.clone(),
@@ -2725,6 +3571,7 @@ fn reviewed_definition(entry: &crate::glossary::GlossaryEntry) -> Definition {
         sourced: true,
         case_sensitive: entry.case_sensitive,
         source: None,
+        dependencies: Vec::new(),
     }
 }
 
@@ -2736,6 +3583,7 @@ fn learned_definition(held: &LearnedDefinition) -> Definition {
         sourced: held.source_still_links,
         case_sensitive: held.row.case_sensitive,
         source: held.row.source.clone(),
+        dependencies: held.row.dependencies.clone(),
     }
 }
 
@@ -2790,19 +3638,26 @@ async fn resolve_seed(
         );
     }
     let context = trace.context.clone();
-    // 1. Exact-hit short-circuit: no model call. Reviewed prefixes
-    // first, probes included, then the learned spans. A learned row
-    // whose source no longer links doesn't answer here; retrieval may
-    // replace it, and a miss is honester than a dangling link.
+    // 1. Exact-hit short-circuit: no model call. Reviewed spans
+    // first, probes included, then the learned spans. Reviewed used
+    // to match prefixes alone while learned matched any span, so a
+    // reviewed name in the middle of a selection could be answered by
+    // a learned gloss for the same words; reviewed wins in every
+    // view (`#3456`), and the snapshot no longer carries that row
+    // either. A learned row whose source no longer links doesn't
+    // answer here; retrieval may replace it, and a miss is honester
+    // than a dangling link.
     let words: Vec<&str> = selected.split_whitespace().collect();
     for take in (1..=words.len()).rev() {
-        let candidate = words[..take].join(" ");
-        if let Some(entry) = snapshot
-            .reviewed
-            .iter()
-            .find(|e| e.term.eq_ignore_ascii_case(&candidate))
-        {
-            return cached_result(reviewed_definition(entry), "reviewed_hit", true, trace);
+        for start in 0..=(words.len() - take) {
+            let candidate = words[start..start + take].join(" ");
+            if let Some(entry) = snapshot
+                .reviewed
+                .iter()
+                .find(|e| e.term.eq_ignore_ascii_case(&candidate))
+            {
+                return cached_result(reviewed_definition(entry), "reviewed_hit", true, trace);
+            }
         }
     }
     if policy.probe.is_none() {
@@ -2819,7 +3674,13 @@ async fn resolve_seed(
             ResolveError::NotAvailable,
         );
     }
-    if policy.probe != Some(Probe::Retrieval) && spend.model_calls >= budget.model_calls {
+    // First attempts alone answer to the shared pool. A retry that
+    // simply incremented spend would let a pathological first term
+    // spend a later term's call, which is exactly the starvation the
+    // per-seed retrieval caps were built to prevent.
+    if policy.probe != Some(Probe::Retrieval)
+        && spend.model_calls.saturating_sub(spend.scope_retries) >= budget.model_calls
+    {
         trace.outcome = "unattempted_model_budget".to_owned();
         return seed_result(
             SeedState::Unattempted,
@@ -2854,9 +3715,9 @@ async fn resolve_seed(
     let hits = retrieval.hits;
     let docs_started = std::time::Instant::now();
     let doc_query = crate::search_query::parse(&selected);
-    // The glossary's evidence is every channel's (`#3417` scopes only
-    // the Documents view). Cross-channel scope is a candidate class of
-    // its own, so this move doesn't quietly narrow it. `#3467`: the
+    // Documents this channel mentioned take the bucket first, and the
+    // rest are context (`#3463`); `#3417`'s channel scope is what
+    // tells the two apart, from surviving mentions alone. `#3467`: the
     // copies examined are the ones a reader may see, because a
     // definition answer's source mustn't teach the next definition
     // through the copy it caused to be fetched. A store that can't
@@ -2869,28 +3730,40 @@ async fn resolve_seed(
             Vec::new()
         }
     };
-    let mut doc_search = state
-        .documents
-        .search_documents(&doc_query, 5, None, &visible);
     let space_form = selected.replace('-', " ").trim().to_owned();
+    // One pass per spelling, with the mention scope beside each hit:
+    // searching mentioned documents and then every document cloned
+    // the whole fetched cache twice per seed, four times for a
+    // hyphenated term, and the two lists haven't moved.
+    let (mut mentioned_docs, mut every_doc) = state
+        .documents
+        .search_documents_by_mention(&doc_query, 5, channel_id, &visible);
     if space_form != selected {
-        let extra = state.documents.search_documents(
+        let (mentioned, every) = state.documents.search_documents_by_mention(
             &crate::search_query::parse(&space_form),
             5,
-            None,
+            channel_id,
             &visible,
         );
-        for hit in extra.hits {
-            if doc_search.hits.len() < 5 && !doc_search.hits.iter().any(|held| held.key == hit.key)
-            {
-                doc_search.hits.push(hit);
+        for (hits, more) in [(&mut mentioned_docs, mentioned), (&mut every_doc, every)] {
+            for hit in more {
+                if hits.len() < 5 && !hits.iter().any(|held| held.key == hit.key) {
+                    hits.push(hit);
+                }
             }
         }
     }
+    let mut doc_hits: Vec<(crate::documents::DocSearchHit, bool)> =
+        mentioned_docs.into_iter().map(|hit| (hit, true)).collect();
+    for hit in every_doc {
+        if doc_hits.len() < 5 && !doc_hits.iter().any(|(held, _)| held.key == hit.key) {
+            doc_hits.push((hit, false));
+        }
+    }
     trace.ms.docs = u64::try_from(docs_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    trace.buckets.docs = doc_search.hits.len();
-    trace.docs = doc_search.hits.iter().map(|h| h.key.clone()).collect();
-    if hits.is_empty() && doc_search.hits.is_empty() {
+    trace.buckets.docs = doc_hits.len();
+    trace.docs = doc_hits.iter().map(|(h, _)| h.key.clone()).collect();
+    if hits.is_empty() && doc_hits.is_empty() {
         trace.outcome = "miss_no_evidence".to_owned();
         return miss(
             &selected,
@@ -2899,13 +3772,15 @@ async fn resolve_seed(
             Vec::new(),
         );
     }
-    let (evidence, sources) = shown_evidence(state, &hits, &doc_search.hits);
+    let (mut evidence, mut sources) = shown_evidence(state, channel_id, &hits, &doc_hits);
     let references: Vec<EvidenceRef> = sources.iter().map(|s| s.reference.clone()).collect();
-    // A retrieval probe stops here: evidence means a candidate that
-    // names the head on word boundaries with a definitional cue, or a
-    // fetched document.
+    // A retrieval probe stops here: evidence means a local candidate
+    // that names the head on word boundaries with a definitional cue,
+    // or a document this channel mentioned. Context from elsewhere
+    // isn't evidence a probe may call strong, since no lookup could
+    // file a definition from it.
     let Some(agent) = agent.filter(|_| policy.probe != Some(Probe::Retrieval)) else {
-        if strong > 0 || !doc_search.hits.is_empty() {
+        if strong > 0 || doc_hits.iter().any(|(_, here)| *here) {
             trace.outcome = "evidence".to_owned();
             let mut node = bare_node(
                 &trace.head.clone(),
@@ -2923,7 +3798,15 @@ async fn resolve_seed(
             references,
         );
     };
-    // 3. One model step: pick the logical term, define it from evidence.
+    // 3. The model step: pick the logical term, define it from
+    // evidence. Once, ordinarily. A seed whose first attempt chose
+    // context beside an eligible gloss gets one bounded second
+    // attempt over eligible sources alone (`#3463`), and both
+    // attempts run this same stretch, because a retry that skipped a
+    // gate would be a new hole rather than a repair. An operator's
+    // full probe retries too, since it exists to measure the real
+    // lookup; a retrieval probe already stopped above and still
+    // calls no model at all.
     let system = "You maintain a project glossary. From the fenced evidence only, decide what \
 the reader's selected words mean. Choose the logical term: the shorter name when the phrase \
 around it is just this instance of it, the full phrase when the phrase itself is the named \
@@ -2932,136 +3815,300 @@ build check\", the head phrase is usually the term and the qualifier describes i
 exactly one JSON object and nothing else: \
 {\"term\": \"<term>\", \"definition\": \"<one line, at most 240 characters>\", \
 \"source_kind\": \"message\" or \"document\", \"source_id\": \"<the msg id or doc key the \
-definition rests on>\"}. Answer {\"term\": null} unless one source explicitly defines the term: a source that only uses the words, reports their status, or mentions them in passing is not a definition, however much it suggests one. Write the definition in the defining source's own words. Never invent a meaning the evidence does not support, and never copy a usage sentence as the definition.";
+definition rests on>\"}. Answer {\"term\": null} unless one source explicitly defines the term: a source that only uses the words, reports their status, or mentions them in passing is not a definition, however much it suggests one. Write the definition in the defining source's own words. Never invent a meaning the evidence does not support, and never copy a usage sentence as the definition. Sources marked scope=another_channel or scope=document_not_mentioned_here are context only: never choose one as the source, however clearly it defines the term, because this channel keeps its own glossary.";
     let qualifier_line = trace
         .qualifier
         .as_deref()
         .map(|q| format!("Qualifier: {q}\n"))
         .unwrap_or_default();
-    let prompt = format!(
+    // Who answered comes from the completion, never from the
+    // configuration (`#3457`). The configured model is the first
+    // backend's, fixed at startup, and stamping it here before the
+    // call ran filed a fallback's answer — and a call every backend
+    // failed — under the primary's name.
+    let mut winner: Option<crate::summarize::CallWinner> = None;
+    // What the scope gate refused, once it has. Its presence is also
+    // what makes this the second attempt, and the retry's evidence
+    // holds eligible sources alone, so the loop can't come round a
+    // third time: nothing left in it can fail the scope gate.
+    let mut refused: Option<RefusedDefinition> = None;
+    let (term, definition_text, chosen_at) = loop {
+        let prompt = format!(
         "Selected words: {selected}\nHead phrase: {}\n{qualifier_line}Containing line: {context}\n\nEvidence:\n{}",
         trace.head,
         untrusted::fenced(&evidence)
     );
-    let model = state
-        .catchup_model
-        .as_deref()
-        .unwrap_or("side-agent")
-        .to_owned();
-    trace.model = Some(model.clone());
-    let model_started = std::time::Instant::now();
-    spend.model_calls += 1;
-    let raw = agent.complete_prompt(system, &prompt).await;
-    trace.ms.model = u64::try_from(model_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let raw = match raw {
-        Ok(raw) => raw,
-        Err(crate::summarize::SummaryError::NotConfigured(_)) => {
-            return seed_error(
-                bare_node(&selected, Status::Unattempted(Unattempted::NoModel), true),
-                ResolveError::NotAvailable,
-            );
+        let model_started = std::time::Instant::now();
+        spend.model_calls += 1;
+        if refused.is_some() {
+            // Charged where the call happens, a transport failure
+            // included: the call was made, and the log should say the
+            // model disobeyed once whatever the second attempt did.
+            spend.scope_retries += 1;
+            trace.scope_retry = true;
+            // The retry is a second call and can land on a second
+            // provider, so the first attempt's winner moves aside
+            // rather than being overwritten by whatever answers next,
+            // a transport failure included. It moves, rather than
+            // being copied (`#3457` review): both error arms below
+            // return the trace as it stands, and a retry that failed
+            // on every backend used to file its error under the
+            // first provider, with that provider repeated beside it.
+            // An outcome that rests on a failure has no winner.
+            trace.first_attempt = winner.take();
+            trace.backend = None;
+            trace.dialect = None;
+            trace.model = None;
         }
-        Err(other) => {
+        let raw = agent.complete_prompt_with_meta(system, &prompt).await;
+        trace.ms.model = trace
+            .ms
+            .model
+            .saturating_add(u64::try_from(model_started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let raw = match raw {
+            Ok(completion) => {
+                let answered = completion.winner();
+                spend.winners.push(answered.clone());
+                trace.backend = Some(answered.backend.clone());
+                trace.dialect = answered.dialect.clone();
+                trace.model = answered.model.clone();
+                winner = Some(answered);
+                completion.text
+            }
+            Err(crate::summarize::SummaryError::NotConfigured(_)) => {
+                return seed_error(
+                    bare_node(&selected, Status::Unattempted(Unattempted::NoModel), true),
+                    ResolveError::NotAvailable,
+                );
+            }
+            Err(other) => {
+                let mut node = bare_node(&selected, Status::Dangling(Dangling::LookupError), true);
+                node.evidence = references;
+                return seed_error(node, ResolveError::Summarizer(other));
+            }
+        };
+        let parsed: Option<serde_json::Value> = serde_json::from_str(raw.trim()).ok();
+        // An explicit `{"term": null}` is the model judging the evidence
+        // it was shown. Everything else that names no term — text that
+        // isn't JSON, an object without the field, a term that isn't a
+        // string or stands empty — is an answer nobody can use. The first
+        // attempt keeps reading both as a decline, as it always has; the
+        // retry can't, because code knows a defining shape stood in front
+        // of the model there.
+        let declined = parsed.as_ref().is_some_and(|parsed| {
+            parsed.is_object() && parsed.get("term") == Some(&serde_json::Value::Null)
+        });
+        let parsed = parsed.unwrap_or(serde_json::Value::Null);
+        let term = parsed
+            .get("term")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        let Some(term) = term else {
+            if let Some(refused) = &refused {
+                if !declined {
+                    return scope_retry_error(
+                        &selected,
+                        references,
+                        trace,
+                        "scope_retry_garbage",
+                        "the glossary retry answered in a shape that can't be used",
+                    );
+                }
+                // The model has now judged the eligible evidence on its
+                // own and found no definition in it — the eligible gloss
+                // was a property copula or a status line, which the
+                // check's own documentation admits it can't tell apart.
+                // This miss is finally honest.
+                return cross_channel_miss(&selected, refused, &searched_reason, references, trace);
+            }
+            trace.outcome = "miss_model_declined".to_owned();
+            return miss(
+                &selected,
+                miss_reason(&sources, &selected, &trace.head),
+                &searched_reason,
+                references,
+            );
+        };
+        if term.chars().count() > dyn_gloss::MAX_SELECTION_CHARS
+            || term.split_whitespace().count() > dyn_gloss::MAX_TERM_WORDS
+        {
+            trace.error = Some("term_too_long".to_owned());
             let mut node = bare_node(&selected, Status::Dangling(Dangling::LookupError), true);
             node.evidence = references;
-            return seed_error(node, ResolveError::Summarizer(other));
+            return seed_error(
+                node,
+                ResolveError::Summarizer(crate::summarize::SummaryError::Shape(
+                    "the glossary answer named a term longer than a selection may be".to_owned(),
+                )),
+            );
         }
-    };
-    let parsed: serde_json::Value =
-        serde_json::from_str(raw.trim()).unwrap_or(serde_json::Value::Null);
-    let term = parsed
-        .get("term")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned);
-    let Some(term) = term else {
-        trace.outcome = "miss_model_declined".to_owned();
-        return miss(
-            &selected,
-            miss_reason(&sources, &selected, &trace.head),
-            &searched_reason,
-            references,
-        );
-    };
-    if term.chars().count() > dyn_gloss::MAX_SELECTION_CHARS
-        || term.split_whitespace().count() > dyn_gloss::MAX_TERM_WORDS
-    {
-        trace.error = Some("term_too_long".to_owned());
-        return seed_error(
-            bare_node(&selected, Status::Dangling(Dangling::LookupError), true),
-            ResolveError::Summarizer(crate::summarize::SummaryError::Shape(
-                "the glossary answer named a term longer than a selection may be".to_owned(),
-            )),
-        );
-    }
-    let definition_text = parsed
-        .get("definition")
-        .and_then(serde_json::Value::as_str)
-        .map(|d| d.trim().replace('\n', " "))
-        .filter(|d| !d.is_empty())
-        .map(|d| {
-            d.chars()
-                .take(dyn_gloss::MAX_DEFINITION_CHARS)
-                .collect::<String>()
+        let definition_text = parsed
+            .get("definition")
+            .and_then(serde_json::Value::as_str)
+            .map(|d| d.trim().replace('\n', " "))
+            .filter(|d| !d.is_empty())
+            .map(|d| {
+                d.chars()
+                    .take(dyn_gloss::MAX_DEFINITION_CHARS)
+                    .collect::<String>()
+            });
+        let Some(definition_text) = definition_text else {
+            trace.error = Some("no_definition".to_owned());
+            let mut node = bare_node(&selected, Status::Dangling(Dangling::LookupError), true);
+            node.evidence = references;
+            return seed_error(
+                node,
+                ResolveError::Summarizer(crate::summarize::SummaryError::Shape(
+                    "the glossary answer carried no definition".to_owned(),
+                )),
+            );
+        };
+        if !term_in_seed(&term, &selected, &trace.head) {
+            if refused.is_some() {
+                return scope_retry_error(
+                    &selected,
+                    references,
+                    trace,
+                    "scope_retry_term_not_in_seed",
+                    "the glossary retry answered about a term outside the selection",
+                );
+            }
+            trace.outcome = "miss_term_not_in_seed".to_owned();
+            trace.term = Some(term);
+            trace.definition = Some(definition_text);
+            return miss(
+                &selected,
+                miss_reason(&sources, &selected, &trace.head),
+                &searched_reason,
+                references,
+            );
+        }
+        let source_kind = parsed
+            .get("source_kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let source_id = parsed
+            .get("source_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let chosen_at = sources.iter().position(|source| {
+            source.reference.kind.as_str() == source_kind && source.reference.id == source_id
         });
-    let Some(definition_text) = definition_text else {
-        trace.error = Some("no_definition".to_owned());
-        return seed_error(
-            bare_node(&selected, Status::Dangling(Dangling::LookupError), true),
-            ResolveError::Summarizer(crate::summarize::SummaryError::Shape(
-                "the glossary answer carried no definition".to_owned(),
-            )),
-        );
+        let Some(chosen_at) = chosen_at else {
+            if refused.is_some() {
+                return scope_retry_error(
+                    &selected,
+                    references,
+                    trace,
+                    "scope_retry_unlinked_source",
+                    "the glossary retry cited a source it wasn't shown",
+                );
+            }
+            trace.outcome = "miss_unlinked_source".to_owned();
+            trace.term = Some(term);
+            trace.definition = Some(definition_text);
+            return miss(
+                &selected,
+                miss_reason(&sources, &selected, &trace.head),
+                &searched_reason,
+                references,
+            );
+        };
+        let chosen = &sources[chosen_at];
+        // The cheap-grounding gate. The old lookup asked only that the cited
+        // source be among the hits, and compared the definition with the
+        // containing line alone, so any usage the model dressed up became a
+        // learned row. Now the shown source itself must define the term.
+        if !explicit_definition(&term, &definition_text, &chosen.check) {
+            if refused.is_some() {
+                // The same reasoning as garbage: a defining shape stood
+                // in the retry's evidence and the model answered from
+                // something else, or paraphrased it past recognition.
+                // Neither says this channel holds no definition.
+                return scope_retry_error(
+                    &selected,
+                    references,
+                    trace,
+                    "scope_retry_usage_only",
+                    "the glossary retry cited a source that doesn't define the term",
+                );
+            }
+            trace.outcome = "miss_usage_only".to_owned();
+            trace.term = Some(term.clone());
+            trace.definition = Some(definition_text);
+            return miss(
+                &selected,
+                miss_reason(&sources, &term, &trace.head),
+                &searched_reason,
+                references,
+            );
+        }
+        // The scope gate (`#3463`), after the definition check so the
+        // outcome names a real definition turned away rather than usage
+        // dressed up. The prompt already calls these sources context
+        // only, and code doesn't rely on the model obeying it: a meaning
+        // another channel or an unmentioned document carries never lands
+        // in this channel's glossary.
+        //
+        // Refusing it isn't the end, though, and turning it straight into
+        // a miss was the review's finding: the gate exists for a model
+        // that disobeys the prompt, so it shouldn't convert that
+        // disobedience into a factual claim about the channel, least of
+        // all where a local definition stood in the same evidence ranked
+        // ahead of the foreign one. Code doesn't guess the definition
+        // itself — handing the foreign meaning to a local source would
+        // file another team's words under a local citation wherever the
+        // vocabularies overlapped, and the folded gloss alone is a
+        // fragment no reader would recognise. It asks once more instead,
+        // and only where an eligible source carries an explicit gloss for
+        // the term the model named. That condition matters: without it,
+        // the common disobedience, a foreign definition beside local
+        // usages where the model should simply have declined, would buy a
+        // second call that can only decline again.
+        if !chosen.scope.may_define() {
+            let turned_away = RefusedDefinition {
+                term: term.clone(),
+                definition: definition_text,
+                scope: chosen.scope,
+            };
+            // `refused` is still empty here however the loop got here,
+            // since a retry's evidence holds nothing this gate can
+            // refuse. The check says the bound in code rather than only
+            // in that argument.
+            if !budget.scope_retry
+                || refused.is_some()
+                || !sources.iter().any(|source| {
+                    source.scope.may_define() && has_explicit_gloss(&term, &source.check)
+                })
+            {
+                return cross_channel_miss(
+                    &selected,
+                    &turned_away,
+                    &searched_reason,
+                    references,
+                    trace,
+                );
+            }
+            refused = Some(turned_away);
+            // Eligible sources alone, rebuilt through the same cut.
+            // They already stood first in it, so the retry can't show
+            // less of them than the first call did, and no foreign scope
+            // or excerpt reaches the second prompt at all.
+            let local_hits: Vec<Message> = hits
+                .iter()
+                .filter(|message| message.channel_id.as_str() == channel_id)
+                .cloned()
+                .collect();
+            let mentioned_docs: Vec<_> =
+                doc_hits.iter().filter(|(_, here)| *here).cloned().collect();
+            (evidence, sources) = shown_evidence(state, channel_id, &local_hits, &mentioned_docs);
+            continue;
+        }
+        break (term, definition_text, chosen_at);
     };
-    if !term_in_seed(&term, &selected, &trace.head) {
-        trace.outcome = "miss_term_not_in_seed".to_owned();
-        trace.term = Some(term);
-        trace.definition = Some(definition_text);
-        return miss(
-            &selected,
-            miss_reason(&sources, &selected, &trace.head),
-            &searched_reason,
-            references,
-        );
-    }
-    let source_kind = parsed
-        .get("source_kind")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let source_id = parsed
-        .get("source_id")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let chosen = sources.iter().find(|source| {
-        source.reference.kind.as_str() == source_kind && source.reference.id == source_id
-    });
-    let Some(chosen) = chosen else {
-        trace.outcome = "miss_unlinked_source".to_owned();
-        trace.term = Some(term);
-        trace.definition = Some(definition_text);
-        return miss(
-            &selected,
-            miss_reason(&sources, &selected, &trace.head),
-            &searched_reason,
-            references,
-        );
-    };
-    // The cheap-grounding gate. The old lookup asked only that the cited
-    // source be among the hits, and compared the definition with the
-    // containing line alone, so any usage the model dressed up became a
-    // learned row. Now the shown source itself must define the term.
-    if !explicit_definition(&term, &definition_text, &chosen.check) {
-        trace.outcome = "miss_usage_only".to_owned();
-        trace.term = Some(term.clone());
-        trace.definition = Some(definition_text);
-        return miss(
-            &selected,
-            miss_reason(&sources, &term, &trace.head),
-            &searched_reason,
-            references,
-        );
-    }
+    let chosen = &sources[chosen_at];
     // The model's term may be a span the short-circuit never tried, as
     // with a reviewed name in the middle of a selection. Recheck before
     // filing, so a learned row never shadows a held definition. A probe
@@ -3086,10 +4133,21 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
     trace.outcome = "found".to_owned();
     trace.term = Some(term.clone());
     trace.definition = Some(definition_text.clone());
+    let site_ms = chosen
+        .message
+        .as_ref()
+        .and_then(crate::model::Message::created_ms);
     trace.source = Some(crate::glossary_lookup_log::LoggedSource {
         kind: chosen.reference.kind.as_str().to_owned(),
         id: chosen.reference.id.clone(),
         channel: chosen.reference.channel.clone(),
+        href: match &source {
+            GlossarySource::Message { href, .. }
+            | GlossarySource::Document { href, .. }
+            | GlossarySource::Link { href, .. } => href.clone(),
+        },
+        label: crate::glossary_history::source_label(&source),
+        at_ms: site_ms,
     });
     // 4. Persist (best-effort) and answer. A probe never persists.
     let mut saved = false;
@@ -3100,16 +4158,34 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
             term: term.clone(),
             definition: definition_text.clone(),
             source: Some(source.clone()),
-            model,
+            // The row's author is the model that answered the call
+            // this definition rests on, empty where its backend
+            // named none (`#3457`).
+            model: winner
+                .as_ref()
+                .and_then(|held| held.model.clone())
+                .unwrap_or_default(),
             created: jiff::Timestamp::now().to_string(),
             deleted: false,
             case_sensitive: false,
             channel: Some(channel_id.to_owned()),
+            dependencies: Vec::new(),
+            defined_on: None,
+            verified_on: None,
         };
         if let Some(state_dir) = dyn_gloss::state_dir_of(state.config.storage.path.as_deref()) {
-            let path = dyn_gloss::glossary_path(&state_dir);
-            match dyn_gloss::append_row(&path, &row, dyn_gloss::DEFAULT_MAX_BYTES) {
-                Ok(()) => {
+            // Off the async worker (`#3456`): an append waits for the
+            // store lock, scans the store and syncs it, so a hung CLI
+            // holding that lock would otherwise consume a worker per
+            // request that files a definition.
+            let filed = tokio::task::spawn_blocking(move || {
+                let path = dyn_gloss::glossary_path(&state_dir);
+                let done = crate::glossary_history::append_definition(&path, &row, site_ms, None);
+                (row, done)
+            })
+            .await;
+            match filed {
+                Ok((row, Ok(_))) => {
                     saved = true;
                     // Later seeds see what this batch filed, as Daily's
                     // per-term reread let them.
@@ -3119,8 +4195,11 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
                         source_still_links: true,
                     });
                 }
-                Err(error) => {
+                Ok((_, Err(error))) => {
                     tracing::warn!(error = %error, "dynamic glossary append failed");
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "dynamic glossary append task didn't finish");
                 }
             }
         }
@@ -3132,6 +4211,7 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
         sourced: true,
         case_sensitive: false,
         source: Some(source.clone()),
+        dependencies: Vec::new(),
     };
     seed_result(
         SeedState::Found,
@@ -3287,6 +4367,7 @@ fn seed_trace(
             .take(crate::glossary_dynamic::MAX_CONTEXT_CHARS)
             .collect(),
         probe: policy.probe.map(|probe| probe.as_str().to_owned()),
+        caller: Some(policy.asked_by.to_owned()),
         ..crate::glossary_lookup_log::LookupRecord::default()
     }
 }
@@ -3502,10 +4583,7 @@ pub async fn extract_reply(
     if candidates.is_empty() {
         return Ok(None);
     }
-    let (Some(summarizer), Some(model)) = (
-        state.catchup_summarizer.clone(),
-        state.catchup_model.clone(),
-    ) else {
+    let Some(summarizer) = state.catchup_summarizer.clone() else {
         return Ok(None);
     };
     let mut found = None;
@@ -3520,10 +4598,12 @@ pub async fn extract_reply(
             shown
         );
         spend.model_calls += 1;
-        let raw = summarizer
-            .complete_prompt("You extract glossary definitions.", &prompt)
+        let completion = summarizer
+            .complete_prompt_with_meta("You extract glossary definitions.", &prompt)
             .await
             .map_err(|error| error.to_string())?;
+        spend.winners.push(completion.winner());
+        let (raw, winner) = (completion.text.clone(), completion.winner());
         let parsed: Option<serde_json::Value> = raw
             .find('{')
             .zip(raw.rfind('}'))
@@ -3544,21 +4624,99 @@ pub async fn extract_reply(
             // that really defines the term still gets its turn.
             .filter(|d| explicit_definition(term, d, &shown));
         if let Some(definition) = definition {
-            found = Some((reply, definition));
+            found = Some((reply, definition, winner));
             break;
         }
     }
-    let Some((reply, definition)) = found else {
+    let Some((reply, definition, winner)) = found else {
         return Ok(None);
     };
     // A held definition wins over filing a fresh one, reviewed first. A
-    // learned row whose source moved doesn't: this reply replaces it.
+    // learned row whose source moved doesn't: this reply replaces it,
+    // as a new dated meaning rather than over the old one.
     let held = snapshot(state, channel_id).await;
+    let reference = message_evidence(state, &reply);
+    let href = reference.href.clone();
+    let source = GlossarySource::Message {
+        channel: channel_id.to_owned(),
+        message: reply.id.as_str().to_owned(),
+        href: href.clone(),
+        label: "agent reply".to_owned(),
+    };
+    let row = crate::glossary_dynamic::DynamicEntry {
+        v: 1,
+        norm: normalize(term),
+        term: term.to_owned(),
+        definition: definition.clone(),
+        source: Some(source.clone()),
+        model: winner.model.clone().unwrap_or_default(),
+        // This stamp belongs to the unconditional definition below,
+        // which appends against the snapshot and names no superseded
+        // meaning (`#3456`). The judged proposal doesn't use it:
+        // `append_judged` overwrites its own clone behind the lock, so
+        // one row can serve both branches without either claiming the
+        // other's instant.
+        created: jiff::Timestamp::now().to_string(),
+        deleted: false,
+        case_sensitive: false,
+        channel: Some(channel_id.to_owned()),
+        dependencies: Vec::new(),
+        defined_on: None,
+        verified_on: None,
+    };
+    let dir = crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref());
     if let Some(entry) = held
         .reviewed
         .iter()
         .find(|e| normalize(&e.term) == normalize(term))
     {
+        // Reviewed wins, and the agent's different meaning isn't
+        // thrown away with the race that produced it: it stays a
+        // proposal a person decides (`#3456`).
+        if let Some(dir) = &dir {
+            if !crate::glossary_history::same_definition(&entry.definition, &definition) {
+                // The standing read, the recording stamp and the append
+                // under one lock in one blocking task, for the lookup
+                // append's reason and so the proposal isn't judged
+                // against a meaning that moved between them, or stamped
+                // in front of one filed while it waited. The reader
+                // still gets the reviewed gloss where the store
+                // refuses, but the lost proposal
+                // gets a line in the log rather than silence.
+                let (dir, row, site_ms, channel, norm) = (
+                    dir.clone(),
+                    row.clone(),
+                    reply.created_ms(),
+                    channel_id.to_owned(),
+                    normalize(term),
+                );
+                match tokio::task::spawn_blocking(move || {
+                    crate::glossary_history::append_judged(
+                        &crate::glossary_dynamic::glossary_path(&dir),
+                        Some(&channel),
+                        &norm,
+                        &row,
+                        |row, standing| {
+                            crate::glossary_history::HistoryEvent::Proposal(
+                                crate::glossary_history::ProposalEvent::coding_agent(
+                                    row, site_ms, standing, true,
+                                ),
+                            )
+                        },
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(error = %error, "glossary proposal append failed");
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "glossary proposal task didn't finish");
+                    }
+                }
+            }
+        }
         let definition = reviewed_definition(entry);
         return Ok(Some(extracted(&held, definition, String::new())));
     }
@@ -3570,32 +4728,18 @@ pub async fn extract_reply(
         let definition = learned_definition(row);
         return Ok(Some(extracted(&held, definition, String::new())));
     }
-    let reference = message_evidence(state, &reply);
-    let href = reference.href.clone();
-    let source = GlossarySource::Message {
-        channel: channel_id.to_owned(),
-        message: reply.id.as_str().to_owned(),
-        href: href.clone(),
-        label: "agent reply".to_owned(),
-    };
-    if let Some(dir) = crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref()) {
-        let row = crate::glossary_dynamic::DynamicEntry {
-            v: 1,
-            norm: normalize(term),
-            term: term.to_owned(),
-            definition: definition.clone(),
-            source: Some(source.clone()),
-            model: model.to_string(),
-            created: jiff::Timestamp::now().to_string(),
-            deleted: false,
-            case_sensitive: false,
-            channel: Some(channel_id.to_owned()),
-        };
-        crate::glossary_dynamic::append_row(
-            &crate::glossary_dynamic::glossary_path(&dir),
-            &row,
-            crate::glossary_dynamic::DEFAULT_MAX_BYTES,
-        )
+    if let Some(dir) = &dir {
+        let (dir, row, site_ms) = (dir.clone(), row.clone(), reply.created_ms());
+        tokio::task::spawn_blocking(move || {
+            crate::glossary_history::append_definition(
+                &crate::glossary_dynamic::glossary_path(&dir),
+                &row,
+                site_ms,
+                None,
+            )
+        })
+        .await
+        .map_err(|error| format!("learned glossary append task didn't finish: {error}"))?
         .map_err(|error| format!("learned glossary append failed: {error}"))?;
     }
     let fresh = Definition {
@@ -3605,6 +4749,7 @@ pub async fn extract_reply(
         sourced: true,
         case_sensitive: false,
         source: Some(source),
+        dependencies: Vec::new(),
     };
     Ok(Some(extracted(&held, fresh, href)))
 }
@@ -3657,6 +4802,7 @@ mod tests {
             sourced: true,
             case_sensitive: false,
             source: None,
+            dependencies: Vec::new(),
         }
     }
 
@@ -3665,6 +4811,13 @@ mod tests {
             .into_iter()
             .map(|d| (normalize(&d.term), d))
             .collect()
+    }
+
+    /// A graph whose register is exactly its definitions, as a
+    /// standing snapshot's is.
+    fn graph(definitions: BTreeMap<TermKey, Definition>) -> DependencyGraph {
+        let names = names_of(&definitions);
+        DependencyGraph::new(definitions, names)
     }
 
     /// A search that errors still spent a search and its time. The
@@ -4266,12 +5419,17 @@ mod tests {
     fn a_slow_first_term_cant_spend_the_later_terms_retrieval() {
         let one = Budget {
             model_calls: 1,
+            scope_retry: true,
             retrieval_searches: crate::glossary_query::QUERY_BUDGET,
             retrieval_ms: 4_000,
         };
         for terms in [1, 2, 5, 12] {
             let batch = one.for_terms(terms);
-            assert_eq!(batch.model_calls, terms, "only model calls pool");
+            assert_eq!(batch.model_calls, terms, "only first attempts pool");
+            assert!(
+                batch.scope_retry,
+                "the retry belongs to each seed, so it doesn't scale or vanish"
+            );
             assert_eq!(
                 batch.retrieval_caps(4_000),
                 (crate::glossary_query::QUERY_BUDGET, 4_000),
@@ -4304,6 +5462,9 @@ mod tests {
         spend.retrieval_ms = spend.retrieval_ms.saturating_add(9_000);
         assert_eq!(spend.retrieval_ms, 9_000);
         assert_eq!(one.for_terms(5).retrieval_caps(4_000).1, 4_000);
+        // Reply extraction reads one channel's own thread, so nothing
+        // it meets can fail the scope gate and it buys no retry.
+        assert!(!Budget::reply().scope_retry);
     }
 
     /// The one grounded verdict the shared closure changes. The old
@@ -4427,6 +5588,353 @@ mod tests {
         );
     }
 
+    /// `#3462`: the bound is on the checking, direct terms first, and
+    /// what it leaves reads unattempted rather than unknown or, worse,
+    /// grounded. A proven dangling term still decides its parent.
+    #[test]
+    fn a_bounded_closure_checks_near_terms_first_and_labels_the_remainder() {
+        let mut root = defined(
+            "alpha lane",
+            "the crew that runs the beta sweep and gamma job",
+        );
+        root.dependencies = vec!["wave three".to_owned()];
+        let mut held = graph(map(vec![
+            root,
+            defined("beta sweep", "the nightly cleanup the delta job schedules"),
+            defined("gamma job", "a scheduled cleanup of old files"),
+            defined("delta job", "the scheduler for old files"),
+        ]));
+        // Whole, the answer-named term nobody defined keeps it dangling,
+        // and every checked term carries the distance it was reached at.
+        let whole = held.bounded_closure("alpha lane", 12);
+        assert_eq!(whole.status, Status::Dangling(Dangling::MissingDependency));
+        assert_eq!(whole.unattempted, 0);
+        let shown: Vec<(&str, usize, Status)> = whole
+            .dependencies
+            .iter()
+            .map(|held| (held.node.term.as_str(), held.depth, held.node.status))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("beta sweep", 1, Status::Grounded),
+                ("gamma job", 1, Status::Grounded),
+                ("wave three", 1, Status::Dangling(Dangling::NoDefinition)),
+                ("delta job", 2, Status::Grounded),
+            ],
+            "direct terms first, then what they lean on"
+        );
+        assert!(whole.dependencies.iter().all(|held| held.node.attempted));
+
+        // Cut at two, the direct terms are what got checked, the deep
+        // chain didn't spend the bound, and the missing term the walk
+        // never reached says nothing either way.
+        let cut = held.bounded_closure("alpha lane", 2);
+        assert_eq!(
+            cut.status,
+            Status::Unattempted(Unattempted::ClosureBound),
+            "an unchecked closure never reads grounded"
+        );
+        assert_eq!(
+            cut.dependencies
+                .iter()
+                .map(|held| held.node.term.as_str())
+                .collect::<Vec<_>>(),
+            ["beta sweep", "gamma job"]
+        );
+        assert_eq!(
+            cut.dependencies[0].node.status,
+            Status::Unattempted(Unattempted::ClosureBound),
+            "a checked term whose own dependency wasn't checked isn't grounded"
+        );
+        assert_eq!(cut.unattempted, 2, "wave three and delta job, once each");
+
+        // A dangling term inside the bound decides the root even where
+        // the remainder might have held anything.
+        let mut moved = defined("beta sweep", "the nightly cleanup of old files");
+        moved.sourced = false;
+        let mut held = graph(map(vec![
+            defined(
+                "alpha lane",
+                "the crew that runs the beta sweep and gamma job",
+            ),
+            moved,
+            defined("gamma job", "a scheduled cleanup of old files"),
+        ]));
+        let cut = held.bounded_closure("alpha lane", 1);
+        assert_eq!(cut.status, Status::Dangling(Dangling::MissingDependency));
+        assert_eq!(cut.unattempted, 1);
+
+        // A circle back to the root is a circle, and the root doesn't
+        // list itself; a moved root has no edges at all.
+        let mut held = graph(map(vec![
+            defined("splice", "the assembly lane output"),
+            defined("assembly lane", "the lane that makes the splice"),
+        ]));
+        let closed = held.bounded_closure("splice", 12);
+        assert_eq!(closed.status, Status::Dangling(Dangling::Cycle));
+        assert_eq!(closed.dependencies.len(), 1);
+        assert_eq!(
+            closed.dependencies[0].node.status,
+            Status::Dangling(Dangling::Cycle)
+        );
+        let mut moved = defined("splice", "the assembly lane output");
+        moved.sourced = false;
+        let mut held = graph(map(vec![
+            moved,
+            defined("assembly lane", "a lane in the fleet"),
+        ]));
+        let closed = held.bounded_closure("splice", 12);
+        assert_eq!(
+            closed.status,
+            Status::Dangling(Dangling::InaccessibleSource)
+        );
+        assert!(closed.dependencies.is_empty());
+        assert_eq!(
+            held.bounded_closure("nowhere", 12).status,
+            Status::Dangling(Dangling::NoDefinition)
+        );
+    }
+
+    /// `#3462`: a registered name with no definition in this snapshot
+    /// is discovered in the words and found absent, at whatever depth
+    /// the words put it. This is the dated check's shape — the register
+    /// knows the all-time glossary, the definitions hold one instant —
+    /// and it's what a dependency defined later used to vanish from.
+    #[test]
+    fn a_registered_name_with_no_definition_here_dangles_through_the_words() {
+        let present = map(vec![
+            defined("alpha lane", "the crew that runs the beta sweep"),
+            defined("beta sweep", "the nightly cleanup the zephyr cache feeds"),
+        ]);
+        let mut names = names_of(&present);
+        names.insert(
+            "zephyr cache".to_owned(),
+            RegisteredName {
+                term: "zephyr cache".to_owned(),
+                case_sensitive: false,
+            },
+        );
+        let mut held = DependencyGraph::new(present, names);
+        let closed = held.bounded_closure("alpha lane", 12);
+        assert_eq!(
+            closed.status,
+            Status::Dangling(Dangling::MissingDependency),
+            "a definition naming a term plainly read as grounded"
+        );
+        let shown: Vec<(&str, usize, Status)> = closed
+            .dependencies
+            .iter()
+            .map(|one| (one.node.term.as_str(), one.depth, one.node.status))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    "beta sweep",
+                    1,
+                    Status::Dangling(Dangling::MissingDependency)
+                ),
+                ("zephyr cache", 2, Status::Dangling(Dangling::NoDefinition)),
+            ]
+        );
+        let absent = &closed.dependencies[1].node;
+        assert!(
+            absent.definition.is_none() && absent.attempted,
+            "{absent:?}"
+        );
+        assert_eq!(closed.unattempted, 0);
+    }
+
+    /// The register carries a name's case rule, so an absent
+    /// case-sensitive term isn't mentioned by the wrong case. Routing
+    /// absent names through the supplied-names loop would have matched
+    /// them case-insensitively and quietly broken this.
+    #[test]
+    fn an_absent_case_sensitive_name_keeps_its_case_rule() {
+        let check = |definition: &str| {
+            let present = map(vec![defined("alpha lane", definition)]);
+            let mut names = names_of(&present);
+            names.insert(
+                "row".to_owned(),
+                RegisteredName {
+                    term: "Row".to_owned(),
+                    case_sensitive: true,
+                },
+            );
+            DependencyGraph::new(present, names).bounded_closure("alpha lane", 12)
+        };
+        let wrong = check("the crew that moves the row each night");
+        assert_eq!(wrong.status, Status::Grounded, "{wrong:?}");
+        assert!(wrong.dependencies.is_empty(), "{wrong:?}");
+        // The control: the exact case is a mention, and it dangles.
+        let exact = check("the crew that moves the Row each night");
+        assert_eq!(exact.status, Status::Dangling(Dangling::MissingDependency));
+        assert_eq!(exact.dependencies[0].node.term, "Row");
+        assert_eq!(
+            exact.dependencies[0].node.status,
+            Status::Dangling(Dangling::NoDefinition)
+        );
+    }
+
+    /// An absent name spends the bound in key order with everything
+    /// else. Inside the bound it decides the root while a remainder
+    /// stands, because checking more couldn't close it; past the bound
+    /// the walk never looked, so it counts as unattempted rather than
+    /// letting the checked part read grounded.
+    #[test]
+    fn an_absent_name_decides_inside_the_bound_and_waits_past_it() {
+        let present = map(vec![
+            defined(
+                "alpha lane",
+                "the crew that runs the beta cache, the delta job and the gamma job",
+            ),
+            defined("delta job", "the scheduler for old files"),
+            defined("gamma job", "a scheduled cleanup of old files"),
+        ]);
+        let mut names = names_of(&present);
+        names.insert(
+            "beta cache".to_owned(),
+            RegisteredName {
+                term: "beta cache".to_owned(),
+                case_sensitive: false,
+            },
+        );
+        let mut held = DependencyGraph::new(present, names);
+        // One place in the bound, and the absent name takes it: it's
+        // first in key order, where a supplied name would have come
+        // after every present definition.
+        let cut = held.bounded_closure("alpha lane", 1);
+        assert_eq!(cut.status, Status::Dangling(Dangling::MissingDependency));
+        assert_eq!(cut.dependencies.len(), 1);
+        assert_eq!(cut.dependencies[0].node.term, "beta cache");
+        assert_eq!(
+            cut.dependencies[0].node.status,
+            Status::Dangling(Dangling::NoDefinition)
+        );
+        assert_eq!(cut.unattempted, 2, "the remainder still stands: {cut:?}");
+
+        let present = map(vec![
+            defined(
+                "alpha lane",
+                "the crew that runs the beta sweep, the gamma job and the zephyr cache",
+            ),
+            defined("beta sweep", "the nightly cleanup of old files"),
+            defined("gamma job", "a scheduled cleanup of old files"),
+        ]);
+        let mut names = names_of(&present);
+        names.insert(
+            "zephyr cache".to_owned(),
+            RegisteredName {
+                term: "zephyr cache".to_owned(),
+                case_sensitive: false,
+            },
+        );
+        let cut = DependencyGraph::new(present, names).bounded_closure("alpha lane", 2);
+        assert_eq!(
+            cut.status,
+            Status::Unattempted(Unattempted::ClosureBound),
+            "an absent term the walk never reached read as grounded: {cut:?}"
+        );
+        assert_eq!(cut.unattempted, 1);
+        assert!(
+            cut.dependencies
+                .iter()
+                .all(|one| one.node.term != "zephyr cache" && one.node.status == Status::Grounded),
+            "what was checked holds; the verdict is about the rest: {cut:?}"
+        );
+    }
+
+    /// The adjacency stands once it's built, which is the structural
+    /// half of the term list's cost: no wall clock, since a hot machine
+    /// shouldn't decide this. A single check memoizes only the sourced
+    /// nodes it expands, so the popover doesn't pay for the list.
+    #[test]
+    fn the_adjacency_is_built_once_and_a_single_check_reads_only_what_it_visits() {
+        let fixture = || {
+            let mut moved = defined("splice", "the assembly output");
+            moved.sourced = false;
+            let present = map(vec![
+                defined("alpha lane", "the crew that runs the beta sweep"),
+                defined("beta sweep", "the nightly cleanup the gamma job schedules"),
+                defined("gamma job", "a scheduled cleanup of old files"),
+                defined("delta lane", "the lane the zephyr cache feeds"),
+                moved,
+            ]);
+            let mut names = names_of(&present);
+            names.insert(
+                "zephyr cache".to_owned(),
+                RegisteredName {
+                    term: "zephyr cache".to_owned(),
+                    case_sensitive: false,
+                },
+            );
+            DependencyGraph::new(present, names)
+        };
+
+        let mut held = fixture();
+        held.build_adjacency();
+        assert_eq!(
+            held.adjacency.keys().collect::<Vec<_>>(),
+            ["alpha lane", "beta sweep", "delta lane", "gamma job"],
+            "every sourced definition once, and neither a moved source nor an absent name"
+        );
+        assert_eq!(held.adjacency["delta lane"], ["zephyr cache"]);
+        let built = held.adjacency.clone();
+        for key in held.definition_keys() {
+            for bound in [0, 1, 12] {
+                let _ = held.bounded_closure(&key, bound);
+            }
+        }
+        assert_eq!(
+            held.adjacency, built,
+            "a closure rescanned the register for an edge the graph already held"
+        );
+        // An unchanged map alone wouldn't prove that, since a verdict
+        // that rescanned the register without recording anything would
+        // leave it unchanged too. So the words and the register move
+        // under the built edges: only a walk reading the adjacency can
+        // still find the chain, and the absent name at the end of it.
+        held.names.clear();
+        for definition in held.definitions.values_mut() {
+            definition.definition = "plain words about old files".to_owned();
+            definition.dependencies.clear();
+        }
+        let closed = held.bounded_closure("delta lane", 12);
+        assert_eq!(closed.status, Status::Dangling(Dangling::MissingDependency));
+        assert_eq!(
+            closed
+                .dependencies
+                .iter()
+                .map(|one| one.node.term.as_str())
+                .collect::<Vec<_>>(),
+            ["zephyr cache"],
+            "the verdict rescanned words the adjacency already answered for"
+        );
+        assert_eq!(
+            held.bounded_closure("alpha lane", 12).dependencies.len(),
+            2,
+            "the chain came from the edges rather than the words"
+        );
+
+        // Breadth first at a bound of one expands the root and the one
+        // term it took, since that term's edges name the remainder.
+        // The rest of the glossary is never read.
+        let mut single = fixture();
+        let cut = single.bounded_closure("alpha lane", 1);
+        assert_eq!(cut.unattempted, 1);
+        assert_eq!(
+            single.adjacency.keys().collect::<Vec<_>>(),
+            ["alpha lane", "beta sweep"]
+        );
+        // Asking again, wider, adds only the node the wider walk reaches.
+        let _ = single.bounded_closure("alpha lane", 12);
+        assert_eq!(
+            single.adjacency.keys().collect::<Vec<_>>(),
+            ["alpha lane", "beta sweep", "gamma job"]
+        );
+    }
+
     #[test]
     fn candidates_keep_wrong_case_and_zero_occurrence_unknowns() {
         let mut exact = defined("Row", "a status line");
@@ -4474,6 +5982,9 @@ mod tests {
                 deleted: false,
                 case_sensitive: false,
                 channel: Some("c1".into()),
+                dependencies: Vec::new(),
+                defined_on: None,
+                verified_on: None,
             },
             source_still_links: true,
         };
@@ -4487,5 +5998,53 @@ mod tests {
             Some("Family A")
         );
         assert!(learned_for_selection(&held, "something else entirely").is_none());
+    }
+
+    #[test]
+    fn occurrences_fold_case_without_copying_the_text() {
+        // The matching rule itself, now that the scan folds a
+        // character at a time: word boundaries on both sides,
+        // underscores and hyphens joining, exact case where asked, and
+        // a lowercase that expands. The character before a rejected
+        // match also stays in view, where stepping past it used to let
+        // the second letter of a longer word count.
+        assert_eq!(occurrences("Gate, gate and GATE.", "gate", false), 3);
+        assert_eq!(
+            occurrences("splice_host splice-host splice", "splice", false),
+            1
+        );
+        assert_eq!(occurrences("xaa aa", "a", false), 0);
+        assert_eq!(occurrences("the Row and a row", "Row", true), 1);
+        assert_eq!(occurrences("the Row and a row", "row", false), 2);
+        assert_eq!(
+            occurrences("İstanbul istanbul", "i\u{307}stanbul", false),
+            1
+        );
+        assert_eq!(
+            occurrences("wave three, wave  three", "wave three", false),
+            1
+        );
+        assert_eq!(occurrences("", "gate", false), 0);
+        assert_eq!(occurrences("gate", "  ", false), 0);
+        // The places beside the count (`#3464 daily-repair-pass`): a
+        // case-sensitive term names only its own spelling, and a
+        // longer term's span covers the shorter one inside it.
+        let text = "a row, the Row, the merge gate";
+        for (term, case_sensitive, span) in [
+            ("Row", true, 11..14),
+            ("merge gate", false, 20..30),
+            ("gate", false, 26..30),
+        ] {
+            let spans = occurrence_spans(text, term, case_sensitive);
+            assert_eq!(spans.len(), 1, "{term}: {spans:?}");
+            assert_eq!(
+                spans[0], span,
+                "{term}: overlapping spellings each keep their span"
+            );
+        }
+        assert_eq!(
+            occurrence_spans("Gate, gate", "gate", false).len(),
+            occurrences("Gate, gate", "gate", false)
+        );
     }
 }

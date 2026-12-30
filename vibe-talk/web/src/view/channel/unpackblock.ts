@@ -120,7 +120,9 @@ function placeUnpackRuns(choice: UnpackChoice, rows: HTMLElement[]): void {
   const forced = foldedOneIds(key);
   // `#2691`: under Last K the block's older messages fold behind the one fold line at its
   // head: every held message past the newest K, the root under its card never among them.
-  // At the thread's unreads, every read message folds and every unread stands open. They
+  // At the thread's unreads, every read message folds and everything else stands open —
+  // infrastructure among it (`#3469`), since this scope folds by read state and a system
+  // thread has none to fold by, where Last K folds by age whatever stands there. They
   // fold as a forced run, so the shared line and its First 5 / Last 5 peels (kept in the
   // same run store) reveal them five at a time without opening the whole thread.
   const { scope, lastK } = deps.unpackScope(choice.id);

@@ -34,6 +34,7 @@ export interface DocumentsSearchDependencies {
   /** The list's channel scope (`#3417`): full text searches that channel alone, or every channel where null. */
   channelFilter?(): string | null;
   onStatus?(text: string): unknown;
+  captureCredential?(): () => boolean;
 }
 
 /** The Documents search's commands. */
@@ -42,6 +43,13 @@ export interface DocumentsSearch {
   search(query: string): Promise<void>;
   /** The channel scope changed (`#3417`): hits found under the old one go, and words standing in full-text mode search the new one. */
   scopeChanged(): void;
+  /**
+   * The credential is gone (`#3469` review): the hits and their reach
+   * line go, and a search still in flight says nothing when it lands.
+   * The field's words and the full-text checkbox are the reader's own,
+   * so both stand, as does whether the bar is open.
+   */
+  forget(): void;
   unmount(): void;
 }
 
@@ -66,6 +74,10 @@ function asHits(value: unknown): { hits: DocumentSearchHit[]; searched: number; 
 /** Create the Documents search over the list's search elements. */
 export function createDocumentsSearch(deps: DocumentsSearchDependencies): DocumentsSearch {
   const listening = createListening();
+  // The hits' own listeners, apart from the controls' (`#3469` review):
+  // each closure holds a hit's key, so clearing the results drops them
+  // without taking the field's wiring down too.
+  const drawn = createListening();
   let wired = false;
   let ticket = 0;
 
@@ -101,7 +113,7 @@ export function createDocumentsSearch(deps: DocumentsSearchDependencies): Docume
       snippet.className = "doc-search-hit-snippet";
       snippet.textContent = hit.snippet.replace(/\s+/g, " ").trim();
       button.append(title, snippet);
-      listening.listen(button, "click", () => deps.onOpen(hit.key, terms));
+      drawn.listen(button, "click", () => deps.onOpen(hit.key, terms));
       item.appendChild(button);
       return item;
     });
@@ -112,6 +124,8 @@ export function createDocumentsSearch(deps: DocumentsSearchDependencies): Docume
     // `#3364`: edge spaces are part of the search, so only blankness is trimmed away.
     const text = query;
     if (text.trim() === "") return;
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     const mine = ++ticket;
     try {
       const channel = deps.channelFilter?.() ?? null;
@@ -119,11 +133,11 @@ export function createDocumentsSearch(deps: DocumentsSearchDependencies): Docume
       const answer = await deps.api(
         `/api/v1/documents/search?q=${encodeURIComponent(text)}&limit=20${scope}`,
       );
-      if (mine !== ticket) return;
+      if (mine !== ticket || !stands()) return;
       const { hits, searched, terms } = asHits(answer);
       render(hits, searched, terms);
     } catch (error) {
-      if (mine !== ticket) return;
+      if (mine !== ticket || !stands()) return;
       deps.onStatus?.(
         `Could not search the fetched documents. ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -138,6 +152,7 @@ export function createDocumentsSearch(deps: DocumentsSearchDependencies): Docume
 
   /** Put the server hits and their reach line away (local mode shows neither). */
   function clearServerResults(): void {
+    drawn.unmount();
     const note = el("docs-search-note");
     if (note) {
       note.hidden = true;
@@ -216,8 +231,16 @@ export function createDocumentsSearch(deps: DocumentsSearchDependencies): Docume
       const words = (el("docs-search-field") as HTMLInputElement | null)?.value ?? "";
       if (words.trim() !== "") void search(words);
     },
+    forget(): void {
+      // The ticket moves first: a late answer, stale error included,
+      // then finds itself another search's and neither draws nor says
+      // "Could not search" over the cleared view.
+      ticket += 1;
+      clearServerResults();
+    },
     unmount(): void {
       wired = false;
+      drawn.unmount();
       listening.unmount();
     },
   };

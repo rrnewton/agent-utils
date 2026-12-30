@@ -601,11 +601,11 @@ test("`#892 voice-page-optimistic-done`: a write the server never answered goes 
     const failure = failures.shift();
     if (failure) throw Object.assign(new Error("unanswered"), failure);
     return "taken";
-  }, { wait: async (ms) => { waits.push(ms); }, waiting: (_error, attempt) => waiting.push(attempt) });
+  }, { stands: () => true, wait: async (ms) => { waits.push(ms); }, waiting: (_error, attempt) => waiting.push(attempt) });
   assert.deepStrictEqual([answer, waits, waiting], ["taken", [1000, 2000], [1, 2]]);
   failures = [{ network: true }, { status: 502 }];
   await assert.rejects(retryingWrite(async () => { throw Object.assign(new Error("refused"), failures.shift()); },
-    { wait: async () => {}, waiting: () => {} }), /refused/, "the server's refusal was not thrown");
+    { stands: () => true, wait: async () => {}, waiting: () => {} }), /refused/, "the server's refusal was not thrown");
 });
 
 test("`#2884 vibe-talk-scheduled-send-and-drafts-list`: the ledger lists every channel's live drafts newest first, and the queries add the stores' unnamed drafts with their channel", () => {
@@ -1401,4 +1401,377 @@ test("`#2858 vibe-talk-discord-bridge-open-threads`: a title pins to the wire un
     "the remainder tried to open a second thread");
   assert.equal("threadTitle" in long.wire, false, "the remainder's wire pinned the title again");
   assert.deepStrictEqual(opened.at(-1), [long.id, "t2"]);
+});
+
+test("`#3469` fold: a retry sleeping when the credential goes wakes stale, and a forget owes an ask only", async () => {
+  const { retryingWrite } = OUTBOX;
+  let stands = true;
+  const sends = [];
+  let waiting = 0;
+  await assert.rejects(retryingWrite(async () => {
+    sends.push("send");
+    throw Object.assign(new Error("unanswered"), { network: true });
+  }, {
+    stands: () => stands,
+    // The transient failure landed before the forget, which is the whole hole:
+    // a stale error was never retried as such, so only the timing was wrong.
+    wait: async () => { stands = false; },
+    waiting: () => { waiting += 1; },
+  }), (error) => error.credentialStale === true);
+  assert.deepStrictEqual([sends.length, waiting], [1, 1],
+    "the retry sent again under whatever credential stood when it woke");
+
+  // An answer the wire judged keeps its shape, a direct refusal included.
+  stands = true;
+  await assert.rejects(retryingWrite(async () => {
+    stands = false;
+    throw Object.assign(new Error("HTTP 401"), { status: 401, refusal: "invalid" });
+  }, { stands: () => stands, wait: async () => {}, waiting: () => {} }),
+    (error) => error.status === 401 && !error.credentialStale);
+
+  const asked = [];
+  const unconfirmed = OUTBOX.createUnconfirmedSends({
+    ids: () => ["a", "b"].values(),
+    settle: (id, askOnly) => asked.push([id, askOnly]),
+  });
+  unconfirmed.settleOnce();
+  assert.deepStrictEqual(asked, [["a", false], ["b", false]],
+    "the load's settle lost its own behaviour");
+  unconfirmed.settleOnce();
+  assert.equal(asked.length, 2, "a later sign-in with nothing owed asked again");
+  unconfirmed.forget();
+  unconfirmed.forget();
+  unconfirmed.settleOnce();
+  assert.deepStrictEqual(asked.slice(2), [["a", true], ["b", true]],
+    "a forget's settle wasn't ask-only, or two forgets owed two asks");
+  unconfirmed.settleOnce();
+  assert.equal(asked.length, 4);
+
+  // A forget before the first proof makes even that ask ask-only.
+  const early = [];
+  const before = OUTBOX.createUnconfirmedSends({
+    ids: () => ["a"].values(), settle: (id, askOnly) => early.push([id, askOnly]),
+  });
+  before.forget();
+  before.settleOnce();
+  assert.deepStrictEqual(early, [["a", true]]);
+});
+
+// --- ask-only is the entry's (`#3469` fold) ----------------------------------------------------
+//
+// The page tests stage the stream echo, Undo, Edit and the reload. These hold
+// the dispatch branches those can't reach as cleanly — placing an ask, a
+// failure while landing its answer, a hold that fires as if by hand — and
+// what a load makes of a marked entry that was queued when the page closed.
+
+/** Dispatch and loads over one store, with the wire and every timer recorded. */
+function markedOutbox(options = {}) {
+  const { createOutboxDispatch, createOutboxStore, createOutboxLoads } = OUTBOX;
+  const saved = new Map();
+  const storage = {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: (key) => saved.delete(key),
+  };
+  const store = createOutboxStore({ storage, makeRoom: () => {}, keepsOwnPosts: () => false });
+  const calls = [];
+  const timers = [];
+  const marked = [];
+  const dispatch = createOutboxDispatch({
+    store, observations: new Map(), now: () => 100000,
+    clock: { setTimeout: (fn, ms) => { const timer = { fn, ms }; timers.push(timer); return timer; },
+      clearTimeout: (timer) => { const at = timers.indexOf(timer); if (at >= 0) timers.splice(at, 1); } },
+    cancellation: { create: () => null }, random: () => 0.5,
+    api: async (path, request) => {
+      calls.push({ path, body: request.body });
+      if (path.includes("/reply/outcome")) return options.outcome(request.body);
+      if (options.post) return options.post(request.body);
+      return { parts: [{ id: "p9", content: request.body.text, channel_id: "c", author_id: "me" }] };
+    },
+    token: () => "tok-b", identity: () => "b", online: () => true, serverBoot: () => "boot-1",
+    channelWritable: () => true, originView: () => "main", persist: () => store.save(),
+    renderOutgoing: () => {}, renderRows: () => {},
+    placeReplyTarget: options.place ?? (async () => null),
+    postsOnce: () => true, serviceOf: () => "upstream",
+    readableFailure: (error) => String(error.message || ""), readableCause: (detail) => String(detail || ""),
+    refusalWords: () => "", redact: (text) => text, threadOf: () => null,
+    noteOwnSent: () => {}, armSentReceipt: () => {}, selectedChannel: () => "c", inDiscord: () => false,
+    followsNewest: () => false, noteSelfAuthor: () => {}, noteStartsRead: () => {},
+    appendPart: options.append ?? (() => {}),
+    scrollToNewest: () => {}, markSentRead: (entry) => marked.push(entry.id), reportColumnReply: () => {},
+    columnReplies: new Map(), quietly: (run) => run(),
+  });
+  const loads = createOutboxLoads({
+    store, now: () => 100000, clock: { setTimeout: () => ({}), clearTimeout: () => {} },
+    blocker: (entry) => dispatch.blocker(entry), credential: () => dispatch.credential(),
+    noteQueuedUnder: (id) => dispatch.noteQueuedUnder(id), keepsOwnPosts: () => false,
+    selectedChannel: () => "c", storedIn: () => null,
+    schedule: (entry) => dispatch.schedule(entry), retryPending: (id) => dispatch.retryPending(id),
+    testKey: (id) => dispatch.testKey(id), observations: new Map(), onChange: () => {},
+  });
+  const settle = async () => { for (let turn = 0; turn < 20; turn += 1) await new Promise((done) => setImmediate(done)); };
+  return {
+    store, dispatch, loads, calls, timers, marked, saved, settle,
+    posts: () => calls.filter((call) => /\/reply(\?|$)/.test(call.path)),
+    fire: (ms) => {
+      const due = timers.filter((timer) => timer.ms === ms);
+      for (const timer of due) { timers.splice(timers.indexOf(timer), 1); timer.fn(); }
+      return due.length;
+    },
+    add: (extra = {}) => {
+      const entry = {
+        id: "outgoing-1", channel: "c", threadId: null, replyTo: null, marksRead: "m0",
+        text: "whole", remaining: "whole", mentions: [], state: "unconfirmed", phase: "",
+        detail: "unconfirmed", parts: [], observedParts: [], postedCount: 0, keyedOnly: true,
+        mayHavePosted: true, continueIn: null, wire: null, sentAt: 0, sendStartedAt: 0,
+        serverMs: null, upstreamMs: null, serverTick: false, upstreamTick: false,
+        tickFailed: false, showTimes: false, createdAt: 1, originView: "main", placement: null,
+        ...extra,
+      };
+      store.add(entry);
+      return entry;
+    },
+  };
+}
+
+const partlyPosted = () => ({
+  error: "partially_posted", posted: 1, unsent: "the remainder", uncertain: true,
+  retryable: true, resumable: true, detail: "part failed",
+});
+
+test("`#3469` fold: placing an ask-only ask again still ends in asking, and its 207 posts nothing", async () => {
+  let places = 0;
+  const outbox = markedOutbox({
+    outcome: partlyPosted,
+    place: async () => {
+      places += 1;
+      if (places === 1) throw Object.assign(new Error("the read failed"), { network: true });
+      return "t1";
+    },
+  });
+  const entry = outbox.add({ placement: "unknown", replyTo: "m0" });
+  outbox.dispatch.stop();
+  assert.equal(entry.askOnly, true, "stopping the sends didn't mark the entry");
+  outbox.loads.settleFromServer(entry.id, true);
+  await outbox.settle();
+  // The placing read failed for a moment, so the ask holds to place again.
+  // That branch armed a plain retry hold with no idea what it was holding.
+  const hold = outbox.dispatch.retryOf(entry.id);
+  assert.ok(hold, "fixture: the failed placing armed no hold");
+  assert.equal(hold.askOnly, true, "the hold didn't inherit the entry's mark");
+  assert.equal(outbox.fire(3000), 1, "the placing hold wasn't armed for its wait");
+  await outbox.settle();
+  assert.equal(places, 2, "the hold didn't place the reply, so this test proves nothing");
+  assert.equal(outbox.calls.filter((call) => call.path.includes("/reply/outcome")).length, 1,
+    "the placed ask didn't ask the outcome route");
+  assert.equal(outbox.fire(3000), 0, "the 207 armed the remainder");
+  assert.deepStrictEqual(outbox.posts(), [], "placing an ask turned it into a post");
+  assert.deepStrictEqual(outbox.marked, [], "a Done write went behind a send the ask found");
+});
+
+test("`#3469` fold: a failure while landing an ask's answer arms no post, and nor does a hold that fires as if by hand", async () => {
+  const landed = markedOutbox({
+    outcome: () => ({ parts: [{ id: "p1", content: "whole", channel_id: "c", author_id: "me" }] }),
+    append: () => { throw Object.assign(new Error("the connection failed"), { network: true }); },
+  });
+  const entry = landed.add();
+  landed.dispatch.stop();
+  landed.loads.settleFromServer(entry.id, true);
+  await landed.settle();
+  // The answer said it sent, and landing it threw a network-shaped failure.
+  // The catch branch read that shape alone and would have held a post the
+  // ask never made to go again on its own.
+  assert.equal(entry.state, "unconfirmed");
+  assert.equal(landed.dispatch.retryOf(entry.id), undefined, "the failure held a post to retry");
+  assert.equal(landed.fire(3000), 0, "an automatic retry was armed");
+  assert.deepStrictEqual(landed.posts(), [], "the ask posted");
+  assert.deepStrictEqual(landed.marked, []);
+
+  // An unsent hold spends no automatic attempt, so it fires with
+  // `automatic` false — the same shape as the reader pressing Retry, which
+  // is the one act that clears the mark. Nobody pressed anything here.
+  const held = markedOutbox({ outcome: partlyPosted });
+  const failed = held.add({ state: "failed", mayHavePosted: false });
+  held.dispatch.stop();
+  held.dispatch.hold(failed, { at: 100000, offline: false, unsent: true });
+  assert.equal(held.dispatch.retryOf(failed.id).askOnly, true, "the hold didn't inherit the mark");
+  assert.equal(held.fire(0), 1, "fixture: the unsent hold wasn't armed");
+  await held.settle();
+  assert.equal(held.dispatch.retry(failed.id, true), undefined, "an automatic retry started");
+  await held.settle();
+  assert.deepStrictEqual(held.calls, [], "a hold sent a marked entry, or asked about one that never went");
+  assert.equal(failed.askOnly, true, "a hold cleared the mark as if the reader had pressed Retry");
+  // The reader really pressing it does clear the mark, and posts.
+  await held.dispatch.retry(failed.id);
+  assert.equal(failed.askOnly, false);
+  assert.equal(held.posts().length, 1, "the reader's Retry didn't post");
+});
+
+test("`#3469` fold: a load doesn't restore a marked entry to the queue, and dismissed sends take the mark too", async () => {
+  const outbox = markedOutbox({ outcome: partlyPosted });
+  const base = {
+    threadId: null, replyTo: null, marksRead: null, originView: "main", text: "words",
+    remaining: "words", phase: "", postedCount: 0, parts: [], observedParts: [],
+    keyedOnly: true, mayHavePosted: false, continueIn: null, wire: null, sentAt: 0, detail: "",
+  };
+  // A marked ask queued behind a failed send when the page closed, beside
+  // an ordinary message queued behind another in a second channel.
+  outbox.saved.set("vibe-talk.outgoing-messages", JSON.stringify([
+    { ...base, id: "outgoing-a", channel: "c", state: "failed", createdAt: 1 },
+    { ...base, id: "outgoing-b", channel: "c", state: "sending", phase: "queued",
+      createdAt: 2, askOnly: true, mayHavePosted: true },
+    { ...base, id: "outgoing-c", channel: "d", state: "failed", createdAt: 3 },
+    { ...base, id: "outgoing-d", channel: "d", state: "sending", phase: "queued", createdAt: 4 },
+  ]));
+  outbox.loads.load();
+  const marked = outbox.store.get("outgoing-b");
+  assert.equal(OUTBOX.outgoingFromSaved({ id: "x", channel: "c", text: "w", state: "failed" }, () => 1).askOnly,
+    false, "an entry no forget met read back marked");
+  assert.deepStrictEqual([marked.askOnly, marked.state, marked.phase], [true, "unconfirmed", ""],
+    "the load handed a later pump a queued post, or lost the ask it owed");
+  assert.deepStrictEqual([outbox.store.get("outgoing-d").state, outbox.store.get("outgoing-d").phase],
+    ["sending", "queued"], "an ordinary message lost its place in the queue");
+  // Once the send ahead of it goes, a plain settle asks and stops there.
+  outbox.dispatch.drop("outgoing-a");
+  outbox.loads.settleFromServer(marked.id);
+  await outbox.settle();
+  assert.equal(outbox.calls.filter((call) => call.path.includes("/reply/outcome")).length, 1,
+    "the plain settle didn't ask, so this test proves nothing");
+  assert.equal(outbox.fire(3000), 0, "the 207 armed the remainder");
+  assert.deepStrictEqual(outbox.posts(), [], "a reload posted a marked remainder");
+
+  // Dismissed before the credential went, so the outbox couldn't mark them.
+  const saved = new Map();
+  const dismissed = OUTBOX.createDismissedSends({
+    storage: { getItem: (key) => saved.get(key) ?? null,
+      setItem: (key, value) => saved.set(key, value), removeItem: (key) => saved.delete(key) },
+    now: () => 1000, makeRoom: () => {}, decode: (entry) => entry,
+  });
+  dismissed.add({ id: "outgoing-x", state: "unconfirmed" });
+  dismissed.add({ id: "outgoing-y", state: "sent" });
+  assert.equal(dismissed.markAskOnly(), true);
+  assert.deepStrictEqual(dismissed.list().map((held) => [held.entry.id, held.entry.askOnly ?? false]),
+    [["outgoing-y", false], ["outgoing-x", true]]);
+  assert.ok(saved.get("vibe-talk.dismissed-sends").includes('"askOnly":true'),
+    "the device's copy didn't keep the mark");
+});
+
+test("`#3469`: an owed ask-only settle asks about the marked send and leaves the replacement's new work alone", async () => {
+  let releaseFirst;
+  const heldFirst = new Promise((resolve) => { releaseFirst = resolve; });
+  const answer = (text) => ({ parts: [{ id: `p-${text}`, content: text, channel_id: "c", author_id: "me" }] });
+  const outbox = markedOutbox({
+    outcome: partlyPosted,
+    post: (body) => (body.text === "first new" ? heldFirst : answer(body.text)),
+  });
+  // The old unconfirmed send stands in a second channel, so it blocks
+  // nothing the reader writes next. The forget marks it and owes an ask,
+  // and that ask can land arbitrarily late: a transient client-config
+  // failure leaves the main screen up while recovery asks again, and
+  // sending doesn't wait for the config.
+  const old = outbox.add({ id: "outgoing-old", channel: "d" });
+  outbox.dispatch.stop();
+  const unconfirmed = OUTBOX.createUnconfirmedSends({
+    ids: () => outbox.store.ids(),
+    settle: (id, askOnly) => outbox.loads.settleFromServer(id, askOnly),
+  });
+  unconfirmed.forget();
+  // Two messages to one destination during that recovery, under the
+  // replacement: the first is held on the wire, the second queues behind it.
+  const firstDone = outbox.dispatch.queue({ channel: "c", threadId: null, replyTo: null, text: "first new", marksRead: null });
+  const secondDone = outbox.dispatch.queue({ channel: "c", threadId: null, replyTo: null, text: "second new", marksRead: null });
+  const [first, second] = [...outbox.store.values()].filter((held) => held !== old);
+  assert.deepStrictEqual([first.phase, second.phase], ["posting", "queued"],
+    "fixture: the second message isn't queued behind a held first, so this test proves nothing");
+  unconfirmed.settleOnce();
+  await outbox.settle();
+  assert.deepStrictEqual(
+    outbox.calls.filter((call) => call.path.includes("/reply/outcome")).map((call) => call.body.idempotency_key),
+    [old.id], "the owed settle didn't ask about the marked send exactly once, and only it");
+  // The mark is the forget's, taken when the credential went. An entry
+  // without one at proof time is work the replacement wrote, so the settle
+  // has nothing to say about either new message.
+  assert.deepStrictEqual([first.askOnly ?? false, second.askOnly ?? false], [false, false],
+    "the owed settle marked sends written under the replacement");
+  assert.deepStrictEqual([first.phase, second.phase], ["posting", "queued"],
+    "the owed settle disturbed the replacement's queue");
+  releaseFirst(answer("first new"));
+  await Promise.all([firstDone, secondDone]);
+  await outbox.settle();
+  // Where the settle marked them, the pump failed the second with the
+  // sign-in sentence the moment its turn came, and new work shouldn't need
+  // a Retry to recover words nobody took away.
+  assert.deepStrictEqual(outbox.posts().map((call) => call.body.text), ["first new", "second new"],
+    "the second message didn't go on its own, in the order written");
+  assert.deepStrictEqual([first.state, second.state], ["sent", "sent"]);
+  assert.deepStrictEqual([first.detail, second.detail], ["", ""],
+    "a sign-in sentence landed on work the replacement wrote");
+});
+
+test("`#3469`: a stopped placing job gives its entry back, and its stale read can't overwrite the fresh Retry", async () => {
+  const reads = [];
+  const outbox = markedOutbox({
+    outcome: partlyPosted,
+    place: () => new Promise((resolve, reject) => reads.push({ resolve, reject })),
+  });
+  void outbox.dispatch.queue({ channel: "c", threadId: null, replyTo: "m0", text: "a reply", marksRead: null, placement: "unknown" });
+  const [entry] = [...outbox.store.values()];
+  assert.deepStrictEqual([entry.state, entry.phase, reads.length], ["sending", "placing", 1],
+    "fixture: the reply isn't being placed, so this test proves nothing");
+  // The credential goes while the placing read stands. That read posts
+  // nothing and has no cancel to end it early, so stopping has to give the
+  // entry back itself; otherwise the dead job owns it until the read
+  // answers, however long that takes.
+  outbox.dispatch.stop();
+  assert.deepStrictEqual([entry.state, entry.phase], ["failed", ""]);
+  const retried = outbox.dispatch.retry(entry.id);
+  assert.ok(retried, "the reader's Retry started nothing");
+  let waiterResolved = false;
+  void retried.then(() => { waiterResolved = true; });
+  // Both reads stay held. Holding the second is what makes this
+  // discriminate: a fresh attempt that finished first would leave the old
+  // continuation nothing to overwrite, and the bug would pass unnoticed.
+  assert.equal(reads.length, 2, "the stopped placing job still owns the entry, so the Retry never started");
+  assert.deepStrictEqual([entry.state, entry.phase], ["sending", "placing"]);
+  reads[0].reject(Object.assign(new Error("the credential changed"), { credentialStale: true }));
+  await outbox.settle();
+  // A stopped job touches nothing. Its `finally` used to clear the fresh
+  // attempt's phase, and the closure that ends the job then failed an entry
+  // that was sending and still unplaced, resolving Retry's waiter by id.
+  assert.deepStrictEqual([entry.state, entry.phase, entry.detail], ["sending", "placing", ""],
+    "the stale placing read overwrote the fresh attempt");
+  assert.equal(waiterResolved, false, "the stopped job settled the fresh Retry's waiter");
+  assert.deepStrictEqual(outbox.calls, [], "the stale read sent something");
+  reads[1].resolve("t1");
+  await retried;
+  await outbox.settle();
+  assert.deepStrictEqual(outbox.posts().map((call) => [call.body.text, call.body.thread_id]),
+    [["a reply", "t1"]], "the fresh attempt didn't send exactly once, where its own read placed it");
+  assert.equal(entry.state, "sent");
+  assert.equal(waiterResolved, true);
+});
+
+test("`#3469`: a stopped posting job touches nothing either, and ending it still pumps the Retry queued behind it", async () => {
+  const outbox = markedOutbox({ outcome: () => new Promise(() => {}) });
+  const entry = outbox.add();
+  outbox.loads.settleFromServer(entry.id);
+  assert.deepStrictEqual([entry.state, entry.phase, entry.confirming], ["sending", "posting", true],
+    "fixture: the outcome ask isn't standing, so this test proves nothing");
+  // One rule for both kinds of job, because two rules are harder to review
+  // than one. A posting job stays in the map — its cancel aborts the wire —
+  // so a caller that stops and retries in one stack queues the fresh
+  // attempt behind it. Stopping clears the old attempt's flags and ask
+  // marker itself, so the dead continuation needn't touch the queued
+  // entry to tidy up after itself. Ending the job still pumps,
+  // though, since nothing else would ever start the Retry.
+  outbox.dispatch.stop();
+  const retried = outbox.dispatch.retry(entry.id);
+  assert.ok(retried, "the reader's Retry started nothing");
+  await outbox.settle();
+  assert.deepStrictEqual(outbox.posts().map((call) => call.body.text), ["whole"],
+    "the Retry queued behind the stopped posting job never went, or went as another ask");
+  assert.equal(outbox.calls.filter((call) => call.path.includes("/reply/outcome")).length, 1,
+    "the stopped attempt's ask marker turned the reader's Retry into a second ask");
+  assert.deepStrictEqual([entry.state, entry.confirming, entry.resolveOnly], ["sent", false, null]);
+  await retried;
 });

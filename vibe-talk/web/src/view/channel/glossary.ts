@@ -5,14 +5,26 @@
 // reply and the X, so the strip paints as one object. Learned entries are popover-only: they
 // are stored by the server, shown here and linked below, and never fed to the Discuss warm-up.
 // `#2233 vibe-talk-glossary-popup`. The popover's Glossary button, the same one for a WTF? answer and
-// for a tapped defined term, opens the full-screen glossary (glossarypanel.ts).
+// for a tapped defined term, opens the full-screen glossary (glossarypanel.ts). `#3456
+// dated-glossary-definitions`: a tapped term is glossed by the meaning that stood when its message
+// was written, and the popover says so where the date changes the answer. `#3462
+// wtf-grounding-page`: the popover also says whether that definition's dependencies hold, in the
+// server's bounded closure — a dangling term's link, popover and panel row all read as not
+// grounded, and a check nobody ran never borrows the grounded wording.
 
 import type { MessageLinkRef } from "../../foundation/index.ts";
 import { createListening, documentLeftFromRect, documentTopFromRect, visibleBand } from "../dom/index.ts";
 import { setHiddenIfChanged } from "../dom/index.ts";
 import type { ElementById } from "../dom/index.ts";
-import { createGlossaryPanel, glossaryMatchAt, glossarySourceTarget } from "./glossarypanel.ts";
-import type { GlossaryTerm } from "./glossarypanel.ts";
+import {
+  createGlossaryPanel, glossaryDependencyNote, glossaryGroundingNote, glossaryGroundingOf, glossaryMatchAt,
+  glossaryUnderstandingOf,
+  glossaryMeaningAt, glossaryMeaningNote, glossaryOriginLabel, glossarySourceTarget,
+} from "./glossarypanel.ts";
+import { rowMessages } from "./rows.ts";
+import type {
+  GlossaryDependency, GlossaryGrounding, GlossaryTerm, GlossaryUnderstanding,
+} from "./glossarypanel.ts";
 
 export type { GlossaryTerm } from "./glossarypanel.ts";
 
@@ -37,6 +49,7 @@ export interface GlossaryDependencies {
   scheduleBackSync?(): void;
   /** `#2714`: device storage; the settings sync mirrors the synced key. */
   storage?(): { getItem(key: string): string | null; setItem(key: string, value: string): void };
+  captureCredential?(): () => boolean;
 }
 
 /** The glossary view's commands. */
@@ -49,6 +62,16 @@ export interface GlossaryView {
   closePanel(): boolean;
   /** `#2714`: another device hid/unhid a term (settings live frame). */
   applyHiddenTerms(): void;
+  /**
+   * The credential is gone (`#3469` review): the terms and the full-screen
+   * glossary go whole, the popover is blanked rather than only hidden, the
+   * links come off the lists, and the agent check stops where it stands
+   * instead of re-asking every fifteen seconds under the next token.
+   * `termsAskedFor` goes too, or the same channel would never load again.
+   * The terms the reader hid are theirs and stand, in Settings as in
+   * storage, and nothing is asked again here.
+   */
+  forget(): void;
   /** Take down the listeners this mount added. */
   unmount(): void;
 }
@@ -66,6 +89,15 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
   let terms: GlossaryTerm[] = [];
   let byNorm = new Map<string, GlossaryTerm>();
   let termsChannel = "";
+  // Which credential's glossary this is (`#3469` review). The central client
+  // discards an answer that was on the wire when the credential went, but the
+  // agent check's next ask hadn't gone out yet, and neither had the term
+  // refresh behind a lookup or a delete: each would go out fresh, possibly
+  // under the next token, for words from a message nobody holds any more.
+  // Every run here captures this and checks it after each answer and before
+  // each further ask; the forget moves it before it clears anything.
+  let generation = 0;
+  const capture = (): (() => boolean) => deps.captureCredential?.() ?? (() => true);
   let anchor: { top: number; left: number; bottom: number } | null = null;
   // `#2233`. The known term the popover shows (null while it looks up or found nothing), and what
   // opened the popover: the full-screen glossary opens at that term and gives the focus back there.
@@ -73,6 +105,10 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
   let popoverOpener: HTMLElement | null = null;
   /** The message the popover's source line names, where it names one (`#2273`). */
   let popoverSource: MessageLinkRef | null = null;
+  // `#3462`: which popover a dated grounding check belongs to. A tap draws the definition from
+  // the term list at once and asks the server about that instant behind it, so a slow answer for
+  // a term the reader has already left mustn't land under the next one.
+  let popoverToken = 0;
   let hiddenList: string[] = [];
   const hiddenNorms = () => new Set(hiddenList.map(normalize));
   function readHidden(): string[] {
@@ -164,30 +200,189 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     box.style.top = `${Math.round(documentTopFromRect(band, top))}px`;
   }
 
+  /**
+   * What the popover may say about a definition's dependencies (`#3462`). Null while it isn't
+   * showing a definition at all; `unchecked` where no verdict stands, whether an older server
+   * sent none or the dated check couldn't be read. Neither is a quieter way of saying it holds.
+   */
+  type GroundingState =
+    | { kind: "ready"; grounding: GlossaryGrounding }
+    | { kind: "loading" }
+    | { kind: "unchecked"; note: string }
+    | null;
+
+  const groundingOf = (value: unknown): GroundingState => {
+    const grounding = glossaryGroundingOf(value);
+    return grounding
+      ? { kind: "ready", grounding }
+      : { kind: "unchecked", note: "Dependencies weren't checked — this server doesn't say whether they hold." };
+  };
+
+  /** One checked dependency, opening in place where a definition or a source stands behind it. */
+  function dependencyRow(dependency: GlossaryDependency): HTMLElement {
+    const row = document.createElement("li");
+    row.className = "glossary-dependency";
+    row.setAttribute("data-status", dependency.status);
+    row.setAttribute("data-depth", String(dependency.depth));
+    // A term two steps away stands in from the one that leans on it; the indent stops where it
+    // would start eating the words on a phone.
+    row.style.marginLeft = `${Math.min(dependency.depth - 1, 3) * 0.8}rem`;
+    const head = document.createElement("div");
+    head.className = "glossary-dependency-head";
+    const chip = document.createElement("span");
+    chip.className = "glossary-dependency-chip";
+    chip.setAttribute("data-status", dependency.status);
+    chip.textContent = dependency.status === "grounded" ? "Grounded"
+      : dependency.status === "unattempted" ? "Unattempted" : "Dangling";
+    head.append(chip);
+    const detail = document.createElement("div");
+    detail.className = "glossary-dependency-detail";
+    detail.hidden = true;
+    if (dependency.definition) {
+      const words = document.createElement("p");
+      words.className = "glossary-dependency-definition";
+      words.textContent = dependency.definition;
+      detail.append(words);
+    }
+    if (dependency.source) {
+      const line = document.createElement("p");
+      line.className = "glossary-dependency-source";
+      line.append(document.createTextNode("Source: "));
+      const label = String(dependency.source.label ?? "").trim() || "source";
+      // The same check the definition's own source gets: an in-app message, a document key or an
+      // `https` site, and anything else as plain words. A message jumps in the app, since a
+      // source the cache dropped may still open upstream.
+      const target = glossarySourceTarget(dependency.source);
+      if (target?.kind === "document") {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "glossary-entry-link";
+        button.textContent = label;
+        button.setAttribute("data-glossary-doc", target.key);
+        button.addEventListener("click", (event) => {
+          event?.preventDefault?.(); event?.stopPropagation?.(); closePopover(); deps.openDocument(target.key);
+        });
+        line.append(button);
+      } else if (target) {
+        const link = document.createElement("a");
+        link.className = "glossary-entry-link";
+        link.textContent = label;
+        link.setAttribute("href", target.href);
+        if (target.kind === "link") {
+          link.setAttribute("target", "_blank");
+          link.setAttribute("rel", "noopener noreferrer");
+        } else {
+          link.addEventListener("click", (event) => {
+            if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || (event.button || 0) > 0) return;
+            event?.preventDefault?.(); event?.stopPropagation?.(); closePopover(); deps.jumpToMessage(target.ref);
+          });
+        }
+        line.append(link);
+      } else {
+        const plain = document.createElement("span");
+        plain.textContent = label;
+        line.append(plain);
+      }
+      detail.append(line);
+    }
+    if (dependency.definition || dependency.source) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "glossary-dependency-open";
+      button.textContent = dependency.term;
+      button.setAttribute("aria-expanded", "false");
+      button.addEventListener("click", (event) => {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        detail.hidden = !detail.hidden;
+        button.setAttribute("aria-expanded", String(!detail.hidden));
+        placePopover();
+      });
+      head.append(button);
+    } else {
+      const term = document.createElement("span");
+      term.className = "glossary-dependency-term";
+      term.textContent = dependency.term;
+      head.append(term);
+    }
+    const origin = dependency.origin ? glossaryOriginLabel(dependency.origin) : "";
+    const note = document.createElement("span");
+    note.className = "glossary-dependency-note";
+    note.textContent = origin
+      ? `${origin} · ${glossaryDependencyNote(dependency)}`
+      : glossaryDependencyNote(dependency);
+    head.append(note);
+    row.append(head, detail);
+    return row;
+  }
+
+  /** Draw the verdict under the definition, or take the whole section away where none stands. */
+  function renderGrounding(state: GroundingState): void {
+    const box = deps.byId("glossary-popover-grounding");
+    const list = deps.byId("glossary-popover-dependencies");
+    const more = deps.byId("glossary-popover-grounding-more");
+    list.replaceChildren();
+    more.textContent = "";
+    setHiddenIfChanged(more, true);
+    if (!state) {
+      deps.byId("glossary-popover-grounding-state").textContent = "";
+      box.removeAttribute("data-grounding");
+      setHiddenIfChanged(box, true);
+      return;
+    }
+    const line = deps.byId("glossary-popover-grounding-state");
+    if (state.kind !== "ready") {
+      line.textContent = state.kind === "loading" ? "Checking its dependencies…" : state.note;
+      box.setAttribute("data-grounding", state.kind);
+      setHiddenIfChanged(box, false);
+      return;
+    }
+    const { grounding } = state;
+    line.textContent = glossaryGroundingNote(grounding);
+    box.setAttribute("data-grounding", grounding.status);
+    list.replaceChildren(...grounding.dependencies.map(dependencyRow));
+    if (grounding.unattempted > 0) {
+      const chip = document.createElement("span");
+      chip.className = "glossary-dependency-chip";
+      chip.setAttribute("data-status", "unattempted");
+      chip.textContent = "Unattempted";
+      more.replaceChildren(chip, document.createTextNode(grounding.unattempted === 1
+        ? " 1 more dependency wasn't checked in this request."
+        : ` ${grounding.unattempted} more dependencies weren't checked in this request.`));
+      setHiddenIfChanged(more, false);
+    }
+    setHiddenIfChanged(box, false);
+  }
+
   function showPopover(
     term: string,
     body: string,
     source: GlossaryTerm["source"],
     savedNote: boolean,
     known = false,
-  ): void {
+    note = "",
+    grounding: GroundingState = null,
+  ): number {
+    popoverToken += 1;
     popoverTerm = known ? term : null;
     setHiddenIfChanged(deps.byId("glossary-popover-hide"), !known || hiddenNorms().has(normalize(term)));
     setHiddenIfChanged(deps.byId("glossary-popover-delete"), !(known && byNorm.get(normalize(term))?.origin === "dynamic"));
     if (known) { setHiddenIfChanged(deps.byId("glossary-candidate-row"), true); setHiddenIfChanged(deps.byId("glossary-popover-ask"), true); }
-    deps.byId("glossary-popover-state").textContent = "";
+    deps.byId("glossary-popover-state").textContent = note;
     deps.byId("glossary-popover-term").textContent = term;
     deps.byId("glossary-popover-body").textContent = savedNote
       ? `${body} Saved to the glossary.`
       : body;
     const sourceLine = deps.byId("glossary-popover-source");
     const link = deps.byId("glossary-popover-link");
-    // `#2233`. A source links only where it is checked to be an in-app message address or a document
-    // key (`glossarySourceTarget`); anything else (a `javascript:` address included) shows no line.
+    // `#2233`. A source links only where it is checked to be an in-app message address, a document
+    // key or an `https` site (`glossarySourceTarget`); anything else shows no line.
     const target = glossarySourceTarget(source);
     popoverSource = source && target && target.kind === "message" ? target.ref : null;
     if (source && target) {
       link.textContent = String(source.label ?? "") || "source";
+      link.removeAttribute("target");
+      link.removeAttribute("rel");
       if (target.kind === "document") {
         link.setAttribute("href", "#");
         link.setAttribute("data-glossary-doc", target.key);
@@ -195,13 +390,52 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
       } else {
         link.setAttribute("href", target.href);
         link.removeAttribute("data-glossary-doc");
+        if (target.kind === "link") {
+          link.setAttribute("target", "_blank");
+          link.setAttribute("rel", "noopener noreferrer");
+        }
       }
       setHiddenIfChanged(sourceLine, false);
     } else {
       setHiddenIfChanged(sourceLine, true);
     }
+    renderGrounding(grounding);
     setHiddenIfChanged(popover(), false);
     placePopover();
+    return popoverToken;
+  }
+
+
+  /**
+   * When the message a tapped term stands in was written (`#3456`). A grouped row draws one
+   * `.md` box per message in order and holds the messages on the element, so the box the tap
+   * stands in names the exact message rather than the row's first; a row drawn another way falls
+   * back to its first message, then to the time it shows. Null where nothing dates it, and the
+   * standing meaning is offered without a date.
+   */
+  function tappedMessageAt(button: Element): number | null {
+    let box: Element | null = null;
+    let row: Element | null = null;
+    for (let at: Node | null = button; at; at = at.parentNode) {
+      if (at.nodeType !== 1) continue;
+      const element = at as Element;
+      if (!box && element.classList?.contains("md")) box = element;
+      if (element.tagName.toUpperCase() === "LI") { row = element; break; }
+    }
+    if (!row) return null;
+    const messages = rowMessages(row);
+    let message = messages[0];
+    if (box?.parentNode) {
+      const boxes = Array.from((box.parentNode as Element).children ?? [])
+        .filter((one) => one.classList?.contains("md"));
+      const at = boxes.indexOf(box);
+      if (at >= 0 && messages[at]) message = messages[at];
+    }
+    const sent = Date.parse(String(message?.timestamp ?? ""));
+    if (Number.isFinite(sent)) return sent;
+    const shown = typeof row.querySelector === "function" ? row.querySelector("time.msg-time") : null;
+    const dated = Date.parse(String(shown?.getAttribute?.("datetime") ?? ""));
+    return Number.isFinite(dated) ? dated : null;
   }
 
   function closePopover(): void {
@@ -257,6 +491,9 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     const info = selectionInfo() ?? (lastRange ? selectionInfo(lastRange) : null);
     const channel = deps.selectedChannelId();
     if (!info || !channel) return;
+    const stands = capture();
+    if (!stands()) return;
+    const mine = generation;
     pendingInfo = { ...info, channel };
     popoverOpener = wtf();
     anchor = anchor ?? { top: 80, left: 16, bottom: 120 };
@@ -266,6 +503,10 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
       const answer = (await deps.api(`/api/v1/channels/${encodeURIComponent(channel)}/glossary/candidate`, { method: "POST", body: { selected: info.text, context: info.context } })) as { term?: string };
       if (answer?.term) term = answer.term;
     } catch { /* editable local candidate */ }
+    // Forgotten while the candidate was on the wire (`#3469` review): the
+    // local fallback would put the selected words straight back into the
+    // popover the forget had just blanked.
+    if ((mine !== generation || !stands())) return;
     showPopover(term, "Define this term?", null, false);
     deps.byId("glossary-candidate").value = term;
     setHiddenIfChanged(deps.byId("glossary-candidate-row"), false);
@@ -273,42 +514,89 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
   }
   async function defineCandidate(): Promise<void> {
     const info = pendingInfo; if (!info) return;
+    const stands = capture();
+    if (!stands()) return;
+    const mine = generation;
     const term = deps.byId("glossary-candidate").value.trim() || info.text;
     setHiddenIfChanged(deps.byId("glossary-candidate-row"), true);
     showPopover(term, "Looking this up…", null, false);
     try {
-      const answer = (await deps.api(`/api/v1/channels/${encodeURIComponent(info.channel)}/glossary/lookup`, { method: "POST", body: { selected: term, message_id: info.messageId || null, context: info.context } })) as { state?: string; term?: string; definition?: string | null; source?: GlossaryTerm["source"]; reason?: string | null; saved?: boolean };
+      const answer = (await deps.api(`/api/v1/channels/${encodeURIComponent(info.channel)}/glossary/lookup`, { method: "POST", body: { selected: term, message_id: info.messageId || null, context: info.context } })) as { state?: string; term?: string; definition?: string | null; source?: GlossaryTerm["source"]; reason?: string | null; saved?: boolean; grounding?: unknown };
+      if ((mine !== generation || !stands())) return;
       if (answer?.state === "found" && answer.definition) {
-        showPopover(String(answer.term || term), String(answer.definition), answer.source ?? null, answer.saved === true, true);
+        showPopover(String(answer.term || term), String(answer.definition), answer.source ?? null,
+          answer.saved === true, true, "", groundingOf(answer.grounding));
         await refreshTerms();
+        if ((mine !== generation || !stands())) return;
         const log = document.getElementById("discord-log"); if (log) linkTermsIn(log, true);
+      } else if (answer?.state === "unattempted") {
+        // `#3462`: the budget ran out before this term, which says nothing about whether a
+        // definition stands. A miss would be a claim nobody checked.
+        showPopover(term, `“${term}” wasn't checked just now — the lookup's budget ran out first.`, null, false);
+        setHiddenIfChanged(deps.byId("glossary-popover-ask"), false);
       } else {
         showPopover(term, `Couldn't define “${term}” from history.${answer?.reason ? ` ${answer.reason}` : ""}`, null, false);
         setHiddenIfChanged(deps.byId("glossary-popover-ask"), false);
       }
     } catch {
+      if ((mine !== generation || !stands())) return;
       showPopover(term, `Couldn't define “${term}” from history.`, null, false);
       setHiddenIfChanged(deps.byId("glossary-popover-ask"), false);
     }
   }
   async function askAgent(): Promise<void> {
     const info = pendingInfo; if (!info) return;
+    const stands = capture();
+    if (!stands()) return;
+    const mine = generation;
     const term = deps.byId("glossary-popover-term").textContent || info.text;
     setHiddenIfChanged(deps.byId("glossary-popover-ask"), true);
     showPopover(term, "Asking the coding agent…", null, false);
     try {
       const asked = Date.now();
       const posted = (await deps.api(`/api/v1/channels/${encodeURIComponent(info.channel)}/reply`, { method: "POST", body: { text: `What does “${term}” mean here? Please define it in one sentence.`, reply_to: info.messageId || null } })) as { posted?: { id?: string } };
+      if ((mine !== generation || !stands())) return;
       const questionId = posted?.posted?.id || null;
       showPopover(term, "Asked the coding agent. Watching for its reply…", null, false);
       const check = async (left: number): Promise<void> => {
-        const answer = (await deps.api(`/api/v1/channels/${encodeURIComponent(info.channel)}/glossary/extract`, { method: "POST", body: { selected: term, term, question_id: questionId, asked_ms: asked } })) as { state?: string; definition?: string; source?: GlossaryTerm["source"] };
-        if (answer?.state === "found" && answer.definition) { showPopover(term, answer.definition, answer.source ?? null, true, true); await refreshTerms(); }
+        // The timer holds no handle to cancel (`#3469` review), so the check
+        // itself stands down: before the ask, which would otherwise go out
+        // fresh every fifteen seconds for ten minutes, and again behind it.
+        if ((mine !== generation || !stands())) return;
+        let answer: { state?: string; definition?: string; source?: GlossaryTerm["source"]; grounding?: unknown };
+        try {
+          answer = (await deps.api(`/api/v1/channels/${encodeURIComponent(info.channel)}/glossary/extract`, { method: "POST", body: { selected: term, term, question_id: questionId, asked_ms: asked } })) as { state?: string; definition?: string; source?: GlossaryTerm["source"]; grounding?: unknown };
+        } catch (error) {
+          if ((mine !== generation || !stands())) return;
+          throw error;
+        }
+        if ((mine !== generation || !stands())) return;
+        if (answer?.state === "found" && answer.definition) {
+          showPopover(term, answer.definition, answer.source ?? null, true, true, "", groundingOf(answer.grounding));
+          await refreshTerms();
+        }
         else if (left > 0) setTimeout(() => void check(left - 1), 15000);
         else showPopover(term, `“${term}” is unresolved: no defining reply yet.`, null, false);
       };
       await check(40);
-    } catch { showPopover(term, "Couldn't ask the coding agent.", null, false); setHiddenIfChanged(deps.byId("glossary-popover-ask"), false); }
+    } catch {
+      if ((mine !== generation || !stands())) return;
+      showPopover(term, "Couldn't ask the coding agent.", null, false); setHiddenIfChanged(deps.byId("glossary-popover-ask"), false);
+    }
+  }
+
+  /**
+   * How a linked term stands (`#3462`). The underline follows the standing verdict, because the
+   * linker doesn't know which message a text node will be read in; the popover asks for that
+   * instant and can say better. An older server sends no verdict, and its links keep the plain
+   * underline they always had rather than being marked on a guess.
+   */
+  function dressTermButton(button: HTMLElement, entry: GlossaryTerm): void {
+    const grounding = glossaryGroundingOf(entry.grounding);
+    button.className = grounding && grounding.status !== "grounded"
+      ? "glossary-term glossary-term-ungrounded" : "glossary-term";
+    if (grounding) button.setAttribute("data-grounding", grounding.status);
+    else button.removeAttribute("data-grounding");
   }
 
   function linkTermsIn(root: ParentNode, force = false): void {
@@ -380,7 +668,7 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
       const after = text.slice(at + entry.term.length);
       const button = document.createElement("button");
       button.type = "button";
-      button.className = "glossary-term";
+      dressTermButton(button, entry);
       button.textContent = matched;
       button.setAttribute("data-glossary-term", entry.term);
       const parent = node.parentNode;
@@ -395,19 +683,29 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
 
   /** Read the known terms and link them in the lists; rejects when they could not be read. */
   async function fetchTerms(): Promise<GlossaryTerm[]> {
+    const stands = capture();
+    if (!stands()) return [];
+    const mine = generation;
     const channel = deps.selectedChannelId();
     const answer = (await deps.api(`/api/v1/glossary/terms?channel=${encodeURIComponent(channel)}`, { method: "GET" })) as {
       terms?: GlossaryTerm[];
     };
-    if (channel !== deps.selectedChannelId()) return [];
+    // Another channel's terms, or another credential's, link nothing here.
+    if ((mine !== generation || !stands()) || channel !== deps.selectedChannelId()) return [];
     const list = answer && Array.isArray(answer.terms) ? answer.terms : [];
     for (const id of ["discord-log", "pinned-log"]) {
       const root = document.getElementById(id);
       if (!root) continue;
       for (const button of Array.from(root.querySelectorAll(".glossary-term"))) {
         const held = normalize(button.getAttribute("data-glossary-term") || button.textContent || "");
-        if (termsChannel !== channel || !list.some((entry) => normalize(entry.term) === held)) {
+        const entry = list.find((one) => normalize(one.term) === held);
+        if (termsChannel !== channel || !entry) {
           button.replaceWith(document.createTextNode(button.textContent || ""));
+        } else {
+          // `#3462`: a kept button takes the new verdict where it stands. The linker never
+          // revisits a term it already drew, so a source that moved since the last read would
+          // otherwise keep the plain underline until the row happened to redraw.
+          dressTermButton(button as HTMLElement, entry);
         }
       }
     }
@@ -429,16 +727,71 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     }
   }
 
+  /**
+   * The dated check behind a tapped term (`#3462`). The definition is already on screen from the
+   * term list, so this only fills the verdict in — for the tapped message's instant, since which
+   * meaning of a dependency stood changes inside an interval and the list's standing verdict
+   * could be true of today and false of the message being read. A check that couldn't be read
+   * says so where it stands; it never falls back to the standing verdict, which would be an
+   * answer about a different date wearing this one's clothes.
+   */
+  async function loadGrounding(term: string, at: number, token: number, channel: string): Promise<void> {
+    const stands = capture();
+    if (!stands()) return;
+    const mine = generation;
+    let state: GroundingState;
+    try {
+      const answer = (await deps.api(
+        `/api/v1/channels/${encodeURIComponent(channel)}/glossary/grounding`
+        + `?term=${encodeURIComponent(term)}&at_ms=${encodeURIComponent(String(at))}`,
+        { method: "GET" },
+      )) as { grounding?: unknown };
+      const grounding = glossaryGroundingOf(answer?.grounding);
+      state = grounding
+        ? { kind: "ready", grounding }
+        : { kind: "unchecked", note: "Dependencies weren't checked for this message." };
+    } catch {
+      state = { kind: "unchecked", note: "Dependencies weren't checked for this message." };
+    }
+    // Another credential, another channel or another popover owns the screen now.
+    if ((mine !== generation || !stands()) || token !== popoverToken || channel !== deps.selectedChannelId()) return;
+    if (popover().hidden) return;
+    renderGrounding(state);
+    placePopover();
+  }
+
+
+  /**
+   * This channel's recent Daily runs (`#3457`), read fresh at every panel open. The channel and
+   * the credential are both captured first, as the term list captures them, because unknown words
+   * from another channel would be worse than none at all.
+   */
+  async function fetchUnderstanding(): Promise<GlossaryUnderstanding | null> {
+    const stands = capture();
+    if (!stands()) return null;
+    const mine = generation;
+    const channel = deps.selectedChannelId();
+    if (!channel) return null;
+    const answer = await deps.api(
+      `/api/v1/channels/${encodeURIComponent(channel)}/glossary/understanding?days=7`,
+      { method: "GET" },
+    );
+    if ((mine !== generation || !stands()) || channel !== deps.selectedChannelId()) return null;
+    return glossaryUnderstandingOf(answer);
+  }
+
   // `#2233 vibe-talk-glossary-popup`. The full-screen glossary; it reads the same term list, fresh at
   // every open, and links the lists with it as a lookup does.
   const panel = createGlossaryPanel({
     byId: deps.byId,
     loadTerms: () => fetchTerms(),
+    loadUnderstanding: () => fetchUnderstanding(),
     openDocument: (key) => deps.openDocument(key),
     jumpToMessage: (ref) => deps.jumpToMessage(ref),
     scheduleBackSync: () => deps.scheduleBackSync?.(),
     hiddenNorms,
     unhide: unhideTerm,
+    captureCredential: deps.captureCredential,
   });
 
   // Terms load lazily on first selection, never at page load: a page that
@@ -488,7 +841,23 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
   listen<MouseEvent>(deps.byId("glossary-popover-ask"), "click", () => void askAgent());
   listen<MouseEvent>(deps.byId("glossary-popover-delete"), "click", () => {
     const term = popoverTerm; const channel = deps.selectedChannelId(); if (!term || !channel) return;
-    void deps.api(`/api/v1/channels/${encodeURIComponent(channel)}/glossary/delete`, { method: "POST", body: { selected: term, term } }).then(async () => { closePopover(); await refreshTerms(); });
+    const stands = capture();
+    if (!stands()) return;
+    const mine = generation;
+    void deps.api(`/api/v1/channels/${encodeURIComponent(channel)}/glossary/delete`, { method: "POST", body: { selected: term, term } }).then(async () => {
+      // The refresh behind a delete is a fresh read (`#3469` review): a
+      // forgotten credential's delete doesn't earn the next token one.
+      if ((mine !== generation || !stands())) return;
+      closePopover(); await refreshTerms();
+    }, () => {
+      // The store can refuse a deletion (`#3456`: a store it can't normalize refuses
+      // every append), and the reader is owed that in the popover, with the term still
+      // standing, rather than a throw nobody sees.
+      if (mine === generation && stands()) {
+        deps.byId("glossary-popover-state").textContent =
+          `Couldn't delete “${term}”: the glossary store didn't finish the deletion, so the term is still there.`;
+      }
+    });
   });
   listen<MouseEvent>(deps.byId("glossary-popover-close"), "click", () => closePopover());
   // `#2233`. The Glossary button: the popover gives way to the full-screen glossary, at the term the
@@ -534,7 +903,23 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
         const rect = termButton.getBoundingClientRect();
         anchor = { top: rect.top, left: rect.left, bottom: rect.bottom };
         popoverOpener = held;
-        showPopover(entry.term, entry.definition, entry.source, false, true);
+        const at = tappedMessageAt(held);
+        const dated = glossaryMeaningAt(entry, at);
+        // `#3462`: a dated message gets a dated check behind the definition. An older server
+        // sent no standing verdict either, so there's no route to ask and the popover says the
+        // dependencies weren't checked instead of spending a request on a 404. A message
+        // nothing dates reads the standing verdict the list already carried.
+        const standing = glossaryGroundingOf(entry.grounding);
+        const token = showPopover(
+          entry.term,
+          dated?.meaning.definition ?? entry.definition,
+          dated ? dated.meaning.source : entry.source,
+          false,
+          true,
+          glossaryMeaningNote(entry, at),
+          at !== null && standing ? { kind: "loading" } : groundingOf(entry.grounding),
+        );
+        if (at !== null && standing) void loadGrounding(entry.term, at, token, termsChannel);
       }
       return;
     }
@@ -599,6 +984,52 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
       : null;
   if (observer && log) observer.observe(log, { childList: true, subtree: true });
 
+  function forget(): void {
+    generation += 1;
+    panel.forget();
+    terms = [];
+    byNorm = new Map();
+    termsChannel = "";
+    termsAskedFor = "";
+    pendingInfo = null;
+    lastRange = null;
+    anchor = null;
+    popoverTerm = null;
+    popoverOpener = null;
+    popoverSource = null;
+    skippedForSelection.clear();
+    changedRows.clear();
+    // The links come off whichever lists still stand, since each button names
+    // its term in an attribute the row's own clearing may not have reached
+    // yet; the words under one are the row's, and the row's owner takes them.
+    for (const id of ["discord-log", "pinned-log"]) {
+      const root = document.getElementById(id);
+      if (!root) continue;
+      for (const button of Array.from(root.querySelectorAll(".glossary-term"))) {
+        button.replaceWith(document.createTextNode(button.textContent || ""));
+      }
+    }
+    // Blanked, not only hidden (`#3469` review): `closePopover` keeps the term,
+    // its definition, the candidate and the source's address where the next
+    // open, or anyone inspecting the page, would still find them.
+    deps.byId("glossary-popover-state").textContent = "";
+    deps.byId("glossary-popover-term").textContent = "";
+    deps.byId("glossary-popover-body").textContent = "";
+    // `#3462`: the dependencies go with the definition, rows and all, and a dated check still
+    // on the wire finds its token moved when it lands.
+    popoverToken += 1;
+    renderGrounding(null);
+    deps.byId("glossary-candidate").value = "";
+    const link = deps.byId("glossary-popover-link");
+    link.textContent = "";
+    for (const name of ["href", "target", "rel", "data-glossary-doc", "data-msg"]) link.removeAttribute(name);
+    for (const id of ["glossary-popover-source", "glossary-candidate-row", "glossary-popover-ask",
+      "glossary-popover-hide", "glossary-popover-delete"] as const) {
+      setHiddenIfChanged(deps.byId(id), true);
+    }
+    closePopover();
+  }
+
   hiddenList = readHidden();
   renderHiddenSettings();
   return {
@@ -606,6 +1037,7 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     applyHiddenTerms() { hiddenList = readHidden(); applyHiddenToLists(); },
     panelOpen: () => panel.isOpen(),
     closePanel: () => panel.close(),
+    forget,
     unmount() {
       observer?.disconnect();
       panel.unmount();

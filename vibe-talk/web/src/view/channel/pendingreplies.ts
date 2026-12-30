@@ -69,6 +69,7 @@ export interface PendingRepliesDependencies {
   scroller?(): HTMLElement | null;
   /** `act`, bound to the column it is made in, for a step that runs after a wait (`inThisColumn`). */
   keepColumn?(act: () => void): () => void;
+  captureCredential?(): () => boolean;
 }
 
 /** The boxes' commands. */
@@ -84,6 +85,12 @@ export interface PendingReplies {
   isBox(node: Element | null | undefined): boolean;
   /** The message id of the last row drawn above the boxes: where the first reply the read brings lands after. */
   heldBefore(): string | null;
+  /**
+   * Forget the layout, what was asked, and the boxes in the working column (`#3469`): a layout
+   * is drawn under one toggle state, and a shortfall remembered from it would keep boxes
+   * standing for replies the reader just hid. Call it in each column; the state goes once.
+   */
+  forget(): void;
 }
 
 /** Make the boxes' owner. */
@@ -225,6 +232,8 @@ export function createPendingReplies(deps: PendingRepliesDependencies): PendingR
   let layoutAsked: string | null = null;
   /** How many of the layout's entries were held when it landed (`#2846`): bodies landing since move it. */
   let layoutHeld = 0;
+  /** Moved by `forget`, so a layout asked before it prices nothing. */
+  let layoutGeneration = 0;
 
   /** The box set for `thread`'s `missing` replies: priced one per reply when its layout has landed. */
   function planFor(thread: string, missing: number, readComing: boolean): PendingRepliesPlan | null {
@@ -256,13 +265,17 @@ export function createPendingReplies(deps: PendingRepliesDependencies): PendingR
   }
 
   /** Ask the server for `thread`'s layout once per shortfall, and price the boxes by it when it lands. */
-  function askLayout(thread: string, missing: number): void {
+  function askLayout(thread: string, missing: number, heldStands?: () => boolean): void {
+    const stands = heldStands ?? (deps.captureCredential?.() ?? (() => true));
+    if (!stands()) return;
     const key = `${thread}|${missing}`;
     if (!deps.readLayout || layoutAsked === key) return;
     layoutAsked = key;
+    const generation = layoutGeneration;
     let answered: PendingRepliesLayout | null = null;
     // In the column that asked: the answer lands in a later task, which starts in the left one.
     const landed = (): void => {
+      if (generation !== layoutGeneration || !stands()) return;
       if (!answered || !Array.isArray(answered.entries) || !answered.entries.length) return;
       layout = { thread, entries: answered.entries };
       layoutHeld = deps.heldIds ? answered.entries.filter((entry) => deps.heldIds!().has(String(entry.id))).length : 0;
@@ -288,6 +301,8 @@ export function createPendingReplies(deps: PendingRepliesDependencies): PendingR
   let asked: string | null = null;
 
   function sync(options: { read?: boolean } = {}): void {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     const box = container();
     if (!box) return;
     const thread = deps.openThread();
@@ -315,8 +330,13 @@ export function createPendingReplies(deps: PendingRepliesDependencies): PendingR
       asked = `${thread}|${missing}`;
       deps.oweRead();
       // The layout goes out before the bodies' read, so it can price the boxes before they fill.
-      askLayout(thread as string, missing);
+      askLayout(thread as string, missing, stands);
+      // The layout ask captures synchronously (`#3469`); a forget
+      // nested in it mustn't leave the bodies' read to go out under
+      // the unproved replacement.
+      if (!stands()) return;
       deps.readThread();
+      if (!stands()) return;
     }
     // Nothing to draw is decided before anything is measured: a sync on every view switch and read
     // landing must cost no layout reads unless boxes really stand.
@@ -341,7 +361,7 @@ export function createPendingReplies(deps: PendingRepliesDependencies): PendingR
     if (listOf(box) && !drawnAs(box, plan)) reprice(box, plan);
     else draw(box, plan);
     // Asked as the boxes first stand, before the read that brings the bodies is sent.
-    askLayout(thread, missing);
+    askLayout(thread, missing, stands);
   }
 
   function firstBox(): HTMLElement | null {
@@ -366,5 +386,15 @@ export function createPendingReplies(deps: PendingRepliesDependencies): PendingR
     return null;
   }
 
-  return { sync, firstBox, isBox, heldBefore };
+  function forget(): void {
+    layoutGeneration += 1;
+    layout = null;
+    layoutAsked = null;
+    layoutHeld = 0;
+    asked = null;
+    const box = container();
+    if (box) clear(box);
+  }
+
+  return { sync, firstBox, isBox, heldBefore, forget };
 }

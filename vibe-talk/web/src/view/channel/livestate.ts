@@ -25,6 +25,12 @@ export interface LiveStateDependencies {
   renderChannelFreshness(): void;
   connectionLive(): void;
   liveFollow: LiveFollowSwitch;
+  /**
+   * A stream just started (`#3469` review): the page re-arms the hidden close timer
+   * where the page is hidden, so a stream a synced toggle or a late capability started
+   * in a pocket doesn't outlive the policy that closed its predecessor.
+   */
+  noteStreamStarted?(): void;
 }
 
 /** The live state: the relay mode and its controls, and the followed stream's switches. */
@@ -236,6 +242,13 @@ export function createLiveState(deps: LiveStateDependencies): LiveState {
    */
   function startChannelStream(channelId: string | null = null, resumeFrom: string | null = null): void {
     deps.liveFollow.start(channelId, resumeFrom);
+    // Here, in the one place streams start, rather than in a caller: settings sync
+    // still ticks while hidden, so another device's system-messages toggle arrives
+    // with the stream long closed and its timer spent, and a late capability reaches
+    // the same state through client-config's start. The follow sets its channel
+    // synchronously, so the hidden owner sees the stream; a timer already armed keeps
+    // the deadline it had, and a call listening still keeps the stream.
+    deps.noteStreamStarted?.();
   }
 
   return {

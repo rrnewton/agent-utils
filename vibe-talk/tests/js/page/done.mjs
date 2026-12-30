@@ -1204,7 +1204,7 @@ test("r REPLIES with the box ready; p pins; . opens the ⋯ menu on its first it
   assert.ok(row, "the row went");
 });
 
-const ANSWERED_HOOK = "      if (entry.marksRead) deps.markSentRead(entry);\n";
+const ANSWERED_HOOK = "      if (entry.marksRead && !askOnly) deps.markSentRead(entry);\n";
 
 test("`#256 reply-marks-read`: a SENT reply marks the message it answers Done — the button, the look, the server and the Undo chip agree, and Undo puts it back", async () => {
   const run = async (script) => {
@@ -1259,7 +1259,7 @@ test("`#256 reply-marks-read`: the reply's Done is the Done button's own act, ca
   assert.match(PAGE_CODE, /async function markAnsweredDone\([\s\S]*?deps\.toggleArchived\(/,
     "the reply's Done does not go through the act the Done button and the swipe use");
   // `#300 reply-marks-read`: through the one act that marks a confirmed send read.
-  assert.match(PAGE_CODE, /async function markSentRead\([\s\S]*?await markAnsweredDone\(entry\.channel, id\)/,
+  assert.match(PAGE_CODE, /async function markSentRead\([\s\S]*?await markAnsweredDone\(entry\.channel, id, stands\)/,
     "a confirmed send's read does not begin with the reply's Done");
   assert.equal(PAGE_CODE.split("markAnsweredDone(").length - 1, 3, "the reply's Done is called from more than one place");
   // Once, in the send's success, after the posted parts are drawn and before anything can fail it.
@@ -1436,7 +1436,7 @@ test("`#245 done-feedback`: a SENT reply's Done draws its moment on the row it a
   assert.equal(sideRow(two, "201").hasAttribute("data-done-flash"), false, "the thread's root was drawn as marked");
 
   // THE CONTROL: the reply's Done handed no row, as it was, marks the message and draws no moment.
-  const control = await run(await brokenModule([{ file: "src/view/channel/sentread.ts", find: "deps.toggleArchived(ids, found ? found.row : null)", replace: "deps.toggleArchived(ids)" }]));
+  const control = await run(await brokenModule([{ file: "src/view/channel/sentread.ts", find: "deps.toggleArchived(ids, found ? found.row : null, { answered: true })", replace: "deps.toggleArchived(ids, null, { answered: true })" }]));
   await replyAndSend(control, target, "answering the open one");
   assert.equal(rowWithId(control, target).getAttribute("data-archived"), "true", "the control made no Done");
   assert.equal(rowWithId(control, target).hasAttribute("data-done-flash"), false,
@@ -1453,9 +1453,9 @@ test("`#245 done-feedback`: a SENT reply's Done draws its moment on the row it a
 // unread counts — with no read.
 
 /** The line in `dismissMessages` that brings the views held into line, taken out for a negative control. */
-const DONE_FOLLOWS = ["      deps.followDoneEverywhere(requested, column);\n      // Before the redraw", "      // Before the redraw"];
+const DONE_FOLLOWS = ["      if (credentialStands()) deps.followDoneEverywhere(requested, column);\n      // Before the redraw", "      // Before the redraw"];
 /** ...the same in `restoreMessages`. */
-const UNDO_FOLLOWS = ["      deps.followDoneEverywhere(restored, column);\n      if (deps.lastDismissal", "      if (deps.lastDismissal"];
+const UNDO_FOLLOWS = ["      if (credentialStands()) deps.followDoneEverywhere(restored, column);\n      if (deps.lastDismissal", "      if (deps.lastDismissal"];
 /** The check that draws a held view's rows again as it is shown, where they say otherwise than its copy. */
 const HELD_REDRAWS = ["    if (!caughtUp && (held.readMode !== deps.readMode() || deps.rowsMissDone())) deps.renderCachedTimeline();",
   "    if (!caughtUp && held.readMode !== deps.readMode()) deps.renderCachedTimeline();"];
@@ -1565,9 +1565,9 @@ test("`#306 done-stale-across-views`: a Done or an Undo the server refuses is ta
   assert.equal(doneDrawn(await run("dismiss"), "201"), "false", "a Done the server refused shows in All as made");
   assert.equal(doneDrawn(await run("restore"), "201"), "true", "an Undo the server refused shows in All as made");
   // THE CONTROLS: without the failure taken back in the views held, each shows in All as made.
-  const done = await run("dismiss", await brokenDoneAct(["      deps.followDoneEverywhere(requested, column);\n      renderTodoControls();", "      renderTodoControls();"]));
+  const done = await run("dismiss", await brokenDoneAct(["      if (credentialStands()) deps.followDoneEverywhere(requested, column);\n      renderTodoControls();", "      renderTodoControls();"]));
   assert.equal(doneDrawn(done, "201"), "true", "without the take-back reaching the views held the refused Done did not show, so this test cannot see it");
-  const undo = await run("restore", await brokenDoneAct(["      deps.followDoneEverywhere(restored, column);\n      renderTodoControls();", "      renderTodoControls();"]));
+  const undo = await run("restore", await brokenDoneAct(["      if (credentialStands()) deps.followDoneEverywhere(restored, column);\n      renderTodoControls();", "      renderTodoControls();"]));
   assert.equal(doneDrawn(undo, "201"), "false", "without the take-back reaching the views held the refused Undo did not show, so this test cannot see it");
 });
 
@@ -2428,7 +2428,7 @@ function slipBefore(script, line, nth = 1) {
 }
 
 /** The last line a Done draws before its write is queued, and the same for an Undo. */
-const BEFORE_DONE_WRITE = "      const writing = queueInboxWrite(async () => {\n        const route = `/api/v1/channels/";
+const BEFORE_DONE_WRITE = "      const writing = queueInboxWrite(credentialStands, async () => {\n        const route = `/api/v1/channels/";
 const BEFORE_UNDO_WRITE = "      deps.setStatus(saidBack);";
 /** The line after an Undo's notes, before its `try`: a slip there is one nothing takes back, as before. */
 const UNDO_OUTSIDE_TRY = "    // `#229 desktop-two-column`. Put back in the other column as well.\n";
@@ -2436,9 +2436,11 @@ const UNDO_OUTSIDE_TRY = "    // `#229 desktop-two-column`. Put back in the othe
  * A Done's `catch` letting a slip through untouched, as when the lines before the write were outside the
  * `try`, and its `finally` ending the wait on it (`saved`) or, as then, not: for negative controls.
  */
-const DONE_CATCH = "      if (deps.statusSays(saidAtOnce)) deps.dismissStatus();\n      // Only what the server did not take is taken back: the batches before the one that failed are\n";
+// Past the credential's own branch (`#3469` fold), since a slip under a live
+// token is still the ordinary take-back this control removes.
+const DONE_CATCH = "      // Only what the server did not take is taken back: the batches before the one that failed are\n";
 const DONE_SLIP_UNTAKEN = [DONE_CATCH, `${DONE_CATCH}      if (error.message === "a slip in the page") throw error;\n`];
-const DONE_SAVED = "      saved();\n    }\n    settleInboxWrite(requested, true, new Set(requested));\n";
+const DONE_SAVED = "      saved();\n    }\n    const stored = (payload.messages || requested).map(String);\n";
 const DONE_SLIP_UNSAVED = [DONE_SAVED, DONE_SAVED.replace("      saved();", "      if (globalThis.slipReached !== 1) saved();")];
 /** The ledger settled for a slip too, in each act's `catch`: for negative controls, left out for a slip only. */
 const DONE_SLIP_SETTLES = ["      const stands = settleInboxWrite(requested, true, kept, sent);\n",

@@ -472,6 +472,33 @@ export function gapActualAt(heightPx: number, basePx: number, mediumPx: number):
   return Math.round(heightPx * mediumPx / basePx);
 }
 
+/**
+ * One channel-layout flag word, unpacked (src/channel_layout.rs): the bits in
+ * the order the server sets them, bit 9 (`#3469`) included, so the knowledge
+ * that a stretch holds infrastructure isn't thrown away where the word is
+ * read. A system row carries neither Done nor noise nor blank beside that
+ * bit, because it has no read state to price.
+ *
+ * Nothing draws a placeholder from this yet, and that's deliberate. What
+ * stands on screen for a stretch the page hasn't brought is one aggregate
+ * seam saying how many messages aren't loaded, which is already neutral
+ * about read state and carries no `data-id`, so keys and folds skip it; a
+ * per-message placeholder invented to spend the bit would be a worse list.
+ * Pricing reads `long` and `attachments` and stops at its cap, so it can't
+ * count the system rows in a stretch honestly either.
+ */
+export function channelLayoutFlags(word: number): {
+  long: boolean; attachments: boolean; root: boolean; done: boolean; partial: boolean;
+  bot: boolean; noise: boolean; blank: boolean; reacted: boolean; system: boolean;
+} {
+  const flags = Number(word) || 0;
+  const bit = (at: number): boolean => (flags & (1 << at)) !== 0;
+  return {
+    long: bit(0), attachments: bit(1), root: bit(2), done: bit(3), partial: bit(4),
+    bot: bit(5), noise: bit(6), blank: bit(7), reacted: bit(8), system: bit(9),
+  };
+}
+
 /** One layout chunk's pricing inputs, as the channel layout read answers them (newest first). */
 export interface GapLayoutEntries {
   readonly length_utf16: readonly number[];
@@ -496,12 +523,12 @@ export function gapHeightFromLayout(entries: GapLayoutEntries, count: number, ba
   let heightPx = 0;
   let priced = 0;
   while (priced < count && priced < held) {
-    const flags = Number(entries.flags[priced]) || 0;
+    const flags = channelLayoutFlags(entries.flags[priced] as number);
     heightPx += layoutReplyPx({
       id: "",
       length_utf16: Number(entries.length_utf16[priced]) || 0,
       lines: Number(entries.lines[priced]) || 1,
-      flags: { long: (flags & 1) !== 0, attachments: (flags & 2) !== 0 },
+      flags: { long: flags.long, attachments: flags.attachments },
     }, basePx);
     priced += 1;
     if (heightPx >= cap) break;

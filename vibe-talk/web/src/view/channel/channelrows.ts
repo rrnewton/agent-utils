@@ -16,8 +16,9 @@ import { editedTitle, messageDate, messageTimeLabel, shortLocalTime } from "../.
 import { createRowMenus } from "./rowmenu.ts";
 import type { RowMenus } from "./rowmenu.ts";
 import { renderedText } from "./text.ts";
-import { isPlacedHit, patchRows, rowMessages } from "./rows.ts";
+import { dressSystemMark, isPlacedHit, patchRows, rowMessages, systemChip } from "./rows.ts";
 import type { DressPass } from "./rowdress.ts";
+import { isSystemMessage, systemKind } from "../../core/channels/index.ts";
 import type { ReplyTally } from "../../core/channels/index.ts";
 import { EDITED_MARK, timeNode } from "./time.ts";
 
@@ -117,6 +118,8 @@ export interface ChannelRowsDependencies extends ChannelRenderPassDependencies {
   scheduleBackSync(): void;
   guardQuietly<T>(fn: () => T): (...args: unknown[]) => Promise<unknown>;
   markReadUpstream(id: string): Promise<unknown>;
+  /** Capture the credential an act belongs to (`#3469` fold); required. */
+  captureCredential(): () => boolean;
   storedSlackOpen(): string;
   isPinnedId(id: unknown): boolean;
   togglePin(messages: Message[]): Promise<unknown>;
@@ -234,7 +237,11 @@ export function createChannelRows(deps: ChannelRowsDependencies): ChannelRows {
   }
 
   function hiddenEmpty(message: Message): boolean {
-    return deps.hideEmptyOn() && emptyMessage(message);
+    // `#3469`: a blank envelope is still the record the reader asked to
+    // see. The server already clears its layout blank bit, but blankness
+    // is worked out again here from the words, so the stamp is asked here
+    // too — Hide empty shouldn't make shown infrastructure vanish.
+    return !isSystemMessage(message) && deps.hideEmptyOn() && emptyMessage(message);
   }
 
   function glom(messages: Message[]): Message[][] {
@@ -306,7 +313,9 @@ export function createChannelRows(deps: ChannelRowsDependencies): ChannelRows {
     pinChip.hidden = true;
     pinChip.textContent = "Pinned";
     const edited = editedMark(messages);
-    meta.append(author, stamp, ...(edited ? [edited] : []), pinChip);
+    // `#3469`: System beside Pinned, before the labels. Hidden until the
+    // dress says so, as Pinned is.
+    meta.append(author, stamp, ...(edited ? [edited] : []), systemChip(), pinChip);
     // `#1825 vibe-talk-hashtag-labels`: the row's labels as chips in the meta
     // line, styled like Pinned (gold stays Pinned-only). The labels are the
     // server's derivation, served with the message; clicking one filters.
@@ -974,6 +983,21 @@ export function createChannelRows(deps: ChannelRowsDependencies): ChannelRows {
     rescue.hidden = !messages.every((m) => isNoise(m as never));
     rescue.addEventListener("click", deps.inThisColumn(() => deps.guardQuietly(() => deps.markNotNoise(ids))()));
     acts.append(rescue, done);
+    // `#3469` review: marked where the row is built, not only where a dress
+    // pass reaches it. A same-channel far search hit is this same card
+    // placed among the loaded rows, and the render pass deliberately never
+    // dresses a placed hit (`#2422`), so waiting for that pass left a weekly
+    // card with no chip, a visible Done, and no `data-system` for the keys,
+    // the sweep or Shift+E to read. The dress still revisits a kept row, so
+    // a classification that moves doesn't leave this first answer standing.
+    // Every constituent, as the dress judges it: a mixed row's ordinary half
+    // still wants its Done.
+    const systemRow = messages.length > 0 && messages.every(isSystemMessage);
+    dressSystemMark(li, systemRow ? systemKind(messages[0]) : null);
+    if (systemRow) {
+      done.hidden = true;
+      rescue.hidden = true;
+    }
     deps.swipeable(li, messages);
     deps.searchable(li, message.author, text, ...deps.anchorsIn(body).map((link) => link.href));
     deps.drawLinkedOn(li, messages.map((one) => String(one.id)));
@@ -991,17 +1015,28 @@ export function createChannelRows(deps: ChannelRowsDependencies): ChannelRows {
   }
 
   async function markReadThroughHere(row: HTMLElement, upstreamId: string): Promise<void> {
+    const stands = deps.captureCredential();
+    if (!stands()) return;
     const thread = row.getAttribute("data-unpack-thread");
     const main = row.hasAttribute("data-main-row");
     const rows = [...((row.parentNode || el("discord-log")) as HTMLElement).children]
       .filter((one) => (main ? one.hasAttribute("data-main-row") : thread === null || one.getAttribute("data-unpack-thread") === thread));
     const at = rows.indexOf(row);
     if (at < 0) return;
-    const covered = rows.slice(0, at + 1).flatMap((one) => deps.idsOf(one));
+    // `#3469`: infrastructure in the stretch, the boundary itself included,
+    // isn't covered. The act still works with a system row as its boundary —
+    // the server's bankruptcy accepts one and skips the system ids — but the
+    // covered set, the count this says and what it waits for all have to
+    // leave them out, or `doneHeldHere` answers false for a Done nobody
+    // could make and the upstream half is refused with a confusing message.
+    const systemIds = new Set(rows.slice(0, at + 1)
+      .flatMap((one) => rowMessages(one)).filter(isSystemMessage).map((message) => String(message.id)));
+    const covered = rows.slice(0, at + 1).flatMap((one) => deps.idsOf(one))
+      .filter((id) => !systemIds.has(id));
     const ids = covered.filter((id) => !deps.archived().has(id));
     const channel = String(deps.selectedChannelId());
     const onTheirWay = [...deps.onTheirWay()];
-    const waitingFor = [...new Set([...covered, ...onTheirWay])];
+    const waitingFor = [...new Set([...covered, ...onTheirWay.filter((id) => !systemIds.has(id))])];
     if (ids.length) {
       deps.flashDone(row);
       try {
@@ -1023,9 +1058,11 @@ export function createChannelRows(deps: ChannelRowsDependencies): ChannelRows {
         }
         return;
       }
+      if (!stands()) return;
       await deps.markReadUpstream(upstreamId);
       upstream = true;
     }
+    if (!stands()) return;
     deps.setStatus(upstream ? `Marked ${count} read here and in ${service}.` : `Marked ${count} read.`);
   }
 

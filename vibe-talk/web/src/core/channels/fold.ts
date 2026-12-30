@@ -22,6 +22,7 @@ import {
   upsertMessage,
   upsertThread,
 } from "./incremental.ts";
+import { isSystemThread, purgeSystem, withoutSystem } from "./system.ts";
 
 /** A row of either list the store holds. */
 type Row = Message | ThreadSummary;
@@ -66,6 +67,29 @@ function withoutTranscripts(
     }),
     threads: summaries.filter((summary) => !isTranscriptSummary(summary)),
   };
+}
+
+/**
+ * Take system traffic out of an answer before it folds, while the reader has it hidden
+ * (`#3469`): a second line of defence behind the request epoch, as transcripts have above.
+ * The central client already discards an answer that was on the wire when the toggle moved
+ * and asks again, so this catches what that can't see — a page a longer read was already
+ * holding when the toggle moved, say, or a landing nobody thought to guard. It isn't a
+ * substitute for the epoch, because the showing direction has nothing to filter, and an
+ * answer's covers and cursors would still be the other state's. Anything the store already
+ * holds of it goes too, so a fold heals a store a live arrival filled.
+ */
+function scrubSystem(canon: ChannelCanon, payload: TimelineResponse, shown: boolean): void {
+  if (shown) return;
+  purgeSystem(canon);
+  const clean = withoutSystem(payload.messages || [],
+    [...(payload.threads || []), ...(payload.thread ? [payload.thread] : [])]);
+  payload.messages = clean.messages;
+  payload.threads = (payload.threads || []).filter((summary) =>
+    !isSystemThread(summary) && !clean.dropped.has(String(summary.id)));
+  if (payload.thread && (isSystemThread(payload.thread) || clean.dropped.has(String(payload.thread.id)))) {
+    payload.thread = null;
+  }
 }
 
 
@@ -522,6 +546,8 @@ export interface DeltaFoldDependencies {
   markUnchanged(): void;
   /** When the server says the delta is complete up to, if old enough to say so (`staleAsOf`). */
   staleAsOf(): number | null;
+  /** Whether system messages are shown (`#3469`). Absent: shown, so nothing is scrubbed. */
+  systemShown?(): boolean;
 }
 
 /**
@@ -572,6 +598,7 @@ export function foldDeltaIn(
   payload.messages = cleanDelta.messages;
   payload.threads = cleanDelta.threads;
   if (payload.thread && isTranscriptSummary(payload.thread)) payload.thread = null;
+  scrubSystem(canon, payload, deps.systemShown ? deps.systemShown() : true);
   const unfiltered = (payload.messages || []).filter((message) => !removedSince(canon, String(message.id), number));
   const before = heldCopies(canon, unfiltered);
   // `#408 copy-upstream-link`: as in `foldLiveMessage`, a copy formed without the message's
@@ -665,6 +692,8 @@ export interface PageFoldInDependencies {
   foldReadState(): void;
   /** What the page says of the replies the store lacks, `before` its copies were folded (`noteReplyGaps`). */
   noteReplyGaps(before: Map<string, Message>): void;
+  /** Whether system messages are shown (`#3469`). Absent: shown, so nothing is scrubbed. */
+  systemShown?(): boolean;
 }
 
 /**
@@ -695,6 +724,7 @@ export function foldPageIn(
   payload.messages = cleanPage.messages;
   payload.threads = (payload.threads || []).filter((summary) => !isTranscriptSummary(summary));
   if (payload.thread && isTranscriptSummary(payload.thread)) payload.thread = null;
+  scrubSystem(canon, payload, deps.systemShown ? deps.systemShown() : true);
   // `#611 timeline-read-failures`. A page the server answered from its own copy, the chat service
   // having failed or kept it waiting, adds and updates rows and answers for nothing it lacks: the
   // copy may have gaps and may lag. Nor does it move a view already covered, its forward cursor or

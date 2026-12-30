@@ -104,6 +104,7 @@ export interface RepliesWalkDependencies {
   failed(): void;
   /** What an ended walk says under its control (`repliesWalkNote`). */
   ending(walk: RepliesWalkState, reason: string, failure: unknown): string;
+  captureCredential?(): () => boolean;
 }
 
 /** The walk's commands and questions. */
@@ -146,7 +147,9 @@ export function createRepliesWalk(deps: RepliesWalkDependencies): RepliesWalk {
   }
 
   function search(): Promise<void> {
-    if (!deps.offered() || repliesWalk !== null) return Promise.resolve();
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands() || !deps.offered() || repliesWalk !== null) return Promise.resolve();
+    const mine = (walk: RepliesWalkState): boolean => holds(walk) && stands();
     // One at a time on the page: a column's walk ends, and is waited for, so two reads never overlap. A
     // filter change's walk back gives way.
     const others = deps.endOthers();
@@ -197,7 +200,7 @@ export function createRepliesWalk(deps: RepliesWalkDependencies): RepliesWalk {
         // fetching budget, any more than a pending answer is one of its pages.
         let pendingMs = 0;
         while (walk.pages < deps.pages) {
-          if (!holds(walk) || walk.stopping) break;
+          if (!mine(walk) || walk.stopping) break;
           if (deps.allLoaded()) {
             reason = "start";
             break;
@@ -213,6 +216,9 @@ export function createRepliesWalk(deps: RepliesWalkDependencies): RepliesWalk {
           }
           walk.cursorRead = walk.cursorRead || owed;
           deps.render();
+          // `#3469`: held again after the render and before the read it
+          // starts, as the other searches ask their ticket there.
+          if (!mine(walk) || walk.stopping) break;
           const held = owed ? deps.heldNow() : null;
           const cursor = walk.cursor;
           let page: RepliesPage | null = null;
@@ -221,7 +227,7 @@ export function createRepliesWalk(deps: RepliesWalkDependencies): RepliesWalk {
             const answer = await deps.read(walk.channel, owed ? null : String(cursor),
               walk.controller ? walk.controller.signal : undefined);
             if (!owed) last = deps.now() - began;
-            if (!holds(walk)) break;
+            if (!mine(walk)) break;
             // `#2843`: an empty step at the same cursor is no page. Pending:
             // the server's walk is fetching it, so ask again on the clock,
             // bounded, spending neither a page nor the fetching budget.
@@ -235,7 +241,7 @@ export function createRepliesWalk(deps: RepliesWalkDependencies): RepliesWalk {
               const waiting = deps.now();
               await new Promise<void>((resolve) => { deps.clock.setTimeout(resolve, REPLIES_PENDING_RECHECK_MS); });
               pendingMs += deps.now() - waiting;
-              if (!holds(walk) || walk.stopping) break;
+              if (!mine(walk) || walk.stopping) break;
               continue;
             }
             if (empty && typeof answer.refresh_failed === "string") {
@@ -246,6 +252,7 @@ export function createRepliesWalk(deps: RepliesWalkDependencies): RepliesWalk {
           if (page === null) break;
           if (!owed) walk.pages += 1;
           deps.fold(page, owed, held, walk);
+          if (!mine(walk)) break;
           note(page);
           walk.cursor = page.has_more === true ? page.next_before || null : null;
           if (!owed) {
@@ -260,7 +267,7 @@ export function createRepliesWalk(deps: RepliesWalkDependencies): RepliesWalk {
         if (walk.stopping) reason = "stopped";
         else if (reason === "done" && deps.allLoaded()) reason = "start";
       } catch (error) {
-        if (walk.ended || walk.stopping || (walk.controller && walk.controller.signal.aborted)) {
+        if (!stands() || walk.ended || walk.stopping || (walk.controller && walk.controller.signal.aborted)) {
           reason = walk.stopping ? "stopped" : "done";
         } else {
           reason = "failed";
@@ -273,12 +280,12 @@ export function createRepliesWalk(deps: RepliesWalkDependencies): RepliesWalk {
       } finally {
         if (repliesWalk === walk) {
           // A walk another search, another list or another channel has taken over from says nothing there.
-          const stands = holds(walk);
-          if (stands) count();
+          const standing = mine(walk);
+          if (standing) count();
           repliesWalk = null;
-          const text = stands ? deps.ending(walk, reason, failure) : "";
+          const text = standing ? deps.ending(walk, reason, failure) : "";
           repliesNote = text ? { key: walk.key, text } : null;
-          deps.render();
+          if (stands()) deps.render();
         }
       }
     })();

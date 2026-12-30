@@ -19,7 +19,8 @@ export interface CardRefreshDependencies {
   /** Forget when this channel's Threads list was last read. */
   forgetThreadRead(channel: string): void;
   /** Read the Threads list again. */
-  refreshThreadDirectory(): Promise<void>;
+  refreshThreadDirectory(): Promise<boolean>;
+  captureCredential?(): () => boolean;
   /** Draw the thread heading again. */
   renderThreadHeading(): void;
   /** Draw the side column again. */
@@ -49,10 +50,19 @@ export interface CardRefresh {
    * the count it came to. Never in a text field, where the chord is the field's.
    */
   collapsedLinesFromKeyboard(direction: 1 | -1, target: unknown): boolean;
+  /**
+   * The credential is gone (`#3469` review): a re-read already under way draws
+   * nothing when it settles. The read itself belongs to the thread list and
+   * its own generation, but the heading, side column and reply links behind
+   * it don't, and redrawing them over a cleared page is how a surface comes
+   * back from whatever the render still finds standing.
+   */
+  forget(): void;
 }
 
 /** Made where the page wires its card lines, in the page's order. */
 export function createCardRefresh(deps: CardRefreshDependencies): CardRefresh {
+  let generation = 0;
   function noteServerPageBuild(payload: unknown): void {
     const build = payload && typeof (payload as { page_build?: unknown }).page_build === "string"
       ? (payload as { page_build: string }).page_build
@@ -63,8 +73,16 @@ export function createCardRefresh(deps: CardRefreshDependencies): CardRefresh {
 
   async function summaryWatchFired(): Promise<void> {
     if (deps.view() !== "discord") return;
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
+    const mine = generation;
     deps.forgetThreadRead(String(deps.selectedChannelId()));
-    await deps.refreshThreadDirectory();
+    // The directory's boolean and this act's own capture both
+    // (`#3469`): the generation only moves once a forget runs, and a
+    // swap in the gap behind the directory's last check is this
+    // continuation's to notice before it redraws anything.
+    if ((await deps.refreshThreadDirectory()) === false) return;
+    if (mine !== generation || !stands()) return;
     deps.renderThreadHeading();
     deps.renderSideColumn();
     // A thread open across the window: its root row is the card's inward child or not by the card's layout.
@@ -78,5 +96,8 @@ export function createCardRefresh(deps: CardRefreshDependencies): CardRefresh {
     return true;
   }
 
-  return { noteServerPageBuild, summaryWatchFired, collapsedLinesFromKeyboard };
+  return {
+    noteServerPageBuild, summaryWatchFired, collapsedLinesFromKeyboard,
+    forget() { generation += 1; },
+  };
 }

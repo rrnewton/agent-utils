@@ -65,6 +65,14 @@ export interface MessagePopouts {
   open(channel: string, messages: readonly Message[]): Window | null;
   /** The main page is going away: mark every open window stale. */
   staleAll(): void;
+  /**
+   * The credential is gone (`#3469` review): every window is blanked and
+   * closed, and the map goes with them. These are separate windows holding
+   * whole messages — author, channel and rendered body — that nothing else
+   * on the page touches, and `staleAll()` only banners them, which leaves
+   * the words standing for a token that may no longer read them.
+   */
+  forget(): void;
   /** Mirror the main document's root attributes onto every open window again. */
   mirror(): void;
   /** The windows open now, by name. */
@@ -297,6 +305,32 @@ export function createMessagePopouts(deps: MessagePopoutsDependencies): MessageP
     staleAll() {
       prune();
       for (const popout of open.values()) markStale(popout);
+    },
+    forget() {
+      const popouts = [...open.values()];
+      open.clear();
+      for (const popout of popouts) {
+        // Inert first, so a click already on its way drives nothing here,
+        // then blanked before it's closed: a window the browser won't close
+        // is still an empty one, title included, since the title names the
+        // author and the channel on its own.
+        popout.stale = true;
+        try {
+          const doc = popout.win.document;
+          doc.title = "";
+          doc.head.replaceChildren();
+          doc.body.replaceChildren();
+          doc.body.className = "";
+        } catch {
+          // A window taken somewhere this page can't reach; closing it below
+          // is the only thing left to ask of it.
+        }
+        try {
+          popout.win.close();
+        } catch {
+          // Blank and inert is what stands if the browser keeps it.
+        }
+      }
     },
     mirror() {
       prune();

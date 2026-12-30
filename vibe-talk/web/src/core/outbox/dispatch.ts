@@ -115,6 +115,17 @@ export interface DispatchEntry {
   attemptBootId?: string | null;
   progress?: { posted: number; parts: number } | null;
   confirming?: boolean;
+  /**
+   * A credential forget marked this entry (`#3469` fold): asking what became
+   * of it may learn what landed, and nothing automatic may post it, retry a
+   * remainder or mark Done behind it. The flag is the entry's rather than
+   * one settle's, because a stream echo, a confirmation hold put back from
+   * Dismiss and a reload all meet the entry after that settle is over. Only
+   * the reader's Retry clears it here; Edit clears it by dropping the entry
+   * and keeping the words as a draft (`takeback.ts`).
+   */
+  askOnly?: boolean;
+  /** This attempt only asks what became of an earlier one, and posts nothing itself. */
   resolveOnly?: { detail: string } | null;
   echoed?: boolean;
   inPlace?: string;
@@ -157,6 +168,8 @@ export interface OutgoingRetryHold {
   unsent: boolean;
   /** Held to ask what became of an accepted send, never to post it again (`#2869`). */
   confirmOnly?: boolean;
+  /** Inherited from the entry when the hold was armed (`#3469` fold), never passed in by a caller who might forget it. */
+  askOnly?: boolean;
   /** Held because the page is hidden (`#2614`): no timer runs until it is seen again. */
   hidden?: boolean;
   identity: unknown;
@@ -180,6 +193,7 @@ export interface OutboxDispatchDependencies {
   random(): number;
   api(path: string, options?: { method?: string; body?: OutgoingBody; signal?: CancelSignal }): Promise<unknown>;
   token(): string;
+  captureCredential?(): () => boolean;
   identity(): unknown;
   online(): boolean;
   /** The server process client-config last named (`boot_id`, `#2869` leg A), or null where none was named. */
@@ -246,8 +260,11 @@ export interface OutboxDispatch {
 interface DispatchJob {
   credential: string;
   stopped: boolean;
+  /** Finding out where a reply goes, rather than posting it (`#3469`: stopping treats the two differently). */
+  placing: boolean;
   cancel: (() => void) | null;
   attemptOver: boolean;
+  stands: () => boolean;
 }
 
 interface PostAnswer {
@@ -303,6 +320,13 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     }
   }
 
+  // `#3469`: stopping only happens once a forget runs, so a job's
+  // landings, its progress ticks and its finally ask the capture the
+  // job started under beside it. Asking is what notices another
+  // tab's swap in the gap behind the client's last check, and the
+  // forget that follows stops the job properly.
+  const stopped = (job: DispatchJob): boolean => job.stopped || !job.stands();
+
   function retriesItself(entry: DispatchEntry): boolean {
     return retryDecision(entry, channelPostsOnce);
   }
@@ -351,12 +375,20 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
 
   /**
    * Send a failed or unconfirmed entry again: because the reader tapped Retry, or — `automatic` —
-   * because its wait for an automatic retry ran out.
+   * because its wait for an automatic retry ran out. `held` is a hold firing
+   * either way, since an unsent hold spends no automatic attempt and so
+   * isn't `automatic`, but nobody pressed anything for it either.
    */
-  function retryOutgoingMessage(id: string, automatic = false): Promise<void> | undefined {
+  function retryOutgoingMessage(id: string, automatic = false, held = false): Promise<void> | undefined {
     const entry = outbox.get(id);
     if (!entry || entry.state === "sending" || entry.state === "sent" || !entry.remaining) return undefined;
     cancelOutgoingRetry(id);
+    // `#3469` fold. An automatic hold isn't a fresh decision by anybody, so
+    // it doesn't send an ask-only entry: a plain hold put back from Dismiss,
+    // say, whose ask marker the saved copy didn't carry. The one automatic
+    // continuation that may go is an ask still being placed (`resolveOnly`
+    // stands), and dispatch holds that to asking when it gets there.
+    if ((automatic || held) && entry.askOnly && !entry.resolveOnly) return undefined;
     // A person deciding starts the automatic schedule again, should this attempt fail too.
     entry.retriesUsed = automatic ? (entry.retriesUsed || 0) + 1 : 0;
     if (!automatic) {
@@ -373,6 +405,11 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       renderOutgoingEverywhere();
       return undefined;
     }
+    // The reader pressing Retry is the decision the forget was waiting for,
+    // made under the token standing now (`#3469` fold). Only once the retry
+    // can actually go: a read-only channel refusing it hasn't sent anything,
+    // so it doesn't leave the entry open to a stream echo either.
+    if (!automatic && !held) entry.askOnly = false;
     entry.state = "sending";
     entry.phase = "queued";
     entry.detail = "";
@@ -577,20 +614,45 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
 
   /** One attempt for a message whose turn it is: placing a reply, or the POST. */
   function startOutgoing(entry: DispatchEntry): void {
+    // `#3469` fold, the backstop under every door: an ask-only entry starts
+    // only as an ask. The known doors already hold that — settles set
+    // `resolveOnly`, automatic retries and the load refuse the rest — but a
+    // queued entry is exactly what some later pump would post without ever
+    // having decided anything, so the attempt itself won't start as a post.
+    if (entry.askOnly && !entry.resolveOnly) {
+      entry.state = entry.mayHavePosted ? "unconfirmed" : "failed";
+      entry.phase = "";
+      entry.detail = entry.detail || (entry.mayHavePosted
+        ? "Sign-in changed before delivery was confirmed."
+        : "Sign-in changed before this message was sent.");
+      persistOutgoingMessages();
+      renderOutgoingEverywhere();
+      settleOutgoing(entry.id);
+      return;
+    }
     // Under the credential it was queued under: a send made by one person is not made by another.
     const credential = outgoingQueuedUnder.has(entry.id) ? outgoingQueuedUnder.get(entry.id)! : currentCredential();
-    const job: DispatchJob = { credential, stopped: false, cancel: null, attemptOver: false };
-    outgoingJobs.set(entry.id, job);
     const placing = needsPlacing(entry);
+    const job: DispatchJob = { credential, stopped: false, placing, cancel: null, attemptOver: false,
+      stands: deps.captureCredential?.() ?? (() => true) };
+    outgoingJobs.set(entry.id, job);
     const over = () => {
       if (outgoingJobs.get(entry.id) === job) outgoingJobs.delete(entry.id);
-      // An attempt that ended with no outcome is not started again, and again: only a reply it placed
-      // is still to be sent, behind whatever is ahead of it where it goes.
-      if (entry.state === "sending" && !(placing && !needsPlacing(entry))) {
-        Object.assign(entry, { state: "failed", phase: "", detail: entry.detail || "This message was not sent." });
-        persistOutgoingMessages();
+      // `#3469`. A stopped job touches nothing: stopping already decided
+      // the entry, cleared the attempt's flags and settled its waiters, and the
+      // entry may belong to a fresh Retry by now, whose waiter this would
+      // otherwise resolve by id while failing an attempt that's genuinely
+      // running. The pump runs either way, since a Retry queued behind a
+      // stopped posting job is started by that pump and by nothing else.
+      if (!stopped(job)) {
+        // An attempt that ended with no outcome is not started again, and again: only a reply it placed
+        // is still to be sent, behind whatever is ahead of it where it goes.
+        if (entry.state === "sending" && !(placing && !needsPlacing(entry))) {
+          Object.assign(entry, { state: "failed", phase: "", detail: entry.detail || "This message was not sent." });
+          persistOutgoingMessages();
+        }
+        if (entry.state !== "sending" || outbox.get(entry.id) !== entry) settleOutgoing(entry.id);
       }
-      if (entry.state !== "sending" || outbox.get(entry.id) !== entry) settleOutgoing(entry.id);
       pumpOutgoing();
     };
     void (placing ? placeOutgoingMessage(entry, job) : dispatchOutgoingMessage(entry, job)).then(over, over);
@@ -621,7 +683,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
    * it queued for that destination; `pumpOutgoing` posts it when its turn there comes.
    */
   async function placeOutgoingMessage(entry: DispatchEntry, job: DispatchJob): Promise<void> {
-    if (job.stopped) return;
+    if (stopped(job)) return;
     // When this attempt started: the next one's wait counts from here (`planOutgoingRetry`).
     const startedAt = now();
     try {
@@ -633,7 +695,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       try {
         thread = await deps.placeReplyTarget(entry);
       } catch (error) {
-        if (job.stopped) return;
+        if (stopped(job)) return;
         const failure = error as DispatchFailure;
         // Nothing has been posted, so this is a plain failure the reader can retry, never the
         // "unconfirmed" of a POST whose answer was lost.
@@ -648,7 +710,10 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         // `#277 send-order`. A read that failed for a moment — timed out, lost its connection, met the
         // chat service's 5xx — goes again on its own, as a lost send does: posting nothing, it cannot
         // post anything twice, and every message written after this reply in its channel waits for
-        // it. A message the read does not carry is an answer, and is left to the reader.
+        // it. A message the read does not carry is an answer, and is left to the reader. An
+        // ask-only entry is only ever here as an ask (`startOutgoing`), and its
+        // hold inherits both that marker and the flag, so placing it again
+        // still ends in asking rather than posting (`#3469` fold).
         const transient = Boolean(failure.network || failure.timedOut || (failure.status || 0) >= 500 ||
           failure.status === 408 || failure.status === 429 || (failure.gatewayStatus || 0) >= 500);
         const again = transient && planOutgoingRetry(entry, startedAt, true, failure.retryAfterMs || 0);
@@ -656,7 +721,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         entry.detail = deps.redact(again ? cause : `${cause} Retry once the channel can be read.`);
         return;
       }
-      if (job.stopped) return;
+      if (stopped(job)) return;
       entry.threadId = thread;
       // `#3470 vibe-talk-system-messages`: placement's answer is the target's own thread
       // where it stands in one, read from the store or the channel itself, so it
@@ -666,10 +731,14 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       if (thread) entry.marksReadThread = thread;
       entry.placement = null;
     } finally {
-      if (entry.state === "sending" && !job.stopped) entry.phase = "queued";
-      else entry.phase = "";
-      persistOutgoingMessages();
-      deps.renderRows();
+      // `#3469`. Stopped, this `finally` is a no-op: the stop already
+      // persisted and rendered, and clearing the phase here would clear
+      // the fresh attempt's, which is placing again by now.
+      if (!stopped(job)) {
+        entry.phase = entry.state === "sending" ? "queued" : "";
+        persistOutgoingMessages();
+        deps.renderRows();
+      }
     }
   }
 
@@ -714,7 +783,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         }) as Promise<PostAnswer | null>,
         interruption,
       ]);
-      if (job.stopped) return null;
+      if (stopped(job)) return null;
       // `#621 send-double-check`: phase one answered; phase two via the outcome long-poll.
       if (payload && payload.state === "accepted") {
         entry.serverMs = Number.isFinite(Number(payload.server_ms)) ? Number(payload.server_ms) : now() - sendTapAt;
@@ -726,7 +795,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         askedOutcome = true;
         const ask = await askOutgoingOutcome(entry, job, body);
         const found = ask.found;
-        if (job.stopped) return null;
+        if (stopped(job)) return null;
         if (!found) {
           const late = new Error("The send timed out before delivery was confirmed.") as DispatchFailure;
           late.timedOut = true;
@@ -756,7 +825,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     } catch (error) {
       if (timer !== null) deps.clock.clearTimeout(timer);
       armed(null);
-      if (job.stopped) return null;
+      if (stopped(job)) return null;
       // `#448 send-dedupe`. The answer was lost — the page stopped waiting, the connection dropped,
       // or something in front of the server answered for it — while the post may still be landing.
       // The owner saw a long message "fail", pressed Retry, and it arrived twice. So the server is
@@ -764,7 +833,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       const ask = !askedOutcome && body.idempotency_key && answerLost(error as DispatchFailure)
         ? await askOutgoingOutcome(entry, job, body) : null;
       const found = ask ? ask.found : null;
-      if (job.stopped) return null;
+      if (stopped(job)) return null;
       if (!found) {
         // The ask proved the post never reached the server process it was sent to (`#2869` leg A):
         // the failure carries that proof, and the attempt may post again on its own.
@@ -777,7 +846,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
 
   /** Post one outbox entry whose turn it is. */
   async function dispatchOutgoingMessage(entry: DispatchEntry, job: DispatchJob): Promise<void> {
-    if (job.stopped) return;
+    if (stopped(job)) return;
     let timer: TimerHandle | null = null;
     const controller = deps.cancellation.create();
     // Whether this attempt failed in a way that could succeed later — a timeout, a lost connection,
@@ -796,6 +865,13 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     // ask found nothing, which leaves the entry, and what was said of it, as they were.
     let payloadFound: PostAnswer | null = null;
     let unchanged = false;
+    // `#3469` fold. An ask-only entry's ask learns what landed and stops
+    // there, whichever door asked — the forget's settle, a stream echo, a
+    // confirmation hold: no fresh post on a never-left answer, no automatic
+    // retry of a remainder or after a failure landing the answer, and no
+    // Done write behind a send it finds. The entry stays the reader's to
+    // retry under the token standing when they do.
+    const askOnly = entry.askOnly === true;
     // The server accepted this post and its confirmation was lost, or a confirmation ask could not
     // reach the server (`#2869`): hold to ask again, which posts nothing, instead of stopping.
     let confirmAgain = false;
@@ -854,10 +930,13 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       if (entry.resolveOnly) {
         const ask = body.idempotency_key ? await askOutgoingOutcome(entry, job, body) : { found: null, unknown: false, neverLeft: false };
         const found = ask.found;
-        if (job.stopped) return;
-        if (!found && ask.neverLeft) {
+        if (stopped(job)) return;
+        if (!found && ask.neverLeft && !askOnly) {
           // The earlier post provably never reached the server process it was sent to
           // (`#2869` leg A): nothing was posted, so this attempt simply posts, as a fresh one.
+          // Not where the ask was a forget's: never-left is then exactly what
+          // the reader needs to know before deciding for themselves, and the
+          // branch below leaves the entry unconfirmed for their Retry.
           entry.resolveOnly = null;
           entry.confirmAsks = 0;
           entry.confirmUnsettled = 0;
@@ -868,7 +947,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
           // An ask that never reached the server proves nothing about the post (`#2869`): hold to
           // ask again. A no-record answer still leaves the send to the reader, as before — and
           // where this page's own accepted post is the one the server lost, it says so.
-          if (!ask.unknown && body.idempotency_key) {
+          if (!ask.unknown && !ask.neverLeft && body.idempotency_key) {
             confirmAgain = true;
             confirmOffline = !deps.online();
           } else if (entry.confirmOwn) {
@@ -887,7 +966,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       }
       let payload = payloadFound;
       if (!payload) payload = await postOutgoing(entry, job, body, controller, (handle) => { timer = handle; });
-      if (job.stopped) return;
+      if (stopped(job)) return;
       // `#621 send-double-check`: the outcome route says the post failed upstream, with why.
       if (payload && payload.error === "post_failed") {
         entry.state = "unconfirmed";
@@ -902,7 +981,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         // earlier attempt (`resolveOnly`) leaves the send to the reader — unless the ask was
         // this page's own confirmation chain for an attempt it made (`#2869`). The server still
         // holds the key and says the post was not sent: a positive not-posted answer (`#2614`).
-        transient = !payloadFound || entry.confirmOwn === true;
+        transient = !askOnly && (!payloadFound || entry.confirmOwn === true);
         proof = "not-posted";
         return;
       }
@@ -934,7 +1013,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
           : "The remaining delivery could not be confirmed."));
         // Said by the server, which knows whether the provider answered or merely failed to; an
         // older server does not say, and its 207 is left to the reader.
-        transient = payload.retryable === true && Boolean(entry.remaining);
+        transient = !askOnly && payload.retryable === true && Boolean(entry.remaining);
         // The 207 itself proves what landed; the unsent remainder is positively not posted.
         // Only where the server says that remainder repeats as the same request, and it does
         // not start with the reply target (which would make it a different request): a
@@ -1009,16 +1088,19 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         if (pinned) deps.scrollToNewest(false);
         if (sidePinned) deps.scrollToNewest(true);
       }
+      // Drawing a part saves the scope, which can forget nested here
+      // (`#3469`); no Done write or thread opening follows the clear.
+      if (stopped(job)) return;
       // `#256 reply-marks-read`. Sent, so what it marks is read: what it answers, or the root of the
       // thread it starts (`#300 reply-marks-read`). Only here: a send that failed, or is unconfirmed,
       // answered nothing yet.
-      if (entry.marksRead) deps.markSentRead(entry);
+      if (entry.marksRead && !askOnly) deps.markSentRead(entry);
       // `#2858`: the new thread opens in view, only where its channel is still the one
       // selected (`here`, decided above, and checked again where the page opens it).
       const opened = entry.threadTitle && here ? deps.threadOf(entry.parts[0]!) : null;
       if (opened) deps.openedThread?.(entry, opened);
     } catch (error) {
-      if (job.stopped) return;
+      if (stopped(job)) return;
       const failure = error as DispatchFailure;
       entry.tickFailed = true;
       entry.upstreamTick = false;
@@ -1038,7 +1120,10 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
           : deps.readableFailure(failure, deps.serviceOf(entry.channel)));
       // Never a refusal: a 4xx other than 408 and 429 is an answer, and asking again asks the
       // same question (`#2614`). A gateway's own 5xx page in front of this server is unanswered.
-      transient = Boolean(failure.network || failure.timedOut || (failure.status || 0) >= 500 ||
+      // Nor an ask-only entry (`#3469` fold): an ask made no post of its own,
+      // so a failure here — landing the answer, say — has no post to retry
+      // on its own, whatever shape the failure arrived in.
+      transient = !askOnly && Boolean(failure.network || failure.timedOut || (failure.status || 0) >= 500 ||
         failure.status === 408 || failure.status === 429 ||
         (failure.gatewayStatus || 0) >= 500 || failure.gatewayStatus === 408);
       retryAfterMs = failure.retryAfterMs || 0;
@@ -1068,41 +1153,47 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       if (timer !== null) deps.clock.clearTimeout(timer);
       job.cancel = null;
       job.attemptOver = true;
-      entry.phase = "";
-      entry.progress = null;
-      entry.confirming = false;
-      entry.resolveOnly = null;
-      if (confirmAgain && !job.stopped) {
-        if (planConfirmRetry(entry, startedAt, confirmOffline)) {
-          entry.retryingSince = entry.retryingSince || startedAt;
-          entry.outcomeUnknown = false;
-        } else {
-          // `#3507 uncertain-send-blocks-later`. The confirmation budget is spent, so this is now
-          // the reader's row, in the words a lost answer would have left it in: may-have-posted,
-          // where a post already confirmed in part keeps its own delivery-unconfirmed words for
-          // the rest. The pump that follows this attempt drains what was queued behind it.
-          entry.retryingSince = undefined;
-          if (!(entry.postedCount > 0)) entry.outcomeUnknown = true;
+      // `#3469`. The job's own timer and cancel end here either way, and
+      // nothing of the entry's does where the job stopped: stopping cleared
+      // this attempt's flags itself, so a stopped continuation has no tidying
+      // left that could justify clearing the queued Retry behind it.
+      if (!stopped(job)) {
+        entry.phase = "";
+        entry.progress = null;
+        entry.confirming = false;
+        entry.resolveOnly = null;
+        if (confirmAgain) {
+          if (planConfirmRetry(entry, startedAt, confirmOffline)) {
+            entry.retryingSince = entry.retryingSince || startedAt;
+            entry.outcomeUnknown = false;
+          } else {
+            // `#3507 uncertain-send-blocks-later`. The confirmation budget is spent, so this is now
+            // the reader's row, in the words a lost answer would have left it in: may-have-posted,
+            // where a post already confirmed in part keeps its own delivery-unconfirmed words for
+            // the rest. The pump that follows this attempt drains what was queued behind it.
+            entry.retryingSince = undefined;
+            if (!(entry.postedCount > 0)) entry.outcomeUnknown = true;
+          }
+        } else if (transient) {
+          const armed = planOutgoingRetry(entry, startedAt, proof, retryAfterMs, networkFailure);
+          if (armed) {
+            entry.retryingSince = entry.retryingSince || startedAt;
+            entry.outcomeUnknown = false;
+          } else if (proof === "unknown" && !fromPartial && !(entry.postedCount > 0)) {
+            // `#2614`. Unknown never re-posts on its own. It doesn't hold its thread either
+            // (`#3507 uncertain-send-blocks-later`): the pump that follows this attempt drains
+            // what was queued behind it. A post already confirmed in part keeps its own words
+            // for the rest.
+            entry.outcomeUnknown = true;
+            entry.retryingSince = undefined;
+          }
         }
-      } else if (transient && !job.stopped) {
-        const armed = planOutgoingRetry(entry, startedAt, proof, retryAfterMs, networkFailure);
-        if (armed) {
-          entry.retryingSince = entry.retryingSince || startedAt;
-          entry.outcomeUnknown = false;
-        } else if (proof === "unknown" && !fromPartial && !(entry.postedCount > 0)) {
-          // `#2614`. Unknown never re-posts on its own. It doesn't hold its thread either
-          // (`#3507 uncertain-send-blocks-later`): the pump that follows this attempt drains
-          // what was queued behind it. A post already confirmed in part keeps its own words
-          // for the rest.
-          entry.outcomeUnknown = true;
-          entry.retryingSince = undefined;
-        }
+        persistOutgoingMessages();
+        deps.renderRows();
+        // `#277 reply-in-column`. After the rows, the outbox's among them: what is said points at one. Not
+        // for a send that signing out stopped, which is the sign-in screen's to explain.
+        if (columnReplies.has(entry.id) && !unchanged) deps.reportColumnReply(entry);
       }
-      persistOutgoingMessages();
-      deps.renderRows();
-      // `#277 reply-in-column`. After the rows, the outbox's among them: what is said points at one. Not
-      // for a send that signing out stopped, which is the sign-in screen's to explain.
-      if (columnReplies.has(entry.id) && !job.stopped && !unchanged) deps.reportColumnReply(entry);
     }
   }
 
@@ -1154,7 +1245,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     entry.confirming = true;
     renderOutgoingEverywhere();
     try {
-      while (!job.stopped && now() < until) {
+      while (!stopped(job) && now() < until) {
         const controller = deps.cancellation.create();
         let timer: TimerHandle | null = null;
         // Each ask ends: a connection gone dead under it would otherwise hold this message, and every
@@ -1183,7 +1274,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         } finally {
           if (timer !== null) deps.clock.clearTimeout(timer);
         }
-        if (job.stopped) return { found: null, unknown: false, neverLeft: false };
+        if (stopped(job)) return { found: null, unknown: false, neverLeft: false };
         if (answer && answer.state === "failed") {
           return { found: { error: "post_failed", detail: String(answer.detail || ""), timing: answer.timing || null, uncertain: true }, unknown: false, neverLeft: false };
         }
@@ -1192,7 +1283,8 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       }
       return { found: null, unknown: false, neverLeft: false };
     } finally {
-      entry.confirming = false;
+      // `#3469`: a stopped job touches nothing here either, the flag included.
+      if (!stopped(job)) entry.confirming = false;
     }
   }
 
@@ -1211,11 +1303,11 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
    */
   function watchOutgoingProgress(entry: DispatchEntry, job: DispatchJob, body: OutgoingBody): void {
     const tick = () => {
-      if (job.stopped || job.attemptOver || entry.confirming) return;
+      if (stopped(job) || job.attemptOver || entry.confirming) return;
       outgoingOutcome(entry, body, 0, null).then((answer) => {
-        if (!job.stopped && !job.attemptOver && answer && answer.state === "posting") noteOutgoingProgress(entry, answer);
+        if (!stopped(job) && !job.attemptOver && answer && answer.state === "posting") noteOutgoingProgress(entry, answer);
       }, () => {}).finally(() => {
-        if (!job.stopped && !job.attemptOver) deps.clock.setTimeout(tick, OUTGOING_PROGRESS_MS);
+        if (!stopped(job) && !job.attemptOver) deps.clock.setTimeout(tick, OUTGOING_PROGRESS_MS);
       });
     };
     deps.clock.setTimeout(tick, OUTGOING_PROGRESS_MS);
@@ -1267,6 +1359,10 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
   }
 
   function planOutgoingRetry(entry: DispatchEntry, startedAt: number, proof: RetryProof | boolean = "keyed", retryAfterMs = 0, offline = !deps.online()): boolean {
+    // `#3469` fold. No automatic re-post hold for an ask-only entry, whatever
+    // branch asked for one. An ask still being placed is the exception, and
+    // it isn't a re-post: its hold goes back to placing, then to asking.
+    if (entry.askOnly && !entry.resolveOnly) return false;
     const at = nextRetryAt(entry, startedAt, now(), channelPostsOnce, proof, retryAfterMs);
     if (at === null) return false;
     holdOutgoingMessage(entry, { at, offline, unsent: false });
@@ -1316,6 +1412,10 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     const hidden = !offline && !pageVisible();
     const waiting: OutgoingRetryHold = { at, offline, unsent, identity: deps.identity(), timer: null };
     if (confirmOnly) waiting.confirmOnly = true;
+    // Inherited here rather than handed in (`#3469` fold): take-back restoring
+    // a hold names only its time and shape, and a caller who had to remember
+    // the flag is a caller who could drop it, as Undo once did.
+    if (entry.askOnly) waiting.askOnly = true;
     if (hidden) waiting.hidden = true;
     waiting.timer = deps.clock.setTimeout(() => fireOutgoingRetry(entry.id), delay);
     outgoingRetries.set(entry.id, waiting);
@@ -1368,7 +1468,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     }
     // A hold for a connection was never an attempt, so it spends none of the automatic ones.
     const automatic = !waiting.unsent;
-    deps.quietly(() => { void retryOutgoingMessage(id, automatic); });
+    deps.quietly(() => { void retryOutgoingMessage(id, automatic, true); });
   }
 
   /** The connection is back, or the page is in view again after its timers were held. */
@@ -1382,19 +1482,50 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
 
   function stopOutgoingSends(): void {
     // Nothing goes out on its own for a credential that is going away.
+    // This is only ever that moment — a forget, a sign-out, a replacement
+    // being saved — so it's also where the entries themselves are marked
+    // (`#3469` fold), every one not sent and not just the ones on their way:
+    // a failed send put back from Dismiss or a remainder a stream echo asks
+    // about later was still written under the credential that's going. The
+    // save below persists the mark, so a reload doesn't undo it. Entries
+    // dismissed before this moment aren't here to mark; their store marks
+    // them in the same forget (`dismissed.ts`), and an entry another page
+    // writes to this device's outbox afterwards is that page's to mark when
+    // it notices, since this page never reads the outbox again.
+    for (const entry of outbox.values()) {
+      if (entry.state !== "sent") entry.askOnly = true;
+    }
     for (const id of [...outgoingRetries.keys()]) cancelOutgoingRetry(id);
     // Every message on its way, and every one waiting its turn behind another (`#277 send-order`),
     // which has no job of its own to stop.
     for (const entry of outbox.values()) {
       if (entry.state !== "sending") continue;
       const job = outgoingJobs.get(entry.id);
-      if (job) job.stopped = true;
+      if (job) {
+        job.stopped = true;
+        // `#3469`. A placing job gives its entry back here. Its read posts
+        // nothing and has no cancel to end it early, so a job left in the
+        // map would own the entry until that read answered — the pump
+        // skipping the reader's Retry, and other work waiting behind a
+        // dead attempt meanwhile. A posting job stays, because its cancel
+        // really does abort the wire, and dropping it early would let a
+        // second POST start beside one the server may still be holding.
+        if (job.placing) outgoingJobs.delete(entry.id);
+      }
       const attempted = entry.phase === "posting";
       entry.state = attempted ? "unconfirmed" : "failed";
       if (attempted) entry.mayHavePosted = true;
       outgoingObservations.delete(entry.id);
       entry.detail = attempted ? "Sign-in changed before delivery was confirmed."
         : "Sign-in changed before this message was sent.";
+      // `#3469`. The attempt's own flags go with it here, rather than in a
+      // continuation that may land after a fresh Retry has taken the
+      // entry: that's what lets a stopped job touch nothing at all, and it
+      // keeps a standing or queued ask's marker from turning the reader's
+      // Retry into another ask.
+      entry.progress = null;
+      entry.confirming = false;
+      entry.resolveOnly = null;
       if (job && job.cancel) job.cancel();
       entry.phase = "";
       settleOutgoing(entry.id);

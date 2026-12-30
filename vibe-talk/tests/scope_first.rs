@@ -385,6 +385,20 @@ fn inventory() -> Vec<Route> {
             Json(r#"{"selected":"Family A"}"#),
         ),
         route("GET", "/api/v1/glossary/terms", Read, Nothing),
+        // `#3462`: a dated closure over the glossary this server holds.
+        route(
+            "GET",
+            "/api/v1/channels/{channel_id}/glossary/grounding",
+            Read,
+            Nothing,
+        ),
+        // `#3457`: the channel's own unknown words, write scope.
+        route(
+            "GET",
+            "/api/v1/channels/{channel_id}/glossary/understanding",
+            Write,
+            Nothing,
+        ),
         // `#1840`: synced drafts are the owner's unsent words, so write scope,
         // reads included.
         route(

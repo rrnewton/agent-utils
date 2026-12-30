@@ -62,6 +62,7 @@ const HELP_TOPICS: readonly string[] = Object.freeze([
   "mark-read",
   "auto-read",
   "empty-messages",
+  "system-messages",
   "combining",
   "rich-headers",
   "message-links",

@@ -1039,7 +1039,12 @@ impl Summarizer for MessagesApiSummarizer {
             .await?;
         Ok(super::PromptCompletion {
             text,
-            backend: self.backend().to_owned(),
+            // Attribution keeps the configuration's spelling and the
+            // dialect beside it (`#3457`): `self.backend()` is the
+            // hyphenated cache-key slug, and `messages_api` alone
+            // can't tell Anthropic from Vertex.
+            backend: crate::config::LlmBackend::MessagesApi.as_str().to_owned(),
+            dialect: Some(self.config.dialect.as_str().to_owned()),
             model: Some(model),
         })
     }

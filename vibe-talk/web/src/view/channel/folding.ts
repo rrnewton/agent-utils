@@ -98,6 +98,7 @@ export interface FoldingDependencies {
   storedSummarize(): boolean;
   summarizeHeldOn(): boolean;
   api(path: string): Promise<unknown>;
+  captureCredential?(): () => boolean;
   withThreadQuery(path: string, thread: string | null): string;
   selectedChannelId(): string;
   threadForMessageId(id: string): string | null;
@@ -134,7 +135,7 @@ export interface FoldingDependencies {
   channelOnScreen(): boolean;
   /** Whether the reader can see the channel in the column being worked on (`#3359`). */
   channelInSight(): boolean;
-  rowIsRead(li: Element): boolean;
+  rowIsUnread(li: Element): boolean;
   markedRow(pane: unknown, mark: unknown): HTMLElement | null;
   markOf(pane: unknown): unknown;
   rowInView(pane: unknown, row: HTMLElement): boolean;
@@ -169,6 +170,15 @@ export interface Folding {
   renderSummaries(): void;
   requestVisibleSummaries(limit?: number): void;
   setSummaryMode(on: boolean): void;
+  /**
+   * The credential is gone (`#3469` review): the summary cache forgets what
+   * the server said, and every line it drew goes with it — each row's summary
+   * and failure mark in every list, hidden ones included, both columns'
+   * standing notes, and the control's disabled reason. Summary mode, the
+   * folds and which messages the reader opened are theirs and stand, and
+   * nothing is asked again here.
+   */
+  forgetSummaries(): void;
   freshScrollPlace(): ScrollPlace;
   freshScrollTools(): ScrollToolsPass;
   setJumpNewest(wanted: boolean, view?: string, arrived?: number | null): void;
@@ -290,6 +300,7 @@ export function createFolding(deps: FoldingDependencies): Folding {
     render: () => scheduleRenderSummaries(),
     failuresReported: (count: number, why: string) => deps.setStatus(summaryFailureWords(count, why)),
     askAgain: () => requestVisibleSummaries(),
+    captureCredential: deps.captureCredential,
   });
 
   function applySummarizeCollapsed(on: boolean): void {
@@ -304,10 +315,14 @@ export function createFolding(deps: FoldingDependencies): Folding {
   }
 
   function summariesSettingLanded(): void {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     const heldOn = (): boolean => deps.summarizeHeldOn();
     if (!summaryRows.settingLanded(heldOn)) return;
     requestVisibleSummaries();
-    deps.inOtherColumn(requestVisibleSummaries);
+    // One column's asks can forget nested here (`#3469`); the other
+    // column doesn't then ask about rows the clear took away.
+    if (stands()) deps.inOtherColumn(requestVisibleSummaries);
   }
 
   function applySummaryState(entry: FoldEntry): void {
@@ -334,6 +349,11 @@ export function createFolding(deps: FoldingDependencies): Folding {
 
   /** Whether a summaries redraw is already asked for in the next frame. */
   let summariesDue = false;
+  // Which credential's summaries a scheduled redraw belongs to (`#3469` review):
+  // a frame asked for before the forget would otherwise draw the standing note
+  // and a "summarising…" line back over what the forget had just blanked, and
+  // its scroll-tools pass would measure a page still being cleared.
+  let summariesGeneration = 0;
 
   /**
    * `#1210 ui-stability-no-async-shift`. Answers land one fetch at a time, each asking for a
@@ -350,7 +370,10 @@ export function createFolding(deps: FoldingDependencies): Folding {
       return;
     }
     summariesDue = true;
+    const mine = summariesGeneration;
+    const stands = deps.captureCredential?.() ?? (() => true);
     const again = deps.inThisColumn(() => {
+      if (mine !== summariesGeneration || !stands()) return;
       summariesDue = false;
       renderSummaries();
     });
@@ -390,13 +413,48 @@ export function createFolding(deps: FoldingDependencies): Folding {
   }
 
   function setSummaryMode(on: boolean): void {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     const { entered, recheck } = summaryRows.setMode(on);
     if (!entered) return;
     el("summarise").setAttribute("aria-pressed", on ? "true" : "false");
     el("summarise-label").textContent = on ? SUMMARY_MODE_ON : SUMMARY_MODE_OFF;
     deps.eachColumn(renderSummaries);
     requestVisibleSummaries(recheck ? 1 : Infinity);
-    if (!recheck) deps.inOtherColumn(requestVisibleSummaries);
+    if (!recheck && stands()) deps.inOtherColumn(requestVisibleSummaries);
+  }
+
+  function forgetSummaries(): void {
+    // Both generations first, this owner's and the cache's, so neither a
+    // redraw already scheduled nor a request already on the wire can draw
+    // or ask anything behind the clear.
+    summariesGeneration += 1;
+    summariesDue = false;
+    summaryRows.forget();
+    for (const entry of FOLD_LISTS.flatMap((id) => foldsOf(leftEl(id)))) {
+      entry.summaryState = undefined;
+      if (entry.said) entry.said.textContent = "";
+      if (entry.mark) entry.mark.textContent = SUMMARY_MARK;
+      if (entry.note) {
+        entry.li.setAttribute("data-summary-failed", "false");
+        entry.li.setAttribute("title", "");
+      }
+      // The fold itself is the reader's and stands; restating it is what
+      // puts the row's own opening lines back where a summary had covered
+      // them, and takes the summary's hue off with it.
+      setFolded(entry, isFolded(entry));
+    }
+    deps.eachColumn(() => {
+      const note = el("summary-note");
+      note.hidden = true;
+      note.textContent = "";
+      note.setAttribute("data-unavailable", "false");
+    });
+    // The control's disabled reason was the server's sentence, in a title a
+    // hidden button keeps; whether the button is offered at all is the next
+    // scroll-tools pass's, over rows a proved token drew.
+    (el("summarise") as HTMLButtonElement).disabled = false;
+    el("summarise").title = "";
   }
 
   function freshScrollPlace(): ScrollPlace {
@@ -629,7 +687,9 @@ export function createFolding(deps: FoldingDependencies): Folding {
 
   /**
    * `#1167 jump-to-unread-chip`, held as `#1057` holds its count: the newest unread row above
-   * the screen, as last measured — which list, scroll position and rows it was measured
+   * the screen, as last measured — the key signs each row's UNREAD answer (`#3469`:
+   * "not read" would let a held measure made before infrastructure was its own
+   * state outlive it) — which list, scroll position and rows it was measured
    * for, and the row's index and id there. A redraw that changed none of that reads no
    * row's layout again, and no frame is ever asked for: the measure is lazy, made once in
    * the pass that first needs it, and a hidden page is not measured at all (`#226`).
@@ -638,12 +698,14 @@ export function createFolding(deps: FoldingDependencies): Folding {
 
   function unreadKey(rows: HTMLElement[], pane: FoldPane): string {
     const area = pane.scroller();
-    return `${deps.activeName()}|${deps.view()}|${pane.context()}|${area.scrollTop}|${area.clientHeight}|${rows.map((row) => `${row.getAttribute("data-id") || ""}:${deps.rowIsRead(row) ? 1 : 0}:${row.hidden ? 1 : 0}:${row.getAttribute("data-collapsed") || ""}:${row.getAttribute("class") || ""}`).join(",")}`;
+    return `${deps.activeName()}|${deps.view()}|${pane.context()}|${area.scrollTop}|${area.clientHeight}|${rows.map((row) => `${row.getAttribute("data-id") || ""}:${deps.rowIsUnread(row) ? 1 : 0}:${row.hidden ? 1 : 0}:${row.getAttribute("data-collapsed") || ""}:${row.getAttribute("class") || ""}`).join(",")}`;
   }
 
   /**
    * Measure the newest unread row above the screen, or null: the offer is only for a reader
-   * whose whole screen is already read, with unread waiting above it. Row tops do not
+   * whose whole screen wants nothing — read, or infrastructure, which neither
+   * suppresses the chip by standing on screen nor becomes its target above it
+   * (`#3469`) — with unread waiting above it. Row tops do not
    * decrease, so a binary search finds the first row still on screen and only the rows on
    * screen are measured after it; the rows above are asked only whether they are read,
    * which is no layout at all. Every rectangle is read before the chip is written.
@@ -665,11 +727,11 @@ export function createFolding(deps: FoldingDependencies): Folding {
       if (box.top >= foot) break;
       if (box.bottom <= head) continue;
       if (firstVisible < 0) firstVisible = at;
-      if (!deps.rowIsRead(rows[at] as HTMLElement)) return null;
+      if (deps.rowIsUnread(rows[at] as HTMLElement)) return null;
     }
     if (firstVisible < 0) return null;
     for (let at = firstVisible - 1; at >= 0; at -= 1) {
-      if (!deps.rowIsRead(rows[at] as HTMLElement)) return rows[at] as HTMLElement;
+      if (deps.rowIsUnread(rows[at] as HTMLElement)) return rows[at] as HTMLElement;
     }
     return null;
   }
@@ -858,7 +920,7 @@ export function createFolding(deps: FoldingDependencies): Folding {
   }
 
   const openAtStep = (step: string, entry: FoldEntry): boolean =>
-    step === "expand" || (step === "unread" && !deps.rowIsRead(entry.li));
+    step === "expand" || (step === "unread" && deps.rowIsUnread(entry.li));
   const stepChangesAny = (step: string, folds: FoldEntry[]): boolean =>
     folds.some((entry) => isFolded(entry) === openAtStep(step, entry));
 
@@ -940,7 +1002,7 @@ export function createFolding(deps: FoldingDependencies): Folding {
   return {
     collapsedLines, summaryRows, expandedIds, jumpNewestWanted, inScrollback,
     foldsOf, setFolded, isFolded, foldable, applySummarizeCollapsed, storedSummarizeCollapsed,
-    summariesSettingLanded, renderSummaries, requestVisibleSummaries, setSummaryMode,
+    summariesSettingLanded, renderSummaries, requestVisibleSummaries, setSummaryMode, forgetSummaries,
     freshScrollPlace, freshScrollTools, setJumpNewest, renderJumpNewest, renderJumpUnread, jumpToUnread, visibleFolds,
     holdingScrollTools, renderScrollTools, setAllFolded, foldStepFromKeyboard,
   };

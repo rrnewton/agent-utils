@@ -55,6 +55,12 @@ export interface ChannelReads<Column> {
   /** Forget the read queued for `column`, unread. */
   drop(column: Column): void;
   /**
+   * The credential went (`#3469` review): nothing queued behind the read on the
+   * wire goes out after it, its preempted victim included, so the forget isn't
+   * followed at once by a read with the token that was just refused.
+   */
+  forgetQueued(): void;
+  /**
    * The read on the wire has ended: none is from now on, and the read queued for the first of `columns`
    * that has one is taken, or null.
    */
@@ -116,6 +122,11 @@ export function createChannelReads<Column>(): ChannelReads<Column> {
     },
     drop(column) {
       discordQueuedLoads.delete(column);
+    },
+    forgetQueued() {
+      discordQueuedLoads.clear();
+      priority = null;
+      if (holder) holder.preempted = false;
     },
     release(columns) {
       discordFetchInFlight = false;

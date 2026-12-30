@@ -171,3 +171,127 @@ test("`#2569 walk-boot-signin-stall`: a failure handler that throws itself does 
   app.start();
   assert.deepStrictEqual(log, ["start:after"]);
 });
+
+test("`#3469` review: post-facto labels forget their applied states with the revisions, and a late channel list folds nothing", async () => {
+  const { mountPostFactoLabels } = APP;
+  // The picker's elements, as far as mounting and forgetting it touch them.
+  const els = new Map();
+  const byId = (id) => {
+    if (!els.has(id)) {
+      els.set(id, {
+        hidden: false, textContent: "", value: "", children: [],
+        addEventListener() {}, removeEventListener() {},
+        replaceChildren(...kids) { this.children = kids; },
+        setAttribute() {}, getAttribute: () => null,
+      });
+    }
+    return els.get(id);
+  };
+  const patched = [];
+  let landList;
+  const labels = mountPostFactoLabels({
+    byId,
+    entries: () => [],
+    refreshLabels: async () => {},
+    canon: () => ({ channel: "C1", messages: [] }),
+    selectedChannel: () => "C1",
+    threading: () => false,
+    patchFlatRows: (change) => {
+      patched.push(change({ id: "m1", content: "words", labels: [], plain_labels: [], manual_labels: [] }));
+    },
+    holdingRow: (id, act) => act(),
+    isPinned: () => false,
+    togglePin: async () => {},
+    writeLabel: async () => { throw new Error("no write in this test"); },
+    readChannelLabels: () => new Promise((resolve) => { landList = resolve; }),
+    followPlacement: () => {},
+    saveChannelScope: () => {},
+    online: () => true,
+    narrow: () => false,
+    visibleViewport: () => ({ top: 0, height: 800, width: 1200 }),
+    guard: (run) => { void run(); },
+  });
+  const settle = async () => { for (let at = 0; at < 5; at += 1) await new Promise((r) => setImmediate(r)); };
+  const state = { channel_id: "C1", message_id: "m1", revision: 5,
+    labels: ["kvm"], plain_labels: [], manual_labels: ["#kvm"], derived: true };
+  labels.onLabelsEvent(state);
+  labels.onLabelsEvent(state);
+  assert.equal(patched.length, 1, "one revision applied twice");
+  // A catch-up list on the wire when the credential goes folds nothing behind
+  // the clear, however complete it is.
+  labels.noteRead({ labels_revision: 6, channel: { id: "C1" } });
+  labels.forget();
+  landList({ messages: [state], revision: 6 });
+  await settle();
+  assert.equal(patched.length, 1, "a superseded channel list put the labels back");
+  // The applied states went with the revisions, unlike the toggle's forget:
+  // the same revision is news again to the next credential.
+  labels.onLabelsEvent(state);
+  assert.equal(patched.length, 2, "an applied state survived the credential");
+  assert.deepStrictEqual(patched[1].manual_labels, ["#kvm"]);
+});
+
+test("`#3469` beside `#3510`: the render stamp's forget takes the flat map and the tried stamps, and an old flight's finally keeps the new one", async () => {
+  const { mountRenderStamp } = APP;
+  const row = { id: "m1", content: "see message 942", content_html: "<p>see message 942</p>\n" };
+  const calls = [];
+  const releases = [];
+  const patched = [];
+  let saves = 0;
+  const stamp = mountRenderStamp({
+    canon: () => ({ channel: "C1", messages: [], threads: [] }),
+    selectedChannel: () => "C1",
+    threading: () => false,
+    listedMessages: () => [row],
+    patchFlatRows: (change) => patched.push(change(row)),
+    readRenderedBodies: (channel, ids) => {
+      calls.push([channel, ids]);
+      return new Promise((resolve) => releases.push(resolve));
+    },
+    redrawHeld: () => {},
+    reloadPins: () => {},
+    saveChannelScope: () => { saves += 1; },
+  });
+  const settle = async () => { for (let at = 0; at < 5; at += 1) await new Promise((r) => setImmediate(r)); };
+  const read = (render_stamp, messages = []) => stamp.noteRead({ render_stamp, channel: { id: "C1" }, messages });
+  const answer = (render_stamp) => ({ channel_id: "C1", render_stamp,
+    bodies: [{ message_id: "m1", content: row.content, content_html: "<p>see ✉️942</p>\n", heading: null }] });
+
+  read("stamp-a", [row]);
+  assert.equal(stamp.flatRender("C1").stamp, "stamp-a");
+  read("stamp-b");
+  read("stamp-c");
+  assert.equal(calls.length, 1, "fixture: the second read isn't the pending one");
+  assert.deepStrictEqual([...stamp.flatRender("C1").stale], ["m1"]);
+
+  stamp.forget();
+  assert.equal(stamp.flatRender("C1").stamp, null, "a flat channel kept its stamp");
+  assert.deepStrictEqual([...stamp.flatRender("C1").stale], [], "a flat channel kept its stale rows");
+  // The very stamp the old flight tried is the replacement's to try, and its
+  // flight stands where the old one did.
+  read("stamp-b");
+  assert.equal(calls.length, 2, "the tried stamp survived the forget");
+
+  // The old answer lands behind the new flight. Its continuation folds
+  // nothing and its `finally` clears nothing: a further read still finds a
+  // flight out, so it waits in pending instead of asking at once.
+  releases[0](answer("stamp-b"));
+  await settle();
+  assert.deepStrictEqual(patched, [], "a superseded flight patched the replacement's rows");
+  assert.equal(saves, 0, "a superseded flight saved the scope");
+  read("stamp-c");
+  assert.equal(calls.length, 2,
+    "the old flight's finally took the replacement's flight down with it");
+
+  // The replacement's flight finishes its own work, then notes the read that
+  // landed while it was out — pending still works for the generation that
+  // owns it.
+  releases[1](answer("stamp-b"));
+  await settle();
+  assert.equal(patched.length, 1);
+  assert.equal(calls.length, 3, "the replacement's pending read wasn't noted");
+  releases[2](answer("stamp-c"));
+  await settle();
+  assert.equal(stamp.flatRender("C1").stamp, "stamp-c");
+  assert.deepStrictEqual([...stamp.flatRender("C1").stale], []);
+});

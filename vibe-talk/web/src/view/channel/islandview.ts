@@ -85,6 +85,7 @@ export interface IslandViewDependencies {
   save(): void;
   /** The wall clock, in ms. */
   now(): number;
+  captureCredential?(): () => boolean;
 }
 
 /** The islands' operations for one column. */
@@ -97,6 +98,8 @@ export interface IslandView {
   onScroll(): void;
   /** The current view's gaps. */
   gaps(): readonly ViewGap[];
+  /** Forget every seam, count and measure (`#3469`): the gaps themselves went with their covers. */
+  forget(): void;
 }
 
 const GAP_ATTR = "data-island-gap";
@@ -113,6 +116,8 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
     return typeof chosen === "number" && Number.isFinite(chosen) && chosen >= 0 ? chosen : GAP_FILL_MARGIN_PX;
   };
   const filling = new Set<string>();
+  /** Moved by `forget`, so a fill or a measure asked before it lands nothing. */
+  let generation = 0;
   /** When a seam's last fill failed or brought nothing, by key: scrolling waits GAP_RETRY_MS after it. */
   const stalled = new Map<string, number>();
   /** Seams whose last fill failed (an error, or no around answer): they say "· tap to load" (liaison 1126). */
@@ -287,6 +292,8 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
   }
 
   function maybeBreakOff(): boolean {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return false;
     const budget = deps.budget();
     const list = deps.list();
     if (!budget || !list || deps.searchOpen()) return false;
@@ -352,8 +359,9 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
       if (first) deps.trimTop(first.id, first.ms);
       deps.redraw();
     });
+    if (!stands()) return false;
     deps.save();
-    return true;
+    return stands();
   }
 
   /** Whether a view's cover vouched for `message` (its view, at or above its floor). */
@@ -378,12 +386,15 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
     return rect.top >= middle ? "older" : "newer";
   }
 
-  async function fill(gap: ViewGap, side: "older" | "newer", asked = false): Promise<void> {
+  async function fill(gap: ViewGap, side: "older" | "newer", asked = false, heldStands?: () => boolean): Promise<void> {
+    const stands = heldStands ?? (deps.captureCredential?.() ?? (() => true));
+    if (!stands()) return;
     const key = keyOf(gap);
     if (filling.has(key)) return;
     const stalledAt = stalled.get(key);
     if (!asked && stalledAt !== undefined && deps.now() - stalledAt < GAP_RETRY_MS) return;
     filling.add(key);
+    const askedIn = generation;
     placeGaps();
     let payload: TimelineResponse | null = null;
     const view = deps.viewKey();
@@ -393,10 +404,10 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
         ? await deps.readAround(anchor, 0, GAP_FILL_PAGE)
         : await deps.readAround(anchor, GAP_FILL_PAGE, 0);
     } finally {
-      filling.delete(key);
+      if (askedIn === generation) filling.delete(key);
     }
     // The reader moved to another view or channel while it was out: nothing to land here.
-    if (deps.viewKey() !== view) return;
+    if (askedIn !== generation || !stands() || deps.viewKey() !== view) return;
     const standing = gapsNow().find((one) => keyOf(one) === key);
     // Only an around answer narrows a gap: a server without the read answers its newest page, which
     // says nothing about this stretch (and would look like the far edge, closing the gap on a hole).
@@ -425,8 +436,10 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
       setGaps(narrowed ? withGap(rest, narrowed) : rest);
       deps.redraw();
     });
+    // The redraw's search pass can forget nested here (`#3469`).
+    if (!stands()) return;
     deps.save();
-    maybeBreakOff();
+    if (stands()) maybeBreakOff();
   }
 
   /**
@@ -463,8 +476,9 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
    * and priced height in one hold of the reader's row, so the words and the blank change without
    * moving the row being read. The pricing base and cap are both the medium message's height now.
    */
-  function measureNear(): void {
-    if (!deps.measureBetween || !deps.budget()) return;
+  function measureNear(heldStands?: () => boolean): void {
+    const stands = heldStands ?? (deps.captureCredential?.() ?? (() => true));
+    if (!stands() || !deps.measureBetween || !deps.budget()) return;
     const list = deps.list();
     const area = deps.area();
     if (!list || !area) return;
@@ -477,6 +491,7 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
     const view = deps.viewKey();
     let medium: number | null = null;
     for (const seam of standing) {
+      if (!stands()) return;
       const key = seam.getAttribute(GAP_ATTR);
       const gap = gapsNow().find((one) => keyOf(one) === key);
       if (!gap || (gap.count !== null && gap.heightPx !== null)) continue;
@@ -486,7 +501,13 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
       // Known already (the gap stood unmeasured again, after a redraw): put back what it still lacks,
       // after this pass, outside it. A capped answer has no height to put back: the blank is the chunk.
       if (known) {
-        if (gap.count === null || known.heightPx !== null) queueMicrotask(() => applyMeasure(view, key as string, known));
+        // The generation travels with the microtask (`#3469` review): a toggle
+        // in the same task drops the counts, and a measure put back behind it
+        // would price a gap from covers nobody holds any more.
+        const askedIn = generation;
+        if (gap.count === null || known.heightPx !== null) {
+          queueMicrotask(() => { if (askedIn === generation && stands()) applyMeasure(view, key as string, known, stands); });
+        }
         continue;
       }
       const rect = seam.getBoundingClientRect();
@@ -494,17 +515,19 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
       if (medium === null) medium = mediumPx();
       const basePx = medium;
       counts.set(asked, "asking");
+      const askedIn = generation;
       deps.measureBetween(gap.olderId, gap.newerId, basePx, basePx).then((answer) => {
+        if (askedIn !== generation || !stands()) return;
         const measured: Measure | null = answer ? { ...answer, basePx } : null;
         counts.set(asked, measured);
-        if (measured) applyMeasure(view, key as string, measured);
-      }, () => counts.set(asked, null));
+        if (measured) applyMeasure(view, key as string, measured, stands);
+      }, () => { if (askedIn === generation && stands()) counts.set(asked, null); });
     }
   }
 
   /** Give the gap `key` of `view`, while it stands unmeasured, its count and priced height, and redraw its seam. */
-  function applyMeasure(view: string, key: string, answer: Measure): void {
-    if (deps.viewKey() !== view) return;
+  function applyMeasure(view: string, key: string, answer: Measure, stands: () => boolean): void {
+    if (!stands() || deps.viewKey() !== view) return;
     const gaps = gapsNow();
     const at = gaps.findIndex((one) => keyOf(one) === key && (one.count === null || one.heightPx === null));
     if (at < 0) return;
@@ -535,7 +558,10 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
   }
 
   function onScroll(): void {
-    measureNear();
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
+    measureNear(stands);
+    if (!stands()) return;
     if (!deps.budget() || (deps.filtering && deps.filtering())) return;
     const list = deps.list();
     const area = deps.area();
@@ -551,9 +577,21 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
       if (rect.bottom < top || rect.top > bottom) continue;
       const key = seam.getAttribute(GAP_ATTR);
       const gap = gapsNow().find((one) => keyOf(one) === key);
-      if (gap) void fill(gap, sideTowardReader(seam));
+      if (!stands()) return;
+      if (gap) void fill(gap, sideTowardReader(seam), false, stands);
     }
   }
 
-  return { placeGaps, maybeBreakOff, onScroll, gaps: gapsNow };
+  function forget(): void {
+    generation += 1;
+    filling.clear();
+    stalled.clear();
+    failed.clear();
+    counts.clear();
+    bases.clear();
+    blanks.clear();
+    seams.clear();
+  }
+
+  return { placeGaps, maybeBreakOff, onScroll, gaps: gapsNow, forget };
 }

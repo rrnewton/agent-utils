@@ -34,6 +34,7 @@
 //! records the hold until the next admission succeeds; `chat health` reports it, and the owner
 //! alarm warns about it once an hour and once more when it clears.
 
+use std::borrow::Cow;
 use std::io;
 use std::time::Duration;
 
@@ -42,9 +43,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    current_reply_id, read_document, remove_if_exists, write_document, AckPhase, BridgeState,
-    ChatRuntimeError, Checkpoint, ReplyPhase, RequestPhase, RequestRecord, Result, MAX_REQUESTS,
-    MAX_REQUEST_BYTES,
+    current_reply_id, definition_request, read_document, remove_if_exists, write_document,
+    AckPhase, BridgeState, ChatRuntimeError, Checkpoint, ReplyPhase, RequestPhase, RequestRecord,
+    Result, MAX_REQUESTS, MAX_REQUEST_BYTES,
 };
 use crate::forward_compat::KeptKeys;
 
@@ -216,7 +217,8 @@ pub(crate) struct ClosedRequest {
     pub(crate) thread_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) message_number: Option<u64>,
-    /// The first line of the message, cut to [`FIRST_LINE_CHARS`].
+    /// The request's first line from [`request_first_line`], cut to
+    /// [`FIRST_LINE_CHARS`]: synthetic for a definition request.
     pub(crate) first_line: String,
     pub(crate) sender_id: String,
     /// Whether an owner (a permanent allowed sender) sent it.
@@ -310,7 +312,33 @@ pub(crate) struct WindowSweep {
     pub(crate) retired: u64,
 }
 
-pub(crate) fn first_line(text: &str) -> String {
+/// The text a listing may quote for one request, so no caller decides
+/// this on its own.
+///
+/// An ordinary request gives its saved message. A definition request
+/// gives the bridge's synthetic summary instead, because its saved
+/// message still holds the whole post and the human line beside the
+/// fence is arbitrary bot text nobody validated. Borrowing that line
+/// would put one unquoted instruction inside bridge-authored prose —
+/// the closure notice queued to the agent, or an owner-alarm warning
+/// about a request that stalled — and the tombstone would print it
+/// back later, which is exactly what the class promises won't happen
+/// (#3454). Callers keep their own shaping from here, so an ordinary
+/// excerpt doesn't move when a class joins this match.
+pub(super) fn listing_text(record: &RequestRecord) -> Cow<'_, str> {
+    match &record.definition_request {
+        Some(envelope) => Cow::Owned(definition_request::synthetic_summary(envelope)),
+        None => Cow::Borrowed(&record.message.text),
+    }
+}
+
+/// The line a closure listing and a retirement tombstone keep for one
+/// request: [`listing_text`]'s first line.
+pub(super) fn request_first_line(record: &RequestRecord) -> String {
+    first_line(&listing_text(record))
+}
+
+fn first_line(text: &str) -> String {
     let line = text
         .lines()
         .map(str::trim)
@@ -394,7 +422,7 @@ impl BridgeState {
             channel_id: record.message.channel_id.clone(),
             thread_id: record.message.thread_id.clone(),
             message_number: record.message_number,
-            first_line: first_line(&record.message.text),
+            first_line: request_first_line(record),
             sender_id: record.message.sender_id.clone(),
             from_owner: self
                 .config

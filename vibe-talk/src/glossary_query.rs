@@ -14,8 +14,10 @@
 //! Pure functions only: the resolver owns the searches, the budget and
 //! the clock.
 
-/// The most all-channel searches one lookup may run (global windows plus link
-/// keys). Each is a full server search over the message cache.
+/// The most planned message searches one lookup may run (global windows plus
+/// link keys). Each query runs over this channel and the rest apart, with the
+/// same limit per scope (`#3463`), and it still counts as one search here:
+/// the halves are disjoint, so every channel searches its copy once.
 pub const QUERY_BUDGET: usize = 10;
 /// The most link-key searches inside [`QUERY_BUDGET`].
 pub const LINK_QUERY_BUDGET: usize = 3;

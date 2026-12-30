@@ -45,6 +45,7 @@ import {DISCORD_POLL_MS,
   createWatchAll,
   isCursorRefusal,} from "../core/sync/index.ts";
 import {DISMISSED_SENDS_DAYS,
+  DISCUSS_DRAFTS_KEY,
   QUICK_DRAFTS_KEY,
   createChannelDrafts,
   createDraftLedger,
@@ -123,6 +124,7 @@ import {CANNED_PROMPTS,
   createSettingsSyncGlue,
   createStoredScreen,
   createSignIn,
+  createCredentialRecovery,
   mountChannelDirectory,
   mountChannelHistory,
   mountChannelSettings,
@@ -157,7 +159,7 @@ import {createAbandonedReads, createTimelineReader} from "../core/sync/index.ts"
 import {DISCORD_PAGE_LIMIT, OLDER_TRIGGER_PX} from "../core/channels/index.ts";
 import {isThreadRoot, readLook, unpackHeldMessages, unpackMessages, unpackReadSignature} from "../core/channels/index.ts";
 import {staleWords} from "../present/rows/index.ts";
-import {tokenFingerprint} from "../core/channels/index.ts";
+import {isSystemMessage, isSystemThread, purgeSystem, systemThreadIds, tokenFingerprint, withoutSystem} from "../core/channels/index.ts";
 import {createDocumentsView, createViewSelector, DOC_BOOKMARKS_KEY, DOC_STATES_KEY} from "../view/documents/index.ts";
 import {createDiscussView} from "../view/catchup/index.ts";
 import {createGlossaryView, GLOSSARY_HIDDEN_KEY} from "../view/channel/index.ts";
@@ -178,7 +180,6 @@ import {createOutboxDispatch} from "../core/outbox/index.ts";
 import {createSendTakeBack} from "../view/channel/index.ts";
 import {createThreadList as createThreadListView} from "../view/channel/index.ts";
 import {createTranscriptsView} from "../view/transcript/index.ts";
-import {createWebPorts} from "../platform/web/index.ts";
 import {createOfflineCache, createThreadStrip} from "../view/channel/index.ts";
 import {createScrollTrace, createScrollTraceControls} from "../view/channel/index.ts";
 import {createReadActs} from "../view/channel/index.ts";
@@ -288,6 +289,7 @@ const READ_SPEED_KEY = DEVICE_SETTINGS.readSpeed.key;
 const MARK_OWN_KEY = DEVICE_SETTINGS.markOwnRead.key;
 const COMBINE_KEY = DEVICE_SETTINGS.combineMessages.key;
 const HIDE_EMPTY_KEY = DEVICE_SETTINGS.hideEmptyMessages.key;
+const SHOW_SYSTEM_KEY = DEVICE_SETTINGS.showSystemMessages.key;
 const RICH_HEADERS_KEY = DEVICE_SETTINGS.richHeaders.key;
 const IN_APP_LINKS_KEY = DEVICE_SETTINGS.inAppLinks.key;
 /** `#580 open-in-chat-jump`. The view a sent card's Open in channel lands in: "flat" (All) or "main". */
@@ -389,14 +391,65 @@ const geometry = createGeometry({
  * (`navigator.onLine`) is never read for this: it can say offline while the server answers.
  */
 const connectivity = createConnectivity();
+/**
+ * `#3469 system-messages-page`. How many times system traffic has effectively come or gone in
+ * this page: the epoch the central client judges every flagged answer by. It moves before
+ * anything is dropped, so a read already on the wire can only come back describing a state
+ * nobody holds any more, and the client discards it and asks again. Made this early because
+ * the client below is; whether traffic is shown is `systemShown`, beside the switch.
+ */
+let systemEpoch = 0;
 const serverAccess = createServerAccess({
-  readRefused: () => messageCache.dropMessageCache(),
+  // `#3469` review: the whole credential's read goes, not only the device cache.
+  // The caller that used to clear the screen may have been overtaken by the toggle,
+  // and an overtaken read reports no failure at all, so a revoked token followed by
+  // a dropped connection left its rows standing as offline. Only the code's invalid
+  // token reaches here, and only while it still stands: the session ended its
+  // generation before it asked, so nothing on the wire can land inside the clear.
+  // The owner is made far below; a request only answers after this module has
+  // finished, so the closure resolves it then.
+  credentialInvalid: (why) => forgetCredential(why),
   noteAsked: () => readOrder.noteAsked(),
   chatServiceOf: (channel) => chatServiceOf(channel),
   noteReachable: () => connectivity.noteOnline(),
   noteUnreachable: () => connectivity.noteOffline(),
+  systemReads: () => ({ shown: systemShown(), epoch: systemEpoch }),
 });
-const { browserPorts, deviceStorage, deviceStorageOnUse, clockOnUse, windowStorage, deviceSettings, credentialStore, token, signedOutByRename, theServer, api, apiDecoded, within, actorFor } = serverAccess;
+const { browserPorts, deviceStorage, deviceStorageOnUse, clockOnUse, windowStorage, deviceSettings, credentialStore, token, signedOutByRename, credential, theServer, api, apiDecoded, within, actorFor } = serverAccess;
+
+/**
+ * The credential one act belongs to, captured as the act starts, as a closure
+ * answering whether it still stands (`#3469` fold).
+ *
+ * The central client judges each request, but it can't answer for the work
+ * around one: a loop that issues its next request, a queue that reaches the
+ * wire half a minute later, or a continuation that puts captured rows back
+ * all ask whose work they are only if they took this at the start. Capturing
+ * at the wire instead is the bug itself, since by then the replacement token
+ * is simply what's held and a body built under the old credential travels
+ * under the new one. A capture the session stood down — a replacement it just
+ * noticed and forgot, no token, or a refused one — answers false from the
+ * first ask, so an act with nowhere to land doesn't start.
+ *
+ * @returns {() => boolean} whether the credential captured now still stands
+ */
+function captureCredential() {
+  const capture = credential().capture();
+  return () => capture !== null && credential().stands(capture);
+}
+
+/**
+ * The credential state one non-request act belongs to (`#3469`), as
+ * the session's `captureAct` tells it. Showing a screen isn't a
+ * request, so no token and a refused token stand here while the
+ * reads inside the act stand down on their own captures; only a
+ * state that moves underneath the act stops it.
+ *
+ * @returns {() => boolean} whether the state captured now still stands
+ */
+function captureCredentialAct() {
+  return credential().captureAct();
+}
 
 // `#2577 settings-reload-loses-change`. The synced settings as this load found them, and this device's record of
 // what it last agreed with the server, taken here, before the sign-in reads any stored value as this page reads it:
@@ -509,13 +562,16 @@ function clientDebugCountedStorage(storage) {
  * @returns {Promise<boolean>}
  */
 async function postFreezeReport(text) {
+  const stands = captureCredential();
+  if (!stands()) return false;
   const body = JSON.parse(text);
   try {
     await api("/api/v1/freeze-report", { method: "POST", body });
     return true;
   } catch (error) {
     const detailed = body && (body.debug || (Array.isArray(body.events) && body.events.some((/** @type {any} */ one) => one && one.debug)));
-    if (!detailed || /** @type {any} */ (error)?.status !== 400) return false;
+    // The retry isn't the replacement's to post (`#3469`).
+    if (!stands() || !detailed || /** @type {any} */ (error)?.status !== 400) return false;
     const { debug: _summary, ...plain } = body;
     plain.events = (plain.events || []).map((/** @type {any} */ one) => {
       const { debug: _detail, ...rest } = one;
@@ -851,6 +907,9 @@ function voiceCall() {
     get noteUserTextForSpokenYes() { return voiceTranscript().noteUserTextForSpokenYes; },
     get line() { return voiceTranscript().line; },
     get recordTurn() { return voiceTranscript().recordTurn; },
+    get recordingCredential() { return voiceTranscript().recordingCredential; },
+    get recordingStoodDown() { return voiceTranscript().recordingStoodDown; },
+    get captureCredential() { return captureCredential; },
     get reportHeard() { return voiceTranscript().reportHeard; },
     get heardTyped() { return voiceTranscript().heardTyped; },
     set heardTyped(value) { voiceTranscript().heardTyped = value; },
@@ -982,6 +1041,8 @@ function voiceTranscript() {
   intoView: (element, block, inline) => scrollKeeping.intoView(element, block, inline),
   noteConfirmedSent: (ids) => ownPosts.noteConfirmed(ids),
     get session() { return voiceCall().session; },
+    get captureCredential() { return captureCredential; },
+    get forgetCallCredentialWork() { return voiceCall().forgetCredentialWork; },
     get el() { return el; },
     get leftEl() { return leftEl; },
     get api() { return api; },
@@ -1130,6 +1191,7 @@ function readAloudOwner() {
       window: () => windowStorage(),
       identity: () => tokenFingerprint(token()),
     },
+    credential: () => credential(),
   });
   return pageReadAloud;
 }
@@ -1190,7 +1252,7 @@ const shellNavigation = createPageNavigation({
   sidePane: () => sidePane,
   focusLost: () => focusLost(),
   closeSideThread: () => closeSideThread(),
-  closeHelp: () => closeHelp(),
+  closeHelp: (stands) => closeHelp(stands),
   closeSettings: () => closeSettings(),
   closeReply: () => closeReply(),
   documentOpen: () => documentsView.reading(),
@@ -1221,7 +1283,7 @@ const shellNavigation = createPageNavigation({
   threadListBack: () => threadListBack(),
   holdingPendingReply: (act) => holdingPendingReply(act),
   leaveThread: () => leaveThread(),
-  showScreen: (name) => showScreen(name),
+  showScreen: (name, stands) => showScreen(name, stands),
   showHelp: (entry) => showHelp(entry),
   helpEntries: () => helpFolds.entries(),
   threadListOffered: () => threadListOffered(),
@@ -1240,6 +1302,8 @@ const shellNavigation = createPageNavigation({
   toggleModePopup: () => documentsSelector.togglePopup(),
   loadDiscord: (options) => timelineView.loadDiscord(options),
   readSideColumn: (reason, since) => readSideColumn(reason, since),
+  captureCredential: () => captureCredential(),
+  captureCredentialAct: () => captureCredentialAct(),
   scheduleDiscordPoll: () => scheduleDiscordPoll(),
   putDockedReplyAway: () => putDockedReplyAway(),
   gatherState: () => gatherState(),
@@ -1286,6 +1350,7 @@ const shellNavigation = createPageNavigation({
   placeChipsOverComposer: () => placeChipsOverComposer(),
   viewKey: () => viewKey(),
   viewsHas: (key) => channelStore.current().views.has(key),
+  viewNotice: (key) => channelStore.current().views.get(key)?.notice || "",
   readsBusy: () => channelReads.busy(),
   readsStarted: () => replayLedger.started(),
   seekMessage: (target, land, elsewhere) => seekMessage(target, land, elsewhere),
@@ -1500,6 +1565,9 @@ const messagePreferences = mountMessagePreferences({
         guardQuietly(() => timelineView.loadDiscord({ keepPosition: true, ownAct: true, readAs: "mutation" }))();
       }
   },
+  chooseShowSystemMessages: (on) => chooseShowSystemMessages(on),
+  systemMessagesWanted: () => showSystemSwitch.on(),
+  systemMessagesSupported: () => serverFacts.systemMessages(),
   applyCombineMessages: (on) => combineSwitch.apply(on),
   regroupChannelRows: () => eachColumn(regroupChannelRows),
   chooseOpenInView: (view) => chooseOpenInView(view),
@@ -1574,6 +1642,7 @@ const documentsView = createDocumentsView({
   toPosition: (scroller, top) => scrollKeeping.toPosition(scroller, top),
   toFoot: (scroller) => scrollKeeping.toFoot(scroller),
   api: (path, options) => api(path, options),
+  captureCredential: () => captureCredential(),
   byId: (id) => el(id),
   // Per-document starred/hidden state (`#1265 documents-star-hide`): kept in
   // device storage under a synced key, so the settings sync mirrors it.
@@ -1632,6 +1701,7 @@ const documentsView = createDocumentsView({
 
 /** The mounted Discuss view. */
 const discussView = createDiscussView({
+  captureCredential: () => captureCredential(),
   clock: clockOnUse(),
   byId: (id) => el(id),
   api: (path, options) => api(path, options),
@@ -1685,16 +1755,44 @@ const discussView = createDiscussView({
   restoreMessages: (ids) => restoreMessages(ids),
   onFollowupTyped: (text, scope) => {
     discussDraftKey = { channel: scope.channelId, thread: String(scope.threadId ?? ""), scope: "discuss" };
+    // The device copy first, at every keystroke (`#3469` fold), so the sync
+    // standing down with a credential never takes the words with it.
+    const home = discussDraftHome(discussDraftKey);
+    if (text.trim()) discussDrafts.set(home, text); else discussDrafts.delete(home);
+    discussDrafts.save();
     draftSync.noteTyped(discussDraftKey, text);
   },
-  onFollowupCleared: (scope) => {
-    el("discuss-draft-offer").hidden = true;
-    discussDraftOffer = null;
-    void draftSync.clear({ channel: scope.channelId, thread: String(scope.threadId ?? ""), scope: "discuss" });
+  onFollowupCleared: (scope, text) => {
+    const key = { channel: scope.channelId, thread: String(scope.threadId ?? ""), scope: /** @type {"discuss"} */ ("discuss") };
+    // Only the words that went (`#3469` fold review): a landing after
+    // the panel closed clears its own question, and a device copy the
+    // reader has moved on from isn't that question any more. The
+    // offer bar belongs to the scope on screen, so a late landing for
+    // another scope leaves it alone too.
+    const kept = discussDrafts.get(discussDraftHome(key));
+    if (kept !== undefined && kept.trim() !== text) return;
+    if (discussDraftKey && discussDraftHome(discussDraftKey) === discussDraftHome(key)) {
+      el("discuss-draft-offer").hidden = true;
+      discussDraftOffer = null;
+    }
+    discussDrafts.delete(discussDraftHome(key));
+    discussDrafts.save();
+    void draftSync.clear(key);
   },
   onDiscussOpened: (scope) => {
     discussDraftKey = { channel: scope.channelId, thread: String(scope.threadId ?? ""), scope: "discuss" };
-    void offerSyncedDraft(discussDraftKey, el("discuss-followup"), el("discuss-draft-offer"), el("discuss-draft-offer-text"), () => {});
+    // This scope's own words, never the last scope's left in the box. Typed
+    // words are saved as they're typed, so restoring here loses nothing
+    // where the scope hasn't moved.
+    const box = el("discuss-followup");
+    const home = discussDraftHome(discussDraftKey);
+    box.value = discussDrafts.get(home) ?? "";
+    el("discuss-draft-offer").hidden = true;
+    discussDraftOffer = null;
+    void offerSyncedDraft(discussDraftKey, box, el("discuss-draft-offer"), el("discuss-draft-offer-text"), (text) => {
+      if (text.trim()) discussDrafts.set(home, text); else discussDrafts.delete(home);
+      discussDrafts.save();
+    });
   },
   // `#1388` landing 1: the strike reads the page's read (Done) set — the
   // Done marks made here at once, and the store's folded dismissals.
@@ -1775,6 +1873,7 @@ const glossaryView = createGlossaryView({
   jumpToMessage: (ref) => { void shellNavigation.jumpToMessageLink(ref); },
   scheduleBackSync: () => shellNavigation.scheduleBackSync(),
   storage: () => deviceStorageOnUse(),
+  captureCredential: () => captureCredential(),
 });
 
 /**
@@ -1810,6 +1909,7 @@ const documentsSelector = createViewSelector({
   settleFocus: () => settleFocus(),
   locationSearch: () => window.location.search,
   documentTarget: () => document,
+  captureCredential: () => captureCredential(),
 });
 const { chooseMajorView, documentsQueryValue, documentsDeepLinkKey } = documentsSelector;
 
@@ -1865,6 +1965,7 @@ const screenShowing = createScreenShowing({
   focusLost: () => focusLost(),
   settleFocus: () => settleFocus(),
   scheduleBackSync: () => scheduleBackSync(),
+  captureCredentialAct: () => captureCredentialAct(),
 });
 const { showScreen, closeSettings } = screenShowing;
 
@@ -2034,6 +2135,14 @@ const quickDrafts = createChannelDrafts({ storage: deviceStorageOnUse(), makeRoo
 /** `#2858`: thread titles by channel box key, on the device beside the drafts; never synced. */
 const threadTitles = createChannelDrafts({ storage: deviceStorageOnUse(), makeRoom: () => messageCache.dropMessageCache(), key: "vibe-talk.thread-titles" });
 
+/** `#3469` fold. The Discuss follow-up's words on this device, by channel and thread. */
+const discussDrafts = createChannelDrafts({ storage: deviceStorageOnUse(), makeRoom: () => messageCache.dropMessageCache(), key: DISCUSS_DRAFTS_KEY });
+
+/** Where a Discuss scope's words live on this device. */
+function discussDraftHome(key) {
+  return `${key.channel}\n${key.thread}`;
+}
+
 /**
  * `#2859 vibe-talk-composer-at-autocomplete`. Which people each box has picked to mention, by
  * the key its draft is kept under, on the device beside the drafts (web/src/core/outbox
@@ -2064,7 +2173,11 @@ const draftSync = createDraftSync({
   // As the offer is: no draft traffic before the token is proven, and none
   // on a read-scope sign-in — drafts are the owner's unsent words and the
   // server refuses a reader for them. A refused call is kept as pending
-  // words and flushed once the page may sync.
+  // words and flushed once the page may sync, while the credential they were
+  // typed under stands (`#3469` fold): this gate used to be the trap, since
+  // the forget unapplied the config, the sync threw here, and its catch kept
+  // the words pending for the replacement to PUT.
+  captureCredential,
   transport: {
     getDrafts: async (channel) => {
       if (!serverFacts.configApplied() || serverFacts.tokenScope() !== "write") throw new Error("draft sync is not available yet");
@@ -2121,15 +2234,27 @@ let discussDraftKey = /** @type {import("../core/outbox/index.ts").SyncedDraftKe
 let lastOfferFetch = { id: "", at: 0 };
 
 /** Fetch the channel's synced drafts and offer the one for `key`, if any. */
-async function offerSyncedDraft(key, box, offerBar, offerText, remember, attempts = 40) {
-  if (!key.channel) return;
+async function offerSyncedDraft(key, box, offerBar, offerText, remember, attempts = 40, stands = captureCredential()) {
+  // The box has to still be this key's (`#3469` fold review). The
+  // credential was checked and the scope wasn't, so a fetch — or one
+  // of the retries below — settling after the reader moved channel,
+  // thread or Discuss scope adopted the old scope's words into the
+  // new scope's box, and `remember` then saved them there. The scope
+  // the reader moved to makes its own call.
+  const sameKey = (other) => Boolean(other) && other.channel === key.channel &&
+    other.thread === key.thread && other.scope === key.scope;
+  const inScope = () => sameKey(key.scope === "discuss" ? discussDraftKey : mainDraftKey());
+  if (!key.channel || !stands() || !inScope()) return;
   // Nothing is read before /client-config has proved the token: a refused
   // reopen is sign-in's story to tell, and a draft read must not race it.
   // The restore can run first, so an unproven page asks again shortly; a
-  // refused token never proves, and the asking simply runs out.
+  // refused token never proves, and the asking simply runs out. One capture
+  // rides every retry (`#3469` fold): twenty seconds of asking used to be
+  // twenty seconds in which to adopt a replacement and put its draft, or its
+  // offer, into a box the forget had just cleared.
   if (!serverFacts.configApplied() || serverFacts.tokenScope() !== "write") {
     if (attempts > 0) {
-      setTimeout(() => void offerSyncedDraft(key, box, offerBar, offerText, remember, attempts - 1), 500);
+      setTimeout(() => void offerSyncedDraft(key, box, offerBar, offerText, remember, attempts - 1, stands), 500);
     }
     return;
   }
@@ -2145,6 +2270,7 @@ async function offerSyncedDraft(key, box, offerBar, offerText, remember, attempt
   } catch {
     return; // Offline or refused: the device copy stands, nothing is offered.
   }
+  if (!stands() || !inScope()) return;
   const remote = drafts.find((draft) => draft.thread_id === key.thread && draft.scope === key.scope) ?? null;
   const decision = decideDraftOffer(remote, box.value, draftSyncDeviceId());
   if (decision.kind === "adopt") {
@@ -2292,6 +2418,7 @@ const twoColumns = createTwoColumns({
   restoreChannelComposer: () => restoreChannelComposer(),
   selectSideThread: (id, summary) => selectSideThread(id, /** @type {any} */ (summary)),
   readerSnapshot: () => readAloudOwner().readerSnapshot(),
+  captureCredential: () => captureCredential(),
   resumeReader: (snapshot) => readAloudOwner().resumeReader(/** @type {any} */ (snapshot)),
   stopReading: () => readAloudOwner().stopReading(),
   shelveReaderCarry: (snapshot) => readAloudOwner().shelveReaderCarry(/** @type {any} */ (snapshot)),
@@ -2451,6 +2578,7 @@ const { cardsDrawn, nameSideRegion, sideCardText, cardLines, sideCardRootText, t
 /** A filter changed: the reader's message stays where it is (`createFilterPlace`, `#624`). */
 const filterPlaceOwner = createFilterPlace({
   el: (id) => el(id),
+  captureCredential: () => captureCredential(),
   activeFilter: () => columnWork.active().filter,
   activeColumn: () => columnWork.active(),
   columnSide: () => columnWork.side(),
@@ -2535,6 +2663,7 @@ let transcriptRestored = false;
 /** @type {{channel: string, mark: import("../view/channel/index.ts").ScrollMark, seen: import("../view/channel/index.ts").ReaderPlaceResult} | null} */
 let transcriptsChannelPlace = null;
 const channelViews = createChannelViews({
+  captureCredential: () => captureCredential(),
   // `#2251`: a view put up from held rows is searched again, inside the filter place-keeper.
   refilterSearch: () => {
     if (searchField.open()) keepingFilterPlace(() => applySearch());
@@ -2709,6 +2838,7 @@ const replyArrowsOwner = createReplyArrows({
   columnSteps: () => columnSteps(),
   activeArrows: () => columnWork.active().arrows,
   replyJumpTicket: () => createStreamGeneration(),
+  captureCredential: () => captureCredential(),
 });
 const { replyJumpTicket, replyArrows, dropReplyArrowTap, replyArrow, rowHolding, listPlaceTop, floatingClearance, drawnTop, rowOnScreen, revealRow, putOutLanding, endLanding, replyReturnRow, backToReply, landOnAnswered, answeredElsewhere, historyReadToStart, jumpToAnswered, seekMessage, measureReplyArrows, holdingReplyArrows, rootFontPx } = replyArrowsOwner;
 
@@ -2815,9 +2945,10 @@ const doneAct = createDoneAct({
   timeOf: (m, field) => timeOf(m, field),
   token: () => token(), tokenFingerprint: (t) => tokenFingerprint(t),
   undoLabel: (d) => undoLabel(d), undoName: (text) => undoName(text),
-  voiceTranscript: () => voiceTranscript(), writeInBatches: (route, ids, landed) => writeInBatches(route, ids, landed),
+  voiceTranscript: () => voiceTranscript(), writeInBatches: (route, ids, landed, stands) => writeInBatches(route, ids, landed, stands),
+  captureCredential,
 });
-const { doneState, noteArchived, dismissalName, drawUndoLabel, renderTodoControls, backlogIsArmed, disarmBacklog, armBacklog, toggleArchived, markRowDone, forgetDoneFlash, drawDoneFlash, drawDoneFlashes, unflashIds, unflashDone, flashDone, refreshAfterInboxChange, renderDoneChange, putBackRowsOff, queueInboxWrite, inboxWriteOwner, inboxPost, sendLeftOverInboxWrites, noteInboxWrite, settleInboxWrite, noteDoneSaving, doneSaved, dismissMessages, dealtWithWords, markReadUpstream, restoreMessages, mirrorArchived, doneSaving } = doneAct;
+const { doneState, noteArchived, dismissalName, drawUndoLabel, renderTodoControls, backlogIsArmed, disarmBacklog, armBacklog, toggleArchived, markRowDone, forgetDoneFlash, drawDoneFlash, drawDoneFlashes, unflashIds, unflashDone, flashDone, refreshAfterInboxChange, renderDoneChange, putBackRowsOff, queueInboxWrite, inboxWriteOwner, forgetWork: forgetDoneWork, inboxPost, sendLeftOverInboxWrites, noteInboxWrite, settleInboxWrite, noteDoneSaving, doneSaved, dismissMessages, dealtWithWords, markReadUpstream, restoreMessages, mirrorArchived, doneSaving } = doneAct;
 
 /** @typedef {import("../core/channels/index.ts").ReplyTally} ReplyTally */
 /** Reply counts and the way down to them: web/src/view/channel's now (`createReplyCounts`, `#624`). */
@@ -2871,9 +3002,10 @@ const sentRead = createSentRead({
   doneArchived: () => doneState().archived,
   inboxLedger: () => inboxLedger,
   inboxWriteOwner: () => inboxWriteOwner(),
-  queueInboxWrite: (act) => queueInboxWrite(act),
-  inboxPost: (path, body) => inboxPost(path, /** @type {any} */ (body)),
-  toggleArchived: (ids, row) => toggleArchived(ids, row),
+  queueInboxWrite: (stands, act) => queueInboxWrite(stands, act),
+  inboxPost: (path, body, stands) => inboxPost(path, /** @type {any} */ (body), stands),
+  captureCredential,
+  toggleArchived: (ids, row, options) => toggleArchived(ids, row, options),
   bookmarkAnchor: (channel) => bookmarkAnchor(channel),
   setStatus: (text) => setStatus(text),
   doneSavingHas: (id) => doneSaving.has(id),
@@ -2972,6 +3104,7 @@ const threadEntry = createThreadEntry({
   openThreadRootId: () => openThreadRootId(),
   isOpenThreadRoot: (row, id) => isOpenThreadRoot(row, id),
   rowIsRead: (row) => rowIsRead(row),
+  rowIsUnread: (row) => rowIsUnread(row),
   toFoot: (area) => toFoot(area),
   nudge: (area, delta) => scrollKeeping.nudge(area, delta),
   toPosition: (area, top) => scrollKeeping.toPosition(area, top),
@@ -3012,6 +3145,7 @@ const pendingReplies = createPendingReplies({
   preservingScroll: (mutate) => preservingScroll(mutate, "other"),
   scroller: () => el("scroll-area"),
   keepColumn: (act) => /** @type {() => void} */ (inThisColumn(act)),
+  captureCredential: () => captureCredential(),
 });
 
 
@@ -3381,6 +3515,7 @@ const readingJump = createReadingJump({
 
 const folding = createFolding({
   clock: clockOnUse(),
+  captureCredential: () => captureCredential(),
   collapsedLines,
   byId: el,
   leftById: leftEl,
@@ -3447,7 +3582,7 @@ const folding = createFolding({
   renderBookmarkUndo: () => renderBookmarkUndo(),
   channelOnScreen: (...args) => channelOnScreen(...args),
   channelInSight: () => channelInSight(),
-  rowIsRead: (row) => rowIsRead(row),
+  rowIsUnread: (row) => rowIsUnread(row),
   markedRow: (pane, mark) => markedRow(/** @type {any} */ (pane), /** @type {any} */ (mark)),
   markOf: (pane) => markOf(/** @type {any} */ (pane)),
   rowInView: (pane, row) => rowInView(/** @type {any} */ (pane), row),
@@ -3524,6 +3659,7 @@ const searchField = createSearchField({
 
 const searchRows = createSearchRows({
   searchField,
+  captureCredential: () => captureCredential(),
   expandLabelQuery: (node) => searchQueryExpandLabels(/** @type {any} */ (node), (slug) => labelsView.expand(slug)),
   language: {
     // `#2425`: relative days (`after:7d`) are read against the reader's own calendar day, the
@@ -4327,14 +4463,15 @@ const keyboard = createKeyboardComposition({
   entryLandingHolds: () => entryLandingHolds(),
   entryLandingFirst: () => entryState().landing.first,
   setStatus: (text) => setStatus(text),
-  rowIsRead: (row) => rowIsRead(row),
+  rowIsUnread: (row) => rowIsUnread(row),
   isDone: (id) => doneState().archived.has(id),
   toggleArchived: (ids, row) => toggleArchived(ids, row),
   guardQuietly: (run) => guardQuietly(run),
   selectedChannelId: () => selectedChannelId(),
   markRowDone: (ids, row) => markRowDone(ids, row),
   doneSaved: (ids) => doneSaved(ids),
-  markReadInService: (channel, id, threadId) => markReadInService(channel, id, threadId),
+  markReadInService: (channel, id, threadId, stands) => markReadInService(channel, id, threadId, stands),
+  captureCredential,
   doneReadWords: (mark, also) => doneReadWords(mark, also),
   serviceReadWords: (mark, also) => serviceReadWords(mark, also),
   localReadWords: (wasDone, also) => localReadWords(wasDone, also),
@@ -4425,7 +4562,7 @@ const keyboard = createKeyboardComposition({
   documentsReading: () => documentsView.reading(),
   chooseDocumentsChannel: (value) => documentsView.chooseChannelScope(value),
   allChannels: ALL_CHANNELS,
-  showScreen: (name) => showScreen(name),
+  showScreen: (name, stands) => showScreen(name, stands),
   showHelp: (entry) => showHelp(entry),
   openMenus: () => openMenus(),
   closeOpenMenu: (name) => closeOpenMenu(name),
@@ -4753,6 +4890,8 @@ function autoplayWork(row, leaving = []) {
  * @param {boolean} hold
  */
 async function readAutoplayThread(thread, hold) {
+  const stands = captureCredential();
+  if (!stands()) return { started: false };
   const channel = String(selectedChannelId() || "");
   readAloudOwner().stopReading();
   const opening = openThread(thread.id, thread.summary);
@@ -4760,7 +4899,7 @@ async function readAutoplayThread(thread, hold) {
   // going on, so the mode stands unless the reader leaves it while the thread opens.
   readAloudOwner().readingMode = true;
   await opening;
-  if (!channel || String(selectedChannelId() || "") !== channel || !readAloudOwner().readingMode ||
+  if (!stands() || !channel || String(selectedChannelId() || "") !== channel || !readAloudOwner().readingMode ||
       readAloudOwner().nowPlaying !== null || readAloudOwner().pendingRead !== null) return { started: false };
   const pane = autoplayThreadPane(thread.id);
   const rows = pane ? paneRows(pane) : [];
@@ -4782,6 +4921,7 @@ async function readAutoplayThread(thread, hold) {
   const ids = at < 0 ? [] : repliesOf(rows[at]).filter((message) => !ownsMessage(message))
     .map((message) => String(message.id));
   if (own.length > 0) void guardQuietly(() => dismissMessages({ messages: own }))();
+  if (!stands()) return { started: false };
   if (at < 0) {
     noteAutoplayThreadEmpty(thread.id, thread.summary);
     return { started: false, thread: thread.id, empty: true };
@@ -4803,6 +4943,8 @@ async function readAutoplayThread(thread, hold) {
  * @param {string} id
  */
 async function leaveAutoplayThread(pane, id) {
+  const stands = captureCredential();
+  if (!stands()) return false;
   const channel = String(selectedChannelId() || "");
   const drawn = autoplayThreadPane(id);
   if (drawn) {
@@ -4823,7 +4965,7 @@ async function leaveAutoplayThread(pane, id) {
   readAloudOwner().readingMode = true;
   await closing;
   autoplayPass = null;
-  return Boolean(channel) && String(selectedChannelId() || "") === channel && readAloudOwner().readingMode &&
+  return stands() && Boolean(channel) && String(selectedChannelId() || "") === channel && readAloudOwner().readingMode &&
     readAloudOwner().nowPlaying === null && readAloudOwner().pendingRead === null;
 }
 
@@ -5326,6 +5468,7 @@ const cardRefresh = createCardRefresh({
   selectedChannelId: () => selectedChannelId(),
   forgetThreadRead: (channel) => threadDirectoryReadAt.delete(channel),
   refreshThreadDirectory: () => refreshThreadDirectory(),
+  captureCredential: () => captureCredential(),
   renderThreadHeading: () => renderThreadHeading(),
   renderSideColumn: () => renderSideColumn(),
   selectionView: () => selection().view,
@@ -5440,6 +5583,7 @@ const pageVisibility = createPageVisibility({
   noteVisibleAt: (at) => { voiceCall().visibleAt = at; },
   awayMs: (at) => awayClock.show(at),
   resumeOutgoingRetries: () => resumeOutgoingRetries(),
+  recoverCredential: () => recoverCredentialOnReturn(),
   catchUpHiddenArrivals: () => catchUpHiddenArrivals(),
   replyArrowsOwed: () => Boolean(replyArrows().owed),
   measureReplyArrows: () => clientDebug.span("reply-arrows", () => measureReplyArrows()),
@@ -5457,6 +5601,7 @@ const pageVisibility = createPageVisibility({
   replayStarted: () => replayLedger.started(),
   loadDiscordVisible: () => timelineView.loadDiscord({ keepPosition: true, reason: "visible" }),
   readSideColumn: (reason, since) => readSideColumn(reason, /** @type {any} */ (since)),
+  captureCredential: () => captureCredential(),
   resumeLiveStream: (resume) => resumeLiveStream(/** @type {any} */ (resume)),
   resumePolling: (mode) => resumePolling(mode),
   now: () => Date.now(),
@@ -5616,6 +5761,8 @@ const channelScope = createChannelScope({
   uiState: () => uiState, readableChannelFailure: (error) => readableChannelFailure(error), isSlowFailure: (error) => isSlowFailure(/** @type {any} */ (error)),
   channelContextKey: () => channelContextKey(), threadPresence,
   voiceCall: () => voiceCall(), renderColumns: () => renderColumns(), saveUiState: () => saveUiState(),
+  systemMessagesWanted: () => showSystemSwitch.on(),
+  credentialReplaced: () => forgetCredential("replaced"),
 });
 const { syncCanonDismissed, saveChannelScope: saveChannelScopePass, hydrateChannelScope, hydrateFromCache, clearChannelScreen, screenBelongsToToken, forgetMessages, noteChannelReadFailure, reconcileChannelSnapshot } = channelScope;
 // Saving the channel's rows to the device, as the client debug mode's span (`#2276`, `#2282` section 6).
@@ -5724,8 +5871,9 @@ const reopenReadOwed = createReopenRead();
 //
 // So entering a thread puts its first unread message on screen, under the floating line, and opens
 // its fold — with the thread's root above it at the head of the list when both fit, since the root
-// is what the reply answers. UNREAD is what both read modes call unread (`rowIsRead`): not Done, not
-// the reader's own words, not a placeholder read automatically. A thread with nothing unread opens
+// is what the reply answers. UNREAD is what both read modes call unread (`rowIsUnread`): not Done, not
+// the reader's own words, not a placeholder read automatically, and not infrastructure, which is
+// neither read nor unread (`#3469`). A thread with nothing unread opens
 // as it always has: on its newest message, folded.
 //
 // ONCE, ON ENTRY. The fold is opened through `setFolded`, so the message stays open across every
@@ -5747,55 +5895,38 @@ const reopenReadOwed = createReopenRead();
  * the wiring over. The store on the server stays the pins' only truth.
  */
 function createThreadList(deps) {
-  const ports = createWebPorts();
-  const keptToken = () => {
-    try {
-      return ports.deviceStorage.getItem("vibe-talk.token") || "";
-    } catch (_error) {
-      return "";
-    }
-  };
   return createThreadListView({
     ...deps,
-    readThreadPins: deps.readThreadPins ?? (async (channel) => {
-      const response = await ports.http.fetch(
-        `/api/v1/channels/${encodeURIComponent(channel)}/thread-pins`,
-        { method: "GET", headers: { authorization: `Bearer ${keptToken()}` } },
-      );
-      if (!response.ok) throw new Error(`thread pins: ${response.status}`);
-      return JSON.parse(await response.text());
-    }),
+    // `#3469`: written out rather than riding the spread. This was the
+    // one aliased import in the tree, and the checker matching by the
+    // callee's last identifier never judged the construction behind it.
+    captureCredential: () => captureCredential(),
+    // `#3469` review: through the central client, records and writes included. The
+    // records exclude system traffic always, which is why the toggle keeps them,
+    // but they were still read with a credential — and a raw fetch here carried
+    // the token past the generation and the refusal every other transport answers
+    // to, so a slow pin load could land its records after a revocation.
+    readThreadPins: deps.readThreadPins ?? ((channel) =>
+      api(`/api/v1/channels/${encodeURIComponent(channel)}/thread-pins`)),
     // `#2919 thread-picker-pinned-paging`: one page of pinned threads from the
     // server's copy. A failure carries the server's own words for the pane.
+    // `#3469`: a pinned page displays threads, so it follows the system-messages
+    // toggle and its epoch; the records above have nothing to inherit from that.
     readPinnedThreads: deps.readPinnedThreads ?? (async (channel, before, limit) => {
       const query = new URLSearchParams({ limit: String(limit) });
       if (before) query.set("before", before);
-      const response = await ports.http.fetch(
-        `/api/v1/channels/${encodeURIComponent(channel)}/pinned-threads?${query}`,
-        { method: "GET", headers: { authorization: `Bearer ${keptToken()}` } },
-      );
-      if (!response.ok) {
-        let detail = "";
-        try {
-          detail = String(JSON.parse(await response.text()).detail || "");
-        } catch (_error) { /* the status alone still says it failed */ }
-        throw Object.assign(new Error(detail || `pinned threads: ${response.status}`), { detail });
-      }
-      return JSON.parse(await response.text());
+      return api(`/api/v1/channels/${encodeURIComponent(channel)}/pinned-threads?${query}`);
     }),
-    setThreadPin: deps.setThreadPin ?? (async (channel, threadId, pinned) => {
-      const response = await ports.http.fetch(
-        `/api/v1/channels/${encodeURIComponent(channel)}/thread-pins/${encodeURIComponent(threadId)}`,
-        { method: pinned ? "PUT" : "DELETE", headers: { authorization: `Bearer ${keptToken()}` } },
-      );
-      if (!response.ok) throw new Error(`thread pin: ${response.status}`);
-    }),
+    setThreadPin: deps.setThreadPin ?? ((channel, threadId, pinned) =>
+      api(`/api/v1/channels/${encodeURIComponent(channel)}/thread-pins/${encodeURIComponent(threadId)}`,
+        { method: pinned ? "PUT" : "DELETE" })),
   });
 }
 // `#1608 agent-transcripts-timeline`: the Transcripts view, beside
 // Main/All/Thread list in the view picker. Its own scoped search; a search
 // hit in Agent Transcripts opens its day here, at that message.
 const transcriptsView = createTranscriptsView({
+  captureCredential: () => captureCredential(),
   el: (id) => el(id),
   api: (path) => api(path),
   intoView: (element, block) => scrollKeeping.intoView(element, block),
@@ -6006,6 +6137,7 @@ const threadList = createThreadList({
   // no read noted speaks for read state as of now, whenever it was actually sent.
   fetchTimeline: (path) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => timelineReader.readTimeline(path, { signal }), null, null, null, actorFor(path)),
   clock: clockOnUse(), streamAttached: () => liveFollow.attached(),
+  captureCredential: () => captureCredential(),
   foldTimelineDelta: (p, sent, view, thread) => foldTimelineDelta(/** @type {any} */ (p), sent, view, /** @type {any} */ (thread)),
   foldTimelinePage: (p, o, view, thread) => foldTimelinePage(/** @type {any} */ (p), o, view, /** @type {any} */ (thread)),
   isCursorRefusal,
@@ -6198,7 +6330,7 @@ const heldDone = createHeldDone({
   readLedger, providerFacts, channelStore,
   selectedChannelId: () => selectedChannelId(), selection: () => selection(),
   pinsView: () => pinsView(), stillToDo: (message, done) => stillToDo(message, done),
-  inboxPost: (route, body) => inboxPost(route, /** @type {any} */ (body)),
+  inboxPost: (route, body, stands) => inboxPost(route, /** @type {any} */ (body), stands),
 });
 const { markHeldDone, doneSettlesHere, settleHeldDone, heldDonePart, writeInBatches } = heldDone;
 
@@ -6295,9 +6427,14 @@ const freshRead = createFreshRead({
   scheduleDiscordPoll: (ms) => scheduleDiscordPoll(ms),
   setChannelFreshness: (state, staleReason) => setChannelFreshness(/** @type {any} */ (state), staleReason),
   notePinsRevision: (revision) => notePinsRevision(revision),
+  noteBookmark: (payload) => noteBookmark(payload),
+  // `#2279`: every landed read also says where the menu labels are. Its own hand (`#3469`), so the noting can ask the read's capture between the bookmark and it.
+  noteLabels: (payload) => postFactoLabelsRef?.noteRead(payload),
+  captureCredential: () => captureCredential(),
   // `#3510`: and the render stamp its bodies were drawn under, noted before the scope is
   // saved straight after, so a row a moved stamp left behind isn't saved with stale HTML.
-  noteBookmark: (payload) => { noteBookmark(payload); postFactoLabelsRef?.noteRead(payload); renderStampRef?.noteRead(payload); },
+  // Its own hand, noted last, since it starts a catch-up read of its own.
+  noteRenderStamp: (payload) => renderStampRef?.noteRead(payload),
   providerOfChannel: (id) => providerOfChannel(id),
   providerFacts, selectedChannelId: () => selectedChannelId(),
 });
@@ -6454,6 +6591,7 @@ const placing = createPlacing({
   within: (ms, fn, late, actor) => within(ms, fn, late, null, null, actor),
   actorFor: (path) => actorFor(path),
   channelReadPosition: (area) => channelReadPosition(area), catchUpFromAll: () => catchUpFromAll(),
+  captureCredential: () => captureCredential(),
 });
 const { removalRecord, noteRemoved, removedAfterRead, believeCarried, removedUpstream, placeUnplacedWaits, queuePlaceUnplaced, placeUnplaced, landPlacingRead, placeFromAnswer, placeFromPage, followPlacement } = placing;
 //
@@ -6591,7 +6729,9 @@ const identityList = mountIdentityList({
  * and the list drawn again for it, so nothing the opening did can land the reader elsewhere.
  */
 function openClassification(channel, authorId) {
-  showScreen("settings");
+  // A swap the opening noticed already cleared the census (`#3469`);
+  // pointing the box and drawing it again would do it for old ids.
+  if (!showScreen("settings")) return;
   if (channel) channelSettings.pointSettingsAt(channel);
   settingsFolds.set("settings-channels", true);
   channelSettings.renderChannelBox();
@@ -6697,7 +6837,8 @@ const readingBookmark = createReadingBookmark({
   leftById: (id) => /** @type {any} */ (leftEl(id)),
   bumpEpoch: () => readLedger.bump(),
   deviceStorage: deviceStorageOnUse,
-  queueWrite: (write) => queueInboxWrite(write),
+  queueWrite: (stands, write) => queueInboxWrite(stands, write),
+  captureCredential,
   putBookmark: (channel, body) => apiDecoded("BookmarkResponse", `/api/v1/channels/${encodeURIComponent(channel)}/bookmark`,
     { method: "PUT", body }),
   removeBookmark: (channel, revision) => {
@@ -6827,6 +6968,7 @@ const ownReadSwitch = createKeptSwitch({
 /** Settings > Labels (`#1825`): browse, combine into groups, jump to the filter. */
 const labelsView = mountLabels({
   lookup: (id) => el(id),
+  captureCredential: () => captureCredential(),
   request: (path, options) => /** @type {any} */ (api(path, options)),
   // `#3359 vibe-talk-mode-popup`: the jump the comment above promises,
   // whole. Showing the main screen alone returned the reader to
@@ -6854,6 +6996,7 @@ const labelsView = mountLabels({
 
 const ownReadApply = mountOwnReadApply({
   lookup: (id) => el(id),
+  captureCredential: () => captureCredential(),
   request: (path, options) => /** @type {any} */ (api(path, options)),
   setStatus: (text) => setStatus(text),
   selectedChannel: () => selectedChannelId(),
@@ -6887,6 +7030,536 @@ const hideEmptySwitch = createKeptSwitch({
   initial: true,
   render: (on) => messagePreferences.hideEmpty.render(on),
 });
+
+/**
+ * Is this server's own infrastructure shown where it stands? OFF unless the reader has turned it
+ * on (`#3469 system-messages-page`), and synced in Messages, so another device can move it. The
+ * kept choice is this switch's; whether it's in force is `systemShown` below, because a server
+ * too old to class its own threads can't act on it however it stands.
+ *
+ * @type {import("../core/settings/index.ts").KeptSwitch}
+ */
+const showSystemSwitch = createKeptSwitch({
+  setting: DEVICE_SETTINGS.showSystemMessages,
+  deviceSettings: () => deviceSettings(),
+  initial: false,
+  render: () => messagePreferences.showSystem.render(),
+});
+
+/** Whether system traffic is effectively shown: the kept switch on, on a server that understands it. */
+function systemShown() {
+  return showSystemSwitch.on() && serverFacts.systemMessages();
+}
+
+/**
+ * `#3469`: system traffic has just come, or just gone, and the page reads itself again.
+ *
+ * This is the one switch in Messages that no redraw can answer. Hidden, the server never sent
+ * the rows, so there's nothing here to unhide; shown, every cover was drawn over them, so hiding
+ * them by filtering the list would leave the page claiming stretches it no longer holds. Both
+ * directions therefore drop everything a read proved and read the channel again from no cover,
+ * which is what makes the toggle a real refetch rather than a display filter that happens to
+ * ask. Ordinary rows stay in the store throughout — they're the same rows in either state, and
+ * the read that follows walks back to the reader's message over them.
+ *
+ * Three callers reach here, and only when the effective state moved: the reader's own change, a
+ * synced arrival from another device, and a capability arriving late. A forgotten or garbled
+ * key reads as off, and an incapable server holds the state at hidden whatever the switch says,
+ * so neither can make this run for nothing. `read` is false only for the capability: the note
+ * runs inside client-config, before the channel list and the provider are settled, so reading
+ * here would ask with unfinished facts and start the stream a second time. It owes the read
+ * through the reopen owner instead, which sign-in pays once the config has landed.
+ *
+ * @param {boolean} read whether this act owes the reads itself
+ */
+function applySystemToggle(read) {
+  // A swap this toggle is the first to notice stands it down whole
+  // (`#3469`). The entry capture alone couldn't say so, because the
+  // session answers null for a replacement it just noticed, for no
+  // token and for a refused one alike — and reading that null as "no
+  // credential" let the toggle work through the cleared page, take a
+  // fresh capture for the pins that succeeded because the replacement
+  // is what's seen now, and start its stream, reset read and side
+  // column (or owe its reopen) under a token nobody had proved, all
+  // before recovery's zero timer could fire. `recheck` answers the one
+  // question the capture can't, and runs the forget where the answer
+  // is yes. The switch itself is already kept, so the replacement's
+  // own proof reads under it; a sign-out noticed here puts the sign-in
+  // screen up instead, and this act owes that nothing either.
+  if (credential().recheck()) return;
+  // Whose toggle this is, for a forget nested inside it below. Only a
+  // capture that stood can stand it down: where the reader moved their
+  // own switch with no token held, or with one the server already
+  // refused, the local behaviour is legitimate and keeps what it had.
+  // A replacement seen and not yet proved isn't either of those: it
+  // captures perfectly well, so a switch moved during recovery still
+  // reads under it before its proof lands. `loadDiscord` has no proof
+  // gate for any pressed read, and this toggle isn't the place that
+  // settles that; what the checks below stop is work for a credential
+  // that went while the toggle was running.
+  const stands = captureCredential();
+  const heldCredential = stands();
+  // The epoch first, before anything is dropped: a read already on the wire is then answering
+  // for a state nobody holds, and the central client discards it and asks again.
+  systemEpoch += 1;
+  hiddenStream.takeResume();
+  const shown = systemShown();
+  const channel = String(selectedChannelId() || "");
+  const canon = channelStore.current();
+  // Where the reader stands is decided before the purge, while the store can still say which
+  // threads are system traffic. A selection may name one the store has let go of, so its own
+  // summary answers for it too.
+  const dropped = shown ? new Set() : systemThreadIds(canon.messages, canon.threads);
+  if (!shown) {
+    for (const column of [columns.main, columns.side]) {
+      if (column.selection.threadId && isSystemThread(column.selection.thread)) {
+        dropped.add(String(column.selection.threadId));
+      }
+    }
+    const side = sideThreads.get(channel);
+    if (side && isSystemThread(side.summary)) dropped.add(String(side.id));
+    // Every other channel's side choice too (`#3469` review), as the picker pages already
+    // were: returning to a channel re-selects whatever the map holds for it, and an
+    // unflagged thread read can't support a weekly thread it never sent. A choice with no
+    // summary goes as well, since only this channel's canon is in memory to prove one
+    // ordinary — the current channel keeps its better-informed handling through `dropped`.
+    for (const [heldChannel, held] of sideThreads) {
+      if (heldChannel !== channel && (!held.summary || isSystemThread(held.summary))) {
+        sideThreads.delete(heldChannel);
+      }
+    }
+  }
+  const gone = new Set(canon.messages
+    .filter((message) => !shown && (isSystemMessage(message) || dropped.has(threadOf(message))))
+    .map((message) => String(message.id)));
+  const leftInSystem = columns.main.selection.view === "thread" && dropped.has(String(columns.main.selection.threadId));
+  const leftOrigin = columns.main.selection.origin;
+  const sideChosen = sideThreads.get(channel);
+  const sideInSystem = dropped.has(String(columns.side.selection.threadId)) ||
+    Boolean(sideChosen && dropped.has(String(sideChosen.id)));
+  if (!shown) purgeSystem(canon);
+  // Thread presence isn't symmetric across the toggle (`#3469` review). Showing can't turn
+  // a proven true false, since the shown set contains the hidden one, while hiding can only
+  // turn true into unknown — and only where nothing held still proves an ordinary thread.
+  // Both owners already say unknown as false, so this claims no more than opening a channel
+  // does; what's at stake is search wording, where All went on describing top-level messages
+  // with replies behind them in a channel whose only thread had just gone, because a dated
+  // answer's `has_threads: false` is deliberately not believed. The scope doesn't count: a
+  // channel that is one conversation has no child threads. Not in `purgeSystem`, which the
+  // fold's scrub calls on every hidden answer and which would clear a proven true for
+  // threads nobody has read yet.
+  if (!shown && !canon.threads.some((summary) => String(summary.id) !== canon.scope) &&
+      !canon.messages.some((message) => {
+        const thread = threadOf(message);
+        return thread !== null && thread !== canon.scope;
+      })) {
+    canon.hasThreads = false;
+    threadPresence.forget();
+  }
+  forgetReadSurfaces("toggle", shown, gone);
+  // Re-reading an open transcript day, or scheduling an open search,
+  // can be what notices the replacement (`#3469`) — well before the
+  // pins. The credential's own forget has already cleared and redrawn
+  // these surfaces by then, so nothing below is this toggle's to draw,
+  // save or read for it.
+  if (heldCredential && !stands()) return;
+  if (leftInSystem) {
+    // Back to the list the thread was opened from, where that's a list this column can show,
+    // and otherwise to the channel's default. The rows go with it: they were that thread's.
+    columns.main.selection = freshSelection(
+      leftOrigin === "main" || leftOrigin === "flat" ? leftOrigin : defaultChannelView());
+    columns.main.rows = freshTimelineRows();
+    inColumn(columns.main, () => el("discord-log").replaceChildren());
+  }
+  if (sideInSystem) {
+    sideThreads.delete(channel);
+    resetSideColumn();
+  }
+  if (providerFacts.threading()) {
+    eachColumn(renderCachedTimeline);
+    eachColumn(() => {
+      if (selection().view === "threads") el("thread-list").replaceChildren(...threadCards(timelineRows().threads));
+    });
+    renderSideColumn();
+  } else {
+    // A channel without threads has no cover to keep its rows honest under: the newest page
+    // keeps every row older than it and leaves the cursor where the walk left it, so rows left
+    // standing here are exactly the ones the new flag can't account for.
+    eachColumn(() => {
+      el("discord-log").replaceChildren();
+      el("thread-list").replaceChildren();
+      el("channel-summary").replaceChildren();
+      listState().newestId = null;
+    });
+  }
+  renderChannelNavigation();
+  renderThreadSelect();
+  syncUnreadReplies();
+  if (leftInSystem) {
+    restoreChannelComposer();
+    scheduleBackSync();
+  }
+  saveUiState();
+  // And in front of the pins themselves (`#3469`), since a redraw above
+  // can capture too and the pins would then take a fresh one that
+  // succeeds for the replacement.
+  if (heldCredential && !stands()) return;
+  // Pins either way: the read below may carry no revision to ask from, and a pins read
+  // for a channel client-config then replaces is dropped on return by its own check.
+  if (channel) ensurePins();
+  // The forget ran inside the pins read (`#3469`): this toggle owes
+  // no reopen read, stream or reset for the replacement, whose own
+  // proof reads the channel under its own switch.
+  if (heldCredential && !stands()) return;
+  if (!read || !channel) {
+    // A late capability owes the channel its read itself (`#3469` review).
+    // Sign-in owes one unconditionally now (`#3469` fold), but this can also
+    // arrive on a client-config nobody signed in through — the delivery
+    // interval, a Recheck — and a load with the switch on clears the restored
+    // covers a threaded channel drew from either way. Owing again replaces any older
+    // debt with the count standing now, so a spent read can't invalidate it and an
+    // untouched debt stays the one read it was; `payReopenRead` reads the entered
+    // channel and its side column. The poll sees the ledger move only where
+    // that read was a timeline one (`#3469` core review), so a plain Main can
+    // still be read a second time behind it. Covers are already gone, so the
+    // reason can't make it a delta.
+    if (!read && channel) reopenReadOwed.owe(replayLedger.started());
+    return;
+  }
+  // A fresh stream, with no cursor: a cursor the server drew under one flag can't be resumed
+  // under the other, and the replay it would send is the old state's news.
+  startChannelStream(channel);
+  if (heldCredential && !stands()) return;
+  guardQuietly(async () => {
+    if (await timelineView.loadDiscord({ keepPosition: true, reason: "reset" })) await readSideColumn("reset");
+  })();
+}
+
+/**
+ * Everything a read proved, in the owners that hold it (`#3469`, shared in its
+ * review). The toggle and a lost credential forget the same surfaces for
+ * different reasons, so they share this owner rather than keeping two lists
+ * that drift — the credential's list was the shorter one, and that's how an
+ * open thread picker, a server search and a transcript day stayed standing
+ * beside a channel the clear had emptied.
+ *
+ * The caller has already moved whichever generation judges the wire — the
+ * toggle's epoch, or the credential session's — and each owner here moves its
+ * own before it clears anything, so an answer already held can't rebuild what
+ * goes. What differs is only what may stand and what asks again. The toggle
+ * keeps ordinary rows, the pin records and the transcripts index, because a
+ * flag didn't change them, and it re-asks an open search and day. A credential
+ * keeps none of it and asks nothing: nothing stands to ask with, and the next
+ * proved token reads for itself. Discuss, Documents and the other surfaces no
+ * flag reaches belong to the credential alone, in `forgetCredential` below;
+ * drafts, the outbox's words and the reader's own device state move for neither.
+ *
+ * @param {"toggle" | "credential"} how
+ * @param {boolean} [shown] the toggle's new state
+ * @param {Set<string>} [gone] rows the toggle's purge took
+ */
+function forgetReadSurfaces(how, shown = false, gone = new Set()) {
+  // Held contexts go whole: a context is a view's rows, cursor and place as one,
+  // and there's no part of it either forget leaves true.
+  channelContexts.clear();
+  timelineView.forgetReadState();
+  threadList.forgetReadState(how);
+  unpackReadQueue.forget();
+  unpackWatch.stop();
+  cardsDrawn.forget();
+  // Both thread headings emptied, not merely hidden (`#3469` fold). This is
+  // the shared half because the toggle has the same bug: hiding a system
+  // thread the reader stands in returns them to the list over a card still
+  // holding its root whole. A thread still open repaints below the toggle,
+  // since the signature went with the words.
+  threadCardHead.forget();
+  if (how === "toggle") postFactoLabelsRef?.forgetRevisions();
+  channelReads.payCursor();
+  for (const column of [columns.main, columns.side]) {
+    column.older = freshOlderPages();
+    column.entry = freshEntryState();
+    if (how === "credential") {
+      column.done.archived = new Set();
+      column.rows = freshTimelineRows();
+    } else {
+      for (const id of gone) column.done.archived.delete(id);
+      const kept = withoutSystem(column.rows.messages, column.rows.threads);
+      column.rows.messages = shown ? column.rows.messages : kept.messages;
+      column.rows.threads = shown ? column.rows.threads : kept.threads;
+    }
+    inColumn(column, () => {
+      pendingReplies.forget();
+      putRepliesBack();
+      dropReplyArrowTap();
+      forgetPins();
+      el("pinned-log").replaceChildren();
+    });
+  }
+  // The search ends its walks either way, and asks an open one again only for the
+  // toggle. A transcript day follows the flag, so the toggle reads it again whole;
+  // the credential takes the index with the day and stops the follow timer.
+  olderWalks.forgetSearchState(how);
+  if (how === "credential") transcriptsView.forget();
+  else transcriptsView.rereadDay();
+}
+
+/**
+ * Proving another tab's replacement, and the panes a proved token reads for
+ * (`#3469` fold, core review): one owner in
+ * web/src/view/settings/credentialrecovery.ts, which says why the channel
+ * poll can't own the retry and what a hidden page owes instead. Sign-in is
+ * read as it's called, since its owner stands further down this file.
+ */
+const credentialRecovery = createCredentialRecovery({
+  token: () => token(),
+  refused: () => credential().refused(),
+  configApplied: () => serverFacts.configApplied(),
+  hidden: () => document.hidden,
+  signIn: () => signIn(),
+  setTimeout: (run, ms) => setTimeout(run, ms),
+  clearTimeout: (timer) => clearTimeout(timer),
+});
+/** A forget emptied the standing panes, and no proved token has read for them since. */
+let standingPanesForgotten = false;
+
+function scheduleCredentialRecovery() {
+  credentialRecovery.schedule();
+}
+
+/** The page is back: a proof a hidden page owed, or had armed, goes now. */
+function recoverCredentialOnReturn() {
+  credentialRecovery.onReturn();
+}
+
+/**
+ * The panes a forget emptied where they stood, read again under a proved
+ * token (`#3469` fold). Lists come back, not the reader's place in them:
+ * Documents' chain and the transcript day went with the credential that read
+ * them, and promising either back would promise what the clear took away.
+ * Discuss isn't here, deliberately — its sync refuses to aim a forgotten
+ * panel at anything until the next open, and the panel is closed anyway.
+ */
+function recoverStandingPanes() {
+  if (!standingPanesForgotten) return;
+  standingPanesForgotten = false;
+  // A Documents deep link is the reopen's, document and all, and sign-in has
+  // just shown it; showing the list over that would take the document away.
+  if (screens.view() === "docs" && documentsQueryValue("v") !== "docs") {
+    void documentsView.show();
+  }
+  if (transcriptsViewActive) {
+    // The index afresh, since the forget left it unloaded. A failure leaves
+    // the empty list standing, as opening it by hand would.
+    void transcriptsView.open().catch(() => {});
+  }
+}
+
+/**
+ * The credential went — refused outright, replaced, or signed out — and
+ * everything it read goes with it (`#3469` review). This is the one owner for
+ * all three, because they differ only in what the caller does next: a refusal
+ * leaves the reader to prove a token again, a replacement proves its own at
+ * once, and a sign-out also forgets the address.
+ *
+ * The generation moves first, before any surface is touched. The session has
+ * already moved it for a refusal, and moving it again costs nothing; what it
+ * buys is that a directory read, a pinned page, a search, a transcript window,
+ * a document, a summary or a buffered stream frame started earlier can't land
+ * inside the clear and write the device cache again. The session's activity
+ * stops next, in the same act — streams, poll, queued reads, holds, the
+ * coalesced refresh, settings sync and outgoing retries — since a timer left
+ * running would meet the same 401 and run this clear again, settings sync
+ * every couple of seconds. Only then do the surfaces go, the toggle's through
+ * the shared owner above and the rest here, each moving its own generation
+ * before it clears.
+ *
+ * The reader's own state stays. Drafts and unsent words are theirs, and so are
+ * bookmarks, stars, coverage, folds, search words and every device or synced
+ * preference: a rotated token on their own device shouldn't cost them their
+ * bookmarks. What's cleared is what the server told this credential, in memory
+ * and in the DOM, the hidden thread cards and the cleared reply box included.
+ * That claim has edges, and they're named where they stand below rather than
+ * left for a reader to find: the core channel directory and client-config's
+ * deployment facts wait for sign-in to restate them, a few Settings answers
+ * that arm nothing stay beside them, the status line keeps a refusal's own
+ * sentence, and a kept draft keeps the words it quotes.
+ */
+function forgetCredential(why) {
+  credential().invalidate();
+  standingPanesForgotten = true;
+  stopChannelStream();
+  stopWatchAll();
+  stopDiscordPolling();
+  hiddenStream.takeResume();
+  hiddenStream.takeArrivals(() => false);
+  channelReads.forgetQueued();
+  // The replay events that stream delivered go with it (`#3469`), or a
+  // read the forget overtook settles them into a Main read for the
+  // replacement.
+  replayLedger.forget();
+  readHolds.forget();
+  mutationRefresh.forget();
+  // The deferred full-search pass and the jumps under way (`#3469`).
+  // Clearing the search owner below didn't cancel a settled pass
+  // already armed here, so it ran over the clear and re-scheduled
+  // itself; and neither ticket moved, so a stale island read read as
+  // an ordinary miss and the seek walked on under the replacement.
+  // Both tickets go, since they judge different walks: the link
+  // jumps' (`nextTicket`) and the reply arrows' own, which
+  // `seekMessage` captures.
+  cancelFullSearch();
+  linkJumps.nextTicket();
+  replyJumpTicket.bump();
+  // Before the lists go: stopping sends redraws outgoing rows as it works.
+  // It also marks every entry not sent ask-only, and the dismissed sends
+  // take the same mark in the same act, since they weren't in the outbox
+  // for it to reach (`#3469` fold).
+  stopOutgoingSends();
+  dismissedSends.markAskOnly();
+  // The queued writes (`#3469` fold), in the activity block with the rest of
+  // what acts on its own. Their checks at every boundary are what stop a
+  // write crossing; these hooks take down what no check reaches — the Undo
+  // offer and its chip's words, the counts a new act mustn't inherit, retries
+  // sleeping in a dead queue, a proposal card whose handle is a write waiting
+  // for a tap — and they keep new work from waiting behind any of it. The
+  // unconfirmed sends are owed an ask at the next proved token, an ask only.
+  forgetDoneWork();
+  forgetBookmarks();
+  draftSync.forget();
+  // Only where a call owner already stands: the lazy accessor would build one
+  // on a page that never had a call, for a forget with nothing to stand down.
+  if (pageVoiceTranscript) pageVoiceTranscript.forgetCredentialWork();
+  unconfirmedSends.forget();
+  // Settings' own timers (`#3469` fold), here with the rest of the activity
+  // rather than with the surfaces. Browse repolls a pending listing and
+  // retries an add, Clear unread asks about a waiting press every few
+  // seconds and History rechecks its channel, and each of them read its
+  // answer separately from client-config, so naming the channel directory
+  // a residual never covered them. Their answers go in the same act, which
+  // is what makes reopening Settings read the new credential's. The answers
+  // the other boxes hold — the cache box, identities, agent settings — stay,
+  // a named residual: several redraw from client-config, and clearing them
+  // is a bigger question about what a deployment fact is than stopping a
+  // stray timer. Agent settings do arm one, though, whatever this comment
+  // said before (`#3469` surfaces review): Restore's confirmation, whose
+  // second press deletes the owner's copy of the prompt, so the armed press
+  // goes here even where the answers don't. The channel box and the cache
+  // box arm none, and neither was safe for it (`#3469` surfaces follow-up).
+  // The channel box had no generation at all, so an add, a Remove or a Put
+  // back already on the wire adopted the old credential's whole list over
+  // the clear, and a lost answer read that list again under the unproven
+  // replacement; its generation is the credential's alone, so a service
+  // switch costs the list nothing there, unlike Browse. The cache box's
+  // erase question stood until client-config next applied, which a
+  // recovery that fails offline never does.
+  ownReadApply.forget();
+  channelSettings.forget();
+  channelDirectoryBox.reset();
+  upstreamClearBox.forget();
+  channelHistoryBox.forget();
+  agentSettings.forget();
+  serverCacheBox.forget();
+  settingsSync().forget();
+  serverFacts.forgetCredential();
+  forgetReadSurfaces("credential");
+  // The mention census (`#3469`): everyone the server's cache knew in
+  // each channel, which stood for a minute as the replacement's people
+  // and then as the fallback behind its next read. The thread hues go
+  // beside it, through their own owner: the server's colours for the
+  // channel, the provisional ones saved rows carried, what's drawn in
+  // memory, and the record of which scopes a server already took an
+  // offer for, in storage as well as in the load. The first colour
+  // taken stands, so keeping the server's map refused a same-channel
+  // replacement's different colour for the rest of the load, and the
+  // seeded record kept the replacement from offering at all. What the
+  // device remembers drawing stays, as bookmarks do — thread ids and
+  // hues, some of them server colours as drawn, and only ever a
+  // fallback the next read writes over. `ThreadHues.forget` says why.
+  mentionPeopleHeld.clear();
+  threadHues.forget();
+  glossaryView.forget();
+  folding.forgetSummaries();
+  cardLinesOwner.forgetSummaryWatch();
+  cardRefresh.forget();
+  labelsView.forget();
+  postFactoLabelsRef?.forget();
+  renderStampRef?.forget();
+  labelsFilterRef?.forget();
+  messagePopouts.forget();
+  transcriptPlace = null;
+  transcriptsChannelPlace = null;
+  threadPresence.forget();
+  documentsView.forget();
+  // The floating reply (`#3469` fold), whichever reply rode in it: the
+  // docked one the channel's clear already put away wasn't the only box,
+  // and a Documents reply's send is a closure the Documents forget above
+  // can't reach. Its draft stays, as the docked one's does.
+  quoteOwner.forget();
+  discussView.forget();
+  readAloudOwner().forgetSpeech();
+  // Another device's draft was read with this token; the local draft behind it
+  // is the reader's and stays.
+  mainDraftOffer = null;
+  discussDraftOffer = null;
+  discussDraftKey = null;
+  lastOfferFetch = { id: "", at: 0 };
+  for (const id of ["draft-sync-offer", "discuss-draft-offer"]) el(id).hidden = true;
+  for (const id of ["draft-sync-offer-text", "discuss-draft-offer-text"]) el(id).textContent = "";
+  // The channel's share last among the reads: it drops the device cache, clears
+  // the screen and opens the channel view again over nothing.
+  forgetMessages();
+  // The rebuild above doesn't redraw the Done controls, so the Undo chip
+  // would stand over the clear with the old message's opening words in it,
+  // offering a restore of an offer that no longer exists.
+  eachColumn(renderTodoControls);
+  renderChannelNavigation();
+  renderThreadSelect();
+  syncUnreadReplies();
+  // A token another tab saved is unproven here, not refused, so it gets its
+  // proof at once (above) rather than an empty page with a poll behind it.
+  // No token at all is another tab signing out, and the page belongs on the
+  // sign-in screen rather than an empty main one. The local paths can't reach
+  // either branch: an invalid token is still present, and a local sign-out or
+  // save forgets before it changes storage, then shows what it should itself.
+  if (why === "replaced") {
+    if (token()) scheduleCredentialRecovery();
+    else {
+      credentialRecovery.stop();
+      setTokenState(noTokenSentence());
+      showScreen("signin");
+    }
+  }
+}
+
+/** The reader moved the switch here (`#3469`); Settings says what it did. */
+function chooseShowSystemMessages(on) {
+  const was = systemShown();
+  showSystemSwitch.apply(on);
+  if (systemShown() !== was) applySystemToggle(true);
+}
+
+/**
+ * Another device moved it (`#3469`). The same reaction, and no status line: the reader here
+ * didn't ask, and the list changing under them is report enough.
+ */
+function syncedShowSystemMessages() {
+  const was = systemShown();
+  showSystemSwitch.apply(showSystemSwitch.stored());
+  if (systemShown() !== was) applySystemToggle(true);
+}
+
+/**
+ * Client-config said whether this server understands system messages (`#3469`). A capability
+ * arriving late is the toggle moving: every read before it went unflagged whatever the switch
+ * said, including a poll's, so what's held was read in the other state. On an ordinary sign-in
+ * there's nothing to drop and this costs nothing.
+ */
+function noteSystemMessagesSupported(on) {
+  const was = systemShown();
+  serverFacts.setSystemMessages(on);
+  messagePreferences.showSystem.render();
+  if (systemShown() !== was) applySystemToggle(false);
+}
 
 /**
  * Is the combining on? ON unless the reader has turned it off. One owner in
@@ -7043,6 +7716,7 @@ const channelRows = createChannelRows({
   scheduleBackSync,
   guardQuietly,
   markReadUpstream,
+  captureCredential,
   storedSlackOpen: () => deviceSettings().get(DEVICE_SETTINGS.slackOpen),
   isPinnedId: (id) => isPinnedId(id),
   filterToLabel: (label, row) => filterToLabel(label, row),
@@ -7219,6 +7893,7 @@ const { olderPages, olderPager, plainReach, renderChannelSeam } = olderPagesOwne
 // what came back stays olderwalks'.
 const serverSearchCopy = createServerSearchCopy({
   factories: { createServerSearch, createGathering, createRepliesWalk },
+  captureCredential: () => captureCredential(),
   clock: () => browserPorts().clock,
   byId: el,
   leftById: leftEl,
@@ -7402,6 +8077,7 @@ const pullToRefresh = createPullToRefresh({
     olderPages().deferred = false;
   },
   loadDiscord: (options) => timelineView.loadDiscord(options),
+  captureCredential: () => captureCredential(),
   newestId: () => listState().newestId,
   setStatus: (text) => setStatus(text),
   channelContextKey: () => channelContextKey(),
@@ -7413,7 +8089,7 @@ const { renderPull, clearPullOffer, pullStart, pullMove, pullEnd, pullCancel } =
 // A step back that `maybeLoadOlder` refused because a finger was down, and owes the reader: a
 // column's `olderPages().deferred`.
 
-// The id of the newest message the channel list is currently showing, or null. Kept per column: `listState().newestId` (`freshListState`, `#624 voice-page-modularity`).
+// The arrival baseline: the newest row the channel list shows that can be news (`#3469`), or null. Kept per column: `listState().newestId` (`freshListState`, `#624 voice-page-modularity`).
 
 /**
  * Settle the reader's position and the jump-newest chip after a read that replaced the list.
@@ -7672,7 +8348,8 @@ const pinnedMessagesOwner = createPinnedMessages({
   currentChannelId,
   activePins: () => columnWork.active().pins,
   readPins: (channel) => apiDecoded("PinsResponse", `/api/v1/channels/${encodeURIComponent(channel)}/pins`),
-  writePin: (channel, id, request) => queueInboxWrite(() => apiDecoded("PinChangeResponse",
+  captureCredential,
+  writePin: (channel, id, request, stands) => queueInboxWrite(stands, () => apiDecoded("PinChangeResponse",
     `/api/v1/channels/${encodeURIComponent(channel)}/pins/${encodeURIComponent(id)}`,
     request ? { method: "PUT", body: request() } : { method: "DELETE" })),
   guard: (run) => guardQuietly(run)(),
@@ -7706,6 +8383,7 @@ const pinnedMessagesOwner = createPinnedMessages({
   settlePendingFilterPlace,
   currentStoreChannel: () => channelStore.current().channel,
   reactionsDrawn,
+  systemShown: () => systemShown(),
 });
 const {
   pinStore, pinsView, isPinnedId, forgetPins, notePinsRevision, ensurePins, reloadPins,
@@ -7739,6 +8417,7 @@ const noiseSettings = mountNoiseRules({
   tally: () => noiseTally(),
   selectedChannel: () => selectedChannelId(),
   reloadChannel: () => timelineView.loadDiscord({ keepPosition: true, readAs: "mutation" }),
+  captureCredential: () => captureCredential(),
 });
 
 /** What the server calls noise, tallied and rescued: web/src/view/channel's now (`createNoiseActs`, `#624`). */
@@ -7752,6 +8431,7 @@ const noiseActs = createNoiseActs({
   guardQuietly: (fn) => guardQuietly(fn),
   refreshAfterInboxChange: () => refreshAfterInboxChange(),
   setStatus: (text) => setStatus(text),
+  captureCredential: () => captureCredential(),
 });
 const { noiseTally, markNotNoise } = noiseActs;
 
@@ -7768,6 +8448,7 @@ const agentSettings = mountAgentSettings({
   setTimeout: (run, ms) => setTimeout(run, ms),
   clearTimeout: (timer) => clearTimeout(timer),
   clearArmedMs: () => voiceTranscript().CLEAR_ARMED_MS,
+  captureCredential: () => captureCredential(),
 });
 const agentPrefix = mountAgentPrefix({
   lookup: (id) => el(id),
@@ -7775,6 +8456,7 @@ const agentPrefix = mountAgentPrefix({
   writable: () => serverFacts.tokenScope() === "write",
   showError: (text) => showError(text),
   setStatus: (text) => setStatus(text),
+  captureCredential: () => captureCredential(),
 });
 
 // --- saved messages on this server -----------------------------------------------------------------
@@ -7809,6 +8491,7 @@ const serverCacheBox = mountServerCache({
   writable: () => serverFacts.tokenScope() === "write",
   renderFolds: () => settingsFolds.renderAll(),
   renderHistory: () => channelHistoryBox.render(),
+  captureCredential: () => captureCredential(),
 });
 
 // --- replying to a channel message -------------------------------------------------------------
@@ -7831,6 +8514,7 @@ const replyDrafts = createReplyDrafts({ storage: deviceStorageOnUse(), makeRoom:
  *
  */
 const replySession = createReplySession({
+  captureCredential: () => captureCredential(),
   el: (id) => /** @type {any} */ (el(id)),
   leftEl: (id) => /** @type {any} */ (leftEl(id)),
   mainColumn: /** @type {any} */ (columns.main),
@@ -8391,6 +9075,7 @@ const unpackReadQueue = createUnpackReads({
     if (wanting) inColumn(/** @type {any} */ (wanting), renderChannelRows);
   },
   guard: (run) => guardQuietly(run)(),
+  captureCredential: () => captureCredential(),
 });
 
 /**
@@ -8748,6 +9433,7 @@ const sideThreadActs = createSideThreadActs({
   configApplied: () => serverFacts.configApplied(),
   guardQuietly: (run) => guardQuietly(run),
   refreshThreadDirectory: () => refreshThreadDirectory(),
+  captureCredential: () => captureCredential(),
   noteDeepLinkReaderMove: () => noteDeepLinkReaderMove(),
   selectedChannelId: () => selectedChannelId(),
   columnsShown: () => layoutShown.columns(),
@@ -8800,6 +9486,7 @@ const sideThreadActs = createSideThreadActs({
     columns.side.gather = freshGatherState();
   },
   forgetCards: () => cardsDrawn.forget(),
+  nameSideRegion: (name) => nameSideRegion(name),
   sideColumnUp: () => sideColumnUp(),
   threadListShown: () => layoutShown.threadList(),
   loadSideDiscord: (options) => timelineView.loadDiscord(/** @type {any} */ (options)),
@@ -8983,10 +9670,10 @@ const timelineView = createTimelineView({
   ownConfirmed: (id) => ownPosts.confirmedHere(String(id)),
   foldReadState, noteReplyGaps, noteServerPageBuild, renderColumns,
   threadPresenceNote: (hasThreads, inThread) => threadPresence.note(hasThreads, inThread),
-  screenBelongsToToken, readModes, readLedger, api: /** @type {any} */ (api), currentDiscordLoad: (generation, channel, readingTodo) => currentDiscordLoad(generation, channel, readingTodo),
+  screenBelongsToToken, captureCredential: () => captureCredential(), readModes, readLedger, api: /** @type {any} */ (api), currentDiscordLoad: (generation, channel, readingTodo) => currentDiscordLoad(generation, channel, readingTodo),
   get noChannelWords() { return NO_CHANNEL_TO_READ; }, notePinsRevision, plainReach,
   // `#2279`: every landed read also says where the menu labels are, as it says where the bookmark is.
-  noteBookmark: (payload) => { noteBookmark(payload); postFactoLabelsRef?.noteRead(payload); },
+  noteBookmark: (payload) => noteBookmark(payload),
   noiseRenderCount: () => noiseSettings.renderCount(), foldedOneIds, foldedOnes, readRuns, setReadMode,
   collapseRevealed: (rows) => { for (const row of rows) { const entry = /** @type {any} */ (row).foldEntry; if (entry) setFolded(entry, true); } },
   setJumpNewest, scrollToNewest, keepFilterHold, inThisColumn: (fn) => inThisColumn(fn), pinsView, searchOffered: () => searchOffered(),
@@ -9007,8 +9694,11 @@ const timelineView = createTimelineView({
   residency: () => residencyBudget(deviceSettings(), document.documentElement.clientWidth < 900),
   // `#2862`: how close to the top the next older page is read, and how far out a seam fills (Message loading).
   loading: () => loadingProfile(messageLoading.stored(), document.documentElement.clientWidth < 900),
+  systemShown: () => systemShown(),
+  systemEpoch: () => systemEpoch,
+  systemMessagesWanted: () => showSystemSwitch.on(),
 });
-const { loadCanon, drawProjection, walkCursorOwed, heldViewRows, drawHeldRows, rowsAsDrawn, applyTimelinePage: applyTimelinePagePass, renderCachedTimeline, mutationAwaitsRead, loadTimeline, foldLateTimelinePage, loadOlderTimeline, foldLiveMessage: foldLiveMessagePass, inView, projectView, holdingMessage, foldTimelinePage, foldTimelineDelta: foldTimelineDeltaPass, loadOlder, maybeLoadOlder, takeDeferredOlder, appendChannelRow: appendChannelRowPass, appendToColumns, applyReadRuns, readRunPlan, readRunRows, cycleReadMode, readRunsSuspended, rowIsRead, openReadRun, openPinnedRun, peelReadRun, renderReadModeControl, applyNewestPage, channelReadPosition: channelReadPositionPass, settleAfterRead: settleAfterReadPass, landedReadPosition } = timelineView;
+const { loadCanon, drawProjection, walkCursorOwed, heldViewRows, drawHeldRows, rowsAsDrawn, applyTimelinePage: applyTimelinePagePass, renderCachedTimeline, mutationAwaitsRead, loadTimeline, foldLateTimelinePage, loadOlderTimeline, foldLiveMessage: foldLiveMessagePass, inView, projectView, holdingMessage, foldTimelinePage, foldTimelineDelta: foldTimelineDeltaPass, loadOlder, maybeLoadOlder, takeDeferredOlder, appendChannelRow: appendChannelRowPass, appendToColumns, applyReadRuns, readRunPlan, readRunRows, cycleReadMode, readRunsSuspended, rowIsRead, rowIsUnread, openReadRun, openPinnedRun, peelReadRun, renderReadModeControl, applyNewestPage, channelReadPosition: channelReadPositionPass, settleAfterRead: settleAfterReadPass, landedReadPosition } = timelineView;
 // A read's page landing, a live arrival and a poll's delta, as the client debug mode's spans (`#2276`).
 const applyTimelinePage = clientDebug.spanned("timeline-page", applyTimelinePagePass);
 const foldLiveMessage = clientDebug.spanned("live-arrival", foldLiveMessagePass);
@@ -9042,7 +9732,7 @@ const olderWalks = mountOlderWalks({
   searchFurtherRunning, serverCopyOpen, gathering, repliesWalks, historyReadToStart,
   transcriptsOpen: () => transcriptsViewActive,
   openTranscriptHit: (hit) => { openTranscripts(); void transcriptsView.openAt(hit); },
-  api, channelName, channelDirectoryChannels: () => channelDirectory.channels(),
+  api, captureCredential: () => captureCredential(), channelName, channelDirectoryChannels: () => channelDirectory.channels(),
   jumpToMessageLink, messageBody, markSearchHits, searchParsed, heldMessagesById,
   // `#2251`: the filter's own matcher, for a thread view's held messages outside its thread.
   messageMatchesQuery: (message) => {
@@ -9068,6 +9758,8 @@ const olderWalks = mountOlderWalks({
   guardQuietly: (fn) => guardQuietly(fn), renderJumpNewest, applySearch, refreshSearchCount: () => refreshSearchCount(), preservingScroll, inputStamp: () => scrollKeeping.inputStamp(), beginUserChange: () => scrollKeeping.beginUserChange(), toPosition: (area, top) => scrollKeeping.toPosition(area, top), nudge: (area, delta) => scrollKeeping.nudge(area, delta), intoView: (element, block) => scrollKeeping.intoView(element, block), setStatus,
   columnWork, columns, sideShowing, inColumn, columnSteps: () => /** @type {any} */ (columnSteps()), filterChanges,
   replyJumpCurrent: () => replyJumpTicket.current(), idsOf, rowMessages, plainReach, replyTally, chatServiceOf: (channel) => chatServiceOf(channel),
+  systemShown: () => systemShown(),
+  configApplied: () => serverFacts.configApplied(),
 });
 const { renderOlderControl, olderControlPressed, searchOlder, searchOlderFromField, searchReplies, searchOffered, searchKey, endSearchWalks, endSearchWalk, stopSearchWalk, renderSearchOlderNote, historyReach, searchFurtherPressed, chooseSearchAllChannels, renderRepliesSearch, renderServerSearch, scheduleServerSearch, retireStaleBuckets, channelViewWords, oldestLoadedMs, toggleServerHits, toggleBucket, serviceWords, repliesFloor, repliesSearchOffered, allCover, allLoaded, repliesKey, endRepliesWalk, bucketOnFor, foldCounts, serverAskBelowMs, serverAnsweredWholeHistory } = olderWalks;
 // `#1608`: the Transcripts view's own search and way back to its index.
@@ -9306,11 +9998,14 @@ const liveFollow = createChannelFollow({
   changed: () => renderLiveState(),
   dropped: (why) => addDetail(`live stream dropped: ${why}`),
   guard: (run) => guardQuietly(run)(),
+  systemShown: () => systemShown(),
+  credential: credential(),
 });
 
 const liveState = createLiveState({
   deviceStorage: () => deviceStorage(), el, setStatus, renderChannelFreshness,
   connectionLive: () => connectionReadouts.live(), liveFollow,
+  noteStreamStarted: () => { if (document.hidden) hiddenStream.hide(); },
 });
 const { RELAY_MAX_CHARS, RELAY_PREAMBLE, RELAY_FENCE_OPEN, RELAY_FENCE_CLOSE, RELAY_MODES, RELAY_COALESCE_MS, RELAY_KEY, relayMode, renderReadNew, chooseReadNew, renderLiveState, stopChannelStream, startChannelStream } = liveState;
 
@@ -9325,13 +10020,12 @@ const mutationRefresh = createMutationRefresh({
   busy: () => channelReads.busy(),
   read: async () => {
     const since = replayLedger.started();
-    await timelineView.loadDiscord({ keepPosition: true, reason: "mutation" });
-
-
+    if (!(await timelineView.loadDiscord({ keepPosition: true, reason: "mutation" }))) return;
     // An edit may be in the thread on the right. `#229 desktop-two-column`.
     await readSideColumn("mutation", since);
   },
   launch: (run) => refreshQuietly(run)(),
+  captureCredential: () => captureCredential(),
 });
 /**
  * Keeping the channel on screen current (web/src/view/channel `createChannelRefresh`,
@@ -9348,7 +10042,7 @@ const channelRefresh = createChannelRefresh({
   readModesHiding: () => readModes.hiding(), refreshQuietly,
   configApplied: () => serverFacts.configApplied(), signIn: () => signIn(),
   replayStarted: () => replayLedger.started(), replayWaiting: () => replayLedger.waiting(),
-  channelContextKey, readSideColumn, screensView: () => screens.view(),
+  channelContextKey, readSideColumn, captureCredential: () => captureCredential(), screensView: () => screens.view(),
   discordPollMs: DISCORD_POLL_MS, startChannelStream,
   renderChannelNavigation, applySearch,
   el, channelStore, viewKey, channelReadPosition,
@@ -9376,7 +10070,7 @@ const liveStream = createLiveStream({
   watchAllAttached: () => watchAll.attached(),
   voiceCanSendText: () => voiceCall().canSendText(), relayMode,
   reportUnrelayed: (messages, reason) => voiceCall().reportUnrelayed(/** @type {any} */ (messages), /** @type {any} */ (reason)),
-  refreshServerSettings: async () => { await refreshServerSettings(); }, onSettingsFrame: (frame) => onSettingsFrame(frame), onOlderEvent: (event) => { timelineView.takeOlderEvent(event); threadList.takeOlderEvent(event); },
+  refreshServerSettings: async () => { await refreshServerSettings(); }, onSettingsFrame: (frame) => onSettingsFrame(frame), onOlderEvent: (event) => { const stands = captureCredential(); if (!stands()) return; timelineView.takeOlderEvent(event); if (stands()) threadList.takeOlderEvent(event); },
   onLabelsEvent: (event) => postFactoLabelsRef?.onLabelsEvent(/** @type {any} */ (event)),
   onThreadsEvent: (event) => threadList.takeThreadsEvent(event),
   onDocumentEvent: (event) => documentsView.takeDocumentEvent(event),
@@ -9393,7 +10087,7 @@ const liveStream = createLiveStream({
   loadState, renderChannelFreshness, channelReads, columns, queueDiscordLoad,
   noteStartsRead, hiddenStream: { noteMessage: () => hiddenStream.noteMessage(), noteMutation: () => hiddenStream.noteMutation() },
   followReplyStore, followPlacement, inSideThread, inColumn, el, idsOf, renderOutgoingMessages: () => renderOutgoingMessages(), ownPosts, liveEvents, entryLandingHolds, sideShowing, hiddenEmpty, listStateNewestId: (id) => { listState().newestId = id; }, scrollToNewest, setJumpNewest, renderScrollTools, requestVisibleSummaries, saveChannelScope, mutationRefresh,
-  screens, followsNewest,
+  screens, followsNewest, captureCredential: () => captureCredential(),
 });
 const { onStreamFrame: onStreamFramePass, receiveLiveMessage: receiveLiveMessagePass, heldMessage, placesHeld, settleReplays, liveFollowers, refreshAfterLiveMutation } = liveStream;
 // A live frame as the socket hands it over (a live arrival's receive inside it), as the client debug mode's spans (`#2276`).
@@ -9427,7 +10121,7 @@ const { persist: persistOutgoingMessages, load: loadOutgoingMessages, observe: o
  */
 const unconfirmedSends = createUnconfirmedSends({
   ids: () => outbox.ids(),
-  settle: (id) => settleFromServer(id),
+  settle: (id, askOnly) => settleFromServer(id, askOnly),
 });
 /**
  * Sending what the outbox holds (web/src/core/outbox `createOutboxDispatch`,
@@ -9440,7 +10134,7 @@ const unconfirmedSends = createUnconfirmedSends({
 const outboxDispatch = createOutboxDispatch({
   store: outbox, observations: outgoingObservations, now: () => Date.now(), clock: clockOnUse(),
   cancellation: { create: () => browserPorts().cancellation.create() },
-  random: () => Math.random(), api, token, identity: () => tokenFingerprint(token()),
+  random: () => Math.random(), api, token, captureCredential: () => captureCredential(), identity: () => tokenFingerprint(token()),
   online: () => connectivity.online(),
   serverBoot: () => serverFacts.bootId(),
   visible: () => typeof document === "undefined" || document.visibilityState !== "hidden",
@@ -9624,6 +10318,15 @@ el("discuss-save-draft").addEventListener("click", () => {
 el("discuss-draft-use").addEventListener("click", () => {
   if (!discussDraftOffer) return;
   el("discuss-followup").value = discussDraftOffer.text;
+  // The device copy too (`#3469` fold review), as the main composer's
+  // Use does through `rememberChannelDraft`: the box alone meant the
+  // next open restored the older words over the ones just chosen.
+  if (discussDraftKey) {
+    const home = discussDraftHome(discussDraftKey);
+    if (discussDraftOffer.text.trim()) discussDrafts.set(home, discussDraftOffer.text);
+    else discussDrafts.delete(home);
+    discussDrafts.save();
+  }
   el("discuss-draft-offer").hidden = true;
   discussDraftOffer = null;
 });
@@ -9756,6 +10459,7 @@ const watchAll = createWatchAll({
   unsupported: () => addDetail("this server cannot stream every channel at once, so a call reads out new messages only " +
     "from the channel on screen"),
   guard: (run) => guardQuietly(run)(),
+  credential: credential(),
 });
 
 /** What one frame of that stream means: web/src/view/voice's now (`createWatchFrame`, `#624`). */
@@ -9769,6 +10473,7 @@ const watchFrameOwner = createWatchFrame({
   onDocumentEvent: (event) => documentsView.takeDocumentEvent(event),
   noteSelfAuthor: (id) => noteSelfAuthor(id),
   settleFromServer: (key) => settleFromServer(key),
+  captureCredential: () => captureCredential(),
 });
 const { startWatchAll, stopWatchAll, onWatchAllFrame } = watchFrameOwner;
 
@@ -9776,6 +10481,7 @@ const { startWatchAll, stopWatchAll, onWatchAllFrame } = watchFrameOwner;
 /** Settings' channel box owns its service choice, editor and hidden list (#624 voice-page-modularity). */
 const channelSettings = mountChannelSettings({
   lookup: (id) => el(id),
+  captureCredential: () => captureCredential(),
   directory: channelDirectory,
   allChannels: ALL_CHANNELS,
   undescribedService: UNDESCRIBED_SERVICE,
@@ -9812,6 +10518,7 @@ const channelSettings = mountChannelSettings({
  */
 const channelDirectoryBox = mountChannelDirectory({
   lookup: (id) => el(id),
+  captureCredential: () => captureCredential(),
   request: (path, options) => /** @type {any} */ (api(path, options)),
   known: (id) => knownChannel(id) !== null,
   showPanel: (which) => channelSettings.showChannelPanel(which),
@@ -9849,6 +10556,7 @@ const channelDirectoryBox = mountChannelDirectory({
  */
 const upstreamClearBox = mountUpstreamClear({
   lookup: (id) => el(id),
+  captureCredential: () => captureCredential(),
   decoded: (type, path, options) => apiDecoded(type, path, options),
   offered: (id) => channelSettings.upstreamClearOffered(id),
   allChannels: () => channelSettings.upstreamClearAllChannels(),
@@ -9875,6 +10583,7 @@ const upstreamClearBox = mountUpstreamClear({
  */
 const channelHistoryBox = mountChannelHistory({
   lookup: (id) => el(id),
+  captureCredential: () => captureCredential(),
   decoded: (type, path, options) => apiDecoded(type, path, options),
   allChannelsChosen: () => channelSettings.allChannelsChosen(),
   knownChannel: (id) => knownChannel(id),
@@ -9974,6 +10683,7 @@ const { apply: applyClientConfig, applySummarizerWarning, renderPushDelivery } =
   saveUiState: () => saveUiState(),
   keyHints,
   syncModeSelector: () => documentsSelector.sync(),
+  noteSystemMessagesSupported: (on) => noteSystemMessagesSupported(on),
 });
 summariesHealthRef = (event) => {
   applySummarizerWarning(
@@ -10038,8 +10748,16 @@ const welcome = createWelcome({
     }
   },
   checkAgain: async () => {
+    // A whole config, so it takes sign-in's capture (`#3469` core review):
+    // a forget queued behind the client's last check must not have the old
+    // credential's channels, scope and stream applied over its clear.
+    const stands = captureCredential();
+    if (!stands()) return false;
     try {
-      applyClientConfig(await readClientConfig());
+      const config = await readClientConfig();
+      if (!stands()) return false;
+      // Into the apply too (`#3469`), for sign-in's reason.
+      if (!applyClientConfig(config, stands)) return false;
       return channelDirectory.channels().length > 0;
     } catch (_error) {
       return false;
@@ -10062,8 +10780,17 @@ const { signIn, saveToken, forgetToken, setTokenState, noTokenSentence } = creat
   token: () => token(),
   signedOutByRename: () => signedOutByRename(),
   config: () => readClientConfig(),
-  applyClientConfig: (config) => { applyClientConfig(config); discussView.sync(); readAloudOwner().tryRestoreReader(); },
-  forgetMessages: () => forgetMessages(),
+  applyClientConfig: (config, stands) => {
+    const applied = applyClientConfig(config, stands);
+    if (applied && (!stands || stands())) { discussView.sync(); readAloudOwner().tryRestoreReader(); }
+    return applied;
+  },
+  forgetMessages: () => forgetCredential(),
+  adoptCredential: (expected) => credential().adopt(expected),
+  claimScreen: () => screenIdentity.claim(tokenFingerprint(token())),
+  captureCredential: () => captureCredential(),
+  recoverStandingPanes: () => recoverStandingPanes(),
+  retrySignInLater: () => credentialRecovery.retryLater(),
   showError: (text) => showError(text),
   setStatus: (text) => setStatus(text),
   refusalSentence: (error) => refusalSentence(error),
@@ -10079,7 +10806,8 @@ const { signIn, saveToken, forgetToken, setTokenState, noTokenSentence } = creat
   reopenSavedView: () => {
     reopenSavedView();
     // `#1781 vibe-talk-first-run-welcome-channel-default`. Sign-in lands on the Channel by
-    // default: owe its first read (the reopen may already be settled), and a genuine first
+    // default: owe its read (the reopen may already be settled, and a forget may have
+    // emptied it since any read went out), and a genuine first
     // run meets the Welcome once the main screen is up.
     oweChannelRead();
     restoreTranscriptsOnce();
@@ -10088,6 +10816,7 @@ const { signIn, saveToken, forgetToken, setTokenState, noTokenSentence } = creat
   setState: (state) => setState(state),
   voiceTranscript: () => voiceTranscript(),
   startSettingsSync: () => startSettingsSync(),
+  flushDraftSync: () => { void draftSync.flushPending(); },
   settleUnconfirmedSends: () => unconfirmedSends.settleOnce(),
   credentialStore: () => credentialStore(),
   stopOutgoingSends: () => stopOutgoingSends(),
@@ -10150,6 +10879,7 @@ const settingsSyncGlue = createSettingsSyncGlue({
     tokenScope: () => serverFacts.tokenScope(),
     apply,
     status,
+    captureCredential: () => captureCredential(),
     landed: summariesSettingLanded,
   }),
   mountView: (sync) => mountSettingsSyncView({
@@ -10160,6 +10890,7 @@ const settingsSyncGlue = createSettingsSyncGlue({
       get READ_MODE_KEY() { return READ_MODE_KEY; },
       get MARK_OWN_KEY() { return MARK_OWN_KEY; },
       get HIDE_EMPTY_KEY() { return HIDE_EMPTY_KEY; },
+      get SHOW_SYSTEM_KEY() { return SHOW_SYSTEM_KEY; },
       get COMBINE_KEY() { return COMBINE_KEY; },
       get RICH_HEADERS_KEY() { return RICH_HEADERS_KEY; },
       get SUMMARIZE_COLLAPSED_KEY() { return SUMMARIZE_COLLAPSED_KEY; },
@@ -10210,6 +10941,9 @@ const settingsSyncGlue = createSettingsSyncGlue({
     },
     hideEmptyMessages: () => {
       hideEmptySwitch.apply(hideEmptySwitch.stored());
+    },
+    showSystemMessages: () => {
+      syncedShowSystemMessages();
     },
     combineMessages: () => {
       combineSwitch.apply(combineSwitch.stored());
@@ -10549,6 +11283,7 @@ restoreStoredSettings({
   ownRead: () => ownReadSwitch.apply(ownReadSwitch.stored()),
   combine: () => combineSwitch.apply(combineSwitch.stored()),
   hideEmpty: () => hideEmptySwitch.apply(hideEmptySwitch.stored()),
+  showSystem: () => showSystemSwitch.apply(showSystemSwitch.stored()),
   richHeaders: () => applyRichHeaders(storedRichHeaders()),
   inAppLinks: () => inAppLinks.apply(inAppLinks.stored()),
   openInView: () => renderOpenInView(),
@@ -10724,6 +11459,7 @@ application.track(mountPreferenceSwitches({
   undoOwnRead: guardQuietly(ownReadApply.undo),
   markOwnReadChanged: messagePreferences.markOwnRead.changed,
   hideEmptyChanged: messagePreferences.hideEmpty.changed,
+  showSystemChanged: messagePreferences.showSystem.changed,
   combineChanged: messagePreferences.combine.changed,
   richHeadersChanged: messagePreferences.richHeaders.changed,
   inAppLinksChanged: messagePreferences.inAppLinks.changed,
@@ -10961,7 +11697,10 @@ application.track(mountPageButtons({
     voiceTranscript().showPostProposal(voiceTranscript().postWatch.shown);
     if (screens.screen() === "main") followIfPinned(pinned, 0, screens.view());
   },
-  openSettings: () => { showScreen("settings"); void labelsView.refresh(); },
+  // The labels refresh behind the opening is the gear's own (`#3469`):
+  // where the opening lost its credential, refreshing here would read
+  // under the replacement the screen just refused to refresh for.
+  openSettings: () => { if (showScreen("settings")) void labelsView.refresh(); },
   clearError,
   readOnDevice: readAloudOwner().readOnDevice,
   toggleAudioSource: () =>
@@ -11006,6 +11745,7 @@ application.track(mountKeptSends({
   forgetDismissedSends: () => forgetDismissedSends(),
 }));
 channelDrafts.load();
+discussDrafts.load();
 threadTitles.load();
 mentionPicks.load();
 // `#819 voice-page-quoted-reply-and-draft-chip`. The quick replies' drafts, and where every draft is.
@@ -11456,10 +12196,15 @@ function mentionPeopleFor(channel) {
   const key = String(channel);
   const held = mentionPeopleHeld.get(key);
   if (!held || Date.now() - held.at >= 60_000) {
+    // Whose census this is (`#3469`), before the placeholder goes in: a
+    // capture that notices a replacement clears the map in the forget,
+    // and writing the old people back behind it would undo that.
+    const stands = captureCredential();
+    if (!stands()) return mentionPeopleHeld.get(key)?.people || [];
     mentionPeopleHeld.set(key, { at: Date.now(), people: held?.people || [] });
     apiDecoded("MentionPeopleResponse", `/api/v1/channels/${encodeURIComponent(key)}/mention-people`)
       .then((answer) => {
-        if (answer?.available) {
+        if (stands() && answer?.available) {
           mentionPeopleHeld.set(key, { at: Date.now(), people: answer.people || [] });
           for (const [box, popup] of mentionPopups) {
             if (document.activeElement === box) popup.refresh();
@@ -11717,6 +12462,7 @@ const labelsFilter = createLabelsFilter({
   filterToLabel: (label) => filterToLabel(label),
   clearLabelQuery: () => clearLabelQuery(),
   guard: (run) => { void guardQuietly(run)(); },
+  captureCredential: () => captureCredential(),
 });
 labelsFilterRef = labelsFilter;
 application.track(labelsFilter);
@@ -11749,6 +12495,7 @@ const postFactoLabels = mountPostFactoLabels({
   narrow: () => document.documentElement.clientWidth < 700,
   visibleViewport: () => visibleBand(window),
   guard: (run) => { void guardQuietly(run)(); },
+  captureCredential: () => captureCredential(),
 });
 postFactoLabelsRef = postFactoLabels;
 // `#3510 discord-short-links`: a moved render stamp redraws the held rows a link could
@@ -11988,14 +12735,31 @@ application.start();
 // at sign-in would outlive the repair, and a tail that dies at noon would
 // never be named at all.
 el("settings-push-recheck").onclick = async () => {
-  try { renderPushDelivery(await readClientConfig()); } catch (_error) { /* the doctor keeps its facts */ }
+  const stands = captureCredential();
+  try { const config = await readClientConfig(); if (stands()) renderPushDelivery(config); } catch (_error) { /* the doctor keeps its facts */ }
 };
 el("settings-push-restart-tail").onclick = async () => {
   if (!window.confirm("Restart this server's push tail from its saved cursor?")) return;
+  const stands = captureCredential();
+  if (!stands()) return;
   await api("/api/v1/live/tail/restart", { method: "POST" }).catch(() => null);
-  setTimeout(() => el("settings-push-recheck").click(), 1500);
+  if (stands()) setTimeout(() => { if (stands()) el("settings-push-recheck").click(); }, 1500);
 };
 if (typeof setInterval === "function") setInterval(async () => {
-  if (!token() || document.hidden) return;
-  try { renderPushDelivery(await readClientConfig()); } catch (_error) { /* the next read says */ }
+  if (!token() || document.hidden || credential().refused()) return;
+  const stands = captureCredential();
+  try { const config = await readClientConfig(); if (stands()) renderPushDelivery(config); } catch (_error) { /* the next read says */ }
 }, 30_000);
+// Another tab changed storage (`#3469` fold). A capture would notice a
+// replaced token at the next request anyway, but a page with its stream down
+// and its poll stopped may make no request for a long while, and the reader
+// would be looking at the old credential's rows meanwhile. The event's key
+// is ignored deliberately: the token's key is private to the settings
+// package, the check is one read and a string compare, and a
+// `localStorage.clear()` sends a null key that a keyed listener would miss.
+// A storage event never fires in the tab that made the change, so a local
+// save can't trip it. Here at the end, where every owner the forget touches
+// already exists.
+if (typeof window.addEventListener === "function") {
+  window.addEventListener("storage", () => { credential().recheck(); });
+}

@@ -4268,22 +4268,18 @@ fn glossary_not_available() -> ApiError {
 fn glossary_source_view(
     source: &crate::glossary_dynamic::GlossarySource,
 ) -> crate::contract::GlossarySourceView {
-    match source {
-        crate::glossary_dynamic::GlossarySource::Message { href, label, .. } => {
-            crate::contract::GlossarySourceView {
-                kind: "message".to_owned(),
-                href: href.clone(),
-                label: label.clone(),
-            }
-        }
-        crate::glossary_dynamic::GlossarySource::Document { key, label, .. } => {
-            crate::contract::GlossarySourceView {
-                kind: "document".to_owned(),
-                href: key.clone(),
-                label: label.clone(),
-            }
-        }
-    }
+    crate::glossary_grounding::source_view(source)
+}
+
+/// A blocking glossary task that didn't finish (`#3462`). The request
+/// fails rather than answering from an empty snapshot, which would
+/// call every definition grounded on the strength of a panic.
+fn glossary_task_error(error: tokio::task::JoinError) -> ApiError {
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "glossary_check_failed",
+        format!("the glossary dependency check did not finish: {error}"),
+    )
 }
 
 /// `#3211` candidate/extract/delete bodies.
@@ -4350,7 +4346,7 @@ pub async fn glossary_candidate_term(
     Ok(Json(serde_json::json!({"term": term, "why": "narrowed"})))
 }
 
-/// `POST .../glossary/delete`: tombstone a dynamic entry (redo).
+/// `POST .../glossary/delete`: retract a learned term's meanings and proposals (redo).
 pub async fn glossary_delete(
     State(state): State<AppState>,
     _scope: WriteScope,
@@ -4359,38 +4355,45 @@ pub async fn glossary_delete(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let _ = ops::allowed_channel(&state, &channel_id).await?;
     let term = request.term.unwrap_or(request.selected);
+    // The migration, the scopes, the recording stamp and every
+    // retraction under one lock in one blocking task (`#3456`): the
+    // append waits for the store lock and syncs the store, so a hung
+    // CLI holding that lock shouldn't also hold an async worker.
+    // Collecting the scopes outside the lock left a meaning another
+    // process had just filed standing, and so did stamping here, since
+    // replay orders by the stamp rather than by who appended first and
+    // a meaning stamped later could win the lock first. A
+    // failure answers as one, too. An append refuses outright where the
+    // pass ahead of it can't normalize the store, so discarding the
+    // result turned every Delete on such a store into a silent no-op
+    // that claimed it worked; the reader keeps the term and hears why.
+    // The scope rule stays what it was — this channel's own scope beside
+    // the legacy one — since whether a reader here may retract a meaning
+    // every channel reads is a product call this fix doesn't make.
     if let Some(dir) = crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref()) {
-        let norm = crate::glossary_dynamic::normalize(&term);
-        let scopes: Vec<_> = crate::glossary_resolver::learned_entries(&state)
-            .into_iter()
-            .filter(|row| {
-                row.norm == norm && row.channel.as_deref().is_none_or(|held| held == channel_id)
-            })
-            .map(|row| row.channel)
-            .collect();
-        for scope in if scopes.is_empty() {
-            vec![Some(channel_id.clone())]
-        } else {
-            scopes
-        } {
-            let row = crate::glossary_dynamic::DynamicEntry {
-                v: 1,
-                norm: crate::glossary_dynamic::normalize(&term),
-                term: term.clone(),
-                definition: String::new(),
-                source: None,
-                model: String::new(),
-                created: jiff::Timestamp::now().to_string(),
-                deleted: true,
-                case_sensitive: false,
-                channel: scope,
-            };
-            let _ = crate::glossary_dynamic::append_row(
+        let (held_term, held_channel) = (term.clone(), channel_id.clone());
+        tokio::task::spawn_blocking(move || {
+            crate::glossary_history::retract_term(
                 &crate::glossary_dynamic::glossary_path(&dir),
-                &row,
-                crate::glossary_dynamic::DEFAULT_MAX_BYTES,
-            );
-        }
+                &held_term,
+                &held_channel,
+            )
+        })
+        .await
+        .map_err(|error| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "glossary_delete_failed",
+                format!("the glossary delete did not finish: {error}"),
+            )
+        })?
+        .map_err(|error| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "glossary_delete_failed",
+                format!("the glossary store didn't finish the deletion: {error}"),
+            )
+        })?;
     }
     Ok(Json(serde_json::json!({"deleted": true, "term": term})))
 }
@@ -4438,9 +4441,85 @@ pub async fn glossary_extract(
     let Some(found) = found else {
         return Ok(Json(serde_json::json!({"state":"unresolved","term":term})));
     };
+    // `#3462`: an agent's reply is a definition the popover shows, so
+    // it answers for its dependencies the way a lookup does. The
+    // node holds the definition that answered, which is a held one
+    // where the race went that way.
+    let grounding = match found.node.definition.clone() {
+        Some(root) => Some(
+            crate::glossary_grounding::for_definition(&state, &channel_id, root)
+                .await
+                .map_err(glossary_task_error)?,
+        ),
+        None => None,
+    };
     Ok(Json(
-        serde_json::json!({"state":"found","term":term,"definition":found.definition,"source":{"kind":"message","href":found.href,"label":"agent reply"}}),
+        serde_json::json!({"state":"found","term":term,"definition":found.definition,"source":{"kind":"message","href":found.href,"label":"agent reply"},"grounding":grounding}),
     ))
+}
+
+/// One term's history as the page reads it. The top-level definition
+/// stays the standing meaning, so linking and the panel's search keep
+/// the shape they had while the dated meanings ride beside it.
+fn glossary_term_view(
+    term: &crate::glossary_history::TermHistory,
+    origin: &str,
+    grounding: crate::contract::GlossaryGroundingView,
+) -> crate::contract::GlossaryTermView {
+    let current = term.current();
+    let use_view = |held: &crate::glossary_history::TermUse| crate::contract::GlossaryUseView {
+        at_ms: held.at_ms,
+        source: glossary_source_view(&held.source),
+    };
+    crate::contract::GlossaryTermView {
+        term: term.term.clone(),
+        definition: current
+            .map(|one| one.event.definition.clone())
+            .unwrap_or_default(),
+        source: current
+            .and_then(|one| one.event.site.as_ref())
+            .map(glossary_source_view),
+        origin: origin.to_owned(),
+        case_sensitive: current.is_some_and(|one| one.event.case_sensitive),
+        meanings: term
+            .meanings
+            .iter()
+            .map(|one| crate::contract::GlossaryMeaningView {
+                definition: one.event.definition.clone(),
+                source: one.event.site.as_ref().map(glossary_source_view),
+                origin: match one.event.origin {
+                    crate::glossary_history::DefinitionOrigin::Reviewed => "reviewed",
+                    crate::glossary_history::DefinitionOrigin::Learned => "dynamic",
+                }
+                .to_owned(),
+                from_ms: one.from_ms,
+                from_date: one.from_date.clone(),
+                start_known: one.start_known,
+                until_ms: one.until_ms,
+                until_date: one.until_date.clone(),
+                until_known: one.until_known,
+                dependencies: one.event.dependencies.clone(),
+                uses: one.uses.len(),
+            })
+            .collect(),
+        proposals: term
+            .proposals
+            .iter()
+            .map(|one| crate::contract::GlossaryProposalView {
+                definition: one.definition.clone(),
+                source: one.site.as_ref().map(glossary_source_view),
+                signals: one
+                    .signals
+                    .iter()
+                    .map(|signal| signal.as_str().to_owned())
+                    .collect(),
+                requires_person: one.requires_person,
+            })
+            .collect(),
+        first_seen: term.first_seen().map(use_view),
+        latest_seen: term.latest_seen().map(use_view),
+        grounding,
+    }
 }
 
 /// `GET /api/v1/glossary/terms` — every term the page renders as a glossary
@@ -4459,9 +4538,28 @@ pub async fn glossary_extract(
 /// it would take the legacy learned rows through `for_channel` and pick
 /// its reviewed entries from an empty label, which may not be the
 /// defaults at all. A learned row whose source moved still serves here,
-/// although `#3461` stopped it feeding the warm-up; `#3462` owns this
-/// surface, and until it lands the metric can call a definition
-/// ungrounded while this route links it.
+/// because the reader may want its history or want to delete it, but
+/// `#3462` stopped it serving as known: every term carries the
+/// server's bounded closure over the standing glossary, source checks
+/// included, so the link in a message, the popover and the panel all
+/// read one verdict instead of the metric calling a definition
+/// ungrounded while this route linked it plain.
+///
+/// Each term carries its dated meanings, its pending proposals and the
+/// uses this channel observed (`#3456`). The page needs the whole
+/// history of a term it links, because the meaning inside an old
+/// message is decided by that message's date and a second request per
+/// tap would make the popover wait on the network for facts the term
+/// list already had. The dated verdict is the exception, and it
+/// doesn't make the popover wait: which meaning of a dependency stood
+/// changes inside an interval, so no per-meaning verdict in this list
+/// could be true of every message in it, and the popover draws the
+/// definition from here at once while `glossary_grounding` answers
+/// for the tapped instant. A reviewed term carries one undated meaning and
+/// the learned proposals beside it: reviewed wins at every date, so a
+/// prior learned meaning isn't offered under it. Uses travel as first
+/// and latest seen plus a count per interval, since the endpoints
+/// Daily records would otherwise grow this answer with chat volume.
 pub async fn glossary_terms(
     State(state): State<AppState>,
     _scope: ReadScope,
@@ -4472,36 +4570,83 @@ pub async fn glossary_terms(
         .as_deref()
         .map(str::trim)
         .filter(|held| !held.is_empty() && state.channel(held).is_some());
+    // The whole history, uses included, because the rows carry them —
+    // and off the async worker (`#3462`), since parsing a uses file
+    // that grows with Daily runs and replaying it per channel is file
+    // work, not request work. A task that doesn't finish fails the
+    // request rather than serving a glossary nobody read.
+    let (history, mut dynamic, retracted) = {
+        let (held_state, held_channel) = (state.clone(), channel.map(str::to_owned));
+        tokio::task::spawn_blocking(move || {
+            let history = held_channel.as_deref().and_then(|_| {
+                crate::glossary_dynamic::state_dir_of(held_state.config.storage.path.as_deref())
+                    .map(|dir| crate::glossary_history::load_history(&dir))
+            });
+            let (dynamic, retracted) = match (&history, held_channel.as_deref()) {
+                (Some(history), Some(channel)) => (
+                    history.for_channel(channel),
+                    history.retracted_names(channel),
+                ),
+                _ => (Vec::new(), Vec::new()),
+            };
+            (history, dynamic, retracted)
+        })
+        .await
+        .map_err(glossary_task_error)?
+    };
+    // Grouped once for the reviewed entries below, as `for_channel`
+    // groups them for its own: asking per entry scanned every use the
+    // server had observed, once per reviewed term (`#3456`).
+    let mut uses = history
+        .as_ref()
+        .map(crate::glossary_history::History::grouped_uses)
+        .unwrap_or_default();
+    let reviewed = crate::glossary_resolver::reviewed_entries(&state, channel);
+    // Before the rows are assembled, and over the entries they come
+    // from (`#3462`): a verdict from a second read of the store could
+    // be about a glossary this answer doesn't carry.
+    let grounding = crate::glossary_grounding::standing(&state, &reviewed, &dynamic, &retracted)
+        .await
+        .map_err(glossary_task_error)?;
     let mut terms: Vec<crate::contract::GlossaryTermView> = Vec::new();
-    for entry in crate::glossary_resolver::reviewed_entries(&state, channel) {
-        terms.push(crate::contract::GlossaryTermView {
-            term: entry.term,
-            definition: entry.definition,
-            source: None,
-            origin: "reviewed".to_owned(),
-            case_sensitive: entry.case_sensitive,
+    for entry in &reviewed {
+        let norm = crate::glossary_dynamic::normalize(&entry.term);
+        // The learned history of a reviewed term contributes its
+        // pending proposals and nothing else; uses come from the
+        // channel's own observations either way.
+        // Every match, not the first. `for_channel` returns one
+        // history per norm, and this route shouldn't depend on that
+        // alone for reviewed winning: a second history left behind
+        // would link the learned gloss beside the reviewed one.
+        let mut learned_proposals = Vec::new();
+        dynamic.retain(|term| {
+            if term.norm == norm {
+                learned_proposals.extend(term.proposals.iter().cloned());
+                false
+            } else {
+                true
+            }
         });
+        let term = crate::glossary_history::TermHistory::reviewed(
+            entry,
+            channel.map(str::to_owned),
+            channel
+                .and_then(|channel| uses.remove(&(channel.to_owned(), norm.clone())))
+                .unwrap_or_default(),
+            learned_proposals,
+        );
+        if let Some(held) = grounding.get(&norm) {
+            terms.push(glossary_term_view(&term, "reviewed", held.clone()));
+        }
     }
-    let dynamic = channel.map_or_else(Vec::new, |channel| {
-        crate::glossary_dynamic::for_channel(
-            crate::glossary_resolver::learned_entries(&state),
-            Some(channel),
-        )
-    });
-    for row in dynamic {
-        if terms
-            .iter()
-            .any(|held| crate::glossary_dynamic::normalize(&held.term) == row.norm)
-        {
+    for term in &dynamic {
+        // A proposal without a meaning isn't a term the page links.
+        if term.current().is_none() {
             continue;
         }
-        terms.push(crate::contract::GlossaryTermView {
-            term: row.term.clone(),
-            definition: row.definition.clone(),
-            source: row.source.as_ref().map(glossary_source_view),
-            origin: "dynamic".to_owned(),
-            case_sensitive: row.case_sensitive,
-        });
+        if let Some(held) = grounding.get(&term.norm) {
+            terms.push(glossary_term_view(term, "dynamic", held.clone()));
+        }
     }
     Ok(Json(crate::contract::GlossaryTermsResponse { terms }).into_response())
 }
@@ -4513,6 +4658,163 @@ pub struct GlossaryTermsQuery {
     /// Absent, empty or not a channel this server holds serves the
     /// reviewed defaults alone.
     pub channel: Option<String>,
+}
+
+/// Query of `GET …/glossary/grounding`.
+#[derive(Debug, Default, Deserialize)]
+pub struct GlossaryGroundingQuery {
+    /// The term to check, as the term list displayed it.
+    pub term: Option<String>,
+    /// The instant to select meanings at, in Unix milliseconds: the
+    /// tapped message's. Absent checks the standing glossary.
+    pub at_ms: Option<i64>,
+}
+
+/// `GET /api/v1/channels/{channel_id}/glossary/grounding` — whether one
+/// term's dependencies held at one instant (`#3462 wtf-grounding-page`).
+///
+/// READ scope and cache only: it reads the dated events, checks the
+/// sources against what this server still holds, and spends no
+/// retrieval and no model call, so a tap can ask it where a lookup
+/// couldn't. A term this channel's glossary doesn't hold, or holds
+/// only as a proposal, is a 404 rather than a dangling verdict,
+/// because there is no definition here to be dangling.
+pub async fn glossary_grounding(
+    State(state): State<AppState>,
+    _scope: ReadScope,
+    Path(channel_id): Path<String>,
+    Query(query): Query<GlossaryGroundingQuery>,
+) -> Result<Response, ApiError> {
+    let _ = ops::allowed_channel(&state, &channel_id).await?;
+    let term = query.term.as_deref().map(str::trim).unwrap_or_default();
+    if term.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "term is required",
+        ));
+    }
+    let (term, grounding) = crate::glossary_grounding::at(&state, &channel_id, term, query.at_ms)
+        .await
+        .map_err(glossary_task_error)?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "glossary_term_not_found",
+                "this channel's glossary holds no such term with a meaning to check",
+            )
+        })?;
+    Ok(Json(crate::contract::GlossaryGroundingResponse { term, grounding }).into_response())
+}
+
+/// Query of `GET …/glossary/understanding`.
+#[derive(Debug, Default, Deserialize)]
+pub struct GlossaryUnderstandingQuery {
+    /// ET days to cover, 1 to 31. Absent is seven, the daily page's
+    /// own window; anything else is refused rather than clamped, so
+    /// a caller can't believe it asked for a month and read a week.
+    pub days: Option<u32>,
+}
+
+/// `GET /api/v1/channels/{channel_id}/glossary/understanding` — what
+/// this channel's recent Daily runs couldn't understand, term by
+/// term (`#3457 understanding-metric-report`).
+///
+/// This is the drill-down behind the daily page's aggregate, and the
+/// boundary between them is the point. The export that leaves the
+/// deployment carries counts and versions alone, because whether
+/// recurring term names may appear in a private report is still the
+/// owner's decision; the names live here instead, behind the write
+/// scope the Discuss record itself takes, for the person who has to
+/// define them. Reading the records is file work over a history kept
+/// whole, so it runs off the async worker, and each run's terms are
+/// bounded with the remainder counted.
+pub async fn glossary_understanding(
+    State(state): State<AppState>,
+    _scope: WriteScope,
+    Path(channel_id): Path<String>,
+    Query(query): Query<GlossaryUnderstandingQuery>,
+) -> Result<Response, ApiError> {
+    let _ = ops::allowed_channel(&state, &channel_id).await?;
+    let days = query.days.unwrap_or(7);
+    if !(1..=31).contains(&days) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "days must be between 1 and 31",
+        ));
+    }
+    let now_ms = crate::store::now_ms();
+    let held_channel = channel_id.clone();
+    let (records, torn_lines) = tokio::task::spawn_blocking(move || {
+        crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref()).map_or_else(
+            || (Vec::new(), 0),
+            |dir| {
+                let (records, torn) = crate::understanding::read_records_counted(&dir);
+                (
+                    crate::understanding::drilldown_records(&records, &held_channel, days, now_ms),
+                    torn,
+                )
+            },
+        )
+    })
+    .await
+    .map_err(glossary_task_error)?;
+    const MAX_TERMS: usize = 100;
+    let runs = records
+        .iter()
+        .map(|record| {
+            let population = crate::understanding::population_of(record);
+            let attention: Vec<_> = record
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.unknown || candidate.status != "grounded")
+                .collect();
+            crate::contract::GlossaryUnderstandingRunView {
+                day: crate::understanding::report_day(record.period.1).unwrap_or_default(),
+                period_start_ms: record.period.0,
+                period_end_ms: record.period.1,
+                outcome: population.outcome,
+                truncated: population.truncated,
+                measurement: population.measurement,
+                unknowns_source: population.unknowns_source,
+                extractor: record.extractor.clone(),
+                attribution: crate::understanding::attribution_label(
+                    record.attribution.as_ref(),
+                    &record.model,
+                ),
+                shown_messages: record.denominators.shown_messages,
+                unknown_terms: record.views.unknown_terms,
+                candidates: record.denominators.candidates,
+                terms_omitted: attention.len().saturating_sub(MAX_TERMS),
+                terms: attention
+                    .into_iter()
+                    .take(MAX_TERMS)
+                    .map(|candidate| crate::contract::GlossaryUnderstandingTermView {
+                        term: candidate.term.clone(),
+                        occurrences: candidate.occurrences,
+                        unknown: candidate.unknown,
+                        origin: candidate.origin.map(|origin| {
+                            match origin {
+                                crate::understanding::Origin::Reviewed => "reviewed",
+                                crate::understanding::Origin::Learned => "learned",
+                            }
+                            .to_owned()
+                        }),
+                        status: candidate.status.clone(),
+                        reason: candidate.reason.clone(),
+                        in_warmup: candidate.in_warmup,
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    Ok(Json(crate::contract::GlossaryUnderstandingResponse {
+        days,
+        runs,
+        torn_lines,
+    })
+    .into_response())
 }
 
 /// Query of `POST …/glossary/lookup`: the operator probe (`#2232`).
@@ -4527,7 +4829,9 @@ pub struct GlossaryLookupQuery {
 /// resolve the selected words to a glossary term from cache-only evidence
 /// and persist a dynamic entry. `#2156 vibe-talk-wtf-glossary-lookup`.
 ///
-/// WRITE scope: it spends a model call and writes deployment state.
+/// WRITE scope: it spends model calls — one, plus the seed's bounded
+/// scope retry where the first chose context beside an eligible gloss
+/// — and writes deployment state.
 /// Cache-only: evidence comes from this server's message cache and its
 /// already-fetched documents; the chat upstream is never called.
 ///
@@ -4587,30 +4891,62 @@ pub async fn glossary_lookup(
     .await;
     let mut record = resolution.traces.remove(0);
     let seed = resolution.seeds.remove(0);
-    let result = match seed.error {
-        Some(error) => Err(glossary_resolve_error(error)),
-        None => Ok(crate::contract::GlossaryLookupResponse {
-            // The contract carries no unattempted state yet (`#3462`
-            // owns the popover), and a press's own budget always covers
-            // its one term, so this only names the honest fallback.
-            state: if seed.state == crate::glossary_resolver::SeedState::Unattempted {
-                "not_found".to_owned()
-            } else {
-                seed.state.as_str().to_owned()
-            },
+    // `#3462`: what the found definition leans on, checked over the
+    // glossary the page links rather than the resolver's
+    // exact-channel snapshot, so a legacy term the page links isn't
+    // called missing here. The definition itself is taken as given,
+    // because a probe filed nothing and an append can fail. No
+    // dependency spends a retrieval or a model call: the press
+    // already spent what it spends on the selected term, its one
+    // bounded scope retry included where the scope gate proved that
+    // call was needed. A check that
+    // doesn't finish fails the request below rather than answering
+    // without a verdict, and it waits for the record, since the press
+    // really did spend what it spent whether or not its verdict
+    // arrived.
+    let grounding = match (seed.error.is_none(), seed.state) {
+        (true, crate::glossary_resolver::SeedState::Found) => match resolution
+            .nodes
+            .get(&seed.key)
+            .and_then(|node| node.definition.clone())
+        {
+            Some(root) => crate::glossary_grounding::for_definition(&state, &channel_id, root)
+                .await
+                .map(Some)
+                .map_err(glossary_task_error),
+            None => Ok(None),
+        },
+        _ => Ok(None),
+    };
+    let result = match (seed.error, grounding) {
+        (Some(error), _) => Err(glossary_resolve_error(error)),
+        (None, Err(error)) => Err(error),
+        (None, Ok(grounding)) => Ok(crate::contract::GlossaryLookupResponse {
+            // Unattempted travels as itself now (`#3462`). A press's
+            // own budget covers its one term, so this is still the
+            // honest name for a state the route shouldn't invent a
+            // miss for.
+            state: seed.state.as_str().to_owned(),
             term: seed.term,
             definition: seed.definition,
             source: seed.source.as_ref().map(glossary_source_view),
             cached: seed.cached,
             saved: seed.saved,
             reason: seed.reason,
+            grounding,
         }),
     };
     record.ms.total = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if let Err(error) = &result {
         if record.outcome.is_empty() {
             record.outcome = "error".to_owned();
-            record.error = Some(error.code.to_owned());
+            // The resolver's own code stands where it wrote one
+            // (`#3463`): a press whose scope retry came back garbage
+            // kept `scope_retry: true` and lost which way the retry
+            // failed, because the API's code overwrote it here.
+            if record.error.is_none() {
+                record.error = Some(error.code.to_owned());
+            }
         }
     }
     crate::glossary_lookup_log::file(&state, &mut record, now).await;
@@ -4898,73 +5234,80 @@ pub async fn catchup(
     let held_nothing = fetched.messages.is_empty();
     let mut chunked = false;
     let model_began = std::time::Instant::now();
-    let mut completed_backend: Option<String> = None;
-    let mut completed_model: Option<String> = None;
-    let raw =
-        if held_nothing {
-            if fetched.system_hidden > 0 {
-                // Not "holds nothing": the cache held the exchange, and
-                // the window's coverage count names it (`#3467`).
-                "Everything this window held was vibe-talk's own system traffic, which \
+    let mut completed: Option<crate::summarize::CallWinner> = None;
+    let raw = if held_nothing {
+        if fetched.system_hidden > 0 {
+            // Not "holds nothing": the cache held the exchange, and
+            // the window's coverage count names it (`#3467`).
+            "Everything this window held was vibe-talk's own system traffic, which \
              Discuss leaves out."
-                    .to_owned()
-            } else if thread_id.is_some() {
-                "This server's cache holds nothing of this thread yet. Open it once so the \
+                .to_owned()
+        } else if thread_id.is_some() {
+            "This server's cache holds nothing of this thread yet. Open it once so the \
              server holds it, then Discuss."
-                    .to_owned()
-            } else {
-                "This server's cache holds nothing of this channel yet.".to_owned()
-            }
+                .to_owned()
         } else {
-            // `#1761`: a window too large for one call is summarized in ordered
-            // chunks, then merged — every message covered by exactly one chunk.
-            let chunks = crate::catchup::chunk_contexts(&fetched.messages, &fetched.read, &owner);
-            if chunks.len() <= 1 {
+            "This server's cache holds nothing of this channel yet.".to_owned()
+        }
+    } else {
+        // `#1761`: a window too large for one call is summarized in ordered
+        // chunks, then merged — every message covered by exactly one chunk.
+        let chunks = crate::catchup::chunk_contexts(&fetched.messages, &fetched.read, &owner);
+        if chunks.len() <= 1 {
+            let done = agent
+                .complete_prompt_with_meta(&system, &built.prompt)
+                .await
+                .map_err(|error| match error {
+                    // A backend with no free-form prompt in the side-agent seat is the same
+                    // deployment fact as no side agent at all, and gets the same clear answer.
+                    crate::summarize::SummaryError::NotConfigured(_) => discuss_not_available(),
+                    other => ApiError::from(OpError::Summarizer(other)),
+                })?;
+            completed = Some(done.winner());
+            done.text
+        } else {
+            chunked = true;
+            let mut answers: Vec<String> = Vec::with_capacity(chunks.len());
+            for (index, chunk) in chunks.iter().enumerate() {
+                let prompt = if index == 0 && !warmup.is_empty() {
+                    format!("{warmup}\n\n{}", chunk.prompt)
+                } else {
+                    chunk.prompt.clone()
+                };
                 let done = agent
-                    .complete_prompt_with_meta(&system, &built.prompt)
-                    .await
-                    .map_err(|error| match error {
-                        // A backend with no free-form prompt in the side-agent seat is the same
-                        // deployment fact as no side agent at all, and gets the same clear answer.
-                        crate::summarize::SummaryError::NotConfigured(_) => discuss_not_available(),
-                        other => ApiError::from(OpError::Summarizer(other)),
-                    })?;
-                completed_backend = Some(done.backend);
-                completed_model = done.model;
-                done.text
-            } else {
-                chunked = true;
-                let mut answers: Vec<String> = Vec::with_capacity(chunks.len());
-                for (index, chunk) in chunks.iter().enumerate() {
-                    let prompt = if index == 0 && !warmup.is_empty() {
-                        format!("{warmup}\n\n{}", chunk.prompt)
-                    } else {
-                        chunk.prompt.clone()
-                    };
-                    answers.push(agent.complete_prompt(&system, &prompt).await.map_err(
-                        |error| match error {
-                            crate::summarize::SummaryError::NotConfigured(_) => {
-                                discuss_not_available()
-                            }
-                            other => ApiError::from(OpError::Summarizer(other)),
-                        },
-                    )?);
-                }
-                let done = agent
-                    .complete_prompt_with_meta(
-                        &system,
-                        &crate::catchup::merge_prompt(&answers, fetched.messages.len()),
-                    )
+                    .complete_prompt_with_meta(&system, &prompt)
                     .await
                     .map_err(|error| match error {
                         crate::summarize::SummaryError::NotConfigured(_) => discuss_not_available(),
                         other => ApiError::from(OpError::Summarizer(other)),
                     })?;
-                completed_backend = Some(done.backend);
-                completed_model = done.model;
-                done.text
+                // The saved summary's stamp names the merge, which
+                // wrote the text a reader sees. A chunk that fell
+                // over to another provider still shaped what the
+                // merge could cite, so its winner goes to the log
+                // rather than being discarded (`#3457`).
+                tracing::info!(
+                    channel = %channel_id,
+                    chunk = index,
+                    winner = %done.winner().label(),
+                    "discuss chunk answered"
+                );
+                answers.push(done.text);
             }
-        };
+            let done = agent
+                .complete_prompt_with_meta(
+                    &system,
+                    &crate::catchup::merge_prompt(&answers, fetched.messages.len()),
+                )
+                .await
+                .map_err(|error| match error {
+                    crate::summarize::SummaryError::NotConfigured(_) => discuss_not_available(),
+                    other => ApiError::from(OpError::Summarizer(other)),
+                })?;
+            completed = Some(done.winner());
+            done.text
+        }
+    };
     let model_ms = if held_nothing {
         0
     } else {
@@ -5059,11 +5402,10 @@ pub async fn catchup(
                 Some(t) => format!("{channel_id}/thread:{t}"),
                 None => channel_id.clone(),
             };
-            let model = state
-                .catchup_model
-                .as_deref()
-                .unwrap_or_else(|| agent.backend())
-                .to_owned();
+            let model = completed
+                .as_ref()
+                .and_then(|held| held.model.clone())
+                .unwrap_or_default();
             let record = crate::unknown_terms_log::UnknownTermsRecord {
                 time: jiff::Timestamp::now().to_string(),
                 scope,
@@ -5096,10 +5438,17 @@ pub async fn catchup(
         system_hidden: fetched.system_hidden,
         fetch_blocked: fetched.fetch_blocked,
     };
-    let backend = completed_backend.unwrap_or_else(|| agent.active_backend());
-    let model = completed_model
-        .or_else(|| state.catchup_model.as_deref().map(str::to_owned))
-        .unwrap_or_else(|| backend.clone());
+    // A window that held nothing called no model, so the server's
+    // own words carry no provider's name (`#3457` review).
+    // `active_backend` used to fill one in from whichever entry
+    // happened to be standing, and an unnamed winner likewise stays
+    // unnamed: the panel draws the backend alone rather than the
+    // configured model standing in for a call it may not have
+    // answered.
+    let (backend, dialect, model) = match completed {
+        Some(held) => (held.backend, held.dialect, held.model.unwrap_or_default()),
+        None => (String::new(), None, String::new()),
+    };
     // Save the record (`discuss-transcript-persist`): this summary becomes the top,
     // the one it replaces collapses into the timeline. Best-effort beside the answer —
     // a deployment without a store still gets its summary, and says so in the log.
@@ -5122,6 +5471,7 @@ pub async fn catchup(
             text_html: text_html.clone(),
             unknown_terms: unknown_terms.clone(),
             backend: backend.clone(),
+            dialect: dialect.clone(),
             model: model.clone(),
             stamp: stamp.clone(),
             created_ms: crate::store::now_ms(),
@@ -5168,6 +5518,7 @@ pub async fn catchup(
         text_html,
         unknown_terms,
         backend,
+        dialect,
         model,
         stamp,
     })))
@@ -5322,10 +5673,6 @@ pub async fn catchup_update(
     let covered: std::collections::HashSet<&str> =
         summary.covered_ids.iter().map(|id| id.as_str()).collect();
     let delta_ids: Vec<MessageId> = new_unread_ids(&summary, &fetched, &built);
-    let model = agent
-        .active_model()
-        .or_else(|| state.catchup_model.as_deref().map(str::to_owned))
-        .unwrap_or_else(|| agent.active_backend());
     // Nothing new: no model call. The Update still clears the green.
     if delta_ids.is_empty() {
         let mut cleared = summary.clone();
@@ -5364,6 +5711,7 @@ pub async fn catchup_update(
             text_html: cleared.text_html.clone(),
             unknown_terms: cleared.unknown_terms.clone(),
             backend: cleared.backend.clone(),
+            dialect: cleared.dialect.clone(),
             model: cleared.model.clone(),
             stamp: crate::contract::CatchupStamp {
                 context_ms,
@@ -5400,9 +5748,8 @@ pub async fn catchup_update(
             crate::summarize::SummaryError::NotConfigured(_) => discuss_not_available(),
             other => ApiError::from(OpError::Summarizer(other)),
         })?;
-    let raw = completion.text;
-    let backend = completion.backend;
-    let model = completion.model.unwrap_or(model);
+    let raw = completion.text.clone();
+    let delta_winner = completion.winner();
     let model_ms = u64::try_from(model_began.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (raw, delta_terms) = {
         let (raw, parsed) = crate::catchup::split_unknown_terms(&raw);
@@ -5448,6 +5795,26 @@ pub async fn catchup_update(
         &trusted,
     );
     let nothing_new = delta_text.trim() == "Nothing new since you last read this.";
+    // The stamp names whoever wrote the standing text (`#3457`
+    // review). A delta that found nothing new keeps that text
+    // whole, so stamping it with the delta call's provider made one
+    // provider's words read as another's after a quota switch;
+    // New-summary already got this right under the same condition.
+    // A merged summary does carry the delta, and keeps the delta's
+    // winner, as it did before.
+    let (backend, dialect, model) = if nothing_new {
+        (
+            summary.backend.clone(),
+            summary.dialect.clone(),
+            summary.model.clone(),
+        )
+    } else {
+        (
+            delta_winner.backend,
+            delta_winner.dialect,
+            delta_winner.model.unwrap_or_default(),
+        )
+    };
     let (text, text_html, fresh_ids) = if nothing_new {
         (summary.text.clone(), summary.text_html.clone(), Vec::new())
     } else {
@@ -5549,6 +5916,7 @@ pub async fn catchup_update(
         text_html,
         unknown_terms: merged_terms,
         backend: backend.clone(),
+        dialect: dialect.clone(),
         model: model.clone(),
         stamp: stamp.clone(),
         created_ms: crate::store::now_ms(),
@@ -5586,6 +5954,7 @@ pub async fn catchup_update(
         text_html: merged.text_html.clone(),
         unknown_terms: merged.unknown_terms.clone(),
         backend,
+        dialect,
         model,
         stamp,
     })))
@@ -5661,10 +6030,6 @@ pub async fn catchup_new_summary(
             "no new messages since the last summary".to_owned(),
         ));
     }
-    let model = agent
-        .active_model()
-        .or_else(|| state.catchup_model.as_deref().map(str::to_owned))
-        .unwrap_or_else(|| agent.active_backend());
     let delta_set: std::collections::HashSet<MessageId> = delta_ids.iter().cloned().collect();
     let delta_messages: Vec<Message> = fetched
         .messages
@@ -5683,9 +6048,9 @@ pub async fn catchup_new_summary(
             crate::summarize::SummaryError::NotConfigured(_) => discuss_not_available(),
             other => ApiError::from(OpError::Summarizer(other)),
         })?;
-    let raw = completion.text;
-    let backend = completion.backend;
-    let model = completion.model.unwrap_or(model);
+    let raw = completion.text.clone();
+    let held = completion.winner();
+    let (backend, dialect, model) = (held.backend, held.dialect, held.model.unwrap_or_default());
     let model_ms = u64::try_from(model_began.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (raw, delta_terms) = {
         let (raw, parsed) = crate::catchup::split_unknown_terms(&raw);
@@ -5740,6 +6105,7 @@ pub async fn catchup_new_summary(
             text_html: summary.text_html.clone(),
             unknown_terms: summary.unknown_terms.clone(),
             backend: summary.backend.clone(),
+            dialect: summary.dialect.clone(),
             model: summary.model.clone(),
             stamp: crate::contract::CatchupStamp {
                 context_ms,
@@ -5805,6 +6171,7 @@ pub async fn catchup_new_summary(
         text_html: text_html.clone(),
         unknown_terms: delta_terms.clone(),
         backend: backend.clone(),
+        dialect: dialect.clone(),
         model: model.clone(),
         stamp: stamp.clone(),
         created_ms: crate::store::now_ms(),
@@ -5849,6 +6216,7 @@ pub async fn catchup_new_summary(
         text_html,
         unknown_terms: delta_terms,
         backend,
+        dialect,
         model,
         stamp,
     })))

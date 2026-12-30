@@ -48,6 +48,20 @@ pub fn extract_hashtags(content: &str) -> Vec<String> {
     let chars: Vec<char> = content.chars().collect();
     let masked = masked_positions(&chars);
     let mut labels: Vec<String> = Vec::new();
+    for (_, _, label) in hashtag_spans(&chars, &masked) {
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    labels
+}
+
+/// Every hashtag occurrence in `chars` outside `masked`, as a character
+/// span and its folded slug. [`extract_hashtags`] dedupes these for a
+/// card; the reference extractor (`#3463`) counts occurrences and masks
+/// the spans, and both read the one token rule above.
+pub(crate) fn hashtag_spans(chars: &[char], masked: &[bool]) -> Vec<(usize, usize, String)> {
+    let mut labels: Vec<(usize, usize, String)> = Vec::new();
     let mut i = 0;
     while i < chars.len() {
         if chars[i] != '#' || masked[i] {
@@ -81,8 +95,8 @@ pub fn extract_hashtags(content: &str) -> Vec<String> {
             j += 1;
         }
         // `#1853`: `pinned` is the built-in label's reserved slug, never a hashtag.
-        if label != "pinned" && !labels.contains(&label) {
-            labels.push(label);
+        if label != "pinned" {
+            labels.push((i, j, label));
         }
         i = j;
     }
@@ -425,10 +439,18 @@ impl ManualIndex {
 /// `<#…>` channel references. Masking (rather than stripping) keeps every
 /// other position's neighbours exactly as written.
 fn masked_positions(chars: &[char]) -> Vec<bool> {
+    let mut masked = code_and_channel_masked_positions(chars);
+    mask_urls(chars, &mut masked);
+    masked
+}
+
+/// Positions that are code or channel markup rather than prose. The
+/// reference extractor (`#3463`) needs URLs left standing, since a URL
+/// is one of its classes, so it starts from this mask and adds its own.
+pub(crate) fn code_and_channel_masked_positions(chars: &[char]) -> Vec<bool> {
     let mut masked = vec![false; chars.len()];
     mask_fences(chars, &mut masked);
     mask_inline_code(chars, &mut masked);
-    mask_urls(chars, &mut masked);
     mask_channel_refs(chars, &mut masked);
     masked
 }

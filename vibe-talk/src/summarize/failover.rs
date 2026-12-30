@@ -624,6 +624,10 @@ impl Summarizer for FailoverSummarizer {
         Ok(super::PromptCompletion {
             text: inner.text,
             backend: winner.backend_slug.to_owned(),
+            // Only the entry that answered knows its dialect, and an
+            // Anthropic primary beside a Vertex fallback is exactly
+            // the pair the slug alone can't tell apart (`#3457`).
+            dialect: inner.dialect,
             model: inner.model,
         })
     }
@@ -1168,6 +1172,7 @@ mod tests {
                 Ok(super::super::PromptCompletion {
                     text: "inner answer".to_owned(),
                     backend: "messages_api".to_owned(),
+                    dialect: Some("vertex".to_owned()),
                     model: self.model.map(str::to_owned),
                 })
             }
@@ -1191,6 +1196,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(done.backend, "messages_api");
+        // The dialect survives failover too (`#3457`). A Vertex entry
+        // serving the primary's model isn't the primary, whatever
+        // the slug says.
+        assert_eq!(done.dialect.as_deref(), Some("vertex"));
+        assert_eq!(
+            done.winner().label(),
+            "messages_api (vertex)/side-agent-fallback-model"
+        );
         assert_eq!(done.model.as_deref(), Some("side-agent-fallback-model"));
 
         let with_unknown = FailoverSummarizer::with_quota_reader(

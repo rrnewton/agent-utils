@@ -207,7 +207,7 @@ def handler(api: JumpApi) -> type:
             path = unquote(urlsplit(self.path).path)
             if path == "/api/v1/documents":
                 if SCOPES.get(self.headers.get("Authorization") or "") is None:
-                    self.json(401, {"error": "unauthorized", "detail": "unknown token"})
+                    self.json(401, {"error": "unauthenticated", "detail": "unknown token"})
                 else:
                     self.json(200, {"documents": [DOCUMENT], "total": 1, "revision": 1})
                 return

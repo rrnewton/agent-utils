@@ -307,7 +307,7 @@ test("`#624 voice-page-modularity`: Settings' switches mount where the browser h
 test("`#624 voice-page-modularity`: every setting is restored as kept, once, in the page's order", () => {
   const { restoreStoredSettings } = VIEW_SETTINGS;
   const order = ["appearance", "readingWidth", "textSize", "collapsedLines", "cardMaxLines", "quoteReadPercent", "markRead", "readSpeed", "ownRead", "combine",
-    "hideEmpty", "richHeaders", "inAppLinks", "openInView", "afterDone", "summarizeCollapsed", "enterSends"];
+    "hideEmpty", "showSystem", "richHeaders", "inAppLinks", "openInView", "afterDone", "summarizeCollapsed", "enterSends"];
   const log = [];
   const deps = Object.fromEntries([...order].reverse().map((name) => [name, (...args) => log.push(`${name}${args.length ? ` ${args.length}` : ""}`)]));
   assert.equal(restoreStoredSettings(deps), undefined);
@@ -363,13 +363,13 @@ test("`#624 voice-page-modularity`: the reading preferences' switches reach what
   const switches = mountPreferenceSwitches({
     lookup: (id) => target(id),
     toggleSpeedPopover: act("pace"), applyOwnRead: act("own apply"), undoOwnRead: act("own undo"), markOwnReadChanged: act("own"),
-    hideEmptyChanged: act("empty"), combineChanged: act("combine"), richHeadersChanged: act("headers"), inAppLinksChanged: act("links"),
+    hideEmptyChanged: act("empty"), showSystemChanged: act("system"), combineChanged: act("combine"), richHeadersChanged: act("headers"), inAppLinksChanged: act("links"),
     openInViewChanged: act("open in view"), afterDoneChanged: act("after done"), summariesChanged: act("summaries"), enterSendsChanged: act("enter sends"),
     markReadChanged: act("mark"), markReadQuoteGuardChanged: act("mark size"), markReadFoldGuardChanged: act("mark fold"),
     markReadNonquoteChanged: act("mark plain"), markReadFinalGuardChanged: act("mark final"), markReadFirstGuardChanged: act("mark first"),
   });
   const order = [["read-speed", "click"], ["own-read-apply", "click"], ["own-read-undo", "click"], ["mark-own-read", "change"],
-    ["hide-empty-messages", "change"], ["combine-messages", "change"], ["rich-headers", "change"], ["in-app-links", "change"],
+    ["hide-empty-messages", "change"], ["show-system-messages", "change"], ["combine-messages", "change"], ["rich-headers", "change"], ["in-app-links", "change"],
     ["open-in-view", "change"], ["after-done", "change"], ["summarize-collapsed", "change"], ["enter-sends", "change"],
     ["mark-read-on-reply", "change"], ["mark-read-quote-guard", "change"], ["mark-read-fold-guard", "change"],
     ["mark-read-nonquote", "change"], ["mark-read-final-guard", "change"], ["mark-read-first-guard", "change"]];
@@ -377,9 +377,9 @@ test("`#624 voice-page-modularity`: the reading preferences' switches reach what
   log.length = 0;
   nodes["enter-sends"].checked = true;
   assert.deepStrictEqual(order.flatMap(([id, type]) => fire(id, type)),
-    ["pace", "own apply", "own undo", "own", "empty", "combine", "headers", "links", "open in view", "after done", "summaries", "enter sends",
+    ["pace", "own apply", "own undo", "own", "empty", "system", "combine", "headers", "links", "open in view", "after done", "summaries", "enter sends",
      "mark", "mark size", "mark fold", "mark plain", "mark final", "mark first"]);
-  assert.deepStrictEqual(log, ["pace", "own apply", "own undo", "own", "empty", "combine", "headers", "links", "open in view", "after done", "summaries",
+  assert.deepStrictEqual(log, ["pace", "own apply", "own undo", "own", "empty", "system", "combine", "headers", "links", "open in view", "after done", "summaries",
     "enter sends true", "mark", "mark size", "mark fold", "mark plain", "mark final", "mark first"], "an act was handed the event, or Enter sends not read as the switch says");
   switches.unmount();
   assert.ok(Object.values(nodes).every((one) => one.listeners.length === 0), "a listener outlived unmount");
@@ -467,13 +467,28 @@ test("`#624 voice-page-modularity`: the channel box's listeners are mounted in t
   assert.ok(Object.values(nodes).every((one) => one.listeners.length === 0), "a listener outlived unmount");
 });
 
-test("`#624 voice-page-modularity`: client-config puts its facts and settings into force in the page's order", () => {
+/**
+ * Client-config over Proxy owners that log every act. `flipAt` makes
+ * the act of that name move the credential generation as it runs, which
+ * is a capture inside the apply noticing another tab's replacement and
+ * forgetting nested there (`#3469`); `stands` is the capture the page
+ * would hand in.
+ */
+function clientConfigHarness(flipAt = null, { summarize = false } = {}) {
   const { createClientConfig } = VIEW_SETTINGS;
   const log = [];
-  const act = (name) => (...args) => { log.push(`${name}:${args.map(String).join(",")}`); };
+  let generation = 0;
+  const act = (name) => (...args) => {
+    const entry = `${name}:${args.map(String).join(",")}`;
+    log.push(entry);
+    // A name, or one exact entry where an act runs twice (`fill` does,
+    // and only the second fill proves the check behind the second one).
+    if (name === flipAt || entry === flipAt) generation += 1;
+  };
   const owner = (name, extra = {}) => new Proxy(extra, { get: (t, k) => (k in t ? t[k] : act(`${name}.${String(k)}`)), set: (t, k, v) => { log.push(`${name}.${String(k)}=${String(v && v.playback || v)}`); return true; } });
   const readAloud = owner("read", { storedWitVoice: () => "wit-1", storedReadAudioSource: () => "", readSpeed: 1 });
   const clientConfig = createClientConfig({
+    noteSystemMessagesSupported: act("noteSystem"),
     el: (id) => ({ set textContent(v) { log.push(`el ${id}=${v}`); } }),
     holdingReader: (mutate) => mutate(),
     windowStorage: () => ({ getItem: () => null, setItem: () => {}, removeItem: () => {} }),
@@ -488,7 +503,7 @@ test("`#624 voice-page-modularity`: client-config puts its facts and settings in
     fillChannelSelect: act("fill"), restoreChannelComposer: act("restoreComposer"),
     summaryRows: owner("summaries", { disabledByServer: () => "", mode: () => false }),
     healthBanner: owner("healthBanner"),
-    setSummaryMode: act("summaryMode"), storedSummarizeCollapsed: () => false,
+    setSummaryMode: act("summaryMode"), storedSummarizeCollapsed: () => summarize,
     renderScrollTools: act("scrollTools"), applyChannelProvider: act("applyProvider"),
     upstreamClearBox: owner("upstream"), callResume: owner("resume"),
     voiceTranscript: () => ({}),
@@ -500,10 +515,73 @@ test("`#624 voice-page-modularity`: client-config puts its facts and settings in
     uiState: { chosenViewsNow: () => [], forgetChosen: act("forgetChosen") },
     saveUiState: act("saveUi"), keyHints: owner("hints"),
   });
+  return { clientConfig, log, stands: () => generation === 0 };
+}
+
+test("`#624 voice-page-modularity`: client-config puts its facts and settings into force in the page's order", () => {
+  const { clientConfig, log } = clientConfigHarness();
   clientConfig.apply({ threading_supported: true, channels: [{ id: "C1" }], client_settings_supported: true });
   assert.ok(log.indexOf("facts.setThreading:true") < log.indexOf("directory.setChannels:[object Object]"), "threading settled after channels");
   assert.ok(log.indexOf("fill:discord-channel") < log.indexOf("channelSettings.renderChannelBox:undefined") || log.includes("channelSettings.renderChannelBox:"), "pickers filled before the box");
   assert.ok(log.indexOf("stream:C1") < log.indexOf("server.markConfigApplied:") && log.indexOf("server.markConfigApplied:") < log.indexOf("messageCache.saveCacheShell:[object Object]"), "config not marked applied after the stream, before the cache shell");
+});
+
+test("`#3469`: a forget inside the client-config apply stops it before the mark and the shell", () => {
+  const config = { threading_supported: true, channels: [{ id: "C1" }], client_settings_supported: true };
+  // Whole, first, so the negatives below can't pass against a harness
+  // where nothing captured. The summary setting says collapsed, or
+  // the summary mode never runs and a check before it can't be judged.
+  const whole = clientConfigHarness(null, { summarize: true });
+  assert.equal(whole.clientConfig.apply(config, whole.stands), true);
+  for (const act of ["read.loadWitVoices:", "noteSystem:false", "fill:discord-channel",
+    "fill:settings-channel", "channelSettings.renderAddChannelForm:",
+    "channelSettings.renderChannelBox:", "restoreComposer:", "summaryMode:true",
+    "scrollTools:", "upstream.render:", "cache.apply:undefined", "hues:C1", "stream:C1",
+    "server.markConfigApplied:", "messageCache.saveCacheShell:[object Object]"]) {
+    assert.ok(whole.log.includes(act), `fixture: ${act} never ran`);
+  }
+  // Each capture in the synchronous stretch, moved in turn, with the
+  // acts that must not follow it. The stretch behind the picker fill
+  // is the point (`#3469` delta): filling the reading picker captures
+  // through Documents, and the box's three reads, the composer
+  // restore and the summary mode all used to run behind that forget,
+  // because the later check only stopped the stream and the mark.
+  // Marking the config applied is what told recovery no proof was
+  // owed, and the shell is fingerprinted with the token held by then,
+  // so neither may follow any of these — the stream's own flip
+  // included, where the stream is already started and only those two
+  // acts are left to stop, which is why its own list is empty.
+  const tail = ["scrollTools:", "upstream.render:", "cache.apply:", "hues:", "stream:"];
+  const cases = [
+    ["read.loadWitVoices", ["fill:", "summaryMode:", ...tail]],
+    ["noteSystem", ["fill:", "summaryMode:", ...tail]],
+    ["fill:discord-channel", ["fill:settings-channel", "channelSettings.renderChannelBox:",
+      "restoreComposer:", "summaryMode:", ...tail]],
+    ["fill:settings-channel", ["channelSettings.renderAddChannelForm:",
+      "channelSettings.renderChannelBox:", "restoreComposer:", "summaryMode:", ...tail]],
+    ["channelSettings.renderChannelBox", ["restoreComposer:", "summaryMode:", ...tail]],
+    ["restoreComposer", ["summaryMode:", ...tail]],
+    ["summaryMode", tail],
+    ["scrollTools", ["upstream.render:", "cache.apply:", "hues:", "stream:"]],
+    // The cache box redraws the history box, which reads: it's the
+    // read behind the second upstream render, not decoration.
+    ["upstream.render", ["cache.apply:", "hues:", "stream:"]],
+    ["hues", ["stream:"]],
+    ["stream", []],
+  ];
+  for (const [flipAt, stopped] of cases) {
+    const h = clientConfigHarness(flipAt, { summarize: true });
+    assert.equal(h.clientConfig.apply(config, h.stands), false, `${flipAt}: the apply said it finished`);
+    assert.ok(h.log.some((one) => one === flipAt || one.startsWith(`${flipAt}:`)),
+      `fixture: ${flipAt} never ran`);
+    for (const act of stopped) {
+      assert.deepStrictEqual(h.log.filter((one) => one.startsWith(act)), [],
+        `${flipAt}: ${act} ran behind a forget, under a token this config never proved`);
+    }
+    assert.deepStrictEqual(h.log.filter((one) =>
+      one.startsWith("server.markConfigApplied") || one.startsWith("messageCache.saveCacheShell")), [],
+      `${flipAt}: the old config was marked applied, or its shell saved, for the replacement`);
+  }
 });
 
 test("`#2722 vibe-talk-summaries-health-live-push`: one warning applier raises and clears the banner", () => {
@@ -737,10 +815,327 @@ test("`#624 voice-page-modularity`: sign-in shows the main screen on a network f
   };
   const refused = make(() => Promise.reject(Object.assign(new Error("no"), { refused: true, status: 401 })));
   assert.equal(await refused.sign.signIn(), false);
-  assert.ok(refused.log.includes("screen:signin") && refused.log.includes("forget"), "a refusal kept the main screen");
+  // `#3469` review: the central forget ran before this error reached sign-in,
+  // and a scoped refusal keeps the rows, so sign-in itself forgets nothing.
+  assert.ok(refused.log.includes("screen:signin") && !refused.log.includes("forget"), "a refusal kept the main screen");
   const down = make(() => Promise.reject(Object.assign(new Error("down"), { network: true })));
   assert.equal(await down.sign.signIn(), true);
   assert.ok(down.log.includes("screen:main") && down.log.includes("reopen-read"), "a network failure bounced to sign-in");
+});
+
+/**
+ * Sign-in over a held client-config wire and a generation the test can
+ * move. `hooks` stand in for single acts of the tail (`#3469`), each
+ * handed the harness so it can move the generation as a capture inside
+ * it would; `keep` is the store's own.
+ */
+function heldSignIn(hooks = {}) {
+  const { createSignIn } = VIEW_SETTINGS;
+  const log = [];
+  const wire = [];
+  const field = { value: "" };
+  let token = "A";
+  let generation = 0;
+  const h = { log, wire, field, move: () => { generation += 1; } };
+  const act = (name, run) => (...args) => (hooks[name] ? hooks[name](h, ...args) : run(...args));
+  const sign = createSignIn({
+    el: () => ({ set textContent(v) { log.push(`state:${v}`); } }),
+    field: () => field, token: () => token, signedOutByRename: () => false,
+    config: () => new Promise((resolve, reject) => wire.push({ token, resolve, reject })),
+    applyClientConfig: act("config", () => { log.push("config"); return true; }),
+    forgetMessages: () => { generation += 1; log.push("forget"); },
+    adoptCredential: (expected) => log.push(`adopt:${expected}`),
+    claimScreen: () => log.push("claim"),
+    captureCredential: () => { const mine = generation; return () => mine === generation; },
+    recoverStandingPanes: act("panes", () => log.push("panes")),
+    retrySignInLater: () => log.push("retry"),
+    showError: (t) => log.push(`error:${t}`),
+    setStatus: (t) => log.push(`status:${t}`), refusalSentence: (e) => `refused:${e.message}`,
+    showScreen: (n) => log.push(`screen:${n}`), loadFreshAt: () => null,
+    setChannelFreshness: (s) => log.push(`fresh:${s}`),
+    payReopenRead: act("reopenRead", () => { log.push("reopen-read"); return false; }),
+    schedulePoll: () => log.push("poll"),
+    channelContextKey: () => "k", threading: () => false,
+    reconcileChannelSnapshot: act("reconcile", () => log.push("reconcile")), clearError: () => {},
+    reopenSavedView: act("reopen", () => log.push("reopen")), setState: (s) => log.push(`set:${s}`),
+    voiceTranscript: () => ({ loadStoredConversation: () => log.push("stored") }),
+    startSettingsSync: act("sync", () => log.push("sync")),
+    flushDraftSync: act("drafts", () => log.push("drafts")),
+    settleUnconfirmedSends: act("settle", () => log.push("settle")),
+    credentialStore: () => ({ keep: hooks.keep || ((value) => { token = value; }), forget: () => { token = ""; } }),
+    stopOutgoingSends: () => {}, markSave: () => {}, revertSaveLater: () => {},
+    settingsSync: () => ({ forget() {} }),
+    deepLinks: { signOut() {}, noteWritten() {} }, clearLinkedMark() {}, forgetLinkJumps() {},
+    backHistory: () => null, location: () => null, stopChannelStream: () => {},
+  });
+  return Object.assign(h, { sign });
+}
+
+test("`#3469` core review: sign-in's catch rechecks its credential, an invalid refusal keeps its words, and one proof runs at a time", async () => {
+  // A forget queued between the client's last check and the catch. Neither
+  // a transient failure nor a scoped refusal may show a screen, word a
+  // status or arm anything for a credential nobody holds.
+  for (const failure of [
+    Object.assign(new Error("down"), { network: true }),
+    Object.assign(new Error("scoped"), { refused: true, refusal: "scoped", status: 403 }),
+  ]) {
+    const h = heldSignIn();
+    const proof = h.sign.signIn();
+    h.move();
+    h.wire[0].reject(failure);
+    assert.equal(await proof, false);
+    assert.deepStrictEqual(h.log, [], `a stale ${failure.message} still acted: ${h.log}`);
+  }
+  // The exception: refusing an invalid token is what moved the generation,
+  // so its capture never stands in the catch, and the reader is still owed
+  // the words saying why the page emptied.
+  {
+    const h = heldSignIn();
+    const proof = h.sign.signIn();
+    h.move();
+    h.wire[0].reject(Object.assign(new Error("gone"), { refused: true, refusal: "invalid", status: 401 }));
+    assert.equal(await proof, false);
+    assert.deepStrictEqual(h.log,
+      ["error:This server refused that token: gone", "status:refused:gone", "screen:signin"]);
+  }
+  // A transient failure that stands asks recovery to retry, beside the poll
+  // the channel still wants for itself.
+  {
+    const h = heldSignIn();
+    const proof = h.sign.signIn();
+    h.wire[0].reject(Object.assign(new Error("down"), { network: true }));
+    assert.equal(await proof, true);
+    assert.deepStrictEqual(h.log.filter((one) => ["retry", "poll", "screen:main"].includes(one)),
+      ["screen:main", "retry", "poll"]);
+  }
+  // One proof at a time while its credential stands: a poll and a recovery
+  // timer arriving together read client-config once and apply it once.
+  {
+    const h = heldSignIn();
+    const one = h.sign.signIn();
+    const two = h.sign.signIn();
+    assert.deepStrictEqual(h.wire.map((one) => one.token), ["A"], "two proofs went out together");
+    h.wire[0].resolve({});
+    assert.deepStrictEqual(await Promise.all([one, two]), [true, true]);
+    assert.deepStrictEqual(h.log.filter((one) => one === "config"), ["config"]);
+  }
+  // But a Save that replaces the token mid-proof isn't handed the old
+  // answer. The flight runs again for the replacement, and Save clears its
+  // box on that proof rather than on a false nobody would follow up.
+  {
+    const h = heldSignIn();
+    const old = h.sign.signIn();
+    h.field.value = "B";
+    const saving = h.sign.saveToken();
+    assert.deepStrictEqual(h.wire.map((one) => one.token), ["A"],
+      "the replacement's proof started beside the old one");
+    h.wire[0].resolve({});
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepStrictEqual(h.wire.map((one) => one.token), ["A", "B"],
+      "nobody proved the replacement");
+    h.wire[1].resolve({});
+    assert.equal(await old, true, "the first caller didn't get the newest proof's answer");
+    await saving;
+    assert.equal(h.field.value, "", "Save kept a token the server took");
+    assert.deepStrictEqual(h.log.filter((one) => one === "config" || one.startsWith("adopt:")),
+      ["adopt:B", "config"], "the old config applied, or the new one didn't");
+  }
+});
+
+test("`#3469`: sign-in's tail stands down wherever its credential goes, and a Save that doesn't stick says so", async () => {
+  const tail = ["config", "reconcile", "screen:main", "reopen", "reopen-read",
+    "status:Ready.", "set:idle", "stored", "sync", "drafts", "panes", "settle"];
+  // Whole, first: a proof that stands reads, proves the settings sync,
+  // flushes the drafts typed while it was on its way, and settles.
+  {
+    const h = heldSignIn();
+    const proof = h.sign.signIn();
+    h.wire[0].resolve({});
+    assert.equal(await proof, true);
+    assert.deepStrictEqual(h.log, tail);
+  }
+  // An apply that didn't finish is recovery's, whole: no reconcile, and
+  // nothing behind it.
+  {
+    const h = heldSignIn({ config: (held) => { held.log.push("config"); held.move(); return false; } });
+    const proof = h.sign.signIn();
+    h.wire[0].resolve({});
+    assert.equal(await proof, false);
+    assert.deepStrictEqual(h.log, ["config"], "sign-in read on behind an apply that stood down");
+  }
+  // Each act of the tail can be the one whose capture notices the
+  // replacement — the reconcile's draft offer first of all, which is
+  // where the original bug survived the apply's own checks. Whatever
+  // stands behind that act doesn't run, and the answer is false, so a
+  // poll that signed in neither reads the side column nor re-arms the
+  // poll the forget stopped.
+  for (const [name, upTo] of [["reconcile", 2], ["reopen", 4], ["reopenRead", 5],
+    ["sync", 9], ["drafts", 10], ["panes", 11], ["settle", 12]]) {
+    const h = heldSignIn({ [name]: (held) => {
+      held.log.push(tail[upTo - 1]);
+      held.move();
+      return false;
+    } });
+    const proof = h.sign.signIn();
+    h.wire[0].resolve({});
+    assert.equal(await proof, false, `${name}: sign-in answered true for a credential that went`);
+    assert.deepStrictEqual(h.log, tail.slice(0, upTo),
+      `${name}: sign-in carried on reading or proving for the replacement`);
+  }
+  // The transient failure's reopen read can notice it too, and the poll
+  // behind it would undo the forget's stop.
+  {
+    const h = heldSignIn({ reopenRead: (held) => { held.log.push("reopen-read"); held.move(); return false; } });
+    const proof = h.sign.signIn();
+    h.wire[0].reject(Object.assign(new Error("down"), { network: true }));
+    assert.equal(await proof, false);
+    assert.ok(!h.log.includes("poll"), "a stale failure armed the poll behind the clear");
+  }
+  // A Save whose keep doesn't stick, however it fails. The forget has
+  // already emptied the page, so the sign-in screen and the error are
+  // what's owed — not an exception, and not a silent return over
+  // nothing with the old token still in storage.
+  for (const keep of [() => { throw new Error("QuotaExceededError"); }, () => {}]) {
+    const h = heldSignIn({ keep });
+    h.field.value = "B";
+    await h.sign.saveToken();
+    assert.deepStrictEqual(h.wire, [], "a token that wasn't saved was proved");
+    assert.equal(h.log.at(-1), "screen:signin");
+    assert.ok(h.log.includes("forget") &&
+      h.log.includes("state:the earlier token is still saved in this browser") &&
+      h.log.some((one) => one.includes("the token was NOT saved")) &&
+      !h.log.some((one) => one.startsWith("adopt:")),
+    `a failed Save didn't say where it stood: ${h.log}`);
+    assert.equal(h.field.value, "B", "the reader's pasted token went with the failure");
+  }
+  // A keep that throws beside the token storage still holds is a save
+  // that stands, which only the readback can tell.
+  {
+    const h = heldSignIn({ keep: () => { throw new Error("QuotaExceededError"); } });
+    const saving = h.sign.saveToken();
+    assert.deepStrictEqual(h.wire.map((one) => one.token), ["A"]);
+    h.wire[0].resolve({});
+    await saving;
+    assert.ok(h.log.includes("adopt:A") && h.log.includes("screen:main"));
+  }
+});
+
+test("`#3469` core review: recovery retries sign-in on its own timer until a config applies, and a hidden page doesn't read", async () => {
+  const { createCredentialRecovery, CREDENTIAL_RECOVERY_RETRY_MS } = VIEW_SETTINGS;
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  // No view anywhere in these dependencies, which is the point: the poll
+  // died off-channel, and this timer can't tell Documents from Voice.
+  const make = () => {
+    const state = { token: "B", refused: false, applied: false, hidden: false, answers: [], calls: 0 };
+    const timers = new Map();
+    let next = 1;
+    const recovery = createCredentialRecovery({
+      token: () => state.token, refused: () => state.refused,
+      configApplied: () => state.applied, hidden: () => state.hidden,
+      signIn: () => { state.calls += 1; return state.answers.shift() ?? Promise.resolve(true); },
+      setTimeout: (run, ms) => { const id = next++; timers.set(id, { run, ms }); return id; },
+      clearTimeout: (id) => timers.delete(id),
+    });
+    const fire = async () => {
+      const [id, timer] = [...timers][0] ?? [];
+      assert.ok(timer, "no recovery timer was armed");
+      timers.delete(id);
+      timer.run();
+      await flush();
+      return timer.ms;
+    };
+    return { state, timers, recovery, fire, armed: () => [...timers.values()].map((one) => one.ms) };
+  };
+
+  // A replacement is proved at once, coalesced, and a server that didn't
+  // answer gets another attempt each retry wait until its config applies.
+  {
+    const h = make();
+    h.recovery.schedule();
+    h.recovery.schedule();
+    assert.deepStrictEqual(h.armed(), [0], "a storage event and the request behind it armed twice");
+    assert.equal(await h.fire(), 0);
+    assert.deepStrictEqual([h.state.calls, h.armed()], [1, [CREDENTIAL_RECOVERY_RETRY_MS]],
+      "a transient failure wasn't retried on recovery's own timer");
+    assert.equal(await h.fire(), CREDENTIAL_RECOVERY_RETRY_MS);
+    assert.deepStrictEqual([h.state.calls, h.armed()], [2, [CREDENTIAL_RECOVERY_RETRY_MS]]);
+    h.state.answers.push(Promise.resolve(true).then((one) => { h.state.applied = true; return one; }));
+    await h.fire();
+    assert.deepStrictEqual([h.state.calls, h.armed()], [3, []], "an applied config kept the retry going");
+    h.recovery.retryLater();
+    h.recovery.schedule();
+    assert.deepStrictEqual(h.armed(), [], "a proved page armed another proof");
+  }
+  // A boot, a Save or a poll that failed outside an attempt gets the same
+  // timer, and a newer replacement doesn't inherit its wait.
+  {
+    const h = make();
+    h.recovery.retryLater();
+    h.recovery.retryLater();
+    assert.deepStrictEqual(h.armed(), [CREDENTIAL_RECOVERY_RETRY_MS]);
+    h.recovery.schedule();
+    assert.deepStrictEqual(h.armed(), [0], "the replacement waited out an older credential's retry");
+  }
+  // Refusals stop it: sign-in's false covers a scoped one the session doesn't
+  // call refused, and a token refused outright or gone isn't asked about.
+  for (const stop of ["scoped", "refused", "gone"]) {
+    const h = make();
+    if (stop === "scoped") h.state.answers.push(Promise.resolve(false));
+    h.recovery.schedule();
+    if (stop === "refused") h.state.refused = true;
+    if (stop === "gone") h.state.token = "";
+    await h.fire();
+    assert.deepStrictEqual([h.state.calls, h.armed()], [stop === "scoped" ? 1 : 0, []],
+      `recovery kept asking after ${stop}`);
+  }
+  // Hidden, it doesn't read at all: a replacement noticed in a pocket and a
+  // retry that comes due there are both owed to the return, and a retry still
+  // armed on return goes now rather than a further wait after it.
+  {
+    const h = make();
+    h.state.hidden = true;
+    h.recovery.schedule();
+    assert.deepStrictEqual([h.state.calls, h.armed()], [0, []], "a hidden page read");
+    h.state.hidden = false;
+    h.recovery.onReturn();
+    await flush();
+    assert.deepStrictEqual([h.state.calls, h.armed()], [1, [CREDENTIAL_RECOVERY_RETRY_MS]],
+      "the return didn't pay what was owed");
+    h.state.hidden = true;
+    await h.fire();
+    assert.deepStrictEqual([h.state.calls, h.armed()], [1, []], "a retry read in a pocket");
+    h.state.hidden = false;
+    h.recovery.onReturn();
+    await flush();
+    assert.equal(h.state.calls, 2);
+    assert.deepStrictEqual(h.armed(), [CREDENTIAL_RECOVERY_RETRY_MS]);
+    h.recovery.onReturn();
+    await flush();
+    assert.equal(h.state.calls, 3, "an armed retry waited out the reader's return");
+  }
+  // A replacement arriving on the wire is proved next, not behind a retry,
+  // and a sign-out leaves nothing armed or owed.
+  {
+    const h = make();
+    let release;
+    h.state.answers.push(new Promise((resolve) => { release = resolve; }));
+    h.recovery.schedule();
+    const [id, timer] = [...h.timers][0];
+    h.timers.delete(id);
+    timer.run();
+    await flush();
+    assert.equal(h.state.calls, 1);
+    h.recovery.schedule();
+    release(false);
+    await flush();
+    assert.deepStrictEqual([h.state.calls, h.armed()], [2, [CREDENTIAL_RECOVERY_RETRY_MS]],
+      "the newer credential wasn't proved behind the old attempt");
+    h.recovery.stop();
+    assert.deepStrictEqual(h.armed(), []);
+    h.recovery.onReturn();
+    await flush();
+    assert.equal(h.state.calls, 2, "a sign-out left a proof owed");
+  }
 });
 
 test("`#624 voice-page-modularity`: the settings sync glue makes neither owner until first use, and starts only through its view", () => {
@@ -920,4 +1315,109 @@ test("`#2862 vibe-talk-windowed-lists-setting`: Message loading draws the kept c
   assert.equal(nodes["message-loading-state"].textContent, messageLoadingWords(false, "balanced"));
   assert.match(nodes["message-loading-state"].textContent, /refused/);
   assert.doesNotMatch(Object.values(MESSAGE_LOADING_WORDS).join(" "), /window(?:ed)? list/i, "the old name is back in the words");
+});
+
+test("`#3469` review: Settings' labels go whole with their editor, a late read draws nothing, and a group write doesn't re-read behind itself", async () => {
+  const { mountLabels } = VIEW_SETTINGS;
+  class LabelNode {
+    constructor(tag = "div") {
+      this.tagName = tag.toUpperCase();
+      this.children = [];
+      this.hidden = false;
+      this.disabled = false;
+      this.checked = false;
+      this.value = "";
+      this.className = "";
+      this.title = "";
+      this._text = "";
+      this.attributes = new Map();
+      this.listeners = new Map();
+    }
+    get textContent() { return this._text + this.children.map((kid) => kid.textContent ?? "").join(""); }
+    set textContent(value) { this._text = String(value ?? ""); this.children = []; }
+    append(...kids) { this.children.push(...kids); }
+    replaceChildren(...kids) { this._text = ""; this.children = [...kids]; }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    addEventListener(type, fn) { this.listeners.set(type, [...(this.listeners.get(type) || []), fn]); }
+    fire(type) { for (const fn of this.listeners.get(type) || []) fn({ type }); }
+    all() { return this.children.flatMap((kid) => [kid, ...kid.all()]); }
+  }
+  const els = new Map();
+  const lookup = (id) => {
+    if (!els.has(id)) els.set(id, new LabelNode());
+    return els.get(id);
+  };
+  const data = {
+    labels: [{ name: "kvm", count: 3 }, { name: "kvms", count: 1 }],
+    plain: [{ name: "merge queue", count: 2 }],
+    groups: [{ id: 4, display: "gates", spellings: ["gate"] }],
+  };
+  const calls = [];
+  const held = [];
+  let holdNext = false;
+  const request = (path, options) => {
+    calls.push(`${options.method} ${path}`);
+    if (holdNext) {
+      holdNext = false;
+      return new Promise((resolve) => held.push(resolve));
+    }
+    return Promise.resolve(path === "/api/v1/labels" ? data : { groups: data.groups });
+  };
+  const settle = async () => { for (let at = 0; at < 5; at += 1) await new Promise((r) => setImmediate(r)); };
+  const was = globalThis.document;
+  globalThis.document = { createElement: (tag) => new LabelNode(tag) };
+  try {
+    const view = mountLabels({
+      lookup, request,
+      openLabel: () => {},
+      guard: (run) => () => { void run(); },
+    });
+    await view.refresh();
+    assert.match(lookup("labels-list").textContent, /merge queue/);
+    assert.deepStrictEqual(view.expand("gates"), ["gate"]);
+    // Two spellings checked and the editor open on them, the reader's own
+    // filter words and sort set beside it.
+    for (const box of lookup("labels-list").all().filter((node) => node.tagName === "INPUT" && !node.disabled)) {
+      box.checked = true;
+      box.fire("change");
+    }
+    lookup("labels-filter").value = "kv";
+    lookup("labels-sort").fire("click");
+    lookup("labels-combine").fire("click");
+    assert.equal(lookup("label-group-dialog").hidden, false);
+    assert.match(lookup("label-group-spellings").value, /kvm/);
+    // The group write is on the wire when the credential goes.
+    holdNext = true;
+    lookup("label-group-save").fire("click");
+    await settle();
+    assert.equal(calls.at(-1), "POST /api/v1/label-groups");
+    view.forget();
+    assert.deepStrictEqual(
+      [lookup("labels-list").children.length, lookup("label-group-dialog").hidden,
+        lookup("label-group-name").value, lookup("label-group-spellings").value,
+        lookup("label-group-title").textContent, lookup("labels-combine").textContent,
+        view.dropdownEntries(), view.expand("gates")],
+      [0, true, "", "", "", "Combine (0)", [], ["gates"]],
+      "the hidden list, its editor or the drop-down's rows kept the labels");
+    assert.deepStrictEqual([lookup("labels-filter").value, lookup("labels-sort").textContent],
+      ["kv", "Sort: A–Z"], "the reader's filter or sort went with the credential");
+    const askedAtForget = calls.length;
+    held[0]({ groups: data.groups });
+    await settle();
+    assert.equal(calls.length, askedAtForget, "a forgotten group write re-read the labels behind itself");
+    // A read held across a second forget lands nothing and says nothing.
+    holdNext = true;
+    const reading = view.refresh();
+    view.forget();
+    held[1](data);
+    await reading;
+    assert.equal(lookup("labels-list").children.length, 0, "a late read drew the old labels back");
+    assert.doesNotMatch(lookup("labels-state").textContent, /3 labels/);
+    // The next credential reads its own, under the filter still standing.
+    await view.refresh();
+    assert.match(lookup("labels-list").textContent, /#kvm/);
+  } finally {
+    globalThis.document = was;
+  }
 });

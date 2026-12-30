@@ -25,7 +25,8 @@ export interface AbandonedStore {
 export interface AbandonedRead {
   readonly key: string;
   readonly channel: string;
-  readonly sentAt: number;
+  /** When the attempt now on the wire was sent; a toggle's re-issue moves it (`askedAgain`). */
+  sentAt: number;
   readonly live: number;
   readonly news: number;
   readonly canon: AbandonedStore | null;
@@ -90,11 +91,31 @@ export interface AbandonedReads {
    * after it. On a channel without threads, `generation` answers instead of `number`.
    */
   stands(read: AbandonedRead): boolean;
+  /**
+   * `read`'s request went out again — the system-messages toggle overtook the attempt
+   * on the wire and the client re-issued it (`#3469` review). The read says when the
+   * attempt now out was sent, and a hold already standing is drawn again from there,
+   * since the old one would run out while the replacement may still be running at the
+   * server. A read nobody has given up on yet, and one live news kept unheld, need
+   * nothing beyond the date: the hold a later timeout sets reads it then. News that
+   * arrived after the page gave the read up counts the same way (`#3469` review),
+   * because that news lifted the hold and the service is plainly answering. The read's
+   * own count decides it rather than whether a hold still stands in the map, since a
+   * hold can simply run out, and that's exactly when the replacement needs one.
+   *
+   * The read's number deliberately doesn't move. The replacement counts in the order
+   * as the newer timeline read it is, so this read no longer stands and its late answer
+   * won't land over the toggle's own reset — the reset is the read that matters, and
+   * the replacement only has to end inside a bound and let the hold go.
+   */
+  askedAgain(read: AbandonedRead, sentAt: number): void;
 }
 
 /** Abandoned reads over `deps`, over the shared holds and live counts. */
 export function createAbandonedReads(deps: AbandonedReadsDependencies): AbandonedReads {
   const { holds, live } = deps;
+  /** The hold each abandoned read set, so a re-issue can draw it again (`askedAgain`). */
+  const heldBy = new WeakMap<AbandonedRead, ReadHold | null>();
   // A read of view `key`, in `channel`, sent at `sentAt`, was given up on: hold the view to
   // the server's bound. The hold set, for the read to take away when it answers.
   const holdView = (key: string, channel: string, sentAt: number): ReadHold =>
@@ -126,9 +147,10 @@ export function createAbandonedReads(deps: AbandonedReadsDependencies): Abandone
     },
     abandon(answer, read, land, settled = null) {
       const answering = live.news(read.channel) !== read.news;
-      const hold = answering ? null : holdView(read.key, read.channel, read.sentAt);
+      heldBy.set(read, answering ? null : holdView(read.key, read.channel, read.sentAt));
       const release = (): void => {
-        holds.release(read.key, hold);
+        holds.release(read.key, heldBy.get(read) ?? null);
+        heldBy.delete(read);
       };
       answer.then((payload) => {
         release();
@@ -141,5 +163,17 @@ export function createAbandonedReads(deps: AbandonedReadsDependencies): Abandone
       });
     },
     stands,
+    askedAgain(read, sentAt) {
+      read.sentAt = sentAt;
+      if (!heldBy.has(read) || heldBy.get(read) === null) return;
+      // The object here outlives the hold it names: `noteLiveEvent` lifts the channel's
+      // holds without telling the read. Ask what `abandon` asks, and record the answer
+      // the same way, so null keeps one meaning.
+      if (live.news(read.channel) !== read.news) {
+        heldBy.set(read, null);
+        return;
+      }
+      heldBy.set(read, holdView(read.key, read.channel, sentAt));
+    },
   };
 }

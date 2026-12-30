@@ -2878,7 +2878,7 @@ test("a token refused at a reopen is reported as sign-in reports it, and nothing
   await signIn(first);
   await showDiscord(first, [message({ id: "1301", content: "read with a token since revoked" })]);
   await first.setVisibility("hidden");
-  const revoked = errorResponse(401, "unauthorized", "token revoked");
+  const revoked = errorResponse(401, "unauthenticated", "token revoked");
   const page = reloadPage(first.storage, (p) => {
     p.onlineConfig = p.clientConfig;
     p.clientConfig = revoked;
@@ -2888,7 +2888,7 @@ test("a token refused at a reopen is reported as sign-in reports it, and nothing
   await page.settle();
   await page.settle();
   assert.equal(page.screen(), "signin");
-  assert.equal(page.el("error").textContent, "This server refused that token: HTTP 401 unauthorized: token revoked");
+  assert.equal(page.el("error").textContent, "This server refused that token: HTTP 401 unauthenticated: token revoked");
   assert.deepStrictEqual(page.requests, ["GET /api/v1/client-config"], "the channel was read with an unproven token");
   page.expireTimers(DISCORD_POLL_MS);
   await page.settle();

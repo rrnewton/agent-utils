@@ -82,6 +82,13 @@ After Hello, the host sends Start or Close:
 }
 ```
 
+Start may also carry `relay_senders`, a list of sender ids, and
+`system_senders`, a list of `{"channel_id": ..., "sender_id": ...}` pairs.
+Both stay off the wire when they're empty, so a host without either class
+still starts an older plugin. A host with one needs a plugin that knows the
+field, because an older plugin refuses Start instead of delivering a bot it
+can't classify.
+
 `resume_from` and `backend_configuration` may be `null`; a missing optional
 field also means `null`. Configuration is an operator-controlled, non-secret
 object. Its schema is a lowercase dotted slug. The compact schema-plus-data

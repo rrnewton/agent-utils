@@ -418,3 +418,74 @@ test("`#1816 vibe-talk-search-history-up-arrow`: the history holds runs newest f
   assert.deepStrictEqual(bounded.entries(), ["d", "c", "b"]);
   assert.equal(SEARCH_HISTORY_LIMIT, 50);
 });
+
+test("`#3469` review: forgetting the server search moves its ticket, so a late answer and a shut search's hits both go", async () => {
+  const { createServerSearch } = SEARCH;
+  const clock = testClock();
+  const waiting = [];
+  let renders = 0;
+  const owner = createServerSearch({
+    clock,
+    pathFor: () => "/search",
+    fetchAnswer: () => new Promise((resolve) => waiting.push(resolve)),
+    render: () => { renders += 1; },
+    guard: (fn) => { fn(); },
+  });
+  owner.schedule("kestrel", true);
+  clock.fire();
+  owner.forget();
+  assert.deepEqual(owner.state().hits, []);
+  waiting[0]({ hits: [{ id: "1", channel_id: "C" }], scopes: [], resume_below_ms: null });
+  await new Promise((done) => setImmediate(done));
+  assert.deepEqual(owner.state().hits, [], "a search answered after the forget rebuilt its hits");
+  // A timer standing when the credential goes doesn't ask afterwards either,
+  // and the reader's All-channels choice is theirs to keep.
+  owner.chooseAllChannels(1);
+  owner.schedule("again", true);
+  owner.forget();
+  assert.equal(clock.timers.size, 0);
+  assert.equal(owner.allChannels(), true);
+  void renders;
+});
+
+test("`#3469`: a search forgotten inside its own render sends no ask, and a gathering no prioritize", async () => {
+  const { createServerSearch, createGathering } = SEARCH;
+  // Drawing either search measures the far seams, and a measure's capture
+  // can notice a replacement and run the forget nested inside that render.
+  // The answer already landed nothing, but the ask itself travelled under
+  // the replacement with a path chosen under the old credential.
+  const clock = testClock();
+  const asked = [];
+  let forgetOnRender = false;
+  const owner = createServerSearch({
+    clock, pathFor: () => "/search",
+    fetchAnswer: async (path) => { asked.push(path); return { hits: [], scopes: [], resume_below_ms: null }; },
+    render: () => { if (forgetOnRender) { forgetOnRender = false; owner.forget(); } },
+    guard: (fn) => { fn(); },
+  });
+  owner.schedule("kestrel", true);
+  forgetOnRender = true;
+  clock.fire();
+  await new Promise((done) => setImmediate(done));
+  assert.deepStrictEqual(asked, [], "a search forgotten in its render fetched anyway");
+  // The same query under the proved credential still asks.
+  owner.schedule("kestrel", true);
+  clock.fire();
+  await new Promise((done) => setImmediate(done));
+  assert.deepStrictEqual(asked, ["/search"]);
+
+  const gathers = [];
+  let stopOnRender = false;
+  const gathering = createGathering({
+    clock: testClock(),
+    prioritize: async (channel) => { gathers.push(channel); return { walking: false, complete: true }; },
+    fetchState: async () => ({}),
+    render: () => { if (stopOnRender) { stopOnRender = false; gathering.stop(); } },
+    grew: () => {}, guard: (fn) => { fn(); },
+  });
+  stopOnRender = true;
+  await gathering.start("C1");
+  assert.deepStrictEqual(gathers, [], "a gathering forgotten in its render prioritized anyway");
+  await gathering.start("C1");
+  assert.deepStrictEqual(gathers, ["C1"]);
+});

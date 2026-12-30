@@ -3,7 +3,7 @@
 // Words, order and timing are as they were in the script. The arrival count and the placing
 // read's flight record are core/sync owners made in the script and handed in.
 
-import { answerUnplaced, createRemovals, heldAsSent, heldNow, newerPage, placeFromPageIn, refreshFailed, timeOf, unplacedToAsk } from "../../core/channels/index.ts";
+import { answerUnplaced, createRemovals, heldAsSent, heldNow, isSystemMessage, newerPage, placeFromPageIn, refreshFailed, timeOf, unplacedToAsk } from "../../core/channels/index.ts";
 import type { ChannelCanon, CopyOrder, Removals } from "../../core/channels/index.ts";
 import { DISCORD_PAGE_LIMIT } from "../../core/channels/index.ts";
 import type { Message } from "../../contract/index.ts";
@@ -15,7 +15,7 @@ export interface PlacingPayload { delta?: { more?: boolean } | null; messages?: 
 export interface PlacingRead {
   key: string; channel: string; canon: ChannelCanon; sent: string | null; seen: number;
   sentAt: number; live: unknown; news: unknown; number: number;
-  held: Map<string, Message>; removals: unknown;
+  held: Map<string, Message>; removals: unknown; stands?: () => boolean;
 }
 
 /** What placing asks of the page. */
@@ -27,7 +27,7 @@ export interface PlacingDependencies {
   readOrder(): { asked(): number };
   readHolds(): { channelWaits(channel: string): boolean };
   liveEvents(): { seen(channel: string): unknown; news(channel: string): unknown; removals(channel: string): unknown };
-  abandonedReads(): { holdKey(): string; abandon(answer: unknown, read: unknown, land: (late: unknown) => void, settled: (landed: unknown, unused: unknown) => void): unknown };
+  abandonedReads(): { holdKey(): string; abandon(answer: unknown, read: unknown, land: (late: unknown) => void, settled: (landed: unknown, unused: unknown) => void): unknown; askedAgain?(read: unknown, sentAt: number): void };
   channelReads(): { busy(): boolean };
   copyLedger(): CopyOrder;
   timelineReader(): { readTimeline(path: string, opts: unknown): Promise<unknown> };
@@ -65,6 +65,7 @@ export interface PlacingDependencies {
   actorFor?(path: string): string;
   channelReadPosition(area: HTMLElement): Record<string, unknown>;
   catchUpFromAll(): void;
+  captureCredential?(): () => boolean;
 }
 
 /** Placing what the stream left unplaced, and the removals record. */
@@ -222,6 +223,8 @@ export function createPlacing(deps: PlacingDependencies): Placing {
    * late answer lands as one in time does (`landPlacingRead`).
    */
   async function placeUnplaced() {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     const channel = String(deps.selectedChannelId());
     if (!deps.providerFacts.threading() || !channel || deps.channelStore().current().channel !== channel || deps.channelStore().current().scope ||
         deps.placingReadInFlight().busy() || deps.channelReads().busy() || deps.hiddenNow() ||
@@ -240,14 +243,15 @@ export function createPlacing(deps: PlacingDependencies): Placing {
         /** @type {PlacingRead} */
         const read = { key, channel, canon, sent, seen: deps.unplacedArrivals().count(), sentAt: Date.now(),
           live: deps.liveEvents().seen(channel), news: deps.liveEvents().news(channel), number: 0,
-          held: heldNow(canon), removals: deps.liveEvents().removals(channel) };
+          held: heldNow(canon), removals: deps.liveEvents().removals(channel), stands };
         const path = `${base}${sent ? `&after=${encodeURIComponent(sent)}` : ""}&reason=place`;
         /** @type {VibeTalk.TimelineResponse} */
         let payload: PlacingPayload;
         try {
           // A late answer that lands asks again for what it could not answer; a failure does not. One
           // that something newer has replaced still places what it carries (`placeFromAnswer`).
-          const asked = deps.within(deps.readTimeoutMs(), (signal) => deps.timelineReader().readTimeline(path, { signal }),
+          const asked = deps.within(deps.readTimeoutMs(), (signal) => deps.timelineReader().readTimeline(path,
+            { signal, asking: () => deps.abandonedReads().askedAgain?.(read, Date.now()) }),
             (answer) => deps.abandonedReads().abandon(answer, read, (late) => landPlacingRead(late as PlacingPayload, read), (landed, unused) => {
               if (unused) placeFromAnswer(unused as PlacingPayload, read);
               if (landed) queuePlaceUnplaced();
@@ -255,13 +259,13 @@ export function createPlacing(deps: PlacingDependencies): Placing {
           read.number = deps.readOrder().asked();
           payload = (await asked) as PlacingPayload;
         } catch (error) {
-          if (sent && deps.isCursorRefusal(error)) {
+          if (sent && stands() && deps.isCursorRefusal(error)) {
             sent = null;
             continue;
           }
           throw error;
         }
-        if (deps.channelStore().current() !== canon || canon.channel !== channel || String(deps.selectedChannelId()) !== channel) return;
+        if (!stands() || deps.channelStore().current() !== canon || canon.channel !== channel || String(deps.selectedChannelId()) !== channel) return;
         if (sent && payload.delta && payload.delta.more) {
           sent = null;
           continue;
@@ -274,7 +278,7 @@ export function createPlacing(deps: PlacingDependencies): Placing {
       // stopped reading for it (`placeUnplacedWaits`).
     } finally {
       deps.placingReadInFlight().end();
-      if (again) queuePlaceUnplaced();
+      if (again && stands()) queuePlaceUnplaced();
     }
   }
 
@@ -305,6 +309,8 @@ export function createPlacing(deps: PlacingDependencies): Placing {
    * @returns {boolean}
    */
   function landPlacingRead(payload: PlacingPayload, read: PlacingRead) {
+    // Store identity can't see an unnoticed swap (`#3469`).
+    if (read.stands && !read.stands()) return true;
     const { canon, channel } = read;
     if (deps.channelStore().current() !== canon || canon.channel !== channel || String(deps.selectedChannelId()) !== channel) return true;
     const delta = Boolean(read.sent && payload.delta);
@@ -350,6 +356,7 @@ export function createPlacing(deps: PlacingDependencies): Placing {
    * @param {PlacingRead} read
    */
   function placeFromAnswer(payload: PlacingPayload, read: PlacingRead) {
+    if (read.stands && !read.stands()) return;
     const { canon, channel } = read;
     if (deps.channelStore().current() !== canon || canon.channel !== channel || String(deps.selectedChannelId()) !== channel) return;
     const placed = placeFromPage(payload, canon, read.number, read.held);
@@ -383,8 +390,11 @@ export function createPlacing(deps: PlacingDependencies): Placing {
    * thread is not news there. Main's counts, the thread picker, the cards and an open Reply follow.
    */
   function followPlacement() {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     if (!deps.providerFacts.threading() || deps.channelStore().current().channel !== String(deps.selectedChannelId())) return;
     deps.eachColumn(() => {
+      if (!stands()) return;
       const projected = deps.selection().view === "threads" ? null : deps.projectView();
       if (!projected) return;
       const drawn = deps.timelineRows().messages;
@@ -404,7 +414,9 @@ export function createPlacing(deps: PlacingDependencies): Placing {
       deps.settleAfterRead(shown, { keepPosition: true, area, ...position, ownAct: !newer });
       // What left from under the newest line was counted on the jump as it arrived: it is not there now.
       const kept = new Set(projected.map((message) => String(message.id)));
-      const gone = drawn.filter((message) => !kept.has(String(message.id)) &&
+      // System rows were never counted on the jump, so one leaving can't eat a real
+      // arrival out of the count (`#3469` review).
+      const gone = drawn.filter((message) => !isSystemMessage(message) && !kept.has(String(message.id)) &&
         !(timeOf(message, "timestamp") <= newestNow)).length;
       const counted = deps.jumpNewestWanted().discord;
       if (!newer && gone > 0 && typeof counted === "number") {
@@ -412,8 +424,11 @@ export function createPlacing(deps: PlacingDependencies): Placing {
         deps.renderScrollTools();
       }
     });
+    // One column's redraw asks for summaries and speech, either of
+    // which can forget nested here (`#3469`).
+    if (!stands()) return;
     deps.inColumn(deps.columns().main, deps.renderChannelNavigation);
-    deps.saveChannelScope();
+    if (stands()) deps.saveChannelScope();
   }
 
   // --- sending what the outbox holds, and taking a send back ---------------------------------------

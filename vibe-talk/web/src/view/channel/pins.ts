@@ -9,20 +9,22 @@ import type { ScrollCause } from "./scrollkeep.ts";
 import type { Message, Pin, PinChangeResponse, PinsResponse } from "../../contract/index.ts";
 import { createPins } from "../../core/annotations/index.ts";
 import type { Pins } from "../../core/annotations/index.ts";
-import { inTimeOrder, threadOf } from "../../core/channels/index.ts";
+import { inTimeOrder, isSystemMessage, systemKind, threadOf } from "../../core/channels/index.ts";
 import { renderedHtmlOf } from "../../present/rows/index.ts";
 import { childByClass, setAttributeIfChanged, setHiddenIfChanged, setTextIfChanged } from "../dom/index.ts";
 import { idsOf, rowMessages } from "./rows.ts";
 
 /** A message as a pin keeps it. */
 type PinnedMessage = Pick<Message, "id" | "author" | "author_id" | "author_is_bot" | "content" | "content_html" |
-  "heading" | "upstream_url" | "timestamp" | "thread">;
+  "heading" | "upstream_url" | "timestamp" | "thread" | "system">;
 
 /** A failure as the page's API client throws it. */
 interface Refusal {
   readonly detail?: string;
   readonly message?: string;
   readonly network?: boolean;
+  readonly credentialStale?: unknown;
+  readonly refusal?: unknown;
 }
 
 /** What keeping the pins asks of the page. */
@@ -39,7 +41,9 @@ export interface PinSyncDependencies {
    * Pin message `id` in `channel`, or unpin it with null, in the order writes are queued in. `request`
    * builds the pin's body, called as the write's turn comes, so it reads the message as it is then.
    */
-  write(channel: string, id: string, request: (() => object) | null): Promise<PinChangeResponse>;
+  write(channel: string, id: string, request: (() => object) | null, stands: () => boolean): Promise<PinChangeResponse>;
+  /** Capture the credential an act belongs to (`#3469` fold); required. */
+  captureCredential(): () => boolean;
   /** Draw every row's pin, and the filter's list, again (`renderPins`). */
   drawn(): void;
   /** Run `run` with its failures caught quietly (`guardQuietly`). */
@@ -52,6 +56,8 @@ export interface PinSyncDependencies {
   service(channel: string): string;
   /** Now, in milliseconds. */
   now(): number;
+  /** Whether system traffic stands now (`#3469`); absent means shown, as the fold has it. */
+  systemShown?(): boolean;
 }
 
 /** Keeping the pins' commands and questions. */
@@ -78,6 +84,21 @@ export function createPinSync(deps: PinSyncDependencies): PinSync {
   /** Whether this message is pinned in the channel on screen. */
   const isPinnedId = (id: unknown): boolean => deps.pins.isPinned(deps.channel(), id);
 
+  /**
+   * Whether a pin landing now would put hidden infrastructure back (`#3469` review).
+   * Writes aren't epoch-guarded the way reads are, and hiding re-binds the store to the
+   * same channel, so a write already on the wire passes the channel check when it
+   * answers — and where the hidden list landed after the server took the write, its
+   * revision already matches, so nothing would ever read the pin away again. A refused
+   * unpin's rollback is the same door. Judged by the state standing as the answer lands
+   * rather than by a generation, which also gets hide-then-show right, and by the source
+   * message as well as the pin, since a reply the server can't place from its snapshot
+   * alone may come back unmarked.
+   */
+  const hiddenSystem = (message: PinnedMessage, pin: Pin | null | undefined): boolean =>
+    !(deps.systemShown ? deps.systemShown() : true) &&
+    (isSystemMessage(message) || Boolean(pin && pin.system));
+
   function noteRevision(revision: unknown): void {
     const channel = deps.channel();
     if (typeof revision !== "number" || !channel) return;
@@ -93,15 +114,19 @@ export function createPinSync(deps: PinSyncDependencies): PinSync {
   }
 
   async function loadPins(): Promise<void> {
+    const stands = deps.captureCredential();
+    if (!stands()) return;
     const channel = deps.channel();
     if (!channel) return;
     if (deps.pins.channel() !== channel) deps.forget(channel);
     const read = deps.pins.startRead(channel);
     try {
       const payload = await deps.read(channel);
-      if (!deps.pins.isCurrent(read) || deps.channel() !== channel) return;
+      if (!stands() || !deps.pins.isCurrent(read) || deps.channel() !== channel) return;
       applyPinsList(payload);
     } catch (error) {
+      // A gone credential's answer isn't a pins failure to say over nothing.
+      if (!stands() || (error as Refusal).credentialStale || (error as Refusal).refusal === "invalid") return;
       if (!deps.pins.isCurrent(read) || deps.channel() !== channel) return;
       // SAID, by the filter that would have shown them; a channel read is not failed for it.
       const refusal = error as Refusal;
@@ -111,7 +136,7 @@ export function createPinSync(deps: PinSyncDependencies): PinSync {
       deps.pins.endRead(read);
     }
     // A read that landed meanwhile named a revision this list is not at: read once more.
-    if (read.noted !== null && read.noted !== deps.pins.revision() && deps.channel() === channel) await loadPins();
+    if (stands() && read.noted !== null && read.noted !== deps.pins.revision() && deps.channel() === channel) await loadPins();
   }
 
   /** Take a list the server sent as the truth, with this page's unanswered changes laid over it. */
@@ -136,6 +161,11 @@ export function createPinSync(deps: PinSyncDependencies): PinSync {
       timestamp: String(message.timestamp || ""),
       thread_id: threadOf(message),
       thread_root: Boolean(message.thread && message.thread.is_root === true),
+      // `#3469`: the stamp, so the row this page shows until the server says
+      // what it kept doesn't lose its System mark and gain a Done button.
+      // Never sent (`pinRequest`): the server classes it for itself.
+      ...(message.system || message.thread?.system
+        ? { system: message.system || message.thread?.system } : {}),
       pinned_at_ms: deps.now(),
     } as Pin;
   }
@@ -170,9 +200,14 @@ export function createPinSync(deps: PinSyncDependencies): PinSync {
     // `#408 copy-upstream-link`. Formed by the server as the pin was served, as a loaded
     // message's is, so a row drawn from a pin alone offers the link too.
     if (typeof pin.upstream_url === "string" && pin.upstream_url !== "") message.upstream_url = pin.upstream_url;
+    // `#3469`: what a system pin older than anything loaded has. Without it
+    // the snapshot would render as ordinary work, with a Done button the
+    // server would refuse and a local set left saying otherwise.
+    if (pin.system) message.system = pin.system;
     if (pin.thread_id) {
       message.thread = {
         id: pin.thread_id, root_message_id: null, is_root: pin.thread_root, reply_count: null, reply_count_exact: false,
+        ...(pin.system ? { system: pin.system } : {}),
       } as Message["thread"];
     }
     keptByPin.add(message);
@@ -190,6 +225,11 @@ export function createPinSync(deps: PinSyncDependencies): PinSync {
     },
     load: loadPins,
     async toggle(messages) {
+      // Before the optimistic stage, as a Done's (`#3469` fold): a pin with
+      // nowhere to land doesn't draw itself and then discover the queue
+      // won't take it.
+      const stands = deps.captureCredential();
+      if (!stands()) return;
       const channel = deps.channel();
       if (!channel || messages.length === 0) return;
       if (deps.pins.channel() !== channel) deps.forget(channel);
@@ -208,23 +248,39 @@ export function createPinSync(deps: PinSyncDependencies): PinSync {
       let answered = 0;
       try {
         for (const message of messages) {
+          // At the top of every iteration (`#3469` fold). The forget emptied
+          // the store and unbound its channel, so the channel check below
+          // used to take the continue and the loop went on to enqueue the
+          // next message under the replacement.
+          if (!stands()) return;
           const id = String(message.id);
           // In the queue the archive writes use, so a run of taps reaches the server in order.
-          const answer = await deps.write(channel, id, pinning ? () => pinRequest(message) : null);
+          const answer = await deps.write(channel, id, pinning ? () => pinRequest(message) : null, stands);
+          // And before the answer lands: a replacement read may have rebound
+          // the same channel meanwhile, in which case this pin, its evictions
+          // and its revision belong to a list that is no longer this page's.
+          if (!stands()) return;
           answered += 1;
           if (deps.pins.channel() !== channel) continue;
           // At the bound the server unpinned the oldest pin to make room, and named it.
-          deps.pins.answered(id, answer.pin, answer.unpinned);
+          // A hidden system pin goes in as none rather than skipping the call, because
+          // the evictions beside it still have to land.
+          deps.pins.answered(id, hiddenSystem(message, answer.pin) ? null : answer.pin, answer.unpinned);
           for (const gone of answer.unpinned) unpinned.push(String(gone));
           revision = answer.revision;
         }
       } catch (error) {
+        // `#3469` review: the forget emptied the list while this run travelled,
+        // so a rollback would put the old pins back and the loop's next write
+        // would go out under a credential nobody proved. The stale error ends
+        // the run where it stands.
+        if (!stands() || (error as Refusal).credentialStale || (error as Refusal).refusal === "invalid") return;
         if (deps.pins.channel() === channel) {
           // Back to what it was — for the messages the server did not answer for. Any it did are
           // its truth now, and the list is read again to be sure of them.
           for (const message of messages.slice(answered)) {
             const id = String(message.id);
-            deps.pins.rollback(id, before.get(id));
+            deps.pins.rollback(id, hiddenSystem(message, before.get(id)) ? undefined : before.get(id));
           }
           deps.drawn();
           if (answered > 0) deps.guard(loadPins);
@@ -235,10 +291,12 @@ export function createPinSync(deps: PinSyncDependencies): PinSync {
           : `That message was not ${act}: ${refusal.detail || refusal.message}`);
         return;
       }
-      if (deps.pins.channel() !== channel) return;
+      if (!stands() || deps.pins.channel() !== channel) return;
       deps.drawn();
       // The list's revision has moved; read it again unless this change is all that moved it.
       noteRevision(revision);
+      // Noting it can start the list read and forget nested here (`#3469`).
+      if (!stands()) return;
       const service = deps.service(channel);
       if (!pinning) deps.status("Unpinned.");
       else if (unpinned.length > 0) {
@@ -269,7 +327,8 @@ export interface PinnedMessagesDependencies {
   currentChannelId(): string | null;
   activePins(): PinsView;
   readPins(channel: string): Promise<unknown>;
-  writePin(channel: string, id: string, request: (() => object) | null): Promise<unknown>;
+  writePin(channel: string, id: string, request: (() => object) | null, stands: () => boolean): Promise<unknown>;
+  captureCredential(): () => boolean;
   guard(run: () => Promise<void>): void;
   /** The chat service a channel is read through (`chatServiceOf`, `#3471`). */
   serviceOf(channel: string): string;
@@ -302,6 +361,8 @@ export interface PinnedMessagesDependencies {
   settlePendingFilterPlace(): void;
   currentStoreChannel(): string;
   reactionsDrawn(message: Message): unknown;
+  /** Whether system traffic stands now (`#3469`); absent means shown. */
+  systemShown?(): boolean;
 }
 
 /** The pinned messages' commands and questions. */
@@ -344,13 +405,15 @@ export function createPinnedMessages(deps: PinnedMessagesDependencies): PinnedMe
     channel: () => currentChannelId(),
     forget: (channel: string) => forgetPins(channel),
     read: (channel: string) => deps.readPins(channel) as never,
-    write: (channel: string, id: string, request: (() => object) | null) => deps.writePin(channel, id, request) as never,
+    write: (channel: string, id: string, request: (() => object) | null, stands: () => boolean) => deps.writePin(channel, id, request, stands) as never,
+    captureCredential: () => deps.captureCredential(),
     drawn: () => renderPins(),
     guard: (run: () => Promise<void>) => deps.guard(run),
     online: () => deps.online(),
     status: (text: string) => deps.setStatus(text),
     service: (channel: string) => deps.serviceOf(channel) || "the chat service",
     now: () => Date.now(),
+    ...(deps.systemShown ? { systemShown: () => (deps.systemShown as () => boolean)() } : {}),
   });
 
   const currentChannelId = (): string => String(deps.currentChannelId() || "");
@@ -440,14 +503,15 @@ export function createPinnedMessages(deps: PinnedMessagesDependencies): PinnedMe
     const messages = pinnedMessages();
     const drawn = JSON.stringify([deps.combineOn(), deps.hideEmptyOn(), deps.scope(), deps.threading(),
       ...messages.map((m) => [m.id, (m as { timestamp?: unknown }).timestamp, m.content, deps.renderedHtmlOf(m), m.author, threadOf(m as never), deps.isNoise(m),
-        (pinSync as { isKept(m: Message): boolean }).isKept(m), deps.reactionsDrawn(m), (m as { heading?: unknown }).heading || null, deps.editedDrawn(m), deps.upstreamUrlOf(m)])]);
+        (pinSync as { isKept(m: Message): boolean }).isKept(m), deps.reactionsDrawn(m), (m as { heading?: unknown }).heading || null, deps.editedDrawn(m), deps.upstreamUrlOf(m), systemKind(m)])]);
     if (drawn === pinsView().drawn) return;
     pinsView().drawn = drawn;
     deps.whilePinned(() => list.replaceChildren(...deps.glom(messages).map(deps.discordNode)));
   }
 
   function setPinnedOnly(on: boolean, keepPlace: boolean = true): void {
-    if (on === pinsView().only) return;
+    const stands = deps.captureCredential();
+    if (!stands() || on === pinsView().only) return;
     const change = (): void => {
       pinsView().only = on;
       // `#1853`: the Labels drop-down's button restates itself from this
@@ -462,7 +526,8 @@ export function createPinnedMessages(deps: PinnedMessagesDependencies): PinnedMe
     };
     if (keepPlace) deps.keepingFilterPlace(change);
     else change();
-    deps.requestVisibleSummaries();
+    // Ensuring the pins inside the change can forget nested in it.
+    if (stands()) deps.requestVisibleSummaries();
   }
 
   function togglePin(messages: Message[]): Promise<unknown> {

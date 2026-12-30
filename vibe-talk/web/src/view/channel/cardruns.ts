@@ -139,9 +139,13 @@ export function createCardRuns(deps: CardRunsDependencies): CardRuns {
     // `#3506`: Unread only chooses the cards as it chooses the rows — a card
     // by its thread, a Main or unpacked row by its own messages. A run the
     // reader opened from its unmatched line still stands, as it does under
-    // every other filter here.
+    // every other filter here. Shown infrastructure is neither read nor
+    // unread (`#3469`, as a card's own `fresh` below already says), so a
+    // Main or unpacked system row isn't fresh for not being read; a row that
+    // stands for no message keeps the answer `rowIsRead` gives it.
     const unreadOnly = deps.searchOpen() && Boolean(deps.unreadOnly?.());
-    const rowFresh = (row: HTMLElement): boolean => !unreadOnly || !deps.rowIsRead(row);
+    const rowFresh = (row: HTMLElement): boolean => !unreadOnly ||
+      (row.getAttribute("data-system") !== "true" && !deps.rowIsRead(row));
     const allRows = [...deps.leftById("side-cards").children] as HTMLElement[];
     const rows = allRows.filter((row) => row.hasAttribute("data-card"));
     const replyHits = typed ? deps.threadsWithHits(node) : null;
@@ -153,12 +157,18 @@ export function createCardRuns(deps: CardRunsDependencies): CardRuns {
     const cardShown = new Map<string, boolean>();
     for (const row of rows) {
       const text = row.getAttribute("data-search") || "";
-      const fresh = !row.hasAttribute("data-thread-read");
+      // `#3469`: a system card is neither. It doesn't count among the
+      // unread, and Hide read — unreachable today, since a saved Hide loads
+      // as Fold — keeps it explicitly, because correcting the unread side
+      // alone would have a revived Hide hide infrastructure as if it were
+      // read. Search still chooses it by its words, as any card.
+      const system = row.getAttribute("data-system") === "true";
+      const fresh = !system && !row.hasAttribute("data-thread-read");
       const revealed = openedCards !== null && openedCards.threads.has(String(row.getAttribute("data-id")));
       // `#432 read-mode-unify`. Hide read takes a read thread out with its unpacked rows, as it takes a read
       // message out of Main; a card in a folded run is hidden behind the run's line. A card in a run
       // the reader opened from its unmatched line (`#439`) stands through either, while the search stands.
-      const kept = (((!deps.hidingRead() || fresh) && row.getAttribute("data-read-run") !== "member") || revealed);
+      const kept = (((!deps.hidingRead() || fresh || system) && row.getAttribute("data-read-run") !== "member") || revealed);
       const own = !typed || deps.rowMatches(row, node, text);
       const inReplies = !own && replyHits !== null && replyHits.has(String(row.getAttribute("data-id")));
       // `#1895`: under Links the card is chosen by its thread's links alone.

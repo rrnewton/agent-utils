@@ -206,6 +206,13 @@ export interface TimelineSplit {
   restate(): void;
   /** Decide which panes stand now, for a caller about to focus or scroll into one. */
   stateRoom(): void;
+  /**
+   * The credential is gone (`#3469` review): the scopes, counts and
+   * Latest key the split remembered go, with the header's count and
+   * hint. The height and the reader's fold choice are layout, so they
+   * stand, as do the observers, which only measure.
+   */
+  forget(): void;
   /** Wire the boundary (header drag, grip keys, fold button). */
   mount(listen: (el: HTMLElement, type: string, handler: (event: never) => void) => void): void;
 }
@@ -1022,6 +1029,25 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
     holdTimelineRow,
     showLatest,
     restate,
+    forget(): void {
+      drawnScope = null;
+      headScope = null;
+      headRows = 0;
+      headSummaries = 0;
+      seenSummaries.clear();
+      latestShown = null;
+      latestAligned = null;
+      bottomOnExpand = false;
+      drag = null;
+      currentHeadPx = null;
+      latestNaturalPx = null;
+      drawHeadText();
+      const section = el("discuss-timeline-section");
+      if (section !== null) section.hidden = true;
+      // A fold nobody chose stood only because a Latest pair had the
+      // room; with no pair, the default it came from no longer holds.
+      restate();
+    },
     stateRoom: statePaneRoom,
     mount,
   };

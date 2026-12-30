@@ -9,6 +9,8 @@ import { moduleForTests } from "../../../web/build.mjs";
 
 /** How the page keeps its channels current: reads, streams and their order (web/src/core/sync). */
 const SYNC = await moduleForTests("src/core/sync/index.ts");
+/** The credential session both streams share with the REST client (`#3469` review). */
+const API = await moduleForTests("src/core/api/index.ts");
 
 test("`#624 voice-page-modularity`: a Server-Sent Events stream read into frames, across chunk boundaries, from the module alone", async () => {
   const { parseEventFrame, readEventStream } = SYNC;
@@ -294,6 +296,92 @@ test("`#624 voice-page-modularity`: following a channel's stream attaches, keeps
   assert.equal(follow.channel(), null);
 });
 
+test("`#3469 system-messages-page`: a stream's generation is asked for every frame and after the open", async () => {
+  // The chunk was the unit before, and the open wasn't a wait anybody asked
+  // about. One chunk can hold a whole burst, so a synced toggle in it ended
+  // the generation while the frames behind it — drawn under the old flag —
+  // still landed and moved the replacement's cursor; and an open that a
+  // toggle overtook set the attached and resumed flags for a stream nobody
+  // followed. The watch-all stream already asked after its open.
+  const { createChannelFollow } = SYNC;
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const harness = (onFrame = () => {}) => {
+    const opened = [];
+    const waiting = [];
+    const said = [];
+    const frames = [];
+    const shown = { on: true };
+    let follow;
+    follow = createChannelFollow({
+      clock: { setTimeout: () => 1, clearTimeout: () => {} },
+      token: () => "t0k",
+      delivery: () => "push",
+      systemShown: () => shown.on,
+      open: (path, headers) => {
+        opened.push([path, { ...headers }]);
+        return new Promise((resolve) => waiting.push(resolve));
+      },
+      decoder: () => ({ decode: (bytes) => (bytes === undefined ? "" : String(bytes)) }),
+      frame: (frame) => { frames.push(frame); onFrame(frame, () => follow); },
+      attached: () => said.push("attached"),
+      changed: () => said.push("changed"),
+      dropped: (why) => said.push(`dropped: ${why}`),
+      guard: (run) => { run().catch((error) => said.push(`threw: ${error.message}`)); },
+    });
+    const body = (chunks) => {
+      const queue = [...chunks];
+      let cancelled = 0;
+      return { cancelled: () => cancelled, response: { ok: true, status: 200, body: { getReader: () => ({
+        read: async () => (queue.length ? { done: false, value: queue.shift() } : { done: true }),
+        cancel: () => { cancelled += 1; },
+      }) } } };
+    };
+    return { follow, opened, waiting, said, frames, body, shown };
+  };
+
+  // Per frame: the toggle and the row it hides arrive together.
+  const burst = harness((frame, follow) => {
+    if (frame.data === "toggle") { burst.shown.on = false; follow().start("42"); }
+  });
+  burst.follow.start("42");
+  const shown = burst.body(["id: 8\ndata: toggle\n\nid: 9\ndata: weekly\n\n"]);
+  burst.waiting[0](shown.response);
+  await settle();
+  assert.deepStrictEqual(burst.frames.map((frame) => frame.data), ["toggle"],
+    "a frame behind the toggle in the same chunk still landed");
+  assert.equal(burst.follow.lastEventId(), null,
+    "an overtaken stream moved its replacement's cursor");
+  assert.equal(shown.cancelled(), 1, "the overtaken reader wasn't cancelled");
+  assert.deepStrictEqual(burst.opened.map(([path]) => path),
+    ["/api/v1/channels/42/stream?include_system=true", "/api/v1/channels/42/stream"]);
+
+  // After the open: the shown open is still on the wire when hiding starts
+  // its replacement, and its answer — a good body or a refusal — is nobody's.
+  for (const answer of ["body", "refusal"]) {
+    const fx = harness();
+    fx.follow.start("42", "41");
+    fx.shown.on = false;
+    fx.follow.start("42");
+    assert.equal(fx.waiting.length, 2, "fixture: the replacement didn't open");
+    const stale = fx.body(["id: 9\ndata: weekly\n\n"]);
+    fx.waiting[0](answer === "body" ? stale.response : { ...stale.response, ok: false, status: 503 });
+    await settle();
+    assert.equal(stale.cancelled(), 1,
+      `an overtaken ${answer} kept its held-open connection for the life of the page`);
+    assert.equal(fx.follow.attached(), false,
+      `an overtaken ${answer} reported the replacement attached`);
+    assert.equal(fx.follow.resumed(), false, `an overtaken ${answer} kept its resumed flag`);
+    assert.deepStrictEqual(fx.frames, [], `an overtaken ${answer} handed frames on`);
+    assert.deepStrictEqual(fx.said.filter((one) => one !== "changed"), [],
+      `an overtaken ${answer} noted an attach or a drop: ${fx.said}`);
+    // The replacement's own open is what attaches.
+    fx.waiting[1](fx.body(["id: 10\ndata: ordinary\n\n"]).response);
+    await settle();
+    assert.deepStrictEqual(fx.frames.map((frame) => frame.data), ["ordinary"]);
+    assert.ok(fx.said.includes("attached"), "the replacement never attached");
+  }
+});
+
 test("`#624 voice-page-modularity`: the channel's poll is armed, held while the page is hidden, and taken up again", () => {
   const { createChannelPoll, DISCORD_POLL_MS } = SYNC;
   const timers = new Map();
@@ -429,6 +517,47 @@ test("`#624 voice-page-modularity`: a burst of live edits is one re-read, one ar
   assert.equal(reads, 3, "the loop ended, a new edit starts it again");
   release();
   await launched;
+});
+
+test("`#3469` fold: a refresh asked for while the old generation's loop was leaving still runs", async () => {
+  const { createMutationRefresh } = SYNC;
+  const timers = [];
+  let busy = false;
+  let reads = 0;
+  let release = null;
+  const launches = [];
+  const refresh = createMutationRefresh({
+    clock: { setTimeout: (run, ms) => { timers.push({ run, ms }); return timers.length; }, clearTimeout: () => {} },
+    busy: () => busy,
+    read: () => { reads += 1; return new Promise((resolve) => { release = resolve; }); },
+    launch: (run) => { launches.push(run()); },
+  });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  // The wedge: a mutation arriving while the old loop was reading set `needed`
+  // and returned, the loop then left on its generation, and nobody looked at
+  // the flag again.
+  refresh.request();
+  await settle();
+  assert.equal(reads, 1);
+  refresh.forget();
+  refresh.request();
+  release();
+  await settle();
+  assert.equal(reads, 2, "the refresh owed under the next credential never ran");
+  release();
+  await Promise.all(launches);
+  // The busy wait answers to the generation too, rather than spinning behind
+  // a read whose answer nobody will use.
+  busy = true;
+  refresh.request();
+  await settle();
+  assert.deepEqual(timers.map((t) => t.ms), [50]);
+  refresh.forget();
+  timers.shift().run();
+  await settle();
+  assert.deepEqual([reads, timers.length], [2, 0],
+    "a forgotten loop kept waiting, or read after all");
+  await Promise.all(launches);
 });
 
 test("`#624 voice-page-modularity`: one channel read on the wire, the view it is for, and one joined read queued per column", () => {
@@ -634,7 +763,11 @@ test("`#624 voice-page-modularity`: the stream of every channel attaches, resume
   assert.equal(opened.length, 5, "a server that said 404 was asked again");
   assert.deepStrictEqual(aborted, [3, 5], "a start did not let the last attach go first");
   // Where the browser has no way to let an attach go, it is asked for without one, and stopping is quiet.
+  // The open still on the wire then carries the whole weight (`#3469` review): nothing
+  // aborted it, so its body is what has to be cancelled when it answers nobody's call.
   const plain = [];
+  let plainRespond;
+  let plainCancelled = 0;
   const bare = createWatchAll({
     clock,
     token: () => "t0k",
@@ -642,7 +775,7 @@ test("`#624 voice-page-modularity`: the stream of every channel attaches, resume
     abortable: () => null,
     open: (path, headers, abort) => {
       plain.push(abort);
-      return new Promise(() => {});
+      return new Promise((resolve) => { plainRespond = resolve; });
     },
     decoder: () => ({ decode: () => "" }),
     frame: () => undefined,
@@ -653,6 +786,12 @@ test("`#624 voice-page-modularity`: the stream of every channel attaches, resume
   bare.start();
   bare.stop();
   assert.deepStrictEqual(plain, [null]);
+  plainRespond({ ok: true, status: 200, body: { getReader: () => ({
+    read: async () => new Promise(() => {}),
+    cancel: () => { plainCancelled += 1; },
+  }) } });
+  await settle();
+  assert.equal(plainCancelled, 1, "a stream nobody follows kept its connection open");
 });
 
 test("`#624 voice-page-modularity`: a timeline read is counted as it is sent and joins its deltas oldest-first, from the module alone", async () => {
@@ -832,4 +971,354 @@ test("`#3205`: preemption queues the successor first, aborts the holder, and req
   assert.equal(other.preempt(main, "all-ctx", { reason: "poll" }), true, "same column, another identity, any reason");
   assert.equal(other.release([main, side]).column, main);
   assert.equal(other.queued(main), false, "a superseded victim was requeued");
+});
+
+test("`#3469` review: a timeline payload carries the epoch and number of the attempt that produced it", async () => {
+  const { createTimelineReader, createReadOrder } = SYNC;
+  const order = createReadOrder();
+  order.noteAsked();
+  order.noteAsked();
+  let epoch = 5;
+  const epochs = new WeakMap();
+  const ledger = { epoch: () => epoch,
+    noteSent: (payload, sent) => epochs.set(payload, sent),
+    sentEpochOf: (payload) => epochs.get(payload) ?? epoch };
+  // The client's own contract, as `decoded` keeps it: each physical
+  // attempt is counted before it reaches the wire, and the reader's
+  // asking is called after that count. The gates let the test move the
+  // epoch and send other reads between one attempt and the next.
+  const gates = [];
+  const wire = [];
+  const reader = createTimelineReader({
+    decoded: async (path, wireOptions) => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        order.noteAsked();
+        wireOptions.asking();
+        wire.push({ path, signal: wireOptions.signal, number: order.asked() });
+        let release;
+        await new Promise((resolve) => { release = resolve; gates.push(release); });
+      }
+      return { messages: [{ id: "fresh" }], threads: [], dismissed: [] };
+    },
+    ledger, order, pageLimit: 50,
+    channelId: () => "c", view: () => "flat", threadId: () => null,
+    withThreadQuery: (path) => path, searchWalkActive: () => false,
+    storeChannel: () => "c", selectedChannel: () => "c",
+    cover: () => undefined, complete: () => null, mutationAwaits: () => false,
+    refreshFailed: () => false, now: () => 100000,
+  });
+  const signal = { aborted: false };
+  const callerSaw = [];
+  const reading = reader.readTimeline("/api/v1/channels/c/timeline?view=flat",
+    { signal, asking: () => callerSaw.push([order.asked(), epoch]) });
+  assert.deepStrictEqual([wire.map((one) => one.number), callerSaw], [[3], [[3, 5]]]);
+
+  // While the first attempt travels, a bookmark settles and another
+  // timeline read goes out. The toggle then overtakes this one, so its
+  // replacement is read number five at epoch nine — a bookmark settled
+  // between the two speaks over the first and not over the second.
+  epoch = 9;
+  order.noteAsked();
+  gates[0]();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepStrictEqual([wire.map((one) => one.number), callerSaw],
+    [[3, 5], [[3, 5], [5, 9]]],
+    "the caller's asking didn't run per attempt, after the number was taken");
+  assert.ok(wire.every((one) => one.signal === signal),
+    "the reader dropped the caller's cancellation on the way through");
+
+  // Reading either figure when the answer lands wouldn't do either:
+  // another read and another write get in first, and both belong to
+  // work that happened after the producing request went out.
+  epoch = 12;
+  order.noteAsked();
+  gates[1]();
+  const payload = await reading;
+  assert.equal(order.sentNumberOf(payload), 5,
+    "the payload stands where the overtaken read went out, or where it landed");
+  assert.equal(ledger.sentEpochOf(payload), 9,
+    "the payload carries an epoch no request of its own was sent at");
+  assert.deepStrictEqual([order.asked(), epoch], [6, 12]);
+});
+
+test("`#3469` review: a re-issue redraws an abandoned read's hold and doesn't move its number", async () => {
+  const { createAbandonedReads, createLiveEvents, createReadHolds, SERVER_READ_BOUND_MS } = SYNC;
+  let now = 1000;
+  const page = { threading: true, hiding: false, context: '["c","main",null]',
+    selected: "c", store: { channel: "c" }, asked: 7, generation: 3 };
+  const live = createLiveEvents();
+  const holds = createReadHolds({ now: () => now });
+  const reads = createAbandonedReads({ holds, live,
+    threading: () => page.threading, hiding: () => page.hiding,
+    contextKey: () => page.context, selectedChannel: () => page.selected,
+    currentStore: () => page.store, asked: () => page.asked, generation: () => page.generation });
+  const settle = async () => { for (let i = 0; i < 10; i += 1) await Promise.resolve(); };
+  const deferred = () => { let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject }; };
+  const read = (over = {}) => ({ key: reads.holdKey(), channel: "c", sentAt: now,
+    live: live.seen("c"), news: live.news("c"), canon: page.store, number: page.asked,
+    generation: page.generation, ...over });
+  const pollHeld = (key = page.context) => reads.held(key, { reason: "poll" });
+
+  // Given up on, then re-issued by the toggle. The client counted the
+  // replacement as the newer timeline read it is before the caller's
+  // asking ran, which is what `page.asked` says here.
+  const held = read();
+  const answer = deferred();
+  const landed = [];
+  const settled = [];
+  reads.abandon(answer.promise, held, (payload) => landed.push(payload),
+    (ok, unused) => settled.push([ok, unused]));
+  assert.equal(pollHeld(), true);
+  page.asked = 8;
+  reads.askedAgain(held, 41_000);
+  assert.deepStrictEqual([held.sentAt, held.number], [41_000, 7],
+    "the read didn't say when the attempt now out was sent, or its number moved with it");
+  assert.equal(reads.stands(held), false,
+    "the abandoned read still stood, so its late answer could land over the toggle's reset");
+  // The old hold runs out at 51,000, well inside what the replacement
+  // may still spend at the server. Standing exactly there is the point.
+  now = 1000 + SERVER_READ_BOUND_MS;
+  assert.equal(pollHeld(), true,
+    "the hold ran out while the replacement may still have been running");
+  now = 41_000 + SERVER_READ_BOUND_MS - 1;
+  assert.equal(pollHeld(), true);
+  // Settling takes away the redrawn hold, not the one abandonment set:
+  // a release closed over the first would leave the poll waiting here.
+  answer.resolve("replacement page");
+  await settle();
+  assert.equal(pollHeld(), false, "the redrawn hold outlived the answer that set it");
+  assert.deepStrictEqual([landed, settled], [[], [[true, "replacement page"]]],
+    "a read something newer replaced landed anyway");
+
+  // Its own bound still ends it where nothing settles, drawn from the
+  // replacement rather than stretched for ever.
+  now = 100_000;
+  const expiring = read();
+  reads.abandon(new Promise(() => {}), expiring, () => assert.fail("nothing landed"));
+  page.asked = 9;
+  reads.askedAgain(expiring, 140_000);
+  now = 140_000 + SERVER_READ_BOUND_MS - 1;
+  assert.equal(pollHeld(), true);
+  now += 1;
+  assert.equal(pollHeld(), false, "the redrawn hold had no bound of its own");
+
+  // Nobody has given up on this one yet. A re-issue needs nothing
+  // beyond the date, and the hold a later timeout sets reads it then.
+  now = 200_000;
+  page.asked = 10;
+  const early = read();
+  page.asked = 11;
+  reads.askedAgain(early, 219_000);
+  assert.deepStrictEqual([early.sentAt, early.number, pollHeld()], [219_000, 10, false],
+    "a read still being waited for held its view's poll");
+  const earlyAnswer = deferred();
+  reads.abandon(earlyAnswer.promise, early, () => assert.fail("something newer replaced it"));
+  now = 200_000 + SERVER_READ_BOUND_MS;
+  assert.equal(pollHeld(), true,
+    "the timeout's hold was drawn from the attempt the toggle overtook");
+  earlyAnswer.reject(new Error("slow"));
+  await settle();
+  assert.equal(pollHeld(), false);
+
+  // Live news kept this one unheld at abandonment, since the service
+  // was answering. A re-issue doesn't invent a hold the news refused.
+  now = 300_000;
+  page.asked = 12;
+  const answering = read();
+  live.noteNews("c");
+  reads.abandon(new Promise(() => {}), answering, () => {});
+  assert.equal(pollHeld(), false);
+  page.asked = 13;
+  reads.askedAgain(answering, 320_000);
+  assert.deepStrictEqual([answering.sentAt, answering.number, pollHeld()],
+    [320_000, 12, false], "a re-issue held a view live news had left unheld");
+
+  // News after the page gave the read up (`#3469` review). That news
+  // lifted the hold, through the same path the stream handler takes,
+  // and the object the read carries outlived it — so a re-issue used
+  // to draw the hold again over a service plainly answering.
+  now = 400_000;
+  page.asked = 14;
+  const lifted = read();
+  reads.abandon(new Promise(() => {}), lifted, () => {});
+  assert.equal(pollHeld(), true);
+  reads.noteLiveEvent("c", false);
+  assert.equal(pollHeld(), false, "fixture: the news didn't lift the hold");
+  page.asked = 15;
+  reads.askedAgain(lifted, 420_000);
+  assert.deepStrictEqual([lifted.sentAt, lifted.number, pollHeld()], [420_000, 14, false],
+    "a re-issue redrew a hold live news had lifted");
+  reads.askedAgain(lifted, 430_000);
+  assert.equal(pollHeld(), false, "a second re-issue revived the lifted hold");
+
+  // A replay tail is old news, so its hold stands and redraws.
+  now = 500_000;
+  page.asked = 16;
+  const tail = read();
+  const tailAnswer = deferred();
+  reads.abandon(tailAnswer.promise, tail, () => {});
+  reads.noteLiveEvent("c", true);
+  assert.equal(pollHeld(), true, "replayed news lifted a hold");
+  page.asked = 17;
+  reads.askedAgain(tail, 520_000);
+  now = 500_000 + SERVER_READ_BOUND_MS;
+  assert.equal(pollHeld(), true, "the replay tail's hold wasn't drawn again");
+  tailAnswer.resolve("tail page");
+  await settle();
+  assert.equal(pollHeld(), false);
+
+  // A hold that simply ran out, with no news behind it, redraws too.
+  // That's the case a map-presence check would get wrong, and it's
+  // exactly when the replacement needs a hold of its own.
+  now = 700_000;
+  page.asked = 18;
+  const ranOut = read();
+  reads.abandon(new Promise(() => {}), ranOut, () => {});
+  now = 700_000 + SERVER_READ_BOUND_MS;
+  assert.equal(pollHeld(), false, "fixture: the hold hadn't run out");
+  page.asked = 19;
+  reads.askedAgain(ranOut, now);
+  assert.equal(pollHeld(), true, "a hold that ran out left the replacement unheld");
+});
+
+test("`#3469` review: both streams are credential transports — a 401 forgets, a scoped 403 stands down, and buffered frames die with the generation", async () => {
+  const { createChannelFollow, createWatchAll, LIVE_RETRY_MS } = SYNC;
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const refusal = (status, code) => ({ ok: false, status, body: null,
+    text: async () => JSON.stringify({ error: code, detail: "refused" }) });
+  const harness = (make) => {
+    const timers = [];
+    const opened = [];
+    const waiting = [];
+    const frames = [];
+    let forgets = 0;
+    let held = "old-token";
+    const credential = API.createCredentialSession(() => held, () => { forgets += 1; });
+    const common = {
+      clock: { setTimeout: (run, ms) => { timers.push({ run, ms }); return timers.length; },
+        clearTimeout: () => {} },
+      token: () => held,
+      delivery: () => "push",
+      credential,
+      open: (path, headers) => {
+        opened.push([path, { ...headers }]);
+        return new Promise((resolve, reject) => waiting.push({ resolve, reject }));
+      },
+      decoder: () => ({ decode: (bytes) => (bytes === undefined ? "" : String(bytes)) }),
+      frame: (frame) => { frames.push(frame); },
+      dropped: () => {},
+      guard: (run) => { run().catch(() => {}); },
+    };
+    return { stream: make(common), timers, opened, waiting, frames, credential,
+      forgets: () => forgets, replace: (token) => { held = token; },
+      fire() { for (const timer of timers.splice(0)) if (timer.ms === LIVE_RETRY_MS) timer.run(); } };
+  };
+  const bodyOf = (chunks) => {
+    const queue = [...chunks];
+    return { ok: true, status: 200, body: { getReader: () => ({
+      read: async () => (queue.length ? { done: false, value: queue.shift() } : { done: true }),
+    }) } };
+  };
+
+  for (const [name, make, start] of [
+    ["channel", (common) => createChannelFollow({ ...common, attached: () => {}, changed: () => {} }),
+      (stream) => stream.start("42")],
+    ["watch-all", (common) => createWatchAll({ ...common, abortable: () => null, unsupported: () => {} }),
+      (stream) => stream.start()],
+  ]) {
+    // A reconnect meeting the 401: the session forgets once and the stream
+    // doesn't retry behind it, where a dropped connection used to answer next.
+    const gone = harness(make);
+    start(gone.stream);
+    gone.waiting[0].resolve(refusal(401, "unauthenticated"));
+    await settle();
+    gone.fire();
+    await settle();
+    assert.equal(gone.forgets(), 1, `${name}: the 401 didn't end the credential`);
+    assert.equal(gone.opened.length, 1, `${name}: a refused stream retried`);
+    // A start under the refused token attaches nothing and spends no clear
+    // (`#3469` fold): refused is where the loop ends, where a throw would read
+    // as a dropped connection and retry it every five seconds.
+    start(gone.stream);
+    await settle();
+    gone.fire();
+    await settle();
+    assert.deepEqual([gone.opened.length, gone.forgets()], [1, 1],
+      `${name}: a refused token attached, or spent another clear`);
+
+    // Another tab swapped the token while the stream was down, with nothing in
+    // flight for an old capture to compare. The reconnect used to attach with
+    // the replacement while the old rows stood; now the capture notices, the
+    // forget runs, and the noticing attach never goes out.
+    const swapped = harness(make);
+    start(swapped.stream);
+    swapped.waiting[0].resolve(bodyOf([]));
+    await settle();
+    swapped.replace("new-token");
+    swapped.fire();
+    await settle();
+    assert.deepEqual([swapped.opened.length, swapped.forgets()], [1, 1],
+      `${name}: the reconnect attached over the old credential's rows`);
+    start(swapped.stream);
+    assert.equal(swapped.opened.length, 2, `${name}: recovery couldn't attach`);
+    assert.equal(swapped.opened[1][1].Authorization, "Bearer new-token");
+
+    // The test credential outside its allowlist: nothing forgotten, nothing
+    // retried, and not remembered as a server without the stream — a later
+    // start under a proved credential asks afresh.
+    const scoped = harness(make);
+    start(scoped.stream);
+    scoped.waiting[0].resolve(refusal(403, "test_read_route_refused"));
+    await settle();
+    scoped.fire();
+    await settle();
+    assert.deepEqual([scoped.forgets(), scoped.opened.length], [0, 1], name);
+    start(scoped.stream);
+    assert.equal(scoped.opened.length, 2, `${name}: a scoped refusal stuck to the server`);
+
+    // Frames buffered behind a revocation, and an open the forget overtook.
+    const burst = harness(make);
+    start(burst.stream);
+    burst.waiting[0].resolve(bodyOf([
+      "id: 1\nevent: message\ndata: {}\n\nid: 2\nevent: message\ndata: {}\n\n"]));
+    // The generation ends as the first frame lands, as a REST 401 would end it.
+    const frames = burst.frames;
+    const push = frames.push.bind(frames);
+    frames.push = (frame) => { const count = push(frame); burst.credential.invalidate(); return count; };
+    await settle();
+    assert.equal(frames.length, 1, `${name}: a buffered frame landed after the credential went`);
+    burst.fire();
+    await settle();
+    assert.equal(burst.opened.length, 1, `${name}: the gone generation retried`);
+
+    const late = harness(make);
+    start(late.stream);
+    late.credential.invalidate();
+    late.replace("new-token");
+    late.waiting[0].resolve(refusal(401, "unauthenticated"));
+    await settle();
+    assert.equal(late.forgets(), 0, `${name}: an old token's 401 wiped the new token`);
+  }
+});
+
+test("`#3469` review: a lost credential ends the queued reads and the holds behind them", () => {
+  const { createChannelReads, createReadHolds } = SYNC;
+  const reads = createChannelReads();
+  const main = { id: "main" };
+  const side = { id: "side" };
+  const holder = { column: main, identity: "a", options: { reason: "poll" },
+    cancellation: { signal: { aborted: false }, abort() {} }, preempted: true,
+    stillCurrent: () => true };
+  assert.equal(reads.claim("a", holder), true);
+  reads.queue(side, { reason: "enter" });
+  reads.forgetQueued();
+  assert.equal(reads.release([main, side]), null,
+    "a read queued behind the refusal went out with the refused token");
+  const holds = createReadHolds({ now: () => 1000 });
+  holds.hold("view", "42", 1000);
+  holds.forget();
+  assert.equal(holds.channelWaits("42"), false);
 });

@@ -70,6 +70,23 @@ fn grant_with_directory(
     } else {
         resolve_inputs(state, senders, directory)?
     };
+    // A channel listing includes its bots, and a narrow sender isn't
+    // the operator's to grant by accident. Explicit ids still refuse
+    // in `grant_senders`; `--all-members` skips these and says so.
+    let (ids, skipped_narrow_senders) = if all_members {
+        let mut kept = Vec::new();
+        let mut skipped = Vec::new();
+        for id in ids {
+            if state.config().narrow_sender_class(&id).is_some() {
+                skipped.push(id);
+            } else {
+                kept.push(id);
+            }
+        }
+        (kept, skipped)
+    } else {
+        (ids, Vec::new())
+    };
     let config = state.config();
     let slack = config.subscription_plugin == "slack"
         || config
@@ -91,6 +108,7 @@ fn grant_with_directory(
     Ok(json!({
         "grants": saved,
         "permanent_owners": owners,
+        "skipped_narrow_senders": skipped_narrow_senders,
         "provider_refresh": "next provider item or heartbeat; no service restart required",
         "sender_id_help": ID_HELP,
     }))
@@ -374,6 +392,60 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["users/owner", "users/first", "users/second"]
         );
+    }
+
+    #[test]
+    fn all_members_skips_the_system_bot_instead_of_granting_or_failing() {
+        // #3454: a channel listing includes its bots. An explicit
+        // grant for the bot refuses, but --all-members shouldn't
+        // fail over a member nobody chose by name.
+        let root = std::env::temp_dir().join(format!(
+            "agentctl-grant-system-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&root).expect("scratch root");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private root");
+        let config = serde_json::from_value(json!({
+            "subscription_plugin": "fixture",
+            "channel_ids": ["spaces/first"],
+            "allowed_senders": ["users/owner"],
+            "agent_name": "coordinator", "agent_label": "coordinator",
+            "system_senders": [{"channel": "spaces/first", "sender": "bots/vibe-talk"}],
+        }))
+        .expect("configuration");
+        let state = BridgeState::initialize(&root.join("state"), config).expect("state");
+        let mut directory = Directory {
+            members: BTreeMap::from([(
+                "spaces/first".to_owned(),
+                vec![
+                    "users/owner".to_owned(),
+                    "users/first".to_owned(),
+                    "bots/vibe-talk".to_owned(),
+                ],
+            )]),
+            ..Directory::default()
+        };
+        let result = grant_with_directory(
+            &state,
+            &[],
+            true,
+            Duration::from_secs(3_600),
+            None,
+            Some(&mut directory),
+        )
+        .expect("all members");
+        assert_eq!(result["skipped_narrow_senders"], json!(["bots/vibe-talk"]));
+        assert_eq!(
+            state
+                .grants()
+                .expect("grants")
+                .iter()
+                .map(|grant| grant.sender_id.as_str())
+                .collect::<Vec<_>>(),
+            ["users/first"]
+        );
+        fs::remove_dir_all(&root).expect("cleanup");
     }
 
     #[test]

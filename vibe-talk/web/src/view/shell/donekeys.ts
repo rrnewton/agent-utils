@@ -24,8 +24,8 @@ export interface DoneKeysDependencies<Pane> {
   paneRows(pane: Pane): HTMLElement[];
   /** Whether `row` of `pane` is in sight. */
   rowInView(pane: Pane, row: HTMLElement): boolean;
-  /** Whether the message `row` stands for is read, by the rule both read modes share. */
-  rowIsRead(row: HTMLElement): boolean;
+  /** Whether `row` still wants the reader (`rowIsUnread`): not the opposite of read, since infrastructure is neither (`#3469`). */
+  rowIsUnread(row: HTMLElement): boolean;
   /** Select `row` of `pane`, brought into view. */
   selectRow(pane: Pane, row: HTMLElement): void;
   /** Say `text` on the status line. */
@@ -83,12 +83,19 @@ export function createDoneKeys<Pane>(deps: DoneKeysDependencies<Pane>): DoneKeys
    * a card, which holds no message, is unread while it says its thread has unread replies (`#407
    * unpack-row-parity`: its messages unpacked under it are rows of their own, read by the same rule).
    */
-  const unreadAfter = (rows: HTMLElement[], at: number): HTMLElement | null => rows.slice(at + 1).find((row) =>
-    (row.hasAttribute("data-card") ? !row.hasAttribute("data-thread-read") : !deps.rowIsRead(row))) || null;
+  // `#3469`: a card has no message to ask, so its DOM answers — neither
+  // system nor thread-read. Ordinary movement is untouched, which is what
+  // keeps a system row selectable and answerable; only the unread keys step
+  // over it.
+  const isUnread = (row: HTMLElement): boolean => row.hasAttribute("data-card")
+    ? row.getAttribute("data-system") !== "true" && !row.hasAttribute("data-thread-read")
+    : deps.rowIsUnread(row);
+  const unreadAfter = (rows: HTMLElement[], at: number): HTMLElement | null =>
+    rows.slice(at + 1).find(isUnread) || null;
 
   /** The last unread message before `at` in `rows`, by the same rule as `unreadAfter`. */
-  const unreadBefore = (rows: HTMLElement[], at: number): HTMLElement | null => rows.slice(0, Math.max(at, 0)).reverse().find((row) =>
-    (row.hasAttribute("data-card") ? !row.hasAttribute("data-thread-read") : !deps.rowIsRead(row))) || null;
+  const unreadBefore = (rows: HTMLElement[], at: number): HTMLElement | null =>
+    rows.slice(0, Math.max(at, 0)).reverse().find(isUnread) || null;
 
   /**
    * After a Done made from the keyboard: on to the unread row `next` it chose before the act, else back
@@ -142,6 +149,11 @@ export function createDoneKeys<Pane>(deps: DoneKeysDependencies<Pane>): DoneKeys
       if (!pane || !row) return took;
       const ids = deps.idsOf(row);
       if (ids.length === 0) return false;
+      // `#3469`: nothing to be done with, and the selection doesn't move
+      // either. This key chooses its next row before it acts, so a no-op
+      // further down would still advance the reader past a row they were
+      // looking at — the toggle would feel like it broke the keyboard.
+      if (row.getAttribute("data-system") === "true") return true;
       const marking = !ids.every((id) => deps.isDone(id));
       const rows = deps.paneRows(pane);
       const at = rows.indexOf(row);

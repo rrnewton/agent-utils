@@ -4,17 +4,24 @@
 // core/navigation's (`createUiState`), made in the script and handed in. Words, order and the
 // place a reopen lands on are as they were in the script.
 
-import { threadOf } from "../../core/channels/index.ts";
+import { isSystemThread, threadOf } from "../../core/channels/index.ts";
 import type { ChannelCanon } from "../../core/channels/index.ts";
 import { is } from "../../contract/index.ts";
 import type { ThreadSummary } from "../../contract/index.ts";
+
+/** One channel's chosen view in the record (`ChosenView`), as far as writing it reads one. */
+export interface ChosenEntry {
+  readonly channel: string;
+  readonly channelView: string;
+  readonly thread: { readonly id: string; readonly origin: string; readonly summary: ThreadSummary | null } | null;
+}
 
 /** The saved record of what was on screen, as this owner uses it (core/navigation `UiState`). */
 export interface OpeningRecord {
   chosenView(channel: string): { channelView: string; thread: { id: unknown; origin: string; summary: ThreadSummary | null } | null } | undefined;
   forgetChosen(keep: (id: string) => boolean): void;
-  chosenViewsHeld(): { channel: string }[];
-  setChosen(channels: { channel: string }[]): void;
+  chosenViewsHeld(): ChosenEntry[];
+  setChosen(channels: ChosenEntry[]): void;
   remember(shown: unknown): void;
   heldPlace(): { key: string; place: { view: string; atNewest: boolean; anchor: string | null; offset: number } } | null;
   holdPlace(held: { key: string; place: { view: string; atNewest: boolean; anchor: string | null; offset: number } }): void;
@@ -368,7 +375,17 @@ export function createOpeningView(deps: OpeningViewDependencies): OpeningView {
       read: deps.readModes().mode(),
       channel,
       place: held && held.key === placeKey() ? held.place : null,
-      channels: deps.uiState().chosenViewsHeld(),
+      // A system thread's summary never enters the record (`#3469` review), root and
+      // all, in either copy. Stripped here rather than purged on a hide, because this
+      // is the one write every choice passes and purging later would leave "never
+      // enter" false for as long as the switch stood on; `setChosen` below brings the
+      // in-memory choices along. The id and its origin stay: while this page's store
+      // still knows the thread, a layout round trip should come back to it and the
+      // heading reads from the store, and after a reload the clean cache makes
+      // `threadStillKnown` fail and the choice goes, as it did before. An id isn't a row.
+      channels: deps.uiState().chosenViewsHeld().map((entry) =>
+        entry.thread && isSystemThread(entry.thread.summary)
+          ? { ...entry, thread: { ...entry.thread, summary: null } } : entry),
       transcript: deps.transcriptPlace ? deps.transcriptPlace() : null,
     };
     // Inside its bound by giving up the choices of the channels least recently on screen — never the
@@ -469,14 +486,27 @@ export function createOpeningView(deps: OpeningViewDependencies): OpeningView {
   }
 
   /**
-   * Owe the channel's first read when sign-in lands on it by default (`#1781
-   * vibe-talk-first-run-welcome-channel-default`): the reopen above may already be settled
-   * (a deep link's apply, a channel choice), and no switch will enter the channel to read it.
-   * Nothing is owed once a read has gone on the wire. Paid by `payReopenRead`, as a reopen's is.
+   * Owe the channel its read when a sign-in lands on it (`#1781
+   * vibe-talk-first-run-welcome-channel-default`, `#3469` fold): the reopen above may
+   * already be settled (a deep link's apply, a channel choice, a load long since), and no
+   * switch will enter the channel to read it. Paid by `payReopenRead`, as a reopen's is.
+   *
+   * Unconditional, where this used to refuse once any timeline read had gone out. That
+   * guard read as "the channel has been read", but a credential forget empties the channel
+   * without moving the counter back, so saving a replacement on a threaded channel proved
+   * the token, started the stream and left the page empty with nothing scheduled to read
+   * it — a plain channel's reads never move the counter, which is why only threaded ones
+   * sat blank. At boot the debt is the one the reopen already owed, replaced rather than
+   * doubled, since `owe` keeps one count. The poll can tell a threaded read
+   * went out, because the counter moved, but a plain channel's never does,
+   * so a poll that signed in still reads a plain Main a second time
+   * (`#3469` core review). That predates this debt and costs one read where
+   * a config first applies; closing it wants the reopen owner to count what
+   * it paid, which is a wider change than naming it here. A Save of the same token re-reads
+   * the channel, which is what a reader pressing Save again is asking for.
    */
   function oweChannelRead(): void {
     if (deps.screens().view() !== "discord" || !deps.selectedChannelId()) return;
-    if (Number(deps.replayStarted()) > 0) return;
     deps.reopenReadOwed().owe(deps.replayStarted());
   }
 

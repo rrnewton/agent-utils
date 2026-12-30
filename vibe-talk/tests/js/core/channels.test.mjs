@@ -913,6 +913,65 @@ test("`#624 voice-page-modularity`: summaries are asked once per row, two at a t
   assert.ok(renders > 0);
 });
 
+test("`#3469` review: a forgotten credential's summaries go whole, the pump sends nothing behind a stale answer, and the reader's mode stands", async () => {
+  const { createSummaries } = CHANNELS;
+  const timers = [];
+  const answers = [];
+  const asked = [];
+  const said = [];
+  let renders = 0;
+  const rows = createSummaries({
+    clock: {
+      setTimeout: (run) => { const timer = { run, cleared: false }; timers.push(timer); return timer; },
+      clearTimeout: (timer) => { timer.cleared = true; },
+    },
+    channel: () => "c1",
+    threadOf: () => null,
+    fetch: (where, id) => {
+      asked.push(id);
+      return new Promise((resolve, reject) => answers.push({ id, resolve, reject }));
+    },
+    render: () => { renders += 1; },
+    failuresReported: (count, why) => said.push(`${count} ${why}`),
+    askAgain: () => assert.fail("a forgotten re-check asked about the rest"),
+  });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  rows.setMode(true);
+  rows.ask([{ id: "1" }, { id: "2" }, { id: "3" }, { id: "4" }, { id: "5" }]);
+  assert.deepStrictEqual(asked, ["1", "2"], "more than two on the wire");
+  answers[0].resolve({ summary: "old words", backend: "old model", generated_in_ms: 900 });
+  await settle();
+  assert.deepStrictEqual(asked, ["1", "2", "3"]);
+  // One failure waiting on its timer, two requests on the wire, one row queued.
+  answers[1].reject({ code: "summarizer_error", message: "vendor down" });
+  await settle();
+  assert.deepStrictEqual(asked, ["1", "2", "3", "4"]);
+  rows.setDisabledByServer("off here");
+  rows.forget();
+  assert.deepStrictEqual(
+    [rows.held("1"), rows.held("2"), rows.backend(), rows.times(), rows.unavailable(), rows.disabledByServer(), rows.mode()],
+    [undefined, undefined, "", [], "", "", true],
+    "the cache kept something the server said, or the reader's mode was switched off");
+  assert.equal(timers[0].cleared, true, "the failure timer still standing");
+  timers[0].run();
+  // The wire answers late, one with words and one with a stale refusal: neither
+  // lands, neither is said, and the pump behind them sends nothing at all.
+  const rendersAtForget = renders;
+  answers[2].resolve({ summary: "late words", backend: "late model", generated_in_ms: 10 });
+  const stale = Object.assign(new Error("stale"), { credentialStale: true });
+  answers[3].reject(stale);
+  await settle();
+  assert.deepStrictEqual(asked, ["1", "2", "3", "4"], "the pump sent a queued row under the next credential");
+  assert.deepStrictEqual([rows.held("3"), rows.held("4"), said, renders], [undefined, undefined, [], rendersAtForget]);
+  // The same rows are asked about afresh, two at a time, without the mode moving.
+  rows.ask([{ id: "1" }, { id: "2" }, { id: "3" }]);
+  assert.deepStrictEqual(asked.slice(4), ["1", "2"], "an asked row wasn't asked again, or the old count held the pump");
+  answers[4].resolve({ summary: "new words" });
+  await settle();
+  assert.deepStrictEqual(asked.slice(4), ["1", "2", "3"]);
+  assert.deepStrictEqual(rows.held("1"), { text: "new words" });
+});
+
 test("`#624 voice-page-modularity`: the channel directory holds what the server said the channels and services are", () => {
   const { createChannelDirectory } = CHANNELS;
   const directory = createChannelDirectory();
@@ -1023,6 +1082,119 @@ test("`#624 voice-page-modularity`: unpacking reads each thread once, three at a
   assert.equal(reads.state("t4"), undefined);
 });
 
+test("`#3469 system-messages-page`: a forgotten unpack read lands nothing and doesn't settle its replacement", async () => {
+  // The toggle forgets the queue whole, and a thread it hid can be asked for
+  // again in the new state while its old read is still on the wire — the
+  // central client re-issues that request under the new flag, so the answer
+  // isn't even the one that was asked for. The generation guard stood
+  // untested: without it the old answer lands over the reset and marks the
+  // thread done while its own read is still running, and a failure marks it
+  // failed, which nothing asks again.
+  const { createUnpackReads } = CHANNELS;
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  for (const ending of ["answer", "failure"]) {
+    const pending = [];
+    const landed = [];
+    const reads = createUnpackReads({
+      fetch: (id) => new Promise((resolve, reject) => pending.push({ id, resolve, reject })),
+      land: (id, fetched) => { landed.push([id, fetched]); return true; },
+      ended: () => {},
+      guard: (run) => { run(); },
+    });
+    reads.queue("weekly");
+    reads.forget();
+    reads.queue("weekly");
+    assert.equal(pending.length, 2, "fixture: the replacement didn't start beside the old read");
+    if (ending === "answer") pending[0].resolve("shown");
+    else pending[0].reject(new Error("down"));
+    await settle();
+    assert.deepStrictEqual(landed, [], `a forgotten read's ${ending} landed`);
+    assert.equal(reads.state("weekly"), "reading",
+      `a forgotten read's ${ending} settled its replacement`);
+    pending[1].resolve("hidden");
+    await settle();
+    assert.deepStrictEqual(landed, [["weekly", "hidden"]]);
+    assert.equal(reads.state("weekly"), "done");
+  }
+});
+
+test("`#3469 system-messages-page`: an unpack queue behind a full cap moves when the old reads free the room, whichever way they were left behind", async () => {
+  // The real shape, not the idle one that already worked. The
+  // `finally` decremented the running count but skipped the pump
+  // wherever the ending read didn't stand, while `forget`
+  // deliberately doesn't reset the count, because those reads are
+  // still on the wire. Three old reads therefore freed the room
+  // without pumping, and `queue` returned early for the same id on
+  // every later render, so the tail stayed queued for good. Both
+  // ways a read stops standing are staged — the generation moving
+  // and its capture going — with the cap checked at every step,
+  // since pumping with a reset count would put five reads out at
+  // once and look like a fix here.
+  const { createUnpackReads } = CHANNELS;
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const make = (captureCredential) => {
+    const pending = [];
+    const ended = [];
+    const reads = createUnpackReads({
+      fetch: (id) => new Promise((resolve, reject) => pending.push({ id, resolve, reject })),
+      land: () => true,
+      ended: (id) => ended.push(id),
+      guard: (run) => { run(); },
+      ...(captureCredential ? { captureCredential } : {}),
+    });
+    return { pending, ended, reads, fetches: () => pending.map((one) => one.id) };
+  };
+
+  for (const shape of ["forget", "credential"]) {
+    let token = "old";
+    const { pending, ended, reads, fetches } = make(
+      shape === "credential" ? () => { const held = token; return () => token === held; } : null);
+    for (const id of ["a", "b", "c"]) reads.queue(id);
+    assert.deepStrictEqual(fetches(), ["a", "b", "c"], `${shape}: fixture: the cap isn't full`);
+    if (shape === "forget") reads.forget();
+    else token = "new";
+    reads.queue("d");
+    reads.queue("e");
+    assert.deepStrictEqual(fetches(), ["a", "b", "c"],
+      `${shape}: a thread queued behind three reads on the wire started anyway`);
+    assert.deepStrictEqual([reads.state("d"), reads.state("e")], ["queued", "queued"]);
+    // One old read ends: exactly one new one takes its place. The old
+    // read draws nothing, which is the half that was already right.
+    pending[0].resolve(true);
+    await settle();
+    assert.deepStrictEqual(fetches(), ["a", "b", "c", "d"],
+      `${shape}: the queue didn't move when room freed, or it broke the cap moving`);
+    assert.deepStrictEqual([reads.state("d"), reads.state("e"), ended], ["reading", "queued", []],
+      `${shape}: an old read drew, or the tail didn't wait for its own room`);
+    // A failure frees room exactly as an answer does.
+    pending[1].reject(new Error("down"));
+    await settle();
+    assert.deepStrictEqual(fetches(), ["a", "b", "c", "d", "e"], `${shape}: the tail stayed queued`);
+    assert.equal(reads.state("e"), "reading");
+    // The new reads land and draw as ordinary ones, under the fresh
+    // capture the pump took rather than the ending read's.
+    pending[2].resolve(true);
+    pending[3].resolve(true);
+    pending[4].resolve(true);
+    await settle();
+    assert.deepStrictEqual([reads.state("d"), reads.state("e"), ended], ["done", "done", ["d", "e"]],
+      `${shape}: a read started by the pump didn't settle as its own`);
+  }
+
+  // The belt beside the braces: queueing an id that already stands
+  // pumps too, so a redraw unstrands a queue however it got stranded.
+  // A capture that wouldn't stand is how one strands with room free.
+  let standing = false;
+  const { reads, fetches } = make(() => () => standing);
+  reads.queue("a");
+  assert.deepStrictEqual([fetches(), reads.state("a")], [[], "queued"],
+    "fixture: a read started under a capture that doesn't stand");
+  standing = true;
+  reads.queue("a");
+  assert.deepStrictEqual([fetches(), reads.state("a")], [["a"], "reading"],
+    "a redraw queueing the same id again didn't pump");
+});
+
 test("`#624 voice-page-modularity`: a plain channel's rows are one stretch until a newest read leaves older rows scattered below it", () => {
   const reach = CHANNELS.createPlainReach();
   assert.equal(reach.gapFrom(), null);
@@ -1094,7 +1266,7 @@ test("`#624 voice-page-modularity`: a step back's pure questions and the unpacke
   assert.deepStrictEqual(unpackHeldMessages(canon, choice, true).map((m) => m.id), ["1", "2"]);
   const filter = { empty: () => false, hiding: () => false, keeps: () => () => true, toDo: () => true };
   assert.deepStrictEqual(unpackMessages(choice, [root, reply], false, filter).map((m) => m.id), ["2"]);
-  assert.equal(unpackReadSignature([root], new Set(), filter), "-1");
+  assert.equal(unpackReadSignature([root], new Set(), filter), "-1-");
 });
 
 test("`#624 voice-page-modularity`: the saved rows' envelope is scoped to its token and trimmed, from the module alone", () => {
@@ -1398,4 +1570,322 @@ test("`#3510 discord-short-links`: a moved stamp asks again for every address an
   assert.equal(sensitive("ordinary words", '<span class="shortref-unknown">x</span>'), true);
   assert.equal(sensitive("the build is green and the queue is draining"), false);
   assert.equal(sensitive("https://example.com/channels/1/2/3"), false);
+});
+
+test("`#3469 system-messages-page`: the stamp answers from whichever copy a surface holds, and an unknown kind is still infrastructure", () => {
+  const { isSystemMessage, isSystemThread, systemKind } = CHANNELS;
+  const stamp = { kind: "glossary_definitions", source: "title" };
+  // The message carries its own precisely so an unanswered weekly root, which has no
+  // thread record yet, isn't invisible; a synthetic copy that kept only its record answers too.
+  assert.equal(isSystemMessage({ id: "1", system: stamp }), true);
+  assert.equal(isSystemMessage({ id: "1", thread: { id: "t", system: stamp } }), true);
+  assert.equal(isSystemMessage({ id: "1", content: "vibe-talk glossary definitions, week of 2026-12-21" }),
+    false, "text decided the class");
+  assert.deepStrictEqual([null, undefined, "t", { thread: null }].map(isSystemMessage),
+    [false, false, false, false]);
+  // A card may hold its stamp in its summary, its named record or its root, and its summary
+  // may be words rather than a record.
+  assert.equal(isSystemThread({ system: stamp }), true);
+  assert.equal(isSystemThread({ summary: { system: stamp } }), true);
+  assert.equal(isSystemThread({ named: { system: stamp } }), true);
+  assert.equal(isSystemThread({ summary: "words about it", root: { system: stamp } }), true);
+  assert.equal(isSystemThread({ summary: "words", root: { id: "1" } }), false);
+  // Any stamp at all: a kind this page has never heard of is still infrastructure, and the
+  // kind is only ever a tooltip, so nothing decides anything by matching one.
+  assert.equal(isSystemMessage({ system: { kind: "something_new", source: "x" } }), true);
+  assert.equal(systemKind({ system: { kind: "something_new", source: "x" } }), "something_new");
+  assert.equal(systemKind({ summary: { system: stamp } }), "glossary_definitions");
+  assert.equal(systemKind({ summary: "words", root: { thread: { system: stamp } } }),
+    "glossary_definitions");
+  assert.equal(systemKind({ system: {} }), "system", "a stamp with no kind still has a word");
+  assert.equal(systemKind({ id: "1" }), null);
+});
+
+test("`#3469 system-messages-page`: leaving system traffic out takes the whole thread, and a store with none keeps its own lists", () => {
+  const { withoutSystem, systemThreadIds } = CHANNELS;
+  const stamp = { kind: "glossary_definitions", source: "title" };
+  const root = { id: "s1", system: stamp, thread: { id: "st", is_root: true, system: stamp } };
+  // A reply whose own copy lost its stamp is infrastructure by where it stands.
+  const reply = { id: "s2", thread: { id: "st", is_root: false } };
+  const real = { id: "p1" };
+  const realRoot = { id: "p2", thread: { id: "pt", is_root: true } };
+  const summaries = [{ id: "st", system: stamp }, { id: "pt", root: realRoot }];
+  assert.deepStrictEqual([...systemThreadIds([root, reply, real], summaries)], ["st"]);
+  const clean = withoutSystem([root, reply, real, realRoot], summaries);
+  assert.deepStrictEqual(clean.messages.map((m) => m.id), ["p1", "p2"]);
+  assert.deepStrictEqual(clean.threads.map((t) => t.id), ["pt"]);
+  assert.deepStrictEqual([...clean.dropped], ["st"]);
+  // A summary alone classes its thread, which is a rootless card's only copy.
+  assert.deepStrictEqual(withoutSystem([reply, real], [{ id: "st", system: stamp }])
+    .messages.map((m) => m.id), ["p1"]);
+  // A threadless envelope goes although no thread was dropped with it.
+  assert.deepStrictEqual(withoutSystem([{ id: "s0", system: stamp }, real], []).messages
+    .map((m) => m.id), ["p1"]);
+  // Nothing to leave out: the caller's own lists, since a copy per fold would churn every
+  // identity the rows are kept by.
+  const messages = [real, realRoot];
+  const kept = withoutSystem(messages, summaries.slice(1));
+  assert.equal(kept.messages, messages);
+});
+
+test("`#3469 system-messages-page`: a purge takes the rows and everything kept beside them, and the device cache never holds either", () => {
+  const { emptyCanon, purgeSystem, savedTimelineOf, restoreCanon } = CHANNELS;
+  const stamp = { kind: "glossary_definitions", source: "title" };
+  const at = (s) => `2026-10-01T00:00:${String(s).padStart(2, "0")}Z`;
+  const canon = emptyCanon("c");
+  canon.messages = [
+    { id: "s1", timestamp: at(1), content: "", system: stamp,
+      thread: { id: "st", is_root: true, system: stamp } },
+    { id: "s2", timestamp: at(2), content: "", thread: { id: "st", is_root: false } },
+    { id: "p1", timestamp: at(3), content: "", thread: { id: "pt", is_root: true } },
+  ];
+  canon.threads = [{ id: "st", system: stamp }, { id: "pt" }];
+  canon.views.set("thread:st", { floor: null, more: false, at: 1, notice: "", live: true, cursor: null });
+  canon.views.set("flat", { floor: 1, more: true, at: 1, notice: "", live: true, cursor: "x" });
+  canon.replyGaps.set("st", 2);
+  canon.replyGaps.set("pt", 1);
+  canon.passedOver.add("st");
+  canon.settledByDone.set("st", 1);
+  canon.unreadSeeds.set("st", { count: 2, held: 0, exact: true });
+  canon.dismissed.add("s1");
+  canon.dismissed.add("p1");
+  canon.unplaced.add("s2");
+  canon.removed.set("s2", 4);
+  canon.scope = "st";
+
+  // The save first, while the thread stands in the store: that's the case that matters,
+  // since a cache written only after a purge wouldn't prove the cache never held it.
+  const saved = savedTimelineOf(canon, 1, null);
+  assert.deepStrictEqual(saved.messages.map((m) => m.id), ["p1"]);
+  assert.deepStrictEqual(saved.threads.map((t) => t.id), ["pt"]);
+  assert.deepStrictEqual(Object.keys(saved.views), ["flat"],
+    "a cover alone would make the store claim it knows the thread");
+  assert.deepStrictEqual([saved.replyGaps, saved.passedOver, saved.settledByDone, saved.dismissed,
+    saved.unplaced, saved.removed, saved.scope],
+    [{ pt: 1 }, [], {}, ["p1"], [], [], null],
+    "system ids survived in the records trimming doesn't filter twice");
+  // Both directions take it, so a copy an older or buggier page saved can't bring it back.
+  const stale = emptyCanon("c");
+  restoreCanon(stale, { ...saved, messages: canon.messages, threads: canon.threads,
+    views: { ...saved.views, "thread:st": saved.views.flat } });
+  assert.deepStrictEqual(stale.messages.map((m) => m.id), ["p1"],
+    "a saved system row came back on a reload");
+  assert.equal(stale.views.has("thread:st"), false);
+
+  assert.deepStrictEqual([...purgeSystem(canon)], ["st"]);
+  assert.deepStrictEqual(canon.messages.map((m) => m.id), ["p1"]);
+  assert.deepStrictEqual(canon.threads.map((t) => t.id), ["pt"]);
+  assert.deepStrictEqual([...canon.views.keys()], ["flat"],
+    "the thread's own cover stayed, or an ordinary one went with it");
+  // A reply gap or an unread seed with no card under it is a count waiting to be wrong
+  // when the thread is shown again.
+  assert.deepStrictEqual([canon.replyGaps.get("pt"), canon.replyGaps.has("st"),
+    canon.passedOver.size, canon.settledByDone.size, canon.unreadSeeds.size,
+    [...canon.dismissed], canon.unplaced.size, canon.removed.size, canon.scope],
+    [1, false, 0, 0, 0, ["p1"], 0, 0, null]);
+});
+
+test("`#3469 system-messages-page`: a fold scrubs system traffic while it's hidden, and an absent answer means shown", () => {
+  const { emptyCanon, foldDeltaIn, createCopyOrder, createRemovals } = CHANNELS;
+  const stamp = { kind: "glossary_definitions", source: "title" };
+  const at = (s) => `2026-10-01T00:00:${String(s).padStart(2, "0")}Z`;
+  const envelope = { id: "s1", timestamp: at(2), content: "weekly", system: stamp,
+    thread: { id: "st", is_root: true, system: stamp } };
+  const build = (systemShown) => {
+    const canon = emptyCanon("c");
+    // Held already, as a live arrival could have left it: a fold heals the store too.
+    canon.messages = [{ id: "p1", timestamp: at(1), content: "a" }, { ...envelope }];
+    canon.views.set("main", { floor: null, more: false, notice: "", top: null, dense: null,
+      at: 0, live: false, cursor: null, newest: "cur" });
+    const payload = { messages: [{ ...envelope, content: "weekly, edited" },
+      { id: "p2", timestamp: at(3), content: "b" }],
+      threads: [{ id: "st", system: stamp }], thread: { id: "st", system: stamp },
+      delta: { deleted: [], removed_threads: [], complete: true }, next_after: "next" };
+    foldDeltaIn(canon, payload, "cur", "main", "main", {
+      ledger: createCopyOrder(), removals: createRemovals(), numberOf: () => 7,
+      readsSent: () => 6, forgetArchived: () => {}, foldReadState: () => false,
+      noteReplyGaps: () => {}, markUnchanged: () => {}, staleAsOf: () => null,
+      ...(systemShown === undefined ? {} : { systemShown: () => systemShown }),
+    });
+    return { canon, payload };
+  };
+  // The epoch is the real guard; this catches a page a longer read was already holding.
+  const hidden = build(false);
+  assert.deepStrictEqual(hidden.canon.messages.map((m) => m.id), ["p1", "p2"],
+    "a late page folded infrastructure into a hidden store");
+  assert.deepStrictEqual([hidden.payload.threads, hidden.payload.thread], [[], null]);
+  // Shown, and absent — a double that doesn't know about the toggle keeps its old behaviour.
+  for (const shown of [true, undefined]) {
+    assert.ok(build(shown).canon.messages.some((m) => m.id === "s1"),
+      `the scrub ran where it shouldn't (${shown})`);
+  }
+});
+
+test("`#3469 system-messages-page`: the unread fold answers nothing for infrastructure, while the physical question stays physical", () => {
+  const { emptyCanon, emptyTally, replyTallyOf, threadUnreadOf, unseenRepliesIn, channelLayoutFlags } = CHANNELS;
+  const stamp = { kind: "glossary_definitions", source: "title" };
+  const canon = emptyCanon("c");
+  const root = { id: "s1", system: stamp,
+    thread: { id: "st", is_root: true, reply_count: 5, reply_count_exact: true, system: stamp } };
+  canon.messages = [root, { id: "s2", system: stamp, thread: { id: "st", is_root: false } }];
+  const tally = replyTallyOf(canon, () => true);
+  // One held reply counted unread by the injected rule and four the store hasn't brought:
+  // absent counts mean "infer it" everywhere below the guard, so both halves have to go.
+  assert.deepStrictEqual(threadUnreadOf(canon, "st", root, tally),
+    { unread: 0, unseen: 0, serverExact: null });
+  assert.equal(unseenRepliesIn(canon, "st", root, tally), 4,
+    "the pending boxes lost their size, and entry lost whether it owes a read");
+  // From a summary alone, and from a record built out of one.
+  assert.deepStrictEqual(threadUnreadOf(canon, "st", null, emptyTally(),
+    { id: "st", system: stamp, reply_count: 5, reply_count_exact: true }),
+    { unread: 0, unseen: 0, serverExact: null });
+  // The control: the same shape unstamped infers exactly what the guard withheld.
+  const real = { id: "p1", thread: { id: "pt", is_root: true, reply_count: 5, reply_count_exact: true } };
+  const other = emptyCanon("c");
+  other.messages = [real, { id: "p2", thread: { id: "pt", is_root: false } }];
+  assert.deepStrictEqual(threadUnreadOf(other, "pt", real, replyTallyOf(other, () => true)),
+    { unread: 1, unseen: 4, serverExact: null });
+
+  // Layout's bit 9: a shown placeholder carries its third state, and it isn't Done.
+  assert.equal(channelLayoutFlags(512).system, true);
+  assert.equal(channelLayoutFlags(512).done, false,
+    "a system placeholder was decoded as read, which is the claim the bit exists to avoid");
+  assert.equal(channelLayoutFlags(1).system, false);
+});
+
+test("`#3469` review: infrastructure is never arrival news, summaries in the Threads list included", () => {
+  const { newsRows, newestNewsId, isSystemMessage } = CHANNELS;
+  const stamp = { kind: "glossary_definitions", source: "title" };
+  const at = (s) => `2026-10-01T00:00:${String(s).padStart(2, "0")}Z`;
+  // Threads hands the arrival bookkeeping summaries cast as messages,
+  // and a weekly reply moves its summary to the foot there exactly as
+  // it moves a reply to the foot of All. The summary whose own stamp a
+  // copy dropped is the case that decides the filter: it isn't a system
+  // message by any reading, and it's still infrastructure by its root.
+  const rootless = { id: "rt", updated_at: at(3),
+    root: { id: "r1", timestamp: at(1), system: stamp,
+      thread: { id: "rt", is_root: true, system: stamp } } };
+  assert.equal(isSystemMessage(rootless), false,
+    "this fixture no longer tells a message filter from a thread one");
+  const rows = [
+    { id: "p1", timestamp: at(1), content: "ordinary" },
+    { id: "s1", timestamp: at(2), content: "weekly", system: stamp,
+      thread: { id: "st", is_root: true, system: stamp } },
+    rootless,
+    { id: "pt", updated_at: at(4),
+      root: { id: "p2", timestamp: at(4), thread: { id: "pt", is_root: true } } },
+    { id: "s2", timestamp: at(5), content: "a definition",
+      thread: { id: "st", is_root: false, system: stamp } },
+    // Newest of all, because the reply above moved it there.
+    { id: "st", updated_at: at(5), system: stamp,
+      root: { id: "s1", timestamp: at(2), system: stamp } },
+  ];
+  assert.deepStrictEqual(newsRows(rows).map((row) => row.id), ["p1", "pt"],
+    "infrastructure could still be news in one of the copies a surface holds");
+  assert.equal(newestNewsId(rows), "pt",
+    "a weekly reply moved the arrival baseline to its own summary");
+  // The toggle itself invents nothing either way: showing the traffic
+  // leaves the baseline where it stood, and a mixed read after that
+  // counts only its ordinary half, however the rows interleave.
+  const hidden = rows.filter((row) => ["p1", "pt"].includes(row.id));
+  assert.equal(newestNewsId(hidden), newestNewsId(rows));
+  assert.equal(newestNewsId([...rows, { id: "p3", timestamp: at(6) },
+    { id: "st", updated_at: at(7), system: stamp }]), "p3");
+  assert.deepStrictEqual(newsRows([rows[3], rootless]).map((row) => row.id), ["pt"]);
+
+  // Card copies too, since the stamp may be the one the summary or the
+  // named record still carries; an unknown kind is no exception.
+  assert.deepStrictEqual(newsRows([
+    { id: "a", summary: { id: "a", system: stamp } },
+    { id: "b", named: { id: "b", system: { kind: "something_new", source: "x" } } },
+    { id: "c", summary: "words about it", root: { id: "c1", system: stamp } },
+    { id: 42, summary: "words", root: { id: "d1" } },
+  ]).map((row) => row.id), [42]);
+  // Nothing that can be news has no newest, and an id is said as a string.
+  assert.equal(newestNewsId(rows.slice(1, 3)), null);
+  assert.equal(newestNewsId([]), null);
+  assert.deepStrictEqual(newsRows([]), []);
+  assert.equal(newestNewsId([{ id: 42 }]), "42");
+  // The rows themselves aren't touched: they're all drawn either way,
+  // and a chip's count below the reading position follows them whole.
+  assert.equal(rows.length, 6);
+});
+
+test("`#3469` review: saved thread presence is only what the kept rows can still support", () => {
+  const { emptyCanon, savedTimelineOf, restoreCanon } = CHANNELS;
+  const stamp = { kind: "glossary_definitions", source: "title" };
+  const at = (s) => `2026-10-01T00:00:${String(s).padStart(2, "0")}Z`;
+  const weekly = { id: "s1", timestamp: at(1), content: "weekly", system: stamp,
+    thread: { id: "st", is_root: true, system: stamp } };
+  const plain = { id: "p1", timestamp: at(2), content: "ordinary" };
+  // Each case runs in both directions. A copy an older or buggier page
+  // saved carries the same unsupported fact a fresh save would, and
+  // trusting it on a reload is the same bug a day later.
+  const presence = ({ messages = [], threads = [], hasThreads = true, scope = null }) => {
+    const canon = emptyCanon("c");
+    canon.messages = messages;
+    canon.threads = threads;
+    canon.hasThreads = hasThreads;
+    canon.scope = scope;
+    const saved = savedTimelineOf(canon, 1, null);
+    const restored = emptyCanon("c");
+    restoreCanon(restored, { mode: "timeline", usedAt: 1, messages, threads,
+      views: {}, hasThreads, scope, dismissed: [], unplaced: [], removed: [],
+      replyGaps: {}, passedOver: [], settledByDone: {} });
+    return { saved, restored,
+      said: [saved.hasThreads, restored.hasThreads] };
+  };
+
+  // The channel's only thread is the weekly one, and the rows beside
+  // `hasThreads` no longer hold it at all. Presence goes back to
+  // unknown, which both owners already say as false.
+  const only = presence({ messages: [weekly, plain], threads: [{ id: "st", system: stamp }] });
+  assert.deepStrictEqual(only.said, [false, false],
+    "a channel claimed threads on the strength of traffic its cache never held");
+  assert.deepStrictEqual([only.saved.messages.map((m) => m.id),
+    only.restored.messages.map((m) => m.id)], [["p1"], ["p1"]]);
+  // A summary alone can be the whole of the evidence that went.
+  assert.deepStrictEqual(
+    presence({ messages: [plain], threads: [{ id: "st", system: stamp }] }).said,
+    [false, false]);
+
+  // Ordinary evidence keeps the fact, in either copy the store may hold
+  // it: a summary with no rows read yet, or a row naming its thread
+  // where no summary stands.
+  assert.deepStrictEqual(presence({ messages: [weekly, plain],
+    threads: [{ id: "st", system: stamp }, { id: "pt", updated_at: at(3) }] }).said,
+    [true, true], "an ordinary summary didn't support the presence beside it");
+  assert.deepStrictEqual(presence({ messages: [weekly,
+    { id: "p2", timestamp: at(3), content: "", thread: { id: "pt", is_root: true } }] }).said,
+    [true, true], "a row naming an ordinary thread didn't support it either");
+
+  // A scoped channel's one conversation isn't a thread it holds, so its
+  // rows and summary don't rescue a fact the weekly thread set. The
+  // scope itself goes where the scope was the traffic dropped.
+  const scoped = presence({ scope: "one", messages: [weekly,
+    { id: "p2", timestamp: at(3), content: "", thread: { id: "one", is_root: false } }],
+    threads: [{ id: "st", system: stamp }, { id: "one" }] });
+  assert.deepStrictEqual(scoped.said, [false, false],
+    "the channel's own conversation passed for a thread inside it");
+  assert.deepStrictEqual([scoped.saved.scope, scoped.restored.scope], ["one", "one"]);
+  const scopeGone = presence({ scope: "st", messages: [weekly, plain],
+    threads: [{ id: "st", system: stamp }] });
+  assert.deepStrictEqual([scopeGone.said, scopeGone.saved.scope, scopeGone.restored.scope],
+    [[false, false], null, null]);
+
+  // Where the dropping took nothing, the fact stands whole. An ordinary
+  // thread too far back to have been read is exactly what it remembers,
+  // so neither a threadless page nor an empty store contradicts it.
+  assert.deepStrictEqual(presence({ messages: [plain] }).said, [true, true],
+    "a page with no threads in sight forgot the ones behind it");
+  assert.deepStrictEqual(presence({}).said, [true, true]);
+  assert.deepStrictEqual(presence({ scope: "one",
+    messages: [{ id: "p2", timestamp: at(3), content: "",
+      thread: { id: "one", is_root: false } }] }).said, [true, true],
+    "nothing was dropped, yet the scoped channel's fact was rejudged");
+  // And nothing here invents presence a read didn't claim.
+  assert.deepStrictEqual(presence({ hasThreads: false,
+    messages: [{ id: "p2", timestamp: at(3), content: "",
+      thread: { id: "pt", is_root: true } }], threads: [{ id: "pt" }] }).said,
+    [false, false]);
 });

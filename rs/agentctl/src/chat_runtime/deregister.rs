@@ -629,6 +629,7 @@ fn unknown_entries(root: &Path) -> PlanResult<u64> {
         "checkpoint.json",
         "commit-receipts",
         "composer-backups",
+        "definition-requests",
         "delivery-alarm.json",
         "delivery-alarm-sources.json",
         "deregistration.json",

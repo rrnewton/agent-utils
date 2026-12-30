@@ -36,6 +36,11 @@ pub enum Origin {
         /// The team that bot speaks for (`FLEET@HOST`).
         team: String,
     },
+    /// The channel's system sender; the post is a definition-request candidate.
+    System {
+        /// Discord user id of the infrastructure bot.
+        bot: Snowflake,
+    },
 }
 
 /// One admitted post.
@@ -69,6 +74,7 @@ impl Admission {
             Origin::PeerBot { bot, team } => {
                 json!({"kind": "peer_bot", "bot": bot.to_string(), "team": team})
             }
+            Origin::System { bot } => json!({"kind": "system", "bot": bot.to_string()}),
         };
         let target = match &self.target {
             None => Value::Null,

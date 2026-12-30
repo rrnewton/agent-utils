@@ -701,28 +701,103 @@ enabled = true
 #                                  # (catch-up) read covers; not in the summary cache key
 #
 # Daily Discuss summaries (#3233). Off until daily_channels names a channel. Each named
-# channel then gets at most four summary chunks plus a merge per 24 hours over the prior day; a failed
+# channel then gets at most four summary chunks plus a merge per 24 hours over the prior day, plus at
+# most one small repair call described below; a failed
 # attempt still uses that day's turn, so nothing retries in a storm. A success becomes
 # the channel's current Discuss summary, with the old one kept in its timeline, and the
 # job never moves read state that stood before it ran. Entries are channel ids or *
 # patterns matched against the id and configured label. Unknown terms go through the cache-and-documents glossary
 # lookup first, capped by daily_glossary_terms, and learned definitions join later
-# warm-ups while daily summaries are enabled. daily_ask_coding_agent is separate and off
-# by default because it posts unattended in the bot's name: at most one batched question
-# per writable channel per day, with the reply extracted on a later run. That question is
-# a new post rather than read state moved, so the owner's mark-own setting decides where
-# it starts, as for every post this server makes.
+# warm-ups while daily summaries are enabled. Terms cheap evidence couldn't ground go
+# to the channel's coding agent in one weekly thread per channel, created only in a week
+# where something dangled, as a daily batch of validated requests split at the provider's
+# post cap (#3455). The agent answers in that thread, a later run files what it defined,
+# and the next warm-up carries it. Enabling Daily enables that cycle, so
+# daily_ask_coding_agent is the kill switch rather than a second opt-in -- with one
+# exception that matters on upgrade. A deployment whose Daily state already exists was
+# enabled under the old default, so an absent key there keeps asking off until you write
+# it; a fresh state file records the new default instead. Asking also needs a writable
+# channel, a provider whose threads the bridge can classify (Slack, or native Discord),
+# and daily_definition_request_channels below. Where any of those is missing, nothing
+# posts and the daily record names the reason.
+# The draft also gets checked against its own terms, once (#3464 daily-repair-pass). The check itself is
+# free, registered terms the draft used without cheap grounding spend what's left of
+# the learning cap after the unknowns, and where asking is already on, an unresolved
+# one can join the coding agent's definition requests even though the model never
+# reported it, within that same cap. A repair call runs only where a grounded
+# definition the warm-up didn't keep can gloss a term the draft used bare. That call
+# carries the draft and a bounded packet of definitions, never the messages again, and
+# the server checks the rewrite sentence by sentence -- sections, ordered citations,
+# every sentence without a target copied exactly, the draft's every word, mark and
+# citation kept as it wrote them and in their order inside a changed sentence, and
+# what a gloss adds counted against the draft and the definitions by shape, by the
+# position it stands in and by a list of load-bearing words, with each target glossed with its
+# definition's substance or replaced by plain words where the reader first meets
+# it -- before it replaces the draft. That check doesn't judge sense. Up to three
+# foreign content words, together with the grammar the count doesn't charge for,
+# can change what a claim asserts -- its quantity included, wherever the listed
+# words and immediate position don't reach -- or stand a short claim beside an
+# honest gloss, and a gloss
+# that re-supplies a word can cover the claim trading its own,
+# while a gloss paraphrased in words of its own often refuses on an incidental one
+# and leaves the draft standing. A draft
+# too large to check is counted as one, since a check that never ran holds no terms of
+# its own. Undefined terms get marked dangling rather than a call, since the model has
+# nothing true to add.
 # Each run also appends one understanding record, quiet_unproven included
 # (#3447) to <state>/understanding/records.jsonl (0700 directory, 0600 file, kept whole):
 # the unknown-term count with the messages and words it came from, plus grounded, dangling
-# by reason and recurring-after-definition; one-click coverage is unmeasured until the
+# by reason, recurring-after-definition, which pass the summary numbers describe and
+# what the draft's own check found, and the reference shapes the shown bodies held
+# (#3463): labels outside the kept register, addresses, bare issue references and
+# explicit deictic phrases, counted without claiming what any of them means or where
+# a bare reference points. One-click coverage is unmeasured until the
 # Discuss panel draws glossary links. There's no switch, because the
 # record only exists where daily_channels already named a channel, and a failed run writes
 # none, so a missing day stays no data rather than a zero.
+# `vibe-talk understanding-report --days 7 --day YYYY-MM-DD --json <state>`
+# exports the aggregate a daily measurements page formats (#3457): counts,
+# rates, denominators, reasons and versions, with series that aren't
+# comparable kept apart and no channel, term or message text. A
+# series names the summary's winner and the set of winners that
+# actually answered, backend, dialect and model, never the configured
+# first backend, so a week a fallback wrote breaks the series under
+# its own name. Mixed runs pool by that pair alone, whatever role or
+# share a fallback held, and records that predate attribution read as
+# unattributed. The
+# counter-measures ride beside the language rates — cited shown unread
+# messages, summary terms, the reviewed share, logged WTF? presses and
+# definition requests still unanswered. Term names stay in the glossary
+# panel's folded ledger behind the sign-in, and in the local text report
+# under --terms.
 # daily_channels = []
 # daily_max_messages = 500    # 1 to 2000 messages read from the cache for one summary
-# daily_glossary_terms = 3    # 0 to 10 unknown terms tried per channel per day
-# daily_ask_coding_agent = false
+# daily_glossary_terms sizes two budgets, not one. Learning looks up at
+# most that many terms, unknowns first and then terms the draft used, and reading standing terms' prose answers
+# spends a separate budget of the same size at up to three model calls a
+# term, so a run can work on twice the number and an unanswered batch
+# can't stall the next day's learning. Answer fences and settled checks
+# are free for every standing term, since neither spends a model call.
+# Zero keeps the summary and skips the glossary cycle, repair included.
+# daily_glossary_terms = 3    # 0 to 10, for each of the two budgets above
+# daily_ask_coding_agent = true   # absent: on for fresh Daily state, off where state already exists
+# Asking also needs daily_definition_request_channels (#3454): the daily
+# channels whose chat bridge configures this bot in its system sender
+# class, by id or * pattern. Chat carries no handshake, so this is the
+# operator's assertion about the other side. A channel left out posts
+# nothing and records its terms unattempted as sender_class_not_configured,
+# which is what keeps an older bridge from ever meeting a request.
+# daily_definition_request_channels = []
+# One UTC day carries at most daily_definition_request_envelopes request
+# envelopes per channel, backlog and today's batch together, oldest
+# first. The count stands in Daily's state rather than in a run, since a
+# slow pass can post after midnight and the next attempt falls on that
+# same UTC day; failures that may have landed pay into it too. Keep it no
+# higher than the bridge's daily_request_cap (16 by default there too):
+# an envelope the bridge refuses isn't re-offered, so its terms would
+# stand out their bound having spent an attempt.
+# Excerpts in a request never cross channels, whatever retrieval saw.
+# daily_definition_request_envelopes = 16   # 1 to 32 envelopes per channel per UTC day
 #
 # WTF lookup log (#2232): every WTF? lookup appends one JSON line (the selection, each search and
 # its hit count, candidate ids, the answer or the kind of miss, timings; never a token) under

@@ -7668,7 +7668,10 @@ lines, so the row stays one row — and the tooltip says what the mode does and 
 - **Hide read**: read messages are left out, the queue it always was.
 
 What counts as read is one rule for every mode, so Fold read collapses exactly what Hide read
-hides. On Main, a message whose thread holds unread replies, or new ones the page has not loaded, is
+hides. System messages are neither, though (`#3469 system-messages-page`; see "System messages"
+below): this server's own infrastructure carries no read state, so a shown system row isn't dimmed,
+Fold read leaves it standing between the runs around it, while no unread
+count, key or autoplay sweep wants it either. On Main, a message whose thread holds unread replies, or new ones the page has not loaded, is
 kept by both, as though it were unread itself (`#222 unread-replies`; see "A message's replies can be gathered under it" above). The mode is kept with the rest of the UI state; a record written before the modes, which
 says only whether Hide read was on, is read as Hide read or Show read.
 
@@ -8880,6 +8883,73 @@ a failure should show more rather than hide more.
 This is this app's own read state, like Done. The source chat service's read cursor is not moved,
 and the upstream-read route is not involved.
 
+### System messages
+
+`#3469 system-messages-page`, the page's half of `#3453 vibe-talk-system-messages`. This app
+sometimes talks in a channel on its own business — a weekly thread asking what a term means here,
+and the answers that come back. That isn't news, and it isn't noise either, which is why it stands
+beside the rules above rather than inside them: a placeholder counts as read, while infrastructure
+carries no read state at all. The server alone classes its own threads and leaves the whole thread
+out by default, rows and counts alike, on every surface that lists or counts a channel.
+
+**Show system messages**, in Settings under Messages, asks for the thread back where it stands. The
+choice is synced (`vibe-talk.voice.show-system-messages`, off unless it says `"1"`) rather than
+kept per device, since it decides how messages are shown, and the page translates it into
+`include_system=true` on its flagged reads and stream attaches, omitting the flag while it's off.
+Nothing was archived in the meantime, so a week later the whole exchange is there, in Main, All,
+the thread list, the picker and search.
+
+**Toggling isn't a refresh.** Hidden, the server never sent the rows, so there's nothing on the
+page to unhide; shown, every cover was drawn over them. Moving the switch — here, or on another
+device the sync hears from — therefore drops what a read proved (covers, cursors, held contexts,
+search walks), purges the canon explicitly where it's hiding, and reads the
+channel again from no cover. A read already on the wire belongs to the old state, so the central
+client discards its answer, success or failure alike, and asks again under a bound of that
+replacement's own: a late answer of a flagged read can't put hidden rows back, or keep shown ones
+out. An open transcript day goes synchronously before its re-read, timer and cursor included,
+and a pin write already on the wire is judged by the state standing when its answer lands.
+System rows never enter the message cache in either state, and the UI record strips a system
+thread's summary as it writes, keeping only the id, which together make showing them a real
+refetch by construction. Drafts, bookmarks, hues and your own Done aren't touched, and
+Discuss, the Daily summary and Documents don't move, since their exclusion isn't the toggle's to
+undo; a summary says how much it left out instead.
+
+**Shown, it's marked in words and nothing else changes.** A System chip stands in the meta line,
+beside Pinned's, with the server's kind in its tooltip, and the row keeps full strength because
+dimming already means read. It isn't unread, so row counts follow the rows while unread never
+includes it — no count, card count, picker badge, arrival chip, `n` or Shift+arrow, Unread chip
+or autoplay sweep in either direction wants it, in a plain channel as readily as a threaded one,
+and the toggle itself invents no arrival — and it isn't read, so Fold read leaves it standing and
+there's no Done to give it: `e`, a swipe and Through here leave it alone, while Shift+O
+folds it without marking it. You can still tap one to hear it, since an explicit request is yours,
+and hearing it whole doesn't grey it. Replying in such a thread surfaces it as ordinary work for
+good, because then it's yours too. A transcript day's reference to a definition answer wears the
+same chip, and its card folds back with Close rather than Done, since it never dismissed anything.
+Hide read isn't in the mode cycle any more (`#1168 read-toggle-two-way` loads a saved Hide as
+Fold), so there's no live hiding for this traffic to be kept from; the read predicates answer
+"not read" all the same, which is what a mode coming back would meet.
+
+A link to a thread the server positively says holds nothing here shows the channel instead, with
+the reason on the status line. The route names a hidden thread in its notice — a system thread,
+with the switch that opens it, or a transcript, with where it opens — and the page relays that,
+while a deleted one and one that never existed keep the plainer words, since that answer can't
+tell those apart. Rows already drawn end the check at once, so a cached thread reading slowly
+behind its rows doesn't hold a message link standing on screen, and an ordinary thread this
+device has never cached still opens by id, since not yet known isn't gone.
+
+**An older server says so.** The switch is live only where client-config reports
+`system_messages_supported`; otherwise it stands disabled and unticked, with its reason beside it,
+rather than promising a clear feed a server that can't class its own threads hasn't given you. The
+kept choice survives and comes back where the server can act on it — but upgrade and restart the
+server before its clients all the same, since the flagged CLI tools refuse a server without the
+capability outright (0.40.0's changelog entry says why).
+
+`make -C vibe-talk system-messages-browser` runs the whole thing against the real server, which
+classes a genuine weekly thread from its title: the server's own answers first, hidden without the
+flag and stamped with it, then the page hidden by default, shown from Messages where it stands,
+hidden whole and refetched, and an older server's disabled switch. `SCREENSHOTS=dir` keeps the
+phone and desktop stills in both themes, the switch and the shown thread in each, with BUILD.txt.
+
 ### Pinned messages
 
 The owner asked for "our own concept of 'pin message'": a message to find again later. **Pin
@@ -9759,7 +9829,7 @@ the groups sit as rows inside a handful of sections, and each section is the car
 | Section | Holds |
 |---|---|
 | **Voice agent** | Sending (ask before the agent sends — first, where it is looked for), Instructions, Resuming, Arriving messages during a call, Reading full messages in channel view, Canned prompts, Microphone, and the provider's console link |
-| **Messages** | Your own messages, Mark-read automatically, Combining messages, Rich headers, Recently dismissed |
+| **Messages** | Your own messages, Mark-read automatically, Show system messages, Combining messages, Rich headers, Recently dismissed |
 | **Channels** | the per-channel box: rename, hide from the picker, remove, add, browse, clear unread upstream — for one channel, or for all of them (`#349 channel-settings-all`) — and Who is who for the channel chosen (`#402 who-is-who-channel-box`); with several chat services, a Service picker first (`#355 provider-grouped-channels`); under the box, the removed channels, folded (`#401 hidden-channels-fold`) |
 | **Screen and keys** | Text size, Reading width, Control bar, Opening links, Message loading, Typing, Keyboard |
 | **Storage and connection** | Stored conversations, Saved messages on this server (the message cache's switch, its Erase and what it holds; shown only to the write token, and only when client-config carries `message_cache` — `#208 persistent-cache`), Token, Connection status |

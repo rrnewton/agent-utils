@@ -2404,12 +2404,134 @@ pub struct GlossaryLookupRequest {
 /// The source link of one glossary entry, for the popover.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GlossarySourceView {
-    /// `message` or `document`.
+    /// `message`, `document`, or `link` for an outside definition site.
     pub kind: String,
-    /// In-app href the popover's source link follows.
+    /// In-app href, document key or `https` address, as `kind` says.
     pub href: String,
     /// Human label, e.g. `message, Tue 09:51`.
     pub label: String,
+}
+
+/// One observed use of a term, as the page shows it.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct GlossaryUseView {
+    /// When the message was written, in Unix milliseconds.
+    pub at_ms: i64,
+    /// The message, linked in-app.
+    pub source: GlossarySourceView,
+}
+
+/// One dated meaning of a term (`#3456 dated-glossary-definitions`).
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct GlossaryMeaningView {
+    /// One-line definition.
+    pub definition: String,
+    /// The definition site, when one can still be named.
+    pub source: Option<GlossarySourceView>,
+    /// `reviewed` or `dynamic`.
+    pub origin: String,
+    /// Where the interval starts, in Unix milliseconds. Absent for a
+    /// reviewed entry, which stands at every date.
+    pub from_ms: Option<i64>,
+    /// The date an answer named, `YYYY-MM-DD`, where the interval
+    /// starts there. Shown as written.
+    pub from_date: Option<String>,
+    /// Whether `from_ms` is a definition date rather than the instant
+    /// recording started.
+    pub start_known: bool,
+    /// Where the next meaning takes over, where one does.
+    pub until_ms: Option<i64>,
+    /// The next meaning's named date, where its interval starts there.
+    pub until_date: Option<String>,
+    /// Whether `until_ms` is the next meaning's definition date rather
+    /// than the instant a clamped replacement was recorded, so the
+    /// page doesn't call a recording a redefinition.
+    // Required on purpose, although the page defends its absence: this
+    // schema describes what a sender emits, this server always emits
+    // it, and making it optional would be a protocol change to describe
+    // an older server the page reads with plain `api` rather than
+    // through these validators. The cost is that a validator built from
+    // this schema refuses that older server's meanings.
+    pub until_known: bool,
+    /// Terms this meaning's own text depends on.
+    pub dependencies: Vec<String>,
+    /// Observed uses inside this interval. Endpoints per Daily run,
+    /// so this counts observations, never every message.
+    pub uses: usize,
+}
+
+/// A proposed redefinition nobody has decided.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct GlossaryProposalView {
+    /// The proposed meaning, where a signal carried one.
+    pub definition: Option<String>,
+    /// The site it rests on.
+    pub source: Option<GlossarySourceView>,
+    /// Why it was proposed, strongest first.
+    pub signals: Vec<String>,
+    /// Whether a person has to decide it.
+    pub requires_person: bool,
+}
+
+/// One dependency the server checked for a definition
+/// (`#3462 wtf-grounding-page`).
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct GlossaryDependencyView {
+    /// The term the definition leans on, as written.
+    pub term: String,
+    /// `grounded`, `dangling` or `unattempted`. A checked term can
+    /// still read unattempted where the bound left its own
+    /// dependencies unchecked.
+    pub status: String,
+    /// Why it dangles or wasn't finished: `no_definition`, `cycle`,
+    /// `missing_dependency`, `inaccessible_source` or
+    /// `closure_bound`. Absent where it holds.
+    pub reason: Option<String>,
+    /// `reviewed` or `dynamic`, where a definition stands.
+    pub origin: Option<String>,
+    /// Its one-line definition, where one stands, so the row opens
+    /// in place without another request.
+    pub definition: Option<String>,
+    /// Its source, where the definition names one. The row's status
+    /// says whether the server could still link it; a message the
+    /// disposable cache dropped may still open upstream, so the
+    /// address isn't thrown away with the verdict.
+    pub source: Option<GlossarySourceView>,
+    /// One for a term the definition itself names, and so on.
+    pub depth: usize,
+}
+
+/// Whether a definition's dependencies hold, checked by the server
+/// over a bounded closure (`#3462 wtf-grounding-page`).
+///
+/// The page can't rebuild this: a term nobody defined isn't in the
+/// term list at all, and which meaning of a dependency stood depends
+/// on the instant being asked about. `grounded` means no registered
+/// or answer-named term is left in the closure, which still
+/// undercounts pidgin nobody has registered yet.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct GlossaryGroundingView {
+    /// `grounded`, `dangling` or `unattempted`. A proven dangling
+    /// dependency decides the verdict even where the bound left
+    /// other work unchecked, because checking more couldn't close
+    /// that one; only an otherwise-clean closure reads unattempted.
+    pub status: String,
+    /// Why it dangles or wasn't finished, in the dependency rows'
+    /// vocabulary. Absent where it holds.
+    pub reason: Option<String>,
+    /// Dependencies checked, direct ones first and each once, at
+    /// most the server's bound of them.
+    pub dependencies: Vec<GlossaryDependencyView>,
+    /// Distinct dependencies the walk reached the name of and the
+    /// bound left unchecked. Their own dependencies weren't read,
+    /// so this is the known remainder rather than everything more
+    /// checking would have found.
+    pub unattempted: usize,
+    /// The instant the meanings were selected at, in Unix
+    /// milliseconds, where a dated check asked for one. Absent for
+    /// the standing glossary. Source links are checked now either
+    /// way, since the cache can't say what it held then.
+    pub at_ms: Option<i64>,
 }
 
 /// One known glossary term as served to the page.
@@ -2417,20 +2539,44 @@ pub struct GlossarySourceView {
 pub struct GlossaryTermView {
     /// The term as displayed.
     pub term: String,
-    /// One-line definition.
+    /// The standing one-line definition.
     pub definition: String,
-    /// The best source link, when the entry has one.
+    /// The standing meaning's source, when it has one.
     pub source: Option<GlossarySourceView>,
     /// `reviewed` (committed or per-channel file) or `dynamic` (WTF-learned).
     pub origin: String,
     /// Only the exact case links in message text.
     pub case_sensitive: bool,
+    /// Every dated meaning, oldest first, the standing one last. A
+    /// reviewed term carries exactly one, undated, because reviewed
+    /// wins at every date.
+    pub meanings: Vec<GlossaryMeaningView>,
+    /// Proposed redefinitions awaiting a decision. A proposal is
+    /// never a meaning, so it stands beside them rather than in them.
+    pub proposals: Vec<GlossaryProposalView>,
+    /// The first use this server observed in this channel.
+    pub first_seen: Option<GlossaryUseView>,
+    /// The latest use this server observed in this channel.
+    pub latest_seen: Option<GlossaryUseView>,
+    /// Whether the standing meaning's dependencies hold (`#3462`).
+    /// A term whose source moved, or whose definition leans on a
+    /// term nobody defined, still serves — the reader may want its
+    /// history, or to delete it — but it doesn't serve as known:
+    /// this is what the link in a message, the popover and the
+    /// glossary panel read before saying anything about it. An
+    /// earlier meaning's verdict isn't in here, because which
+    /// meaning of a dependency stood changes inside an interval;
+    /// the grounding route answers for one instant.
+    pub grounding: GlossaryGroundingView,
 }
 
 /// The answer of one WTF lookup.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct GlossaryLookupResponse {
-    /// `found` or `not_found`.
+    /// `found`, `not_found`, `evidence` for a retrieval probe, or
+    /// `unattempted` where the model budget ran out first. The last
+    /// one isn't a miss: it says nothing about whether a definition
+    /// stands (`#3462`; it used to travel as `not_found`).
     pub state: String,
     /// The chosen logical term (may be shorter than the selection).
     pub term: String,
@@ -2444,6 +2590,106 @@ pub struct GlossaryLookupResponse {
     pub saved: bool,
     /// Why nothing was found, when `state` is `not_found`.
     pub reason: Option<String>,
+    /// Whether the found definition's dependencies hold (`#3462`).
+    /// The press checks a bounded closure over the glossary as it
+    /// stands, the definition it just filed included, and spends no
+    /// model call on a dependency: the selected term comes back as
+    /// soon as it's sourced, with what its words lean on said beside
+    /// it rather than a one-step result reading as understood.
+    /// Absent where nothing was found.
+    pub grounding: Option<GlossaryGroundingView>,
+}
+
+/// The answer of `GET /api/v1/channels/{channel_id}/glossary/grounding`:
+/// whether one term's dependencies held at one instant (`#3462`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct GlossaryGroundingResponse {
+    /// The term as displayed.
+    pub term: String,
+    /// The bounded closure, with the instant its meanings were
+    /// selected at.
+    pub grounding: GlossaryGroundingView,
+}
+
+/// One term a Daily run couldn't call understood (`#3457
+/// understanding-metric-report`), as the authenticated drill-down
+/// names it. The daily page's export carries none of this: a rate
+/// says there's a problem, and these names are for the person who
+/// has to fix it, behind the page's own credential.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct GlossaryUnderstandingTermView {
+    /// The term as the run met it.
+    pub term: String,
+    /// Occurrences in the bodies the model was shown.
+    pub occurrences: usize,
+    /// Whether the model itself reported it unknown.
+    pub unknown: bool,
+    /// `reviewed` or `learned`, where a definition stands.
+    pub origin: Option<String>,
+    /// The metric's exact status: `reported_unknown_defined`,
+    /// `dangling`, `capped`, `ineligible` or
+    /// `unmeasured_no_unknown_heading`.
+    pub status: String,
+    /// Why it dangles, where it does.
+    pub reason: Option<String>,
+    /// Whether the warm-up the model saw carried it. Absent from a
+    /// record an older build wrote, which didn't say.
+    pub in_warmup: Option<bool>,
+}
+
+/// One Daily run in the drill-down.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct GlossaryUnderstandingRunView {
+    /// ET day the period ended on, `YYYY-MM-DD`.
+    pub day: String,
+    /// Period start, Unix milliseconds.
+    pub period_start_ms: i64,
+    /// Period end, Unix milliseconds.
+    pub period_end_ms: i64,
+    /// `summarised`, `empty`, `quiet_unproven` or `other`.
+    pub outcome: String,
+    /// A fetch or chunk bound cut the period.
+    pub truncated: bool,
+    /// `reported`, `capped`, `unreported` or `not_applicable`.
+    pub measurement: String,
+    /// `summary` or `merge`, where a summary stood.
+    pub unknowns_source: String,
+    /// Extractor the run was counted under.
+    pub extractor: String,
+    /// Who answered the run's model calls, by role where they
+    /// differed (`#3457`). A record that predates attribution reads
+    /// as unattributed beside its configured model, because nobody
+    /// can reconstruct the winner from it.
+    pub attribution: String,
+    /// Bodies the model was shown.
+    pub shown_messages: usize,
+    /// Unknown terms the run kept, meaningful only where it reported.
+    pub unknown_terms: usize,
+    /// Candidates the run judged, grounded ones included.
+    pub candidates: usize,
+    /// Terms that need attention, bounded. Grounded terms aren't
+    /// here; the glossary list beside this section carries them.
+    pub terms: Vec<GlossaryUnderstandingTermView>,
+    /// Attention terms past the bound, counted rather than dropped
+    /// in silence.
+    pub terms_omitted: usize,
+}
+
+/// The answer of `GET
+/// /api/v1/channels/{channel_id}/glossary/understanding`: what this
+/// channel's recent Daily runs couldn't understand, newest first
+/// (`#3457`). Write scope, like the Discuss record itself, because
+/// these are the channel's own unknown words rather than definitions
+/// already served at read scope.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct GlossaryUnderstandingResponse {
+    /// ET days the window covers.
+    pub days: u32,
+    /// Runs in the window, newest first. Empty is no Daily run, not
+    /// a week everything was understood.
+    pub runs: Vec<GlossaryUnderstandingRunView>,
+    /// Record lines that didn't parse.
+    pub torn_lines: usize,
 }
 
 /// The answer of `GET /api/v1/glossary/terms`: every term the page links.
@@ -2600,9 +2846,15 @@ pub struct CatchupResponse {
     /// them collapsed. Absent from an older server, and when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unknown_terms: Vec<String>,
-    /// Which backend answered, said out loud so a page can never imply a model it did not get.
+    /// Which backend wrote the standing text, said out loud so a page can never imply a model it
+    /// did not get. Empty where the server wrote the words itself and called no model (`#3457`).
     pub backend: String,
-    /// The model it asked.
+    /// The wire dialect that call spoke, where its backend has one: `anthropic` or `vertex` on
+    /// `messages_api` (`#3457`). Absent elsewhere, and absent from an answer an older server
+    /// gave, whose dialect nobody recorded — a page mustn't call that one Anthropic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<String>,
+    /// The model that answered, empty where its backend named none.
     pub model: String,
     /// How the read spent its time.
     pub stamp: CatchupStamp,
@@ -2642,9 +2894,13 @@ pub struct DiscussSummary {
     pub text_html: String,
     /// Terms the answer said it did not understand.
     pub unknown_terms: Vec<String>,
-    /// Which backend answered.
+    /// Which backend wrote the standing text.
     pub backend: String,
-    /// The model it asked.
+    /// The wire dialect that call spoke, where its backend has one (`#3457`). Absent in records
+    /// saved before the field existed, whose `messages_api` therefore names no provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<String>,
+    /// The model that answered, empty where its backend named none.
     pub model: String,
     /// How the read spent its time.
     pub stamp: CatchupStamp,
@@ -2969,6 +3225,16 @@ fn roots(generator: &mut schemars::SchemaGenerator) -> Vec<schemars::Schema> {
         // `#3510 discord-short-links`. Appended, for the same reason.
         generator.subschema_for::<RenderedBodiesRequest>(),
         generator.subschema_for::<RenderedBodiesResponse>(),
+        // `#3462 wtf-grounding-page`. The glossary's bodies were never
+        // roots, so the schema said nothing about what the page reads
+        // here and a field could move without a reviewable diff.
+        generator.subschema_for::<GlossaryLookupRequest>(),
+        generator.subschema_for::<GlossaryLookupResponse>(),
+        generator.subschema_for::<GlossaryTermsResponse>(),
+        generator.subschema_for::<GlossaryGroundingResponse>(),
+        // `#3457 understanding-metric-report`: the authenticated
+        // drill-down behind the daily page's aggregate.
+        generator.subschema_for::<GlossaryUnderstandingResponse>(),
     ]
 }
 

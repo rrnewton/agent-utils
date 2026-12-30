@@ -170,6 +170,7 @@ export interface SearchRowsDependencies {
   renderReplyLinks(): void;
   renderOlderControl(): void;
   scheduleServerSearch(): void;
+  captureCredential?(): () => boolean;
   /** `#1913`: retire bucket chips earned by an older query (O(1), no fetch). Optional for doubles. */
   /** `#2256`: `loadedHits` is how many loaded rows the fast pass stood for the words. */
   retireStaleBuckets?(loadedHits?: number): void;
@@ -500,8 +501,13 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
    * on its way, and a waiting card, which holds no messages of its own —
    * has no read state to fail: `rowIsRead` already answers that it isn't
    * read, so this doesn't walk the row's messages a second time to learn
-   * the same thing. The call's own list isn't the channel's, so the toggle
-   * (which only stands over the channel) never empties a transcript it was
+   * the same thing. Shown infrastructure is the one exception (`#3469`):
+   * it isn't read either, but not-read isn't unread any more, so a system
+   * row or card doesn't stand or count here — the far hits already answer
+   * that way through `stillToDo`, and the two halves of one search have to
+   * agree. Asking `rowIsUnread` instead would lose the rows that stand for
+   * no message, which this keeps on purpose. The call's own list isn't the
+   * channel's, so the toggle (which only stands over the channel) never empties a transcript it was
    * left on over.
    *
    * A keystroke pays this only for a row the words already matched
@@ -512,6 +518,7 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
    */
   function rowUnread(row: Element, id: string): boolean {
     if (id === "transcript") return true;
+    if (row.getAttribute("data-system") === "true") return false;
     if (row.hasAttribute("data-thread-read")) return false;
     return !deps.rowIsRead || !deps.rowIsRead(row);
   }
@@ -799,6 +806,8 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
   }
 
   function applySearch(): void {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return;
     // `#2200`: a settled pass whose every input is unchanged since a pass
     // earlier in the SAME task is not run again. Place-keeping after a
     // settled pass takes the reader to the newest, whose jump-clearing
@@ -955,6 +964,9 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     if (deps.view() === "discord") deps.renderOlderControl();
     if (!deps.side()) renderSearchInAll();
     if (!deps.side()) deps.scheduleServerSearch();
+    // Scheduling can forget nested here (`#3469`); this pass's counts
+    // don't then word the emptiness of the cleared list.
+    if (!stands()) return;
     // `#3506`: an emptied list under Unread only says so in the toggle's own
     // words, the other filters standing with it named too, because "none
     // match" alone would leave the reader to guess which filter emptied it.

@@ -2,6 +2,7 @@
 // interface. `#624 voice-page-modularity`, plan step 16.
 
 export { childByClass, nodeWithin, replyRowOf, shownNode } from "./tree.ts";
+export { dressSystemMark, systemChip } from "./systemchip.ts";
 export { firstMeaningfulVisible, MEANINGFUL_VISIBLE_PX } from "./firstvisible.ts";
 export { centrePopupOver, centredPopupLeft } from "./popup-position.ts";
 export { elementIn, focusLost, focusMinimally, setFocusReveal } from "./shell.ts";

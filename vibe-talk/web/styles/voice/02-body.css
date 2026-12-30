@@ -979,6 +979,11 @@
   white-space: nowrap;
 }
 
+/* `#3469`: the System chip in that foot keeps a little room from the replies chip. */
+.thread-card-foot > .system-chip {
+  margin-inline-end: 0.6rem;
+}
+
 /* `#2812`: the marker and chip in one non-wrapping foot. Unbound, the foot is the chip's
    own box at the row's end (today's geometry); bound, the foot grows and the title stops
    growing, so the marker fills the free space on whichever line the chip lands. The

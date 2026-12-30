@@ -375,6 +375,16 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
    * up with yet can't send it back into the same thread or inflate the banner with it.
    */
   const stillUnread = (row: HTMLElement, spent?: ReadonlySet<string>): boolean => {
+    // `#3469 system-messages-page`: the sweep steps over infrastructure in
+    // both directions, and the turn banner doesn't count it, since both
+    // read this one question. The work below would come back empty anyway —
+    // direct work is `stillToDo`, and a card's thread fold answers nothing
+    // for a system thread, which is the case worth naming because a card
+    // always asks after its thread while a Main root asks only under its
+    // unread chip. Said outright all the same, so no count the page hasn't
+    // caught up with can send a sweep into a weekly envelope, and so a
+    // system card doesn't walk the store for a pass it doesn't need.
+    if (row.getAttribute("data-system") === "true") return false;
     if (row.hasAttribute("data-card") ? row.hasAttribute("data-thread-read") : deps.rowIsRead(row)) return false;
     if (!deps.autoplayRow) return true;
     const work = deps.autoplayRow(row);
@@ -403,6 +413,11 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
   HTMLElement | undefined => {
     if (measured.at === null || !deps.autoplayRow) return undefined;
     const row = measured.rows[measured.at]!;
+    // `#3469`: a read the reader started by hand on a system row finishes
+    // there, and the sweep carries on to the next ordinary unread rather
+    // than finding work in the row it stands on. Stepping over infrastructure
+    // means not choosing it, never stopping behind it.
+    if (row.getAttribute("data-system") === "true") return undefined;
     const work = deps.autoplayRow(row, leaving);
     return work.readable && !(work.thread && spent?.has(work.thread)) ? row : undefined;
   };

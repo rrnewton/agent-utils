@@ -15,6 +15,7 @@ export interface SettingsSyncViewDependencies {
     readonly READ_MODE_KEY: string;
     readonly MARK_OWN_KEY: string;
     readonly HIDE_EMPTY_KEY: string;
+    readonly SHOW_SYSTEM_KEY: string;
     readonly COMBINE_KEY: string;
     readonly RICH_HEADERS_KEY: string;
     readonly SUMMARIZE_COLLAPSED_KEY: string;
@@ -62,6 +63,8 @@ export interface SettingsSyncViewDependencies {
   readMode(value: string): void;
   markOwnRead(): void;
   hideEmptyMessages(): void;
+  /** `#3469`. Another device moved the system-messages switch: the page reads itself again. */
+  showSystemMessages(): void;
   combineMessages(): void;
   richHeaders(): void;
   summarizeCollapsed(): void;
@@ -109,6 +112,11 @@ export function mountSettingsSyncView(deps: SettingsSyncViewDependencies) {
           break;
         case deps.keys.HIDE_EMPTY_KEY:
           deps.hideEmptyMessages();
+          break;
+        // `#3469`: unlike its neighbours, this one can't be answered by drawing what's held
+        // again, and it says nothing on the status line — the reader here didn't ask.
+        case deps.keys.SHOW_SYSTEM_KEY:
+          deps.showSystemMessages();
           break;
         case deps.keys.COMBINE_KEY:
           deps.combineMessages();

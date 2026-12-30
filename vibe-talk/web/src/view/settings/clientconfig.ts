@@ -38,6 +38,7 @@ export interface ClientConfigLike {
     tail_restarts?: number; tail_last_error?: string | null; tail_conversations?: number } | null;
   upstream_read_mark_supported?: unknown;
   thread_names_supported?: boolean;
+  system_messages_supported?: boolean;
   discuss_available?: boolean;
   glossary_available?: boolean;
   providers?: unknown;
@@ -142,11 +143,25 @@ export interface ClientConfigDependencies {
   keyHints: { render(): void };
   /** Redraw the mode selector after the scope lands (`#3359`): its Shell row is the scope's. */
   syncModeSelector?(): void;
+  /**
+   * Whether this server understands system messages, as config just said (`#3469`). The feature
+   * records the fact, draws the switch, and treats a capability that arrives late as the toggle
+   * moving, because every read before it went unflagged whatever the switch said.
+   */
+  noteSystemMessagesSupported?(on: boolean): void;
 }
 
 /** What applying client-config is, to the page. */
 export interface ClientConfig {
-  apply(config: ClientConfigLike): void;
+  /**
+   * Put one answer into force, answering whether it finished (`#3469`).
+   * Several calls in here capture the credential, and a capture that
+   * notices another tab's replacement runs the whole forget before it
+   * returns — so `stands` is asked after each of them, and a config
+   * whose credential went midway stops where it stands rather than
+   * marking itself applied and saving its shell for the replacement.
+   */
+  apply(config: ClientConfigLike, stands?: () => boolean): boolean;
   /** Apply one summaries-health warning on its own (`#2722`): the live push's half of `apply`. */
   applySummarizerWarning(warning: string): void;
   renderPushDelivery(config: ClientConfigLike): void;
@@ -275,7 +290,7 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     renderHealthBanner();
   }
 
-  function applyClientConfig(config: ClientConfigLike): void {
+  function applyClientConfig(config: ClientConfigLike, stands: () => boolean = () => true): boolean {
     const speech = config.read_aloud;
     const effectiveSpeech = speech || {
       backend: "legacy",
@@ -297,6 +312,10 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     deps.readAloud().setReadAudioSource(
       deps.readAloud().storedReadAudioSource() || (deps.readAloud().witReadAloud ? "wit" : deps.readAloud().agentReadAloud ? "agent" : "device"), false);
     if (deps.readAloud().witReadAloud) void deps.readAloud().loadWitVoices();
+    // The voice catalogue captured the credential (`#3469`): a swap it
+    // noticed already ran the forget nested inside this apply, and
+    // nothing below is this config's to put into force.
+    if (!stands()) return false;
     deps.readAloud().applyReadSpeed(deps.readAloud().readSpeed);
     deps.providerFacts.setThreading(config.threading_supported === true);
     deps.channelDirectory.setCapability("threading", deps.providerFacts.threading());
@@ -304,6 +323,13 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     deps.channelDirectory.setCapability("broadcast", deps.providerFacts.broadcastSupported());
     // `#528 thread-card-markdown-and-cap`: whether a long first message's summary may be on its way.
     deps.serverFacts.setThreadNames(config.thread_names_supported === true);
+    // `#3469`: before the channel list, the provider and the stream below, so the stream this
+    // config starts already carries the flag and the read sign-in owes is the flagged one.
+    if (deps.noteSystemMessagesSupported) {
+      deps.noteSystemMessagesSupported(config.system_messages_supported === true);
+      // A late capability reaches the toggle and its pins read (`#3469`).
+      if (!stands()) return false;
+    }
     // `catchup-side-agent`: whether Discuss has a direct LLM summarizer to ask.
     deps.serverFacts.setDiscussAvailable(config.discuss_available === true);
     deps.serverFacts.setGlossaryAvailable(config.glossary_available === true);
@@ -369,16 +395,26 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     // them: an older one is never probed for a route it has not got.
     deps.settingsSync().setSupported(config.client_settings_supported === true);
     deps.fillChannelSelect("discord-channel");
+    // Filling the reading picker runs Documents' callback, which captures
+    // (`#3469`): the apply is judged whole, so it's asked again behind
+    // each fill, behind the box's three reads, and behind the composer
+    // restore, whose draft offer captures too. A recovery apply is
+    // exactly when a second swap is plausible, and the summary mode
+    // below mustn't read under a token this config never proved.
+    if (!stands()) return false;
     // `#355 provider-grouped-channels`. The Service picker before Settings' channel picker, which lists
     // that service's channels; the hidden list and the add form are that service's too.
     deps.channelSettings.fillServiceSelect();
     deps.fillChannelSelect("settings-channel");
+    if (!stands()) return false;
     deps.channelSettings.renderHiddenChannels();
     deps.channelSettings.renderAddChannelForm();
     // The picker has only just been given a value, and both halves of the box are scoped by it —
     // the render at load ran against an empty picker and listed nothing whatever was stored.
     deps.channelSettings.renderChannelBox();
+    if (!stands()) return false;
     deps.restoreChannelComposer();
+    if (!stands()) return false;
     // `#44 live-push`. The server says whether it is watching the channel at all, and how often
     // (`ProviderFacts.fromConfig`): without it a quiet channel and an unwatched one look the same.
     deps.providerFacts.fromConfig(config);
@@ -399,7 +435,11 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     if (deps.summaryRows.disabledByServer() && deps.summaryRows.mode()) deps.setSummaryMode(false);
     // ...and back on when the server can summarise again and the owner's setting still says so.
     else if (!deps.summaryRows.disabledByServer() && !deps.summaryRows.mode() && deps.storedSummarizeCollapsed()) deps.setSummaryMode(true);
+    // The summary mode can read, and the scroll tools can reapply a
+    // search (`#3469`): neither belongs to a credential that went.
+    if (!stands()) return false;
     deps.renderScrollTools();
+    if (!stands()) return false;
     deps.channelDirectory.setCapability("liveDelivery", deps.providerFacts.liveDelivery());
     deps.channelDirectory.setCapability("livePollSeconds", deps.providerFacts.livePollSeconds());
     // The picker already holds a channel; the flags above are the deployment's, and that channel's
@@ -408,6 +448,10 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     // The clear-unread control is offered only to a token that may change it (`deps.serverFacts.tokenScope`), on
     // a channel whose provider can, which `applyChannelProvider` has just settled.
     deps.upstreamClearBox.render();
+    // The second upstream render can start its read and forget nested
+    // here (`#3469`); the boxes that follow are local, but the cache box
+    // redraws the history box, which reads.
+    if (!stands()) return false;
     // `#46 conversation-replay`. What the SERVER permits, which is not the same as what the reader
     // has asked for — and the screen has to be able to say which of the two is stopping it.
     deps.callResume.setAllowed(config.replay_enabled === true);
@@ -440,11 +484,23 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     // or stream of it has gone out yet, so the offer is issued before anything that could colour
     // those threads itself. Not awaited: sign-in does not wait on a colour offer, and the reads
     // that follow carry the server's answer either way (first writer wins there).
+    if (!stands()) return false;
     void deps.seedServerThreadHues(deps.selectedChannelId());
+    // The hue offer captured too (`#3469`). Where it noticed the
+    // replacement, the stream below would go out fresh under an
+    // unproved token, for a channel that token never chose.
+    if (!stands()) return false;
     // Started here rather than when the Discord view opens: PUSH TWO is the point of it, and an
     // arriving message has to be able to reach a call that is happening on the OTHER tab. Following
     // only the visible view would mean the relay was off precisely while the reader was talking.
     deps.startChannelStream(deps.selectedChannelId());
+    // The last check, before the two acts nothing later heals
+    // (`#3469`): marking this config applied tells recovery no proof
+    // is owed, and the shell is fingerprinted with the token held
+    // now, so a reload would restore these channels for it. A partial
+    // apply needs no undoing — the forget cleared the read surfaces,
+    // and the replacement's own proof overwrites the rest.
+    if (!stands()) return false;
     deps.serverFacts.markConfigApplied();
     deps.messageCache.saveCacheShell(config);
     // ...and the views chosen in channels it no longer lists, as their saved rows went: a thread's
@@ -454,6 +510,7 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
       deps.uiState.forgetChosen((channel) => !listed.has(channel));
       deps.saveUiState();
     }
+    return true;
   }
 
   return { apply: applyClientConfig, applySummarizerWarning, applyPostingIdentity, renderPushDelivery };

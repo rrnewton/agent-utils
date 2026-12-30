@@ -897,7 +897,7 @@ test("with a token saved, a reload never shows the sign-in form while the token 
   const refusedShown = [];
   const refused = reloadPage(new Map([[TOKEN_STORAGE_KEY, "write-token-eeeeeeeeeeeeeeee"]]), (p) => {
     noteSigninShown(refusedShown)(p);
-    p.clientConfig = errorResponse(401, "unauthorized", "token revoked");
+    p.clientConfig = errorResponse(401, "unauthenticated", "token revoked");
   });
   assert.deepStrictEqual(refusedShown, [], "the form came up before the server refused the token");
   await refused.settle();
@@ -934,7 +934,11 @@ test("a token replaced in another tab never inherits the rows this page is showi
 
   page.channelPage = async () =>
     json(200, { channel: CHANNEL, messages: [message({ id: "1253", content: "read by the new token" })], has_more: true });
-  await reReadChannel(page);
+  // `#3469` fold: recovery is the forget's own sign-in on a zero timer, not
+  // the poll forty-five seconds later, so no poll stands here to re-read with.
+  page.expireTimers(0);
+  await page.settle();
+  await page.settle();
   assert.deepStrictEqual(shownIds(page), ["1253"]);
   assert.deepStrictEqual(savedScopes(page)[scopeKey(CHANNEL.id)].messages.map((m) => m.id), ["1253"]);
 });
@@ -944,7 +948,7 @@ test("a refusal at start removes the snapshot it had already drawn", async () =>
   await signIn(first);
   await showDiscord(first, [message({ id: "1301", content: "revoked" })]);
   const page = reloadPage(first.storage, (p) => {
-    p.clientConfig = errorResponse(401, "unauthorized", "token revoked");
+    p.clientConfig = errorResponse(401, "unauthenticated", "token revoked");
   });
   assert.deepStrictEqual(shownIds(page), ["1301"]);
   await page.settle();
@@ -957,7 +961,7 @@ test("a refused channel read removes that credential's messages too", async () =
   const page = newPage();
   await signIn(page);
   await showDiscord(page, [message({ id: "1401", content: "no longer allowed" })]);
-  page.channelPage = errorResponse(401, "unauthorized", "token revoked");
+  page.channelPage = errorResponse(401, "unauthenticated", "token revoked");
   await reReadChannel(page);
   assert.deepStrictEqual(shownIds(page), []);
   assert.equal(page.storage.has(MESSAGE_CACHE_KEY), false);

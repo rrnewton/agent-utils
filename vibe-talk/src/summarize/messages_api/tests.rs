@@ -208,6 +208,40 @@ async fn summarise(under: &MessagesApiSummarizer, text: &str) -> Result<String, 
 }
 
 #[tokio::test]
+async fn a_lone_backend_names_its_dialect_in_the_one_spelling() {
+    // `#3457` review, against the loopback mock rather than a config
+    // value: a lone backend reported the hyphenated cache-key slug
+    // where failover reported `messages_api`, and neither said which
+    // provider answered. Both dialects serve the same model here,
+    // which is the pair that pooled seamlessly.
+    let mock = Mock::start(vec![]).await;
+    let files = Files::new("llm-dialect");
+    let mut labels = Vec::new();
+    for config in [anthropic(&mock, &files), vertex(&mock, &files)] {
+        let under = MessagesApiSummarizer::new(config);
+        // The cache key keeps its hyphen: moving that would throw
+        // every cached summary away for a spelling.
+        assert_eq!(under.backend(), "messages-api");
+        let done = under
+            .complete_prompt_with_meta("system", "prompt")
+            .await
+            .expect("the mock answers");
+        assert_eq!(done.backend, "messages_api");
+        labels.push(done.winner().label());
+    }
+    assert_eq!(
+        labels,
+        [
+            format!(
+                "messages_api (anthropic)/{}",
+                crate::config::DEFAULT_LLM_MODEL
+            ),
+            format!("messages_api (vertex)/{}", crate::config::DEFAULT_LLM_MODEL),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn the_anthropic_dialect_sends_the_key_the_version_and_a_body_with_no_tools() {
     let mock = Mock::start(vec![]).await;
     let files = Files::new("llm-anthropic");

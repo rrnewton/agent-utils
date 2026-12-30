@@ -36,7 +36,7 @@ export type {
 import { createListening } from "../dom/index.ts";
 import type { MessageLinkRef } from "../../foundation/index.ts";
 import type { CancelSignal, ClockPort } from "../../ports/index.ts";
-import { DISCUSS_DOCUMENTS_HINT, DISCUSS_UNAVAILABLE_HINT, createDiscussPanel, discussRefusal } from "./panel.ts";
+import { DISCUSS_DOCUMENTS_HINT, DISCUSS_UNAVAILABLE_HINT, createDiscussPanel, credentialStale, discussRefusal } from "./panel.ts";
 import type { CatchupAnswer, CatchupRequestBody, DiscussCoverage, DiscussFoldState, DiscussScope } from "./panel.ts";
 import {
   discussScopeKey,
@@ -70,6 +70,14 @@ export interface DiscussHistoryState {
   scope: DiscussScope;
   recordKey: string;
   snapshot: { scope: DiscussScope; answer: CatchupAnswer } | null;
+  /**
+   * Which credential pushed it (`#3469` review). Browser history
+   * entries can't be reached to clear them, and one can carry a whole
+   * answer, so this is a barrier rather than a clear: the forget moves
+   * the epoch and a restore refuses anything stamped before it. An
+   * entry with no stamp is the first epoch's, as it was when pushed.
+   */
+  epoch?: number;
 }
 
 /** `#1821 vibe-talk-discuss-state-persists`. Where Discuss stands, as kept on the device. */
@@ -129,7 +137,7 @@ export interface DiscussViewDependencies {
   /** `#1840`: the follow-up box's words as typed, for cross-device sync. */
   onFollowupTyped?(text: string, scope: DiscussScope): void;
   /** `#1840`: a follow-up went out; its synced draft is done. */
-  onFollowupCleared?(scope: DiscussScope): void;
+  onFollowupCleared?(scope: DiscussScope, text: string): void;
   /** `#1840`: the panel opened on a scope; offer its synced draft. */
   onDiscussOpened?(scope: DiscussScope): void;
   /** The channel on screen: the parent channel even in a thread. */
@@ -211,6 +219,8 @@ export interface DiscussViewDependencies {
   now?(): number;
   /** `#3202`: the panel's preview-retry timers, forwarded. */
   clock?: ClockPort;
+  /** `#3469`: the credential one panel act belongs to, forwarded to the panel. */
+  captureCredential?(): () => boolean;
   /** `#1501 discuss-read-aloud-parity`. The shared read-aloud owner, forwarded to the panel. */
   readDocument?(doc: {
     key: string;
@@ -277,6 +287,16 @@ export interface DiscussView {
   refreshStrikes(ids?: readonly string[]): void;
   /** `#1531 discuss-top-bar-slim-fixed`. Read the summary on screen aloud whole; false with none. */
   readSummary(): boolean;
+  /**
+   * The credential is gone (`#3469` review): the bound scope goes, the
+   * panel forgets everything it read, and a history entry pushed
+   * before this won't restore. The device keeps the reader's coverage,
+   * folds, layout and kept panel state — none of that is this forget's
+   * to delete — but nothing restores from it in this session, and a
+   * `sync()` after this writes no channel label back into the closed
+   * panel. The next open is what starts Discuss again.
+   */
+  forget(): void;
 }
 
 /** Make the Discuss view from the page's thunks. Nothing is looked up yet. */
@@ -288,6 +308,12 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
   // summarizer, a refused identity or request): the button is drawn unavailable
   // from then on, saying that refusal's own words, as if the boot had said so.
   let refusedHint: string | null = null;
+  // `#3469` review: whether the forget has run since the last open, and
+  // which credential a history entry belongs to. The page runs its
+  // forgets in one pass and a sync may well follow this view's, so the
+  // view itself refuses the sync rather than trusting the order.
+  let forgotten = false;
+  let historyEpoch = 0;
 
   /** `#1812`. Whether the Documents major view is active, asked at the moment it is needed. */
   function documentsActive(): boolean {
@@ -351,6 +377,8 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
         ? deps.api(`/api/v1/channels/${encodeURIComponent(channelId)}/catchup`, { method: "POST", body })
         : Promise.reject(new Error("Discuss has no way to reach the server."));
     return asked.catch((error: unknown) => {
+      // A stale answer says nothing about the deployment.
+      if (credentialStale(error)) throw error;
       const refusal = discussRefusal(error);
       if (refusal?.standing) {
         refusedHint = refusal.hint;
@@ -403,6 +431,7 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
         scope: boundRaw,
         recordKey: discussScopeKey(boundScope),
         snapshot: panel.snapshot(),
+        epoch: historyEpoch,
       });
     } catch {
       // History refused: the in-memory snapshot still restores this session.
@@ -543,7 +572,7 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
     isOwnNow: (id: string) => deps.isOwnNow?.(id) ?? false,
     enterSends: () => deps.enterSends?.() ?? true,
     onFollowupTyped: (text, scope) => deps.onFollowupTyped?.(text, scope),
-    onFollowupCleared: (scope) => deps.onFollowupCleared?.(scope),
+    onFollowupCleared: (scope, text) => deps.onFollowupCleared?.(scope, text),
     onDiscussOpened: (scope) => deps.onDiscussOpened?.(scope),
     onBusy(on) {
       busy = on;
@@ -581,6 +610,7 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
     stopSpeaking: deps.stopSpeaking,
     now: deps.now,
     clock: deps.clock,
+    captureCredential: deps.captureCredential,
   });
 
   /** Where Discuss is aimed now: the open thread, else the channel in its current view. */
@@ -604,6 +634,7 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
 
   function open(): void {
     if (!available() || busy) return;
+    forgotten = false;
     const scope = scopeNow();
     // A same-scope reopen restores the answer on screen (Mod+8, Back):
     // no preview read, no model call. Any other scope starts fresh.
@@ -619,6 +650,7 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
 
   function openWith(scope: DiscussScope): void {
     if (!available() || busy) return;
+    forgotten = false;
     boundRaw = scope;
     boundScope = normalizeDiscussScope(scope);
     panel.openWith(scope);
@@ -649,13 +681,15 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
           // A host without the menu item keeps the bar button's way in.
         }
         drawAvailability();
-        try {
-          panel.setScope(scopeNow());
-        } catch {
-          // A host whose selection is not ready yet labels it at the first sync.
+        if (!forgotten) {
+          try {
+            panel.setScope(scopeNow());
+          } catch {
+            // A host whose selection is not ready yet labels it at the first sync.
+          }
+          // `#1821`: restore at once where the channel already stands; else sync retries.
+          tryRestorePanel();
         }
-        // `#1821`: restore at once where the channel already stands; else sync retries.
-        tryRestorePanel();
       }
       return {
         unmount() {
@@ -667,6 +701,13 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
       };
     },
     sync() {
+      // `#3469` review: until the next open, no scope. A sync here would
+      // aim the closed panel at the channel on screen again, title and
+      // all; the button still has to say why it's off where it stands.
+      if (forgotten) {
+        try { drawAvailability(); } catch { /* no button in this host */ }
+        return;
+      }
       // `#1821`: a just-restored panel is not judged by the sync that restored it.
       if (tryRestorePanel()) return;
       try {
@@ -730,6 +771,8 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
       if (record.discussOpen !== true || typeof record.scope !== "object" || record.scope === null) return false;
       // `#1812`: no entry point opens Discuss in Documents, Back included.
       if (!available() || busy) return false;
+      if ((record.epoch ?? 0) !== historyEpoch) return false;
+      forgotten = false;
       const scope = record.scope as DiscussScope;
       boundRaw = scope;
       boundScope = normalizeDiscussScope(scope);
@@ -761,5 +804,24 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
     dropToPartialForLink: () => panel.dropToPartialForLink(),
     refreshStrikes: (ids?: readonly string[]) => panel.refreshStrikes(Array.isArray(ids) ? ids : undefined),
     readSummary: () => panel.readSummary(),
+    forget(): void {
+      forgotten = true;
+      historyEpoch += 1;
+      // The bound scope goes before the panel closes (`#3469` review),
+      // or the close would keep the very scope being forgotten through
+      // `onOpenChange`. The device's kept panel state is the reader's
+      // and stands; `restoreDone` is what keeps this session from
+      // reopening on it, and the epoch above does the same for history.
+      boundRaw = null;
+      boundScope = null;
+      restoreDone = true;
+      panel.forget();
+      busy = false;
+      try {
+        drawAvailability();
+      } catch {
+        // No bar button in this host; the panel is already cleared.
+      }
+    },
   };
 }

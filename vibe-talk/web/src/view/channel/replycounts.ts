@@ -4,7 +4,7 @@
 // timing are as they were in the script. What the store holds of every thread's replies stays
 // core/channels' (`replyTallyOf`).
 
-import { allReachesThread, emptyTally, exactReplyCount, forgetRepliesLeftOut, replyTallyOf, repliesLeftOut, tallyRecord, threadOf, threadUnreadOf, unseenRepliesIn } from "../../core/channels/index.ts";
+import { allReachesThread, emptyTally, exactReplyCount, forgetRepliesLeftOut, replyTallyOf, repliesLeftOut, tallyRecord, threadOf, isSystemMessage, threadUnreadOf, unseenRepliesIn } from "../../core/channels/index.ts";
 import type { ChannelCanon, ReplyTally } from "../../core/channels/index.ts";
 import { countOf, filedThreadSlug, replyMarkerName, snippetLineOf } from "../../present/rows/index.ts";
 import { childByClass, replyRowOf } from "../../view/dom/index.ts";
@@ -461,7 +461,10 @@ export function createReplyCounts(deps: ReplyCountsDependencies): ReplyCounts {
         : thread.root ? String(thread.root.id) : null) : null;
     let tally: ReplyTally | null = null;
     return (message: Message) => {
-      if (deps.stillToDo(message) || deps.sentFromThisPage(message)) return true;
+      // `#3469`: infrastructure is kept outright. Hiding what's read — no live
+      // mode does, since a saved Hide loads as Fold — has nothing to hide in a
+      // row that was never the reader's to read.
+      if (isSystemMessage(message) || deps.stillToDo(message) || deps.sentFromThisPage(message)) return true;
       if (keptRoot !== null && String(message.id) === keptRoot) return true;
       if (!counting) return false;
       if (tally === null) tally = replyTally();
@@ -873,7 +876,7 @@ export function createReplyCounts(deps: ReplyCountsDependencies): ReplyCounts {
       if (drawn.has(id)) return true;
       const message = held.get(id);
       return elsewhere && Boolean(message) && !deps.inView(message, deps.selection().view, deps.selection().threadId) &&
-        !(deps.hidingRead() && !deps.stillToDo(message, deps.channelStore().current().dismissed));
+        !(deps.hidingRead() && !isSystemMessage(message) && !deps.stillToDo(message, deps.channelStore().current().dismissed));
     };
     // Drawn directly under the row it answers, at the head of its own row, with the arrow that meets it.
     // A bridge's members carry the bridge's adjacency (`#3363 vibe-talk-reply-bridges`), so replies

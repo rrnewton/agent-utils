@@ -840,6 +840,61 @@ def _selected_tags_for_paths(paths: list[str]) -> set[str]:
     return {step.tag for step in selected.steps}
 
 
+def test_the_definition_loop_fixtures_select_the_other_side() -> None:
+    """#3455: the recorded loop has no cross-crate dependency, so
+    freshness plus placement does the work, in that order. A producer
+    change selects its own suite and turns the exact fixture check
+    red, and regenerating then touches a path on the consumer's side,
+    which adds the other suite to the same diff.
+
+    Placement alone promises less than that, and this test says so
+    rather than leaving the READMEs to overclaim. Either fixture on
+    its own selects only its consumer, so a hand-edited fixture
+    doesn't run the side that generated it. The files also have to
+    exist: selection answers just as happily for a path nobody wrote.
+    """
+    requests = "rs/agentctl/tests/fixtures/definition-request/producer-transcript.json"
+    answers = "vibe-talk/tests/fixtures/definition_answers.json"
+    for fixture in (requests, answers):
+        assert (REPO_ROOT / fixture).is_file(), fixture
+        # A fixture nobody can parse isn't a loop either.
+        json.loads((REPO_ROOT / fixture).read_text(encoding="utf-8"))
+    bridge = {
+        "rust.agentctl.test",
+        "rust.chat-subscription.slack",
+        "rust.chat-subscription.discord",
+    }
+    groups, _b, components, _cb = selection_for([requests])
+    assert "agentctl" in components
+    assert bridge <= _selected_tags_for_paths([requests])
+    assert "vibe-talk" not in groups
+    assert "vibe-talk.test.unit" not in _selected_tags_for_paths([requests])
+    groups, _b, components, _cb = selection_for([answers])
+    assert "vibe-talk" in groups
+    assert "vibe-talk.test.unit" in _selected_tags_for_paths([answers])
+    assert bridge.isdisjoint(_selected_tags_for_paths([answers]))
+
+    # The sequence that actually closes it. Each producer's source
+    # selects the suite holding its freshness check, and the
+    # regenerated fixture beside that source brings in the consumer.
+    producer = "vibe-talk/src/definition_requests.rs"
+    assert "vibe-talk.test.unit" in _selected_tags_for_paths([producer])
+    together = _selected_tags_for_paths([producer, requests])
+    assert "vibe-talk.test.unit" in together and bridge <= together
+    answer_producer = "rs/chat-subscription-slack/tests/rescan.rs"
+    assert "rust.chat-subscription.slack" in _selected_tags_for_paths([answer_producer])
+    together = _selected_tags_for_paths([answer_producer, answers])
+    assert "vibe-talk.test.unit" in together and bridge <= together
+
+    # The README beside the transcript has to keep saying this, since
+    # a reader who believes placement runs both sides won't know why
+    # a hand edit is unsafe.
+    readme = (
+        REPO_ROOT / "rs/agentctl/tests/fixtures/definition-request/README.md"
+    ).read_text(encoding="utf-8")
+    assert "placement" in readme and "alone doesn't do the whole job" in readme
+    assert "hand-edited fixture wouldn't run the side that generated" in readme
+
 def test_examples_are_selected_by_their_sources_and_workspace_manifests() -> None:
     example_tags = {"examples.run.python", "examples.run.rust"}
 
@@ -4156,7 +4211,7 @@ def test_vibe_readers_are_derived_from_the_tests() -> None:
     mentions = {path: {n for n, text in texts.items()
                        if path.rsplit("/", 1)[-1] in text}
                 for path in exempt if path != "vibe-talk/Makefile"}
-    assert mentions == {'vibe-talk/Containerfile': {'vibe-talk/Cargo.toml', 'vibe-talk/tests/page_prebuilt.rs', 'vibe-talk/tests/containerfile.rs', 'vibe-talk/scripts/run.sh', 'vibe-talk/src/clock.rs', 'vibe-talk/scripts/test-run-sh.sh'}, 'vibe-talk/README.md': {'vibe-talk/tests/cache_bench.rs', 'vibe-talk/tests/link_url_chip_browser.py', 'vibe-talk/vibe-talk.example.toml', 'vibe-talk/scripts/run.sh', 'vibe-talk/tests/js/page/call.mjs', 'vibe-talk/src/documents.rs', 'vibe-talk/tests/root_page.rs', 'vibe-talk/tests/app_name.rs', 'vibe-talk/src/speakable.rs', 'vibe-talk/tests/js/page/links.mjs', 'vibe-talk/src/store/sqlite.rs', 'vibe-talk/build.rs', 'vibe-talk/tests/range_reads.rs', 'vibe-talk/tests/js/view/documents.test.mjs', 'vibe-talk/src/link_labels.rs', 'vibe-talk/src/render.rs', 'vibe-talk/tests/llm_summaries.rs', 'vibe-talk/tests/js/page/settings.mjs'}, 'vibe-talk/SETUP.md': {'vibe-talk/src/doctor.rs', 'vibe-talk/web/src/view/shell/welcome.ts'}, 'vibe-talk/CHANGELOG.md': {'vibe-talk/tests/js/view/documents.test.mjs', 'vibe-talk/tests/js/view/settings.test.mjs'}, 'vibe-talk/RELATED_WORK.md': set(), 'vibe-talk/QUICKSTART.md': {'vibe-talk/scripts/verify-deployment.sh', 'vibe-talk/tests/root_page.rs'}, 'vibe-talk/AGENTS.md': set(), 'vibe-talk/docs/ui-rules.md': {'vibe-talk/tests/boot_guard_browser.py'}, 'vibe-talk/systemd/vibe-talk-local-tts.service.example': set(), 'vibe-talk/vibe-talk.example.toml': {'vibe-talk/tests/root_page.rs', 'vibe-talk/tests/app_name.rs', 'vibe-talk/tests/llm_summaries.rs', 'vibe-talk/src/config.rs', 'vibe-talk/tests/slack_live_ingest.rs', 'vibe-talk/tests/slack_deployment.rs'}, 'vibe-talk/vibe-talk.env.example': {'vibe-talk/tests/root_page.rs', 'vibe-talk/scripts/test-run-sh.sh', 'vibe-talk/scripts/run.sh'}}
+    assert mentions == {'vibe-talk/Containerfile': {'vibe-talk/Cargo.toml', 'vibe-talk/tests/page_prebuilt.rs', 'vibe-talk/tests/containerfile.rs', 'vibe-talk/scripts/run.sh', 'vibe-talk/src/clock.rs', 'vibe-talk/scripts/test-run-sh.sh'}, 'vibe-talk/README.md': {'vibe-talk/tests/cache_bench.rs', 'vibe-talk/tests/link_url_chip_browser.py', 'vibe-talk/vibe-talk.example.toml', 'vibe-talk/scripts/run.sh', 'vibe-talk/tests/js/page/call.mjs', 'vibe-talk/src/documents.rs', 'vibe-talk/tests/root_page.rs', 'vibe-talk/tests/app_name.rs', 'vibe-talk/src/speakable.rs', 'vibe-talk/tests/js/page/links.mjs', 'vibe-talk/src/store/sqlite.rs', 'vibe-talk/build.rs', 'vibe-talk/tests/range_reads.rs', 'vibe-talk/tests/js/view/documents.test.mjs', 'vibe-talk/src/link_labels.rs', 'vibe-talk/src/render.rs', 'vibe-talk/tests/llm_summaries.rs', 'vibe-talk/tests/js/page/settings.mjs'}, 'vibe-talk/SETUP.md': {'vibe-talk/src/doctor.rs', 'vibe-talk/web/src/view/shell/welcome.ts'}, 'vibe-talk/CHANGELOG.md': {'vibe-talk/tests/js/view/documents.test.mjs', 'vibe-talk/tests/js/view/settings.test.mjs'}, 'vibe-talk/RELATED_WORK.md': set(), 'vibe-talk/QUICKSTART.md': {'vibe-talk/scripts/verify-deployment.sh', 'vibe-talk/tests/root_page.rs'}, 'vibe-talk/AGENTS.md': {'vibe-talk/src/glossary_references.rs'}, 'vibe-talk/docs/ui-rules.md': {'vibe-talk/tests/boot_guard_browser.py'}, 'vibe-talk/systemd/vibe-talk-local-tts.service.example': set(), 'vibe-talk/vibe-talk.example.toml': {'vibe-talk/tests/root_page.rs', 'vibe-talk/tests/app_name.rs', 'vibe-talk/tests/llm_summaries.rs', 'vibe-talk/src/config.rs', 'vibe-talk/tests/slack_live_ingest.rs', 'vibe-talk/tests/slack_deployment.rs'}, 'vibe-talk/vibe-talk.env.example': {'vibe-talk/tests/root_page.rs', 'vibe-talk/scripts/test-run-sh.sh', 'vibe-talk/scripts/run.sh'}}
 
 
 def test_embed_runs_its_dependents(

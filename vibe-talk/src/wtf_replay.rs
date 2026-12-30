@@ -7,7 +7,10 @@
 //! `--mode retrieval` stops before the model (no model call, deterministic),
 //! `--mode full` runs the model step but never saves an entry. It writes one run
 //! report; `compare` sets two reports side by side: hit rate, the lookups that
-//! flipped, and median and p95 lookup time.
+//! flipped, and median and p95 lookup time. `detect` measures stale-gloss
+//! detection (`#3456`) over one report and a glossary store, and it's the
+//! detector's only caller: nothing on the server runs it, and writing a
+//! proposal into a store takes an explicit flag here.
 //!
 //! Guards: the server must be a loopback address (`127.0.0.1`, `::1`,
 //! `localhost`) and its port must not be one of the `--deny-port` values
@@ -34,6 +37,9 @@ USAGE:
                              [--limit N] [--pace-ms N] [--deny-port PORT]...
                              [--out PATH] [--json]
     vibe-talk wtf-replay compare BEFORE.json AFTER.json [--json]
+    vibe-talk wtf-replay detect REPORT.json --state STATE_DIR
+                             [--labels LABELS.jsonl] [--reviewed GLOSSARY.md]...
+                             [--write-proposals] [--json]
 
 run       posts each lookup, misses first, to the local server as a probe
           (the server needs [summaries] wtf_probe = true). --log reads the
@@ -45,6 +51,17 @@ run       posts each lookup, misses first, to the local server as a probe
           holds the LOCAL server's own token; it is never printed.
 compare   hit rate before and after, the lookups that flipped, and median
           and p95 lookup time.
+detect    propose stale glosses from one run report beside the standing
+          meanings in a state directory (#3456). Detection never decides
+          and this is its only caller, so it stays off until somebody
+          measures it: --labels reads JSON lines {\"channel\", \"term\",
+          \"redefinition\"} and reports precision and recall over the terms
+          labelled, while no labels means those rates stay unmeasured.
+          --reviewed names a reviewed glossary file, whose terms need a
+          person to decide them. --write-proposals appends the proposals
+          to the store for `vibe-talk glossary-history decide`; without
+          it nothing is written. A --mode full report is the useful one,
+          since a retrieval probe produces no definition to disagree with.
 ";
 
 /// One lookup to replay.
@@ -63,6 +80,18 @@ pub struct ReplayCase {
     /// The logged outcome, when the case came from the log.
     #[serde(default)]
     pub logged_outcome: Option<String>,
+    /// How many times the log held this selection. Readers and Daily
+    /// together, since both write the log and neither is labelled
+    /// there; a terms file and an older report count one.
+    #[serde(default = "one")]
+    pub presses: usize,
+    /// The latest press, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_press_ms: Option<i64>,
+}
+
+fn one() -> usize {
+    1
 }
 
 impl ReplayCase {
@@ -101,6 +130,15 @@ pub struct CaseResult {
     /// HTTP status and error code for an `error` state.
     #[serde(default)]
     pub error: Option<String>,
+    /// The definition the replay produced, where it produced one. A
+    /// usage-only miss carries the model's coinage, which detection
+    /// reads as usage moving and never as a meaning to accept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
+    /// The definition site a found lookup rests on, dated where a
+    /// message dates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::glossary_lookup_log::LoggedSource>,
 }
 
 impl CaseResult {
@@ -199,15 +237,24 @@ pub fn cases_from_records(records: &[LookupRecord]) -> Vec<ReplayCase> {
         if record.probe.is_some() || record.selected.trim().is_empty() {
             continue;
         }
-        let case = ReplayCase {
+        let mut case = ReplayCase {
             channel: record.channel.clone(),
             selected: record.selected.trim().to_owned(),
             message_id: record.message_id.clone(),
             context: Some(record.context.clone()).filter(|c| !c.is_empty()),
             logged_outcome: Some(record.outcome.clone()),
+            presses: 1,
+            latest_press_ms: crate::glossary_history::instant_ms(&record.ts),
         };
         let key = case.key();
         let first = latest.get(&key).map_or(index, |(first, _, _)| *first);
+        // The latest record shapes the case, while every record counts
+        // as a press: recurrence is a detection signal, and deduping
+        // it away would leave the detector judging one press forever.
+        if let Some((_, held, _)) = latest.get(&key) {
+            case.presses = held.presses + 1;
+            case.latest_press_ms = case.latest_press_ms.max(held.latest_press_ms);
+        }
         latest.insert(key, (first, case, record.is_hit()));
     }
     let mut ordered: Vec<(bool, usize, ReplayCase)> = latest
@@ -248,6 +295,8 @@ pub fn cases_from_terms(text: &str) -> Vec<ReplayCase> {
             message_id: parsed.message_id,
             context: parsed.context,
             logged_outcome: None,
+            presses: 1,
+            latest_press_ms: None,
         };
         if !case.selected.is_empty() && !out.iter().any(|held| held.key() == case.key()) {
             out.push(case);
@@ -318,6 +367,24 @@ pub struct RunOptions {
     pub json: bool,
 }
 
+/// Parsed `detect` options.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectOptions {
+    /// The run report to judge.
+    pub report: PathBuf,
+    /// The state directory holding the glossary store.
+    pub state: PathBuf,
+    /// A person's labels, JSON lines.
+    pub labels: Option<PathBuf>,
+    /// Reviewed glossary files, whose terms need a person.
+    pub reviewed: Vec<PathBuf>,
+    /// Append the proposals to the store. Off unless asked, because
+    /// measuring a detector isn't turning it on.
+    pub write_proposals: bool,
+    /// JSON on stdout.
+    pub json: bool,
+}
+
 /// What the command line asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -325,6 +392,8 @@ pub enum Command {
     Help,
     /// Replay.
     Run(RunOptions),
+    /// Measure stale-gloss detection over one report.
+    Detect(DetectOptions),
     /// Compare two reports.
     Compare {
         /// First report.
@@ -366,6 +435,43 @@ pub fn parse_args(args: Vec<String>) -> Result<Command, String> {
                 after,
                 json,
             })
+        }
+        Some("detect") => {
+            let mut report: Option<PathBuf> = None;
+            let mut state: Option<PathBuf> = None;
+            let mut labels: Option<PathBuf> = None;
+            let mut reviewed: Vec<PathBuf> = Vec::new();
+            let mut write_proposals = false;
+            let mut json = false;
+            while let Some(arg) = args.next() {
+                let mut value = |name: &str| {
+                    args.next()
+                        .ok_or_else(|| format!("wtf-replay detect: {name} needs a value"))
+                };
+                match arg.as_str() {
+                    "--help" | "-h" => return Ok(Command::Help),
+                    "--state" => state = Some(PathBuf::from(value("--state")?)),
+                    "--labels" => labels = Some(PathBuf::from(value("--labels")?)),
+                    "--reviewed" => reviewed.push(PathBuf::from(value("--reviewed")?)),
+                    "--write-proposals" => write_proposals = true,
+                    "--json" => json = true,
+                    flag if flag.starts_with("--") => {
+                        return Err(format!("wtf-replay detect: unknown flag {flag}"));
+                    }
+                    path if report.is_none() => report = Some(PathBuf::from(path)),
+                    other => {
+                        return Err(format!("wtf-replay detect: unexpected argument {other}"));
+                    }
+                }
+            }
+            Ok(Command::Detect(DetectOptions {
+                report: report.ok_or_else(|| "wtf-replay detect needs a report".to_owned())?,
+                state: state.ok_or_else(|| "wtf-replay detect needs --state".to_owned())?,
+                labels,
+                reviewed,
+                write_proposals,
+                json,
+            }))
         }
         Some("run") => {
             let mut server: Option<String> = None;
@@ -491,6 +597,8 @@ async fn replay_one(
         ms: round_trip,
         searches: 0,
         error: None,
+        definition: None,
+        source: None,
     };
     match sent {
         Err(error) => {
@@ -508,6 +616,8 @@ async fn replay_one(
                             result.outcome = Some(diag.outcome);
                             result.engine = Some(diag.engine);
                             result.searches = diag.queries.len();
+                            result.definition = diag.definition;
+                            result.source = diag.source;
                             if diag.ms.total > 0 {
                                 result.ms = diag.ms.total;
                             }
@@ -679,6 +789,172 @@ fn read_report(path: &std::path::Path) -> anyhow::Result<RunReport> {
     serde_json::from_str(&text).with_context(|| format!("parsing the report {}", path.display()))
 }
 
+/// One report's lookups as detection reads them. A retrieval probe
+/// carries no definition, so it can only ever contribute presses.
+#[must_use]
+pub fn lookups_of(report: &RunReport) -> Vec<crate::glossary_detection::ReplayedLookup> {
+    report
+        .results
+        .iter()
+        .map(|result| crate::glossary_detection::ReplayedLookup {
+            channel: result.case.channel.clone(),
+            selected: result.case.selected.clone(),
+            term: result.term.clone(),
+            outcome: result
+                .outcome
+                .clone()
+                .unwrap_or_else(|| result.state.clone()),
+            definition: result.definition.clone(),
+            source: result.source.clone(),
+            presses: result.case.presses,
+            latest_press_ms: result.case.latest_press_ms,
+        })
+        .collect()
+}
+
+/// What `detect` found, as `--json` prints it.
+#[derive(Debug, Serialize)]
+pub struct DetectReport {
+    /// Replayed terms with a standing meaning.
+    pub eligible: Vec<crate::glossary_detection::Eligible>,
+    /// The proposals, written or not.
+    pub proposals: Vec<crate::glossary_history::ProposalEvent>,
+    /// The measurement against whatever labels were given.
+    pub score: crate::glossary_detection::DetectionScore,
+    /// Proposals newly appended to the store.
+    pub written: usize,
+}
+
+/// Judge one report, measure it, and write proposals only where asked.
+///
+/// # Errors
+///
+/// Unreadable report, labels or reviewed files, or a store that
+/// couldn't be written.
+pub fn detect_report(options: &DetectOptions) -> anyhow::Result<DetectReport> {
+    let report = read_report(&options.report)?;
+    let history = crate::glossary_history::load_events(&options.state);
+    let mut reviewed = std::collections::BTreeSet::new();
+    for path in &options.reviewed {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading the reviewed glossary {}", path.display()))?;
+        reviewed.extend(
+            crate::glossary::parse_glossary(&text)
+                .into_iter()
+                .map(|entry| crate::glossary_dynamic::normalize(&entry.term)),
+        );
+    }
+    let detection = crate::glossary_detection::detect(
+        &history,
+        &lookups_of(&report),
+        &jiff::Timestamp::now().to_string(),
+        &reviewed,
+    );
+    let labels: Vec<crate::glossary_detection::Label> =
+        match &options.labels {
+            Some(path) => {
+                let text = std::fs::read_to_string(path)
+                    .with_context(|| format!("reading the labels {}", path.display()))?;
+                let mut labels = Vec::new();
+                for (at, line) in text.lines().enumerate() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    labels.push(serde_json::from_str(line).with_context(|| {
+                        format!("parsing label {} of {}", at + 1, path.display())
+                    })?);
+                }
+                labels
+            }
+            None => Vec::new(),
+        };
+    let score = crate::glossary_detection::evaluate(&detection, &labels);
+    let mut written = 0;
+    if options.write_proposals {
+        let path = crate::glossary_dynamic::glossary_path(&options.state);
+        for proposal in &detection.proposals {
+            if crate::glossary_history::append_event(
+                &path,
+                &crate::glossary_history::HistoryEvent::Proposal(proposal.clone()),
+            )
+            .context("writing a proposal")?
+            {
+                written += 1;
+            }
+        }
+    }
+    Ok(DetectReport {
+        eligible: detection.eligible,
+        proposals: detection.proposals,
+        score,
+        written,
+    })
+}
+
+/// Human rendering of a detection. The eligible count goes first,
+/// because most replayed misses name a term nobody has defined and a
+/// detector that looked quiet over a whole log may only have judged
+/// three terms.
+#[must_use]
+pub fn render_detection(report: &DetectReport) -> String {
+    let mut out = format!(
+        "{} replayed terms had a standing meaning; {} proposals\n",
+        report.eligible.len(),
+        report.proposals.len()
+    );
+    for proposal in &report.proposals {
+        out.push_str(&format!(
+            "  {} {} [{}]{}: {}\n",
+            proposal.id,
+            proposal.term,
+            proposal
+                .signals
+                .iter()
+                .map(|signal| signal.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            if proposal.requires_person {
+                " (a person decides)"
+            } else {
+                ""
+            },
+            proposal
+                .definition
+                .as_deref()
+                .unwrap_or("the gloss looks stale, with no sourced meaning to accept")
+        ));
+        for citation in &proposal.citations {
+            out.push_str(&format!("      cite: {}\n", citation.label));
+        }
+    }
+    let score = &report.score;
+    match (score.precision, score.recall) {
+        (Some(precision), recall) => out.push_str(&format!(
+            "labelled {} of {} eligible: precision {:.1}% ({}/{} labelled proposals),              recall {}, {} unlabelled proposals\n",
+            score.labelled,
+            score.eligible,
+            precision * 100.0,
+            score.true_positives,
+            score.true_positives + score.false_positives,
+            recall.map_or_else(
+                || "unmeasured, since no labelled term was redefined".to_owned(),
+                |recall| format!("{:.1}%", recall * 100.0)
+            ),
+            score.unlabelled_proposals
+        )),
+        (None, _) => out.push_str(
+            "precision unmeasured: no labelled proposal, so these counts say what              detection would do and nothing about whether it would be right\n",
+        ),
+    }
+    if report.written > 0 {
+        out.push_str(&format!(
+            "{} proposals written to the store for a decision\n",
+            report.written
+        ));
+    }
+    out
+}
+
 /// Run the command line; returns what to print.
 ///
 /// # Errors
@@ -697,6 +973,14 @@ pub async fn run_cli(args: Vec<String>) -> anyhow::Result<String> {
                 Ok(serde_json::to_string_pretty(&comparison)?)
             } else {
                 Ok(render_comparison(&comparison))
+            }
+        }
+        Command::Detect(options) => {
+            let report = detect_report(&options)?;
+            if options.json {
+                Ok(serde_json::to_string_pretty(&report)?)
+            } else {
+                Ok(render_detection(&report))
             }
         }
         Command::Run(options) => {
@@ -751,6 +1035,8 @@ mod tests {
                 message_id: None,
                 context: None,
                 logged_outcome: None,
+                presses: 1,
+                latest_press_ms: None,
             },
             state: state.to_owned(),
             term: None,
@@ -759,6 +1045,8 @@ mod tests {
             ms,
             searches: 0,
             error: None,
+            definition: None,
+            source: None,
         }
     }
 
@@ -891,5 +1179,153 @@ mod tests {
             Command::Compare { json: true, .. }
         ));
         assert!(parse_args(args("compare a.json")).is_err());
+    }
+
+    /// `#3456`: detection is measured through the replay tool, and
+    /// measuring it isn't turning it on. The report here is synthetic,
+    /// which is the whole point of the labels: these fixtures prove the
+    /// plumbing and the arithmetic, and say nothing about a real
+    /// channel's presses.
+    #[tokio::test]
+    async fn detect_measures_a_report_and_writes_only_where_asked() {
+        use crate::glossary_dynamic::{glossary_path, normalize, DynamicEntry, GlossarySource};
+        use crate::glossary_history::{append_definition, instant_ms, load_history};
+        let dir = crate::testing::TempDir::new("replay-detect");
+        append_definition(
+            &glossary_path(dir.path()),
+            &DynamicEntry {
+                v: 1,
+                term: "moonbase".to_owned(),
+                norm: normalize("moonbase"),
+                definition: "the nightly sweep".to_owned(),
+                source: Some(GlossarySource::Message {
+                    channel: "c1".to_owned(),
+                    message: "10".to_owned(),
+                    href: "?m=10".to_owned(),
+                    label: "message 10".to_owned(),
+                }),
+                model: "coding-agent".to_owned(),
+                created: "2026-01-10T00:00:00Z".to_owned(),
+                deleted: false,
+                case_sensitive: false,
+                channel: Some("c1".to_owned()),
+                dependencies: Vec::new(),
+                defined_on: None,
+                verified_on: None,
+            },
+            instant_ms("2026-01-10T00:00:00Z"),
+            None,
+        )
+        .unwrap();
+        let mut found = result("moonbase", "found", 10);
+        found.term = Some("moonbase".to_owned());
+        found.outcome = Some("found".to_owned());
+        found.definition = Some("the crew that runs the sweep".to_owned());
+        found.source = Some(crate::glossary_lookup_log::LoggedSource {
+            kind: "message".to_owned(),
+            id: "30".to_owned(),
+            channel: "c1".to_owned(),
+            href: "?c=c1&v=all&m=discord:c1:30".to_owned(),
+            label: "message 30".to_owned(),
+            at_ms: instant_ms("2026-02-20T00:00:00Z"),
+        });
+        found.case.presses = 3;
+        found.case.latest_press_ms = instant_ms("2026-03-01T00:00:00Z");
+        let report = RunReport {
+            v: 1,
+            mode: "full".to_owned(),
+            engine: None,
+            summary: summarize(std::slice::from_ref(&found)),
+            results: vec![found, result("mystery", "not_found", 10)],
+        };
+        let report_path = dir.path().join("report.json");
+        std::fs::write(&report_path, serde_json::to_string(&report).unwrap()).unwrap();
+        let state = dir.path().to_string_lossy().into_owned();
+        let report_arg = report_path.to_string_lossy().into_owned();
+
+        let text = run_cli(vec![
+            "detect".to_owned(),
+            report_arg.clone(),
+            "--state".to_owned(),
+            state.clone(),
+        ])
+        .await
+        .unwrap();
+        assert!(
+            text.contains("1 replayed terms had a standing meaning"),
+            "{text}"
+        );
+        assert!(text.contains("explicit_later_site"), "{text}");
+        assert!(text.contains("precision unmeasured"), "{text}");
+        assert!(
+            load_history(dir.path()).pending_proposals().is_empty(),
+            "measuring detection wrote a proposal"
+        );
+
+        let labels = dir.path().join("labels.jsonl");
+        std::fs::write(
+            &labels,
+            "{\"channel\":\"c1\",\"term\":\"moonbase\",\"redefinition\":true}\n",
+        )
+        .unwrap();
+        let text = run_cli(vec![
+            "detect".to_owned(),
+            report_arg.clone(),
+            "--state".to_owned(),
+            state.clone(),
+            "--labels".to_owned(),
+            labels.to_string_lossy().into_owned(),
+            "--write-proposals".to_owned(),
+        ])
+        .await
+        .unwrap();
+        assert!(text.contains("precision 100.0%"), "{text}");
+        assert!(text.contains("1 proposals written"), "{text}");
+        let pending = load_history(dir.path()).pending_proposals();
+        assert_eq!(pending.len(), 1);
+        // The decision surface reads the same store, citations and all.
+        let listed =
+            crate::glossary_history::run_history_cli(vec!["proposals".to_owned(), state.clone()])
+                .unwrap();
+        assert!(listed.contains("cite: message 30"), "{listed}");
+        let decided = crate::glossary_history::run_history_cli(vec![
+            "decide".to_owned(),
+            state,
+            pending[0].id.clone(),
+            "--accept".to_owned(),
+            "--by".to_owned(),
+            "the coding agent".to_owned(),
+            "--role".to_owned(),
+            "coding-agent".to_owned(),
+        ])
+        .unwrap();
+        assert!(decided.contains("citations kept"), "{decided}");
+        assert_eq!(
+            load_history(dir.path()).live_entries()[0].definition,
+            "the crew that runs the sweep"
+        );
+        assert_eq!(
+            load_history(dir.path()).term_histories()[0].meanings.len(),
+            2
+        );
+    }
+
+    #[test]
+    fn presses_survive_deduplication() {
+        let mut first = record("moonbase", "miss_usage_only", None);
+        first.ts = "2026-02-01T00:00:00Z".to_owned();
+        let mut latest = record("Moonbase", "miss_no_evidence", None);
+        latest.ts = "2026-03-01T00:00:00Z".to_owned();
+        let cases = cases_from_records(&[first, latest]);
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0].presses, 2);
+        assert_eq!(
+            cases[0].latest_press_ms,
+            crate::glossary_history::instant_ms("2026-03-01T00:00:00Z")
+        );
+        // An older report has neither field and still reads.
+        let held: ReplayCase =
+            serde_json::from_str("{\"channel\":\"c1\",\"selected\":\"x\"}").unwrap();
+        assert_eq!(held.presses, 1);
     }
 }

@@ -3565,7 +3565,9 @@ impl Service {
     /// examined, so a bounded-cache eviction is visible, never silent.
     /// `channel` scopes the copies to documents mentioned there
     /// (`#3417 docs-channel-filter`), as the list's scope does; `None`
-    /// searches every channel, which is what the glossary asks for.
+    /// searches every channel. A caller that wants both lists asks
+    /// [`Service::search_documents_by_mention`] instead of paying
+    /// for two scans.
     /// `entries` is what a reader may see, system mentions already
     /// stripped (`#3467`): a copy the fold alone still holds isn't
     /// examined, so `searched` counts only copies search may surface,
@@ -3579,29 +3581,95 @@ impl Service {
         entries: &[Entry],
     ) -> DocSearch {
         let limit = limit.clamp(1, 50);
+        let (mut hits, searched, terms) = self.matched_documents(query, channel, false, entries);
+        hits.truncate(limit);
+        DocSearch {
+            hits: hits.into_iter().map(|(hit, _)| hit).collect(),
+            searched,
+            terms,
+        }
+    }
+
+    /// The documents `channel` mentioned beside every visible one,
+    /// from one pass over the fetched cache (`#3463`): exactly the
+    /// two lists `search_documents(query, limit, Some(channel), …)`
+    /// and `search_documents(query, limit, None, …)` would answer
+    /// with, ranking and truncation included.
+    ///
+    /// The glossary wants both on every seed, in both spellings for a
+    /// hyphenated term, and each call clones the whole fetched cache
+    /// before it filters, then formats title plus body for what's
+    /// left, synchronously on the async worker. The cache is bounded,
+    /// so that was never unbounded work, but Daily paid it per looked-up
+    /// term for evidence it mostly discarded. One pass that carries
+    /// the mention scope beside each hit halves it and leaves the
+    /// hyphenated second spelling as the only repeat. Truncating each
+    /// list on its own is what keeps today's ranking where it was:
+    /// the second list is every visible hit cut to `limit`, not the
+    /// rest cut to it.
+    #[must_use]
+    pub(crate) fn search_documents_by_mention(
+        &self,
+        query: &crate::search_query::Query,
+        limit: usize,
+        channel: &str,
+        entries: &[Entry],
+    ) -> (Vec<DocSearchHit>, Vec<DocSearchHit>) {
+        let limit = limit.clamp(1, 50);
+        let (hits, _, _) = self.matched_documents(query, Some(channel), true, entries);
+        let mentioned = hits
+            .iter()
+            .filter(|(_, here)| *here)
+            .take(limit)
+            .map(|(hit, _)| hit.clone())
+            .collect();
+        let every = hits.into_iter().take(limit).map(|(hit, _)| hit).collect();
+        (mentioned, every)
+    }
+
+    /// Every matching copy, most recently fetched first, each tagged
+    /// with whether `channel` mentioned it, beside how many copies
+    /// were examined and the query's terms.
+    ///
+    /// `examine_every_visible` is the one difference between the two
+    /// callers. A scoped search filters before it matches, so a
+    /// channel that mentioned three documents doesn't pay to format
+    /// the whole cache; a by-mention search has to examine every
+    /// visible copy whatever it concludes, since the second list is
+    /// the point of asking.
+    fn matched_documents(
+        &self,
+        query: &crate::search_query::Query,
+        channel: Option<&str>,
+        examine_every_visible: bool,
+        entries: &[Entry],
+    ) -> (Vec<(DocSearchHit, bool)>, usize, Vec<String>) {
         let terms = query.positive_terms();
         let day_start = |day: crate::search_query::Day| day.start_ms_at_offset(0);
-        let mut hits: Vec<DocSearchHit> = Vec::new();
+        let mut hits: Vec<(DocSearchHit, bool)> = Vec::new();
         // Filtering precedes matching (`#2852`): copies whose last
         // mention dropped are never examined, so `searched` counts
         // only copies search may surface.
-        let mut all = self.cached_all();
         let by_key: HashMap<&str, &Entry> = entries
             .iter()
             .map(|entry| (entry.key.as_str(), entry))
             .collect();
-        all.retain(|doc| {
-            by_key.get(doc.key.as_str()).is_some_and(|entry| {
-                channel.is_none_or(|channel| {
+        let all: Vec<(Fetched, bool)> = self
+            .cached_all()
+            .into_iter()
+            .filter_map(|doc| {
+                let entry = by_key.get(doc.key.as_str())?;
+                let here = channel.is_some_and(|channel| {
                     entry
                         .mentions
                         .iter()
                         .any(|mention| mention.channel_id == channel)
-                })
+                });
+                (examine_every_visible || channel.is_none() || here).then_some((doc, here))
             })
-        });
+            .collect();
         let searched = all.len();
-        for doc in all {
+        for (doc, here) in all {
             let haystack = format!("{}\n{}", doc.title, doc.content);
             let subject = crate::search_query::Subject::new(
                 &haystack,
@@ -3616,29 +3684,29 @@ impl Service {
             }
             let (snippet, snippet_start) = snippet_of(&doc.content, &terms);
             let folded_title = crate::search_query::fold(&doc.title);
-            hits.push(DocSearchHit {
-                title_match: terms
-                    .iter()
-                    .any(|t| crate::search_query::term_matches(&folded_title, t)),
-                key: doc.key,
-                title: doc.title,
-                kind: doc.kind,
-                fetched_ms: doc.fetched_ms,
-                snippet,
-                snippet_start,
-            });
+            hits.push((
+                DocSearchHit {
+                    title_match: terms
+                        .iter()
+                        .any(|t| crate::search_query::term_matches(&folded_title, t)),
+                    key: doc.key,
+                    title: doc.title,
+                    kind: doc.kind,
+                    fetched_ms: doc.fetched_ms,
+                    snippet,
+                    snippet_start,
+                },
+                here,
+            ));
         }
-        hits.sort_by(|a, b| {
+        // Keys are unique in the cache, so this order doesn't rest on
+        // the order the cache happened to clone its copies in.
+        hits.sort_by(|(a, _), (b, _)| {
             b.fetched_ms
                 .cmp(&a.fetched_ms)
                 .then_with(|| a.key.cmp(&b.key))
         });
-        hits.truncate(limit);
-        DocSearch {
-            hits,
-            searched,
-            terms,
-        }
+        (hits, searched, terms)
     }
 
     /// Whether the source now holds a newer version than the cached one.
@@ -3995,6 +4063,111 @@ mod tests {
         assert!(start > 0, "{snippet}");
         assert!(snippet.contains("gate fused"), "{snippet}");
         assert!(!snippet.starts_with("refused"), "{snippet}");
+    }
+
+    #[test]
+    fn one_by_mention_pass_answers_what_two_scans_did() {
+        // `#3463`: the glossary asked for mentioned documents and then
+        // every document on every seed, cloning the fetched cache
+        // twice. One pass now carries the scope beside each hit, and
+        // this fixture saturates the limit in both lists with the
+        // channels interleaved, since a second list built from the
+        // rest alone — the tempting shortcut — would rank differently
+        // exactly here.
+        let service = Service::unfetchable(Arc::new(Index::new(Vec::new())));
+        let mut entries = Vec::new();
+        let mut add = |key: &str, channel: Option<&str>, fetched_ms: i64, content: &str| {
+            service
+                .cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(Fetched {
+                    fetched_ms,
+                    ..persisted_fetched(key, content, "v1")
+                });
+            if let Some(channel) = channel {
+                entries.push(Entry {
+                    key: key.to_owned(),
+                    kind: DocKind::GithubMarkdown,
+                    locator: Locator {
+                        url: String::new(),
+                        owner: None,
+                        repo: None,
+                        ref_name: None,
+                        path: key.to_owned(),
+                    },
+                    file_name: key.to_owned(),
+                    label: None,
+                    mentions: vec![Mention {
+                        channel_id: channel.to_owned(),
+                        message_id: "m1".to_owned(),
+                        thread_id: None,
+                        posted_ms: Some(1),
+                        author: "agent".to_owned(),
+                        label: None,
+                    }],
+                });
+            }
+        };
+        for (at, (key, channel)) in [
+            ("a.md", "here"),
+            ("b.md", "elsewhere"),
+            ("c.md", "here"),
+            ("d.md", "elsewhere"),
+            ("e.md", "here"),
+            ("f.md", "elsewhere"),
+            ("g.md", "here"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            add(
+                key,
+                Some(channel),
+                i64::try_from(at).expect("small") * 1_000,
+                "moonbase means the nightly cache sweep",
+            );
+        }
+        // A copy no visible entry holds, and a mentioned copy the
+        // query doesn't match: neither may reach a list, while the
+        // second still counts in a scoped search's `searched`.
+        add("hidden.md", None, 99_000, "moonbase means the sweep");
+        add("other.md", Some("here"), 98_000, "nothing about the sweep");
+
+        let query = crate::search_query::parse("moonbase");
+        for limit in [1, 3, 5, 50] {
+            let (mentioned, every) =
+                service.search_documents_by_mention(&query, limit, "here", &entries);
+            assert_eq!(
+                mentioned,
+                service
+                    .search_documents(&query, limit, Some("here"), &entries)
+                    .hits,
+                "mentioned at limit {limit}"
+            );
+            assert_eq!(
+                every,
+                service.search_documents(&query, limit, None, &entries).hits,
+                "every at limit {limit}"
+            );
+        }
+        let (mentioned, every) = service.search_documents_by_mention(&query, 3, "here", &entries);
+        fn keys(hits: &[DocSearchHit]) -> Vec<&str> {
+            hits.iter().map(|hit| hit.key.as_str()).collect()
+        }
+        assert_eq!(keys(&mentioned), ["g.md", "e.md", "c.md"]);
+        assert_eq!(keys(&every), ["g.md", "f.md", "e.md"]);
+        // A scoped search still filters before it matches.
+        assert_eq!(
+            service
+                .search_documents(&query, 3, Some("here"), &entries)
+                .searched,
+            5
+        );
+        assert_eq!(
+            service.search_documents(&query, 3, None, &entries).searched,
+            8
+        );
     }
 
     #[test]

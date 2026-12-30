@@ -87,7 +87,7 @@ build still starts an older one; `adv chat init` does not store it, because its
 value was never checked. The required keys (`subscription_plugin`,
 `channel_ids`, `allowed_senders`, `agent_name`, `agent_label`) stay required.
 A key beside `backend_configuration`'s `schema` and `data`, or inside
-`outbound_command`, `labels`, `reply_alias_range` or a `relay_channels` entry,
+`outbound_command`, `labels`, `reply_alias_range`, a `relay_channels` or a `system_senders` entry,
 is treated like an unknown top-level key and named by its path; the keys inside
 `data` are the plugin's to judge. The saved `bridge.json` follows the same rule
 at every level: a key a newer build saved there is ignored with a warning and
@@ -190,6 +190,133 @@ provider's relay poll (above) lists the relay channels on that cadence
 instead, through the same admission, ledger and budget. Discord bots qualify on the same terms: stable sender IDs, channel
 membership for each team's bot, and read-history permission.
 
+### System senders (glossary definition requests)
+
+Infrastructure may ask the agent for glossary definitions without
+holding anything like owner authority (#3454). Name one vibe-talk bot
+per channel:
+
+```json
+{
+  "system_senders": [
+    {"channel": "C0LEAD0000", "sender": "U0VIBETALK", "daily_request_cap": 16}
+  ]
+}
+```
+
+The channel must also stand in `channel_ids`, and outbound must be on,
+or the answer couldn't land back in the thread. One bot id usually
+spans a workspace, so the same sender may hold several entries. It
+can't also be an owner or a relay peer, its channel can't be a relay
+channel, and `daily_request_cap` (1 to 32, absent means 16) bounds
+admitted requests per channel per UTC day.
+
+Admission judges this sender before everything ordinary. Only a
+thread reply carrying one valid `vibe-talk-definition-request/v1`
+envelope becomes a request: bounded terms and sources, a hash, an id
+and idempotency key the bridge admits at most once, and a channel and
+thread that agree with the post itself. Every source has to stand in
+that channel too. Retrieval may cross channels while evidence only
+reaches a model, but an excerpt reposted into a thread the channel's
+members can read may not, so the bridge refuses the envelope rather
+than trusting the producer to filter. That refusal sits at admission
+only, though, so a request an older build already saved still reads,
+delivers and publishes instead of wedging every scan. The weekly
+root, plain prose,
+commands and invalid envelopes earn a log line and nothing in the
+chat. No bang command, binding, approval, grant or reaction is
+reachable from the class, an old grant for the bot narrows at once,
+`--all-members` skips it and says so, and the request waits behind
+the owner in the queue rather than taking the owner's place.
+
+The bridge writes the prompt itself from the validated fields, under
+a header that names vibe-talk infrastructure and says this isn't the
+owner, whatever `labels` calls the bot. Terms, their normalized forms,
+dependencies and source excerpts come from channel messages, so they
+stand in quoted blocks named as data inside a definition request.
+Every other field the prompt interpolates, versions, ids and
+permalinks included, goes through capture neutralization, so no reply
+marker or fence survives anywhere in the body. An excerpt full of
+instructions arrives as evidence about a term, which is what it is.
+The human line beside the fence reaches no pane either: thread
+history, a closure notice, the retirement tombstone, an owner-alarm
+warning and `chat stranded` in both its forms all keep the bridge's
+own synthetic summary instead. The stranded listing reads records as
+plain JSON, so a record whose envelope doesn't carry a usable id and
+term count gets one fixed line there rather than the message beside
+it. One ordinary treatment is deliberate rather than an oversight:
+an unanswered definition request earns the usual reply reminder
+under the same rules as any request, since a batch shouldn't stay
+silent until its closure two days later, and a reminder carries only
+a reply ID and an age.
+
+Slack and Discord deliver only a thread post from the configured bot
+carrying the schema, and they deliver it verbatim. Slack's stream
+doesn't carry other bots, so its rescan is the path in; the rescan
+watches the bot's threads, or a weekly thread would fall out of the
+history window before the week ended. The pairs travel on the
+subscription itself, so backend configuration can't drift from the
+bridge. An older plugin refuses a start that carries them instead of
+delivering a bot it can't classify, while a bridge without the class
+leaves the field off the wire entirely.
+
+Two trusts remain, and they're worth knowing before you configure the
+class. Nothing proves the thread is the weekly one. The envelope has
+to agree with where the post stands, but the bridge holds no record
+of weekly roots, so a buggy or compromised bot can ask in any thread
+in its channel and the answer lands in that thread; the channel, the
+caps and the daily rate still bound it. Slack's rescan also watches
+every thread the bot touches, not only weekly roots, and that watch
+holds 1,024 entries with the oldest activity forgotten first. A
+chatty bot can therefore push owner threads out of the watch, and a
+reply the stream misses in one of those threads may then wait much
+longer for the rescan to find it another way.
+
+vibe-talk needs its own half of the agreement:
+`[summaries] daily_definition_request_channels` names the daily
+channels whose bridge configures the class. Chat carries no
+handshake, so that's the operator's assertion. A channel left out
+posts nothing and records its terms unattempted as
+`sender_class_not_configured`. Where the channel stands, vibe-talk
+opens one thread per week, lazily, and posts each day's batch there
+split at the provider's cap (#3455). The prompt asks for one reply
+per term — prose a person can read, with a
+`vibe-talk-definition-response/v1` fence beside it naming the
+verdict, the definition, a definition site that links, its
+dependencies, the scope, when the agent checked it and, only where
+the evidence shows it, when the meaning itself began — and vibe-talk reads that
+fence back out of the thread on a later daily run. Both directions
+travel escaped for transport, since Slack auto-links
+bare domains and dates even inside a code block and turns bullet
+glyphs into hyphens. Every parseable response fence in a definition
+reply goes out with its JSON re-rendered through the same escaping
+the request travelled under, including another envelope's answer in
+the same reply, since extraction scans the whole thread. The prose
+and an unparseable fence stand exactly as the agent wrote them, and
+an ordinary request's reply doesn't pass through any of it. Storage
+sizes a definition reply's parts by their escaped length, so escaping
+can't push a full part past the transport limit, while a part saved
+by an older build that would pass it goes out plain rather than
+failing at both levels. A reply already in `sending` also carries
+its unescaped rendering among the candidates for its operation ID,
+so an upgrade can't turn a bound ID into a conflict and a top-level
+post. That's on
+the wire only, so the stored reply and `chat sent` keep the agent's
+own text. A reply without a fence still counts where its prose
+defines the term beside a link, and an answer may cite another
+channel's message, because an id and a link aren't someone's
+paragraph.
+Enabling Daily enables that cycle on a fresh deployment, while a
+deployment whose Daily state already exists keeps asking off until
+its operator writes `daily_ask_coding_agent`, so configuring this
+class alone starts nothing on a live instance. Don't roll a bridge back while a
+definition request stands retained, either. An older build doesn't
+prompt with the raw post: its saved-request validation refuses the
+record outright, because the bot isn't in `allowed_senders` and
+holds no grant. That's a wedge rather than a leak, since request
+reads fail until a build that knows the class comes back, so the
+failure points the safe way and still costs you the bridge.
+
 ### Permanent owners and temporary sender grants
 
 `allowed_senders` holds the permanent owners' authenticated provider IDs. To
@@ -226,7 +353,9 @@ An unresolved Slack name or email is refused before any grant is saved.
 members of every configured channel and writes one grant per ID, listing them
 all in the command's JSON result. An incomplete or failed enumeration refuses
 the whole command. There is no wildcard and a later joiner receives no grant.
-Permanent owners in the enumeration are listed separately and remain owners.
+Permanent owners in the enumeration are listed separately and remain owners. A relay peer or
+system sender in the listing is skipped and named under `skipped_narrow_senders`, because a
+channel listing includes its bots and nobody chose one by name.
 
 Each grant in private `grants.json` records its sender ID, creation and expiry
 as Unix milliseconds, and optional `--note` (at most 2,000 UTF-8 bytes). Repeating
@@ -4825,7 +4954,11 @@ its first lines name the record: one it cannot read (or one larger than 8 MiB),
 one with a phase it does not know, or a waiting one with no admission time. A
 `--registry` that does not exist does too. Text taken from records and the
 registry is printed on one line, with control and direction characters written
-as `\u{hex}`, so a record cannot move the cursor or forge a line.
+as `\u{hex}`, so a record cannot move the cursor or forge a line. A definition
+request is the one record whose message the listing won't quote at all: its
+excerpt is the bridge's synthetic summary, or one fixed line when the saved
+envelope doesn't carry a usable id and term count, because the human line
+beside its fence is bot text nobody validated.
 
 It only reads, so it is safe to run on another team's bridge, while that bridge
 runs, with any agentctl build. It never opens the bridge state the way the

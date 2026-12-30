@@ -8,12 +8,12 @@
 
 import type { ScrollCause } from "./scrollkeep.ts";
 import type { Message, SearchScope } from "../../contract/index.ts";
-import { DISCORD_PAGE_LIMIT, exactReplyCount, gapActualAt, gapBlankPx, gapCountWords, pendingReplyPx, threadOf } from "../../core/channels/index.ts";
+import { DISCORD_PAGE_LIMIT, exactReplyCount, gapActualAt, gapBlankPx, gapCountWords, pendingReplyPx, systemKind, threadOf } from "../../core/channels/index.ts";
 import type { ChannelStore, ReplyTally } from "../../core/channels/index.ts";
 import { failureWords, searchMomentWords, searchWalkProgress, searchWalkWords } from "../../present/notices/index.ts";
 import { classWords, setClassWord, setTextIfChanged } from "../dom/index.ts";
 import { GAP_FILL_MARGIN_PX } from "./islandview.ts";
-import { HIT_SEAM_MARK, SERVER_HIT_AT, SERVER_HIT_MARK, insertPlacedHits, isMessageRow, rowSentMs, rowShown } from "./rows.ts";
+import { HIT_SEAM_MARK, SERVER_HIT_AT, SERVER_HIT_MARK, dressSystemMark, insertPlacedHits, isMessageRow, rowSentMs, rowShown, systemChip } from "./rows.ts";
 import type { TimelineColumn, TimelineColumnSteps, TimelineOlderPages, TimelineSelection } from "./readcore.ts";
 import type { CancelSignal } from "../../ports/index.ts";
 
@@ -35,6 +35,7 @@ export interface SearchWalk {
   anchored: boolean;
   chipTop: number;
   promise: Promise<void> | null;
+  stands?: () => boolean;
 }
 
 /** A column with its search walk on it. */
@@ -140,6 +141,7 @@ export interface OlderWalksDependencies {
   historyReadToStart(): boolean;
   keepingCardPlace(change: () => void): void;
   api(path: string, options?: unknown): Promise<unknown>;
+  captureCredential?(): () => boolean;
   channelName(channel: unknown): string;
   channelDirectoryChannels(): { id: unknown }[];
   jumpToMessageLink(ref: unknown): void;
@@ -191,6 +193,7 @@ export interface OlderWalksDependencies {
     end(): void;
     holds(walk: unknown): boolean;
     noteFor(key: () => string): string;
+    forgetNote(): void;
   };
   sideCardsShown(): boolean;
   layoutColumnsShown(): boolean;
@@ -198,6 +201,13 @@ export interface OlderWalksDependencies {
   screensScreen(): string;
   lastPaneCurrent(): unknown;
   channelName(channel: string): string;
+  /** Whether system messages are shown (`#3469`); part of every search's key. */
+  systemShown?(): boolean;
+  /**
+   * `#3469`: whether client-config has applied for the credential now held, so a
+   * token nothing has proved yet isn't asked with. Optional in doubles, where it has.
+   */
+  configApplied?(): boolean;
 }
 
 /** The older walks' commands: the legacy names, unchanged. */
@@ -253,6 +263,13 @@ export interface OlderWalks {
   toggleServerHits(): void;
   /** `#1797`. A bucket chip tapped: interleave its hits in the timeline, or put them away. */
   toggleBucket(id: string): void;
+  /**
+   * End every walk and forget the server search whole (`#3469`): its hits, the rows placed
+   * from them, the seams and their measures, and the fold's counts. An open search is asked
+   * again under the new flag, since its key carries the toggle; a `credential` forget
+   * asks nothing, because no credential stands to ask with.
+   */
+  forgetSearchState(how?: "toggle" | "credential"): void;
   dispose(): void;
 }
 
@@ -386,9 +403,15 @@ export function mountOlderWalks(deps: OlderWalksDependencies): OlderWalks {
   let disposed = false;
   void disposed;
 
+// `#3469`: the toggle is in every search key — the columns', the server's and the cards'
+// replies walk alike — so a walk or a growth started under one flag is no longer the
+// search on screen under the other, and the server is asked again rather than standing
+// on an answer that examined a different set of messages.
+const systemShown = () => (deps.systemShown ? deps.systemShown() : false);
+const configApplied = () => (deps.configApplied ? deps.configApplied() : true);
 const searchKey = () => JSON.stringify([filterKey(), searchField.open() ? searchIdentity(searchField.query()) : null, searchField.open() && searchField.links(),
   searchField.linksUrlsOnly?.() || false, searchField.linksIncludeText?.() || false,
-  [...linkKinds.hidden()], authorChoosing(), Boolean(deps.unreadOnly?.()), readModes.mode()]);
+  [...linkKinds.hidden()], authorChoosing(), Boolean(deps.unreadOnly?.()), readModes.mode(), systemShown()]);
 
 /**
  * Whether the step back of the column being worked on offers to search further back: a filter choosing
@@ -565,7 +588,10 @@ function renderSearchOlderNote() {
  */
 
 function searchWalkHolds(walk: SearchWalk, column: OlderWalkColumn): boolean {
-  return !walk.ended && column.searchWalk === walk && searchKey() === walk.key &&
+  // The capture beside the ticket and key (`#3469`): an unnoticed
+  // swap moved none of them, and asking it here is what notices one
+  // at every step, wait and landing this walk already guards.
+  return (!walk.stands || walk.stands()) && !walk.ended && column.searchWalk === walk && searchKey() === walk.key &&
     channelContextKey() === walk.context && replyJumpTicket.current() === walk.ticket && !filterChanges.walking() &&
     (column !== columns.side || sideShowing());
 }
@@ -644,6 +670,8 @@ function searchWalkNote(walk: SearchWalk, reason: string, failure: unknown = nul
  */
 
 function searchOlder() {
+  const stands = deps.captureCredential?.() ?? (() => true);
+  if (!stands()) return Promise.resolve();
   if (!searchOffered() || columnWork.active().searchWalk || (filterChanges.walking() && !columnWork.side())) return Promise.resolve();
   const column = columnWork.active();
   // `#229 desktop-two-column`. The column the walk is in, which its work after every wait is done in.
@@ -679,6 +707,7 @@ function searchOlder() {
     anchored: true,
     chipTop: chip.getBoundingClientRect().top,
     promise: /** @type {Promise<void> | null} */ (null),
+    stands,
   };
   column.searchWalk = walk;
   columnWork.active().searchNote = null;
@@ -796,7 +825,7 @@ function searchOlder() {
       if (walk.stopping) reason = "stopped";
       else if (reason !== "budget" && olderPages().moreAbove === false && walk.pages > 0) reason = "start";
     } catch (error) {
-      if (walk.ended || walk.stopping || (walk.controller && walk.controller.signal.aborted)) {
+      if (!stands() || walk.ended || walk.stopping || (walk.controller && walk.controller.signal.aborted)) {
         reason = walk.stopping ? "stopped" : "done";
       } else {
         reason = "failed";
@@ -810,11 +839,18 @@ function searchOlder() {
       if (column.searchWalk === walk) {
         // A page that landed as Stop was pressed is counted with the rest. A walk another list or
         // another search has taken over from says nothing there.
-        const holds = searchWalkHolds(walk, column);
+        let holds = searchWalkHolds(walk, column);
         if (holds) countSearchWalk(walk);
         // `#2503`: and after a last step that Stop cut short before the loop placed for it.
         if (holds && column === columns.main) inColumn(columns.main, placeHitsForWalk);
-        column.searchWalk = null;
+        // `#3469`: asked again after the placement, never cached across it.
+        // Measuring the far seams starts reads whose capture can notice
+        // another tab's replacement and run the whole forget nested inside
+        // the placement, and the cached answer then wrote this walk's note
+        // back over the clear. The record goes only while it's still this
+        // walk, for the same reason.
+        holds = holds && column.searchWalk === walk && searchWalkHolds(walk, column);
+        if (column.searchWalk === walk) column.searchWalk = null;
         const text = holds ? searchWalkNote(walk, reason, failure) : "";
         column.searchNote = text ? { key: walk.key, text } : null;
         const write = () => {
@@ -824,6 +860,7 @@ function searchOlder() {
         };
         // Under a control that held still, the note simply opens under it; under a reader who moved
         // away, their place is kept.
+        if (!stands()) return;
         if (walk.anchored || area.scrollTop === 0) write();
         else preservingScroll(write, "other");
       }
@@ -916,7 +953,7 @@ function serverSearchKeyNow() {
   // `serverAskBelowMs`), so its search is another ask; entering or leaving a
   // thread asks once. Moving between threads keeps the one answer.
   return JSON.stringify([serverSearchOwner.allChannels() ? "*" : channel, searchIdentity(searchField.query()),
-    ...(threadScoped() ? ["thread"] : [])]);
+    systemShown(), ...(threadScoped() ? ["thread"] : [])]);
 }
 
 /** `#2251 vibe-talk-search-current-view-scope`: whether the search is scoped
@@ -1172,6 +1209,23 @@ function answerCompletesThreadSearch(): boolean {
 
 function scheduleServerSearch() {
   const key = serverSearchKeyNow();
+  // `#3469`: a standing query isn't asked until client-config applies for
+  // the credential now held. The words are the reader's and survive a
+  // replacement, while the forgotten owner holds no key, so any render
+  // before the proof — the deferred full pass, the mark timer — used to
+  // count the same query as a new search and send it under a token nothing
+  // had proved. The gate returns before registering a non-empty key, and
+  // before the scope and thread-start notes beside it, rather than merely
+  // calling the copy closed: an owner holding the key with nothing asked is
+  // the poisoned state itself, since the pass after the proof would see its
+  // own key and never ask. That pass comes from the channel read sign-in
+  // pays afterwards, so the query still gets asked exactly once. Gating on
+  // the config rather than a known scope keeps an older server working,
+  // because it says no scope at all and the page is meant to ask and read
+  // the refusal. Closing the search (no key) still clears as it always has.
+  if (key !== "" && !configApplied()) return;
+  const stands = deps.captureCredential?.() ?? (() => true);
+  if (key !== "" && !stands()) return;
   noteThreadSearchStart(key);
   // A gathering asked for elsewhere, or with the search closed, is no longer watched here; the
   // server's own bump clears itself once the walk reaches the channel's beginning.
@@ -1191,7 +1245,7 @@ function scheduleServerSearch() {
     `${String(selectedChannelId() || "")}:${serverSearchOwner.allChannels()}:${cardFilterKey()}`;
   if (scope !== placedScopeKey) {
     placedScopeKey = scope;
-    if (scope !== "") renderServerSearch();
+    if (scope !== "" && stands()) renderServerSearch();
   }
 }
 
@@ -1284,6 +1338,13 @@ function serverHitNode(hit: Message): HTMLElement {
     reply.textContent = slug ? `in thread ${slug}` : "in a thread";
     meta.append(reply);
   }
+  // `#3469`: a quoted hit says what it is where it stands, another
+  // channel's included, and at full strength — a hit carries no Done act of
+  // its own, so the mark is the whole of what this surface owes. In this
+  // channel a hit draws as a real card instead, and that card carries the
+  // same mark from where it's built (`discordNode`), since no dress pass
+  // reaches a placed hit.
+  meta.append(systemChip());
   const show = document.createElement("button");
   show.className = "chip server-hit-show";
   show.setAttribute("type", "button");
@@ -1299,6 +1360,7 @@ function serverHitNode(hit: Message): HTMLElement {
   body.className = "body";
   body.append(messageBody(hit));
   li.append(meta, body, show);
+  dressSystemMark(li, systemKind(hit));
   markSearchHits(li, searchParsed(searchField.query()).terms);
   return li;
 }
@@ -1700,7 +1762,10 @@ const placedNodes = new Map<string, HTMLElement>();
 
 /** A hit's placed row in this channel (a result card) for bucket `bucket`, built once and reused. */
 function placedCard(hit: Message, bucket: string): HTMLElement {
-  const nodeKey = `${hit.id}|${bucket}|card`;
+  // `#3469`: the kind in the key, since these rows outlive the answer that
+  // built them and a hit doesn't stand in the store for a dress pass to
+  // restamp. A thread the owner's reply surfaced builds its card again.
+  const nodeKey = `${hit.id}|${bucket}|card|${systemKind(hit) ?? ""}`;
   let node = placedNodes.get(nodeKey);
   if (!node) {
     node = deps.serverCardNode ? deps.serverCardNode(hit) : serverHitNode(hit);
@@ -1711,7 +1776,7 @@ function placedCard(hit: Message, bucket: string): HTMLElement {
 
 /** Another channel's hit as placed (a quote, a pointer to it) for bucket `bucket`, built once and reused. */
 function placedQuote(hit: Message, bucket: string): HTMLElement {
-  const nodeKey = `${hit.id}|${bucket}|quote`;
+  const nodeKey = `${hit.id}|${bucket}|quote|${systemKind(hit) ?? ""}`;
   let node = placedNodes.get(nodeKey);
   if (!node) {
     node = serverHitNode(hit);
@@ -1779,6 +1844,13 @@ function islandable(hit: Message): boolean {
  */
 type FarMeasure = { count: number; exact: boolean; heightPx: number | null; capped: boolean; basePx: number };
 const farMeasures = new Map<string, FarMeasure | null | "asking">();
+/**
+ * `#3469`: which forget the measures belong to, moved by `forgetSearchState`
+ * beside the clear. The island fills beside these carry a generation and
+ * these didn't, so a measure answered after a forget refilled the cache
+ * with counts from mixed edges that the replacement was later served.
+ */
+let farMeasureGeneration = 0;
 /** `#2867`: the stretch each far seam stands for, by seam key (`id|side`, passive seams suffixed). */
 const farEdges = new Map<string, { olderId: string; newerId: string }>();
 /**
@@ -1878,7 +1950,14 @@ function measureFarSeams(): void {
   const top = box.top - GAP_FILL_MARGIN_PX;
   const bottom = box.top + (area.clientHeight || 0) + GAP_FILL_MARGIN_PX;
   let medium: number | null = null;
+  const stands = deps.captureCredential?.() ?? (() => true);
+  if (!stands()) return;
+  const generation = farMeasureGeneration;
   for (const seam of standing) {
+    // `#3469`: an ask below can notice a replacement and run the forget
+    // nested inside this loop, and the seams and edges cached above are
+    // the old credential's from there on, so nothing more is asked.
+    if (generation !== farMeasureGeneration || !stands()) return;
     const key = `${seam.getAttribute(HIT_SEAM)}|${seam.getAttribute("data-hit-side") || ""}${classWords(seam).includes("island-gap-passive") ? "|passive" : ""}`;
     const edges = farEdges.get(key);
     if (!edges) continue;
@@ -1892,12 +1971,13 @@ function measureFarSeams(): void {
     const basePx = medium;
     farMeasures.set(asked, "asking");
     deps.measureBetween(edges.olderId, edges.newerId, basePx, basePx).then((answer) => {
+      if (generation !== farMeasureGeneration || !stands()) return;
       const measured: FarMeasure | null = answer ? { ...answer, basePx } : null;
       farMeasures.set(asked, measured);
       if (!measured || !seam.isConnected) return;
       preservingScroll(() => dressFarSeam(seam, edges.olderId, edges.newerId, farMediumPx()));
-      if (deps.seamsChanged) deps.seamsChanged();
-    }, () => farMeasures.set(asked, null));
+      if (stands() && deps.seamsChanged) deps.seamsChanged();
+    }, () => { if (generation === farMeasureGeneration && stands()) farMeasures.set(asked, null); });
   }
 }
 
@@ -2093,7 +2173,8 @@ const growing = new Set<string>();
  * would read the history behind every hit for rows nobody sees.
  */
 async function growHit(id: string): Promise<void> {
-  if (!deps.growAround || growing.has(id)) return;
+  const stands = deps.captureCredential?.() ?? (() => true);
+  if (!stands() || !deps.growAround || growing.has(id)) return;
   growing.add(id);
   // `#2867`: the hit's seams say the growth is on its way (and say it again once it lands, below).
   for (const side of ["above", "below"]) {
@@ -2107,7 +2188,7 @@ async function growHit(id: string): Promise<void> {
   const input = deps.inputStamp ? deps.inputStamp() : null;
   const key = searchKey();
   // The growth is wanted while the search it was tapped in stands; a closed search lands nothing.
-  const wanted = () => searchField.open() && searchKey() === key;
+  const wanted = () => stands() && searchField.open() && searchKey() === key;
   const stillOn = () => wanted() && (input === null || !deps.inputStamp || deps.inputStamp() === input);
   // Whether the landing held the hit where its card stood (else the row being read held).
   let anchored = false;
@@ -2120,6 +2201,7 @@ async function growHit(id: string): Promise<void> {
   // are placed again against the new oldest held row. For a reader still at the hit (review f1ec N2), the
   // hit keeps the place the landing gave it through that placement: a seam it brings between the row the
   // scroll owner holds and the hit (a new gap run's first card) would otherwise move the hit.
+  if (!stands()) return;
   placedFor = "";
   const area = el("scroll-area");
   const grown = stillOn()
@@ -2133,6 +2215,7 @@ async function growHit(id: string): Promise<void> {
   const at = hit ? hit.getBoundingClientRect() : null;
   const shown = at !== null && at.height > 0 && at.bottom > box.top && at.top < box.top + (area.clientHeight || 0);
   renderServerSearch();
+  if (!stands()) return;
   if (hit && at && shown && hit.isConnected) {
     const delta = hit.getBoundingClientRect().top - at.top;
     if (Math.abs(delta) > 0.5) deps.toPosition(area, area.scrollTop + delta);
@@ -2305,15 +2388,17 @@ function toggleServerHits(): void {
     renderServerSearch();
     return;
   }
+  const stands = deps.captureCredential?.() ?? (() => true);
+  if (!stands()) return;
   serverExpanded = true;
   serverExpandedFor = serverSearchNow().key;
   const serverSearch = serverSearchNow();
   // Nothing asked yet (the typing never settled, or the copy is closed): ask now.
   if (!serverSearch.loading && serverSearch.hits.length === 0 && !serverSearch.failed &&
-    serverSearch.key !== "" && serverCopyOpen()) {
+    serverSearch.key !== "" && configApplied() && serverCopyOpen()) {
     void guardQuietly(() => serverSearchOwner.run(false))();
   }
-  renderServerSearch();
+  if (stands()) renderServerSearch();
 }
 
 /**
@@ -2378,6 +2463,12 @@ function renderServerSearch() {
   else if (bucketView() !== bucketsView) { resetBuckets(identity, false); reset = true; }
   if (reset && ([...bucketOn.entries()].join() !== togglesBefore.join() ||
     togglesBefore.length === 0)) deps.applySearch();
+  // `#3469`: the owner replaces its record whole on a forget or a new
+  // search, so identity is the generation here. A pass or a placement
+  // below can notice a replacement and run the forget nested inside this
+  // render, and everything cached above — the grouped hits, the counts,
+  // the expanded line — describes a search nobody holds from there on.
+  if (serverSearchNow() !== serverSearch) return;
   const all = serverSearchOwner.allChannels();
   // `#1786`: the bottom separator is retired — the hits stand in the
   // timeline, and the bucket row under the search bar speaks for them.
@@ -2476,11 +2567,13 @@ function renderServerSearch() {
   // was opened under (or the reader started in it), with nothing scrolled, touched or pressed since,
   // is part of that landing, followed and parked below the chip panel (`#2200`, `#2258`), as before.
   preservingScroll(() => placeServerHits(grouped), answerCompletesThreadSearch() ? "reader-act" : "other");
+  if (serverSearchNow() !== serverSearch) return;
   // `#2354`: the search's full pass over what the answer placed (which rows stand, the None-match
   // line's words of `#2269`, the count), now, for every reader. It used to run only as a side
   // effect of the newest line being followed here (`scrollToNewest` redrawing the tools), so a
   // reader up the list, or one held at the foot, kept what the list said before the answer.
   applySearch();
+  if (serverSearchNow() !== serverSearch) return;
   for (const row of el("discord-log").children) {
     if (row.getAttribute(SERVER_HIT_MARK) === "card") markSearchHits(row, searchParsed(searchField.query()).terms);
   }
@@ -2542,10 +2635,18 @@ function renderSearchFurther() {
 /** The press: ask the server to gather this channel's older history next, or take that back. */
 
 async function searchFurtherPressed() {
+  // `#3469`: the button hides with the forgotten key, but the press itself
+  // never asked whether it was offered, so a stale surface could still
+  // send the prioritize (or its DELETE) under a replacement nothing has
+  // proved. The gathering's own poll and `grew` pass need no gate here:
+  // the forget stops the run, and the schedule above stands the re-ask down.
+  const stands = deps.captureCredential?.() ?? (() => true);
+  if (!stands() || !configApplied()) return;
   const channel = String(selectedChannelId() || "");
   if (!channel) return;
   if (searchFurtherRunning()) {
     stopSearchFurther();
+    if (!stands() || !configApplied()) return;
     await api(`/api/v1/channels/${encodeURIComponent(channel)}/history/prioritize`, { method: "DELETE" })
       .catch(() => null);
     return;
@@ -2598,9 +2699,15 @@ function chooseSearchAllChannels(on: boolean): void {
 // The cards' walk under way and what the last one found, and the walk itself: one owner in
 // web/src/core/search/replies.ts (`#624 voice-page-modularity`), made below where its parts are.
 
-/** Everything the cards' walk depends on: a change in either ends it, and clears its note. */
+/**
+ * Everything the cards' walk depends on: a change in any of it ends the walk, and clears
+ * its note. The system-messages toggle is one of them (`#3469` review — this was the third
+ * key, and the one that didn't carry it): a note saying how much a shown-state walk
+ * examined described a different search once the reader hid that traffic, and
+ * `noteFor` drops a note whose key no longer matches where the cards redraw.
+ */
 
-const repliesKey = () => JSON.stringify([String(selectedChannelId()), searchField.open() ? searchIdentity(searchField.query()) : null]);
+const repliesKey = () => JSON.stringify([String(selectedChannelId()), searchField.open() ? searchIdentity(searchField.query()) : null, systemShown()]);
 
 /** All's cover in the selected channel's store, or null where no page of All has covered it. */
 
@@ -2619,7 +2726,10 @@ const allLoaded = () => {
 /** Whether the right column's cards are on screen: two columns with no thread on the right, or the thread list. */
 
 function repliesSearchOffered() {
-  return providerFacts.threading() && sideCardsShown() && searchField.open() && searchTyped(searchField.query()) &&
+  // `#3469`: not before the proof. The forget clears the views but leaves
+  // the store naming this channel, so the cards went on offering the walk
+  // and a tap or Enter read All's newest page under the replacement.
+  return configApplied() && providerFacts.threading() && sideCardsShown() && searchField.open() && searchTyped(searchField.query()) &&
     channelStore.current().channel === String(selectedChannelId()) && !channelStore.current().scope && !allLoaded();
 }
 
@@ -2830,8 +2940,46 @@ function renderOlderControl() {
     new ResizeObserver(() => noteBucketRows()).observe(el("search-bucket-row"));
   }
 
+
+  function forgetSearchState(how: "toggle" | "credential" = "toggle"): void {
+    // The walks and the gathering end first: each one reads older pages from a cursor
+    // the forget is dropping, the filter's own walk back is no different, and a
+    // gathering left polling would ask again on its timer and redraw the search.
+    stopSearchFurther();
+    endSearchWalks();
+    endFilterWalk();
+    repliesWalks.forgetNote();
+    for (const column of [columns.main, columns.side]) {
+      column.searchNote = null;
+      inColumn(column, clearServerHits);
+    }
+    serverSearchOwner.forget();
+    placedNodes.clear();
+    placedFor = "";
+    placedNow = [];
+    placedScopeKey = "";
+    seamNodes.clear();
+    farMeasureGeneration += 1;
+    farMeasures.clear();
+    farEdges.clear();
+    farBlanks.clear();
+    foldCache = null;
+    identityCache = null;
+    // Retention rather than reuse (`#3469` fold): its key carries the search
+    // ticket the forget above just moved, so it wouldn't be served again,
+    // but the grouped messages themselves stayed in memory.
+    bucketHitsCache = null;
+    threadSearchStart = null;
+    hideBucketChips();
+    if (how === "credential") return;
+    // An open search asks again: its key carries the toggle, so this is a new question and
+    // not a re-ask of one already answered. A shut one schedules nothing.
+    scheduleServerSearch();
+  }
+
   return {
     measureFarSeams, holdingHeadChange,
+    forgetSearchState,
     renderOlderControl, olderControlPressed, searchOlder, searchOlderFromField,
     searchReplies, searchOffered, searchKey, endSearchWalks, endSearchWalk, stopSearchWalk,
     renderSearchOlderNote, historyReach, renderServerSearch, searchFurtherPressed, chooseSearchAllChannels, renderRepliesSearch, scheduleServerSearch, retireStaleBuckets, channelViewWords, oldestLoadedMs, toggleServerHits, toggleBucket, serviceWords, repliesFloor, repliesSearchOffered, allCover, allLoaded, repliesKey, endRepliesWalk, bucketOnFor, foldCounts, serverAskBelowMs, serverAnsweredWholeHistory, foldsOnClear,

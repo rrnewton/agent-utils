@@ -16,7 +16,7 @@ const DISMISSED_SENDS_KEY = "vibe-talk.dismissed-sends";
 
 /** One dismissed send, and when it was dismissed. */
 export interface DismissedSend<Entry> {
-  readonly entry: Entry & { readonly id: string };
+  readonly entry: Entry & { readonly id: string; readonly state?: string; askOnly?: boolean };
   readonly at: number;
 }
 
@@ -43,6 +43,14 @@ export interface DismissedSends<Entry> {
   remove(held: DismissedSend<Entry>): boolean;
   /** Forget every dismissed send now, rather than when its days are up. */
   clear(): boolean;
+  /**
+   * The credential went (`#3469` fold): every dismissed send not sent is
+   * ask-only, saved as such. They weren't in the outbox for the forget to
+   * mark there, and putting one back isn't a decision to send it — a stream
+   * echo could otherwise settle it plainly and post its remainder. Answers
+   * whether the device kept the change.
+   */
+  markAskOnly(): boolean;
   /** Drop, here only, what is past the limit or its days; the device's copy waits for the next save. */
   prune(): void;
   /** Read what the device kept, pruned; a damaged copy is nothing. */
@@ -88,6 +96,16 @@ export function createDismissedSends<Entry>(deps: DismissedSendsDependencies<Ent
     clear() {
       dismissedSends = [];
       return persistDismissedSends();
+    },
+    markAskOnly() {
+      let changed = false;
+      for (const held of dismissedSends) {
+        if (held.entry.state !== "sent" && !held.entry.askOnly) {
+          held.entry.askOnly = true;
+          changed = true;
+        }
+      }
+      return changed ? persistDismissedSends() : true;
     },
     prune: pruneDismissedSends,
     load() {

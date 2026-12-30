@@ -107,7 +107,7 @@ def handler_for(api: ShortRefApi) -> type[BaseHTTPRequestHandler]:
                 return
             scope = SCOPES.get(self.headers.get("Authorization") or "")
             if scope is None:
-                self.json(401, {"error": "unauthorized", "detail": "unknown token"})
+                self.json(401, {"error": "unauthenticated", "detail": "unknown token"})
             elif path == "/api/v1/client-config":
                 self.json(200, api.client_config(scope))
             elif path.endswith("/timeline"):

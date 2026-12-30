@@ -27,6 +27,9 @@ export const MESSAGE_PREFERENCE_WORDS = {
   hideEmpty: (on: boolean): string => on
     ? "messages with nothing in them are hidden."
     : "messages with nothing in them are shown.",
+  showSystem: (on: boolean): string => on
+    ? "system messages are shown where they stand."
+    : "system messages are hidden.",
   combine: (on: boolean): string => on
     ? "messages sent seconds apart are shown as one."
     : "every source message is shown as its own row.",
@@ -134,6 +137,10 @@ export function resumeUnavailableWords(unavailable: string | null): string {
       return "Unavailable: this server's voice service cannot take a recap.";
   }
 }
+
+/** Why this server cannot show system messages, beside the disabled switch (`#3469`). */
+export const SYSTEM_MESSAGES_UNAVAILABLE_WORDS =
+  "Unavailable: this server doesn't understand system messages yet, so its own threads stay in the feed.";
 
 /** The live channel's reported transport, never inferred from its silence. */
 export interface LiveReadout {

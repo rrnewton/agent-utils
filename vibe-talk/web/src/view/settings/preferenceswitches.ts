@@ -16,8 +16,9 @@ export interface PreferenceSwitchesDependencies {
   applyOwnRead(): unknown;
   undoOwnRead(): unknown;
   markOwnReadChanged(): unknown;
-  /** Each switch changed: empty messages, combining, rich headers, in-app links, open in view, summaries. */
+  /** Each switch changed: empty messages, system messages, combining, rich headers, in-app links, open in view, summaries. */
   hideEmptyChanged(): unknown;
+  showSystemChanged(): unknown;
   combineChanged(): unknown;
   richHeadersChanged(): unknown;
   inAppLinksChanged(): unknown;
@@ -63,6 +64,9 @@ export function mountPreferenceSwitches(deps: PreferenceSwitchesDependencies): P
   // regrouped, which leaves the empty ones out; turned off, its newest page is read again in place, and an empty
   // message further back comes back when that history is re-read.
   listen<Event>(el("hide-empty-messages"), "change", () => deps.hideEmptyChanged());
+  // `#3469 system-messages-page`. The one switch here that can't be answered from what's held:
+  // hidden, the server never sent the rows, and shown, every cover was drawn over them.
+  listen<Event>(el("show-system-messages"), "change", () => deps.showSystemChanged());
   listen<Event>(el("combine-messages"), "change", () => deps.combineChanged());
   // `#242 rich-headers`. Nothing to redraw: the root's attribute moves every heading between the header and the words
   // it came from at once, in both columns.

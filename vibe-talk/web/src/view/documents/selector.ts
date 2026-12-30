@@ -63,6 +63,7 @@ export interface ViewSelectorDependencies {
   locationSearch(): string;
   /** The document its document-level listeners go on, or null where there is none. */
   documentTarget(): EventTarget | null;
+  captureCredential?(): () => boolean;
 }
 
 /** The mode selector, once created. */
@@ -371,6 +372,8 @@ export function createViewSelector(deps: ViewSelectorDependencies): ViewSelector
 
   /** Show mode `view`, with each mode's entry work. */
   function chooseMajorView(view: ModeName, openingDocument = false): void {
+    const stands = deps.captureCredential?.() ?? (() => true);
+    const stood = stands();
     const leaving = openingDocument ? undefined : deps.current();
     deps.settleUiState();
     if (view === "transcripts") {
@@ -380,6 +383,9 @@ export function createViewSelector(deps: ViewSelectorDependencies): ViewSelector
       if (now !== "discord" && now !== "transcripts") {
         deps.showView("discord");
         deps.readEnteredChannel(deps.restored());
+        // The entry read can forget nested here (`#3469`); Transcripts
+        // doesn't then read its list under the unproved replacement.
+        if (stood && !stands()) { sync(); return; }
       }
       deps.openTranscripts?.();
       sync();
@@ -401,10 +407,10 @@ export function createViewSelector(deps: ViewSelectorDependencies): ViewSelector
     }
     deps.closeTranscripts?.("down");
     deps.showView(view);
-    if (view === "discord") deps.readEnteredChannel(deps.restored());
+    if (view === "discord" && (!stood || stands())) deps.readEnteredChannel(deps.restored());
     else {
       deps.stopDiscordPolling();
-      if (view === "docs") void deps.showDocuments(documentsDeepLinkKey(), leaving);
+      if (view === "docs" && (!stood || stands())) void deps.showDocuments(documentsDeepLinkKey(), leaving);
     }
     sync();
   }

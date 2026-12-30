@@ -37,10 +37,11 @@ import "./page/sync.mjs";
 import "./page/sending.mjs";
 import "./page/labels.mjs";
 import "./page/goto-message.mjs";
+import "./page/system-messages.mjs";
 
 // Raise this with the suite. It is a floor against a suite that stopped COLLECTING, so it has to
 // track the real count; left behind, it would keep passing while half the suite went missing.
-const COLLECTED_FLOOR = 306;
+const COLLECTED_FLOOR = 307;
 process.on("exit", () => {
   if (testsDefined < COLLECTED_FLOOR) {
     console.error(`voice_page: the suite defines only ${testsDefined} tests, so something stopped collecting them`);

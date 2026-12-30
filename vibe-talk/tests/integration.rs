@@ -59,6 +59,9 @@ mod glossary_lookup;
 #[path = "daily_summaries.rs"]
 mod daily_summaries;
 
+#[path = "definition_loop.rs"]
+mod definition_loop;
+
 #[path = "goto_refs.rs"]
 mod goto_refs;
 

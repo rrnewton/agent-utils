@@ -31,7 +31,9 @@ export interface SideThreadActsDependencies {
   openSideCards(): void;
   configApplied(): boolean;
   guardQuietly(run: () => unknown): () => void;
-  refreshThreadDirectory(): unknown;
+  refreshThreadDirectory(): Promise<boolean>;
+  /** `#3469`: the credential one act belongs to. Optional for doubles. */
+  captureCredential?(): () => boolean;
   // Selecting and closing the right column's thread.
   noteDeepLinkReaderMove(): void;
   selectedChannelId(): unknown;
@@ -79,10 +81,12 @@ export interface SideThreadActsDependencies {
   activeIsSide(): boolean;
   resetSideRecords(): void;
   forgetCards(): void;
+  /** Name the right column's scroller (`nameSideRegion`), up or not. */
+  nameSideRegion(name: string): void;
   sideColumnUp(): boolean;
   threadListShown(): boolean;
   // Reading the right column behind its rows.
-  loadSideDiscord(options: unknown): Promise<unknown>;
+  loadSideDiscord(options: unknown): Promise<boolean>;
   channelContextKey(): string;
   activeColumn(): unknown;
   forwardCursor(reason: string): unknown;
@@ -101,7 +105,7 @@ export interface SideThreadActs {
   selectSideThread(id: string, summary?: unknown): unknown;
   closeSideThread(): void;
   resetSideColumn(reopen?: boolean): void;
-  readSideColumn(reason: string, since?: number | null): Promise<void>;
+  readSideColumn(reason: string, since?: number | null): Promise<boolean>;
   answeredSince(since: number, reason: string): boolean;
   inSideThread(message: unknown): boolean;
 }
@@ -157,6 +161,8 @@ export function createSideThreadActs(deps: SideThreadActsDependencies): SideThre
    */
   function selectSideThread(id: string, summary: unknown = null): unknown {
     deps.noteDeepLinkReaderMove();
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return undefined;
     const thread = String(id);
     const channel = String(deps.selectedChannelId());
     if (!deps.columnsShown() || !channel) return undefined;
@@ -191,7 +197,9 @@ export function createSideThreadActs(deps: SideThreadActsDependencies): SideThre
         }
         return deps.changeChannelView("thread", thread, known);
       });
-      flight.flyThreadCard(deps.leftById("side-thread-card"), from, deps.leftById("side-pane"));
+      // Changing the view can start its read, whose capture can
+      // forget nested here (`#3469`); the card it cleared isn't flown.
+      if (stands()) flight.flyThreadCard(deps.leftById("side-thread-card"), from, deps.leftById("side-pane"));
       return opened;
     });
   }
@@ -255,6 +263,12 @@ export function createSideThreadActs(deps: SideThreadActsDependencies): SideThre
     deps.leftById("side-loading").hidden = true;
     deps.forgetCards();
     deps.leftById("side-cards").replaceChildren();
+    // The region's name goes with the thread (`#3469` surfaces review).
+    // Only a render renamed it before, and that render returns early where
+    // the column isn't up, so a phone-width forget left "Thread: <name>"
+    // in hidden DOM beside a card the forget had emptied properly. A
+    // thread a reopen selects below names it again through its own render.
+    deps.nameSideRegion("Thread list");
     if (!deps.sideColumnUp() || !reopen) {
       deps.setSideMode("list");
       if (deps.sideColumnUp()) deps.openSideCards();
@@ -285,14 +299,28 @@ export function createSideThreadActs(deps: SideThreadActsDependencies): SideThre
    * read behind it, and that read ran before the poll got here. Reading it again brought nothing the
    * first had not, a second request for the same rows. See `answeredSince` for which reads count.
    */
-  async function readSideColumn(reason: string, since: number | null = null): Promise<void> {
-    if (!deps.sideColumnUp()) return;
+  async function readSideColumn(reason: string, since: number | null = null): Promise<boolean> {
+    // `#3469`: this answers for its credential rather than throwing
+    // `loadDiscord`'s boolean away. A poll whose Main read stood and
+    // whose side read met the swap reached its `finally` with nothing
+    // refused, and scheduled the next poll behind the clear; the
+    // navigation entry read shared the shape. Its own capture covers
+    // the branches that read nothing -- a thread already answered
+    // since, a directory inside its minute -- where an unnoticed swap
+    // would otherwise leave every boolean standing. A column that
+    // isn't up read nothing and lost nothing, so it answers true and
+    // the caller's own capture decides.
+    if (!deps.sideColumnUp()) return true;
+    const stands = deps.captureCredential?.() ?? (() => true);
+    if (!stands()) return false;
+    let read: boolean | undefined;
     if (deps.sideMode() === "thread") {
-      await deps.inSideColumn(() => (since !== null && answeredSince(since, reason)
+      read = await deps.inSideColumn(() => (since !== null && answeredSince(since, reason)
         ? undefined : deps.loadSideDiscord({ keepPosition: true, reason, readAs: "side" })));
     } else {
-      await deps.refreshThreadDirectory();
+      read = await deps.refreshThreadDirectory();
     }
+    return read !== false && stands();
   }
 
   /**

@@ -104,7 +104,7 @@ export interface CallResume {
    * null when there is nothing to send — which includes every failure. The caller does not branch on why; the
    * SCREEN does, off {@link CallResume.last}.
    */
-  fetchPayload(): Promise<ReplayPayload | null>;
+  fetchPayload(stands?: () => boolean): Promise<ReplayPayload | null>;
 }
 
 /** What the last attempt did, before it has done anything. */
@@ -168,7 +168,15 @@ export function createCallResume(deps: CallResumeDependencies): CallResume {
     return "the earlier conversation is replayed";
   }
 
-  async function fetchResume(): Promise<ReplayPayload | null> {
+  async function fetchResume(stands: () => boolean = () => true): Promise<ReplayPayload | null> {
+    // The call's capture (`#3469` fold), where the caller has one. The client
+    // judges the request itself, but what the answer lands in here — the last
+    // attempt Settings reports, and the detail line — is this module's own
+    // work around it, and a forget queued between the client's last check and
+    // this continuation would otherwise leave a recap the old credential read
+    // standing as the last attempt. Nothing is rendered on that path either:
+    // the forget already drew what the clear left.
+    if (!stands()) return null;
     resumeLast = blankResumeLast();
     if (!resumeAllowed || !resumeWanted() || !resumeConversationId) {
       deps.render();
@@ -181,6 +189,7 @@ export function createCallResume(deps: CallResumeDependencies): CallResume {
         `/api/v1/conversations/${encodeURIComponent(resumeConversationId)}/replay`
       )) as ReplayPayload | null;
     } catch (error) {
+      if (!stands()) return null;
       resumeLast = { ...blankResumeLast(), attempted: true, failed: true };
       // The connection details, not the error panel: a lost reconstruction must not look like a broken call,
       // and the call is about to open perfectly well.
@@ -188,6 +197,7 @@ export function createCallResume(deps: CallResumeDependencies): CallResume {
       deps.render();
       return null;
     }
+    if (!stands()) return null;
     // `included > 0` is the gate, not `text`: an empty transcript answers 200 with an empty payload on purpose,
     // and sending a "you are resuming" preamble with no record behind it is the false continuity claim this
     // whole feature is written against.

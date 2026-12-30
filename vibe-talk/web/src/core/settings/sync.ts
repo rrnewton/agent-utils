@@ -139,6 +139,16 @@ export interface SettingsSyncDependencies {
    * replica holds the new value.
    */
   apply(key: string): void;
+  /**
+   * Capture the credential one pass, refresh or frame belongs to (`#3469`);
+   * absent in doubles, where no credential can go. The sync's own epoch
+   * can't answer this alone, because an epoch doesn't notice anything: a
+   * swap nothing captured during a landing left the epoch standing, so the
+   * old document applied whole and its record persisted scoped to the
+   * replacement. Asking a capture does notice, and runs the forget before
+   * it answers false.
+   */
+  captureCredential?(): () => boolean;
   /** Settings' quiet word about the sync: "" while it is keeping up. */
   status(text: string): void;
   /** The server's settings were read or written: after every read, write and stream frame. */
@@ -183,8 +193,47 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
    * so a load cannot overwrite another device's newer choice with this one's not-yet-checked copy. */
   let settingsSyncReady = false;
 
-  /** Whether a push or read is on the wire now, so the timer never stacks a second one on it. */
-  let settingsSyncBusy = false;
+  /**
+   * Which credential this sync is keeping settings for (`#3469` core review),
+   * moved by every `forget` and captured as a pass or refresh starts.
+   *
+   * The client's own last `stands()` and this landing aren't one step, so a
+   * forget already queued between them used to clear the archive and then
+   * watch the old first read repopulate it, mark the sync ready, scope its
+   * record to the replacement and send its seed under that token — after
+   * which recovery saw nothing to ask. Every await here checks the epoch it
+   * started in, the catch included, and a pass that lost it lands nothing,
+   * words nothing and clears nothing it no longer owns. It isn't the whole
+   * guard, though (`#3469`): an epoch only moves where `forget` already
+   * ran, so each act takes the session's capture beside it
+   * (`captureStanding`), and asking that is what notices a replacement
+   * nothing else has captured yet.
+   */
+  let settingsSyncEpoch = 0;
+
+  /**
+   * Whether the act starting now still stands, epoch and credential both
+   * (`#3469`). The capture goes first, because taking it is what can
+   * notice another tab's replacement and run the forget — epoch included
+   * — so an act that began behind a swap answers false from its first ask
+   * rather than reading for the replacement. Where the generation has
+   * already moved, the capture notices nothing, which is why the epoch is
+   * asked too: a forget queued in a gap needs no swap left to spot.
+   */
+  function captureStanding(): { epoch: number; stands: () => boolean } {
+    const credential = deps.captureCredential ? deps.captureCredential() : () => true;
+    const epoch = settingsSyncEpoch;
+    return { epoch, stands: () => epoch === settingsSyncEpoch && credential() };
+  }
+
+  /**
+   * The epoch whose push or read is on the wire now, so the timer never stacks
+   * a second one on it. `forget` clears it with the epoch's move: leaving the
+   * old pass busy until its `finally` would make the replacement's `start`
+   * return early and ask nothing at all. A stale pass ending beside the new
+   * one then finds another epoch here and leaves the flag to its owner.
+   */
+  let settingsSyncBusyAt: number | null = null;
 
   /** False once the server has said it has no such route or no store: settings stay local, unsynced
    * and unretried, rather than asking a question with a permanent answer every second and a half. */
@@ -198,10 +247,12 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
   let settingsSyncProven = false;
 
   /**
-   * This device's values as the sync first saw them, taken in `start` before the first read goes
-   * out. A key that moves after that and before the read lands is a change in flight, protected
-   * like any other; one that never moved is a migration candidate, and the server's held value
-   * rightly wins over it.
+   * The line a change crosses while no credential stands proven: taken in
+   * `start` where no forget set one, and otherwise only as a proven sync
+   * becomes unproven (`forget` says why). A key that moves after that and
+   * before the next read lands is a change in flight, protected like any
+   * other; one that never moved is a migration candidate, and the server's
+   * held value rightly wins over it.
    */
   const settingsAtStart = new Map<string, string | null>();
 
@@ -311,11 +362,42 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
   }
 
   /**
+   * Whether the credential went while `key` was being applied, with that
+   * key left as nobody's pending change where it did (`#3469`).
+   *
+   * The forget retakes the `settingsAtStart` line from a half-landed
+   * document, and the key in flight is the one `adoptAppliedSetting`
+   * never got to reconcile: the archive held the server's value, while
+   * storage held what the apply actually kept — a canonicalized form, a
+   * default written back over a forgotten key, or a merge nobody pushed.
+   * Left that way, the replacement's first read read the difference as
+   * the reader's own change, kept the local copy over the value its
+   * server held, and the next pass pushed it. So the local half of the
+   * adopt still happens here — a forget stays a forget, and the line
+   * takes what storage holds — while the archive the clear emptied stays
+   * empty. Keys the landing had already reconciled need none of this:
+   * their archive and storage agreed when the line was taken.
+   */
+  function interrupted(key: string, value: string | null, stands: () => boolean): boolean {
+    if (stands()) return false;
+    if (value === null) keepLocalSetting(key, null);
+    if (settingsAtStart.has(key)) settingsAtStart.set(key, localSettingValue(key));
+    return true;
+  }
+
+  /**
    * Take entries the server holds — a read's whole document, a write's answer, a stream frame's
    * changes — into the archive, and into this device where they are newer than what it agreed.
    * With `whole`, a synced key absent from the entries is one the server does not hold.
    */
-  function takeServerSettings(entries: readonly ServerEntry[], whole: boolean): void {
+  function takeServerSettings(
+    entries: readonly ServerEntry[], whole: boolean, stands: () => boolean = () => true,
+  ): boolean {
+    // At entry too (`#3469`), since a document that applies nothing —
+    // every value already held, or pending — would otherwise meet its
+    // first capture only at the record below, scoped to whoever holds
+    // the token by then.
+    if (!stands()) return false;
     const seen = new Set<string>();
     for (const entry of entries) {
       if (!SYNCED_SETTING_KEYS.includes(entry.key)) continue;
@@ -341,11 +423,20 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
         if (merged !== null && merged !== entry.value) {
           keepLocalSetting(entry.key, merged);
           deps.apply(entry.key);
+          if (interrupted(entry.key, merged, stands)) return false;
           continue;
         }
       }
       keepLocalSetting(entry.key, entry.value);
       deps.apply(entry.key);
+      // An apply can run the whole forget nested inside it (`#3469`):
+      // the system-messages key reaches the toggle, whose pins and
+      // stream capture the credential. Adopting past that resurrects
+      // the archive the forget cleared, and the loop would go on
+      // applying this document into it. Asking the capture notices a
+      // swap the apply itself captured nothing of, and the key in
+      // flight is reconciled on the way out (`interrupted`).
+      if (interrupted(entry.key, entry.value, stands)) return false;
       adoptAppliedSetting(entry.key, entry.value, entry.updated_ms);
     }
     if (whole) {
@@ -369,11 +460,17 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
         if (pendingLocal || local === null) continue;
         keepLocalSetting(key, null);
         deps.apply(key);
+        if (interrupted(key, null, stands)) return false;
         adoptAppliedSetting(key, null, agreed.updatedMs);
       }
     }
+    // The record is scoped from the token held now (`#3469`), so the
+    // landing asks once more before it writes one or says it landed:
+    // a swap behind the last apply has no other capture to meet.
+    if (!stands()) return false;
     persistRecord();
     deps.landed();
+    return true;
   }
 
   /**
@@ -384,26 +481,41 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
    * is put into force here, as it would have been had it arrived after the answer. Left as it was, the key
    * would read as a local change and the next pass would push the beaten value back over it.
    */
-  function takePushAnswer(entries: readonly ServerEntry[]): void {
-    takeServerSettings(entries, true);
+  function takePushAnswer(
+    entries: readonly ServerEntry[], stands: () => boolean = () => true,
+  ): boolean {
+    if (!takeServerSettings(entries, true, stands)) return false;
     for (const [key, sent] of sentInFlight) {
       const agreed = syncedArchive.get(key);
       const local = localSettingValue(key);
       if (!agreed || local !== sent || local === agreed.value) continue;
       keepLocalSetting(key, agreed.value);
       deps.apply(key);
+      if (interrupted(key, agreed.value, stands)) return false;
       adoptAppliedSetting(key, agreed.value, agreed.updatedMs);
     }
+    if (!stands()) return false;
     persistRecord();
+    return true;
   }
 
   async function syncSettingsOnce(): Promise<void> {
-    if (settingsSyncBusy || !settingsSyncSupported || !settingsSyncProven || !deps.token()) return;
-    settingsSyncBusy = true;
+    if (settingsSyncBusyAt !== null || !settingsSyncSupported || !settingsSyncProven || !deps.token()) return;
+    // Whose pass this is, asked after every await below (`#3469` core
+    // review), credential captured rather than epoch alone (`#3469`):
+    // taking the capture is what notices a swap the timer met first,
+    // and that pass then asks nothing for the replacement.
+    const { epoch, stands } = captureStanding();
+    if (!stands()) return;
+    settingsSyncBusyAt = epoch;
     try {
       if (!settingsSyncReady) {
         const held = await deps.decoded("ClientSettings", "/api/v1/client-settings");
-        takeServerSettings(held.settings, true);
+        if (!stands()) return;
+        // Ready and the seed only where the landing finished (`#3469`):
+        // a forget inside it left no archive to be ready with, and a
+        // seed built from it would travel under the replacement.
+        if (!takeServerSettings(held.settings, true, stands)) return;
         settingsSyncReady = true;
         recordAtLoad = null;
         // The one-time migration: this device's values, offered only where the server holds
@@ -425,14 +537,17 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
               method: "PUT",
               body: { set: [], seed },
             });
+            if (!stands()) return;
             // The whole document back: a seed another device beat this one to arrives here as
             // that device's value, and replaces the stale local copy it outraced.
-            takePushAnswer(answer.settings);
+            if (!takePushAnswer(answer.settings, stands)) return;
           } finally {
-            sentInFlight.clear();
+            // Only its own: a stale pass ending beside the replacement's
+            // seed would otherwise take the values that seed still needs.
+            if (stands()) sentInFlight.clear();
           }
         }
-        deps.status("");
+        if (stands()) deps.status("");
         return;
       }
       const set: ServerEntry[] = [];
@@ -460,13 +575,15 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
         settingsPassesSinceRead += 1;
         if (settingsPassesSinceRead >= SETTINGS_REREAD_PASSES) {
           const held = await deps.decoded("ClientSettings", "/api/v1/client-settings");
-          takeServerSettings(held.settings, true);
+          if (!stands()) return;
+          if (!takeServerSettings(held.settings, true, stands)) return;
         }
         deps.status(tooLarge
           ? "One setting is too large for the server to keep, so it stays on this device."
           : "");
         return;
       }
+      if (!stands()) return;
       deps.status("Settings are being saved to the server…");
       for (const entry of set) sentInFlight.set(entry.key, entry.value);
       try {
@@ -474,35 +591,50 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
           method: "PUT",
           body: { set, seed: [] },
         });
-        takePushAnswer(answer.settings);
+        if (!stands()) return;
+        if (!takePushAnswer(answer.settings, stands)) return;
       } finally {
-        sentInFlight.clear();
+        if (stands()) sentInFlight.clear();
       }
-      deps.status("");
+      if (stands()) deps.status("");
     } catch (error) {
+      // The credential went while this pass was on the wire (`#3469` review,
+      // core review). The epoch, not proven: a replacement may already stand
+      // proven by the time a slow old pass fails, and its 404 would mark the
+      // new server unsupported and word the new token's status. The forget
+      // un-proved the sync on its way through either way, so the timer asks
+      // nothing until sign-in proves a token again.
+      if (!stands()) return;
       if (settingsSyncRefused(error)) {
         settingsSyncSupported = false;
-        deps.status(
-          "This server does not keep settings, so yours stay on this device.");
+        deps.status((error as { refusal?: unknown } | null)?.refusal === "scoped"
+          ? "This token cannot use synced settings, so yours stay on this device."
+          : "This server does not keep settings, so yours stay on this device.");
         return;
       }
       deps.status(
         "Settings are kept on this device for now — saving to the server will retry.");
     } finally {
-      settingsSyncBusy = false;
+      if (settingsSyncBusyAt === epoch) settingsSyncBusyAt = null;
     }
   }
 
   async function refreshServerSettings(): Promise<void> {
-    if (settingsSyncBusy || !settingsSyncSupported || !settingsSyncReady || !settingsSyncProven || !deps.token()) return;
-    settingsSyncBusy = true;
+    if (settingsSyncBusyAt !== null || !settingsSyncSupported || !settingsSyncReady || !settingsSyncProven || !deps.token()) return;
+    const { epoch, stands } = captureStanding();
+    if (!stands()) return;
+    settingsSyncBusyAt = epoch;
     try {
       const held = await deps.decoded("ClientSettings", "/api/v1/client-settings");
-      takeServerSettings(held.settings, true);
+      if (!stands()) return;
+      takeServerSettings(held.settings, true, stands);
     } catch (_error) {
-      // The timer's next pass and the stream both carry this; a failed re-read says nothing new.
+      // The timer's next pass and the stream both carry this; a failed re-read
+      // says nothing new, and a stale one (`#3469` core review) isn't this
+      // credential's failure to carry at all.
+      if (!stands()) return;
     } finally {
-      settingsSyncBusy = false;
+      if (settingsSyncBusyAt === epoch) settingsSyncBusyAt = null;
     }
   }
 
@@ -513,11 +645,49 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
       settingsSyncSupported = supported;
     },
     forget() {
+      const wasProven = settingsSyncProven;
+      // The epoch first (`#3469` core review), so a pass whose answer is
+      // already queued behind this clear finds itself stale, and busy and
+      // the sent values go with it: recovery may ask at once, and a frame
+      // under the next token isn't judged against a dead pass's push.
+      settingsSyncEpoch += 1;
+      settingsSyncBusyAt = null;
+      sentInFlight.clear();
       settingsSyncProven = false;
       settingsSyncReady = false;
       settingsSyncSupported = false;
+      // The snapshot belongs to the proven-to-unproven transition, and
+      // nothing touches it while unproven (`#3469` fold, core review).
+      // Every forget retaking it protected only a same-token re-save: on the
+      // normal path Save forgets again before storing a replacement, so a
+      // preference moved after the refusal became its own snapshot and the
+      // server's older value won. A first forget before any proof sets the
+      // line too, since a token refused at boot was never proven and a
+      // change made on the sign-in screen still deserves one.
+      //
+      // A key already in flight keeps what was agreed as its line, not the
+      // local value, or a change made less than one pass before the forget
+      // would equal its own snapshot in exactly the same way. The exception
+      // is a seed candidate — absent from the server at no stamp, and unmoved
+      // since the last line, as a read-scope token leaves one — because a
+      // stale device copy nobody chose shouldn't beat the replacement's. A
+      // key nothing was agreed for yet — the first read still on the wire —
+      // keeps the line `start` took for the same reason.
+      if (wasProven || settingsAtStart.size === 0) {
+        const line = new Map<string, string | null>();
+        for (const key of SYNCED_SETTING_KEYS) {
+          const local = localSettingValue(key);
+          const agreed = syncedArchive.get(key);
+          const seedCandidate = agreed?.value === null && agreed.updatedMs === 0 &&
+            local === settingsAtStart.get(key);
+          line.set(key, agreed && local !== agreed.value && !seedCandidate ? agreed.value
+            : !agreed && settingsAtStart.has(key) ? settingsAtStart.get(key) ?? null
+            : local);
+        }
+        settingsAtStart.clear();
+        for (const [key, value] of line) settingsAtStart.set(key, value);
+      }
       syncedArchive.clear();
-      settingsAtStart.clear();
       // `#2577`: the record was agreed under this credential; the next one starts without it.
       recordAtLoad = null;
       try {
@@ -533,7 +703,11 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
         return false;
       }
       settingsSyncStarted = true;
-      for (const key of SYNCED_SETTING_KEYS) settingsAtStart.set(key, localSettingValue(key));
+      // Only where no forget already took one: a credential can go before the
+      // sync ever started, and that snapshot is still the line.
+      if (settingsAtStart.size === 0) {
+        for (const key of SYNCED_SETTING_KEYS) settingsAtStart.set(key, localSettingValue(key));
+      }
       // `#2577`: the record found at load counts only if it is this server's and this account's. Any other — another
       // server's, another token's, an older page's, or unreadable — is ignored and cleared, never applied.
       const scope = recordScope();
@@ -558,7 +732,13 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
     syncOnce: syncSettingsOnce,
     refresh: refreshServerSettings,
     onFrame(frame) {
-      if (!frame.data) return;
+      if (!settingsSyncProven || !frame.data) return;
+      // The capture at entry (`#3469`): the stream's guard judged the
+      // frame before this landing began, and an apply inside it can
+      // still notice a replacement and forget — or nothing can, which
+      // is why this is the session's capture and not the epoch alone.
+      const { stands } = captureStanding();
+      if (!stands()) return;
       let payload: unknown = null;
       try {
         payload = JSON.parse(frame.data);
@@ -566,7 +746,7 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
         return;
       }
       if (!is("ClientSettings", payload)) return;
-      takeServerSettings(payload.settings, false);
+      takeServerSettings(payload.settings, false, stands);
     },
   };
 }
@@ -590,9 +770,19 @@ export function mergedIdentities(local: string, server: string): string | null {
 
 /** Whether this refusal is the permanent kind: no such route, or no store to keep settings in. */
 function settingsSyncRefused(error: unknown): boolean {
-  // No route, no store, a token that may only read, or a write the server will never
-  // take as written: asking again in two seconds gets the same answer forever.
-  const failed = error as { status?: unknown; code?: unknown } | null | undefined;
-  return !!failed && (failed.status === 404 || failed.status === 400 || failed.status === 403 ||
-    failed.code === "storage_not_configured");
+  // No route, no store, a token outside the route's scope, or a write the server will
+  // never take as written: asking again in two seconds gets the same answer forever.
+  // An invalid token isn't here, because the credential forget un-proves the sync
+  // before this is asked, and the next proven token deserves its own answer.
+  //
+  // A 403 counts only where this server's own code named it scoped (`#3469`
+  // fold). A gateway's uncoded 403 says nothing about the credential or the
+  // route, and it used to disable sync until the next client-config happened
+  // to turn it back on. A 400 and a 404 stay deployment facts without a code,
+  // because neither is a judgement of the token: an older server without the
+  // route answers 404 with whatever body it has, and a 400 refuses the write
+  // as written, which the next pass would write again word for word.
+  const failed = error as { status?: unknown; code?: unknown; refusal?: unknown } | null | undefined;
+  return !!failed && (failed.status === 404 || failed.status === 400 ||
+    failed.refusal === "scoped" || failed.code === "storage_not_configured");
 }

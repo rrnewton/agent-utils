@@ -1629,6 +1629,29 @@ stay its owner's (#1524). The pane itself already ends above the
   font-size: 0.8rem;
 }
 
+/* `#3462 wtf-grounding-page`: the standing verdict on a glossary row. */
+.glossary-entry-badge[data-grounding="dangling"] {
+  border-color: color-mix(in srgb, var(--warn) 75%, transparent);
+  color: var(--warn);
+}
+
+.glossary-entry-grounding {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.glossary-entry-grounding[data-grounding="dangling"] { color: var(--warn); }
+.glossary-entry-grounding[data-grounding="grounded"] { color: var(--ok); }
+
+/* `#3456 dated-glossary-definitions`: earlier meanings, first seen and a
+   pending proposal stand under the standing definition, quieter than it. */
+.glossary-entry-history {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
 .glossary-entry-link {
   padding: 0;
   border: none;
@@ -1638,6 +1661,49 @@ stay its owner's (#1524). The pane itself already ends above the
   text-decoration: underline;
   text-underline-offset: 2px;
   cursor: pointer;
+}
+
+
+/* `#3457 understanding-metric-report`: what Daily didn't understand,
+   above the terms it did. The runs read as a short ledger rather than
+   a second glossary, so each one keeps a quiet rule and its terms
+   borrow the entry rows below. */
+.glossary-understanding {
+  margin-bottom: 18px;
+  padding: 2px 10px 10px;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--row-hover) 45%, transparent);
+}
+
+.glossary-understanding-summary {
+  padding: 8px 0 4px;
+  color: var(--accent);
+  font-size: 0.85rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.glossary-understanding-note {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
+.glossary-understanding-run {
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--edge) 70%, transparent);
+}
+
+.glossary-understanding-head {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.glossary-understanding-term[data-status="dangling"] .glossary-entry-history {
+  color: var(--warn);
 }
 
 .glossary-entry-link:focus-visible,

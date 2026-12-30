@@ -3,8 +3,9 @@
 //! `contract/vibe-talk.schema.json` is generated from `src/contract.rs`, and the browser's
 //! declarations and validators are generated from that schema. These tests fail when either the
 //! schema or the sample payloads beside it are stale, so a change to a wire type cannot land
-//! without the reviewable diff it implies. `make -C vibe-talk contract` rewrites both (it runs
-//! these tests with `VIBE_TALK_UPDATE_CONTRACT=1`) and then regenerates the browser files.
+//! without the reviewable diff it implies. Running these tests with
+//! `VIBE_TALK_UPDATE_CONTRACT=1` rewrites both, and `node contract/generate.mjs` then
+//! regenerates the browser files; there's no Make target for either step.
 //!
 //! The samples are serialized by the real types, so `tests/js/contract.test.mjs` can prove the
 //! generated validators accept exactly what this server sends — every union variant, and every
@@ -34,6 +35,12 @@ use vibe_talk::contract::{
     VoicePostPrefix, VoicePromptSettings, VoiceSend, VoiceSettings,
 };
 use vibe_talk::contract::{ChannelHistoryState, HistoryModeChoice, HistoryModeRequest};
+use vibe_talk::contract::{
+    GlossaryDependencyView, GlossaryGroundingResponse, GlossaryGroundingView,
+    GlossaryLookupRequest, GlossaryLookupResponse, GlossaryMeaningView, GlossaryProposalView,
+    GlossarySourceView, GlossaryTermView, GlossaryTermsResponse, GlossaryUnderstandingResponse,
+    GlossaryUnderstandingRunView, GlossaryUnderstandingTermView, GlossaryUseView,
+};
 use vibe_talk::contract::{PromptDelivery, PromptTransport, SessionPrompt};
 use vibe_talk::contract::{PutComposerDraftRequest, PutComposerDraftResponse};
 use vibe_talk::conversation::{VoiceDescription, VoiceSession};
@@ -642,6 +649,50 @@ fn sent_record(outcome: SendOutcome, how: SendHow) -> SentRecord {
 
 fn to<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).expect("a sample serializes")
+}
+
+/// `#3462`: one verdict carrying a dependency of each kind, so the
+/// generated validators meet every shape the popover reads.
+fn glossary_grounding() -> GlossaryGroundingView {
+    GlossaryGroundingView {
+        status: "dangling".into(),
+        reason: Some("missing_dependency".into()),
+        dependencies: vec![
+            GlossaryDependencyView {
+                term: "beta sweep".into(),
+                status: "grounded".into(),
+                reason: None,
+                origin: Some("dynamic".into()),
+                definition: Some("the nightly cleanup of old files".into()),
+                source: Some(GlossarySourceView {
+                    kind: "message".into(),
+                    href: "?c=100&v=main&m=discord:100:300".into(),
+                    label: "message, Tue 09:51".into(),
+                }),
+                depth: 1,
+            },
+            GlossaryDependencyView {
+                term: "wave three".into(),
+                status: "dangling".into(),
+                reason: Some("no_definition".into()),
+                origin: None,
+                definition: None,
+                source: None,
+                depth: 1,
+            },
+            GlossaryDependencyView {
+                term: "gate".into(),
+                status: "unattempted".into(),
+                reason: Some("closure_bound".into()),
+                origin: Some("reviewed".into()),
+                definition: Some("the validation gate a change passes".into()),
+                source: None,
+                depth: 2,
+            },
+        ],
+        unattempted: 2,
+        at_ms: None,
+    }
 }
 
 fn samples() -> Value {
@@ -2049,7 +2100,10 @@ fn samples() -> Value {
                 text: "one point worth knowing".into(),
                 text_html: "<p>one point worth knowing</p>".into(),
                 unknown_terms: vec!["step 3A".into(), "wave Q".into()],
-                backend: "meta-gateway".into(),
+                // `#3457`: the configuration's spelling, with the
+                // dialect beside it. A Vertex answer isn't Anthropic.
+                backend: "messages_api".into(),
+                dialect: Some("vertex".into()),
                 model: "some-model".into(),
                 stamp: CatchupStamp {
                     context_ms: 120,
@@ -2086,8 +2140,11 @@ fn samples() -> Value {
                 text: String::new(),
                 text_html: String::new(),
                 unknown_terms: Vec::new(),
-                backend: "messages-api".into(),
-                model: "some-model".into(),
+                // A window that held nothing called no model, so no
+                // provider stands beside the server's own words.
+                backend: String::new(),
+                dialect: None,
+                model: String::new(),
                 stamp: CatchupStamp {
                     context_ms: 3,
                     model_ms: 10,
@@ -2189,7 +2246,8 @@ fn samples() -> Value {
                     text: "one point".into(),
                     text_html: "<p>one point</p>".into(),
                     unknown_terms: vec!["small-elk".into()],
-                    backend: "meta-gateway".into(),
+                    backend: "messages_api".into(),
+                    dialect: Some("vertex".into()),
                     model: "some-model".into(),
                     stamp: CatchupStamp {
                         context_ms: 3,
@@ -2275,6 +2333,170 @@ fn samples() -> Value {
                     unknown_term_count: 0,
                 },
             }),
+        ],
+        // `#3462 wtf-grounding-page`: the glossary's bodies, roots at last.
+        "GlossaryLookupRequest": [
+            to(&GlossaryLookupRequest {
+                selected: "alpha lane".into(),
+                message_id: Some("300".into()),
+                context: Some("the alpha lane ran cleanly".into()),
+            }),
+            to(&GlossaryLookupRequest { selected: "alpha lane".into(), ..GlossaryLookupRequest::default() }),
+        ],
+        "GlossaryLookupResponse": [
+            to(&GlossaryLookupResponse {
+                state: "found".into(),
+                term: "alpha lane".into(),
+                definition: Some("the crew that runs the beta sweep".into()),
+                source: Some(GlossarySourceView {
+                    kind: "document".into(),
+                    href: "paste:synthetic-runbook".into(),
+                    label: "document: Synthetic runbook".into(),
+                }),
+                cached: false,
+                saved: true,
+                reason: None,
+                grounding: Some(glossary_grounding()),
+            }),
+            to(&GlossaryLookupResponse {
+                state: "not_found".into(),
+                term: "wave three".into(),
+                definition: None,
+                source: None,
+                cached: false,
+                saved: false,
+                reason: Some("Searched recent messages.".into()),
+                grounding: None,
+            }),
+            // A budget that ran out isn't a miss.
+            to(&GlossaryLookupResponse {
+                state: "unattempted".into(),
+                term: "wave three".into(),
+                definition: None,
+                source: None,
+                cached: false,
+                saved: false,
+                reason: Some("the resolution's model budget ran out before this term".into()),
+                grounding: None,
+            }),
+        ],
+        "GlossaryTermsResponse": [
+            to(&GlossaryTermsResponse {
+                terms: vec![GlossaryTermView {
+                    term: "alpha lane".into(),
+                    definition: "the crew that runs the beta sweep".into(),
+                    source: Some(GlossarySourceView {
+                        kind: "link".into(),
+                        href: "https://example.test/alpha#L12".into(),
+                        label: "alpha.rs".into(),
+                    }),
+                    origin: "dynamic".into(),
+                    case_sensitive: false,
+                    meanings: vec![
+                        GlossaryMeaningView {
+                            definition: "the nightly crew".into(),
+                            source: None,
+                            origin: "dynamic".into(),
+                            from_ms: Some(1_767_744_000_000),
+                            from_date: None,
+                            start_known: false,
+                            until_ms: Some(1_773_532_800_000),
+                            until_date: Some("2026-03-15".into()),
+                            until_known: true,
+                            dependencies: Vec::new(),
+                            uses: 2,
+                        },
+                        GlossaryMeaningView {
+                            definition: "the crew that runs the beta sweep".into(),
+                            source: None,
+                            origin: "dynamic".into(),
+                            from_ms: Some(1_773_532_800_000),
+                            from_date: Some("2026-03-15".into()),
+                            start_known: true,
+                            until_ms: None,
+                            until_date: None,
+                            until_known: false,
+                            dependencies: vec!["wave three".into()],
+                            uses: 1,
+                        },
+                    ],
+                    proposals: vec![GlossaryProposalView {
+                        definition: None,
+                        source: None,
+                        signals: vec!["stale_press".into()],
+                        requires_person: false,
+                    }],
+                    first_seen: Some(GlossaryUseView {
+                        at_ms: 1_767_312_000_000,
+                        source: GlossarySourceView {
+                            kind: "message".into(),
+                            href: "?c=100&v=main&m=discord:100:300".into(),
+                            label: "message 300".into(),
+                        },
+                    }),
+                    latest_seen: None,
+                    grounding: glossary_grounding(),
+                }],
+            }),
+            to(&GlossaryTermsResponse { terms: Vec::new() }),
+        ],
+        "GlossaryGroundingResponse": [
+            to(&GlossaryGroundingResponse {
+                term: "alpha lane".into(),
+                grounding: GlossaryGroundingView { at_ms: Some(1_770_000_000_000), ..glossary_grounding() },
+            }),
+            to(&GlossaryGroundingResponse {
+                term: "gate".into(),
+                grounding: GlossaryGroundingView {
+                    status: "grounded".into(),
+                    reason: None,
+                    dependencies: Vec::new(),
+                    unattempted: 0,
+                    at_ms: None,
+                },
+            }),
+        ],
+        "GlossaryUnderstandingResponse": [
+            to(&GlossaryUnderstandingResponse {
+                days: 7,
+                runs: vec![GlossaryUnderstandingRunView {
+                    day: "2026-12-29".into(),
+                    period_start_ms: 1_798_477_200_000,
+                    period_end_ms: 1_798_563_600_000,
+                    outcome: "summarised".into(),
+                    truncated: true,
+                    measurement: "reported".into(),
+                    unknowns_source: "merge".into(),
+                    extractor: vibe_talk::understanding::EXTRACTOR.into(),
+                    attribution: "summary gemini_api/model-b · chunks messages_api (vertex)/model-a".into(),
+                    shown_messages: 400,
+                    unknown_terms: 2,
+                    candidates: 9,
+                    terms: vec![
+                        GlossaryUnderstandingTermView {
+                            term: "wave three".into(),
+                            occurrences: 4,
+                            unknown: true,
+                            origin: None,
+                            status: "dangling".into(),
+                            reason: Some("no_definition".into()),
+                            in_warmup: Some(false),
+                        },
+                        GlossaryUnderstandingTermView {
+                            term: "quiesce".into(),
+                            occurrences: 1,
+                            unknown: true,
+                            origin: Some("reviewed".into()),
+                            status: "reported_unknown_defined".into(),
+                            reason: None,
+                            in_warmup: None,
+                        },
+                    ],
+                    terms_omitted: 3,
+                }],
+                torn_lines: 1,
+            }),
+            to(&GlossaryUnderstandingResponse { days: 7, runs: Vec::new(), torn_lines: 0 }),
         ],
         "VibeTalkV1ClientFrame": [
             to(&VibeTalkV1ClientFrame::AudioStart),

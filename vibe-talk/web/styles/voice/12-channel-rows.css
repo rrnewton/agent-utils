@@ -397,6 +397,9 @@
 .transcript-row { display: block; width: 100%; text-align: left; padding: 0.5rem 0.25rem; background: none; border: none; cursor: pointer; color: inherit; }
 .transcript-chunk { padding: 0.5rem 0.25rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .transcript-when { opacity: 0.65; font-size: 0.85em; }
+/* `#3469`: the chip's own room beside a time or a vestigial line, since neither is a flex
+   meta line with a gap of its own. */
+.transcript-when .system-chip, .transcript-sent .transcript-body .system-chip { margin-left: 0.4rem; }
 .transcript-highlight { outline: 2px solid currentColor; outline-offset: 2px; }
 /* A sent chat message standing in a transcript day (`#1886` part C):
    small and tinted with its thread's colour until tapped open. */
@@ -406,11 +409,13 @@
 .transcript-sent-open .transcript-body { white-space: pre-wrap; }
 
 /* `#2155`: unread is an edge, never a fill. The stripe token is transparent except
-   where a theme (Extra dark) gives it a colour. */
-#side-log li.discord-message:not([data-archived="true"]),
-#side-cards li.discord-message:not([data-archived="true"]),
-#discord-log li.discord-message:not([data-archived="true"]),
-#pinned-log li.discord-message:not([data-archived="true"]) {
+   where a theme (Extra dark) gives it a colour. `#3469`: a system row wears no
+   edge there either, since not archived isn't unread for infrastructure — it
+   carries no read state, and its meta line already says what it is. */
+#side-log li.discord-message:not([data-archived="true"]):not([data-system="true"]),
+#side-cards li.discord-message:not([data-archived="true"]):not([data-system="true"]),
+#discord-log li.discord-message:not([data-archived="true"]):not([data-system="true"]),
+#pinned-log li.discord-message:not([data-archived="true"]):not([data-system="true"]) {
   box-shadow: inset 3px 0 0 var(--unread-stripe, transparent);
 }
 

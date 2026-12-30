@@ -25,6 +25,11 @@ use std::io::{self, Write};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
+/// The schema a system sender's definition request carries (#3454).
+/// Providers use it only to decide which bot posts are worth
+/// delivering; the host validates the whole envelope, so this name
+/// grants nothing by itself.
+pub const DEFINITION_REQUEST_SCHEMA: &str = "vibe-talk-definition-request/v1";
 /// Maximum UTF-8 size of a live delivery receipt or other short token.
 pub const MAX_TOKEN_BYTES: usize = 8_192;
 /// Maximum UTF-8 size of a durable replay cursor (`ProviderCursor`): 256 KiB, sized for
@@ -1092,6 +1097,38 @@ impl BackendCapabilities {
     }
 }
 
+/// One system sender in one channel: infrastructure whose posts the host may
+/// admit only to a narrow, validated class. The pair is the authority, never
+/// the sender alone, because one bot id usually spans a workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SystemSender {
+    channel_id: ChannelId,
+    sender_id: SenderId,
+}
+
+impl SystemSender {
+    /// Pair one system sender with the one channel it may speak in.
+    #[must_use]
+    pub fn new(channel_id: ChannelId, sender_id: SenderId) -> Self {
+        Self {
+            channel_id,
+            sender_id,
+        }
+    }
+
+    /// The channel this sender may speak in.
+    #[must_use]
+    pub fn channel_id(&self) -> &ChannelId {
+        &self.channel_id
+    }
+
+    /// The infrastructure sender.
+    #[must_use]
+    pub fn sender_id(&self) -> &SenderId {
+        &self.sender_id
+    }
+}
+
 /// One subscription authority and its last durably committed replay position.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubscribeRequest {
@@ -1099,10 +1136,12 @@ pub struct SubscribeRequest {
     allowed_senders: Vec<SenderId>,
     relay_senders: Vec<SenderId>,
     relay_channels: Vec<ChannelId>,
+    system_senders: Vec<SystemSender>,
     channel_membership: HashSet<ChannelId>,
     sender_membership: HashSet<SenderId>,
     relay_membership: HashSet<SenderId>,
     relay_channel_membership: HashSet<ChannelId>,
+    system_membership: HashSet<SystemSender>,
     resume_from: Option<ProviderCursor>,
     backend_configuration: Option<BackendConfiguration>,
 }
@@ -1152,10 +1191,12 @@ impl SubscribeRequest {
             sender_membership,
             relay_membership: HashSet::new(),
             relay_channel_membership: HashSet::new(),
+            system_membership: HashSet::new(),
             channel_ids,
             allowed_senders,
             relay_senders: Vec::new(),
             relay_channels: Vec::new(),
+            system_senders: Vec::new(),
             resume_from,
             backend_configuration: None,
         })
@@ -1187,6 +1228,15 @@ impl SubscribeRequest {
         {
             return Err(ValidationError::new(
                 "a relay sender must not also be an allowed sender".to_owned(),
+            ));
+        }
+        if relay_senders.iter().any(|sender| {
+            self.system_senders
+                .iter()
+                .any(|system| system.sender_id() == sender)
+        }) {
+            return Err(ValidationError::new(
+                "a relay sender must not also be a system sender".to_owned(),
             ));
         }
         self.relay_membership = relay_membership;
@@ -1224,6 +1274,78 @@ impl SubscribeRequest {
     #[must_use]
     pub fn relay_channels(&self) -> &[ChannelId] {
         &self.relay_channels
+    }
+
+    /// Attach system delivery authorities: one infrastructure sender per
+    /// channel, whose posts a provider may deliver only in that channel so
+    /// the host can judge them against a narrow, validated class. Unlike a
+    /// relay sender, the authority is the pair, so the core itself refuses
+    /// the same bot id speaking elsewhere. A system sender is disjoint from
+    /// owners and relay peers, and its channel can't be a relay channel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] for duplicates, a channel outside the
+    /// subscription, two senders in one channel, or an authority overlap.
+    pub fn with_system_senders(
+        mut self,
+        system_senders: Vec<SystemSender>,
+    ) -> Result<Self, ValidationError> {
+        if system_senders.len() > MAX_SUBSCRIPTION_CHANNELS {
+            return Err(ValidationError::new(format!(
+                "subscription must contain at most {MAX_SUBSCRIPTION_CHANNELS} system senders; found {}",
+                system_senders.len()
+            )));
+        }
+        let membership: HashSet<SystemSender> = system_senders.iter().cloned().collect();
+        let channels: HashSet<&ChannelId> = system_senders
+            .iter()
+            .map(SystemSender::channel_id)
+            .collect();
+        if membership.len() != system_senders.len() || channels.len() != system_senders.len() {
+            return Err(ValidationError::new(
+                "subscription system senders must name one sender per channel".to_owned(),
+            ));
+        }
+        for system in &system_senders {
+            if !self.channel_membership.contains(system.channel_id()) {
+                return Err(ValidationError::new(
+                    "a system sender's channel must also be a subscription channel".to_owned(),
+                ));
+            }
+            if self.relay_channel_membership.contains(system.channel_id()) {
+                return Err(ValidationError::new(
+                    "a system sender's channel must not be a relay channel".to_owned(),
+                ));
+            }
+            if self.sender_membership.contains(system.sender_id()) {
+                return Err(ValidationError::new(
+                    "a system sender must not also be an allowed sender".to_owned(),
+                ));
+            }
+            if self.relay_membership.contains(system.sender_id()) {
+                return Err(ValidationError::new(
+                    "a system sender must not also be a relay sender".to_owned(),
+                ));
+            }
+        }
+        self.system_membership = membership;
+        self.system_senders = system_senders;
+        Ok(self)
+    }
+
+    /// Return the system delivery authorities, one sender per channel.
+    #[must_use]
+    pub fn system_senders(&self) -> &[SystemSender] {
+        &self.system_senders
+    }
+
+    /// Whether `sender` is the system sender configured for `channel`.
+    #[must_use]
+    pub fn is_system_sender(&self, channel: &ChannelId, sender: &SenderId) -> bool {
+        self.system_senders
+            .iter()
+            .any(|system| system.channel_id() == channel && system.sender_id() == sender)
     }
 
     /// Attach explicit non-secret provider resource configuration from the host.
@@ -1406,6 +1528,7 @@ pub struct ChatSubscription {
     sender_membership: HashSet<SenderId>,
     relay_membership: HashSet<SenderId>,
     relay_channel_membership: HashSet<ChannelId>,
+    system_membership: HashSet<SystemSender>,
     last_sequence: Option<EventSequence>,
     outstanding: Option<DeliveryBatch>,
     needs_initial_boundary: bool,
@@ -1444,6 +1567,7 @@ impl ChatSubscription {
             sender_membership: request.sender_membership.clone(),
             relay_membership: request.relay_membership.clone(),
             relay_channel_membership: request.relay_channel_membership.clone(),
+            system_membership: request.system_membership.clone(),
             last_sequence: None,
             outstanding: None,
             needs_initial_boundary: request.resume_from().is_none(),
@@ -1557,9 +1681,17 @@ impl ChatSubscription {
                         // delivered so the host can quarantine and alarm a
                         // stranger; nowhere else may an unlisted sender be
                         // delivered at all.
+                        // A system sender may be delivered only in its
+                        // own channel. The host still judges every post
+                        // against the validated class, so delivery here
+                        // grants the bot no work by itself.
                         if !self.sender_membership.contains(message.sender_id())
                             && !self.relay_membership.contains(message.sender_id())
                             && !self.relay_channel_membership.contains(message.channel_id())
+                            && !self.system_membership.contains(&SystemSender::new(
+                                message.channel_id().clone(),
+                                message.sender_id().clone(),
+                            ))
                         {
                             self.poisoned = true;
                             return Err(SubscriptionError::MessageOutsideSenderAuthority);
@@ -2305,6 +2437,72 @@ mod tests {
             "stranger in relay channel delivered for quarantine"
         );
         assert!(!subscription.is_poisoned());
+    }
+
+    #[test]
+    fn a_system_sender_is_delivered_only_in_its_own_channel() {
+        let request = |system: Vec<SystemSender>| {
+            SubscribeRequest::new(
+                vec![
+                    ChannelId::new("channels/one").expect("channel"),
+                    ChannelId::new("channels/two").expect("channel"),
+                ],
+                vec![SenderId::new("users/owner").expect("sender")],
+                None,
+            )
+            .expect("request")
+            .with_system_senders(system)
+        };
+        let pair = |channel: &str, sender: &str| {
+            SystemSender::new(
+                ChannelId::new(channel).expect("channel"),
+                SenderId::new(sender).expect("sender"),
+            )
+        };
+        assert!(request(vec![pair("channels/one", "users/owner")]).is_err());
+        assert!(request(vec![
+            pair("channels/one", "bots/a"),
+            pair("channels/one", "bots/b")
+        ])
+        .is_err());
+        assert!(request(vec![pair("channels/absent", "bots/a")]).is_err());
+        let request = request(vec![pair("channels/one", "bots/vibe-talk")]).expect("request");
+        for (channel, delivered) in [("channels/one", true), ("channels/two", false)] {
+            let mut backend = Backend {
+                capabilities: capabilities(),
+                items: Some(VecDeque::from([SubscriptionItem::Batch(
+                    DeliveryBatch::new(
+                        EventSequence::new(1).expect("sequence"),
+                        ProviderCursor::new("cursor").expect("cursor"),
+                        DeliveryId::new("delivery").expect("delivery"),
+                        vec![
+                            CommittableEvent::Checkpoint,
+                            CommittableEvent::message_created(message(
+                                channel,
+                                "bots/vibe-talk",
+                                "envelope",
+                                Some(provider_payload(serde_json::json!({}))),
+                            )),
+                        ],
+                    )
+                    .expect("batch"),
+                )])),
+            };
+            let mut subscription =
+                ChatSubscription::open(&mut backend, &request).expect("subscription opens");
+            if delivered {
+                assert!(matches!(
+                    subscription.next_item(),
+                    Ok(Some(SubscriptionItem::Batch(_)))
+                ));
+            } else {
+                assert_eq!(
+                    subscription.next_item(),
+                    Err(SubscriptionError::MessageOutsideSenderAuthority),
+                    "one bot id spans a workspace, so the pair is the authority"
+                );
+            }
+        }
     }
 
     #[test]

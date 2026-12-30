@@ -99,6 +99,501 @@ test("`#624 voice-page-modularity`: the settings sync runs on its own ports: the
   assert.equal(kept.get(KEY), "show", "a refusal cost this device its value");
 });
 
+test("`#3469` fold: a preference changed while the token was refused stands, and a gateway's 403 doesn't disable sync", async () => {
+  const KEY = "vibe-talk.voice.read-mode";
+  const kept = new Map([[KEY, "show"]]);
+  const storage = { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) };
+  const asked = [];
+  let held = [{ key: KEY, value: "show", updated_ms: 7 }];
+  let refuse = null;
+  let token = "old-token";
+  const applied = [];
+  const sync = SETTINGS.createSettingsSync({
+    storage,
+    clock: { setTimeout: () => 1, clearTimeout: () => {} },
+    decoded: async (type, path, options) => {
+      asked.push({ method: options?.method ?? "GET", token, body: options?.body });
+      if (refuse) throw refuse;
+      if (options?.method === "PUT") {
+        for (const entry of [...options.body.seed, ...options.body.set]) {
+          held = held.filter((h) => h.key !== entry.key).concat([{ ...entry, updated_ms: 9 }]);
+        }
+      }
+      return { settings: held };
+    },
+    token: () => token, tokenScope: () => "write",
+    apply: (key) => applied.push([key, kept.get(key) ?? null]),
+    status: () => {}, landed: () => {},
+  });
+  sync.setSupported(true);
+  assert.equal(sync.start(), true);
+  await sync.syncOnce();
+  assert.deepStrictEqual(sync.agreed(KEY), { value: "show", updatedMs: 7 });
+  // The normal replacement ordering, not a same-token re-save (`#3469` core
+  // review). The credential goes, the reader moves the preference while it's
+  // refused, and Save then forgets again before storing the replacement.
+  // That second forget used to retake the snapshot, so the changed value
+  // equalled its own line and the server's older value won.
+  sync.forget();
+  kept.set(KEY, "hide");
+  sync.forget();
+  token = "new-token";
+  sync.setSupported(true);
+  assert.equal(sync.start(), false, "the timer was armed a second time");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(kept.get(KEY), "hide", "the server's older value took a change made while refused");
+  assert.deepStrictEqual(applied.filter(([key]) => key === KEY), [],
+    "the older value was applied over the reader's change");
+  // And it travels on the next pass, as a local change on its way.
+  await sync.syncOnce();
+  assert.deepStrictEqual(asked.map((a) => a.body === undefined ? [a.method, a.token] : [a.method, a.token, a.body]),
+    [["GET", "old-token"], ["GET", "new-token"],
+      ["PUT", "new-token", { set: [{ key: KEY, value: "hide", updated_ms: 0 }], seed: [] }]],
+    "the whole wire wasn't the old read, then the replacement's read and push");
+
+  // A gateway's uncoded 403 is nobody's judgement of the token, so sync asks
+  // again; this server's scoped one is permanent until a token is proved.
+  kept.set(KEY, "show");
+  refuse = Object.assign(new Error("HTTP 403 error: (no detail)"), { status: 403, code: "error" });
+  await sync.syncOnce();
+  const gateway = asked.length;
+  await sync.syncOnce();
+  assert.ok(asked.length > gateway, "an uncoded gateway 403 disabled settings sync");
+  refuse = Object.assign(new Error("HTTP 403 test_read_route_refused: no"),
+    { status: 403, code: "test_read_route_refused", refusal: "scoped" });
+  await sync.syncOnce();
+  const scoped = asked.length;
+  await sync.syncOnce();
+  assert.equal(asked.length, scoped, "a scoped refusal was asked again every pass");
+});
+
+/**
+ * `#3469` core review: a settings sync whose every request is held on a wire
+ * the test answers by hand. `decoded` awaits an inner promise, as the real
+ * client's hops do, so releasing an answer and queueing a forget in the same
+ * turn stages the probe's gap exactly: the client's last check has passed,
+ * and the forget runs before the sync's continuation.
+ */
+function heldSettingsSync(entries = [], hooks = {}) {
+  const kept = new Map(entries);
+  const wire = [];
+  const applied = [];
+  const statuses = [];
+  const landed = [];
+  let token = "A";
+  let scope = "write";
+  // The session in miniature, where a test asks for one (`#3469`): a
+  // capture that notices another tab's token runs the forget before it
+  // answers, and `stands` does the same where its generation hasn't
+  // moved. Opt-in, because the older tests move the token and call
+  // `sync.forget()` by hand, which is the forget without the session's
+  // invalidation beside it.
+  let seen = "A";
+  let generation = 0;
+  const notice = () => {
+    if (seen === token) return false;
+    seen = token;
+    generation += 1;
+    sync.forget();
+    return true;
+  };
+  const h = { kept, wire, applied, statuses, landed };
+  const sync = SETTINGS.createSettingsSync({
+    storage: { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) },
+    clock: { setTimeout: () => 1, clearTimeout: () => {} },
+    decoded: async (type, path, options) => await new Promise((resolve, reject) => {
+      wire.push({ type, path, method: options?.method ?? "GET", token, body: options?.body, resolve, reject });
+    }),
+    token: () => token, tokenScope: () => scope,
+    apply: (key) => { applied.push([key, kept.get(key) ?? null]); hooks.apply?.(key, h); },
+    ...(hooks.credential ? {
+      captureCredential: () => {
+        if (notice() || !token) return () => false;
+        const mine = { generation, token };
+        return () => mine.generation === generation && !notice() && mine.token === seen;
+      },
+    } : {}),
+    status: (text) => statuses.push(text), landed: () => landed.push("landed"),
+  });
+  return Object.assign(h, { sync, setToken: (next) => { token = next; }, setScope: (next) => { scope = next; },
+    // Another tab's token, noticed by a capture inside the act the test
+    // stages: the session moves first, then the page's forget runs.
+    noticeReplacement: (next = "B") => { token = next; notice(); } });
+}
+
+/** The whole wire, token and body included: one token's share can't see an old one travelling. */
+const settingsWire = (h) => h.wire.map((one) =>
+  one.body === undefined ? [one.method, one.token, one.path] : [one.method, one.token, one.path, one.body]);
+const flushSettings = () => new Promise((resolve) => setImmediate(resolve));
+
+/** Prove a token, land its first read, and hand the pass back settled. */
+async function landSettings(h, settings) {
+  h.sync.setSupported(true);
+  assert.equal(h.sync.start(), true);
+  const pass = h.sync.syncOnce();
+  h.wire.at(-1).resolve({ settings });
+  await pass;
+}
+
+/** Forget, then prove the replacement, whose first read `start` makes itself. */
+function replaceSettings(h) {
+  h.setToken("B");
+  h.sync.forget();
+  h.sync.setSupported(true);
+  assert.equal(h.sync.start(), false);
+}
+
+test("`#3469` core review: a forget in the first read's or the seed's gap lands nothing, and recovery asks under the replacement", async () => {
+  const KEY = "vibe-talk.voice.read-mode";
+  const COMBINE = "vibe-talk.voice.combine";
+  const ROUTE = "/api/v1/client-settings";
+  // The probe's gap: the answer is released, and the real forget is queued
+  // behind the client's tail but ahead of the sync's continuation.
+  {
+    const h = heldSettingsSync([[KEY, "mine"], [COMBINE, "1"]]);
+    h.sync.setSupported(true);
+    assert.equal(h.sync.start(), true);
+    const pass = h.sync.syncOnce();
+    h.wire[0].resolve({ settings: [{ key: KEY, value: "old-A", updated_ms: 7 }] });
+    queueMicrotask(() => { h.setToken("B"); h.sync.forget(); });
+    await pass;
+    assert.deepStrictEqual(settingsWire(h), [["GET", "A", ROUTE]],
+      "the stale first read sent its seed under the replacement");
+    assert.deepStrictEqual([h.kept.get(KEY), h.sync.agreed(KEY), h.kept.has(SETTINGS.SETTINGS_RECORD_KEY), h.applied, h.statuses],
+      ["mine", undefined, false, [], []], "the stale first read landed something of the old archive");
+    // Recovery asks again under B, because nothing marked the sync ready.
+    h.sync.setSupported(true);
+    assert.equal(h.sync.start(), false);
+    assert.deepStrictEqual(settingsWire(h), [["GET", "A", ROUTE], ["GET", "B", ROUTE]]);
+    h.wire[1].resolve({ settings: [{ key: KEY, value: "from-B", updated_ms: 3 }] });
+    await flushSettings();
+    assert.deepStrictEqual(settingsWire(h).at(-1),
+      ["PUT", "B", ROUTE, { set: [], seed: [{ key: COMBINE, value: "1", updated_ms: 0 }] }]);
+    h.wire[2].resolve({ settings: [{ key: KEY, value: "from-B", updated_ms: 3 }, { key: COMBINE, value: "1", updated_ms: 4 }] });
+    await flushSettings();
+    assert.deepStrictEqual([h.kept.get(KEY), h.sync.agreed(KEY)], ["from-B", { value: "from-B", updatedMs: 3 }]);
+  }
+  // The seed's answer, held while the replacement's read goes out beside it.
+  {
+    const h = heldSettingsSync([[KEY, "mine"], [COMBINE, "1"]]);
+    h.sync.setSupported(true);
+    h.sync.start();
+    const pass = h.sync.syncOnce();
+    h.wire[0].resolve({ settings: [{ key: KEY, value: "show", updated_ms: 7 }] });
+    await flushSettings();
+    assert.deepStrictEqual(settingsWire(h).at(-1),
+      ["PUT", "A", ROUTE, { set: [], seed: [{ key: COMBINE, value: "1", updated_ms: 0 }] }]);
+    replaceSettings(h);
+    assert.deepStrictEqual(settingsWire(h).at(-1), ["GET", "B", ROUTE],
+      "the old seed's busy flag kept recovery from asking under B");
+    h.wire[1].resolve({ settings: [{ key: KEY, value: "old-A", updated_ms: 9 }, { key: COMBINE, value: "1", updated_ms: 9 }] });
+    await pass;
+    assert.deepStrictEqual([h.kept.get(KEY), h.sync.agreed(KEY)], ["show", undefined],
+      "the stale seed answer rebuilt the cleared archive");
+    h.wire[2].resolve({ settings: [{ key: KEY, value: "from-B", updated_ms: 3 }, { key: COMBINE, value: "1", updated_ms: 3 }] });
+    await flushSettings();
+    assert.deepStrictEqual(settingsWire(h).map(([method, token]) => [method, token]),
+      [["GET", "A"], ["PUT", "A"], ["GET", "B"]]);
+    assert.equal(h.kept.get(KEY), "from-B");
+  }
+});
+
+test("`#3469` core review: a stale push, re-read, refresh or failure touches neither the replacement's busy flag, its sent values, nor its status", async () => {
+  const KEY = "vibe-talk.voice.read-mode";
+  const COMBINE = "vibe-talk.voice.combine";
+  const ROUTE = "/api/v1/client-settings";
+  // A push on the wire when the credential goes. Recovery doesn't wait for
+  // it, and its late answer must not clear what the new pass holds.
+  {
+    const h = heldSettingsSync([[KEY, "show"]]);
+    await landSettings(h, [{ key: KEY, value: "show", updated_ms: 7 }]);
+    h.kept.set(KEY, "hide");
+    const old = h.sync.syncOnce();
+    assert.deepStrictEqual(settingsWire(h).at(-1),
+      ["PUT", "A", ROUTE, { set: [{ key: KEY, value: "hide", updated_ms: 0 }], seed: [] }]);
+    replaceSettings(h);
+    assert.deepStrictEqual(settingsWire(h).at(-1), ["GET", "B", ROUTE],
+      "busy stayed with the old pass, so start() asked nothing under B");
+    // B seeds a second key, which the reader then takes back while the seed
+    // travels: only B's sent value says that deletion is still pending.
+    h.kept.set(COMBINE, "1");
+    h.wire[2].resolve({ settings: [{ key: KEY, value: "show", updated_ms: 3 }] });
+    await flushSettings();
+    assert.deepStrictEqual(settingsWire(h).at(-1),
+      ["PUT", "B", ROUTE, { set: [], seed: [{ key: COMBINE, value: "1", updated_ms: 0 }] }]);
+    h.kept.delete(COMBINE);
+    const statuses = [...h.statuses];
+    h.wire[1].resolve({ settings: [{ key: KEY, value: "old-A", updated_ms: 9 }] });
+    await old;
+    assert.deepStrictEqual([h.kept.get(KEY), h.statuses], ["hide", statuses],
+      "the stale push landed, or worded the replacement's status");
+    await h.sync.syncOnce();
+    assert.equal(h.wire.length, 4, "the stale finally cleared the new pass's busy flag");
+    h.wire[3].resolve({ settings: [{ key: KEY, value: "show", updated_ms: 3 }, { key: COMBINE, value: "1", updated_ms: 4 }] });
+    await flushSettings();
+    assert.equal(h.kept.has(COMBINE), false,
+      "the stale finally cleared the new pass's sent values, so its seed undid the reader");
+    const next = h.sync.syncOnce();
+    assert.deepStrictEqual(settingsWire(h), [
+      ["GET", "A", ROUTE],
+      ["PUT", "A", ROUTE, { set: [{ key: KEY, value: "hide", updated_ms: 0 }], seed: [] }],
+      ["GET", "B", ROUTE],
+      ["PUT", "B", ROUTE, { set: [], seed: [{ key: COMBINE, value: "1", updated_ms: 0 }] }],
+      ["PUT", "B", ROUTE, { set: [{ key: KEY, value: "hide", updated_ms: 0 }, { key: COMBINE, value: null, updated_ms: 0 }], seed: [] }],
+    ]);
+    h.wire[4].resolve({ settings: [{ key: KEY, value: "hide", updated_ms: 5 }] });
+    await next;
+  }
+  // The slow re-read and a refocus refresh share the shape, so both get the
+  // real forget while their answer is held.
+  for (const how of ["reread", "refresh"]) {
+    const h = heldSettingsSync([[KEY, "show"]]);
+    await landSettings(h, [{ key: KEY, value: "show", updated_ms: 7 }]);
+    let old;
+    if (how === "reread") {
+      for (let pass = 0; pass < 33; pass += 1) await h.sync.syncOnce();
+      assert.equal(h.wire.length, 1, "a quiet pass re-read early");
+      old = h.sync.syncOnce();
+    } else {
+      old = h.sync.refresh();
+    }
+    assert.deepStrictEqual(settingsWire(h).at(-1), ["GET", "A", ROUTE], `${how} never went out`);
+    replaceSettings(h);
+    assert.deepStrictEqual(settingsWire(h).at(-1), ["GET", "B", ROUTE], `the old ${how} held busy`);
+    const statuses = [...h.statuses];
+    h.wire[1].resolve({ settings: [{ key: KEY, value: "old-A", updated_ms: 9 }] });
+    await old;
+    assert.deepStrictEqual([h.kept.get(KEY), h.sync.agreed(KEY), h.statuses], ["show", undefined, statuses],
+      `the stale ${how} landed over the clear`);
+    h.wire[2].resolve({ settings: [{ key: KEY, value: "from-B", updated_ms: 3 }] });
+    await flushSettings();
+    assert.deepStrictEqual(settingsWire(h), [["GET", "A", ROUTE], ["GET", "A", ROUTE], ["GET", "B", ROUTE]]);
+    assert.equal(h.kept.get(KEY), "from-B");
+  }
+  // A permanent refusal of the old pass, arriving after B stands proven:
+  // proven alone can't judge it, because B is proven too.
+  {
+    const h = heldSettingsSync([[KEY, "show"]]);
+    await landSettings(h, [{ key: KEY, value: "show", updated_ms: 7 }]);
+    h.kept.set(KEY, "hide");
+    const old = h.sync.syncOnce();
+    replaceSettings(h);
+    h.wire[2].resolve({ settings: [{ key: KEY, value: "show", updated_ms: 3 }] });
+    await flushSettings();
+    const statuses = [...h.statuses];
+    h.wire[1].reject(Object.assign(new Error("HTTP 404"), { status: 404 }));
+    await old;
+    assert.deepStrictEqual(h.statuses, statuses, "the stale failure worded B's status");
+    const next = h.sync.syncOnce();
+    assert.deepStrictEqual(settingsWire(h).at(-1),
+      ["PUT", "B", ROUTE, { set: [{ key: KEY, value: "hide", updated_ms: 0 }], seed: [] }],
+      "the stale 404 marked B's server unsupported");
+    h.wire.at(-1).resolve({ settings: [{ key: KEY, value: "hide", updated_ms: 5 }] });
+    await next;
+  }
+});
+
+test("`#3469` core review: a change still pending when the credential goes stands, and a seed candidate still doesn't beat the replacement", async () => {
+  const KEY = "vibe-talk.voice.read-mode";
+  const COMBINE = "vibe-talk.voice.combine";
+  const ROUTE = "/api/v1/client-settings";
+  const h = heldSettingsSync([[KEY, "show"]]);
+  await landSettings(h, [{ key: KEY, value: "show", updated_ms: 7 }]);
+  // Less than one pass after moving it, the credential goes. The snapshot's
+  // line for a key already in flight is what was agreed, not the new local
+  // value, or the change would equal its own snapshot exactly as finding 4's did.
+  h.kept.set(KEY, "hide");
+  h.sync.forget();
+  h.sync.forget();
+  h.setToken("B");
+  h.sync.setSupported(true);
+  h.sync.start();
+  h.wire.at(-1).resolve({ settings: [{ key: KEY, value: "show", updated_ms: 3 }, { key: COMBINE, value: "1", updated_ms: 3 }] });
+  await flushSettings();
+  assert.equal(h.kept.get(KEY), "hide", "the pending change lost to the older agreed value");
+  const next = h.sync.syncOnce();
+  assert.deepStrictEqual(settingsWire(h).at(-1),
+    ["PUT", "B", ROUTE, { set: [{ key: KEY, value: "hide", updated_ms: 0 }], seed: [] }]);
+  h.wire.at(-1).resolve({ settings: [{ key: KEY, value: "hide", updated_ms: 5 }, { key: COMBINE, value: "1", updated_ms: 3 }] });
+  await next;
+
+  // And a value nobody moved stays a migration candidate: the first forget
+  // before any proof sets its line, later ones leave it, and B's held value
+  // still wins. A change after that first forget does cross the line, which
+  // is a token refused at boot, where sync was never proven at all.
+  const boot = heldSettingsSync([[KEY, "mine"], [COMBINE, "1"]]);
+  boot.sync.forget();
+  boot.kept.set(KEY, "hide");
+  boot.sync.forget();
+  boot.setToken("B");
+  boot.sync.setSupported(true);
+  assert.equal(boot.sync.start(), true);
+  const pass = boot.sync.syncOnce();
+  boot.wire[0].resolve({ settings: [{ key: KEY, value: "show", updated_ms: 3 }, { key: COMBINE, value: "0", updated_ms: 3 }] });
+  await pass;
+  assert.deepStrictEqual([boot.kept.get(KEY), boot.kept.get(COMBINE)], ["hide", "0"],
+    "a boot refusal lost the reader's change, or let a stale copy beat B");
+  assert.deepStrictEqual(settingsWire(boot), [["GET", "B", ROUTE]]);
+
+  // A read-scope token leaves a seed candidate exactly where it found one,
+  // so pending must not be read off the archive alone: nobody chose that
+  // copy over B's. Choosing it, though, is a change like any other.
+  for (const [moved, stands] of [[false, "0"], [true, "2"]]) {
+    const read = heldSettingsSync([[COMBINE, "1"]]);
+    read.setScope("read");
+    await landSettings(read, []);
+    if (moved) read.kept.set(COMBINE, "2");
+    read.sync.forget();
+    read.setToken("B");
+    read.setScope("write");
+    read.sync.setSupported(true);
+    read.sync.start();
+    read.wire.at(-1).resolve({ settings: [{ key: COMBINE, value: "0", updated_ms: 3 }] });
+    await flushSettings();
+    assert.equal(read.kept.get(COMBINE), stands,
+      moved ? "a change to a key A didn't hold was lost" : "a seed candidate beat B's held value");
+    assert.deepStrictEqual(settingsWire(read), [["GET", "A", ROUTE], ["GET", "B", ROUTE]]);
+  }
+
+  // Nothing agreed yet, because the first read is still on the wire when
+  // the reader moves a preference and the credential goes: the line
+  // `start` took is the only one that can tell that change apart.
+  const flying = heldSettingsSync([[KEY, "show"]]);
+  flying.sync.setSupported(true);
+  assert.equal(flying.sync.start(), true);
+  const flyingPass = flying.sync.syncOnce();
+  flying.kept.set(KEY, "hide");
+  flying.sync.forget();
+  flying.setToken("B");
+  flying.sync.setSupported(true);
+  flying.sync.start();
+  flying.wire[0].resolve({ settings: [{ key: KEY, value: "old-A", updated_ms: 9 }] });
+  await flyingPass;
+  flying.wire[1].resolve({ settings: [{ key: KEY, value: "show", updated_ms: 3 }] });
+  await flushSettings();
+  assert.equal(flying.kept.get(KEY), "hide",
+    "a change made during the first read became its own snapshot");
+  assert.deepStrictEqual(settingsWire(flying), [["GET", "A", ROUTE], ["GET", "B", ROUTE]]);
+});
+
+test("`#3469`: a forget inside a settings landing stops it where it stands, and the key in flight isn't the reader's change", async () => {
+  const KEY = "vibe-talk.voice.read-mode";
+  const COMBINE = "vibe-talk.voice.combine";
+  const ROUTE = "/api/v1/client-settings";
+  const frame = (settings) => ({ data: JSON.stringify({ settings }) });
+  // Recovery, whose first read `start` makes: B's document, then no
+  // push behind it, which is how a test can tell a value wasn't left
+  // pending over the replacement.
+  const recover = async (h, settings) => {
+    h.sync.setSupported(true);
+    assert.equal(h.sync.start(), false);
+    assert.deepStrictEqual(settingsWire(h).at(-1), ["GET", "B", ROUTE],
+      "recovery didn't read again, so something marked the sync ready");
+    h.wire.at(-1).resolve({ settings });
+    await flushSettings();
+    await h.sync.syncOnce();
+  };
+
+  // A frame, where the system-messages key's own apply reaches the
+  // toggle and its pins notice the replacement. The landing used to
+  // keep applying the old document into the cleared archive and
+  // persist it scoped to B.
+  {
+    let armed = false;
+    const h = heldSettingsSync([[KEY, "show"], [COMBINE, "1"]], { credential: true,
+      apply: (key, held) => { if (armed && key === KEY) { armed = false; held.noticeReplacement(); } } });
+    await landSettings(h, [{ key: KEY, value: "show", updated_ms: 7 }, { key: COMBINE, value: "1", updated_ms: 7 }]);
+    armed = true;
+    h.sync.onFrame(frame([{ key: KEY, value: "hide", updated_ms: 9 }, { key: COMBINE, value: "0", updated_ms: 9 }]));
+    assert.deepStrictEqual([h.applied, h.sync.agreed(KEY), h.sync.agreed(COMBINE),
+      h.kept.get(COMBINE), h.kept.has(SETTINGS.SETTINGS_RECORD_KEY), h.landed],
+      [[[KEY, "hide"]], undefined, undefined, "1", false, ["landed"]],
+      "the frame landed past the forget it ran inside");
+    await recover(h, [{ key: KEY, value: "show", updated_ms: 3 }, { key: COMBINE, value: "0", updated_ms: 3 }]);
+    assert.deepStrictEqual([h.kept.get(KEY), h.kept.get(COMBINE), settingsWire(h)],
+      ["show", "0", [["GET", "A", ROUTE], ["GET", "B", ROUTE]]]);
+  }
+
+  // The whole-absent loop, with the apply writing its default back over
+  // the forgotten key. That default is the sharpest half: the forget
+  // took its line from the archive's null, so storage's "show" read to
+  // B's first read as a change in flight and won over B's own value.
+  {
+    let armed = false;
+    const h = heldSettingsSync([[KEY, "hide"]], { credential: true,
+      apply: (key, held) => {
+        if (!armed || key !== KEY) return;
+        armed = false;
+        held.kept.set(KEY, "show");
+        held.noticeReplacement();
+      } });
+    await landSettings(h, [{ key: KEY, value: "hide", updated_ms: 7 }]);
+    armed = true;
+    const refresh = h.sync.refresh();
+    h.wire.at(-1).resolve({ settings: [] });
+    await refresh;
+    assert.deepStrictEqual([h.applied, h.kept.has(KEY), h.sync.agreed(KEY),
+      h.kept.has(SETTINGS.SETTINGS_RECORD_KEY), h.landed],
+      [[[KEY, null]], false, undefined, false, ["landed"]],
+      "a default written back survived as the reader's pending change");
+    await recover(h, [{ key: KEY, value: "from-B", updated_ms: 3 }]);
+    assert.deepStrictEqual([h.kept.get(KEY), settingsWire(h)],
+      ["from-B", [["GET", "A", ROUTE], ["GET", "A", ROUTE], ["GET", "B", ROUTE]]],
+      "the interrupted landing overwrote the replacement's setting");
+  }
+
+  // A value the apply canonicalized, which is this page's reading and
+  // not a new choice: the archive held the server's form when the line
+  // was taken, and storage held the canonical one.
+  {
+    let armed = false;
+    const h = heldSettingsSync([[KEY, "show"]], { credential: true,
+      apply: (key, held) => {
+        if (!armed || key !== KEY) return;
+        armed = false;
+        held.kept.set(KEY, "hide");
+        held.noticeReplacement();
+      } });
+    await landSettings(h, [{ key: KEY, value: "show", updated_ms: 7 }]);
+    armed = true;
+    h.sync.onFrame(frame([{ key: KEY, value: " hide ", updated_ms: 9 }]));
+    assert.equal(h.kept.get(KEY), "hide");
+    await recover(h, [{ key: KEY, value: "show", updated_ms: 3 }]);
+    assert.deepStrictEqual([h.kept.get(KEY), settingsWire(h)],
+      ["show", [["GET", "A", ROUTE], ["GET", "B", ROUTE]]],
+      "a canonicalized value pushed itself over the replacement");
+  }
+
+  // A swap nothing in the landing captured. An epoch doesn't notice
+  // anything, so this is the case the epoch alone left open: the apply
+  // only moves the token, and asking the capture behind it is what
+  // runs the forget. A timer pass that meets the swap first asks
+  // nothing at all for the replacement.
+  {
+    let armed = false;
+    const h = heldSettingsSync([[KEY, "show"], [COMBINE, "1"]], { credential: true,
+      apply: (key, held) => { if (armed && key === KEY) { armed = false; held.setToken("B"); } } });
+    await landSettings(h, [{ key: KEY, value: "show", updated_ms: 7 }, { key: COMBINE, value: "1", updated_ms: 7 }]);
+    armed = true;
+    h.sync.onFrame(frame([{ key: KEY, value: "hide", updated_ms: 9 }, { key: COMBINE, value: "0", updated_ms: 9 }]));
+    assert.deepStrictEqual([h.applied, h.sync.agreed(KEY), h.kept.get(COMBINE),
+      h.kept.has(SETTINGS.SETTINGS_RECORD_KEY), h.landed],
+      [[[KEY, "hide"]], undefined, "1", false, ["landed"]],
+      "a swap nothing captured still applied the old document");
+    await recover(h, [{ key: KEY, value: "show", updated_ms: 3 }, { key: COMBINE, value: "0", updated_ms: 3 }]);
+    assert.deepStrictEqual([h.kept.get(KEY), h.kept.get(COMBINE)], ["show", "0"]);
+
+    const timer = heldSettingsSync([[KEY, "show"]], { credential: true });
+    await landSettings(timer, [{ key: KEY, value: "show", updated_ms: 7 }]);
+    timer.setToken("B");
+    timer.kept.set(KEY, "hide");
+    await timer.sync.syncOnce();
+    assert.deepStrictEqual([settingsWire(timer), timer.sync.agreed(KEY)],
+      [[["GET", "A", ROUTE]], undefined],
+      "a pass that met the swap first pushed the old archive under B");
+  }
+});
+
 test("`#624 voice-page-modularity`: each device setting reads, keeps and refuses as its own reader and writer always did", () => {
   const { DEVICE_SETTINGS, createDeviceSettings } = SETTINGS;
   const THROWN = Symbol("thrown");
@@ -118,6 +613,8 @@ test("`#624 voice-page-modularity`: each device setting reads, keeps and refuses
     onOff("richHeaders", "vibe-talk.voice.rich-headers", true, true),
     onOff("markOwnRead", "vibe-talk.voice.mark-own-read", true, THROWN),
     onOff("hideEmptyMessages", "vibe-talk.voice.hide-empty", true, THROWN),
+    // `#3469`: off unless it says "1", a refused read included — hidden is the feature.
+    onOff("showSystemMessages", "vibe-talk.voice.show-system-messages", false, false),
     onOff("combineMessages", "vibe-talk.voice.combine", true, THROWN),
     ["openInView", "vibe-talk.voice.open-in-view", "flat", [["main", "main"], ["flat", "flat"]], THROWN],
     ["afterDone", "vibe-talk.voice.after-done", "stay", [["next", "next"], ["unread", "unread"], ["stay", "stay"]], "stay"],

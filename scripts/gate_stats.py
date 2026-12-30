@@ -30,6 +30,20 @@ Definitions (kept stable so days are comparable):
   batch records; the column is kept ready.
 * Percentiles: p50 is the median; p90 is nearest-rank.
 
+The page also carries what Daily Discuss understood (#3457
+understanding-metric-report), formatted from the aggregate
+``vibe-talk understanding-report --json`` exported and never
+recomputed here. Write that export first, ending on the report's
+own day, because a stale one reads as a visible gap rather than
+lending last week's numbers to today:
+
+    vibe-talk understanding-report --days 7 --day 2026-11-09 --json STATE_DIR \\
+        > ~/.local/state/agent-utils/understanding-export.json
+
+That default path is where this tool looks, beside ``--understanding``
+and ``$GATE_STATS_UNDERSTANDING``. No export, or a day no Daily run
+ended on, is no data in the section and never a zero.
+
 Usage:
     python3 scripts/gate_stats.py --day 2026-11-09
     python3 scripts/gate_stats.py --range 2026-11-01 2026-11-09
@@ -145,6 +159,7 @@ class Report(TypedDict):
     gates: GatesBlock
     first_try: FirstTry
     flakes: Flakes
+    understanding: dict[str, object]
     notes: list[str]
 
 
@@ -294,6 +309,8 @@ def compute(history: list[Row], ledger: list[Row], day: str) -> Report:
                     "ledger_records_day": sum(1 for r in ledger if in_day(ledger_queued_ts(r)))},
         "overall": overall, "splits": splits, "gates": gates_block,
         "first_try": first_try, "flakes": flakes,
+        "understanding": {"status": "no_data",
+                          "reason": "no export was supplied"},
         "notes": notes,
     }
 
@@ -457,7 +474,8 @@ def render_markdown(report: Report) -> str:
             lines.append(f"| `{flake_row['step']}` | {flake_row['failed']} | {flake_row['flaky']} | {_pct(flake_row['flake_rate'])} | {flake_row['heads']} |")
     else:
         lines.append("| — | 0 | 0 | — | 0 |")
-    lines += ["", "## Notes", ""]
+    lines += ["", render_understanding(report["understanding"]).rstrip(), ""]
+    lines += ["## Notes", ""]
     lines += [f"- {note}" for note in report["notes"]]
     lines.append("- Batching does not write batch records yet, so the red-batch column stays empty until it does.")
     lines.append("")
@@ -1085,10 +1103,477 @@ def render_timing(report: dict[str, object]) -> str:
                   f"prove pruning order at either end.", ""]
     lines += [f"Gates without toolchain versions: "
               f"{report.get('gates_without_toolchain')}.", ""]
+    understanding = report.get("understanding")
+    if isinstance(understanding, dict):
+        lines += [render_understanding(understanding).rstrip(), ""]
     lines += ["## What this can't see", ""]
     missing = report["missing"]
     assert isinstance(missing, list)
     lines += [f"- {item}." for item in missing] + [""]
+    return "\n".join(lines)
+
+
+
+# --- What Discuss understood (#3457 understanding-metric-report) ---
+#
+# This half formats the aggregate `vibe-talk understanding-report
+# --json` exported, and that's all it does. Rust's understanding.rs
+# owns the denominators, the rates and the question of which runs
+# may share either, because a formatter that recomputed a rate would
+# become a second definition of the metric. The shared fixtures in
+# cross/understanding_report/ pin that boundary in both languages,
+# and one Python test hands this code a rate its counts contradict
+# to prove the printed number is the exported one. Nothing below
+# sums, divides or groups: even a day's run count arrives counted.
+
+# v2 carries the drafts too large to check (#3464 daily-repair-pass).
+# v3 replaces the identity's configured model with who actually
+# answered (#3457) and gives a WTF? row its backend. v4 gives a
+# winner its dialect, since messages_api alone can't tell Anthropic
+# from Vertex, and says where pending extraction was all a quiet
+# run spent. This
+# formatter requires every key the way it requires every count, so an
+# older export meets the regenerate message below rather than a
+# missing-key complaint, a zero where a budget refused work, or the
+# old claim drawn over new numbers.
+UNDERSTANDING_SCHEMA = "understanding-export/v4"
+# Keys that would mean private deployment state reached a daily
+# page. Counts wear some of the same names (`candidates`, `terms`),
+# so those refuse only in the shape that names something.
+_UNDERSTANDING_PRIVATE_KEYS = {
+    "channel", "channel_id", "selected", "context", "definition",
+    "message_id", "cited_ids", "body", "href", "source",
+}
+
+
+def _u_obj(value: object, what: str) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError(f"understanding export: {what} isn't an object")
+    return value
+
+
+def _u_list(value: object, what: str) -> list[object]:
+    if not isinstance(value, list):
+        raise ValueError(f"understanding export: {what} isn't a list")
+    return value
+
+
+def _u_str(row: dict[str, object], key: str) -> str:
+    value = row.get(key)
+    if not isinstance(value, str):
+        raise ValueError(f"understanding export: {key} isn't a string")
+    return value
+
+
+def _u_int(row: dict[str, object], key: str) -> int:
+    value = row.get(key)
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(f"understanding export: {key} isn't a count")
+    return value
+
+
+def _u_opt_int(row: dict[str, object], key: str) -> int | None:
+    if key not in row:
+        raise ValueError(f"understanding export: {key} is missing")
+    return None if row[key] is None else _u_int(row, key)
+
+
+def _u_rate(row: dict[str, object], key: str) -> float | None:
+    if key not in row:
+        raise ValueError(f"understanding export: {key} is missing")
+    value = row[key]
+    if value is None:
+        return None
+    if not _is_num(value) or not math.isfinite(float(value)):  # type: ignore[arg-type]
+        raise ValueError(f"understanding export: {key} isn't a rate or null")
+    return float(value)  # type: ignore[arg-type]
+
+
+def _u_private(value: object, path: str = "") -> None:
+    if isinstance(value, dict):
+        for key, held in value.items():
+            if key in _UNDERSTANDING_PRIVATE_KEYS \
+                    or (key == "candidates" and isinstance(held, list)) \
+                    or (key in ("term", "summary", "text") and isinstance(held, str)):
+                raise ValueError(
+                    f"understanding export: {path}{key} is private deployment "
+                    "state, which doesn't belong on a daily page")
+            _u_private(held, f"{path}{key}.")
+    elif isinstance(value, list):
+        for held in value:
+            _u_private(held, path)
+
+
+def load_understanding(path: Path, day: str) -> dict[str, object]:
+    """The export for `day`, or a no-data record saying why not.
+
+    A missing or stale file is a visible gap in the section rather
+    than a failed page or, worse, last week's numbers wearing
+    today's date. A malformed or private one refuses outright,
+    because somebody pointed the report at the wrong file and a
+    quiet gap would hide that.
+    """
+    if not path.exists():
+        return {"status": "no_data", "reason": f"no export at {path}"}
+    try:
+        export = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as why:
+        raise ValueError(f"understanding export at {path} doesn't read: {why}") from why
+    export = _u_obj(export, "the export")
+    if export.get("schema") != UNDERSTANDING_SCHEMA:
+        raise ValueError(
+            f"understanding export: schema {export.get('schema')!r} isn't "
+            f"{UNDERSTANDING_SCHEMA}; regenerate it rather than formatting "
+            "counts whose meaning moved")
+    if export.get("timezone") != "America/New_York":
+        raise ValueError("understanding export: its days aren't ET days")
+    _u_private(export)
+    if export.get("last_day") != day:
+        return {"status": "no_data",
+                "reason": f"the export at {path} ends {export.get('last_day')}, "
+                          f"not {day}, so its numbers aren't shown here"}
+    days = _u_int(export, "days")
+    if len(_u_list(export.get("daily"), "daily")) != days:
+        raise ValueError("understanding export: its days don't match its window")
+    return export
+
+
+def _u_pct(value: float | None) -> str:
+    return "no rate" if value is None else _pct(value)
+
+
+def _u_share(part: int, whole: int, value: float | None) -> str:
+    return f"{part}/{whole} ({_u_pct(value)})"
+
+
+def _u_population_label(p: dict[str, object]) -> str:
+    outcome = _u_str(p, "outcome")
+    if outcome == "empty":
+        held = "Empty, nothing substantive held"
+    elif outcome == "quiet_unproven":
+        held = "Quiet, unproven"
+    elif outcome == "summarised":
+        held = "Summarised"
+        held += ", truncated" if p.get("truncated") is True else ", whole period shown"
+        held += {"reported": ", unknowns reported",
+                 "capped": ", unknown list capped",
+                 "unreported": ", no unknown heading"}.get(
+                     _u_str(p, "measurement"), f", {_u_str(p, 'measurement')}")
+        source = _u_str(p, "unknowns_source")
+        if source:
+            held += f" ({source})"
+        return held
+    else:
+        held = outcome
+    return held + (", truncated" if p.get("truncated") is True else "")
+
+
+def _u_winner_label(held: object) -> str:
+    """One winner in Rust's words (#3457): the dialect beside the
+    backend where it has one, and said to be unknown where an
+    older record didn't keep it. Rust folds the old hyphenated
+    slug on the way out, so nothing here has to guess a spelling."""
+    winner = _u_obj(held, "a call winner")
+    backend = _u_str(winner, "backend")
+    dialect = winner.get("dialect")
+    if isinstance(dialect, str) and dialect:
+        backend = f"{backend} ({dialect})"
+    elif backend == "messages_api":
+        backend = "messages_api (dialect unknown)"
+    model = winner.get("model")
+    return f"{backend}/{model}" if isinstance(model, str) and model \
+        else f"{backend} (model unknown)"
+
+
+def _u_attribution(identity: dict[str, object]) -> str:
+    """A series' attribution in words, saying no more than it holds.
+
+    Rust decided the grouping; this only spells it. Mixed runs pool
+    by the summary's winner and the set of winners alone, whatever
+    role or share a fallback held, so the label names that pair and
+    no role the identity doesn't carry. Pending extraction standing
+    alone is the one role it does carry, because a quiet run has no
+    summary and no rates. A record that predates attribution holds
+    the configured first backend's model and nothing from which
+    anybody could reconstruct the winner, so it reads as
+    unattributed beside that name rather than as a measured run
+    under it (#3457).
+    """
+    if "attribution" not in identity:
+        raise ValueError("understanding export: attribution is missing")
+    held = identity["attribution"]
+    if held is None:
+        configured = _u_str(identity, "configured_model")
+        return (f"unattributed (configured {configured})" if configured
+                else "unattributed (no model named)")
+    attribution = _u_obj(held, "attribution")
+    winners = [_u_winner_label(one)
+               for one in _u_list(attribution.get("winners", []), "winners")]
+    if not winners:
+        return "no model answered"
+    everyone = ", ".join(winners)
+    if attribution.get("pending_only") is True:
+        return f"pending {everyone}" if len(winners) == 1 \
+            else f"pending mixed ({everyone})"
+    summary = attribution.get("summary")
+    if summary is None:
+        return f"no summary · {everyone}" if len(winners) == 1 \
+            else f"no summary · mixed ({everyone})"
+    return everyone if len(winners) == 1 \
+        else f"summary {_u_winner_label(summary)} · mixed ({everyone})"
+
+
+def _u_identity_label(identity: dict[str, object]) -> str:
+    return (f"{_u_str(identity, 'extractor')} · "
+            f"{_u_attribution(identity)} · prompt {_u_int(identity, 'prompt_fingerprint')}")
+
+
+def _u_day_of_ms(value: int) -> str:
+    return datetime.fromtimestamp(value / 1000, tz=ET).strftime("%Y-%m-%d")
+
+
+def _u_population_lines(a: dict[str, object], identity: dict[str, object]) -> list[str]:
+    p = _u_obj(a.get("population"), "population")
+    d = _u_obj(a.get("denominators"), "denominators")
+    v = _u_obj(a.get("views"), "views")
+    r = _u_obj(a.get("rates"), "rates")
+    recurring = _u_obj(v.get("recurring"), "recurring")
+    repair = _u_obj(a.get("repair"), "repair")
+    lines = [
+        f"**{_u_population_label(p)}** — {_u_int(a, 'records')} runs in "
+        f"{_u_int(a, 'channels')} channels, period ends "
+        f"{_u_day_of_ms(_u_int(a, 'first_period_end_ms'))} to "
+        f"{_u_day_of_ms(_u_int(a, 'last_period_end_ms'))} ET.",
+        f"- Denominators: {_u_int(d, 'period_messages_held')} period messages held "
+        f"({_u_int(d, 'period_words_held')} words), {_u_int(d, 'shown_messages')} shown "
+        f"({_u_int(d, 'shown_unread')} unread, {_u_int(d, 'shown_settled')} settled, "
+        f"{_u_int(d, 'shown_configured_owner')} owner, {_u_int(d, 'shown_bodies_cut')} "
+        f"bodies cut) carrying {_u_int(d, 'shown_words')} shown words; "
+        f"{_u_int(d, 'noise_hidden')} noise and {_u_int(d, 'system_hidden')} system "
+        f"messages hidden, {_u_int(d, 'candidates')} candidates in "
+        f"{_u_int(d, 'candidate_occurrences')} occurrences, "
+        f"{_u_int(d, 'defined_candidates_seen')} of them defined and seen.",
+    ]
+    if _u_str(p, "measurement") == "reported":
+        dangling = _u_obj(v.get("dangling"), "dangling")
+        reasons = ", ".join(f"{key} {_u_int(dangling, key)}" for key in sorted(dangling))
+        per100 = _u_rate(r, "unknown_per_100_shown_messages")
+        per10k = _u_rate(r, "unknown_per_10000_shown_words")
+        lines.append(
+            f"- Language: {_u_int(v, 'unknown_terms')} unknown terms "
+            f"({'no rate' if per100 is None else _fmt(per100)} per 100 shown messages, "
+            f"{'no rate' if per10k is None else _fmt(per10k)} per 10,000 shown words); "
+            f"grounded {_u_share(_u_int(v, 'grounded'), _u_int(d, 'candidates'), _u_rate(r, 'grounded_of_candidates'))}, "
+            f"dangling {_u_pct(_u_rate(r, 'dangling_of_candidates'))} of candidates "
+            f"({reasons or 'none'}), {_u_int(v, 'reported_unknown_defined')} defined but "
+            f"reported unknown, {_u_int(v, 'capped')} capped, {_u_int(v, 'ineligible')} "
+            f"ineligible, {_u_int(v, 'unmeasured_candidates')} unmeasured.")
+        lines.append(
+            f"- Recurring: {_u_share(_u_int(recurring, 'terms'), _u_int(d, 'defined_candidates_seen'), _u_rate(r, 'recurring_of_defined_seen'))} "
+            f"defined terms seen came back unknown in {_u_int(recurring, 'occurrences')} "
+            f"occurrences; {_u_int(recurring, 'not_in_warmup')} missed the warm-up and "
+            f"{_u_int(recurring, 'in_warmup_still_unknown')} reached it and still failed.")
+    elif _u_str(p, "outcome") == "summarised":
+        lines.append(
+            "- Language: no rate. The unknown list didn't arrive whole, so these "
+            f"runs' {_u_int(v, 'unknown_terms')} kept unknown terms and "
+            f"{_u_int(d, 'candidates')} candidates stand as counts beside the "
+            "counter-measures and never as a share.")
+    else:
+        # Pending extraction may well have answered; what this run
+        # has none of is a summary to rate (#3457).
+        lines.append("- Language: no rate, because no summary stood.")
+    if _u_str(p, "outcome") != "summarised":
+        missing = [str(held) for held in _u_list(a.get("not_measured"), "not_measured")]
+        if missing:
+            lines.append(f"- Not measured: {', '.join(missing)}.")
+        lines.append("")
+        return lines
+    attempted = _u_opt_int(v, "citations_attempted")
+    cited_unread = _u_opt_int(v, "cited_shown_unread_messages")
+    citations = ("citations unmeasured in these records" if attempted is None else
+                 f"citations {_u_share(_u_int(v, 'cited_messages'), attempted, _u_rate(r, 'citations_standing_of_attempted'))} standing")
+    unread = ("cited shown unread unmeasured" if cited_unread is None else
+              f"cited shown unread {_u_share(cited_unread, _u_int(d, 'shown_unread'), _u_rate(r, 'cited_shown_unread_of_shown_unread'))}")
+    unscanned = _u_int(a, "summary_terms_unmeasured_records")
+    lines.append(
+        f"- Counter-measures: {unread}; {citations}; "
+        f"{_u_int(d, 'summary_terms')} summary terms in {_u_int(d, 'summary_words')} "
+        f"summary words, sourced {_u_share(_u_int(v, 'summary_terms_with_sourced_definition'), _u_int(d, 'summary_terms'), _u_rate(r, 'sourced_of_summary_terms'))}"
+        + (f" ({unscanned} summaries past the repair bound went unscanned, so the "
+           "share is absent)" if unscanned else "")
+        + f"; reviewed share {_u_share(_u_int(v, 'grounded_reviewed'), _u_int(v, 'grounded'), _u_rate(r, 'reviewed_of_grounded'))} "
+        f"of grounded ({_u_int(v, 'grounded_learned')} learned), "
+        f"{_u_int(v, 'newly_learned')} newly learned and "
+        f"{_u_int(v, 'learned_from_pending')} learned from pending replies.")
+    # Record shape 7 is where an oversized draft started counting
+    # itself. The key is still required, but an older series' zero is
+    # its silence and doesn't print as a measured quiet day.
+    too_large = _u_int(repair, "drafts_too_large_to_check")
+    too_large_text = (f"{too_large} drafts too large to check"
+                      if _u_int(identity, "record_version") >= 7
+                      else "drafts too large to check unmeasured")
+    lines.append(
+        f"- Draft check: {_u_int(repair, 'checked')} terms, "
+        f"{_u_int(repair, 'repaired')} repaired in {_u_int(a, 'repaired_records')} runs, "
+        f"{_u_int(repair, 'unglossed')} unglossed, {_u_int(repair, 'dangling')} dangling, "
+        f"{_u_int(repair, 'unattempted')} unattempted, {_u_int(repair, 'ineligible')} "
+        f"ineligible, {_u_int(repair, 'unknown_terms_cut_by_parser')} parser-cut, "
+        f"{too_large_text}, "
+        f"{_u_int(repair, 'logical_model_calls')} logical repair calls.")
+    if _u_str(identity, "reference_extractor"):
+        x = _u_obj(a.get("references"), "references")
+        lines.append(
+            f"- Reference shapes in the shown bodies: {_u_int(x, 'labels')} labels "
+            f"({_u_int(x, 'label_occurrences')} occurrences), "
+            f"{_u_int(x, 'linked_references')} linked ({_u_int(x, 'linked_occurrences')}), "
+            f"{_u_int(x, 'bare_references')} bare ({_u_int(x, 'bare_occurrences')}), "
+            f"{_u_int(x, 'deictic_phrases')} deictic phrases "
+            f"({_u_int(x, 'deictic_occurrences')}). Shapes, never meanings.")
+    else:
+        lines.append("- Reference shapes: unmeasured in these records.")
+    missing = [str(held) for held in _u_list(a.get("not_measured"), "not_measured")]
+    if missing:
+        lines.append(f"- Not measured: {', '.join(missing)}.")
+    lines.append("")
+    return lines
+
+
+def render_understanding(export: dict[str, object]) -> str:
+    """The understanding section, formatted from Rust's export alone."""
+    lines = ["## What Discuss understood", ""]
+    if export.get("schema") != UNDERSTANDING_SCHEMA:
+        lines += [f"**No data.** {export.get('reason', 'No export was supplied.')}. "
+                  "A missing export isn't a quiet week, and nothing here is a zero.", ""]
+        return "\n".join(lines)
+    lines += [
+        f"Daily Discuss over {_u_int(export, 'days')} ET days, "
+        f"{_u_str(export, 'first_day')} to {_u_str(export, 'last_day')}, by period "
+        f"end. Torn record lines: {_u_int(export, 'torn_lines')}. Counts, rates, "
+        "denominators, reasons and versions alone leave the deployment; term names "
+        "stay in the authenticated glossary panel and the local text report.", "",
+        "### Days", "",
+    ]
+    for held in _u_list(export.get("daily"), "daily"):
+        day = _u_obj(held, "a day")
+        if _u_str(day, "status") == "no_data":
+            lines.append(f"- {_u_str(day, 'day')} — **no data**, no Daily run ended that day")
+            continue
+        lines.append(f"- {_u_str(day, 'day')} — {_u_int(day, 'records')} runs")
+        for held_series in _u_list(day.get("series"), "series"):
+            series = _u_obj(held_series, "a series")
+            identity = _u_obj(series.get("identity"), "identity")
+            for held_population in _u_list(series.get("populations"), "populations"):
+                a = _u_obj(held_population, "a population")
+                d = _u_obj(a.get("denominators"), "denominators")
+                v = _u_obj(a.get("views"), "views")
+                r = _u_obj(a.get("rates"), "rates")
+                population = _u_obj(a.get("population"), "population")
+                language = (
+                    f"{_u_int(v, 'unknown_terms')} unknown terms, grounded "
+                    f"{_u_share(_u_int(v, 'grounded'), _u_int(d, 'candidates'), _u_rate(r, 'grounded_of_candidates'))}"
+                    if _u_str(population, "measurement") == "reported"
+                    else "no language rate")
+                lines.append(
+                    f"  - {_u_population_label(population)} "
+                    f"[{_u_identity_label(identity)}]: {_u_int(a, 'records')} runs, "
+                    f"{_u_int(d, 'shown_messages')} shown messages, {language}")
+    lines += ["", f"### {_u_int(export, 'days')} days, series kept apart", ""]
+    if _u_str(export, "status") == "no_data":
+        lines += ["**No data.** No Daily run ended in this window, which isn't a "
+                  "good week and isn't a zero.", ""]
+    summarised_seen = False
+    for index, held_series in enumerate(_u_list(export.get("series"), "series"), start=1):
+        series = _u_obj(held_series, "a series")
+        identity = _u_obj(series.get("identity"), "identity")
+        attribution = _u_attribution(identity)
+        lines.append(f"#### Series {index} — {attribution}")
+        lines.append("")
+        # A break stands where the ruler changed, and only a series
+        # with a summary has rates for one to stand over (#3457).
+        # Keying this on somebody answering drew a break over a
+        # quiet run that only extracted a pending reply, above a
+        # prompt fingerprint of 0; an unattributed old series that
+        # did summarise keeps its break either way.
+        summarised = any(
+            _u_str(_u_obj(_u_obj(one, "a population").get("population"),
+                         "population"), "outcome") == "summarised"
+            for one in _u_list(series.get("populations"), "populations"))
+        if summarised and summarised_seen:
+            lines += ["> **Series break.** The extractor, the summary winner or "
+                      "winner set, the prompt or the caps differ from the "
+                      "summarised series above, so these rates aren't pooled "
+                      "with it and no headline spans the break.", ""]
+        if summarised:
+            summarised_seen = True
+        bound = _u_opt_int(identity, "daily_max_messages")
+        lines += [
+            f"Extractor `{_u_str(identity, 'extractor')}`, record shape "
+            f"{_u_int(identity, 'record_version')}, prompt fingerprint "
+            f"{_u_int(identity, 'prompt_fingerprint')}, reference extractor "
+            f"`{_u_str(identity, 'reference_extractor') or 'unmeasured'}`, learning cap "
+            f"{_u_int(identity, 'glossary_cap')}, fetch bound "
+            f"{'unmeasured' if bound is None else bound}. Period ends "
+            f"{_u_day_of_ms(_u_int(series, 'first_period_end_ms'))} to "
+            f"{_u_day_of_ms(_u_int(series, 'last_period_end_ms'))} ET.", "",
+        ]
+        for held_population in _u_list(series.get("populations"), "populations"):
+            lines += _u_population_lines(_u_obj(held_population, "a population"), identity)
+    standing = _u_obj(export.get("unanswered_definition_requests"),
+                      "unanswered_definition_requests")
+    lines += ["### Standing work and reader presses", ""]
+    if _u_str(standing, "status") == "no_data":
+        lines.append("Unanswered definition requests: **no data**.")
+    else:
+        lines.append(
+            f"Unanswered definition requests: {_u_int(standing, 'terms')} terms in "
+            f"{_u_int(standing, 'batches')} batches across "
+            f"{_u_int(standing, 'channels_measured')} measured channels "
+            f"({_u_int(standing, 'channels_unmeasured')} unmeasured, "
+            f"{_u_int(standing, 'terms_not_posted')} terms not posted yet), each "
+            "channel's latest snapshot in the window and never a sum across days.")
+    wtf = _u_obj(export.get("wtf"), "wtf")
+    lines.append("")
+    if _u_str(wtf, "status") == "no_data":
+        lines.append(
+            f"WTF? presses: **no data** ({_u_int(wtf, 'unclassified_records')} log "
+            f"lines that don't say who asked, {_u_int(wtf, 'daily_lookup_records')} "
+            f"Daily lookups, {_u_int(wtf, 'probe_records')} probes, "
+            f"{_u_int(wtf, 'torn_lines')} torn). Logging can be off or capped, so "
+            "absence isn't nobody pressing.")
+    else:
+        lines += ["| WTF? engine | Who answered | Presses | Hits | Misses | Errors | Unattempted |",
+                  "|---|---|---:|---:|---:|---:|---:|"]
+        for held in _u_list(wtf.get("series"), "wtf series"):
+            row = _u_obj(held, "a WTF series")
+            backend, wtf_model = row.get("backend"), row.get("model")
+            who = (_u_winner_label({"backend": backend, "dialect": row.get("dialect"),
+                                    "model": wtf_model})
+                   if isinstance(backend, str) and backend
+                   else f"unattributed (configured {wtf_model})"
+                   if isinstance(wtf_model, str) and wtf_model
+                   else "no model answered")
+            lines.append(
+                f"| `{_u_str(row, 'engine')}` | {who} | "
+                f"{_u_int(row, 'presses')} | {_u_int(row, 'hits')} | "
+                f"{_u_int(row, 'misses')} ({_u_pct(_u_rate(row, 'misses_of_presses'))}) | "
+                f"{_u_int(row, 'errors')} | {_u_int(row, 'unattempted')} |")
+        lines += ["", f"Logged reader presses alone. {_u_int(wtf, 'daily_lookup_records')} "
+                      f"Daily lookups, {_u_int(wtf, 'probe_records')} probes and "
+                      f"{_u_int(wtf, 'unclassified_records')} lines that don't say who "
+                      f"asked stand outside the table, beside {_u_int(wtf, 'torn_lines')} "
+                      "torn lines. From wtf-engine-7, a model row holds only "
+                      "the presses that reached a model and got an answer from "
+                      "it, so its miss share conditions on reaching the model. "
+                      "Hits settled before a model call, no-evidence misses, "
+                      "unattempted presses and calls every backend failed, a "
+                      "scope retry included, stand where no model answered; a "
+                      "reviewed or learned hit the model discovered keeps its "
+                      "winner. Engine-6 lines keep the winner that build filed, "
+                      "and no pooled hit rate spans these rows."]
+    lines += ["", "### What these numbers can't claim", ""]
+    lines += [f"- {held}" for held in _u_list(export.get("caveats"), "caveats")]
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -1116,6 +1601,15 @@ def main(argv: list[str] | None = None) -> int:
         Path(os.environ.get("GATE_LOG_ROOT") or "~/.local/state/agent-utils/gate-logs")
         .expanduser().parent / "gate-journals"),
                         help="gate journal directory for per-step timing")
+    parser.add_argument(
+        "--understanding",
+        default=os.environ.get(
+            "GATE_STATS_UNDERSTANDING",
+            "~/.local/state/agent-utils/understanding-export.json"),
+        help="aggregate from `vibe-talk understanding-report --json`, ending "
+             "on the report's day; a missing or stale file reads as no data "
+             "(default ~/.local/state/agent-utils/understanding-export.json, "
+             "or $GATE_STATS_UNDERSTANDING)")
     args = parser.parse_args(argv)
     days = args.range or [args.day]
     try:
@@ -1125,11 +1619,17 @@ def main(argv: list[str] | None = None) -> int:
     if len(parsed) == 2 and parsed[1] < parsed[0]:
         parser.error("--range LAST must not precede FIRST")
     ledger = load_jsonl(Path(args.ledger).expanduser())
+    try:
+        understanding = load_understanding(
+            Path(args.understanding).expanduser(), days[-1])
+    except ValueError as why:
+        parser.exit(1, f"gate_stats: {why}\n")
     if args.range:
         if not ledger:
             parser.exit(1, f"gate_stats: no ledger records at {args.ledger}; "
                            "refusing to publish zeros\n")
         report_t = timing(ledger, days[0], days[1], args.host, Path(args.journals).expanduser(), load_jsonl(Path(args.local).expanduser()))
+        report_t["understanding"] = understanding
         pops = report_t["populations"]
         if not isinstance(pops, dict) or not sum(
                 p["runs"] for p in pops.values() if isinstance(p, dict)):
@@ -1139,6 +1639,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.json else render_timing(report_t)
     else:
         report = compute(load_jsonl(Path(args.history).expanduser()), ledger, args.day)
+        report["understanding"] = understanding
         # A zero page beside a ledger with rows that day is a delivery
         # failure, not a quiet day (#3246): a host move once published
         # zeros for weeks because nothing compared the two sources.

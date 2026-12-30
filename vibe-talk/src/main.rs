@@ -58,8 +58,9 @@ USAGE:
                                           --help` shows its arguments
     vibe-talk cache-stats PATH
     vibe-talk unknown-terms-report [--days N] [--json] PATH
-    vibe-talk understanding-report [--days N] [--json] STATE_DIR
-    vibe-talk wtf-replay run|compare ...
+    vibe-talk understanding-report [--days N] [--day YYYY-MM-DD] [--terms] [--json] STATE_DIR
+    vibe-talk wtf-replay run|compare|detect ...
+    vibe-talk glossary-history proposals|decide|show|migrate STATE_DIR ...
 
 COMMANDS:
     (none)                run the server
@@ -113,13 +114,26 @@ COMMANDS:
                           (default 7) from the debug log at PATH (the .jsonl file, its
                           directory, or the state directory). See
                           `vibe-talk unknown-terms-report --help`
-    understanding-report  what Daily Discuss understood over the last N days (default 7),
-                          per channel, from the records under STATE_DIR: unknown terms with
-                          their messages and words, grounded, dangling by reason,
-                          capped/ineligible and recurring; panel links are unmeasured. Local files only
+    understanding-report  what Daily Discuss understood over N ET days ending on --day
+                          (default 7, today), per channel, from the records and lookup log
+                          under STATE_DIR: unknown terms with their messages and words,
+                          grounded, dangling by reason, recurring, citations, WTF? presses
+                          and unanswered definition requests, with series that aren't
+                          comparable kept apart and a missing day as no data. --terms names
+                          the terms in text; --json is the aggregate export a daily page
+                          formats, with no channel, term or message text. Local files only
     wtf-replay            re-run logged WTF lookups, misses first, against a LOCAL test
-                          server (loopback only, [summaries] wtf_probe = true) and compare
-                          two runs' hit rate and lookup time. See `vibe-talk wtf-replay --help`
+                          server (loopback only, [summaries] wtf_probe = true), compare
+                          two runs' hit rate and lookup time, and measure stale-gloss
+                          detection over one report, which is the detector's only caller.
+                          See `vibe-talk wtf-replay --help`
+    glossary-history      dated glossary meanings in a state directory: what a term
+                          meant when, first and latest seen, the redefinitions
+                          proposed and not yet decided, the decision that
+                          accepts or rejects one with its citations kept, and
+                          the migration that puts legacy history where a
+                          rollback can't compact it away. Local files only.
+                          See `vibe-talk glossary-history --help`
     cache-stats PATH      print, as JSON, what the message cache file at PATH holds and what its
                           storage costs: bytes on disk, per table and index, and per message; and
                           for each channel its messages, replies, text bytes, the span of days
@@ -484,6 +498,14 @@ async fn main() -> anyhow::Result<()> {
             }
             return Ok(());
         }
+        Some("glossary-history") => {
+            let printed = vibe_talk::glossary_history::run_history_cli(argv.collect())?;
+            print!("{printed}");
+            if !printed.ends_with('\n') {
+                println!();
+            }
+            return Ok(());
+        }
         Some("glossary-report") => return glossary_report(argv),
         Some("cache-stats") => return cache_stats(argv),
         _ => {}
@@ -620,6 +642,38 @@ async fn main() -> anyhow::Result<()> {
             Arc::new(DisabledStore)
         }
     };
+
+    // `#3456 dated-glossary-definitions`. Normalize the glossary store before the listener
+    // binds, because startup is the deploy boundary: definitions arrive a few a day, so a deploy
+    // rolled back before anyone filed one would otherwise hand the old build legacy history that
+    // existed nowhere else, plus any event an intermediate build interleaved into its row file.
+    // A failure warns and serves rather than stopping the server, since the glossary shouldn't
+    // take chat down and every later event append retries the pass whole. This one
+    // caller stays synchronous where the request paths now use blocking tasks: the
+    // listener isn't bound yet, so there are no requests for a worker to starve, but
+    // the pass does wait for the store lock, and a hung CLI holding it delays the
+    // bind until it lets go. Serving first and migrating behind the listener would
+    // reopen exactly the deploy window this pass exists to close.
+    if let Some(dir) = vibe_talk::glossary_dynamic::state_dir_of(config.storage.path.as_deref()) {
+        match vibe_talk::glossary_history::ensure_migrated(&dir) {
+            Ok(done) if done.copied > 0 || done.rewritten > 0 => tracing::info!(
+                copied = done.copied,
+                rewritten = done.rewritten,
+                "glossary history migrated: legacy rows copied into the events file, \
+                 and any interleaved events moved out of the files an older build opens"
+            ),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
+                %error,
+                path = %dir.display(),
+                "GLOSSARY HISTORY WAS NOT MIGRATED. Legacy rows may still stand only in the \
+                 row files, where a rollback's compaction can delete them, and an event an \
+                 intermediate build interleaved there could be served as a row. The server is \
+                 serving anyway; fix the state directory, then run \
+                 `vibe-talk glossary-history migrate` on it or restart"
+            ),
+        }
+    }
 
     // `#718 vt-startup-probe-restart`. The startup probe runs in the background once the
     // listener is bound (below), so a provider that is rate-limiting it after a deploy keeps the
@@ -1653,15 +1707,22 @@ fn understanding_report(args: impl Iterator<Item = String>) -> anyhow::Result<()
         return Ok(());
     };
     let (records, torn) = vibe_talk::understanding::read_records_counted(&options.state_dir);
+    let (lookups, lookup_torn) =
+        vibe_talk::glossary_lookup_log::read_records_counted(&options.state_dir);
     print!(
         "{}",
-        vibe_talk::understanding::run_report_counted(
+        vibe_talk::understanding::run_report_full(
             &records,
+            &lookups,
             torn,
+            lookup_torn,
             options.days,
+            options.day.as_deref(),
             options.json,
+            options.terms,
             jiff::Timestamp::now().as_millisecond(),
         )
+        .map_err(anyhow::Error::msg)?
     );
     if options.json {
         println!();

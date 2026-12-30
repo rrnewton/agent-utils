@@ -147,12 +147,20 @@ test("forgetting takes every row a credential read off the screen", () => {
   assert.ok(calls.indexOf("putReplyAway") < calls.indexOf("dropCache"));
 });
 
-test("a refused read forgets, an unknown channel clears, a plain failure only stale-marks", () => {
+test("a gone token says nothing here, a scoped refusal stale-marks, an unknown channel clears", () => {
+  // `#3469` review: the central forget has already taken an invalid token's
+  // rows by the time this runs, so this owner neither clears nor pills them.
   const { scope, state, calls, rows } = makeScope();
-  const refused = { refused: true };
+  const refused = { refused: true, refusal: "invalid" };
   scope.noteChannelReadFailure(refused);
   assert.equal(refused.message, "readable");
-  assert.deepEqual(rows.messages, [], "a refusal took the rows");
+  assert.equal(rows.messages.length, 2, "this owner cleared what the central forget owns");
+  const scoped = makeScope();
+  scoped.load.freshAt = 5;
+  const cacheOnly = { refused: true, refusal: "scoped", status: 403 };
+  scoped.scope.noteChannelReadFailure(cacheOnly);
+  assert.equal(cacheOnly.shownInPill, true);
+  assert.equal(scoped.rows.messages.length, 2, "a scoped refusal blanked the timeline");
 
   const again = makeScope();
   again.scope.noteChannelReadFailure({ status: 404, code: "unknown_channel" });

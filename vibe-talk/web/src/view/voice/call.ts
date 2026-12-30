@@ -9,9 +9,10 @@ import { DROP_RECONNECT_DEADLINE_MS, DROP_RECONNECT_STABLE_MS, LOST_TURN, RECONN
 import { childByClass } from "../../view/dom/index.ts";
 import { CUT_OFF_MARK, answerWords, classifySpokenAnswer, closeReason, mergeHypothesis, shownSpoken, spokenText } from "../../present/call/index.ts";
 import { serviceEndedSentence } from "../../present/notices/index.ts";
-import { isNoise } from "../../present/rows/index.ts";
+import { isNoise, isSystemMessage } from "../../present/rows/index.ts";
 import { convertMentions } from "../../foundation/index.ts";
 import type { MentionPick } from "../../foundation/index.ts";
+import { credentialStaleError, isCredentialStale } from "../../core/api/index.ts";
 
 interface UnsettledCopy { conversation: string | null; saved_at: number; turns: {who: string; text: string; at: number}[]; }
 interface Initiation { type: string; dynamic_variables?: {vibe_talk_resume?: string}; conversation_config_override?: {conversation: {text_only: boolean}}; }
@@ -28,6 +29,10 @@ export interface VoiceCallDependencies {
   noteUserTextForSpokenYes: () => void;
   line: (who: unknown, text: unknown, atMs?: number) => VoiceRow;
   recordTurn: (who: string, text: string, options?: { answerOf?: import("./transcript.ts").YesHold | null; }) => void;
+  /** The transcript owner's recording gate (`#3469` fold): null where this call stood down. */
+  recordingCredential: (conversationId?: string | null) => (() => boolean) | null;
+  recordingStoodDown: (conversationId?: string | null) => boolean;
+  captureCredential: () => () => boolean;
   reportHeard: (key: string, text: string) => void;
   heardTyped: number;
   el: <K extends string>(id: K) => K extends keyof import("../../view/dom/index.ts").ElementById ? import("../../view/dom/index.ts").ElementById[K] : HTMLElement;
@@ -62,7 +67,7 @@ export interface VoiceCallDependencies {
   conversationalVoice: { name: string; settings_url: unknown; instance_id: unknown; };
   setState: (name: unknown) => void;
   startAwaitingAnswer: { conversationId: string; start: { recap: unknown; previous_end?: string; }; } | null;
-  fetchResume: () => Promise<Resume | null>;
+  fetchResume: (stands?: () => boolean) => Promise<Resume | null>;
   showDetail: (text: unknown) => void;
   micSettings: () => MediaTrackConstraints;
   openCallMicrophone: (mic: unknown) => Promise<MediaStream>;
@@ -72,7 +77,7 @@ export interface VoiceCallDependencies {
   refreshAudioDeviceSelects: () => Promise<void>;
   renderAudioRouteReadout: () => Promise<void>;
   resumeViaProfile: boolean;
-  armRecapForCall: (resume: Resume | null) => Promise<Resume | null>;
+  armRecapForCall: (resume: Resume, stands?: () => boolean) => Promise<Resume | null>;
   dismissBanner: () => void;
   conversationOpen: boolean;
   startPostWatch: () => void;
@@ -105,10 +110,10 @@ export interface VoiceCallDependencies {
   recordingBroken: boolean;
   recordQueue: Promise<unknown>;
   abandonWatchedRecap: () => boolean;
-  withdrawProfileRecap: (id: unknown) => void;
+  withdrawProfileRecap: (id: number, stands?: () => boolean) => void;
   endReplayAnswerWait: () => void;
   resetSpokenYes: (why?: "earlier_draft" | "replaced_session") => void;
-  armProfileRecap: (conversationId: string, reason: "resume" | "reconnect") => Promise<{ armed: { profileRecap: number; included: number; dropped: number; words: number | null; } | null; why: string | null; dropped: number; }>;
+  armProfileRecap: (conversationId: string, reason: "resume" | "reconnect", stands?: () => boolean) => Promise<{ armed: { profileRecap: number; included: number; dropped: number; words: number | null; } | null; why: string | null; dropped: number; }>;
   resumeAllowed: boolean;
   resumeWanted: () => boolean;
   sendReplayFrame: (resume: unknown) => void;
@@ -150,6 +155,7 @@ export function createVoiceCall(deps: VoiceCallDependencies) {
 
 const session: CallSession = {
   socket: null,
+  stands: null, // the call's credential (`#3469` fold), taken as its start begins.
   connected: false, // true only between `onopen` and teardown.
   // `#54 resume-recovery`. Set by `onerror`, read by `onclose`. The socket reports a failure and a
   // close as two separate events, in that order, and only the CLOSE knows whether the page was in
@@ -415,7 +421,10 @@ function sendClientEvent(event: { type: string; text?: string; }, kind: "typed" 
  * recap already uses there. No document open, no notice: the call is exactly as it was.
  */
 function offerDocumentAtSessionStart() {
-  if (session.documentNoticeSent) return;
+  // A session starting after the forget gets no document either (`#3469`
+  // fold): the Documents forget emptied the reader, and this is the door
+  // behind that for one a recovery reopened under the replacement.
+  if (session.documentNoticeSent || !callStands()) return;
   const notice = deps.openDocumentNotice?.();
   if (!notice) return;
   session.documentNoticeSent = true;
@@ -1732,8 +1741,9 @@ function postCallEnd(endedBy: "hang_up" | "error_frame" | "server_closed" | "con
   session.speechHoldCapped = 0;
   const said = deps.redact(String(reason || "")).replace(/[\u0000-\u001f\u007f]+/gu, " ").replace(/\s+/gu, " ").trim();
   if (said) body.close_reason = Array.from(said).slice(0, CLOSE_REASON_MAX_CHARS).join("");
-  // Diagnostics, not the call: a failure here is not worth a word on the screen.
-  deps.api("/api/v1/voice-end", { method: "POST", body }).catch(() => {});
+  // Diagnostics, not the call: a failure here is not worth a word on the screen,
+  // and a call whose recording stood down sends none under the replacement.
+  if (deps.recordingCredential(session.conversationId)) deps.api("/api/v1/voice-end", { method: "POST", body }).catch(() => {});
 }
 
 
@@ -1817,6 +1827,62 @@ function retryStart() {
 // --- the call ----------------------------------------------------------------------------------
 
 /**
+ * Whether the credential the call standing was opened under still stands,
+ * and the transcript owner hasn't stood that call down (`#3469` fold).
+ *
+ * This is the question every door the lifecycle might start new work
+ * through asks — the socket opening, a reconnect, the relay, a vendor
+ * approval — rather than capturing where it starts. A start parked on the
+ * microphone prompt and a reconnect's jittered timer both outlived the
+ * forget precisely because the work behind them captured late, by which
+ * time the replacement was simply what the page held.
+ */
+function callStands(): boolean {
+  return Boolean(session.stands && session.stands() && !deps.recordingStoodDown());
+}
+
+/** A wait in a start or a reconnect ended: work whose credential went goes no further. */
+function requireStands(stands: () => boolean): void {
+  if (!stands()) throw credentialStaleError();
+}
+
+/**
+ * End a call that has no working session, because its credential went
+ * (`#3469` fold): a socket that never opened, or a reconnect between the
+ * session it lost and one it hasn't started yet.
+ *
+ * That isn't the live call the changelog leaves talking. There's nobody on
+ * the other end to hang up on, and carrying on could only mean minting,
+ * arming and recording for the old conversation under the replacement.
+ * The socket's handlers go before it closes, so its open, its error and
+ * its close can't start a watch, send a resume or schedule a retry behind
+ * this; the status goes before the teardown, which is what adds that a
+ * held message did not go. Nothing is posted about the end either, since
+ * the recording gate already stood this call down.
+ */
+function endCallWithoutSession(cause: string, status: string): void {
+  const socket = session.socket;
+  if (socket) {
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onerror = null;
+    socket.onclose = (event) => {
+      deps.addDetail(`closed with code ${event.code}${event.reason ? `: ${event.reason}` : ""}`);
+    };
+    try {
+      socket.close();
+    } catch (_error) {
+      // A socket that is already closing has nothing more to close.
+    }
+  }
+  deps.setStatus(status);
+  deps.setState("ended");
+  deps.dismissBanner();
+  teardown();
+  deps.noteConversationEnded(cause);
+}
+
+/**
  * Open a conversation.
  *
  * @param {{chat?: boolean}} [options] `chat: true` opens a TEXT-ONLY conversation: the microphone
@@ -1854,6 +1920,19 @@ let voicePromptForCall: unknown = null;
 
 /** `start()`'s body, run only while it holds `startInFlight`. */
 async function openConversation(options: {chat?: boolean} | undefined) {
+  // The call's credential, before anything is drawn or asked (`#3469`
+  // fold), and asked again after every wait below: the mint, the resume,
+  // the microphone, the audio context, the output route and the recap.
+  // The client judges each bearer request, but the microphone prompt
+  // carries no token at all, so a forget during it used to leave nothing
+  // stood down and the start then armed a recap, opened the old-minted
+  // socket, started the proposal watch and sent the old resume, all of it
+  // under the replacement. A capture that has nowhere to land stops the
+  // start here, except where no token stands at all, which the mint below
+  // already says in words the reader can act on.
+  const stands = deps.captureCredential();
+  session.stands = stands;
+  if (!stands() && deps.token()) throw credentialStaleError();
   const chat = Boolean(options && options.chat);
   beginStartupTiming(chat);
   beginHealth(chat);
@@ -1873,6 +1952,7 @@ async function openConversation(options: {chat?: boolean} | undefined) {
   // "Connecting…" on the big control from here, not from the socket: see `startInFlight`.
   renderControls();
   const minted = await openVoiceSession();
+  requireStands(stands);
   markStartup("session_acquired");
   session.protocol = minted.protocol || "unknown";
   session.providerName = String(minted.provider || deps.conversationalVoice.name);
@@ -1925,7 +2005,8 @@ async function openConversation(options: {chat?: boolean} | undefined) {
   // Fetched HERE, before the socket exists, so a slow or failing store delays the call rather than
   // racing `onopen` — a payload that arrived after the agent had already spoken would be a
   // "here is what we said" delivered into the middle of a sentence.
-  let resume = await deps.fetchResume();
+  let resume = await deps.fetchResume(stands);
+  requireStands(stands);
   const validity = minted.valid_for_seconds
     ? `; session valid for about ${Math.round(minted.valid_for_seconds / 60)} minutes`
     : "";
@@ -1952,7 +2033,12 @@ async function openConversation(options: {chat?: boolean} | undefined) {
     // Read HERE, at the moment the stream opens — which is why a toggle flipped mid-call cannot
     // reach this one, and why `micSettingsChanged` says so out loud.
     const mic = deps.micSettings();
+    // Assigned before the check, so the guard's teardown is what stops the
+    // track a prompt granted after the credential went. The helper's own
+    // waits — the prompt, the device list, a better device — are all local
+    // to this browser, and nothing bearer or socket-shaped happens in them.
     session.stream = await deps.openCallMicrophone(mic);
+    requireStands(stands);
     // `#264 voice-send-approval`: a spoken yes is taken only with echo cancellation on, as opened.
     session.echoCancellation = mic.echoCancellation === true && !deps.echoCancellationRefused(session.stream);
     if (!session.echoCancellation) {
@@ -1962,7 +2048,11 @@ async function openConversation(options: {chat?: boolean} | undefined) {
     }
     session.audio = new (deps.browserPorts().audio.contextClass()!)();
     await session.audio.resume(); // iOS starts it suspended until a gesture.
+    requireStands(stands);
     await deps.applyCallOutput(session.audio);
+    requireStands(stands);
+    // Not awaited, and local either way: the device pickers and the route
+    // readout read this browser, never the server.
     deps.refreshAudioDeviceSelects();
     deps.renderAudioRouteReadout();
     markStartup("microphone_ready");
@@ -1971,12 +2061,20 @@ async function openConversation(options: {chat?: boolean} | undefined) {
   // `#512 voice-recap-private-stack`. Armed last, just before the socket: the bridge fetches the
   // profile as its session opens, and an armed recap waits for that a minute at most.
   if (resume && deps.resumeViaProfile && session.protocol === "vibe-talk-v1") {
-    resume = await deps.armRecapForCall(resume);
+    resume = await deps.armRecapForCall(resume, stands);
+    requireStands(stands);
   } else if (deps.resumeViaProfile && session.protocol === "vibe-talk-v1") {
     // A call handed no recap says so, so one an earlier page armed and never took back — a reload
-    // cut it off — is not handed to this call unasked.
+    // cut it off — is not handed to this call unasked. A write, so it takes
+    // the call's capture like the arming does.
+    requireStands(stands);
     deps.api("/api/v1/voice-recap", { method: "DELETE" }).catch(() => {});
   }
+  // The last door before the socket itself. A typed call that asked for no
+  // microphone and armed no recap reaches it with only the mint and the
+  // resume behind it, and both were checked; saying it here too is what
+  // keeps a wait added above from quietly reopening the gap.
+  requireStands(stands);
   deps.setState("working");
   const socketUrl = voiceSocketUrl(minted.websocket_url);
   const socket = deps.browserPorts().socket.open(socketUrl);
@@ -2010,6 +2108,15 @@ function wireCallSocket(socket: WebSocket, socketUrl: string, resume: Resume | n
   const openDeadline = () => {
     openTimer = null;
     if (session.socket !== socket || opened) return;
+    // Asking can itself notice another tab's replacement and run the
+    // forget, which ends this call; the socket is checked again behind it.
+    if (!callStands()) {
+      if (session.socket === socket) {
+        endCallWithoutSession(reconnect && reconnect.cause === "lost_turn" ? "error" : "failed",
+          reconnect ? "Call ended." : "The call did not start.");
+      }
+      return;
+    }
     // A page sent to the background while connecting: a phone holds its timers and its network,
     // so a deadline that ran out there says nothing about the voice service. Wait again, and
     // judge once the reader has been back for longer than the suspension grace.
@@ -2050,6 +2157,19 @@ function wireCallSocket(socket: WebSocket, socketUrl: string, resume: Resume | n
   socket.onopen = () => {
     // Hung up while it was connecting: it opened for nobody. `#268 voice-call-drops`.
     if (session.socket !== socket) return;
+    // The credential went while it was connecting (`#3469` fold). The
+    // forget already ends a call with no working session, so this is the
+    // door behind that one — a replacement noticed here rather than by
+    // the storage listener — and it closes the same way: no conversation
+    // recorded, no proposal or relay watch, no initiation, and no resume
+    // the old credential read sent down a socket it minted.
+    if (!callStands()) {
+      if (session.socket === socket) {
+        endCallWithoutSession(reconnect && reconnect.cause === "lost_turn" ? "error" : "failed",
+          reconnect ? "Call ended." : "The call did not start.");
+      }
+      return;
+    }
     opened = true;
     clearOpenTimer();
     if (reconnect) {
@@ -2066,19 +2186,35 @@ function wireCallSocket(socket: WebSocket, socketUrl: string, resume: Resume | n
     if (session.protocol === "vibe-talk-v1") {
       session.connected = true;
       deps.conversationOpen = true;
+      // Neither helper needs a return behind it (`#3469` review).
+      // Both gate themselves — the watch asks `callCredential()`,
+      // the relay asks `callStands()` — and either ask may be what
+      // notices a swap and runs the forget. Since `connected` is
+      // already true, the forget keeps this socket as a working
+      // session, so returning here only left a call nobody had
+      // named, with no live state or status: standing the recording
+      // down was the point, and leaving the call half-open wasn't.
+      // Naming it after the forget is safe, because
+      // `recordingStoodDown` answers true for this call's own
+      // conversation whenever its capture doesn't stand.
       deps.startPostWatch();
       beginCallRelay();
+      if (session.socket !== socket) return;
       session.conversationId = session.serverConversationId || deps.conversationIdFrom(null);
-      if (resume) {
-        // `#331 resume-on-websocket`. The record goes at `session_started`, and only to a session
-        // that lists `replay`, so what this call was handed is settled there
-        // (`offerReplayAtSessionStart`).
-        session.pendingResume = resume;
-      } else {
-        // `#270 voice-transcript-markers`. What this call was handed of the conversation above —
-        // nothing, and why — on the line above it, and in its first record.
-        deps.noteCallRecap(deps.recapFor(null, null));
-        deps.expectStartMarker(session.conversationId, session.recap, deps.lastEndCause);
+      // Only the recording-shaped work stands down: a pending resume
+      // and a start marker are both the old credential's record.
+      if (callStands()) {
+        if (resume) {
+          // `#331 resume-on-websocket`. The record goes at `session_started`, and only to a session
+          // that lists `replay`, so what this call was handed is settled there
+          // (`offerReplayAtSessionStart`).
+          session.pendingResume = resume;
+        } else {
+          // `#270 voice-transcript-markers`. What this call was handed of the conversation above —
+          // nothing, and why — on the line above it, and in its first record.
+          deps.noteCallRecap(deps.recapFor(null, null));
+          deps.expectStartMarker(session.conversationId, session.recap, deps.lastEndCause);
+        }
       }
       deps.setState("live");
       deps.setStatus("Opening the voice session…");
@@ -2125,6 +2261,16 @@ function wireCallSocket(socket: WebSocket, socketUrl: string, resume: Resume | n
       // background information, and the first agent turn is the one that has to know.
       socket.send(JSON.stringify({ type: "contextual_update", text: resume.text }));
     }
+    // The frames are on their way, so this is a working session from
+    // here (`#3469` review). Said before anything draws, because the
+    // drawing can notice a swap: the recap line follows the reader
+    // to the foot, and the scroll tools behind that capture for the
+    // search. With `connected` still false the forget ended a call
+    // whose initiation had already gone out and tore its audio graph
+    // down, after which the rest of this handler was building a
+    // microphone on a session that no longer stood.
+    session.connected = true;
+    deps.conversationOpen = true;
     // Only once the frames are on their way, and unable to throw into the rest of the start.
     deps.renderAfterHandOver();
     // `#270 voice-transcript-markers`. What went, on the line above the call. Its conversation's
@@ -2132,10 +2278,20 @@ function wireCallSocket(socket: WebSocket, socketUrl: string, resume: Resume | n
     deps.noteCallRecap(deps.recapFor(resume, resume
       ? carriedOnInitiation && !handed.replaced ? "client_data" : "contextual_update"
       : null));
-    session.connected = true;
-    deps.conversationOpen = true;
+    // As on the v1 path above, both helpers gate themselves and
+    // there's no return behind either. Here that return was the
+    // worse half of the bug: the initiation had already gone out
+    // and the forget kept the connected socket, but `startCapture`
+    // below never ran, so the agent could talk and nothing later
+    // built the microphone's graph. Nothing after the relay is
+    // recording-shaped — the mute announcement, the status and the
+    // capture all belong to a call that works.
     deps.startPostWatch();
     beginCallRelay();
+    // Not a credential check: a teardown nested in the drawing above
+    // let this socket go, and there's no call left to give a
+    // microphone to.
+    if (session.socket !== socket) return;
     // A mute engaged during the CONNECT WINDOW could not be announced when it happened. The socket
     // is assigned before it is open, deliberately — that is what makes the talk control mute
     // rather than dial a second call — but `sendClientEvent` refuses a socket the page is not yet
@@ -2166,6 +2322,13 @@ function wireCallSocket(socket: WebSocket, socketUrl: string, resume: Resume | n
     // it still delivers is not the current call's: an `error` frame on it would reach `endCall`,
     // which acts on `session.socket` — the NEXT call's, once there is one — and hang that call up.
     if (session.socket !== socket) return;
+    // Deliberately no credential check here (`#3469`): a call that was
+    // working when the credential went keeps talking, with its
+    // recording and relay stood down. What the missing check buys is
+    // only that the words keep drawing. It doesn't keep the swap
+    // unnoticed, since the recording paths behind a transcript frame
+    // ask through `recordTurn` anyway and notice it there; they then
+    // stand the filing down without taking the words off the screen.
     if (event.data instanceof ArrayBuffer) {
       if (session.protocol === "vibe-talk-v1") {
         noteReplyArriving();
@@ -2280,9 +2443,12 @@ function wireCallSocket(socket: WebSocket, socketUrl: string, resume: Resume | n
     // A started session whose connection merely dropped, while the reader is looking at the
     // page: carry the call on a new session, as a lost turn is carried on. A suspension is not
     // a drop (nothing reopens the microphone unasked), and neither is a hang-up, whose socket
-    // is no longer the call's above.
+    // is no longer the call's above. Nor is a call whose credential went (`#3469` fold): it was
+    // left talking while it had a session, and a drop is where that ends, since the session
+    // that would carry it on could only be minted under the replacement. It falls through to
+    // the ordinary classification below, which says the connection failed.
     if (opened && !session.reconnect && document.visibilityState === "visible" && !wasSuspended() &&
-        dropReconnectable(session, event.code, event.reason || "")) {
+        callStands() && dropReconnectable(session, event.code, event.reason || "")) {
       deps.addDetail(`closed with code ${event.code}${event.reason ? `: ${event.reason}` : ""}`);
       const reason = deps.redact(String(event.reason || "")).replace(/\s+/gu, " ").trim();
       reconnectOrEnd(`the voice connection dropped (code ${event.code}${reason ? `: ${reason}` : ""})`,
@@ -2485,6 +2651,11 @@ function answerVendorApproval(socket: WebSocket, call: { state?: string; tool_ca
     return;
   }
   const id = call.tool_call_id;
+  // A call whose credential went approves nothing (`#3469` fold): reading
+  // the setting is a bearer request, and the approval behind it would let
+  // the old call's agent draft a post the replacement's card would show.
+  if (!callStands()) return;
+  const stands = session.stands!;
   void (async () => {
     let asks = false;
     try {
@@ -2493,7 +2664,7 @@ function answerVendorApproval(socket: WebSocket, call: { state?: string; tool_ca
     } catch (_error) {
       asks = false;
     }
-    if (session.socket !== socket) return;
+    if (session.socket !== socket || !stands()) return;
     if (!asks) {
       deps.addDetail("the voice service asked to approve post_reply; not approved, since this server now posts at once");
       return;
@@ -2798,7 +2969,11 @@ function saveUnsettledTurns() {
     }
     unsettledWritten = false;
   }
-  const entries = session.conversationId && RECORDABLE_CONVERSATION.test(session.conversationId)
+  // A stood-down call writes no device copy either, or the next page would
+  // file its turns under whatever credential opened it. The forget already
+  // deleted the copy standing (`forgetUnsettledTurns`), so this is what
+  // keeps a later turn of the same call from writing a fresh one.
+  const entries = !deps.recordingStoodDown(session.conversationId) && session.conversationId && RECORDABLE_CONVERSATION.test(session.conversationId)
     ? unsettledEntries()
     : [];
   if (entries.length === 0 && !unsettledWritten) return;
@@ -2818,6 +2993,35 @@ function saveUnsettledTurns() {
     unsettledWritten = true;
     for (const entry of entries) entry.savedCopy = true;
   }
+}
+
+
+/**
+ * Take this page's copy away now, in the forget itself (`#3469` fold).
+ *
+ * Leaving it to the save above wasn't enough: only a three-second timer
+ * calls that one, so closing the page inside the window left a copy the
+ * next opening filed under whatever credential it held. The timer goes
+ * with the copy.
+ *
+ * The residual is another page's copy. The key holds one entry per page
+ * and nothing in an entry says whose credential wrote it, so a dead
+ * page's turns still go to whoever opens the app next; deleting every
+ * entry here would also take the insurance from a call still talking in
+ * another window, which is the one this mechanism exists for. Scoping
+ * the copy to a credential is the real fix, and it isn't this fold.
+ */
+function forgetUnsettledTurns(): void {
+  if (unsettledTimer !== null) {
+    clearTimeout(unsettledTimer);
+    unsettledTimer = null;
+  }
+  const all = readUnsettled();
+  if (PAGE_INSTANCE in all) {
+    delete all[PAGE_INSTANCE];
+    writeUnsettled(all);
+  }
+  unsettledWritten = false;
 }
 
 
@@ -2847,6 +3051,8 @@ function unsettledTakenElsewhere() {
  * it; one that fails to file goes back, for the next opening to try again.
  */
 async function recoverUnsettledTurns() {
+  const stands = deps.captureCredential();
+  if (!stands()) return 0;
   const all = readUnsettled();
   let filed = 0;
   for (const [instance, held] of Object.entries(all)) {
@@ -2860,6 +3066,14 @@ async function recoverUnsettledTurns() {
     if (!valid) continue;
     const turns = held.turns.filter((turn) => turn && typeof turn.text === "string" && turn.text.trim());
     for (let i = 0; i < turns.length; i += 1) {
+      if (!stands()) {
+        // The copy goes back whole for what's left: this act won't file it
+        // under another credential, and losing the words would be worse.
+        const back = readUnsettled();
+        back[instance] = { ...held, turns: turns.slice(i) };
+        writeUnsettled(back);
+        return filed;
+      }
       const turn = turns[i]!;
       // Cut off already, by the time it was written down: the app closing is the later word on it.
       const said = turn.text.endsWith(` ${CUT_OFF_MARK}`) ? turn.text.slice(0, -CUT_OFF_MARK.length - 1) : turn.text;
@@ -2872,7 +3086,7 @@ async function recoverUnsettledTurns() {
         });
         filed += 1;
       } catch (error) {
-        if (recoveryMayRetry(error as {status?: number; code?: string} | null)) {
+        if (!stands() || recoveryMayRetry(error as {status?: number; code?: string} | null)) {
           const back = readUnsettled();
           back[instance] = { ...held, turns: turns.slice(i) };
           writeUnsettled(back);
@@ -2938,6 +3152,7 @@ function sendStartupTiming() {
     deps.addDetail(shown.join(" · "));
   }
   // Diagnostics, not the call: a failure here is not worth a word on the screen.
+  if (!deps.recordingCredential(session.conversationId)) return;
   deps.api("/api/v1/voice-timing", {
     method: "POST",
     body: { protocol: session.protocol, chat: timing.chat, ...marks, ...(timing.socket || {}) },
@@ -3191,6 +3406,7 @@ function postHealth(cause: string, turn: { audioMs: number; peak: number; } | nu
   }
   const sinceOpen = health.openedAt === null ? 0 : Date.now() - health.openedAt;
   // Diagnostics, not the call: a failure here is not worth a word on the screen.
+  if (!deps.recordingCredential(session.conversationId)) return;
   deps.api("/api/v1/voice-health", {
     method: "POST",
     body: {
@@ -3277,6 +3493,10 @@ const AFTER_HANG_UP_MARK = "(text arrived after you hung up)";
  * @param {Map<number, {li?: VoiceRow, entry?: LiveTurn}>} rows each turn's row on screen: a note's, or a live turn's entry
  */
 function listenForTextAfterHangUp(socket: WebSocket, conversationId: string | null, rows: Map<number, {li?: VoiceRow; entry?: LiveTurn}>) {
+  // This call's capture, taken before the session moves on (`#3469` fold):
+  // the next call can start inside the wait below, and by the time the text
+  // lands neither the session nor a fresh capture can say whose it was.
+  const stands = session.stands;
   /** @type {Map<number | null, string>} */
   const said: Map<number, string> = new Map();
   let done = false;
@@ -3300,7 +3520,7 @@ function listenForTextAfterHangUp(socket: WebSocket, conversationId: string | nu
       } else {
         deps.line("assistant", shown);
       }
-      fileTurnIn(conversationId, "agent", shown);
+      if (stands && stands()) fileTurnIn(conversationId, "agent", shown, stands);
     }
   };
   socket.onmessage = (event: MessageEvent<unknown>) => {
@@ -3326,9 +3546,13 @@ function listenForTextAfterHangUp(socket: WebSocket, conversationId: string | nu
 
 
 /** File one turn in `conversationId`, as `recordTurn` does for the call in progress. */
-function fileTurnIn(conversationId: string | null, speaker: string, text: string) {
+function fileTurnIn(conversationId: string | null, speaker: string, text: string, asked?: () => boolean) {
   if (!conversationId || !text) return;
+  const recording = deps.recordingCredential(conversationId);
+  if (!recording || (asked && !asked())) return;
+  const stands = () => recording() && (!asked || asked());
   deps.recordQueue = deps.recordQueue.then(() => {
+    if (!stands()) return;
     return deps.api(`/api/v1/conversations/${conversationId}/turns`, {
       method: "POST",
       body: { speaker, text },
@@ -3475,8 +3699,18 @@ function reconnectCall(said: string, now: number, cause: "lost_turn" | "drop" = 
   session.noTextRows = new Map();
   session.anonTurn = 0;
   session.lastTranscriptKey = null;
+  // This attempt's credential (`#3469` fold), taken where the attempt is
+  // made and held to the call's own besides. A fresh capture alone would
+  // be the late capture again on a call already stood down, and the call's
+  // alone wouldn't say that this attempt was asked for while that
+  // credential stood. Every try checks it before it mints and after each
+  // wait, so the jittered timer can't carry the old conversation onto a
+  // session the replacement paid for.
+  const call = session.stands!;
+  const asked = deps.captureCredential();
+  const stands = () => call() && asked() && !deps.recordingStoodDown();
   /** @type {ReconnectAttempt} */
-  const attempt: ReconnectAttempt = { said, cause, tries: 0, deadline: now + DROP_RECONNECT_DEADLINE_MS, resend: "none", notice: null, recap: null, seam: null };
+  const attempt: ReconnectAttempt = { said, cause, tries: 0, deadline: now + DROP_RECONNECT_DEADLINE_MS, resend: "none", notice: null, recap: null, seam: null, stands, timer: null };
   queueLostTurn(attempt, said);
   // Goodbye to the lost session, and nothing more from it.
   if (failureTimer !== null) {
@@ -3571,23 +3805,53 @@ function queueLostTurn(attempt: ReconnectAttempt, said: string) {
 
 
 /**
+ * Whether `attempt` is still the call's and its credential still stands,
+ * ending the call where the credential is what went (`#3469` fold).
+ *
+ * Asking can itself notice another tab's replacement and run the forget,
+ * which ends a reconnecting call and clears the attempt, so the identity
+ * is checked again behind the capture. What's left is a generation ended
+ * without that forget reaching here, and it ends the same way rather than
+ * leaving "Reconnecting…" standing over nothing.
+ */
+function attemptCurrent(attempt: ReconnectAttempt): boolean {
+  if (session.reconnect !== attempt) return false;
+  if (attempt.stands()) return true;
+  if (session.reconnect === attempt) {
+    endCallWithoutSession(attempt.cause === "lost_turn" ? "error" : "failed", "Call ended.");
+  }
+  return false;
+}
+
+/**
  * The rest of a reconnect, which waits on the server: a new session, the record to hand it, and its
- * socket. Each step first checks the attempt is still the call's: Hang up, or a failure, ends it.
+ * socket. Each step first checks the attempt is still the call's and its credential still stands
+ * (`attemptCurrent`): Hang up, a failure, or the forget ends it. The check comes before the mint
+ * as well as after every wait, because a timer that survived to here mustn't mint at all.
  *
  * @param {ReconnectAttempt} attempt
  */
 async function continueReconnect(attempt: ReconnectAttempt) {
+  if (!attemptCurrent(attempt)) return;
   let minted;
   try {
     minted = await openVoiceSession();
   } catch (error) {
     const status = Number((error as { status?: unknown }).status) || 0;
-    if (session.reconnect === attempt) {
-      failReconnect(`the server gave no new voice session: ${(error as Error).message}`, status === 401 || status === 403);
+    const why = `the server gave no new voice session: ${(error as Error).message}`;
+    // A stale mint isn't a failure to retry: the forget owns what happened,
+    // and a retry would mint under the replacement. A token the server
+    // refused outright is the exception sign-in keeps too, because the
+    // forget that refusal ran ended the call without saying why the
+    // reconnect couldn't happen, and the reader is owed that sentence.
+    if (attemptCurrent(attempt)) {
+      failReconnect(why, status === 401 || status === 403);
+    } else if ((error as { refusal?: unknown }).refusal === "invalid") {
+      reportReconnectFailed(attempt, why);
     }
     return;
   }
-  if (session.reconnect !== attempt) return;
+  if (!attemptCurrent(attempt)) return;
   if (minted.protocol !== "vibe-talk-v1") {
     failReconnect("the server now offers a different kind of voice session", true);
     return;
@@ -3595,19 +3859,23 @@ async function continueReconnect(attempt: ReconnectAttempt) {
   session.providerName = String(minted.provider || deps.conversationalVoice.name);
   session.inputRate = minted.input_sample_rate || 16000;
   session.outputRate = minted.output_sample_rate || 16000;
-  attempt.recap = await fetchCallRecap();
-  if (session.reconnect !== attempt) return;
+  attempt.recap = await fetchCallRecap(attempt.stands);
+  if (!attemptCurrent(attempt)) return;
   // `#512 voice-recap-private-stack`. Where the bridge takes the recap in the profile it fetches, it
   // is armed now, just before the new socket opens.
   if (attempt.recap.resume && deps.resumeViaProfile && session.conversationId) {
-    const armed = await deps.armProfileRecap(session.conversationId, "reconnect");
+    const armed = await deps.armProfileRecap(session.conversationId, "reconnect", attempt.stands);
     if (session.reconnect !== attempt) {
-      if (armed.armed) deps.withdrawProfileRecap(armed.armed.profileRecap);
+      // Let go rather than withdrawn where the credential went: the
+      // withdrawal is a DELETE, and `withdrawProfileRecap` refuses it.
+      if (armed.armed) deps.withdrawProfileRecap(armed.armed.profileRecap, attempt.stands);
       return;
     }
+    if (!attemptCurrent(attempt)) return;
     if (armed.armed) attempt.recap = { resume: { ...attempt.recap.resume, ...armed.armed }, why: null };
     else if (armed.why !== "unavailable") attempt.recap = { resume: null, why: armed.why || "empty" };
   }
+  if (!attemptCurrent(attempt)) return;
   const socketUrl = voiceSocketUrl(minted.websocket_url);
   const socket = deps.browserPorts().socket.open(socketUrl);
   socket.binaryType = "arraybuffer";
@@ -3628,7 +3896,8 @@ async function continueReconnect(attempt: ReconnectAttempt) {
  *
  * @returns {Promise<{resume: Resume | null, why: string | null}>}
  */
-async function fetchCallRecap() {
+async function fetchCallRecap(stands: () => boolean) {
+  if (!stands()) return { resume: null, why: "failed" };
   if (!deps.resumeAllowed || !deps.resumeWanted()) return { resume: null, why: "off" };
   const conversationId = session.conversationId;
   if (!conversationId || !session.recordedAny) return { resume: null, why: "empty" };
@@ -3643,14 +3912,18 @@ async function fetchCallRecap() {
     }),
   ]);
   if (timer !== null) clearTimeout(timer);
+  // The records wait can run its whole bound, and a forget inside it must
+  // not be followed by a replay read for the old conversation.
+  if (!stands()) return { resume: null, why: "failed" };
   try {
     const payload = await deps.api(`/api/v1/conversations/${encodeURIComponent(conversationId)}/replay`) as (Resume & {enabled: boolean; included: number}) | null;
+    if (!stands()) return { resume: null, why: "failed" };
     if (!payload || payload.enabled !== true || !(payload.included > 0) || !payload.text) {
       return { resume: null, why: "empty" };
     }
     return { resume: payload, why: null };
   } catch (error) {
-    deps.addDetail(`this call's record could not be read for the new session: ${(error as Error).message}`);
+    if (stands()) deps.addDetail(`this call's record could not be read for the new session: ${(error as Error).message}`);
     return { resume: null, why: "failed" };
   }
 }
@@ -3659,7 +3932,7 @@ async function fetchCallRecap() {
 /** Run one try at a replacement session, reporting anything it throws as that try's failure. */
 function launchReconnect(attempt: ReconnectAttempt) {
   continueReconnect(attempt).catch((error) => {
-    if (session.reconnect === attempt) failReconnect(String((error && (error as Error).message) || error));
+    if (attemptCurrent(attempt)) failReconnect(String((error && (error as Error).message) || error));
   });
 }
 
@@ -3668,12 +3941,14 @@ function launchReconnect(attempt: ReconnectAttempt) {
  * Wait a full-jitter backoff (`dropReconnectDelayMs`), then try a dropped call's replacement
  * session again — a fresh mint, a fresh recap and a fresh socket every try, never the last
  * try's address or armed recap. Answers false once the episode's deadline would pass before
- * the try could begin. Hang up or teardown clears the attempt, and the timer then does nothing.
+ * the try could begin. Hang up or teardown clears the attempt and its timer with it, and the
+ * forget does the same (`#3469` fold), so no wait outlives the call it was for.
  *
  * @param {ReconnectAttempt} attempt
  * @param {string} why the last try's failure, or "" before the first
  */
 function scheduleDropReconnect(attempt: ReconnectAttempt, why: string = ""): boolean {
+  if (!attemptCurrent(attempt)) return false;
   const delay = dropReconnectDelayMs(attempt.tries);
   if (Date.now() + delay >= attempt.deadline) return false;
   if (why) {
@@ -3698,7 +3973,7 @@ function scheduleDropReconnect(attempt: ReconnectAttempt, why: string = ""): boo
         // Already closing.
       }
     }
-    if (session.armedRecap !== null) deps.withdrawProfileRecap(session.armedRecap);
+    if (session.armedRecap !== null) deps.withdrawProfileRecap(session.armedRecap, attempt.stands);
     attempt.recap = null;
     session.connected = false;
     session.failed = false;
@@ -3707,7 +3982,11 @@ function scheduleDropReconnect(attempt: ReconnectAttempt, why: string = ""): boo
     renderControls();
   }
   attempt.tries += 1;
-  setTimeout(() => {
+  // Kept on the attempt, so the forget and the teardown clear the wait
+  // itself rather than trusting it to find a dead attempt when it fires.
+  if (attempt.timer !== null) clearTimeout(attempt.timer);
+  attempt.timer = setTimeout(() => {
+    attempt.timer = null;
     if (session.reconnect === attempt) launchReconnect(attempt);
   }, delay);
   return true;
@@ -3725,8 +4004,17 @@ function scheduleDropReconnect(attempt: ReconnectAttempt, why: string = ""): boo
  */
 function failReconnect(why: string, terminal: boolean = false) {
   const attempt = session.reconnect;
+  // A failure that lands after the credential went retries nothing and
+  // says nothing in red (`#3469` fold): a socket closing behind the forget
+  // would otherwise schedule a fresh mint for the old conversation.
+  if (attempt && !attemptCurrent(attempt)) return;
   if (attempt && attempt.cause === "drop" && !terminal && scheduleDropReconnect(attempt, why)) return;
   endCall("reconnect_failed", why, `a reconnect could not get a working session: ${why}`);
+  reportReconnectFailed(attempt, why);
+}
+
+/** The red sentence a reconnect that couldn't get a working session is owed. */
+function reportReconnectFailed(attempt: ReconnectAttempt | null, why: string): void {
   deps.showError(
     `${attempt && attempt.cause === "drop" ? "The voice connection dropped" : "The voice service lost a turn"} and the page could not reconnect: ${why}. Tap Talk to start a new call.`,
     { stay: true }
@@ -3744,13 +4032,16 @@ function failReconnect(why: string, terminal: boolean = false) {
 function offerReplayAtReconnect(message: VibeTalk.VibeTalkV1ServerFrame, attempt: ReconnectAttempt) {
   const listed = message.type === "session_started" && Array.isArray(message.capabilities) &&
     message.capabilities.includes("replay");
-  const fetched = attempt.recap || { resume: null, why: "off" };
+  // A session starting after the forget is handed nothing (`#3469` fold),
+  // however much of the record the attempt had already fetched: no replay
+  // frame, no recap watch, and no word on a card repeated behind either.
+  const fetched = attempt.stands() ? attempt.recap || { resume: null, why: "off" } : { resume: null, why: "failed" };
   if (session.recap && session.recap.state === "sent" && !session.recap.reconnected) {
     deps.addDetail("the conversation this call resumed from was not sent again: only this call's record goes");
   }
   const armed = fetched.resume && typeof fetched.resume.profileRecap === "number" ? fetched.resume.profileRecap : null;
   if (listed && fetched.resume) {
-    if (armed !== null) deps.withdrawProfileRecap(armed);
+    if (armed !== null) deps.withdrawProfileRecap(armed, attempt.stands);
     deps.sendReplayFrame(fetched.resume);
     session.recapAck = "waiting";
     session.recap = { ...deps.recapFor(fetched.resume, "replay_frame"), reconnected: true, afterDrop: attempt.cause === "drop" };
@@ -3820,6 +4111,7 @@ function settleReconnectProfileRecap(served: boolean | null) {
 function settleNoticeForRecap(taken: boolean, why: string) {
   const held = session.noticeAwaitingRecap;
   if (!held) return;
+  if (!callStands()) taken = false;
   session.noticeAwaitingRecap = null;
   clearTimeout(held.timer);
   if (!taken) {
@@ -4052,7 +4344,10 @@ function handleVibeTalk(message: VibeTalk.VibeTalkV1ServerFrame) {
         break;
       }
       // ...and an error that asks to reconnect, on a session that started, carries the call on.
-      if (reconnectAsked(said)) {
+      // Not one whose credential went (`#3469` fold): that call was left
+      // talking while it had a session, and this error is where the session
+      // ends, so it falls through and ends as the error it is.
+      if (reconnectAsked(said) && callStands()) {
         reconnectOrEnd(said);
         break;
       }
@@ -4448,6 +4743,50 @@ function startCapture(socket: WebSocket) {
 }
 
 
+/**
+ * The call owner's share of the forget (`#3469` fold), run after the
+ * transcript owner stood recording and both watches down.
+ *
+ * This page's unsettled copy goes now, not at its timer's next turn. What
+ * was waiting to be read out goes with it, timer and queued relay or card
+ * turns alike, while the reader's own typed words stay queued: they're
+ * theirs, and a call left talking can still hear them. Then the call's
+ * shape decides the rest. A reconnect's jittered timer is cleared and
+ * the call ends, because the session that would carry it on could only
+ * be minted under the replacement; a socket that never opened closes the
+ * same way, so its open can't start a watch or send a resume. A start
+ * still waiting on the mint, the resume or the microphone has nothing
+ * here to end yet — `openConversation`'s capture is what stops it when
+ * the wait returns — and a call with a working session goes on talking,
+ * which is the residual the changelog names.
+ */
+function forgetCredentialWork(): void {
+  forgetUnsettledTurns();
+  forgetRelayPending();
+  if (relayTimer !== null) {
+    clearTimeout(relayTimer);
+    relayTimer = null;
+  }
+  session.pendingPrompts = session.pendingPrompts.filter((prompt) => prompt.kind === "typed");
+  if (session.noticeAwaitingRecap) {
+    clearTimeout(session.noticeAwaitingRecap.timer);
+    session.noticeAwaitingRecap = null;
+  }
+  const attempt = session.reconnect;
+  if (attempt) {
+    if (attempt.timer !== null) {
+      clearTimeout(attempt.timer);
+      attempt.timer = null;
+    }
+    endCallWithoutSession(attempt.cause === "lost_turn" ? "error" : "failed", "Call ended.");
+    return;
+  }
+  if (session.socket && !session.connected) {
+    endCallWithoutSession("failed", "The call did not start.");
+  }
+}
+
+
 function teardown() {
   // A start torn down for any reason is no longer waiting for its socket to open.
   clearOpenTimer();
@@ -4522,6 +4861,7 @@ function teardown() {
   // first session, and one a reconnect armed for a session that never started.
   const recapAnswerPending = session.profileRecap !== null;
   deps.withdrawArmedRecap();
+  if (session.reconnect && session.reconnect.timer !== null) clearTimeout(session.reconnect.timer);
   session.reconnect = null;
   session.reconnects = 0;
   session.lastReconnectAt = 0;
@@ -5021,6 +5361,17 @@ function onTalk() {
 function guard<Args extends unknown[], Result>(fn: (...args: Args) => Result) {
   return (...args: Args) =>
     Promise.resolve(fn(...args)).catch((error) => {
+      // The credential went while the start was waiting (`#3469` fold). The
+      // forget and its recovery own what the page says about that, so no red
+      // panel about a request goes up over them; the start simply didn't
+      // happen, the microphone a late prompt granted is stopped by the
+      // teardown, and a message held for the conversation stays in the box
+      // with the line that says it did not go.
+      if (isCredentialStale(error)) {
+        deps.setStatus("The call did not start.");
+        teardown();
+        return;
+      }
       // Both places: the panel is what the owner reads, the status line is the one-liner. Neither
       // is the console.
       deps.showError((error as Error).message);
@@ -5132,6 +5483,10 @@ const RELAY_CLOCK_SKEW_MS = 60000;
 function flushRelay() {
   relayTimer = null;
   if (!relayPending.length) return false;
+  if (!callStands()) {
+    forgetRelayPending();
+    return false;
+  }
   const mode = deps.relayMode();
   if (mode === "off") {
     deps.addDetail(`${relayCount(relayPending.length)} waiting to be read out ${relayPending.length === 1 ? "was" : "were"} ` +
@@ -5427,7 +5782,14 @@ function relayToAgent(message: VibeTalk.Message, selfPosted: boolean, replayed: 
   // placeholder announced into a live call is the agent saying "a new message: Working…" while he
   // drives. The server already decided it is read; the call is not told otherwise.
   // `#386 hide-empty-messages`: nor is an empty message, which has nothing to announce.
-  if (selfPosted || isNoise(message) || deps.hiddenEmpty(message) || deps.relayMode() === "off" || !callReachable()) {
+  // `#3469 system-messages-page`: infrastructure is the sixth, in both toggle states.
+  // The stream of every channel is never flagged, so it can't bring a system frame at
+  // all; the channel on screen is flagged while the reader shows system messages, and
+  // without this a weekly definition request would be read out into a live call simply
+  // because they had the toggle on to look at one. Showing a record where it stands
+  // isn't asking to be told about the next one, and the relay's one door is here, so
+  // a replayed frame, a resumed tail and a hidden page's stream all stop at it.
+  if (selfPosted || isNoise(message) || isSystemMessage(message) || deps.hiddenEmpty(message) || deps.relayMode() === "off" || !callReachable()) {
     return false;
   }
   if (replayed && !missedDuringCall(message, arrival)) return false;
@@ -5448,7 +5810,10 @@ function relayToAgent(message: VibeTalk.Message, selfPosted: boolean, replayed: 
  * carrying to a new session (`#352 voice-reconnect-on-bridge-error`), whose message waits for it?
  */
 function callReachable() {
-  return canSendText() || Boolean(session.reconnect && session.socket);
+  // A call whose credential went isn't reachable either (`#3469` fold):
+  // the channel on screen reads again under the replacement, and its
+  // messages mustn't be read into a session the old token minted.
+  return callStands() && (canSendText() || Boolean(session.reconnect && session.socket));
 }
 
 
@@ -5524,6 +5889,7 @@ function reportUnrelayed(items: { channel: string; }[], why: "ended" | "unanswer
  * message in any watched channel reaches it. `#337 voice-relay-silent`.
  */
 function beginCallRelay() {
+  if (!callStands()) return;
   relayLedger = new Set();
   relayAnswerAwaited = null;
   relayCallOpenedAt = Date.now();
@@ -5587,6 +5953,7 @@ return {
   initializePageInstance,
   saveUnsettledTurns,
   recoverUnsettledTurns,
+  forgetCredentialWork,
   UNRESPONSIVE_STATUS,
   settleNoticeForRecap,
   reconnectedSessionRefused,

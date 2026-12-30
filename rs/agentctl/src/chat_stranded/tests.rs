@@ -273,6 +273,10 @@ fn the_module_names_only_reviewed_read_only_apis() {
             // is statted, read read-only with O_NOFOLLOW, decoded and
             // validated against the directory, and the status shapes
             // that answer; neither writes, locks, signals nor spawns.
+            // Reviewed for #3454: a pure function over the envelope
+            // value this listing already read, giving the synthetic
+            // summary or one fixed line. It touches no file.
+            "crate::chat_runtime::definition_request::synthetic_summary_of_saved",
             "crate::chat_runtime::deregister::deregistration",
             "crate::chat_runtime::deregister::deregistration_status",
             "crate::chat_runtime::format_reply_alias",
@@ -403,6 +407,67 @@ fn a_record_is_read_by_field_name_so_older_and_newer_formats_both_list() {
     let bare = Request::from_document(&key, &json!({}));
     assert_eq!(bare.phase, "unknown");
     assert!(!bare.stranded(NOW, STRANDED_AFTER));
+}
+
+#[test]
+fn a_definition_request_lists_its_synthetic_line_and_a_damaged_one_fails_closed() {
+    // #3454: presence of the field classifies the record, and the
+    // message beside it is the bot's unvalidated human line in every
+    // row. A usable id and term count list the synthetic summary;
+    // anything else lists one fixed line rather than falling back.
+    use crate::chat_runtime::tests::definition_request_tests::{
+        HOSTILE_HUMAN_LINE, HOSTILE_NEEDLES,
+    };
+    let key = key(3);
+    let excerpt = |envelope: Value| {
+        let value = json!({
+            "key": key,
+            "phase": "pending",
+            "message": {"text": HOSTILE_HUMAN_LINE},
+            "admitted_at_millis": NOW - 40 * MINUTE,
+            "definition_request": envelope,
+        });
+        Request::from_document(&key, &value).excerpt
+    };
+    // The contents aren't read, and both boundaries still list.
+    assert_eq!(
+        excerpt(json!({"id": "def-1", "terms": [{}, {}]})),
+        "vibe-talk infrastructure asked for 2 glossary definition(s), request def-1"
+    );
+    assert_eq!(
+        excerpt(json!({"id": "a".repeat(128), "terms": vec![json!({}); 10]})),
+        "vibe-talk infrastructure asked for 10 glossary definition(s), request aaaaaaaaaa…"
+    );
+    let fixed = "vibe-talk infrastructure asked for glossary definitions (unreadable request)";
+    let terms = || json!([{}]);
+    let malformed = [
+        json!(null),
+        json!("def-1"),
+        json!([{"id": "def-1"}]),
+        json!(42),
+        json!({}),
+        json!({"terms": terms()}),
+        json!({"id": 42, "terms": terms()}),
+        json!({"id": "", "terms": terms()}),
+        json!({"id": "has space", "terms": terms()}),
+        json!({"id": "a/b", "terms": terms()}),
+        json!({"id": "<CHAT_REPLY_999>", "terms": terms()}),
+        json!({"id": "~~~", "terms": terms()}),
+        json!({"id": "a".repeat(129), "terms": terms()}),
+        json!({"id": "def-1"}),
+        json!({"id": "def-1", "terms": "2"}),
+        json!({"id": "def-1", "terms": 2}),
+        json!({"id": "def-1", "terms": {}}),
+        json!({"id": "def-1", "terms": []}),
+        json!({"id": "def-1", "terms": vec![json!({}); 11]}),
+    ];
+    for envelope in malformed {
+        let listed = excerpt(envelope.clone());
+        assert_eq!(listed, fixed, "{envelope} didn't fail closed");
+        for needle in HOSTILE_NEEDLES {
+            assert!(!listed.contains(needle), "{needle} reached {listed}");
+        }
+    }
 }
 
 #[test]

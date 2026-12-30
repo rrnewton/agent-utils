@@ -104,12 +104,12 @@ def test_cli_json_and_markdown(tmp_path: Path) -> None:
     hist.write_text("\n".join(json.dumps(r) for r in _hist()) + "\n")
     led.write_text("\n".join(json.dumps(r) for r in _ledger()) + "\n")
     out = subprocess.run([sys.executable, str(SCRIPT), "--day", "2026-11-09", "--json",
-                          "--history", str(hist), "--ledger", str(led)],
+                          "--history", str(hist), "--ledger", str(led), "--understanding", str(tmp_path / "none.json")],
                          capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
     assert json.loads(out.stdout)["day"] == "2026-11-09"
     md = subprocess.run([sys.executable, str(SCRIPT), "--day", "2026-11-09", "--markdown",
-                         "--history", str(hist), "--ledger", str(led)],
+                         "--history", str(hist), "--ledger", str(led), "--understanding", str(tmp_path / "none.json")],
                         capture_output=True, text=True)
     assert md.returncode == 0, md.stderr
     assert "Top flaky steps" in md.stdout and "Red-batch rate" in md.stdout
@@ -134,7 +134,7 @@ def test_a_zero_page_beside_ledger_rows_refuses(tmp_path: Path) -> None:
     ledger.write_text("\n".join(json.dumps(r) for r in _ledger()))
     with pytest.raises(SystemExit) as caught:
         gate_stats.main(["--day", "2026-11-09", "--history", str(tmp_path / "none"),
-                         "--ledger", str(ledger)])
+                         "--ledger", str(ledger), "--understanding", str(tmp_path / "none.json")])
     assert caught.value.code == 1
 
 
@@ -163,12 +163,14 @@ def test_timing_populations_and_refusals(tmp_path: Path) -> None:
     assert report["by_size"][0]["reported_completed_steps"] == "0"
     with pytest.raises(SystemExit):
         gate_stats.main(["--range", "2026-11-09", "2026-11-09",
-                         "--ledger", str(tmp_path / "none")])
+                         "--ledger", str(tmp_path / "none"),
+                         "--understanding", str(tmp_path / "none.json")])
     # A refusals-only day publishes fine.
     only = tmp_path / "ledger.jsonl"
     only.write_text(json.dumps(ledger[-1]) + "\n")
     assert gate_stats.main(["--day", "2026-11-09", "--history", str(tmp_path / "none"),
-                            "--ledger", str(only), "--output", str(tmp_path / "o.md")]) == 0
+                            "--ledger", str(only), "--output", str(tmp_path / "o.md"),
+                            "--understanding", str(tmp_path / "none.json")]) == 0
 
     assert report["populations"]["preflight_refused"]["payload"]["n"] == 0
     assert report["populations"]["preflight_refused"]["preflight_phase"]["n"] == 1
@@ -349,3 +351,130 @@ def test_target_growth_gap_span_and_boundary_touchers() -> None:
     # A lone tiny negative would render -0.0 without the formatter fix.
     lone = gate_stats.timing(ledger[:2], "2026-11-09", "2026-11-09", "h")
     assert "-0.0" not in gate_stats.render_timing(lone)
+
+
+FIXTURES = Path(__file__).resolve().parents[2] / "cross" / "understanding_report"
+
+
+def test_the_understanding_section_matches_the_shared_fixture() -> None:
+    """Rust writes cross/understanding_report/export.json from a
+    deterministic week (#3457) and this side draws exactly the
+    checked-in section. The week holds a missing day, a
+    quiet-unproven day that only extracted a pending reply and an
+    empty one, a busy truncated merge, a capped and an unreported
+    day, a recurring term that missed the warm-up beside one that
+    reached it and still failed, citations that don't all stand, an
+    unattributed old series, and a mixed run beside a provider
+    change."""
+    export = gate_stats.load_understanding(FIXTURES / "export.json", "2026-12-29")
+    text = gate_stats.render_understanding(export)
+    assert text == (FIXTURES / "section.md").read_text()
+    assert "2026-12-23 — **no data**" in text
+    assert text.count("**Series break.**") == 3
+    assert "1 missed the warm-up and 1 reached it and still failed" in text
+    assert "cited shown unread 1/3 (33.3%)" in text
+    assert "citations 2/4 (50.0%) standing" in text
+    assert "1 drafts too large to check" in text  # the truncated merge's (#3464)
+    # Who answered, never who was configured (#3457): the fallback
+    # provider breaks the series under its own name, the old records
+    # say nobody can name their winner, and a no-evidence miss stands
+    # where no model answered rather than under a model row.
+    assert "messages_api (anthropic)/model-a" in text
+    assert "pending gemini_api/model-b" in text
+    assert ("summary messages_api (anthropic)/model-a · mixed "
+            "(gemini_api/model-b, messages_api (anthropic)/model-a)") in text
+    assert "whatever role or share a fallback held" in text
+    assert "who answered each model call" not in text
+    assert "unattributed (configured model-a)" in text
+    assert "| no model answered | 3 |" in text
+    assert "conditional on reaching the model" in text
+    assert "learned hit the model discovered keeps its winner" in text
+    # The break keys on a summarised population (#3457): the quiet
+    # pending series sits between two summarised ones and carries no
+    # break of its own, while the provider change after it still does.
+    series = text.split("#### Series ")[1:]
+    pending = next(one for one in series if one.startswith("3 — pending"))
+    assert "**Series break.**" not in pending
+    assert "no rate, because no summary stood" in pending
+    after = next(one for one in series if one.startswith("4 — gemini_api"))
+    assert "**Series break.**" in after
+    # A messages_api winner an older record kept no dialect for reads
+    # as unknown here too, never as Anthropic.
+    assert gate_stats._u_winner_label(
+        {"backend": "messages_api", "model": "model-a"}) == \
+        "messages_api (dialect unknown)/model-a"
+    assert gate_stats._u_winner_label(
+        {"backend": "messages_api", "dialect": "vertex",
+         "model": "model-a"}) == "messages_api (vertex)/model-a"
+    # A capped or missing unknown list keeps its counts and loses
+    # the sourced share, which used to print a perfect score there.
+    assert "sourced 3/3 (100.0%)" not in text
+    for private in ("channel-secret", "splice", "quiesce", "example.com"):
+        assert private not in text
+    empty = gate_stats.load_understanding(FIXTURES / "no-data.json", "2026-12-29")
+    empty_text = gate_stats.render_understanding(empty)
+    assert empty_text.count("**no data**") >= 7
+    assert "0.0%" not in empty_text
+
+
+def test_the_formatter_prints_rusts_rate_and_never_its_own() -> None:
+    """A rate the counts contradict still prints as exported, which
+    is the proof this code doesn't divide anything."""
+    export = json.loads((FIXTURES / "export.json").read_text())
+    population = export["series"][1]["populations"][0]
+    assert population["rates"]["grounded_of_candidates"] == 0.2
+    population["rates"]["grounded_of_candidates"] = 0.987
+    population["rates"]["unknown_per_100_shown_messages"] = 3.5
+    text = gate_stats.render_understanding(export)
+    assert "grounded 1/5 (98.7%)" in text
+    assert "(3.5 per 100 shown messages" in text
+
+
+def test_a_missing_stale_or_private_export_never_becomes_numbers(tmp_path: Path) -> None:
+    missing = gate_stats.load_understanding(tmp_path / "none.json", "2026-12-29")
+    assert "**No data.**" in gate_stats.render_understanding(missing)
+    stale = gate_stats.load_understanding(FIXTURES / "export.json", "2026-12-30")
+    stale_text = gate_stats.render_understanding(stale)
+    assert "**No data.**" in stale_text and "model-b" not in stale_text
+    export = json.loads((FIXTURES / "export.json").read_text())
+    for name, broken in (
+            ("schema", {**export, "schema": "understanding-export/v9"}),
+            ("private", {**export, "channel": "secret"}),
+            ("terms", {**export, "series": [{**export["series"][0],
+                                             "candidates": [{"term": "x"}]}]}),
+            ("window", {**export, "days": 3})):
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(broken))
+        with pytest.raises(ValueError):
+            gate_stats.load_understanding(path, "2026-12-29")
+
+
+def test_the_daily_and_range_pages_carry_the_section(tmp_path: Path) -> None:
+    hist, led = tmp_path / "h.jsonl", tmp_path / "l.jsonl"
+    hist.write_text("\n".join(json.dumps(r) for r in _hist("2026-12-29")) + "\n")
+    ledger = _ledger("2026-12-29")
+    for row in ledger:
+        row.setdefault("steps", 409)
+        row.setdefault("wait_s", 12.0)
+    led.write_text("\n".join(json.dumps(r) for r in ledger) + "\n")
+    common = ["--history", str(hist), "--ledger", str(led),
+              "--understanding", str(FIXTURES / "export.json")]
+    day = subprocess.run([sys.executable, str(SCRIPT), "--day", "2026-12-29", *common],
+                         capture_output=True, text=True)
+    assert day.returncode == 0, day.stderr
+    assert "## What Discuss understood" in day.stdout
+    assert day.stdout.index("Gate success rates") < day.stdout.index("What Discuss understood")
+    structured = subprocess.run(
+        [sys.executable, str(SCRIPT), "--day", "2026-12-29", "--json", *common],
+        capture_output=True, text=True)
+    assert structured.returncode == 0, structured.stderr
+    assert json.loads(structured.stdout)["understanding"]["schema"] == \
+        "understanding-export/v4"
+    ranged = subprocess.run(
+        [sys.executable, str(SCRIPT), "--range", "2026-12-29", "2026-12-29",
+         "--ledger", str(led), "--journals", str(tmp_path / "journals"),
+         "--local", str(tmp_path / "local.jsonl"),
+         "--understanding", str(FIXTURES / "export.json")],
+        capture_output=True, text=True)
+    assert ranged.returncode == 0, ranged.stderr
+    assert "Gate timing" in ranged.stdout and "What Discuss understood" in ranged.stdout

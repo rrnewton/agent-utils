@@ -43,6 +43,12 @@ export interface TimelineOrder {
 /** One timeline read on the wire, as the transport receives it: only its cancellation. */
 export interface TimelineWireOptions {
   readonly signal?: CancelSignal;
+  /**
+   * A physical request is going out, the toggle's re-issue included (`#3469` review).
+   * Called after this reader has taken the attempt's number, so a caller keeping a
+   * poll hold describes the request now on the wire.
+   */
+  readonly asking?: () => void;
 }
 
 /**
@@ -89,9 +95,9 @@ export interface FreshDecision {
 export interface TimelineReaderDependencies {
   /**
    * One timeline page from the server, checked against the wire contract
-   * (`apiDecoded("TimelineResponse", ...)`). It counts the read as sent as it is called,
-   * before its answer is awaited (the server's `asking` hook), which is what lets
-   * `readTimeline` take the read's number after calling it.
+   * (`apiDecoded("TimelineResponse", ...)`). It counts each attempt as sent before that
+   * attempt reaches the wire (the server's `asking` hook, `#3469`), which is what lets
+   * `readTimeline` take the producing request's number from its own `asking`.
    */
   decoded(path: string, options?: TimelineWireOptions): Promise<TimelineResponse>;
   readonly ledger: TimelineLedger;
@@ -188,10 +194,20 @@ export function createTimelineReader(deps: TimelineReaderDependencies): Timeline
 
   return {
     async readTimeline(path, options) {
-      const sent = deps.ledger.epoch();
-      // Counted as it is sent, before the answer is awaited (`decoded`).
-      const asked = deps.decoded(path, options);
-      const number = deps.order.asked();
+      // Taken per attempt (`#3469` review), not once for the logical read: the toggle
+      // can overtake a read on the wire and the client asks again, and the payload has
+      // to carry the epoch and the number of the request that produced it. A bookmark
+      // settled between the two speaks over the first and not over the second, and of
+      // two newest pages the replacement really was sent later. Reading the count when
+      // the answer landed wouldn't do either, since another read may have gone out
+      // meanwhile and the count would be that one's.
+      let sent = deps.ledger.epoch();
+      let number = deps.order.asked();
+      const asked = deps.decoded(path, { ...options, asking: () => {
+        sent = deps.ledger.epoch();
+        number = deps.order.asked();
+        options?.asking?.();
+      } });
       const payload = await asked;
       deps.ledger.noteSent(payload, sent);
       deps.order.noteSent(payload, number);

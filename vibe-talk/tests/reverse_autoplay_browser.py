@@ -119,7 +119,7 @@ def handler_for(api: FakeApi, web_root: Path) -> type[BaseHTTPRequestHandler]:
                 seconds = 8.0 if ticket.group(1) in (START, TURN) else 3.0
                 self.send_bytes(200, "audio/wav", tone_wav(seconds))
             elif self.headers.get("Authorization") != f"Bearer {TOKEN}":
-                self.json(401, {"error": "unauthorized", "detail": "unknown token"})
+                self.json(401, {"error": "unauthenticated", "detail": "unknown token"})
             elif path == "/api/v1/client-config":
                 self.json(200, api.client_config())
             elif path == "/api/v1/read-aloud/voices":
@@ -137,7 +137,7 @@ def handler_for(api: FakeApi, web_root: Path) -> type[BaseHTTPRequestHandler]:
             if re.fullmatch(r"/api/v1/speech/(ticket-[0-9]+)/timing", path):
                 self.json(204, {})
             elif self.headers.get("Authorization") != f"Bearer {TOKEN}":
-                self.json(401, {"error": "unauthorized", "detail": "unknown token"})
+                self.json(401, {"error": "unauthenticated", "detail": "unknown token"})
             elif path.endswith("/speech/prepare"):
                 ids = [str(i) for i in body.get("ids", [])]
                 self.json(200, {"prepared": [{"message_id": i, "url": f"/api/v1/speech/ticket-{i}"}
