@@ -5,6 +5,14 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.71.0] - 2026-12-30
+
+### Added
+
+- `farmd fleet <view> --human` prints `now`, `summary`, `machines`, `load` and `jobs` as tables: worker state, CPU model, cores and foreground, background and farm CPU, RAM, disk, GPU, running jobs, warnings and pause reasons, 24-hour averages and alarms. JSON stays the default for every view but `summary`, so existing callers are unaffected.
+- `farmd fleet machines` JSON carries `average_24h` for each machine.
+- `-h` and `--help` work after every fleet view.
+
 ## [0.70.1] - 2026-12-30
 
 ### Changed

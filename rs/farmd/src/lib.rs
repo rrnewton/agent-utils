@@ -53,6 +53,8 @@ pub mod executor;
 #[cfg(not(windows))]
 pub(crate) mod fleet;
 #[cfg(not(windows))]
+pub(crate) mod fleet_text;
+#[cfg(not(windows))]
 mod utilization;
 
 #[cfg(not(windows))]
