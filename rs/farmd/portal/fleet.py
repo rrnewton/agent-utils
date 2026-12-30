@@ -17,8 +17,9 @@ from pathlib import Path
 from typing import Optional, cast
 
 LOGGER = logging.getLogger("farm_portal")
+WORKER_RE = re.compile(r"[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,127}")
 CATEGORY_RE = re.compile(r"[a-zA-Z0-9._-]{1,64}")
-WINDOWS = ("24h", "7d")
+WINDOWS = ("1h", "6h", "24h", "7d")
 CACHE_SECS = 10.0
 COMMAND_TIMEOUT_SECS = 20
 DEFAULT_PAGE_SIZE = 25
@@ -104,13 +105,22 @@ class FleetReader:
         """The reply for `/api/fleet/<route>`, or None when there is no such route."""
         if route == "machines":
             return self._read("machines")
+        if route == "worker":
+            worker_id = query.get("id", [""])[-1]
+            if not WORKER_RE.fullmatch(worker_id):
+                raise FleetError(400, "A worker ID is required.")
+            fleet = self._read("now")
+            for worker in self._rows(fleet):
+                if worker.get("id") == worker_id:
+                    return worker
+            raise FleetError(404, "This worker is no longer registered.")
         if route == "workers":
             return self._workers(query)
         if route not in ("load", "jobs"):
             return None
         window = query.get("window", ["24h"])[-1]
         if window not in WINDOWS:
-            raise FleetError(400, "window must be 24h or 7d.")
+            raise FleetError(400, "window must be 1h, 6h, 24h or 7d.")
         args = [route, "--window", window]
         category = query.get("category", [""])[-1]
         if route == "jobs" and category:
@@ -119,22 +129,47 @@ class FleetReader:
             args += ["--category", category]
         return self._read(*args)
 
+    @staticmethod
+    def _rows(fleet: Reply) -> list[dict[str, object]]:
+        rows = fleet.get("workers")
+        return cast("list[dict[str, object]]", rows) if isinstance(rows, list) else []
+
     def _workers(self, query: dict[str, list[str]]) -> Reply:
         page = _query_int(query, "page", 1, 1_000_000)
         size = _query_int(query, "page_size", DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE)
         fleet = self._read("now")
-        rows = fleet.get("workers")
-        workers = cast("list[object]", rows) if isinstance(rows, list) else []
-        pages = max(1, -(-len(workers) // size))
-        # A page past the end shows the last one: the list can shrink between
-        # two clicks.
+        workers = self._rows(fleet)
+        search = query.get("search", [""])[-1].strip().casefold()
+        if len(search) > 128:
+            raise FleetError(400, "Search must be at most 128 characters.")
+        # Search every worker before pagination. The overall totals and alerts
+        # still reflect the entire fleet, regardless of the current filter.
+        matches = [
+            w for w in workers
+            if not search or search in str(w.get("id", "")).casefold()
+            or any(search in str(label).casefold() for label in cast("list[object]", w.get("labels", [])))
+        ]
+        pages = max(1, -(-len(matches) // size))
+        # Clamp when a worker disappears between requests.
         page = min(page, pages)
+        alerts = [
+            {key: w[key] for key in ("id", "next_steps", "image") if key in w}
+            for w in workers if w.get("next_steps") or w.get("image")
+        ]
         return {
             "now_ms": fleet.get("now_ms"),
             "load": fleet.get("load"),
-            "workers": workers[(page - 1) * size : page * size],
+            "workers": matches[(page - 1) * size : page * size],
             "page": page,
             "pages": pages,
             "page_size": size,
-            "total": len(workers),
+            "total": len(matches),
+            "fleet_total": len(workers),
+            "waiting_for_approval": fleet.get("waiting_for_approval", []),
+            "registers_again": fleet.get("registers_again", []),
+            "stale": [
+                {"id": w["id"], "last_seen_ms": w.get("last_seen_ms")}
+                for w in workers if w.get("online") is False
+            ],
+            "alerts": alerts,
         }

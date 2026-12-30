@@ -43,3 +43,18 @@ jobs:
         with:
           name: farmd-x86_64-linux-musl
           path: rs/target/x86_64-unknown-linux-musl/release/farmd
+
+  portal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install browser test dependencies
+        run: |
+          npm install --no-save --no-package-lock playwright-core@1.58.2
+          npx playwright-core install --with-deps chromium
+      - name: Test the fleet dashboard in Chromium
+        run: node --test rs/farmd/portal/fleet.test.cjs

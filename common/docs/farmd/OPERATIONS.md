@@ -55,8 +55,8 @@ estimates are for accounting and do not change scheduling or limits.
 On the reference server, `farmd adv fleet` answers three questions as JSON:
 
 - `farmd adv fleet now`: every worker, and the farm's totals.
-- `farmd adv fleet load --window 24h|7d`: the totals over time.
-- `farmd adv fleet jobs --window 24h|7d [--category NAME]`: how many jobs
+- `farmd adv fleet load --window 1h|6h|24h|7d`: the totals over time.
+- `farmd adv fleet jobs --window 1h|6h|24h|7d [--category NAME]`: how many jobs
   finished and how, CPU-hours, GPU-hours, and run times, for the farm and for
   each category.
 

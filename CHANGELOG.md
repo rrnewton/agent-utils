@@ -40,6 +40,7 @@ Older changes are in the git history. If your team went down, start with the
 - wrkslots 0.27.0: `python3 -m wrkslots.targetroute` routes a checkout's Cargo target to the central build cache by symlink, repairs it after `cargo clean` or `git clean`, and refuses a misplaced real target by name; `py/wrkslots/shims/cargo` and a `post-checkout` hook call it, so a routed checkout holds no real target directory once the shim is first on its PATH. Both editions' `finish`, `audit`, `recycle` and `remove` (and Python's `clean-caches`) treat an exact routed link as a kept cache link, so a routed slot completes its lifecycle with no host configuration (#3472 target-output-enforcement).
 
 **farmd**
+- farmd 0.70.0 adds four fleet dashboard tabs, machine details with optional hardware inventory, searchable workers and recent jobs, and one- and six-hour views.
 - farmd 0.69.0: generic `podman-oci` runners can declare named host cache pools (`ro`, `rw`, or `flock`-isolated `slot-rw`), submitter-scoped `:rw` and `egress` allowlists, `/scratch` empty tmpfs mounts, and `runtime_digests` in `OciRunnerAd`, while jobs request caches explicitly via `--cache NAME[:ro|:rw|:fresh]` without exposing host paths on the wire (#735).
 - farmd 0.68.1 accepts native-sized HTTPS artifact uploads from individually approved worker credentials. The regular request limit still applies to other workers.
 - farmd 0.67.2: the farm server can hold back automatic updates for single computers (`update-holds.json` in its state directory).

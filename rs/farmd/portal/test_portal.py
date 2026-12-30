@@ -182,7 +182,7 @@ if len(args) >= 1 and args[0] == "fleet":
         sys.exit(4)
     if args[1] == "now":
         workers = [{{"id": f"w{{i:02}}", "online": i < 28}} for i in range(30)]
-        print(json.dumps({{"now_ms": 1, "load": {{"workers_online": 28}}, "workers": workers}}))
+        print(json.dumps({{"now_ms": 1, "load": {{"workers_online": 28}}, "workers": workers, "waiting_for_approval": ["joining"], "registers_again": ["w01"]}}))
     elif "broken" in args:
         print("corrupt-record: /secret/path", file=sys.stderr)
         sys.exit(1)
@@ -1026,7 +1026,7 @@ def _fleet_calls(env: PortalEnv) -> list[str]:
     return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
 
 
-@pytest.mark.parametrize("path", ["/farm", "/api/fleet/machines", "/api/fleet/workers", "/api/fleet/load", "/api/fleet/jobs"])
+@pytest.mark.parametrize("path", ["/farm", "/api/fleet/machines", "/api/fleet/workers", "/api/fleet/worker?id=w00", "/api/fleet/load", "/api/fleet/jobs"])
 def test_fleet_pages_need_a_signed_in_user(portal_env: PortalEnv, path: str) -> None:
     status, _, body = _http_request(portal_env.base_url, path)
     assert status in (401, 403)
@@ -1049,7 +1049,15 @@ def test_fleet_workers_are_paged(portal_env: PortalEnv) -> None:
     assert ids(second) == [f"w{i:02}" for i in range(25, 30)]
     _, past = _get_json(portal_env, "/api/fleet/workers?page=99&page_size=7")
     assert (past["page"], ids(past)) == (5, ["w28", "w29"])
-    # Three pages, one read of the farm's records.
+    _, found = _get_json(portal_env, "/api/fleet/workers?search=W2&page=2&page_size=7")
+    assert ids(found) == ["w27", "w28", "w29"]
+    assert (found["total"], found["fleet_total"]) == (10, 30)
+    assert found["waiting_for_approval"] == ["joining"]
+    assert found["registers_again"] == ["w01"]
+    assert found["stale"] == [{"id": "w28", "last_seen_ms": None}, {"id": "w29", "last_seen_ms": None}]
+    assert _get_json(portal_env, "/api/fleet/worker?id=w29") == (200, {"id": "w29", "online": False})
+    assert _get_json(portal_env, "/api/fleet/worker?id=unknown")[0] == 404
+    # Pages, search and details share one read of the farm's records.
     assert len(_fleet_calls(portal_env)) == 1
     for bad in ("page=0", "page=x", "page=-1", "page_size=101", "page_size=0"):
         status, _ = _get_json(portal_env, f"/api/fleet/workers?{bad}")
@@ -1063,6 +1071,11 @@ def test_fleet_history_and_category_reach_farmd_only_when_valid(portal_env: Port
     assert load == {"view": "load", "args": ["--window", "7d"]}
     _, jobs = _get_json(portal_env, "/api/fleet/jobs?window=24h&category=self-play")
     assert jobs["args"] == ["--window", "24h", "--category", "self-play"]
+    for window in ("1h", "6h"):
+        for view in ("load", "jobs"):
+            status, reply = _get_json(portal_env, f"/api/fleet/{view}?window={window}")
+            assert status == 200
+            assert reply["args"] == ["--window", window]
     _, everything = _get_json(portal_env, "/api/fleet/jobs?category=")
     assert everything["args"] == ["--window", "24h"]
     calls = len(_fleet_calls(portal_env))

@@ -3925,8 +3925,8 @@ fn fleet_view(
     now: u64,
     body: &FleetBody,
 ) -> Result<Value, String> {
-    if !matches!(body.hours, 24 | 168) {
-        return Err("bad-window: fleet takes 24h or 7d".into());
+    if !matches!(body.hours, 1 | 6 | 24 | 168) {
+        return Err("bad-window: fleet takes 1h, 6h, 24h or 7d".into());
     }
     if body
         .category

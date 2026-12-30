@@ -1,11 +1,15 @@
-//! What a worker tells the farm about its own readiness, and nothing more.
+//! What a worker tells the farm about its own readiness, and hardware inventory.
 //!
 //! The farm once had a volunteer's computer that ran no jobs for days, and
 //! nobody could see whether it was out of date, unable to update, or missing
 //! Podman. This report answers exactly those questions. It names no user,
-//! path, address, hardware, or installed program besides Podman, and
+//! path, address, or installed program besides Podman, and
 //! `farmd worker --config FILE --show-report` prints it to the owner.
 
+#[cfg(not(windows))]
+mod hardware;
+
+use crate::shared::Hardware;
 use serde::{Deserialize, Serialize};
 #[cfg(not(windows))]
 use std::{
@@ -81,6 +85,15 @@ pub struct SelfReport {
     /// Whether it has a battery, so that it is easily carried away.
     #[serde(default)]
     pub laptop: bool,
+    /// Best-effort physical hardware inventory, absent on older reports.
+    #[serde(flatten)]
+    pub hardware: Hardware,
+    /// Effective desktop policy at the time of the advertisement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_mode: Option<String>,
+    /// Desktop presence independently of the resulting worker mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_state: Option<String>,
 }
 
 impl SelfReport {
@@ -117,6 +130,8 @@ impl SelfReport {
             .and_then(|o| o.binary.as_deref())
             .unwrap_or("podman");
         let drive = last_seen_drive(&cfg.state_dir);
+        let wsl = is_wsl(Path::new("/proc/sys/kernel/osrelease"));
+        static HARDWARE: std::sync::OnceLock<Hardware> = std::sync::OnceLock::new();
         SelfReport {
             version: env!("CARGO_PKG_VERSION").into(),
             update: if cfg.auto_update {
@@ -129,9 +144,12 @@ impl SelfReport {
             },
             release_key: !cfg.release_keys.is_empty(),
             podman: answers(podman, Duration::from_secs(10)),
-            wsl: is_wsl(Path::new("/proc/sys/kernel/osrelease")),
+            wsl,
             disk_encrypted: drive.0.into(),
             laptop: drive.1.unwrap_or(false),
+            hardware: HARDWARE.get_or_init(|| Hardware::observe(wsl)).clone(),
+            effective_mode: None,
+            presence_state: None,
         }
     }
 
@@ -337,6 +355,11 @@ fn linux_answer(types: &str) -> &'static str {
 /// What a program prints when it succeeds within 30 seconds.
 #[cfg(not(windows))]
 fn said(program: &str, args: &[&str], dir: &str) -> Option<String> {
+    said_bounded(program, args, dir, Duration::from_secs(30))
+}
+
+#[cfg(not(windows))]
+fn said_bounded(program: &str, args: &[&str], dir: &str, bound: Duration) -> Option<String> {
     use std::io::Read;
     let mut child = Command::new(program)
         .args(args)
@@ -346,7 +369,9 @@ fn said(program: &str, args: &[&str], dir: &str) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let ok = succeeds(&mut child, Duration::from_secs(30));
+    if !succeeds(&mut child, bound) {
+        return None;
+    }
     let mut text = String::new();
     // Far below a pipe's size, so nothing waits for this read.
     child
@@ -355,7 +380,7 @@ fn said(program: &str, args: &[&str], dir: &str) -> Option<String> {
         .take(4096)
         .read_to_string(&mut text)
         .ok()?;
-    ok.then_some(text)
+    Some(text)
 }
 
 /// Whether `PROGRAM --version` succeeds within `bound`.
@@ -408,6 +433,9 @@ mod tests {
             wsl: false,
             disk_encrypted: "yes".into(),
             laptop: false,
+            hardware: Hardware::default(),
+            effective_mode: None,
+            presence_state: None,
         }
     }
 
@@ -429,6 +457,17 @@ mod tests {
             ]
         );
         assert_eq!(v["update"], serde_json::json!({"outcome": "not-checked"}));
+        let old: SelfReport = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(old.hardware, Hardware::default());
+
+        let mut new = v;
+        new["cpu_model"] = serde_json::json!("Sample CPU");
+        new["logical_threads"] = serde_json::json!(8);
+        new["effective_mode"] = serde_json::json!("light");
+        let report: SelfReport = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(report.hardware.cpu_model.as_deref(), Some("Sample CPU"));
+        assert_eq!(report.hardware.logical_threads, Some(8));
+        assert_eq!(serde_json::to_value(report).unwrap(), new);
     }
 
     #[test]

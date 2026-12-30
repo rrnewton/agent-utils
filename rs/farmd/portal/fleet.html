@@ -37,18 +37,18 @@
     .identity { color: var(--muted); font-size: 0.86rem; }
     .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem 1rem; margin: 0.75rem 0; }
     .segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
-    button, select { font: inherit; color: var(--text); background: var(--panel-alt); border: 1px solid var(--border); border-radius: 6px; padding: 0.35rem 0.75rem; cursor: pointer; }
+    button, select, input { font: inherit; color: var(--text); background: var(--panel-alt); border: 1px solid var(--border); border-radius: 6px; padding: 0.35rem 0.75rem; cursor: pointer; }
     .segmented button { border: 0; border-radius: 0; }
     .segmented button[aria-pressed="true"] { background: var(--accent); color: #0b0f14; font-weight: 600; }
     button:disabled { opacity: 0.5; cursor: default; }
-    button:focus-visible, select:focus-visible, a:focus-visible, svg:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    button:focus-visible, select:focus-visible, input:focus-visible, a:focus-visible, svg:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     button.link { background: none; border: 0; padding: 0; color: var(--accent); text-decoration: underline; }
     .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.75rem; }
     .tile, .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 0.8rem 1rem; min-width: 0; }
     .tile .label { color: var(--muted); font-size: 0.82rem; }
     .tile .value { font-size: 1.55rem; font-weight: 650; line-height: 1.3; }
     .tile .sub { color: var(--muted); font-size: 0.8rem; }
-    .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 0.75rem; }
+    .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); gap: 0.75rem; }
     .chart-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.25rem 1rem; }
     .legend { display: flex; gap: 0.9rem; font-size: 0.8rem; color: var(--muted); }
     .legend span::before { content: ""; display: inline-block; width: 14px; height: 3px; border-radius: 2px; margin-right: 0.35rem; vertical-align: middle; background: var(--key); }
@@ -77,11 +77,36 @@
     .error { border: 1px solid var(--err); border-radius: 8px; padding: 0.6rem 0.9rem; color: #ffb4ae; }
     .loading { opacity: 0.55; }
     [hidden] { display: none !important; }
-    .machine-plot { width: 100%; min-width: 245px; height: 52px; display: block; }
-    .key { display: inline-block; width: .8em; height: .8em; border-radius: .15em; margin-right: .3em; }
-    .fg { background: #4653c9; }
-    .bg { background: #138570; }
-    .idle { background: #b6c3ce; }
+    .fleet-top { position: sticky; top: 0; z-index: 3; padding: 0.45rem 0 0; background: var(--bg);
+      border-bottom: 1px solid var(--border); }
+    .now-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.35rem; }
+    .now-head h2 { margin: 0; }
+    #now-tiles { display: grid; grid-template-columns: repeat(6, minmax(8.5rem, 1fr));
+      gap: 0.4rem; overflow-x: auto; margin-top: 0.4rem; }
+    #now-tiles .tile { padding: 0.35rem 0.6rem; }
+    #now-tiles .value { font-size: 1.18rem; }
+    #gpu-note:empty { display: none; }
+    .tabs { display: flex; gap: clamp(0.25rem, 2vw, 1rem); margin-top: 0.4rem; }
+    .tabs a { padding: 0.45rem clamp(0.2rem, 1.4vw, 0.7rem); color: var(--muted); text-decoration: none;
+      border-bottom: 2px solid transparent; }
+    .tabs a[aria-current="page"] { color: var(--text); border-bottom-color: var(--accent); }
+    .fleet-pane { scroll-margin-top: 13rem; }
+    .worker-notices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 0.75rem; }
+    .worker-notices h3 { margin-bottom: 0.3rem; }
+    .worker-notices ul { margin: 0; padding-left: 1.1rem; }
+    dialog { width: min(44rem, calc(100% - 1.5rem)); max-height: calc(100dvh - 2rem);
+      padding: 0; color: var(--text); background: var(--panel); border: 1px solid var(--border);
+      border-radius: 12px; }
+    dialog::backdrop { background: rgb(0 0 0 / 65%); }
+    .dialog-head { position: sticky; top: 0; display: flex; align-items: center; justify-content: space-between;
+      gap: 0.75rem; padding: 0.75rem 1rem; background: var(--panel); border-bottom: 1px solid var(--border); }
+    .dialog-head h2 { margin: 0; overflow-wrap: anywhere; }
+    #machine-body { padding: 0.5rem 1rem 1rem; }
+    #machine-body h3 { margin-top: 0.7rem; }
+    #machine-body dl { display: grid; grid-template-columns: minmax(7rem, 1fr) minmax(0, 2fr); gap: 0.25rem 0.75rem; margin: 0.35rem 0 0.7rem; }
+    #machine-body dt { color: var(--muted); }
+    #machine-body dd { margin: 0; overflow-wrap: anywhere; }
+    #machine-body ul { margin: 0; padding-left: 1rem; }
   </style>
 </head>
 <body>
@@ -94,29 +119,58 @@
       </div>
       <div class="identity">__USER_EMAIL__</div>
     </header>
+    <div class="fleet-top">
+      <section aria-labelledby="now-title">
+        <div class="now-head">
+          <h2 id="now-title">Now</h2>
+          <div class="segmented" role="group" aria-label="Jobs and history time range">
+            <button type="button" data-window="1h" aria-label="Last hour">1h</button>
+            <button type="button" data-window="6h" aria-label="Last 6 hours">6h</button>
+            <button type="button" data-window="24h" aria-label="Last 24 hours">24h</button>
+            <button type="button" data-window="7d" aria-label="Last 7 days">7d</button>
+          </div>
+        </div>
+        <div class="tiles" id="now-tiles"><p class="muted">Loading…</p></div>
+        <p class="hint" id="gpu-note"></p>
+      </section>
+      <nav class="tabs" aria-label="Fleet views">
+        <a data-tab="overview" href="#tab=overview&amp;window=24h" aria-current="page">Overview</a>
+        <a data-tab="workers" href="#tab=workers&amp;window=24h">Workers</a>
+        <a data-tab="jobs" href="#tab=jobs&amp;window=24h">Jobs</a>
+        <a data-tab="history" href="#tab=history&amp;window=24h">History</a>
+      </nav>
+    </div>
     <p id="error" class="error" role="alert" hidden></p>
 
-    <section aria-labelledby="now-title">
-      <h2 id="now-title">Now</h2>
-      <div class="tiles" id="now-tiles"><p class="muted">Loading…</p></div>
-      <p class="hint" id="gpu-note"></p>
-    </section>
+    <div class="fleet-pane" id="pane-overview">
+      <section id="attention" aria-labelledby="attention-title" hidden>
+        <h2 id="attention-title">Attention</h2>
+        <ul id="attention-list" class="attention"></ul>
+      </section>
+      <section aria-labelledby="machines-title">
+        <h2 id="machines-title">Machines now</h2>
+        <p class="hint">Ranked by current CPU usage. In WSL, utilization measures the Linux environment.</p>
+        <div class="panel scroll"><table id="machines" aria-labelledby="machines-title"></table></div>
+      </section>
+    </div>
 
-    <section aria-labelledby="machines-title">
-      <h2 id="machines-title">Machine utilization</h2>
-      <p class="hint">CPU as a share of all cores seen by Linux. In WSL this covers the Linux VM.
-        <span class="key fg"></span>Foreground includes other work on the host.
-        <span class="key bg"></span>Background covers idle-priority farm work.
-        <span class="key idle"></span>Idle. A blank means no measurement.</p>
-      <div class="panel scroll"><table id="machines"></table></div>
-    </section>
-
-    <section aria-labelledby="workers-title">
+    <section class="fleet-pane" id="pane-workers" aria-labelledby="workers-title" hidden>
       <h2 id="workers-title">Workers</h2>
-      <ul id="attention" class="attention" hidden></ul>
-      <p class="muted">To pause your own computer, enter <code>touch ~/.config/farmd/VETO</code> in its Linux terminal. To let it continue, enter <code>rm ~/.config/farmd/VETO</code>.</p>
+      <div class="worker-notices">
+        <section id="waiting-box" class="panel" hidden>
+          <h3>Waiting for approval</h3>
+          <ul id="waiting"></ul>
+        </section>
+        <section id="stale-box" class="panel" hidden>
+          <h3>Stale workers</h3>
+          <ul id="stale"></ul>
+        </section>
+      </div>
+      <div class="filters">
+        <label>Find workers <input type="search" id="worker-search" maxlength="128" placeholder="Name or label"></label>
+      </div>
       <div class="panel">
-        <div class="scroll"><table id="workers"></table></div>
+        <div class="scroll"><table id="workers" aria-labelledby="workers-title"></table></div>
         <div class="pager">
           <button type="button" id="prev">Previous</button>
           <span id="page-label" role="status"></span>
@@ -126,22 +180,7 @@
       </div>
     </section>
 
-    <h2>History</h2>
-    <div class="filters">
-      <div class="segmented" role="group" aria-label="Time range">
-        <button type="button" data-window="24h">Last 24 hours</button>
-        <button type="button" data-window="7d">Last 7 days</button>
-      </div>
-      <span class="hint">Covers the load charts and the job statistics below.</span>
-    </div>
-
-    <section aria-labelledby="load-title">
-      <h3 id="load-title">Load over time</h3>
-      <p class="hint" id="load-note"></p>
-      <div class="charts" id="load-charts"></div>
-    </section>
-
-    <section aria-labelledby="jobs-title">
+    <section class="fleet-pane" id="pane-jobs" aria-labelledby="jobs-title" hidden>
       <h2 id="jobs-title">Finished jobs</h2>
       <div class="filters">
         <label>Category <select id="category"><option value="">All categories</option></select></label>
@@ -150,12 +189,38 @@
         <div class="tiles" id="job-tiles"></div>
         <p class="hint" id="cpu-note"></p>
         <div class="charts" id="job-charts"></div>
-        <h3 style="margin-top:1rem">By category</h3>
-        <div class="panel scroll"><table id="categories"></table></div>
+        <h3 style="margin-top:1rem" id="categories-title">By category</h3>
+        <div class="panel scroll"><table id="categories" aria-labelledby="categories-title"></table></div>
         <h3 style="margin-top:1rem" id="recent-title">Recent jobs</h3>
-        <div class="panel scroll"><table id="recent"></table></div>
+        <div class="filters">
+          <label>Find recent jobs <input type="search" id="job-search" placeholder="Name, worker or profile"></label>
+          <label for="job-result">Result</label><select id="job-result"><option value="">All results</option>
+            <option value="succeeded">Succeeded</option><option value="failed">Failed</option>
+            <option value="could_not_run">Could not run</option><option value="cancelled">Cancelled</option>
+            <option value="aborted">Aborted</option></select>
+        </div>
+        <div class="panel scroll"><table id="recent" aria-labelledby="recent-title"></table></div>
       </div>
     </section>
+
+    <section class="fleet-pane" id="pane-history" aria-labelledby="load-title" hidden>
+      <h2 id="load-title">Load over time</h2>
+      <p class="hint" id="load-note"></p>
+      <div class="charts" id="load-charts"></div>
+      <h2>Resource utilization</h2>
+      <p class="hint">Resources reserved by running jobs as a share of the capacity offered by online workers.</p>
+      <div class="charts" id="utilization-charts"></div>
+      <h2 id="machine-history-title">Machine CPU history</h2>
+      <p class="hint" id="machine-history-note"></p>
+      <div class="charts" id="machine-history" aria-labelledby="machine-history-title"></div>
+    </section>
+    <dialog id="machine-dialog" aria-labelledby="machine-detail-title">
+      <div class="dialog-head">
+        <h2 id="machine-detail-title">Machine details</h2>
+        <form method="dialog"><button autofocus>Close</button></form>
+      </div>
+      <div id="machine-body" aria-live="polite"></div>
+    </dialog>
   </main>
 <!--/email_off-->
   <script>
@@ -164,13 +229,23 @@
     const REFRESH_MS = 60000;
     const HOUR_MS = 3600000;
     const GIB = 2 ** 30;
-    const start = new URLSearchParams(location.hash.slice(1));
-    const view = {
-      page: 1,
-      pageSize: 25,
-      window: start.get("window") === "7d" ? "7d" : "24h",
-      category: start.get("category") || "",
-    };
+    const TABS = ["overview", "workers", "jobs", "history"];
+    const WINDOW_HOURS = { "1h": 1, "6h": 6, "24h": 24, "7d": 168 };
+    function route(hash) {
+      const params = new URLSearchParams(hash.slice(1));
+      const tab = params.get("tab"), window = params.get("window"), category = params.get("category");
+      return {
+        tab: TABS.includes(tab) ? tab : "overview",
+        window: Object.hasOwn(WINDOW_HOURS, window) ? window : "24h",
+        category: /^[a-zA-Z0-9._-]{1,64}$/.test(category || "") ? category : "",
+      };
+    }
+    function fragment(state) {
+      const hash = new URLSearchParams({ tab: state.tab, window: state.window });
+      if (state.category) hash.set("category", state.category);
+      return "#" + hash;
+    }
+    const view = { ...route(location.hash), page: 1, pageSize: 25 };
 
     // Every name from the farm goes in as text, never as markup.
     function el(tag, props = {}, ...children) {
@@ -203,14 +278,14 @@
       if (s < 172800) return Math.floor(s / 3600) + " h " + Math.floor(s % 3600 / 60) + " min";
       return Math.floor(s / 86400) + " days";
     }
-    function when(ms, long) {
+    function when(ms, long, range = WINDOW_HOURS[view.window] * HOUR_MS) {
       const day = { month: "short", day: "numeric" };
       const time = { hour: "numeric", minute: "2-digit" };
-      return new Date(ms).toLocaleString([], long ? { ...day, ...time } : view.window === "7d" ? day : time);
+      return new Date(ms).toLocaleString([], long ? { ...day, ...time } : range > 24 * HOUR_MS ? day : time);
     }
 
-    async function get(path) {
-      const reply = await fetch(path, { cache: "no-store" });
+    async function get(path, signal) {
+      const reply = await fetch(path, { cache: "no-store", signal });
       let body = null;
       try { body = await reply.json(); } catch (_) { /* a proxy's sign-in page */ }
       if (!reply.ok || !body) {
@@ -254,6 +329,11 @@
     // Redraws a chart whenever its card changes width, so that text and lines
     // keep their size on every screen.
     const drawers = new WeakMap();
+    function replaceCharts(target, ...cards) {
+      for (const box of target.querySelectorAll(".plot")) resized.unobserve(box);
+      target.replaceChildren(...cards);
+    }
+
     const resized = new ResizeObserver((entries) => {
       for (const e of entries) if (e.contentRect.width > 0) drawers.get(e.target)(Math.round(e.contentRect.width));
     });
@@ -287,7 +367,7 @@
         for (let i = 0; i <= steps; i += 1) {
           const t = from + (to - from) * i / steps;
           plot.append(svg("text", { x: x(t), y: H - 5,
-            "text-anchor": i === 0 ? "start" : i === steps ? "end" : "middle" }, when(t)));
+            "text-anchor": i === 0 ? "start" : i === steps ? "end" : "middle" }, when(t, false, to - from)));
         }
         if (columnMs) {
           const width = Math.min(24, Math.max(2, (x(from + columnMs) - x(from)) - 2));
@@ -308,7 +388,8 @@
           series.forEach((s, k) => {
             const runs = [];
             rows.forEach((r, i) => {
-              if (!i || r.t_ms - rows[i - 1].t_ms > gapMs) runs.push([]);
+              if (values[i][k] == null) return;
+              if (!i || values[i - 1][k] == null || r.t_ms - rows[i - 1].t_ms > gapMs) runs.push([]);
               runs[runs.length - 1].push([x(r.t_ms), y(values[i][k])]);
             });
             for (const run of runs) {
@@ -340,7 +421,7 @@
         cross.setAttribute("visibility", "visible");
         tip.replaceChildren(el("span", { class: "muted", text: when(rows[i].t_ms, true) }),
           ...series.map((s, k) => el("div", { style: "--key:" + s.color },
-            el("b", { text: figure(values[i][k], digits) }), " " + s.name)));
+            el("b", { text: values[i][k] == null ? "—" : figure(values[i][k], digits) }), " " + s.name)));
         tip.hidden = false;
         const share = px / W * box.clientWidth;
         const width = tip.offsetWidth;
@@ -369,9 +450,9 @@
       const numbers = el("table");
       const details = el("details", {}, el("summary", { text: "Show as table" }),
         el("div", { class: "scroll" }, numbers));
-      details.addEventListener("toggle", () => table(numbers,
+      details.addEventListener("toggle", () => details.open && table(numbers,
         [["Time", false, (i) => when(rows[i].t_ms, true)],
-          ...series.map((s, k) => [s.name, true, (i) => figure(values[i][k], digits)])],
+          ...series.map((s, k) => [s.name, true, (i) => values[i][k] == null ? "—" : figure(values[i][k], digits)])],
         rows.map((_, i) => i).reverse(), "No samples."));
       return el("div", { class: "panel" },
         el("div", { class: "chart-head" }, el("h3", { text: title }),
@@ -389,121 +470,212 @@
       const said = {
         "not-checked": "Not checked yet", current: "Up to date", updated: "Just updated",
         "waiting-for-job": "Will update after its job", failed: "Last check failed", off: "Turned off",
-      }[r.update.outcome] || "Unknown";
-      return r.update.checked_ms ? `${said}, checked ${when(r.update.checked_ms, true)}` : said;
+      }[r.update?.outcome] || "Unknown";
+      return r.update?.checked_ms ? `${said}, checked ${when(r.update.checked_ms, true)}` : said;
     }
-    // Which jobs a machine runs. Its limits decide, not a list, unless it has no Podman.
-    function jobs(w) {
-      if (!w.oci_runner) return w.profiles.join(", ") || "—";
-      const graphics = w.gpu_memory_bytes ? ` and ${figure(gib(w.gpu_memory_bytes), 1)} GB of graphics memory` : "";
-      return `Any farm job in a sealed container, up to ${figure(w.cpu_millicores / 1000, 1)} CPUs, ` +
-        `${figure(gib(w.memory_bytes), 1)} GB of memory${graphics}`;
+    function bytes(n) {
+      return n == null ? "Unknown" : figure(gib(n), 1) + " GiB";
     }
-    // What to do on a machine, or why it waits. Its own list: a table column would be cut off.
+
+    function detailSection(title, rows) {
+      return el("section", {}, el("h3", { text: title }), el("dl", {}, ...rows.flatMap(([label, value]) =>
+        [el("dt", { text: label }), el("dd", {}, value instanceof Node ? value : String(value ?? "Unknown"))])));
+    }
+
+    function nameList(items, format, empty) {
+      return items?.length ? el("ul", {}, ...items.map((item) => el("li", {}, format(item)))) : empty;
+    }
+
+    function machineDetails(w) {
+      const r = w.self_report || {};
+      const cap = w.mode_offer;
+      const mode = { full: "Full", light: "Light", none: "Foreground held", paused: "Paused" }[r.effective_mode] || "Unknown";
+      const presence = { present: "Present", idle: "Idle", absent: "Absent", stale: "Stale", missing: "Missing" };
+      const reported = presence[r.presence_state] || presence[w.presence];
+      const inferred = {
+        "desktop-idle": "Idle", "desktop-active": "Present", "presence-stale": "Stale", "presence-missing": "Missing",
+      }[w.budget_reason];
+      const encrypted = { yes: "Yes", no: "No" }[r.disk_encrypted] || "Unknown";
+      return [
+        detailSection("Hardware identity", [
+          ["CPU model", r.cpu_model],
+          ["Physical cores", r.physical_cores],
+          ["Logical threads", r.logical_threads],
+          ["Instruction set", r.x86_64_level],
+          ["Total RAM", bytes(r.total_ram_bytes)],
+          ["GPU model", r.gpu_model],
+          ["Total GPU memory", bytes(r.gpu_vram_bytes)],
+          ["Operating system", r.os_label || (r.wsl ? "Windows Subsystem for Linux" : null)],
+          ["Farm drive encrypted", encrypted],
+        ]),
+        detailSection("Allotted vs physical caps", [
+          ["CPU", `${figure((cap?.cpu_millicores ?? w.cpu_millicores) / 1000, 2)} allotted / ${r.logical_threads ?? "unknown"} hardware threads`],
+          ["RAM", `${bytes(cap?.memory_bytes ?? w.memory_bytes)} allotted / ${bytes(r.total_ram_bytes)} physical`],
+          ["GPU memory", `${bytes(cap ? cap.gpu_memory_bytes : w.gpu_memory_bytes)} allotted / ${bytes(r.gpu_vram_bytes)} physical`],
+          ["GPU compute duty", cap ? cap.gpu_compute_percent + "%" : null],
+          ["Mode", mode],
+          ["Presence", reported || inferred],
+          ["Desktop budget", w.budget_percent == null ? null : w.budget_percent + "%"],
+          ["Pause / veto", w.paused ? (w.pause_note || "Paused") : "Clear"],
+        ]),
+        detailSection("Software and state", [
+          ["Connection", w.online ? "Online" : "Offline"],
+          ["farmd version", r.version],
+          ["Automatic updates", updates(w)],
+          ["Release key", r.release_key == null ? "Unknown" : r.release_key ? "Present" : "Missing"],
+          ["Container runner", w.oci_runtime || (w.oci_runner ? "Enabled" : "Profile jobs only")],
+          ["Worker trust tier", w.data_tier || "No tier declared"],
+          ["Image allowlist", w.oci_image_rules
+            ? `${w.oci_image_rules.repository_prefixes} repository prefixes · ${w.oci_image_rules.exact_digests} pinned digests`
+            : null],
+          ["Cached OCI images", nameList(w.cached_images, (digest) => el("code", { text: "sha256:" + digest }), "None reported")],
+          ["Running jobs", nameList(w.active_jobs,
+            (job) => el("span", {}, job.label ? job.label + " · " : "", el("code", { text: job.id })),
+            w.jobs_running ? `${w.jobs_running} running · details unavailable` : "None")],
+        ]),
+      ];
+    }
+
+    let detailRequest;
+    async function openMachine(id) {
+      detailRequest?.abort();
+      const request = detailRequest = new AbortController();
+      $("machine-detail-title").textContent = id;
+      $("machine-body").textContent = "Loading machine details…";
+      if (!$("machine-dialog").open) $("machine-dialog").showModal();
+      try {
+        const w = await get("/api/fleet/worker?id=" + encodeURIComponent(id), request.signal);
+        if (!request.signal.aborted) $("machine-body").replaceChildren(...machineDetails(w));
+      } catch (e) {
+        if (!request.signal.aborted) $("machine-body").textContent = e.message;
+      }
+    }
+    const machineLink = (id) => el("button", { type: "button", class: "link", text: id,
+      onclick: () => openMachine(id) });
+    function machineLinks(ids) {
+      return el("span", {}, ...ids.flatMap((id, i) => i ? [" · ", machineLink(id)] : [machineLink(id)]));
+    }
+
+    // What to do on a machine, or why it waits.
     function attention(w) {
       const lines = [...(w.next_steps || [])];
       const image = w.image;
-      if (image && image.state === "failed") {
+      if (image?.state === "failed") {
         lines.push(`It couldn't get a job's software: ${image.reason || "no reason given"}. It tries again by itself.`);
       } else if (image) {
         const part = image.total_bytes ? Math.floor(100 * image.done_bytes / image.total_bytes) : 0;
-        lines.push({
-          downloading: `Downloading a job's software: ${part}% of ${figure(gib(image.total_bytes), 1)} GB.`,
+        const status = {
+          downloading: `Downloading a job's software: ${part}% of ${bytes(image.total_bytes)}.`,
           paused: `Download paused at ${part}%.`,
           loading: "Unpacking a job's software.",
-        }[image.state] || "");
+        }[image.state];
+        if (status) lines.push(status);
       }
-      return lines.map((text) => el("li", {}, el("code", { text: w.id }), " " + text));
+      return lines.map((text) => el("li", {}, machineLink(w.id), " " + text));
     }
 
-    function timeline(samples, now) {
-      const plot = el("canvas", { width: 1440, height: 100, class: "machine-plot",
-        role: "img", "aria-label": "Whole-machine CPU over the last day, newest at right" });
-      const ctx = plot.getContext("2d");
-      const columns = new Map();
-      for (const s of samples) {
-        const x = 1439 - (Math.floor(now / 60000) - Math.floor(s.t_ms / 60000));
-        columns.set(x, s);
-        ctx.fillStyle = "#b6c3ce";
-        ctx.fillRect(x, 0, 1, 100);
-        ctx.fillStyle = "#138570";
-        ctx.fillRect(x, 100 - s.foreground - s.background, 1, s.background);
-        ctx.fillStyle = "#4653c9";
-        ctx.fillRect(x, 100 - s.foreground, 1, s.foreground);
-      }
-      const detail = el("small", { class: "muted", text: "24 hours ago → now" });
-      function inspect(x) {
-        const s = columns.get(x);
-        detail.textContent = s ? when(s.t_ms, true) + " · " + s.foreground + "% foreground · " +
-          s.background + "% background · " + (100 - s.foreground - s.background) + "% idle" : "No reading";
-      }
-      plot.addEventListener("pointermove", (ev) => inspect(Math.floor(1440 * ev.offsetX / plot.clientWidth)));
-      plot.addEventListener("pointerleave", () => { detail.textContent = "24 hours ago → now"; });
-      return el("div", {}, plot, detail);
+    function showAttention() {
+      const notes = workerAlerts.concat(machineAlerts);
+      $("attention-list").replaceChildren(...notes);
+      $("attention").hidden = !notes.length;
     }
 
-    async function loadMachines() {
-      const data = await get("/api/fleet/machines");
+    let workerAlerts = [], machineAlerts = [];
+    async function loadMachines(current, signal) {
+      const data = await get("/api/fleet/machines", signal);
+      if (!current()) return;
       const pct = (p) => p == null ? "—" : p + "%";
+      const busy = (s) => s.foreground + s.background;
       for (const row of data.machines) {
         const last = row.samples.at(-1);
         row.now = last && data.now_ms - last.t_ms < 120000 ? last : null;
       }
+      const score = (row) => row.now ? busy(row.now) : -1;
+      const ranked = data.machines.toSorted((a, b) => score(b) - score(a));
       table($("machines"), [
-        ["Machine / workers", false, (r) => r.workers.join(" · ")],
-        ["Last report", false, (r) => when(r.samples.at(-1)?.t_ms ?? r.last_seen_ms, true)],
-        ["CPU busy", true, (r) => r.now ? pct(r.now.foreground + r.now.background) : "—"],
+        ["Machine / workers", false, (r) => machineLinks(r.workers)],
+        ["CPU busy", true, (r) => pct(r.now && busy(r.now))],
         ["Foreground", true, (r) => pct(r.now?.foreground)],
         ["Background", true, (r) => pct(r.now?.background)],
-        ["Idle", true, (r) => r.now ? pct(100 - r.now.foreground - r.now.background) : "—"],
+        ["Idle", true, (r) => pct(r.now && 100 - busy(r.now))],
         ["RAM used", true, (r) => pct(r.now?.memory)],
         ["Disk used", true, (r) => pct(r.now?.disk)],
         ["GPU busy", true, (r) => pct(r.now?.gpu)],
-        ["CPU over 24 hours", false, (r) => timeline(r.samples, data.now_ms)],
-      ], data.machines, "No machines have reported yet.");
+        ["Last report", false, (r) => when(r.samples.at(-1)?.t_ms ?? r.last_seen_ms, true)],
+      ], ranked, "No machines have reported yet.");
+      machineAlerts = data.machines.flatMap((r) => {
+        const issues = [];
+        if (r.alarms?.silent) issues.push("No recent machine report.");
+        if (r.alarms?.backfill_idle) issues.push("CPU capacity has been idle while matching background work waits.");
+        if (r.alarms?.low_foreground) issues.push("Foreground CPU usage has been low.");
+        return issues.length ? [el("li", {}, machineLinks(r.workers), " " + issues.join(" "))] : [];
+      });
+      showAttention();
+
+      if (view.tab !== "history") return;
+      const range = Math.min(24, WINDOW_HOURS[view.window]);
+      const from = data.now_ms - range * HOUR_MS;
+      $("machine-history-note").textContent = view.window === "7d"
+        ? "Per-machine measurements are retained for 24 hours."
+        : "Whole-machine CPU usage, sampled once per minute.";
+      const cards = data.machines.flatMap((r) => {
+        const rows = r.samples.filter((s) => s.t_ms >= from);
+        return rows.length ? [chart({ title: r.workers.join(" · "), rows, from, to: data.now_ms, gapMs: 90000,
+          series: [
+            { name: "Foreground %", color: BLUE, value: (s) => s.foreground },
+            { name: "Background %", color: AQUA, value: (s) => s.background },
+          ] })] : [];
+      });
+      replaceCharts($("machine-history"), ...(cards.length ? cards
+        : [el("p", { class: "muted", text: "No machine measurements in this period." })]));
     }
 
-    async function loadWorkers() {
-      const data = await get(`/api/fleet/workers?page=${view.page}&page_size=${view.pageSize}`);
+    async function loadWorkers(current, signal) {
+      const search = $("worker-search").value.trim();
+      const query = new URLSearchParams({ page: view.page, page_size: view.pageSize, search });
+      const data = await get("/api/fleet/workers?" + query, signal);
+      if (!current()) return;
       const l = data.load;
       view.page = data.page;
-      const offline = data.total - l.workers_online;
+      const offline = (data.fleet_total ?? data.total) - l.workers_online;
       const missing = l.gpu_workers - l.gpu_workers_with_tflops;
       $("now-tiles").replaceChildren(
         tile("Workers working", figure(l.workers_working), `of ${figure(l.workers_online)} online`),
-        tile("Workers idle", figure(l.workers_idle), offline ? `${figure(offline)} more offline` : "none offline"),
-        tile("CPU cores", figure(l.cpu_millicores / 1000), `${figure(l.cpu_allocated_millicores / 1000, 1)} in use by jobs`),
-        tile("RAM", figure(gib(l.memory_bytes)) + " GB", `${figure(gib(l.memory_allocated_bytes), 1)} GB reserved by jobs`),
+        tile("Workers idle", figure(l.workers_idle), offline ? `${figure(offline)} offline` : "none offline"),
+        tile("CPU cores", figure(l.cpu_millicores / 1000), `${figure(l.cpu_allocated_millicores / 1000, 1)} allotted to jobs`),
+        tile("RAM", bytes(l.memory_bytes), bytes(l.memory_allocated_bytes) + " allotted to jobs"),
         tile("GPU TFLOPS", l.gpu_workers_with_tflops ? figure(l.gpu_tflops) : "—",
           l.gpu_workers_with_tflops ? `${figure(l.gpu_tflops_allocated)} in use by jobs`
-            : l.gpu_workers ? "not declared by any worker" : "no GPU workers online"),
-        tile("Jobs running", figure(l.jobs_running), `${figure(l.jobs_queued)} queued${l.jobs_held ? `, ${figure(l.jobs_held)} held back` : ""}`));
+            : l.gpu_workers ? "undeclared" : "no GPUs online"),
+        tile("Jobs running", figure(l.jobs_running), `${figure(l.jobs_queued)} queued${l.jobs_held ? `, ${figure(l.jobs_held)} held` : ""}`));
       $("gpu-note").textContent = missing > 0
-        ? `GPU TFLOPS covers ${l.gpu_workers_with_tflops} of ${l.gpu_workers} online GPU workers: the others don't declare gpu_tflops in their worker config.`
+        ? `GPU TFLOPS covers ${l.gpu_workers_with_tflops} of ${l.gpu_workers} online GPU workers.`
         : "";
       table($("workers"), [
-        ["Worker", false, (w) => el("code", { text: w.id })],
+        ["Worker", false, (w) => machineLink(w.id)],
         ["Status", false, (w) => el("span", {
           class: "state" + (w.online ? " good" : ""),
           text: w.online ? "Online" : `Offline, seen ${span(data.now_ms - w.last_seen_ms)} ago` })],
-        ["farmd version", false, (w) => w.self_report ? w.self_report.version : "—"],
-        ["Updates", false, updates],
-        ["Drive encrypted", false, (w) => ({ yes: "Yes", no: "No" }[w.self_report && w.self_report.disk_encrypted] || "Unknown")],
         ["Activity", false, (w) => !w.online ? "—" : w.working ? `Working (${w.jobs_running})` : w.paused ? "Paused" : "Idle"],
         ["CPU cores", true, (w) => figure(w.cpu_millicores / 1000, 1)],
-        ["RAM", true, (w) => figure(gib(w.memory_bytes), 1) + " GB"],
-        ["GPU memory", true, (w) => w.gpu_memory_bytes ? figure(gib(w.gpu_memory_bytes), 1) + " GB" : "—"],
-        ["GPU TFLOPS", true, (w) => w.gpu_tflops ? figure(w.gpu_tflops) : "—"],
-        ["Runs", false, jobs],
+        ["RAM", true, (w) => bytes(w.memory_bytes)],
+        ["GPU memory", true, (w) => w.gpu_memory_bytes ? bytes(w.gpu_memory_bytes) : "—"],
+        ["farmd version", false, (w) => w.self_report?.version || "—"],
         ["Labels", false, (w) => w.labels.join(", ") || "—"],
-      ], data.workers, "No workers registered yet.");
-      const notes = (data.waiting_for_approval || []).map((id) => el("li", {}, el("code", { text: id }),
-        (data.registers_again || []).includes(id)
-          ? " registers again and waits for approval by the farm's operator. The computer registered before works on until then; approving replaces it."
-          : " is new and waits for approval by the farm's operator. Until then it gets no jobs."))
-        .concat(data.workers.flatMap(attention));
-      $("attention").replaceChildren(...notes);
-      $("attention").hidden = !notes.length;
+      ], data.workers, search ? "No workers match your search." : "No workers registered yet.");
+      const pending = data.waiting_for_approval || [];
+      const again = new Set(data.registers_again || []);
+      const waitingNotes = [...new Set([...pending, ...again])].map((id) => el("li", {},
+        el("code", { text: id }), again.has(id) ? " · replacement registration" : ""));
+      const stale = (data.stale || []).map((w) => el("li", {}, machineLink(w.id),
+        w.last_seen_ms == null ? "" : ` · last seen ${span(data.now_ms - w.last_seen_ms)} ago`));
+      $("waiting").replaceChildren(...waitingNotes);
+      $("waiting-box").hidden = !waitingNotes.length;
+      $("stale").replaceChildren(...stale);
+      $("stale-box").hidden = !stale.length;
+      workerAlerts = waitingNotes.map((note) => el("li", {}, note.textContent + " · waiting for approval."))
+        .concat((data.alerts || data.workers).flatMap(attention));
+      showAttention();
       const first = (data.page - 1) * data.page_size;
       $("page-label").textContent = data.total
         ? `${first + 1}–${first + data.workers.length} of ${data.total} · page ${data.page} of ${data.pages}` : "";
@@ -511,8 +683,9 @@
       $("next").disabled = data.page >= data.pages;
     }
 
-    async function loadHistory() {
-      const data = await get("/api/fleet/load?window=" + view.window);
+    async function loadHistory(current, signal) {
+      const data = await get("/api/fleet/load?window=" + view.window, signal);
+      if (!current()) return;
       const rows = data.samples;
       const common = { rows, to: data.now_ms, from: data.now_ms - data.window_hours * HOUR_MS,
         gapMs: data.sample_secs * 3500 };
@@ -535,17 +708,31 @@
       if (rows.some((r) => r.gpu_workers_with_tflops)) {
         charts.splice(3, 0, pair("GPU compute (TFLOPS, declared)", "gpu_tflops_allocated", "gpu_tflops", 1, {}));
       }
-      $("load-charts").replaceChildren(...(rows.length ? charts.map((c) => chart({ ...common, ...c })) : []));
+      const draw = (target, configs) => replaceCharts($(target),
+        ...(rows.length ? configs.map((c) => chart({ ...common, ...c })) : []));
+      draw("load-charts", charts);
+      const utilization = (title, used, total) => ({ title, digits: 1, series: [{
+        name: "Reserved %", color: BLUE, area: true, value: (r) => r[total] ? 100 * r[used] / r[total] : null,
+      }] });
+      const ratios = [
+        utilization("CPU capacity reserved (%)", "cpu_allocated_millicores", "cpu_millicores"),
+        utilization("RAM capacity reserved (%)", "memory_allocated_bytes", "memory_bytes"),
+      ];
+      if (rows.some((r) => r.gpu_workers_with_tflops)) {
+        ratios.push(utilization("Declared GPU capacity in use (%)", "gpu_tflops_allocated", "gpu_tflops"));
+      }
+      draw("utilization-charts", ratios);
     }
 
     const STATE_WORDS = { succeeded: "Succeeded", failed: "Failed", cancelled: "Cancelled",
       could_not_run: "Could not run", aborted: "Aborted" };
 
-    async function loadJobs() {
+    let recentJobs = [];
+    async function loadJobs(current, signal) {
       const wanted = view.category;
       const data = await get(`/api/fleet/jobs?window=${view.window}` +
-        (wanted ? "&category=" + encodeURIComponent(wanted) : ""));
-      if (wanted !== view.category) return; // a newer choice is on its way
+        (wanted ? "&category=" + encodeURIComponent(wanted) : ""), signal);
+      if (!current()) return;
       const o = data.overall;
       const share = o.total ? figure(o.succeeded / o.total * 100, 1) + "% of finished jobs" : "";
       $("job-tiles").replaceChildren(
@@ -559,10 +746,13 @@
       $("cpu-note").textContent = o.jobs_with_measured_cpu
         ? `CPU time actually used: ${hours(o.cpu_hours_used)} hours, measured on ${figure(o.jobs_with_measured_cpu)} of ${figure(o.total)} jobs.` : "";
       const common = { rows: data.timeline, from: data.timeline[0].t_ms, to: data.now_ms, columnMs: data.timeline_step_ms };
-      const every = data.timeline_step_ms === HOUR_MS ? "hour" : "6 hours";
-      $("job-charts").replaceChildren(
+      const every = ({ [HOUR_MS / 12]: "5 min", [HOUR_MS / 2]: "30 min",
+        [HOUR_MS]: "hour", [6 * HOUR_MS]: "6 hours" })[data.timeline_step_ms];
+      replaceCharts($("job-charts"),
         chart({ ...common, title: `Jobs finished per ${every}`, whole: true, series: [
           { name: "Succeeded", color: BLUE, value: (r) => r.succeeded },
+          { name: "Did not succeed", color: ORANGE, value: (r) => r.finished - r.succeeded }] }),
+        chart({ ...common, title: `Unsuccessful jobs per ${every}`, whole: true, series: [
           { name: "Did not succeed", color: ORANGE, value: (r) => r.finished - r.succeeded }] }),
         chart({ ...common, title: `CPU-hours finished per ${every}`, digits: 2, series: [
           { name: "CPU-hours", color: BLUE, value: (r) => r.cpu_hours }] }));
@@ -587,6 +777,16 @@
         ["Longest run", true, (c) => span(c.run_ms.max)],
       ], data.categories, "No jobs in this period.", (c) => c.category === view.category);
       $("recent-title").textContent = wanted ? `Recent jobs in ${wanted}` : "Recent jobs";
+      recentJobs = data.recent;
+      renderRecent();
+    }
+
+    function renderRecent() {
+      const search = $("job-search").value.trim().toLowerCase();
+      const result = $("job-result").value;
+      const rows = recentJobs.filter((j) => (!result || j.state === result) &&
+        (!search || [j.id, j.label, j.worker, j.profile, j.category]
+          .some((value) => value?.toLowerCase().includes(search))));
       table($("recent"), [
         ["Job", false, (j) => el("span", { title: j.id, text: j.label })],
         ["Result", false, (j) => el("span", {
@@ -599,46 +799,91 @@
         ["Run time", true, (j) => span(j.run_ms)],
         ["Cores", true, (j) => figure(j.cpu_millicores / 1000, 1)],
         ["GPU", false, (j) => j.gpu ? "yes" : "no"],
-      ], data.recent, "No jobs finished in this period.");
+      ], rows, search || result ? "No recent jobs match your filters." : "No jobs finished in this period.");
     }
 
     const problems = new Map();
-    // Old figures stay on the page, dimmed, until the new ones arrive.
+    const pending = new Map();
+    function showErrors() {
+      const areas = view.tab === "history" ? ["workers", "history", "machine-history"] : ["workers", view.tab];
+      const messages = [...new Set(areas.map((name) => problems.get(name)).filter(Boolean))];
+      $("error").textContent = messages.join(" ") + (messages.length ? " Figures below may be out of date." : "");
+      $("error").hidden = !messages.length;
+    }
+
+    // Superseding a request prevents a slow response from replacing newer data.
     async function run(name, areas, load) {
+      pending.get(name)?.abort();
+      const request = new AbortController();
+      pending.set(name, request);
+      const current = () => !request.signal.aborted;
       areas.forEach((id) => $(id).classList.add("loading"));
       try {
-        await load();
-        problems.delete(name);
+        await load(current, request.signal);
+        if (current()) problems.delete(name);
       } catch (e) {
-        problems.set(name, e.message);
+        if (current()) problems.set(name, e.message);
+      } finally {
+        if (current()) {
+          pending.delete(name);
+          areas.forEach((id) => $(id).classList.remove("loading"));
+          showErrors();
+        }
       }
-      areas.forEach((id) => $(id).classList.remove("loading"));
-      $("error").textContent = [...new Set(problems.values())].join(" ") +
-        (problems.size ? " Figures below may be out of date." : "");
-      $("error").hidden = !problems.size;
     }
     const workers = () => run("workers", ["now-tiles", "workers"], loadWorkers);
-    const machines = () => run("machines", ["machines"], loadMachines);
-    const history = () => run("load", ["load-charts"], loadHistory);
-    const jobs = () => run("jobs", ["jobs"], loadJobs);
+    function panel() {
+      if (view.tab === "overview") run("overview", ["machines"], loadMachines);
+      if (view.tab === "jobs") run("jobs", ["jobs"], loadJobs);
+      if (view.tab === "history") {
+        run("history", ["load-charts", "utilization-charts"], loadHistory);
+        run("machine-history", ["machine-history"], loadMachines);
+      }
+    }
 
-    function choose(change) {
-      const windowChanged = "window" in change && change.window !== view.window;
-      Object.assign(view, change);
-      const hash = new URLSearchParams({ window: view.window });
-      if (view.category) hash.set("category", view.category);
-      window.history.replaceState(null, "", "#" + hash);
+    function showRoute() {
+      const next = route(location.hash);
+      if (view.tab !== next.tab) {
+        const inactive = {
+          overview: [["overview", "machines"]],
+          jobs: [["jobs", "jobs"]],
+          history: [["history", "load-charts", "utilization-charts"], ["machine-history", "machine-history"]],
+          workers: [],
+        };
+        for (const [name, ...targets] of inactive[view.tab]) {
+          pending.get(name)?.abort();
+          pending.delete(name);
+          targets.forEach((id) => $(id).classList.remove("loading"));
+        }
+      }
+      Object.assign(view, next);
+      for (const link of document.querySelectorAll("[data-tab]")) {
+        const tab = link.dataset.tab;
+        const selected = tab === view.tab;
+        link.href = fragment({ ...view, tab });
+        if (selected) link.setAttribute("aria-current", "page");
+        else link.removeAttribute("aria-current");
+        $("pane-" + tab).hidden = !selected;
+      }
       for (const b of document.querySelectorAll("[data-window]")) {
         b.setAttribute("aria-pressed", String(b.dataset.window === view.window));
       }
-      if (windowChanged) history();
-      jobs();
+      showErrors();
+      panel();
+    }
+
+    function choose(change) {
+      const hash = fragment({ ...view, ...change });
+      if (location.hash !== hash) location.hash = hash;
     }
 
     for (const b of document.querySelectorAll("[data-window]")) {
       b.addEventListener("click", () => choose({ window: b.dataset.window }));
     }
     $("category").addEventListener("change", (ev) => choose({ category: ev.target.value }));
+    $("job-search").addEventListener("input", renderRecent);
+    $("job-result").addEventListener("change", renderRecent);
+    $("machine-dialog").addEventListener("close", () => detailRequest?.abort());
     $("prev").addEventListener("click", () => { view.page -= 1; workers(); });
     $("next").addEventListener("click", () => { view.page += 1; workers(); });
     $("page-size").addEventListener("change", (ev) => {
@@ -646,20 +891,22 @@
       view.page = 1;
       workers();
     });
+    let searchTimer;
+    $("worker-search").addEventListener("input", () => {
+      view.page = 1;
+      pending.get("workers")?.abort();
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(workers, 180);
+    });
+    window.addEventListener("hashchange", showRoute);
+    showRoute();
     workers();
-    machines();
-    history();
-    choose({});
-    // Skipped while somebody reads a chart or a table, so it isn't replaced
-    // under them.
-    setInterval(() => { if (!document.hidden && !$("machines").matches(":hover")) machines(); }, 60000);
     setInterval(() => {
-      if (document.hidden) return;
+      // Keep keyboard focus, open details and an inspected table stable.
+      if (document.hidden || $("machine-dialog").open ||
+          document.querySelector(".fleet-pane:not([hidden]) :is(.plot:hover, .scroll:hover, details[open], :focus)")) return;
       workers();
-      if (!document.querySelector(".plot:hover, .plot :focus, details[open], select:focus")) {
-        history();
-        jobs();
-      }
+      panel();
     }, REFRESH_MS);
   </script>
 </body>

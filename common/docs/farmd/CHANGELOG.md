@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.70.0] - 2026-12-29
+
+### Added
+
+- The fleet dashboard has four linkable views with a pinned current-capacity strip and 1-hour, 6-hour, 24-hour and 7-day ranges. Search all workers before paging and filter recent finished jobs by result or text.
+- Machine details compare reported hardware with farm allocations and show mode, presence, pauses, update and runner status, cached images and active jobs. Optional hardware inventory uses the Windows host through WSL when available, and reports the Linux environment otherwise. Older worker reports remain valid.
+
 ## [0.69.0] - 2026-12-29
 
 ### Added

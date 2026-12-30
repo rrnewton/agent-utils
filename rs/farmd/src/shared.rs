@@ -7,6 +7,35 @@ use crate::*;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
+/// Hardware fields available from the operating system and graphics driver.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct Hardware {
+    /// Processor model reported by the operating system.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_model: Option<String>,
+    /// Physical CPU cores, when topology is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_cores: Option<u64>,
+    /// Logical CPUs visible to the reported operating system.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_threads: Option<u64>,
+    /// Total RAM seen by that operating system, in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_ram_bytes: Option<u64>,
+    /// Model of the graphics adapter whose memory is reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_model: Option<String>,
+    /// Dedicated memory of that adapter, in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_vram_bytes: Option<u64>,
+    /// Operating system and, when applicable, its WSL context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_label: Option<String>,
+    /// Highest x86-64 feature level available to the worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x86_64_level: Option<String>,
+}
+
 fn fg() -> Vec<String> {
     vec!["foreground".into()]
 }

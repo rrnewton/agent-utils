@@ -74,6 +74,8 @@ struct WorkerRow {
     paused: bool,
     last_seen_ms: u64,
     jobs_running: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    active_jobs: Vec<RunningJob>,
     cpu_millicores: u64,
     cpu_allocated_millicores: u64,
     memory_bytes: u64,
@@ -84,6 +86,22 @@ struct WorkerRow {
     net_zone: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     budget_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    budget_percent: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode_offer: Option<crate::ModeOffer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presence: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pause_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oci_runtime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oci_image_rules: Option<OciImageRules>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cached_images: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cuda_probe_status: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -101,6 +119,18 @@ struct WorkerRow {
     labels: Vec<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+struct OciImageRules {
+    repository_prefixes: usize,
+    exact_digests: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct RunningJob {
+    id: String,
+    label: String,
+}
+
 /// Whether a job asks for a GPU, by its profile name or its requirements.
 pub(crate) fn wants_gpu(job: &Job) -> bool {
     crate::worker::is_gpu_job_request(None, &job.spec.profile, &job.spec.requirements)
@@ -111,10 +141,12 @@ fn survey(
     workers: &[WorkerRecord],
     now: u64,
     online: impl Fn(&WorkerRecord) -> bool,
+    details: bool,
 ) -> (Load, Vec<WorkerRow>) {
     #[derive(Default)]
     struct Held {
         jobs: u64,
+        active: Vec<RunningJob>,
         cpu: u64,
         memory: u64,
         gpu: bool,
@@ -124,6 +156,12 @@ fn survey(
         if let Some(a) = job.attempts.last() {
             let h = held.entry(a.worker.as_str()).or_default();
             h.jobs += 1;
+            if details {
+                h.active.push(RunningJob {
+                    id: job.id.clone(),
+                    label: job.spec.label.clone(),
+                });
+            }
             h.cpu = h.cpu.saturating_add(job.spec.resources.millicores());
             h.memory = h.memory.saturating_add(job.spec.resources.memory_bytes);
             h.gpu |= wants_gpu(job);
@@ -177,6 +215,7 @@ fn survey(
             paused: w.ad.vetoed,
             last_seen_ms: w.last_seen_ms,
             jobs_running: h.jobs,
+            active_jobs: h.active.clone(),
             cpu_millicores: w.ad.millicores(),
             cpu_allocated_millicores: h.cpu,
             memory_bytes: w.ad.memory_bytes,
@@ -185,6 +224,25 @@ fn survey(
             gpu_tflops: w.ad.gpu_tflops,
             net_zone: w.ad.net_zone.clone(),
             budget_reason: w.ad.budget_reason.clone(),
+            budget_percent: w.ad.budget_percent,
+            mode_offer: w.ad.mode_offer.clone(),
+            presence: w.ad.governor.as_ref().map(|g| g.presence.clone()),
+            pause_note: w.ad.pause_note.clone(),
+            data_tier: w.ad.data_tier.clone(),
+            oci_runtime: w
+                .ad
+                .oci_runner
+                .as_ref()
+                .map(|runner| runner.runtime.clone()),
+            oci_image_rules: w.ad.oci_runner.as_ref().map(|runner| OciImageRules {
+                repository_prefixes: runner.allowed_image_prefixes.len(),
+                exact_digests: runner.allowed_digests.len(),
+            }),
+            cached_images: if details {
+                w.ad.cached_oci_digests.clone()
+            } else {
+                Vec::new()
+            },
             cuda_probe_status: w.ad.cuda_probe_status.clone(),
             oci_runner: w.ad.oci_runner.is_some(),
             next_steps: w
@@ -260,7 +318,7 @@ pub(crate) fn now_view(
     now: u64,
     online: impl Fn(&WorkerRecord) -> bool,
 ) -> Value {
-    let (load, rows) = survey(jobs, workers, now, online);
+    let (load, rows) = survey(jobs, workers, now, online, true);
     json!({"schema": FLEET_SCHEMA, "now_ms": now, "load": load, "workers": rows})
 }
 
@@ -855,7 +913,7 @@ pub(crate) fn sample(
     now: u64,
     online: impl Fn(&WorkerRecord) -> bool,
 ) -> Result<(), String> {
-    record_load(state, &survey(jobs, workers, now, online).0)
+    record_load(state, &survey(jobs, workers, now, online, false).0)
 }
 
 pub(crate) fn load_view(state: &Path, now: u64, hours: u64) -> Result<Value, String> {
@@ -1065,8 +1123,12 @@ pub(crate) fn jobs_view(
 
     let selected = |j: &&JobSummary| category.is_none_or(|c| c == j.category());
     let mut overall = Tally::default();
-    // Hours for a day's view, quarter days for a longer one.
-    let step = if hours <= 24 { HOUR_MS } else { 6 * HOUR_MS };
+    let step = match hours {
+        1 => HOUR_MS / 12,
+        6 => HOUR_MS / 2,
+        24 => HOUR_MS,
+        _ => 6 * HOUR_MS,
+    };
     let buckets = usize::try_from((hours * HOUR_MS).div_ceil(step)).unwrap_or(0);
     let mut timeline = vec![(0u64, 0u64, 0f64, 0f64); buckets];
     for job in finished.iter().filter(selected) {
@@ -1208,6 +1270,57 @@ mod tests {
             ad["gpu_memory_bytes"] = json!(8u64 << 30);
         }
         serde_json::from_value(json!({"id": id, "last_seen_ms": seen, "ad": ad})).unwrap()
+    }
+
+    #[test]
+    fn now_exposes_optional_hardware_and_active_jobs() {
+        let mut equipped = worker("box", Some(40), NOW);
+        equipped.ad.self_report = Some(
+            serde_json::from_value(json!({
+                "version": "0.70.0", "update": {"outcome": "current"},
+                "release_key": true, "podman": true, "wsl": false,
+                "cpu_model": "Sample CPU", "physical_cores": 8, "logical_threads": 16,
+                "total_ram_bytes": 32u64 << 30, "effective_mode": "light",
+            }))
+            .unwrap(),
+        );
+        equipped.ad.cached_oci_digests = vec!["a".repeat(64)];
+        let jobs = [
+            job("running-job", "running", "check", None, 0),
+            job("finished-job", "succeeded", "check", None, 0),
+        ];
+        let view = now_view(&jobs, &[equipped, worker("old", None, NOW)], NOW, |_| true);
+        let row = &view["workers"][0];
+        assert_eq!(
+            row["active_jobs"],
+            json!([{"id": "running-job", "label": "running-job"}])
+        );
+        assert_eq!(row["cached_images"], json!(["a".repeat(64)]));
+        assert_eq!(row["self_report"]["total_ram_bytes"], 32u64 << 30);
+        assert_eq!(row["self_report"]["effective_mode"], "light");
+        assert!(view["workers"][1].get("self_report").is_none());
+    }
+
+    #[test]
+    fn short_job_windows_use_subhour_buckets_and_include_the_endpoints() {
+        let state = state_dir("short-windows");
+        let jobs = [
+            job("now", "succeeded", "check", None, 0),
+            job("one-hour", "failed", "check", None, HOUR_MS),
+            job("six-hours", "succeeded", "check", None, 6 * HOUR_MS),
+            job("outside", "succeeded", "check", None, 6 * HOUR_MS + 1),
+        ];
+        for (hours, step, total) in [(1, HOUR_MS / 12, 2), (6, HOUR_MS / 2, 3)] {
+            let view = jobs_view(&state, &jobs, NOW, hours, None).unwrap();
+            assert_eq!(view["window_hours"], hours);
+            assert_eq!(view["timeline_step_ms"], step);
+            assert_eq!(view["overall"]["total"], total);
+            let buckets = view["timeline"].as_array().unwrap();
+            assert_eq!(buckets.len(), 12);
+            assert_eq!(buckets.first().unwrap()["finished"], 1);
+            assert_eq!(buckets.last().unwrap()["finished"], 1);
+        }
+        std::fs::remove_dir_all(state).unwrap();
     }
 
     #[test]

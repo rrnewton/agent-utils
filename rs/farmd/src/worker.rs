@@ -2838,7 +2838,8 @@ pub fn run_with_token_file(
     #[cfg(target_os = "linux")]
     let mut last_cap_failure: Option<(String, Instant)> = None;
     loop {
-        if let Some(budget) = resolve_presence_budget(&ctx.cfg, now_ms()) {
+        let presence = resolve_presence_budget(&ctx.cfg, now_ms());
+        if let Some(budget) = &presence {
             let key = (
                 budget.effective_mode.to_string(),
                 budget.policy.clone(),
@@ -2972,6 +2973,10 @@ pub fn run_with_token_file(
         ad.cached_oci_digests = probes.cached_oci_digests.clone();
         ctx.fetcher.hide_withheld(&mut ad.cached_oci_digests);
         ad.self_report = probes.self_report.clone();
+        if let Some(report) = &mut ad.self_report {
+            report.effective_mode = presence.as_ref().map(|b| b.effective_mode.to_string());
+            report.presence_state = presence.as_ref().map(|b| b.presence_state.to_string());
+        }
         if let Some(why) = ad.self_report.as_ref().and_then(SelfReport::at_risk) {
             // As if paused: what runs goes on, nothing new is taken.
             (ad.vetoed, ad.can_claim, ad.pause_note) = (true, false, Some(why.into()));
@@ -3176,6 +3181,7 @@ pub(crate) struct ResolvedBudget {
     pub(crate) vetoed: bool,
     pub(crate) reason: &'static str,
     pub(crate) effective_mode: &'static str,
+    presence_state: &'static str,
     pub(crate) policy: Option<crate::policy::ModePolicy>,
     pub(crate) limits: Option<crate::policy::ModeLimits>,
     pause: Option<tray::PauseKind>,
@@ -3315,11 +3321,23 @@ pub(crate) fn resolve_presence_budget(cfg: &WorkerConfig, now_ms: u64) -> Option
             vetoed: false,
             reason: "presence-missing",
             effective_mode: "light",
+            presence_state: "missing",
             policy: None,
             limits: None,
             pause: None,
             pause_requeues: None,
         });
+    };
+    let stale = now_ms.abs_diff(snap.observed_ms) > PRESENCE_MAX_AGE_MS;
+    let presence_state = if stale {
+        "stale"
+    } else {
+        match snap.state.as_str() {
+            "present" => "present",
+            "idle" => "idle",
+            "absent" => "absent",
+            _ => "unknown",
+        }
     };
     let policy = snap.policy.clone();
     let with_mode =
@@ -3332,6 +3350,7 @@ pub(crate) fn resolve_presence_budget(cfg: &WorkerConfig, now_ms: u64) -> Option
                 vetoed,
                 reason,
                 effective_mode,
+                presence_state,
                 policy: policy.clone(),
                 limits,
                 pause: None,
@@ -3346,7 +3365,7 @@ pub(crate) fn resolve_presence_budget(cfg: &WorkerConfig, now_ms: u64) -> Option
             .share_for(control, &snap.state)
     };
     // A stale file is mostly a signed-out desktop, where nobody is present.
-    if now_ms.abs_diff(snap.observed_ms) > PRESENCE_MAX_AGE_MS {
+    if stale {
         return Some(with_mode(active_pct, false, "presence-stale", "light"));
     }
     let pause_active =
