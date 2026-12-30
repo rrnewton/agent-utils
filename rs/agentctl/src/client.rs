@@ -5212,6 +5212,21 @@ pub(crate) fn account_home() -> Result<PathBuf> {
 }
 
 pub(crate) fn resolve_harness_executable(kind: &str) -> Result<PathBuf> {
+    resolve_harness_executable_searching(kind, true)
+}
+
+/// [`resolve_harness_executable`] without `PATH` or `$HOME`: the system
+/// directories, then the account home's, and nothing else.
+///
+/// The skill installer takes this route. A harness launch may trust the
+/// caller's `PATH`, since that's the binary their shell would run, but
+/// installing a skill executes `muse` to write its own configuration,
+/// and a `PATH` somebody else planted shouldn't choose that program.
+pub(crate) fn resolve_fixed_harness_executable(kind: &str) -> Result<PathBuf> {
+    resolve_harness_executable_searching(kind, false)
+}
+
+fn resolve_harness_executable_searching(kind: &str, search_path: bool) -> Result<PathBuf> {
     if kind.is_empty()
         || !kind.as_bytes()[0].is_ascii_lowercase()
         || !kind
@@ -5260,7 +5275,7 @@ pub(crate) fn resolve_harness_executable(kind: &str) -> Result<PathBuf> {
         }
         return Ok(resolved);
     }
-    // PATH decides next, as it already does for a headless harness and
+    // For a launch, PATH decides next, as it already does for a headless harness and
     // for a bare Herdr name (#3402). A harness somebody installed with
     // npm, volta or a package manager lives wherever their shell finds
     // it, and ignoring that left agentctl launching a different binary
@@ -5269,6 +5284,21 @@ pub(crate) fn resolve_harness_executable(kind: &str) -> Result<PathBuf> {
     // harness. The fixed locations stay as the fallback, so a timer or
     // a unit whose PATH names nothing still resolves exactly what it
     // resolved before.
+    if !search_path {
+        let account = account_home()?;
+        return resolve_harness_executable_from(
+            kind,
+            None,
+            None,
+            Some(account.as_path()),
+            &[Path::new("/usr/local/bin"), Path::new("/usr/bin")],
+        )
+        .ok_or_else(|| {
+            AdapterError::unavailable(format!(
+                "custom harness executable {kind:?} was not found in fixed install locations"
+            ))
+        });
+    }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|home| home.is_absolute());

@@ -70,7 +70,7 @@ def test_validation_graph_declares_measured_bundles_and_edges() -> None:
     assert set(declared) == {"agentctl-adapters", "wrkslotsd-adapter", "wrkvizd-adapter"}
     assert all(isinstance(v, int) and v > 1_000_000 for v in declared.values())
     edges = [d for s in cfg.steps for d in s.artifact_deps]
-    assert len(edges) == 25 and {d.artifact for d in edges} == set(declared)
+    assert len(edges) == 26 and {d.artifact for d in edges} == set(declared)
 
 
 def test_bad_second_file_places_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -199,7 +199,7 @@ pub(crate) fn user_skill_directories() -> Vec<(&'static str, PathBuf)> {
 
 fn muse_executable() -> Result<PathBuf, AgentError> {
     let Some(configured) = std::env::var_os("AGENTCTL_MUSE_BIN") else {
-        return Ok(crate::client::resolve_harness_executable("muse")?);
+        return Ok(crate::client::resolve_fixed_harness_executable("muse")?);
     };
     let path = PathBuf::from(configured);
     if !path.is_absolute() {

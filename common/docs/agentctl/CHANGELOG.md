@@ -17,6 +17,12 @@ again.
 
 ## [Unreleased]
 
+## [0.59.3] - 2026-12-29
+
+### Fixed
+
+- Installing the Muse skill no longer takes `muse` from `PATH` in the Rust edition (#3402 suite10-typed-assignments). 0.59.0 taught the shared harness resolver to search `PATH`, and the skill installer called that resolver, so a planted executable in a `PATH` directory could become the program that writes Muse's own configuration; the installer now takes a fixed-location route — the system directories, then the account home's, with `AGENTCTL_MUSE_BIN` still overriding — which is the candidate list both editions have always promised there. A harness launch still trusts the caller's `PATH`, because that's the binary their shell would run. The validation graph's artifact-edge census also counts the core eval's edge, so it expects 26.
+
 ## [0.59.2] - 2026-12-29
 
 ### Fixed
