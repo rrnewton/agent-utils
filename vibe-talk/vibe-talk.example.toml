@@ -733,9 +733,11 @@ enabled = true
 # what a gloss adds counted against the draft and the definitions by shape, by the
 # position it stands in and by a list of load-bearing words, with each target glossed with its
 # definition's substance or replaced by plain words where the reader first meets
-# it -- before it replaces the draft. That check doesn't judge sense. A few foreign
-# words can still narrow, attribute or deny a claim, stand a short one beside an
-# honest gloss, or condition or date it where the list doesn't reach, and a gloss
+# it -- before it replaces the draft. That check doesn't judge sense. Up to three
+# foreign content words, together with the grammar the count doesn't charge for,
+# can change what a claim asserts -- its quantity included, wherever the listed
+# words and immediate position don't reach -- or stand a short claim beside an
+# honest gloss, and a gloss
 # that re-supplies a word can cover the claim trading its own,
 # while a gloss paraphrased in words of its own often refuses on an incidental one
 # and leaves the draft standing. A draft

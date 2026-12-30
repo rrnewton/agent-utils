@@ -25,7 +25,9 @@
 //! spent and what it left unattempted. The draft stands before any of
 //! that spends, and the repair replaces it only where the server's
 //! own sentence-by-sentence check finds each target glossed or
-//! dropped and everything else copied, so a crash or a bad rewrite
+//! dropped, every sentence without one copied exactly and nothing
+//! in a changed one that its shape, position and listed words can
+//! see, so a crash or a bad rewrite
 //! leaves the summary the reader already had.
 //!
 //! Enabling Daily enables the whole cycle, asking included, and

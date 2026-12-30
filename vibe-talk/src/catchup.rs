@@ -619,7 +619,8 @@ pub fn merge_prompt(chunk_answers: &[String], total: usize) -> String {
 /// sentence that uses a term to explain may change, even there the
 /// claim's every word, mark and citation stays in its order, and
 /// what the gloss adds answers to the draft and the definitions —
-/// shape and position beside the closed classes, which is why the
+/// shape and immediate position beside a list of words that doesn't
+/// close any class it samples, which is why the
 /// prompt asks for the definition's own words rather than listing
 /// categories a model won't read `can` or `just` into. The term's
 /// first use in prose has to carry its definition's own words or

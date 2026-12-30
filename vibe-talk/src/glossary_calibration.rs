@@ -4053,15 +4053,22 @@ fn spelled_number(folded: &str) -> Option<&'static str> {
         .map(|(_, digits)| *digits)
 }
 
-/// Whether a folded word is an ordinal. Numbers are a genuinely
-/// closed class, so this names the system rather than stopping at
-/// `twelfth` the way the old list did: the three irregulars, then a
-/// number stem behind `th`. A hyphenated `twenty-first` arrives as a
-/// spelled cardinal beside `first` and needs no rule of its own, and
-/// `growth` or `month` don't qualify, since no number stands in front
-/// of their `th`.
+/// Whether a folded word is an ordinal in the system the code
+/// holds. That system is digits plus the spelled numbers through
+/// quadrillion, `zeroth` and `dozenth` included because zero and a
+/// dozen stand in it, rather than stopping at `twelfth` the way the
+/// old list did: the three irregulars, then a number stem behind
+/// `th`. A hyphenated `twenty-first` arrives as a spelled cardinal
+/// beside `first` and needs no rule of its own, and `growth` or
+/// `month` don't qualify, since no number stands in front of their
+/// `th`. Anything that names a number outside that system — a larger
+/// or invented magnitude, an indeterminate ordinal, a Roman numeral
+/// — isn't a number to this check, and the tests price those beside
+/// the allowance rather than the sentence claiming numbers whole.
 fn is_ordinal(folded: &str) -> bool {
     const STEMS: &[&str] = &[
+        "zero",
+        "dozen",
         "four",
         "fif",
         "six",
@@ -4135,11 +4142,12 @@ fn is_number(word: &ScannedWord) -> bool {
 /// ending in `fold` counts the same way.
 ///
 /// The list below holds listed words, and it shouldn't be read as
-/// closing the classes it samples. Numbers are the system this
-/// code names whole; conditions and concessives, the adverbs that
-/// don't end in `ly`, dates, quantifiers and units aren't, because
-/// English doesn't need to coin a member for the list to miss an
-/// ordinary one it already had. `as long as` and `in case` condition
+/// closing the classes it samples. Even numbers stand only as far
+/// as the system the code holds — digits plus the spelled numbers
+/// through quadrillion — and conditions and concessives, the adverbs
+/// that don't end in `ly`, dates, quantifiers and units aren't
+/// closed either, because English doesn't need to coin a member for
+/// the list to miss an ordinary one it already had. `as long as` and `in case` condition
 /// a claim in words that also stand in honest prose, an inversion
 /// (`Had the gate passed`, `Were bookmarks to survive`) needs no
 /// conditional word at all, `by standup` and `at Christmas` date a
@@ -4189,7 +4197,8 @@ fn load_bearing_key(word: &ScannedWord) -> Option<String> {
     if word.raw.len() > 4 && word.raw.ends_with("fold") {
         return Some(format!("fold:{}", word.folded));
     }
-    // What's closed, as one list, because the check treats it alike:
+    // What's listed, as one list, because the check treats it alike
+    // without any of it closing the class it samples:
     // the draft's own stand, a definition's may travel once, and
     // nobody else's arrive. Entries are written as a reader knows
     // them and folded once below, so `refusing`, `doubled` and
@@ -4929,20 +4938,22 @@ fn gloss_added(old: &str, new: &str, definition: &Definition) -> bool {
 /// so up to three foreign content words pass where the definition's
 /// words carry the change.
 ///
-/// That allowance is the residual, and it should be read as a
-/// property rather than as a list of examples. Three words are
-/// enough to narrow a claim (`pinned bookmarks survive`), to
-/// attribute it (`Users claim`, `the team hopes`, `in theory`), to
-/// stand a short second claim beside it (`and users lost data`), or
-/// to deny it outright, since one foreign word does that work in
-/// `It is false that bookmarks survive` and `untrue`, `impossible`,
-/// `wrong` and `a myth` stand in the same place. Listing denial
-/// words would only move the boundary to the next spelling, so the
-/// claim stops here instead: a few foreign words can also condition
-/// or date a claim where the list doesn't reach (`as long as`, an
-/// inversion, `by standup`), and no rule short of refusing foreign
-/// words whole tells any of those from the glue a paraphrase
-/// needs.
+/// That allowance is the residual, and the sentence that names it
+/// has to be a property of the count rather than the powers somebody
+/// happened to probe, because each enumeration so far stopped short
+/// of the next ordinary word. Up to three foreign content words,
+/// together with the grammar the count doesn't charge for, can
+/// change what a claim asserts — its quantity included, wherever the
+/// listed words and immediate position don't reach — or stand a
+/// short claim beside it. One word does a surprising amount of that
+/// work in `It is false that bookmarks survive`, and the same frame
+/// takes a word that makes the fact uncertain, required or intended
+/// instead; `for everyone` moves a claim the other way from
+/// `pinned`, and `and so` charges the count nothing at all. Listing
+/// those words would only move the boundary to the next spelling,
+/// and no rule short of refusing foreign words whole tells any of
+/// them from the glue a paraphrase needs, so the tests pin spellings
+/// on each side and the claim stops at the property.
 /// The seven-word revenue story the shipped test refuses is refused
 /// for its length and its `doubled`; a three-word second claim isn't,
 /// which is what the sentence here used to claim otherwise.
@@ -4993,26 +5004,31 @@ fn added_words_are_the_packets(old: &str, new: &str, packet: &[Definition]) -> b
 /// with its definition's substance where it still stands there, or
 /// replaced by at least one definition word the rewrite added where
 /// it's gone. A changed answer that did none of that isn't a repair,
-/// however well shaped it is, and neither is one that glossed a term
-/// honestly while flipping the claim around it.
+/// however well shaped it is. Neither is one that changed the claim
+/// in a way the shape, position and listed words can see, which is a
+/// smaller promise than the sentence here used to make, since the
+/// allowance below can change a claim in ways none of them reach.
 ///
 /// What this can't judge stays named, and the biggest piece of it is
 /// a property rather than an example. Up to three foreign content
-/// words may ride on an honest gloss, so a claim can still be
-/// narrowed, attributed, given a short second claim beside it, or
-/// denied outright by one word (`It is false that …`), and a
-/// condition or a date the list doesn't hold can ride there too; an
-/// inserted `zeta` or a stranded antonym is the least of that.
+/// words may ride on an honest gloss, together with the grammar the
+/// count doesn't charge for, and that much can change what a claim
+/// asserts — its quantity included, wherever the listed words and
+/// immediate position don't reach — or stand a short claim beside
+/// it. `It is false that …` is one spelling of that and an inserted
+/// `zeta` is the least of it, so neither stands for the whole.
 /// A keyword's worth of definition words worked into a sentence in
 /// the wrong sense passes too, wherever the gloss attaches, because
 /// deciding sense is the second model call this pass exists not to
 /// make. The gloss can spend the draft's grammar where it re-supplies
 /// a token in a matching position, a packet hedge, negation or verb
 /// can be spent in the wrong run of the right sentence, and relative
-/// fragments, scope punctuation, a qualifier one noun
-/// away from its number that nobody listed, rarer comparatives,
-/// open quantifiers, roman numerals and a Cyrillic lookalike for
-/// `not` all stand beside them.
+/// fragments, scope punctuation, anything that names a number
+/// outside the digits and spelled system through quadrillion the
+/// code holds, and a Cyrillic lookalike for `not` all stand beside
+/// them; a quantity the list and adjacency don't reach isn't a
+/// second residual there, since the property above already carries
+/// it.
 /// [`claim_kept`], [`load_bearing_key`], [`placed_words`] and
 /// [`added_words_are_the_packets`] say which rule leaves which piece.
 ///
@@ -7933,10 +7949,10 @@ mod tests {
             stands(old, &new);
         }
 
-        // The allowance itself, through the real validator. Three
-        // foreign words narrow a claim, attribute it, deny it, or stand a short
-        // second claim beside it, and the changelog says exactly that
-        // instead of naming `zeta` as though nonsense were the limit.
+        // The allowance itself, through the real validator. What it
+        // can do is a property of the count rather than these
+        // spellings, and the changelog says that instead of naming
+        // `zeta` as though nonsense were the limit.
         let (draft, _, check, plan, unknowns) = repair_fixture();
         let glossed = draft.replace(
             "after quiesce [m:111]",
@@ -7981,14 +7997,17 @@ mod tests {
     }
 
     #[test]
-    fn the_list_names_what_it_holds_and_the_allowance_can_deny() {
+    fn the_list_names_what_it_holds_and_the_allowance_changes_the_claim() {
         // `#3464 daily-repair-pass`, the c54a delta review. Shape and
         // position weren't the problem; the claim was, since
         // conditions and dates stood as "genuinely closed" while
         // `as long as`, `on Fri` and `at midnight` walked past, a
         // qualifier one noun away from its number did the work of
         // `at least 5`, and every residual surface gave three foreign
-        // words three powers where one word can deny a claim. The
+        // words an enumerated few powers where one word can deny a
+        // claim; the round after that found the same frame hedging a
+        // fact, obliging it, widening it and causing it, which is why
+        // the sentence is a property of the count now. The
         // cheap ordinary members refuse here, and what the list
         // doesn't hold stands beside them as the priced residual,
         // through the real validator where the allowance is what's
@@ -8126,8 +8145,35 @@ mod tests {
         for new in [
             format!("The gate passed 5 checks combined during quiesce — {gloss} [m:111]."),
             format!("The gate passed 5 checks tops during quiesce — {gloss} [m:111]."),
+            format!("The gate passed 5 checks max during quiesce — {gloss} [m:111]."),
+            format!("The gate passed 5 checks and counting during quiesce — {gloss} [m:111]."),
         ] {
             stands(counted, &new);
+        }
+        // Numbers stand only as far as the system the code holds.
+        // Zero and a dozen are in it, so their ordinals refuse, while
+        // a number named any other way isn't a number to this check
+        // and rides the allowance like any other foreign word.
+        for inserted in ["zeroth", "dozenth"] {
+            refuses(
+                old,
+                &honest.replace(
+                    "Bookmarks survive",
+                    &format!("The {inserted} bookmarks survive"),
+                ),
+            );
+        }
+        for quantity in ["Quintillions of", "Zillions of", "Scores of", "IX"] {
+            stands(old, &format!("{quantity} {lower}"));
+        }
+        for inserted in ["quintillionth", "umpteenth"] {
+            stands(
+                old,
+                &honest.replace(
+                    "Bookmarks survive",
+                    &format!("The {inserted} bookmarks survive"),
+                ),
+            );
         }
         stands(
             "Bookmarks [m:111] survive a reload after quiesce.",
@@ -8150,10 +8196,13 @@ mod tests {
             &honest.replace("the cache writer", "the cache family writer"),
         );
 
-        // Denial, and the unlisted condition and date, through the
-        // real validator. One foreign word denies a claim outright,
-        // so the residual says that rather than listing denial words
-        // until the next spelling moves the boundary again.
+        // The allowance's reach, through the real validator. These
+        // spellings stand for a property of the count rather than
+        // closing it: the same frame that denies a fact also makes it
+        // uncertain or required, a few words widen it as readily as
+        // they narrow it, and the grammar that causes one clause from
+        // another charges the count nothing. Listing any of them
+        // would only move the boundary to the next spelling.
         let (draft, _, check, plan, unknowns) = repair_fixture();
         let glossed = draft.replace(
             "after quiesce [m:111]",
@@ -8197,6 +8246,36 @@ mod tests {
             (
                 "loads of",
                 glossed.replace("Bookmarks survive", "Loads of bookmarks survive"),
+            ),
+            (
+                "possible that",
+                glossed.replace("Bookmarks survive", "It is possible that bookmarks survive"),
+            ),
+            (
+                "required that",
+                glossed.replace("Bookmarks survive", "It is required that bookmarks survive"),
+            ),
+            (
+                "guaranteed that",
+                glossed.replace(
+                    "Bookmarks survive",
+                    "It is guaranteed that bookmarks survive",
+                ),
+            ),
+            (
+                "for everyone",
+                glossed.replace("a reload after", "a reload for everyone after"),
+            ),
+            (
+                "and so",
+                glossed.replace(
+                    "Bookmarks survive",
+                    "The writer flushed the cache and so bookmarks survive",
+                ),
+            ),
+            (
+                "scores of",
+                glossed.replace("Bookmarks survive", "Scores of bookmarks survive"),
             ),
         ] {
             assert_eq!(judge(&rewrite), Ok(()), "{why}: {rewrite}");
