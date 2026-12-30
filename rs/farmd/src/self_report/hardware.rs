@@ -37,29 +37,10 @@ mod linux {
                 ));
             }
         }
-        let nvidia = fs::metadata("/proc/driver/nvidia/gpus").is_ok();
-        let wsl_nvidia = wsl && fs::metadata("/usr/lib/wsl/lib/nvidia-smi").is_ok();
-        if nvidia || wsl_nvidia {
-            let program = if wsl_nvidia {
-                "/usr/lib/wsl/lib/nvidia-smi"
-            } else {
-                "nvidia-smi"
-            };
-            if let Some((model, bytes)) = super::super::said_bounded(
-                program,
-                &[
-                    "--query-gpu=name,memory.total",
-                    "--format=csv,noheader,nounits",
-                ],
-                "/",
-                Duration::from_secs(2),
-            )
-            .as_deref()
-            .and_then(nvidia_gpu)
-            {
-                result.gpu_model = Some(model);
-                result.gpu_vram_bytes = bytes;
-            }
+        // These are passive host reads. Executable GPU probes belong to the
+        // worker's configured CUDA check, which controls when they may run.
+        if !wsl && fs::metadata("/proc/driver/nvidia/gpus").is_ok() {
+            result.gpu_model = nvidia_model(std::path::Path::new("/proc/driver/nvidia/gpus"));
         } else if !wsl {
             // AMD drivers expose dedicated memory here. Only use a device's
             // own memory, never the configured farm cap or shared system RAM.
@@ -144,16 +125,15 @@ mod linux {
         result
     }
 
-    fn nvidia_gpu(text: &str) -> Option<(String, Option<u64>)> {
-        // The first adapter, as enumerated by the driver. Pair its model and
-        // dedicated memory rather than mixing one model with another's VRAM.
-        let (name, mib) = text.lines().next()?.rsplit_once(',')?;
-        let bytes = mib
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .and_then(|n| n.checked_mul(1 << 20));
-        Some((label(name)?, bytes.filter(|n| *n > 0)))
+    fn nvidia_model(devices: &std::path::Path) -> Option<String> {
+        let mut entries: Vec<_> = fs::read_dir(devices).ok()?.filter_map(Result::ok).collect();
+        entries.sort_unstable_by_key(|entry| entry.file_name());
+        entries.iter().find_map(|entry| {
+            fs::read_to_string(entry.path().join("information"))
+                .ok()?
+                .lines()
+                .find_map(|line| label(line.strip_prefix("Model:")?))
+        })
     }
 
     fn windows_hardware() -> Option<Hardware> {
@@ -280,18 +260,6 @@ $cpu = Get-CimInstance Win32_Processor
             assert_eq!(
                 linux_hardware("processor: 0\n", "", "").physical_cores,
                 None
-            );
-        }
-
-        #[test]
-        fn driver_memory_matches_the_reported_adapter() {
-            assert_eq!(
-                nvidia_gpu("Sample GPU, 16384\nOther GPU, 8192"),
-                Some(("Sample GPU".into(), Some(16 << 30)))
-            );
-            assert_eq!(
-                nvidia_gpu("Sample GPU, [N/A]"),
-                Some(("Sample GPU".into(), None))
             );
         }
 

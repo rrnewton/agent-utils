@@ -410,6 +410,7 @@ pub(crate) fn oci_runner_ad(oci: &shared::OciRunnerConfig) -> OciRunnerAd {
 struct CudaProbeState {
     status: &'static str,
     last_checked: Option<Instant>,
+    inventory: Option<(String, Option<u64>)>,
 }
 
 impl Default for CudaProbeState {
@@ -417,6 +418,7 @@ impl Default for CudaProbeState {
         Self {
             status: "pending",
             last_checked: None,
+            inventory: None,
         }
     }
 }
@@ -488,6 +490,23 @@ pub(crate) fn run_cuda_smoke_probe(probe: &shared::CudaProbeConfig) -> Result<St
     Ok(truncate_str(&clean_text(first), 200))
 }
 
+// The guarded default probe queries one CSV row per GPU. Keep the model
+// and memory together from the first row returned by that probe.
+fn default_cuda_inventory(detail: &str) -> Option<(String, Option<u64>)> {
+    let (model, memory) = detail.rsplit_once(',')?;
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let bytes = memory
+        .trim()
+        .strip_suffix("MiB")
+        .and_then(|mib| mib.trim().parse::<u64>().ok())
+        .and_then(|mib| mib.checked_mul(1 << 20))
+        .filter(|bytes| *bytes > 0);
+    Some((model.into(), bytes))
+}
+
 /// Refresh the CUDA smoke-test probe at startup or when idle between GPU jobs.
 /// NEVER runs while any GPU job is active on this worker.
 fn maybe_refresh_cuda_probe(ctx: &Ctx, running: &[RunningJob]) {
@@ -512,12 +531,18 @@ fn maybe_refresh_cuda_probe(ctx: &Ctx, running: &[RunningJob]) {
     match res {
         Ok(detail) => {
             st.status = "passed";
+            st.inventory = if probe.argv.is_empty() {
+                default_cuda_inventory(&detail)
+            } else {
+                None
+            };
             if prev != "passed" {
                 eprintln!("farmd worker: CUDA smoke-test probe PASSED ({detail})");
             }
         }
         Err(reason) => {
             st.status = "failed";
+            st.inventory = None;
             if prev != "failed" {
                 eprintln!(
                     "farmd worker: CUDA smoke-test probe FAILED — GPU eligibility gated off ({reason})"
@@ -1734,6 +1759,10 @@ fn self_report(ctx: &Ctx) -> SelfReport {
     let mut report = cache.observed.as_ref().map(|(_, r)| r.clone()).unwrap();
     if ctx.cfg.auto_update {
         report.update = cache.update.clone();
+    }
+    if let Some((model, bytes)) = &lock_recover(&ctx.cuda_probe).inventory {
+        report.hardware.gpu_model = Some(model.clone());
+        report.hardware.gpu_vram_bytes = *bytes;
     }
     report
 }
@@ -10192,6 +10221,19 @@ mod tests {
     }
 
     #[test]
+    fn guarded_default_probe_can_supply_gpu_inventory() {
+        assert_eq!(
+            default_cuda_inventory("Sample GPU, 16384 MiB"),
+            Some(("Sample GPU".into(), Some(16 << 30)))
+        );
+        assert_eq!(
+            default_cuda_inventory("Sample GPU, [N/A]"),
+            Some(("Sample GPU".into(), None))
+        );
+        assert_eq!(default_cuda_inventory("custom readiness message"), None);
+    }
+
+    #[test]
     fn cuda_smoke_probe_gates_gpu_eligibility_and_skips_active_gpu_jobs() {
         let dir = std::env::temp_dir().join(format!(
             "farmd-cuda-probe-test-{}-{}",
@@ -10383,6 +10425,13 @@ mod tests {
         maybe_refresh_cuda_probe(&ctx, &[]);
         assert!(marker.exists(), "CUDA probe should run once idle");
         assert_eq!(lock_recover(&ctx.cuda_probe).status, "passed");
+        assert!(lock_recover(&ctx.cuda_probe).inventory.is_none());
+
+        // Reporting is a reader, including a cold hardware inventory. It
+        // must never rerun the configured smoke test.
+        std::fs::remove_file(&marker).unwrap();
+        let _ = self_report(&ctx);
+        assert!(!marker.exists(), "reporting launched a CUDA probe");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

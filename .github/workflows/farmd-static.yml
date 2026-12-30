@@ -29,6 +29,8 @@ jobs:
       # doesn't bring a compiler for.
       - name: Install the musl C compiler
         run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Test the Linux worker and report command
+        run: cargo test --locked --manifest-path rs/Cargo.toml -p farmd --lib --test worker_report
       - name: Build static farmd
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
