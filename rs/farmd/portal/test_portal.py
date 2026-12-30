@@ -183,7 +183,7 @@ if len(args) >= 1 and args[0] == "fleet":
     if args[1] == "now":
         workers = [{{"id": f"w{{i:02}}", "online": i < 28}} for i in range(30)]
         print(json.dumps({{"now_ms": 1, "load": {{"workers_online": 28}}, "workers": workers, "waiting_for_approval": ["joining"], "registers_again": ["w01"]}}))
-    elif "broken" in args:
+    elif "training" in args:
         print("corrupt-record: /secret/path", file=sys.stderr)
         sys.exit(1)
     else:
@@ -1069,8 +1069,8 @@ def test_fleet_history_and_category_reach_farmd_only_when_valid(portal_env: Port
     assert machines == {"view": "machines", "args": []}
     _, load = _get_json(portal_env, "/api/fleet/load?window=7d")
     assert load == {"view": "load", "args": ["--window", "7d"]}
-    _, jobs = _get_json(portal_env, "/api/fleet/jobs?window=24h&category=self-play")
-    assert jobs["args"] == ["--window", "24h", "--category", "self-play"]
+    _, jobs = _get_json(portal_env, "/api/fleet/jobs?window=24h&category=selfplay")
+    assert jobs["args"] == ["--window", "24h", "--category", "selfplay"]
     for window in ("1h", "6h"):
         for view in ("load", "jobs"):
             status, reply = _get_json(portal_env, f"/api/fleet/{view}?window={window}")
@@ -1079,12 +1079,12 @@ def test_fleet_history_and_category_reach_farmd_only_when_valid(portal_env: Port
     _, everything = _get_json(portal_env, "/api/fleet/jobs?category=")
     assert everything["args"] == ["--window", "24h"]
     calls = len(_fleet_calls(portal_env))
-    for bad in ("load?window=1y", "jobs?category=a%20b", "jobs?category=" + "x" * 65, "jobs?window=24h%0a"):
+    for bad in ("load?window=1y", "jobs?category=sample-build", "jobs?category=self-play", "jobs?category=a%20b", "jobs?category=" + "x" * 65, "jobs?window=24h%0a"):
         status, _ = _get_json(portal_env, f"/api/fleet/{bad}")
         assert status == 400, bad
     assert len(_fleet_calls(portal_env)) == calls, "a refused request still ran farmd"
     assert _get_json(portal_env, "/api/fleet/secrets")[0] == 404
-    status, failed = _get_json(portal_env, "/api/fleet/jobs?category=broken")
+    status, failed = _get_json(portal_env, "/api/fleet/jobs?category=training")
     assert status == 502
     assert "secret" not in str(failed)
 

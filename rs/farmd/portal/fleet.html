@@ -189,7 +189,7 @@
         <div class="tiles" id="job-tiles"></div>
         <p class="hint" id="cpu-note"></p>
         <div class="charts" id="job-charts"></div>
-        <h3 style="margin-top:1rem" id="categories-title">By category</h3>
+        <h3 style="margin-top:1rem" id="categories-title">Finished jobs by category</h3>
         <div class="panel scroll"><table id="categories" aria-labelledby="categories-title"></table></div>
         <h3 style="margin-top:1rem" id="recent-title">Recent jobs</h3>
         <div class="filters">
@@ -199,7 +199,14 @@
             <option value="could_not_run">Could not run</option><option value="cancelled">Cancelled</option>
             <option value="aborted">Aborted</option></select>
         </div>
-        <div class="panel scroll"><table id="recent" aria-labelledby="recent-title"></table></div>
+        <div class="panel">
+          <div class="scroll"><table id="recent" aria-labelledby="recent-title"></table></div>
+          <div class="pager" aria-label="Recent jobs pages">
+            <button type="button" id="recent-prev" disabled>Previous jobs</button>
+            <span id="recent-page-label" role="status"></span>
+            <button type="button" id="recent-next" disabled>Next jobs</button>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -230,14 +237,20 @@
     const HOUR_MS = 3600000;
     const GIB = 2 ** 30;
     const TABS = ["overview", "workers", "jobs", "history"];
+    const CATEGORIES = ["ci", "benchmark", "training", "selfplay", "build", "other"];
+    const OLD_CATEGORIES = { "ci-validation": "ci", "benchmarks-soak": "benchmark",
+      "self-play": "selfplay", uncategorized: "other" };
+    const RECENT_PAGE_SIZE = 10;
     const WINDOW_HOURS = { "1h": 1, "6h": 6, "24h": 24, "7d": 168 };
     function route(hash) {
       const params = new URLSearchParams(hash.slice(1));
-      const tab = params.get("tab"), window = params.get("window"), category = params.get("category");
+      const tab = params.get("tab"), window = params.get("window");
+      const rawCategory = params.get("category");
+      const category = Object.hasOwn(OLD_CATEGORIES, rawCategory) ? OLD_CATEGORIES[rawCategory] : rawCategory;
       return {
         tab: TABS.includes(tab) ? tab : "overview",
         window: Object.hasOwn(WINDOW_HOURS, window) ? window : "24h",
-        category: /^[a-zA-Z0-9._-]{1,64}$/.test(category || "") ? category : "",
+        category: CATEGORIES.includes(category) ? category : "",
       };
     }
     function fragment(state) {
@@ -728,6 +741,7 @@
       could_not_run: "Could not run", aborted: "Aborted" };
 
     let recentJobs = [];
+    let recentPage = 1;
     async function loadJobs(current, signal) {
       const wanted = view.category;
       const data = await get(`/api/fleet/jobs?window=${view.window}` +
@@ -787,19 +801,27 @@
       const rows = recentJobs.filter((j) => (!result || j.state === result) &&
         (!search || [j.id, j.label, j.worker, j.profile, j.category]
           .some((value) => value?.toLowerCase().includes(search))));
+      const pages = Math.max(1, Math.ceil(rows.length / RECENT_PAGE_SIZE));
+      recentPage = Math.min(recentPage, pages);
+      const first = (recentPage - 1) * RECENT_PAGE_SIZE;
+      const page = rows.slice(first, first + RECENT_PAGE_SIZE);
+      $("recent-prev").disabled = recentPage <= 1;
+      $("recent-next").disabled = recentPage >= pages;
+      $("recent-page-label").textContent = rows.length
+        ? `${first + 1}–${first + page.length} of ${rows.length} · page ${recentPage} of ${pages}` : "";
       table($("recent"), [
         ["Job", false, (j) => el("span", { title: j.id, text: j.label })],
         ["Result", false, (j) => el("span", {
           class: "state" + (j.state === "succeeded" ? " good" : j.state === "failed" || j.state === "could_not_run" ? " bad" : ""),
           text: STATE_WORDS[j.state] || j.state })],
-        ["Category", false, (j) => j.category || "uncategorized"],
+        ["Category", false, (j) => j.category],
         ["Profile", false, (j) => j.profile],
         ["Worker", false, (j) => j.worker || "—"],
         ["Finished", false, (j) => when(j.finished_ms, true)],
         ["Run time", true, (j) => span(j.run_ms)],
         ["Cores", true, (j) => figure(j.cpu_millicores / 1000, 1)],
         ["GPU", false, (j) => j.gpu ? "yes" : "no"],
-      ], rows, search || result ? "No recent jobs match your filters." : "No jobs finished in this period.");
+      ], page, search || result ? "No recent jobs match your filters." : "No jobs finished in this period.");
     }
 
     const problems = new Map();
@@ -856,6 +878,7 @@
           targets.forEach((id) => $(id).classList.remove("loading"));
         }
       }
+      if (view.window !== next.window || view.category !== next.category) recentPage = 1;
       Object.assign(view, next);
       for (const link of document.querySelectorAll("[data-tab]")) {
         const tab = link.dataset.tab;
@@ -881,8 +904,14 @@
       b.addEventListener("click", () => choose({ window: b.dataset.window }));
     }
     $("category").addEventListener("change", (ev) => choose({ category: ev.target.value }));
-    $("job-search").addEventListener("input", renderRecent);
-    $("job-result").addEventListener("change", renderRecent);
+    function resetRecent() {
+      recentPage = 1;
+      renderRecent();
+    }
+    $("job-search").addEventListener("input", resetRecent);
+    $("job-result").addEventListener("change", resetRecent);
+    $("recent-prev").addEventListener("click", () => { recentPage -= 1; renderRecent(); });
+    $("recent-next").addEventListener("click", () => { recentPage += 1; renderRecent(); });
     $("machine-dialog").addEventListener("close", () => detailRequest?.abort());
     $("prev").addEventListener("click", () => { view.page -= 1; workers(); });
     $("next").addEventListener("click", () => { view.page += 1; workers(); });

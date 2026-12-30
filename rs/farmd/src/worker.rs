@@ -10561,7 +10561,7 @@ mod tests {
             approval_ref: None,
             validate: None,
             placement: "foreground".into(),
-            category: Some("self-play".into()),
+            category: Some("selfplay".into()),
             oci_image: img.map(String::from),
             caches: vec![],
         };

@@ -35,13 +35,20 @@ const workers = [
   },
 ];
 const run = { median: 12000, p95: 18000, max: 18000 };
-const totals = { total: 2, succeeded: 1, failed: 1, could_not_run: 0,
-  cancelled: 0, aborted: 0, cpu_hours: 1, gpu_hours: 0, run_ms: run };
+const tally = (jobs) => ({
+  total: jobs.length, succeeded: jobs.filter((job) => job.state === "succeeded").length,
+  failed: jobs.filter((job) => job.state === "failed").length,
+  could_not_run: 0, cancelled: 0, aborted: 0, cpu_hours: 1, gpu_hours: 0, run_ms: run,
+});
 const recent = [
   { id: "job-1", label: "Build app", state: "succeeded", category: "build", profile: "build",
     finished_ms: now, run_ms: 12000, cpu_millicores: 2000, worker: "render-2" },
-  { id: "job-2", label: "Build docs", state: "failed", category: "docs", profile: "build",
+  { id: "job-2", label: "Build docs", state: "failed", category: "benchmark", profile: "build",
     finished_ms: now - 1000, run_ms: 18000, cpu_millicores: 1000, worker: "legacy-1" },
+  ...Array.from({ length: 10 }, (_, i) => ({
+    id: `job-p${i}`, label: `Package ${i}`, state: "succeeded", category: "build", profile: "build",
+    finished_ms: now - 2000 - i, run_ms: 12000, cpu_millicores: 1000, worker: "render-2",
+  })),
 ];
 
 async function fixture(t, hash = "", viewport) {
@@ -85,10 +92,14 @@ async function fixture(t, hash = "", viewport) {
         break;
       case "/api/fleet/jobs": {
         const category = query.get("category");
-        json = { now_ms: now, overall: totals, timeline_step_ms: 300000,
-          timeline: [{ t_ms: now - 300000, finished: 2, succeeded: 1, cpu_hours: 1 }],
-          categories: ["build", "docs"].map((name) => ({ ...totals, category: name, running: 0, queued: 0 })),
-          recent: recent.filter((job) => !category || job.category === category) };
+        const jobs = recent.filter((job) => !category || job.category === category);
+        const overall = tally(jobs);
+        json = { now_ms: now, overall, timeline_step_ms: 300000,
+          timeline: [{ t_ms: now - 300000, finished: overall.total, succeeded: overall.succeeded, cpu_hours: 1 }],
+          categories: ["build", "benchmark"].map((name) => ({
+            ...tally(recent.filter((job) => job.category === name)), category: name, running: 0, queued: 0,
+          })),
+          recent: jobs };
         break;
       }
     }
@@ -145,9 +156,9 @@ test("Worker search and job filters preserve the selected range across linkable 
   assert.doesNotMatch(await page.locator("#recent tbody").innerText(), /Build app/);
   await page.getByRole("searchbox", { name: "Find recent jobs" }).fill("render-2");
   await page.getByText("No recent jobs match your filters.").waitFor();
-  await page.locator("#categories").getByRole("button", { name: "docs" }).click();
-  await page.getByRole("heading", { name: "Recent jobs in docs" }).waitFor();
-  assert.ok(seen.includes("/api/fleet/jobs?window=1h&category=docs"));
+  await page.locator("#categories").getByRole("button", { name: "benchmark" }).click();
+  await page.getByRole("heading", { name: "Recent jobs in benchmark" }).waitFor();
+  assert.ok(seen.includes("/api/fleet/jobs?window=1h&category=benchmark"));
 
   await page.getByRole("link", { name: "History", exact: true }).click();
   await Promise.all([
@@ -156,7 +167,7 @@ test("Worker search and job filters preserve the selected range across linkable 
   ]);
   await page.getByRole("heading", { name: "CPU capacity reserved (%)" }).waitFor();
   await page.getByRole("heading", { name: "render-2" }).waitFor();
-  assert.equal(new URL(page.url()).hash, "#tab=history&window=6h&category=docs");
+  assert.equal(new URL(page.url()).hash, "#tab=history&window=6h&category=benchmark");
   assert.ok(seen.includes("/api/fleet/load?window=6h"));
   await page.goBack();
   await page.waitForFunction(() => document.querySelector('[data-window="1h"]').getAttribute("aria-pressed") === "true");
@@ -168,4 +179,18 @@ test("Unknown hash choices fall back to Overview and the default range", async (
   await page.locator("#machines").getByRole("button", { name: "render-2" }).waitFor();
   assert.equal(await page.getByRole("link", { name: "Overview", exact: true }).getAttribute("aria-current"), "page");
   assert.equal(await page.getByRole("button", { name: "Last 24 hours" }).getAttribute("aria-pressed"), "true");
+});
+
+test("Recent jobs paginate after filtering and reset to the first page", async (t) => {
+  const { page } = await fixture(t, "#tab=jobs&window=1h");
+  await page.getByText("1–10 of 12 · page 1 of 2").waitFor();
+  assert.equal(await page.locator("#recent tbody tr").count(), 10);
+  await page.getByRole("button", { name: "Next jobs" }).click();
+  await page.getByText("11–12 of 12 · page 2 of 2").waitFor();
+  assert.equal(await page.locator("#recent tbody tr").count(), 2);
+  await page.getByRole("searchbox", { name: "Find recent jobs" }).fill("docs");
+  await page.locator("#recent-page-label").getByText("1–1 of 1 · page 1 of 1").waitFor();
+  assert.equal(await page.locator("#recent tbody tr").count(), 1);
+  assert.match(await page.locator("#recent tbody").innerText(), /Build docs.*benchmark/s);
+  assert.equal(await page.getByRole("button", { name: "Next jobs" }).isDisabled(), true);
 });

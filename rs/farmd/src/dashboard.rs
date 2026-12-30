@@ -82,7 +82,7 @@ pub(crate) struct JobRow {
     pub(crate) gpu: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) started_ms: Option<u64>,
-    /// The submitter's own word for this kind of work.
+    /// A reporting category, which older servers may send as a free-form label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) category: Option<String>,
 }
@@ -970,19 +970,75 @@ fn control_buttons(
     out
 }
 
+fn local_worker(d: &Dashboard) -> Option<&crate::health::WorkerItem> {
+    let id = d.jobs_worker.as_deref()?;
+    d.health
+        .workers
+        .as_ref()?
+        .items
+        .iter()
+        .find(|w| !w.stale && w.id == id)
+}
+
+fn current_jobs(d: &Dashboard, worker: &str) -> String {
+    use crate::shared::{effective_category, job_name};
+    let entries: String = d
+        .job_rows
+        .iter()
+        .filter(|j| j.state == "running" && j.worker.as_deref() == Some(worker))
+        .map(|j| {
+            let category = effective_category(j.category.as_deref(), &j.profile, &j.class);
+            let name = job_name(&j.label, &j.id, j.category.as_deref());
+            let cpu = j
+                .cpu_millicores
+                .map_or_else(|| "Unknown".into(), cores_decimal);
+            let ram = j.memory_bytes.map_or_else(|| "Unknown".into(), bytes);
+            let gpu = match j.gpu {
+                Some(true) => "Requested",
+                Some(false) => "None",
+                None => "Unknown",
+            };
+            format!(
+                "<li><strong>{}</strong><span class=\"tag\">{category}</span>\
+            <span class=\"muted\">CPU {} · RAM {} · GPU {gpu}</span></li>",
+                esc(&name),
+                esc(&cpu),
+                esc(&ram)
+            )
+        })
+        .collect();
+    if entries.is_empty() {
+        String::new()
+    } else {
+        format!("<section class=\"current-jobs\"><h3>Running jobs</h3><ul>{entries}</ul></section>")
+    }
+}
+
 fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> String {
     let h = &d.health;
     let eff = ctrl.effective(now);
     let default_policy = crate::policy::ModePolicy::default();
     let policy = d.mode_policy.as_ref().unwrap_or(&default_policy);
-    let running = if d.jobs_worker.is_some() {
-        d.job_rows.iter().filter(|j| j.state == "running").count() as u64
-    } else {
-        h.jobs.as_ref().map_or(0, |j| j.by_state.running)
-    };
-    let queued = d
-        .jobs_queued
-        .unwrap_or_else(|| h.jobs.as_ref().map_or(0, |j| j.by_state.queued));
+    let worker = local_worker(d);
+    let worker_id = d.jobs_worker.as_deref();
+    let running = worker_id.map_or_else(
+        || h.jobs.as_ref().map_or(0, |j| j.by_state.running),
+        |id| {
+            let listed = d
+                .job_rows
+                .iter()
+                .filter(|j| j.state == "running" && j.worker.as_deref() == Some(id))
+                .count() as u64;
+            listed.max(worker.map_or(0, |w| w.running))
+        },
+    );
+    let queued = d.jobs_queued.unwrap_or_else(|| {
+        if worker_id.is_some() {
+            0
+        } else {
+            h.jobs.as_ref().map_or(0, |j| j.by_state.queued)
+        }
+    });
     let presence = d.user_presence.clone().or_else(|| {
         (d.source == "live")
             .then(|| crate::tray::probe_user_presence_with_policy(&eff, policy, now))
@@ -1015,51 +1071,33 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
         "No farm jobs running".into()
     };
 
-    let mut metrics = String::new();
-    if let Some(cap) = &d.local_capacity {
-        let gov_line = h.local.governor.as_ref().map(|g| {
-            let cpu_pct = if eff.mode == "paused" {
-                0
-            } else {
-                g.cpu_percent.unwrap_or(100)
-            };
-            let ext_cpu = g
-                .external_cpu_percent
-                .map(|e| format!(" · other apps {e}%"))
-                .unwrap_or_default();
-            format!(
-                "<div class=\"metric-box\">\
-                 <div class=\"metric-head\"><span>This machine CPU</span>\
-                 <strong title=\"Governor floor {}% to ceiling {}% of configured CPU\">{cpu_pct}%</strong></div>\
-                 {}<div class=\"metric-sub\" title=\"CPU used by non-farm apps on this machine\">{} configured{ext_cpu}</div></div>",
-                g.limits.cpu_floor_percent,
-                g.limits.cpu_ceiling_percent,
-                bar(cpu_pct, 100),
-                cores(cap.cpu_millicores)
-            )
-        });
-        if let Some(line) = gov_line {
-            metrics.push_str(&line);
-        } else {
-            metrics.push_str(&format!(
-                "<div class=\"metric-box\"><div class=\"metric-head\"><span>This machine</span>\
-                 <strong>{} · {}</strong></div><div class=\"metric-sub\">{} slots configured</div></div>",
-                cores(cap.cpu_millicores),
-                bytes(cap.memory_bytes),
-                cap.slots
-            ));
-        }
-    }
-    let own_worker = h.workers.as_ref().and_then(|w| {
-        let mut online = w.items.iter().filter(|i| !i.stale);
-        match &d.jobs_worker {
-            Some(id) => online.find(|i| i.id == *id),
-            None => online.find(|i| i.budget_reason.is_some() || i.gpu_memory_bytes.is_some()),
-        }
-    });
-    if let Some(worker) = own_worker {
-        metrics.push_str(&worker_boxes(d, worker, running));
-    }
+    let metrics = if let Some(worker) = worker {
+        worker_boxes(d, worker, running)
+    } else if let Some(cap) = &d.local_capacity {
+        let cpu = h.local.governor.as_ref().map_or_else(
+            || format!("{} configured", cores(cap.cpu_millicores)),
+            |g| {
+                format!(
+                    "{}% of {} configured",
+                    if eff.mode == "paused" {
+                        0
+                    } else {
+                        g.cpu_percent.unwrap_or(100)
+                    },
+                    cores(cap.cpu_millicores)
+                )
+            },
+        );
+        format!(
+            "<div class=\"metric-box\"><div class=\"metric-head\"><span>CPU</span><strong>{cpu}</strong></div>\
+             <div class=\"metric-sub\">{} slots configured</div></div>\
+             <div class=\"metric-box\"><div class=\"metric-head\"><span>RAM</span><strong>{} configured</strong></div></div>",
+            cap.slots, bytes(cap.memory_bytes)
+        )
+    } else {
+        String::new()
+    };
+    let running_list = worker_id.map_or_else(String::new, |id| current_jobs(d, id));
 
     let presence_line = presence
         .as_ref()
@@ -1067,13 +1105,6 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
         .map_or_else(String::new, |p| {
             format!("<div class=\"presence-readout\">{}</div>", esc(&p.label))
         });
-    let legend = "<div class=\"color-legend\" aria-label=\"Icon color legend\">\
-        <span>Icon colors:</span>\
-        <span class=\"legend-item\"><span class=\"dot green\"></span>Running (Full)</span>\
-        <span class=\"legend-item\"><span class=\"dot amber\"></span>Light / throttled</span>\
-        <span class=\"legend-item\"><span class=\"dot grey\"></span>Connected, no jobs or paused</span>\
-        <span class=\"legend-item\"><span class=\"dot red\"></span>Offline / error</span>\
-        </div>";
     format!(
         "<section class=\"hero\">\
          <div class=\"hero-top\">\
@@ -1081,7 +1112,7 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
            {}\
          </div>\
          <div class=\"metrics-row\">{metrics}</div>\
-         {legend}\
+         {running_list}\
          </section>",
         esc(&effective_pill),
         esc(&headline),
@@ -1146,26 +1177,24 @@ fn worker_boxes(d: &Dashboard, w: &crate::health::WorkerItem, running: u64) -> S
         Some("pending") => " · CUDA probe pending",
         _ => "",
     };
-    let gpu_bit = match (caps, w.free_gpu_memory_bytes, w.gpu_memory_bytes) {
-        (Some(cap), _, _) if cap.gpu_memory_bytes.is_some() => {
-            let vram = bytes(cap.gpu_memory_bytes.unwrap_or(0));
+    let gpu = match (caps, w.free_gpu_memory_bytes, w.gpu_memory_bytes) {
+        (Some(cap), _, _) if cap.gpu_memory_bytes.is_some() => Some((
+            format!("{} VRAM limit", bytes(cap.gpu_memory_bytes.unwrap_or(0))),
             if cap.gpu_compute_percent == 0 {
-                format!(" · GPU compute paused · {vram} VRAM limit{cuda_bit}")
+                format!("GPU compute paused{cuda_bit}")
             } else {
-                format!(
-                    " · {vram} VRAM limit · {}% GPU compute duty{cuda_bit}",
-                    cap.gpu_compute_percent
-                )
-            }
-        }
-        (_, Some(free), Some(total)) if total > 0 => {
-            format!(
-                " · {} of {} GPU offered{cuda_bit}",
-                bytes(free),
-                bytes(total)
-            )
-        }
-        _ => cuda_bit.to_string(),
+                format!("{}% GPU compute duty{cuda_bit}", cap.gpu_compute_percent)
+            },
+        )),
+        (_, Some(free), Some(total)) if total > 0 => Some((
+            format!("{} of {} VRAM available", bytes(free), bytes(total)),
+            cuda_bit.trim_start_matches(" · ").to_string(),
+        )),
+        _ if !cuda_bit.is_empty() => Some((
+            "VRAM unknown".into(),
+            cuda_bit.trim_start_matches(" · ").into(),
+        )),
+        _ => None,
     };
     let cap_label = if caps.is_some() {
         "mode cap".into()
@@ -1176,11 +1205,6 @@ fn worker_boxes(d: &Dashboard, w: &crate::health::WorkerItem, running: u64) -> S
         format!(" · {running} jobs running above the current offer")
     } else {
         String::new()
-    };
-    let machine = if w.id.is_empty() {
-        "This machine".to_string()
-    } else {
-        format!("This machine ({})", w.id)
     };
     let metric = |title: &str,
                   used: u64,
@@ -1211,19 +1235,19 @@ fn worker_boxes(d: &Dashboard, w: &crate::health::WorkerItem, running: u64) -> S
             ),
         )
     };
-    metric(
-        &format!("{machine} — job CPUs"),
+    let mut metrics = metric(
+        "CPU",
         cpu,
         cpu_offered,
         cores_decimal,
         true,
         &format!(
-            "Offering {} of {} ({cap_label}){gpu_bit}{above_offer}",
+            "Offering {} of {} ({cap_label}){above_offer}",
             cores_decimal(cpu_offered),
             cores(w.cpu_millicores)
         ),
     ) + &metric(
-        &format!("{machine} — job RAM"),
+        "RAM",
         mem,
         mem_offered,
         bytes,
@@ -1232,7 +1256,14 @@ fn worker_boxes(d: &Dashboard, w: &crate::health::WorkerItem, running: u64) -> S
             "Reserved by running jobs · {} configured",
             bytes(w.memory_bytes)
         ),
-    )
+    );
+    if let Some((value, note)) = gpu {
+        metrics.push_str(&format!(
+            "<div class=\"metric-box\"><div class=\"metric-head\"><span>GPU</span><strong>{value}</strong></div>\
+             <div class=\"metric-sub\">{note}</div></div>"
+        ));
+    }
+    metrics
 }
 
 /// One filter above the jobs table, listing the values its rows have.
@@ -1296,7 +1327,7 @@ fn jobs_table(rows: &[&JobRow], with_log: bool) -> String {
     out += "<th></th></tr></thead><tbody>";
     let number = |v: Option<u64>| v.map_or_else(String::new, |n| n.to_string());
     for r in rows {
-        let name = if r.label.is_empty() { &r.id } else { &r.label };
+        let name = crate::shared::job_name(&r.label, &r.id, r.category.as_deref());
         let started = r
             .running_ms
             .map_or_else(|| "—".to_string(), |ms| format!("{} ago", duration(ms)));
@@ -1334,7 +1365,7 @@ fn jobs_table(rows: &[&JobRow], with_log: bool) -> String {
             ram_n = number(r.memory_bytes),
             start_n = number(r.started_ms),
             id = esc(&r.id),
-            name = esc(name),
+            name = esc(&name),
             tag = if r.state == "running" { " ok" } else { "" },
             cpu = r.cpu_millicores.map_or_else(|| "—".into(), cores),
             ram = r
@@ -1644,9 +1675,16 @@ pub(crate) fn render(d: &Dashboard) -> String {
                 esc(&host)
             )
         });
+    let machine = d
+        .jobs_worker
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map_or_else(String::new, |id| {
+            format!("<p class=\"machine-name\">Machine: {}</p>", esc(id))
+        });
     out.push_str(&format!(
         "<header class=\"page-header\" data-generated-ms=\"{}\" data-source=\"{}\">\
-         <div class=\"brand\">{}<div><h1>{}</h1>\
+         <div class=\"brand\">{}<div><h1>{}</h1>{machine}\
          <div class=\"sub-meta\">Auto-refreshes every 5 s · Updated <time class=\"local-time\" data-ms=\"{}\">{}</time>{}{}</div></div></div>\
          <div class=\"header-right\">{portal}\
            <button type=\"button\" class=\"ctrl-btn\" data-open-settings=\"1\" title=\"Choose what the farm may use while you are away or present\">⚙ Settings</button>\
@@ -1691,7 +1729,7 @@ pub(crate) fn render(d: &Dashboard) -> String {
         ));
         if let Some(cap) = &d.local_capacity {
             out.push_str(&format!(
-                "<section><h2>This machine</h2>\
+                "<section><h2>Configured capacity</h2>\
                  <div class=\"metrics-row\"><div class=\"metric-box\">\
                  <div class=\"metric-head\"><span>Configured capacity</span>\
                  <strong>{} · {}</strong></div>\
@@ -2961,7 +2999,7 @@ mod tests {
             "data-category=\"training\" data-class=\"batch\" data-profile=\"gpu-train\" data-gpu=\"1\" \
              data-cpu=\"4000\" data-ram=\"2147483648\" data-start=\"1000\"",
             "<option value=\"training\">training</option>",
-            "<option value=\"uncategorized\">uncategorized</option>",
+            "<option value=\"ci\">ci</option>",
             "<select data-job-filter=\"state\"><option value=\"\">All</option><option value=\"queued\">",
             "data-sort=\"ram\"",
             "data-sort=\"start\"",
@@ -2969,6 +3007,13 @@ mod tests {
         ] {
             assert!(page.contains(said), "{said} missing: {page}");
         }
+        assert_eq!(page.matches("Machine: wg").count(), 1);
+        assert!(page.contains("<h3>Running jobs</h3>"), "{page}");
+        assert!(
+            page.contains("CPU 4.0 CPUs · RAM 2.0 GiB · GPU Requested"),
+            "{page}"
+        );
+        assert!(!page.contains("Icon colors"));
         d.job_rows[0].category = Some("\"><script>".into());
         assert!(!render(&d).contains("<script>"));
     }
@@ -3046,14 +3091,14 @@ MemAvailable: 1248 kB"
     }
 
     #[test]
-    fn the_no_worker_panels_advise_only_where_a_worker_exists() {
+    fn a_dashboard_without_worker_details_has_no_orphaned_legend() {
         let page = render(&build(
             fixture_doc("busy").health,
             None,
             storage_not_configured(),
         ));
         assert!(page.contains("Auto-refreshes every 5 s"), "{page}");
-        assert!(page.contains("Icon colors:"), "{page}");
+        assert!(!page.contains("Icon colors:"), "{page}");
     }
 
     #[test]
@@ -3132,6 +3177,29 @@ MemAvailable: 1248 kB"
             ],
             items_omitted: 0,
         });
+        let mut unbound = doc.clone();
+        let totals = &mut unbound.health.jobs.as_mut().unwrap().by_state;
+        totals.running = 2;
+        totals.queued = 5;
+        for id in ["desk1", "srv1"] {
+            unbound.job_rows.push(JobRow {
+                id: format!("job-{id}"),
+                label: format!("Job on {id}"),
+                state: "running".into(),
+                worker: Some(id.into()),
+                ..JobRow::default()
+            });
+        }
+        let unbound_page = render(&unbound);
+        assert!(unbound_page.contains("Running 2 jobs"));
+        assert!(unbound_page.contains("Job on desk1"));
+        assert!(unbound_page.contains("Job on srv1"));
+        assert!(!unbound_page.contains("Machine:"));
+        assert!(!unbound_page.contains("current-jobs"));
+        unbound.job_rows.clear();
+        let summary = render(&unbound);
+        assert!(summary.contains("<span class=\"big\">5</span> <span class=\"muted\">queued"));
+        doc.jobs_worker = Some("desk1".into());
         let page = render(&doc);
         assert!(
             page.contains("0.0 CPUs allocated · 8.0 CPUs offered"),
@@ -3159,8 +3227,14 @@ MemAvailable: 1248 kB"
         assert!(page.contains("Can't reach the farm at"), "{page}");
         assert!(page.contains("backend-unreachable"), "{page}");
         let busy = render(&fixture_doc("busy"));
-        assert!(busy.contains("dot green"), "{busy}");
-        assert!(busy.contains("This machine CPU"), "{busy}");
+        let busy_header = busy.split_once("</header>").unwrap().0;
+        // Live presence can put a busy machine in either Full or Light mode.
+        assert!(
+            busy_header.contains("class=\"dot green\"")
+                || busy_header.contains("class=\"dot amber\""),
+            "{busy_header}"
+        );
+        assert!(busy.contains("<span>CPU</span>"), "{busy}");
         assert!(busy.contains("Local storage tiers"), "{busy}");
         let deg = render(&fixture_doc("degraded"));
         assert!(deg.contains("dot amber"), "{deg}");

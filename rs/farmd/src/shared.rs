@@ -563,39 +563,76 @@ impl WorkerConfig {
     }
 }
 
-/// How jobs submitted without an explicit category and with an unrecognized profile are shown.
-pub(crate) const UNCATEGORIZED: &str = "uncategorized";
+fn canonical_category(name: &str) -> Option<&'static str> {
+    crate::JOB_CATEGORIES
+        .into_iter()
+        .find(|category| *category == name)
+}
 
-/// Infer a stable workload category when a job was submitted without an explicit `--category`.
-///
-/// Maps known farm profiles (`selfplay-*`, `nn-train-*`/`lineage-*`, `validate-*`, `soak-*`/`*bench*`/`*ladder*`/`*probe*`)
-/// into canonical buckets so real production jobs do not pile up under `"uncategorized"`.
-pub(crate) fn effective_category<'a>(
-    category: Option<&'a str>,
+/// Map older free-form categories and untagged jobs into the same six
+/// reporting buckets used by new submissions. An explicit valid category wins.
+pub(crate) fn effective_category(
+    category: Option<&str>,
     profile: &str,
-    _class: &str,
-) -> &'a str {
-    if let Some(c) = category.map(str::trim).filter(|c| !c.is_empty()) {
-        if c.eq_ignore_ascii_case("selfplay") || c.eq_ignore_ascii_case("self-play") {
-            return "self-play";
+    class: &str,
+) -> &'static str {
+    fn infer(name: &str) -> Option<&'static str> {
+        let name = name.to_ascii_lowercase();
+        let tokens: Vec<_> = name.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+        let has = |words: &[&str]| tokens.iter().any(|token| words.contains(token));
+        if name.contains("self-play") || has(&["selfplay"]) {
+            Some("selfplay")
+        } else if has(&[
+            "benchmark",
+            "benchmarks",
+            "bench",
+            "soak",
+            "ladder",
+            "probe",
+            "tourney",
+            "tournament",
+        ]) {
+            Some("benchmark")
+        } else if has(&["puzzle", "puzzles"]) {
+            Some("ci")
+        } else if has(&["build", "compile", "package"]) {
+            Some("build")
+        } else if has(&[
+            "ci",
+            "check",
+            "checks",
+            "test",
+            "tests",
+            "validate",
+            "validation",
+        ]) {
+            Some("ci")
+        } else if has(&["train", "training", "lineage", "nn"]) {
+            Some("training")
+        } else {
+            canonical_category(&name)
         }
-        return c;
     }
-    let p = profile.to_ascii_lowercase();
-    if p.starts_with("selfplay") || p.contains("-selfplay") {
-        "self-play"
-    } else if p.contains("train") || p.contains("lineage") || p.starts_with("nn-") {
-        "training"
-    } else if p.starts_with("validate") || p.contains("ci-") {
-        "ci-validation"
-    } else if p.contains("soak")
-        || p.contains("bench")
-        || p.contains("ladder")
-        || p.contains("probe")
-    {
-        "benchmarks-soak"
-    } else {
-        UNCATEGORIZED
+
+    category
+        .and_then(|name| canonical_category(name).or_else(|| infer(name)))
+        .or_else(|| infer(profile))
+        .or_else(|| infer(class))
+        .unwrap_or("other")
+}
+
+/// Preserve a former free-form category as part of the displayed job name.
+/// Durable specs and their idempotency hashes keep the original bytes.
+pub(crate) fn job_name<'a>(
+    label: &'a str,
+    id: &'a str,
+    category: Option<&'a str>,
+) -> std::borrow::Cow<'a, str> {
+    match category.filter(|c| !c.is_empty() && canonical_category(c).is_none()) {
+        Some(old) if label.is_empty() || label == old => old.into(),
+        Some(old) => format!("{label} · {old}").into(),
+        None if label.is_empty() => id.into(),
+        None => label.into(),
     }
 }
 

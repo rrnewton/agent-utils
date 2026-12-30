@@ -127,26 +127,11 @@ section {
   font-size: 13.5px;
   color: var(--ink);
 }
-.color-legend {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px 16px;
-  margin-top: 12px;
-  padding-top: 10px;
-  border-top: 1px solid var(--line);
-  font-size: 12px;
-  color: var(--muted);
-}
-.legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-.legend-item .dot {
-  width: 9px;
-  height: 9px;
-}
+.machine-name { margin: 0.15rem 0; font-weight: 600; }
+.current-jobs { margin-top: 0.85rem; }
+.current-jobs h3 { margin: 0 0 0.35rem; font-size: 0.9rem; }
+.current-jobs ul { display: grid; gap: 0.3rem; margin: 0; padding: 0; list-style: none; }
+.current-jobs li { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.25rem 0.65rem; overflow-wrap: anywhere; }
 .portal-link {
   color: var(--accent);
   text-decoration: none;
