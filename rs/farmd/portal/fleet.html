@@ -26,9 +26,9 @@
       --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
     * { box-sizing: border-box; }
-    body { margin: 0; padding: 1.5rem 1rem 4rem; background: var(--bg); color: var(--text); font: 0.92rem/1.5 var(--sans); }
+    body { margin: 0; padding: 1rem 1rem 4rem; background: var(--bg); color: var(--text); font: 0.92rem/1.5 var(--sans); }
     main { max-width: 1180px; margin: 0 auto; }
-    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0.75rem; border-bottom: 1px solid var(--border); padding-bottom: 0.9rem; margin-bottom: 1rem; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0.75rem; border-bottom: 1px solid var(--border); padding-bottom: 0.9rem; margin-bottom: 0.6rem; }
     h1 { margin: 0; font-size: 1.45rem; }
     h2 { margin: 1.75rem 0 0.7rem; font-size: 1.12rem; }
     h3 { margin: 0; font-size: 0.92rem; font-weight: 600; }
@@ -44,6 +44,26 @@
     button:disabled { opacity: 0.5; cursor: default; }
     button:focus-visible, select:focus-visible, a:focus-visible, svg:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     button.link { background: none; border: 0; padding: 0; color: var(--accent); text-decoration: underline; }
+    button, select, .worker-row, .machine-row { touch-action: manipulation; }
+    .tabs { display: flex; gap: 0.15rem; overflow-x: auto; border-bottom: 1px solid var(--border); margin-bottom: 0.8rem; }
+    .tabs button {
+      flex: 0 0 auto; min-height: 44px; padding: 0.4rem 0.9rem; white-space: nowrap; background: none;
+      border: 0; border-bottom: 3px solid transparent; border-radius: 0; color: var(--muted);
+    }
+    .tabs button[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+    .tabs button:focus-visible { outline-offset: -3px; }
+    .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.5rem; margin-bottom: 0.6rem; }
+    .summary .tile { padding: 0.45rem 0.7rem; }
+    .summary .value { font-size: 1.15rem; }
+    .summary .sub { line-height: 1.35; }
+    .summary > p { margin: 0; }
+    .banner { margin: 0 0 0.7rem; padding: 0.45rem 0.75rem; border: 1px solid var(--warn); border-radius: 8px; background: rgba(210, 153, 34, 0.1); font-size: 0.84rem; overflow-wrap: anywhere; }
+    .warn-trigger {
+      display: inline-flex; align-items: center; justify-content: center; gap: 0.2rem;
+      min-width: 36px; min-height: 36px; padding: 0 0.35rem; font-size: 0.82rem; font-weight: 650;
+      color: #e3b341; border-color: rgba(210, 153, 34, 0.6); background: rgba(210, 153, 34, 0.14);
+    }
+    .warn-trigger.bad { color: #ffa198; border-color: rgba(248, 81, 73, 0.6); background: rgba(248, 81, 73, 0.16); }
     .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.75rem; }
     .tile, .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 0.8rem 1rem; min-width: 0; }
     .tile .label { color: var(--muted); font-size: 0.82rem; }
@@ -77,7 +97,9 @@
     }
     tr.worker-row.host-shared td:first-child { padding-left: 0.55rem; border-left: 3px solid var(--host-accent, var(--accent)); }
     .worker-cell { display: inline-flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }
+    .worker-head { display: inline-flex; align-items: center; gap: 0.4rem; min-width: 0; }
     .worker-trigger {
+      min-width: 0;
       display: inline-flex; align-items: center; gap: 0.35rem;
       background: none; border: 0; padding: 0.1rem 0.2rem; margin: -0.1rem -0.2rem;
       border-radius: 5px; color: var(--text); font: inherit; text-align: left; cursor: pointer;
@@ -103,8 +125,6 @@
     .state.good::before { color: var(--ok); }
     .state.warn::before { color: var(--warn); }
     .state.bad::before { content: "✕"; color: var(--err); }
-    .attention { margin: 0 0 0.8rem; padding: 0.6rem 0.9rem 0.6rem 1.9rem; border: 1px solid var(--grid); border-radius: 8px; overflow-wrap: anywhere; }
-    .attention li + li { margin-top: 0.35rem; }
     .pager { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; margin-top: 0.7rem; }
     .error { border: 1px solid var(--err); border-radius: 8px; padding: 0.6rem 0.9rem; color: #ffb4ae; }
     .loading { opacity: 0.55; }
@@ -160,6 +180,7 @@
       font-size: 0.84rem;
     }
     .drawer-callout.bad { border-color: var(--err); background: rgba(248, 81, 73, 0.1); }
+    .drawer-callout:focus { outline: 2px solid var(--accent); }
     .drawer-callout ul { margin: 0.35rem 0 0; padding-left: 1.2rem; }
     .drawer-callout li + li { margin-top: 0.25rem; }
     .drawer-section-title {
@@ -205,6 +226,17 @@
     .drawer-jobs th, .drawer-jobs td { padding: 0.32rem 0.5rem 0.32rem 0; }
     .drawer-jobs th:last-child, .drawer-jobs td:last-child { padding-right: 0; }
     @media (max-width: 640px) {
+      body { padding-left: 0.6rem; padding-right: 0.6rem; }
+      .tabs button { flex: 1 0 auto; padding: 0.4rem 0.5rem; }
+      .summary { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.35rem; }
+      .summary .tile { padding: 0.35rem 0.5rem; }
+      .summary .label, .summary .sub { font-size: 0.72rem; }
+      .worker-trigger, .worker-chip, .warn-trigger { min-height: 44px; }
+      .warn-trigger { min-width: 44px; }
+      .charts { grid-template-columns: minmax(0, 1fr); }
+      #workers td:first-child { white-space: normal; padding-right: 0.5rem; }
+      #workers .worker-cell { min-width: 11rem; max-width: 14rem; row-gap: 0; }
+      #workers .worker-trigger code { overflow-wrap: anywhere; }
       .drawer {
         top: auto; left: 0; right: 0; bottom: 0; width: 100vw; max-height: 92dvh;
         border-left: 0; border-top: 1px solid var(--border); border-radius: 14px 14px 0 0;
@@ -229,27 +261,19 @@
       <div class="identity">__USER_EMAIL__</div>
     </header>
     <p id="error" class="error" role="alert" hidden></p>
+    <p id="approvals" class="banner" role="status" hidden></p>
 
-    <section aria-labelledby="now-title">
-      <h2 id="now-title">Now</h2>
-      <div class="tiles" id="now-tiles"><p class="muted">Loading…</p></div>
+    <div class="tabs" role="tablist" aria-label="Dashboard sections">
+      <button type="button" role="tab" id="tab-machines" data-tab="machines" aria-controls="panel-machines">Machines</button>
+      <button type="button" role="tab" id="tab-utilization" data-tab="utilization" aria-controls="panel-utilization">Utilization</button>
+      <button type="button" role="tab" id="tab-history" data-tab="history" aria-controls="panel-history">History</button>
+      <button type="button" role="tab" id="tab-jobs" data-tab="jobs" aria-controls="panel-jobs">Finished jobs</button>
+    </div>
+
+    <section id="panel-machines" role="tabpanel" aria-labelledby="tab-machines">
+      <div class="summary" id="now-tiles"><p class="muted">Loading…</p></div>
       <p class="hint" id="gpu-note"></p>
-    </section>
-
-    <section aria-labelledby="machines-title">
-      <h2 id="machines-title">Machine utilization</h2>
-      <p class="hint">CPU as a share of all cores seen by Linux. In WSL this covers the Linux VM.
-        <span class="key fg"></span>Foreground includes other work on the host.
-        <span class="key bg"></span>Background covers idle-priority farm work.
-        <span class="key idle"></span>Idle. A blank means no measurement.</p>
-      <div class="panel scroll"><table id="machines"></table></div>
-    </section>
-
-    <section aria-labelledby="workers-title">
-      <h2 id="workers-title">Workers</h2>
-      <ul id="attention" class="attention" hidden></ul>
-      <p class="hint">Click any worker or machine row to inspect hardware specs, live host pressure, active jobs, and runner capabilities. Workers sharing a physical host carry a matching host badge.</p>
-      <p class="muted">To pause your own computer, enter <code>touch ~/.config/farmd/VETO</code> in its Linux terminal. To let it continue, enter <code>rm ~/.config/farmd/VETO</code>.</p>
+      <p class="hint">Tap a machine for its hardware and live details. A warning sign shows what needs attention.</p>
       <div class="panel">
         <div class="scroll"><table id="workers"></table></div>
         <div class="pager">
@@ -259,26 +283,37 @@
           <label>Rows <select id="page-size"><option>10</option><option selected>25</option><option>50</option><option>100</option></select></label>
         </div>
       </div>
+      <details>
+        <summary>Pause your own computer</summary>
+        <p class="muted">Enter <code>touch ~/.config/farmd/VETO</code> in its Linux terminal. To let it continue, enter <code>rm ~/.config/farmd/VETO</code>.</p>
+      </details>
     </section>
 
-    <h2>History</h2>
-    <div class="filters">
-      <div class="segmented" role="group" aria-label="Time range">
-        <button type="button" data-window="24h">Last 24 hours</button>
-        <button type="button" data-window="7d">Last 7 days</button>
-      </div>
-      <span class="hint">Covers the load charts and the job statistics below.</span>
-    </div>
+    <section id="panel-utilization" role="tabpanel" aria-labelledby="tab-utilization" hidden>
+      <p class="hint">CPU as a share of all cores seen by Linux. In WSL this covers the Linux VM.
+        <span class="key fg"></span>Foreground includes other work on the host.
+        <span class="key bg"></span>Background covers idle-priority farm work.
+        <span class="key idle"></span>Idle. A blank means no measurement.</p>
+      <div class="panel scroll"><table id="machines"></table></div>
+    </section>
 
-    <section aria-labelledby="load-title">
-      <h3 id="load-title">Load over time</h3>
+    <section id="panel-history" role="tabpanel" aria-labelledby="tab-history" hidden>
+      <div class="filters">
+        <div class="segmented" role="group" aria-label="Time range">
+          <button type="button" data-window="24h">Last 24 hours</button>
+          <button type="button" data-window="7d">Last 7 days</button>
+        </div>
+      </div>
       <p class="hint" id="load-note"></p>
       <div class="charts" id="load-charts"></div>
     </section>
 
-    <section aria-labelledby="jobs-title">
-      <h2 id="jobs-title">Finished jobs</h2>
+    <section id="panel-jobs" role="tabpanel" aria-labelledby="tab-jobs" hidden>
       <div class="filters">
+        <div class="segmented" role="group" aria-label="Time range">
+          <button type="button" data-window="24h">Last 24 hours</button>
+          <button type="button" data-window="7d">Last 7 days</button>
+        </div>
         <label>Category <select id="category"><option value="">All categories</option></select></label>
       </div>
       <div id="jobs">
@@ -313,8 +348,12 @@
     const REFRESH_MS = 60000;
     const HOUR_MS = 3600000;
     const GIB = 2 ** 30;
+    const TABS = ["machines", "utilization", "history", "jobs"];
+    // The address reads "#history&window=7d": the tab, then anything that differs from the default.
+    const tabIn = (params) => TABS.find((t) => params.has(t)) || "machines";
     const start = new URLSearchParams(location.hash.slice(1));
     const view = {
+      tab: tabIn(start),
       page: 1,
       pageSize: 25,
       window: start.get("window") === "7d" ? "7d" : "24h",
@@ -580,21 +619,39 @@
       return `Any farm job in a sealed container, up to ${figure(w.cpu_millicores / 1000, 1)} CPUs, ` +
         `${figure(gib(w.memory_bytes), 1)} GB of memory${graphics}`;
     }
-    // What to do on a machine, or why it waits. Its own list: a table column would be cut off.
-    function attention(w) {
-      const lines = [...(w.next_steps || [])];
+    // Everything somebody should know about one worker; the list icon and the drawer both use it.
+    function warnings(w, now) {
+      const lines = [];
+      let severe = false;
+      if (!w.online) {
+        lines.push(w.last_seen_ms ? `Offline, last seen ${span(Math.max(0, now - w.last_seen_ms))} ago.` : "Offline.");
+      }
+      if (w.paused) {
+        lines.push(w.pause_note ? `Paused / vetoed: ${w.pause_note}` : "Paused / vetoed by local pause file or desktop policy.");
+      }
+      if (w.budget_reason && w.budget_reason !== "desktop-idle") {
+        const pct = w.budget_percent != null ? ` (${w.budget_percent}% budget)` : "";
+        lines.push(`Desktop budget policy: ${w.budget_reason}${pct}.`);
+      }
+      if (w.cuda_probe_status === "failed") {
+        severe = true;
+        lines.push("CUDA smoke-test probe failed; GPU jobs are gated off on this worker.");
+      }
       const image = w.image;
       if (image && image.state === "failed") {
+        severe = true;
         lines.push(`It couldn't get a job's software: ${image.reason || "no reason given"}. It tries again by itself.`);
       } else if (image) {
         const part = image.total_bytes ? Math.floor(100 * image.done_bytes / image.total_bytes) : 0;
-        lines.push({
-          downloading: `Downloading a job's software: ${part}% of ${figure(gib(image.total_bytes), 1)} GB.`,
+        const said = {
+          downloading: `Downloading a job's software: ${part}% of ${formatBytes(image.total_bytes)}.`,
           paused: `Download paused at ${part}%.`,
           loading: "Unpacking a job's software.",
-        }[image.state] || "");
+        }[image.state];
+        if (said) lines.push(said);
       }
-      return lines.map((text) => el("li", {}, el("code", { text: w.id }), " " + text));
+      lines.push(...(w.next_steps || []));
+      return { lines, severe };
     }
 
     function timeline(samples, now) {
@@ -624,10 +681,23 @@
     }
 
     function syncHash() {
-      const hash = new URLSearchParams({ window: view.window });
+      const hash = new URLSearchParams();
+      if (view.window !== "24h") hash.set("window", view.window);
       if (view.category) hash.set("category", view.category);
       if (view.worker) hash.set("worker", view.worker);
-      window.history.replaceState(null, "", "#" + hash);
+      const rest = String(hash);
+      window.history.replaceState(null, "", "#" + view.tab + (rest ? "&" + rest : ""));
+    }
+
+    function showTab(name) {
+      view.tab = name;
+      for (const t of TABS) {
+        const tab = $("tab-" + t);
+        tab.setAttribute("aria-selected", String(t === name));
+        tab.setAttribute("tabindex", t === name ? "0" : "-1");
+        $("panel-" + t).hidden = t !== name;
+      }
+      syncHash();
     }
 
     function pill(text, kind) {
@@ -712,34 +782,11 @@
           }))));
       }
 
-      // Warnings / veto / budget / image / next steps
-      const warnings = [];
-      let severe = false;
-      if (w.paused) {
-        warnings.push(w.pause_note ? `Paused / vetoed: ${w.pause_note}` : "Paused / vetoed by local pause file or desktop policy.");
-      }
-      if (w.budget_reason && w.budget_reason !== "desktop-idle") {
-        const pct = w.budget_percent != null ? ` (${w.budget_percent}% budget)` : "";
-        warnings.push(`Desktop budget policy: ${w.budget_reason}${pct}.`);
-      }
-      if (w.cuda_probe_status === "failed") {
-        severe = true;
-        warnings.push("CUDA smoke-test probe failed; GPU jobs are gated off on this worker.");
-      }
-      if (w.image) {
-        if (w.image.state === "failed") {
-          severe = true;
-          warnings.push(`Image fetch failed: ${w.image.reason || "no reason given"}.`);
-        } else {
-          const part = w.image.total_bytes ? Math.floor(100 * w.image.done_bytes / w.image.total_bytes) : 0;
-          warnings.push(`Image ${w.image.state}: ${part}% of ${formatBytes(w.image.total_bytes)}.`);
-        }
-      }
-      for (const step of (w.next_steps || [])) warnings.push(step);
-      if (warnings.length) {
-        body.push(el("div", { class: "drawer-callout" + (severe ? " bad" : "") },
-          el("strong", { text: severe ? "Needs attention" : "Status notes" }),
-          el("ul", {}, ...warnings.map((line) => el("li", { text: line })))));
+      const { lines, severe } = warnings(w, now);
+      if (lines.length) {
+        body.push(el("div", { id: "drawer-warnings", tabindex: "-1", class: "drawer-callout" + (severe ? " bad" : "") },
+          el("strong", { text: severe ? "Needs attention" : "Warnings and notes" }),
+          el("ul", {}, ...lines.map((line) => el("li", { text: line })))));
       }
 
       // Hardware specs
@@ -991,7 +1038,7 @@
       return state.workersById.get(workerId) || null;
     }
 
-    async function openWorkerDetail(workerOrId, triggerEl) {
+    async function openWorkerDetail(workerOrId, triggerEl, toWarnings) {
       const id = typeof workerOrId === "string" ? workerOrId : workerOrId.id;
       const wasOpen = !$("worker-drawer").hidden;
       if (!wasOpen) {
@@ -1021,6 +1068,11 @@
         return;
       }
       renderDrawer(w);
+      const panel = toWarnings && $("drawer-warnings");
+      if (panel) {
+        panel.scrollIntoView({ block: "nearest" });
+        panel.focus({ preventScroll: true });
+      }
     }
 
     function closeWorkerDetail() {
@@ -1056,7 +1108,6 @@
             "aria-label": `Inspect hardware details for ${wid}`,
             onclick: (ev) => { ev.stopPropagation(); openWorkerDetail(wid, ev.currentTarget); },
           }, wid, el("span", { class: "row-cue", "aria-hidden": "true", text: "›" }))))],
-        ["Last report", false, (r) => when(r.samples.at(-1)?.t_ms ?? r.last_seen_ms, true)],
         ["CPU busy", true, (r) => r.now ? pct(r.now.foreground + r.now.background) : "—"],
         ["Foreground", true, (r) => pct(r.now?.foreground)],
         ["Background", true, (r) => pct(r.now?.background)],
@@ -1064,6 +1115,7 @@
         ["RAM used", true, (r) => pct(r.now?.memory)],
         ["Disk used", true, (r) => pct(r.now?.disk)],
         ["GPU busy", true, (r) => pct(r.now?.gpu)],
+        ["Last report", false, (r) => when(r.samples.at(-1)?.t_ms ?? r.last_seen_ms, true)],
         ["CPU over 24 hours", false, (r) => timeline(r.samples, data.now_ms)],
       ], data.machines, "No machines have reported yet.",
       (r) => Boolean(view.worker && (r.workers || []).includes(view.worker)),
@@ -1071,7 +1123,7 @@
         class: "machine-row",
         "data-workers": (r.workers || []).join(","),
         onclick: (ev) => {
-          if (ev.target.closest("button, a, canvas")) return;
+          if (ev.target.closest("button, a")) return;
           const targetId = (r.workers || [])[0];
           if (targetId) openWorkerDetail(targetId, ev.currentTarget.querySelector(".worker-chip"));
         },
@@ -1118,16 +1170,29 @@
             "aria-label": `Inspect hardware details for ${w.id}`,
             onclick: (ev) => { ev.stopPropagation(); openWorkerDetail(w, ev.currentTarget); },
           }, el("code", { text: w.id }), el("span", { class: "row-cue", "aria-hidden": "true", text: "›" }));
+          // The name and its warning sign stay on one line; the host badge may wrap below.
+          const head = el("span", { class: "worker-head" }, trigger);
+          const cell = el("div", { class: "worker-cell" }, head);
+          const { lines, severe } = warnings(w, data.now_ms);
+          if (lines.length) {
+            head.append(el("button", {
+              type: "button",
+              class: "warn-trigger" + (severe ? " bad" : ""),
+              "aria-haspopup": "dialog",
+              "aria-label": `Show warnings for ${w.id} (${lines.length})`,
+              title: lines.join("\n"),
+              onclick: (ev) => { ev.stopPropagation(); openWorkerDetail(w, ev.currentTarget, true); },
+            }, el("span", { "aria-hidden": "true", text: "\u26a0\ufe0e" }), el("span", { "aria-hidden": "true", text: String(lines.length) })));
+          }
           if (peerCount > 1 && w.machine_id) {
-            return el("div", { class: "worker-cell" }, trigger,
-              el("span", {
+            cell.append(el("span", {
                 class: "host-pill",
                 style: `--host-accent:${hostColor(w.machine_id)}`,
                 title: `Shares physical host ${w.machine_id} with ${(w.peers_on_machine || []).join(", ")}`,
                 text: `host ${w.machine_id.slice(0, 6)} · ${peerCount}`,
               }));
           }
-          return el("div", { class: "worker-cell" }, trigger);
+          return cell;
         }],
         ["Status", false, (w) => el("span", {
           class: "state" + (w.online ? (w.paused ? " warn" : " good") : ""),
@@ -1159,13 +1224,15 @@
           },
         };
       });
-      const notes = (data.waiting_for_approval || []).map((id) => el("li", {}, el("code", { text: id }),
-        (data.registers_again || []).includes(id)
-          ? " registers again and waits for approval by the farm's operator. The computer registered before works on until then; approving replaces it."
-          : " is new and waits for approval by the farm's operator. Until then it gets no jobs."))
-        .concat(data.workers.flatMap(attention));
-      $("attention").replaceChildren(...notes);
-      $("attention").hidden = !notes.length;
+      const waiting = data.waiting_for_approval || [];
+      const again = data.registers_again || [];
+      const fresh = waiting.filter((id) => !again.includes(id));
+      const replaced = waiting.filter((id) => again.includes(id));
+      $("approvals").textContent = [
+        fresh.length ? `Waiting for the farm operator's approval (no jobs until then): ${fresh.join(", ")}.` : "",
+        replaced.length ? `Registered again and waiting for approval (the earlier registration keeps working): ${replaced.join(", ")}.` : "",
+      ].filter(Boolean).join(" ");
+      $("approvals").hidden = !waiting.length;
       const first = (data.page - 1) * data.page_size;
       $("page-label").textContent = data.total
         ? `${first + 1}–${first + data.workers.length} of ${data.total} · page ${data.page} of ${data.pages}` : "";
@@ -1305,6 +1372,21 @@
       jobs();
     }
 
+    for (const name of TABS) {
+      const tab = $("tab-" + name);
+      tab.addEventListener("click", () => showTab(name));
+      tab.addEventListener("keydown", (ev) => {
+        const at = TABS.indexOf(name);
+        const next = { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: TABS.length - 1 }[ev.key];
+        if (next === undefined) return;
+        ev.preventDefault();
+        const chosen = TABS[(next + TABS.length) % TABS.length];
+        showTab(chosen);
+        $("tab-" + chosen).focus();
+      });
+    }
+    // An edited or followed address; our own replaceState does not fire this.
+    window.addEventListener("hashchange", () => showTab(tabIn(new URLSearchParams(location.hash.slice(1)))));
     $("drawer-close").addEventListener("click", closeWorkerDetail);
     $("worker-drawer-backdrop").addEventListener("click", closeWorkerDetail);
     document.addEventListener("keydown", (ev) => {
@@ -1325,6 +1407,7 @@
       view.page = 1;
       workers();
     });
+    showTab(view.tab);
     workers();
     machines();
     history();
@@ -1335,7 +1418,7 @@
     setInterval(() => {
       if (document.hidden) return;
       workers();
-      if (!document.querySelector(".plot:hover, .plot :focus, details[open], select:focus")) {
+      if (!document.querySelector(".plot:hover, .plot :focus, .plot ~ details[open], select:focus")) {
         history();
         jobs();
       }

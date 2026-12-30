@@ -11,7 +11,7 @@ Self-service worker onboarding portal and interactive CLI pairing installers for
 | `auth.py` | Fail-closed Cloudflare Access RS256 JWT + JWKS verification (and optional shared-secret proxy mode / `--dev-user` test mode) + explicit allowlist. |
 | `validation.py` | Strict worker-name slug check, single-line OpenSSH `ssh-ed25519` wire-format validation, and atomic/idempotent `authorized_keys` writer. |
 | `ui.html` | Dark-mode registration page (no external CDN assets). |
-| `fleet.html` | Fleet dashboard at `/farm`: totals, paged worker list, load charts, and job statistics by category (no external assets). |
+| `fleet.html` | Fleet dashboard at `/farm`, in tabs: machines with their warnings and details, utilization, load charts, and finished jobs by category (no external assets). |
 | `install-worker.sh` | Linux interactive CLI pairing installer (masked token prompt, `[Y/n]` login-autostart prompt, polite idle-priority systemd units, live smoke test). |
 | `deploy/Caddyfile.farm` | Caddy site block for `farm.example.com`. |
 | `deploy/farmd-portal.service` | Hardened systemd unit for `farm-server.example.com`. |

@@ -1079,8 +1079,9 @@ def test_fleet_history_and_category_reach_farmd_only_when_valid(portal_env: Port
 
 def test_fleet_page_loads_nothing_from_elsewhere(portal_env: PortalEnv) -> None:
     auth = {"Cf-Access-Jwt-Assertion": _sign_cf_jwt(portal_env.priv_key, email="alice@example.com")}
-    status, _, body = _http_request(portal_env.base_url, "/farm", headers=auth)
+    status, headers, body = _http_request(portal_env.base_url, "/farm", headers=auth)
     assert status == 200
+    assert {"no-store", "no-cache"} <= set(headers["cache-control"].split(", "))
     page = body.decode("utf-8")
     assert "alice@example.com" in page
     assert "__USER_EMAIL__" not in page
@@ -1093,6 +1094,17 @@ def test_fleet_page_loads_nothing_from_elsewhere(portal_env: PortalEnv) -> None:
     assert 'ev.key === "Escape"' in page
     _, _, home = _http_request(portal_env.base_url, "/", headers=auth)
     assert b'href="/farm"' in home
+
+
+def test_fleet_page_has_tabs_and_inline_warnings() -> None:
+    page = (PORTAL_DIR / "fleet.html").read_text(encoding="utf-8")
+    for tab in ("machines", "utilization", "history", "jobs"):
+        assert f'role="tab" id="tab-{tab}"' in page
+        assert f'id="panel-{tab}" role="tabpanel"' in page
+    assert 'class: "warn-trigger"' in page
+    assert "Show warnings for ${w.id}" in page
+    assert 'id="attention"' not in page, "warnings belong beside each machine, not in a list of their own"
+    assert 'closest("button, a, canvas")' not in page, "a tap on the CPU chart opens the machine"
 
 
 def test_fleet_workers_forwards_hardware_details_and_approval_lists(tmp_path: Path) -> None:
