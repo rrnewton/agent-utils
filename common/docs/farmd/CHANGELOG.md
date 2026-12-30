@@ -5,6 +5,14 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.70.0] - 2026-12-30
+
+### Added
+
+- Clickable per-machine hardware and live details drawer on `/farm` (`rs/farmd/portal/fleet.html`), accessible by mouse click or keyboard (Enter/Space, Escape to close) from both the Workers and Machine utilization tables, with sibling-daemon grouping and quick-switching for multi-daemon physical hosts (`ds-vcct5e7`).
+- `farmd fleet now` worker rows now include backward-compatible hardware, live utilization (`utilization`), physical host grouping (`machine_id`, `peers_on_machine`), `active_jobs`, `oci_capabilities`, `governor`, `pause_note`, `disk_bytes`, `free_*`, and `gpu_model` fields.
+- Worker host utilization (`HostLoad`) and advertisements (`Advertisement`) optionally report `cpu_model`, `memory_total_bytes`, `disk_total_bytes`, and `gpu_model` (from config, idle `cuda_probe`, or passive `/proc/driver/nvidia` reads without spawning `nvidia-smi` during active CUDA work). Upgrade the server first so older servers do not reject workers sending the new fields.
+
 ## [0.69.0] - 2026-12-29
 
 ### Added

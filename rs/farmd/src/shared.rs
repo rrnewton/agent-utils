@@ -161,6 +161,12 @@ pub struct WorkerConfig {
     /// that sets it, so update the server first.
     #[serde(default)]
     pub gpu_tflops: Option<u32>,
+    /// Optional human-readable GPU model name for the fleet dashboard (for
+    /// example `"NVIDIA GeForce RTX 5090"`). When omitted, a GPU worker may
+    /// report the model read passively from `/proc/driver/nvidia` or from an
+    /// idle `cuda_probe`.
+    #[serde(default)]
+    pub gpu_model: Option<String>,
     /// Budget percentage while the desktop user is active or in Light mode
     /// (default 50, range 0..=100).
     #[serde(default)]

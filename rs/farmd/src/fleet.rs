@@ -65,29 +65,105 @@ pub(crate) struct Load {
     pub(crate) cpu_allocated_foreground_millicores: u64,
 }
 
-/// One worker, with the profiles and labels its owner configured.
+/// One active job currently running on a worker.
+#[derive(Clone, Debug, Serialize)]
+struct ActiveJobRow {
+    id: String,
+    label: String,
+    category: String,
+    profile: String,
+    class: String,
+    cpu_millicores: u64,
+    memory_bytes: u64,
+    gpu: bool,
+    started_ms: u64,
+}
+
+/// Safe summary of a worker's generic signed-OCI runner (`podman-oci`).
+/// Carries no host filesystem paths or private submitter lists.
+#[derive(Clone, Debug, Serialize)]
+struct OciRunnerSummary {
+    runtime: String,
+    classes: Vec<String>,
+    placements: Vec<String>,
+    networks: Vec<String>,
+    limits: String,
+    allow_gpu: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    cache_pools: BTreeMap<String, String>,
+}
+
+/// Safe summary of a governed worker's live governor state.
+#[derive(Clone, Debug, Serialize)]
+struct GovernorSummary {
+    profile: String,
+    state: String,
+    presence: String,
+    cpu_percent: u64,
+    memory_percent: u64,
+    external_cpu_percent: u64,
+    frozen: bool,
+    memory_shedding: bool,
+    reason: String,
+}
+
+/// One worker, with the profiles, labels, hardware, and live load its owner
+/// configured or reported.
 #[derive(Clone, Debug, Serialize)]
 struct WorkerRow {
     id: String,
     online: bool,
     working: bool,
     paused: bool,
+    can_claim: bool,
     last_seen_ms: u64,
+    slots: u64,
     jobs_running: u64,
     cpu_millicores: u64,
     cpu_allocated_millicores: u64,
+    free_cpu_millicores: u64,
     memory_bytes: u64,
     memory_allocated_bytes: u64,
+    free_memory_bytes: u64,
+    disk_bytes: u64,
+    free_disk_bytes: u64,
     gpu_memory_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    free_gpu_memory_bytes: Option<u64>,
     gpu_tflops: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    gpu_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     net_zone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pause_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    budget_percent: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     budget_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cuda_probe_status: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     oci_runner: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oci_capabilities: Option<OciRunnerSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    governor: Option<GovernorSummary>,
+    /// Short stable identifier derived from `utilization.machine`, shared by
+    /// multiple worker daemons running on the same physical host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine_id: Option<String>,
+    /// Other worker IDs sharing the same physical machine, naturally sorted.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    peers_on_machine: Vec<String>,
+    /// Latest whole-machine measurement and host pressure snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    utilization: Option<crate::MachineUse>,
+    /// Jobs currently running on this worker.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    active_jobs: Vec<ActiveJobRow>,
     /// What the worker says about itself; absent before farmd 0.66.0.
     #[serde(skip_serializing_if = "Option::is_none")]
     self_report: Option<crate::self_report::SelfReport>,
@@ -118,16 +194,55 @@ fn survey(
         cpu: u64,
         memory: u64,
         gpu: bool,
+        active: Vec<ActiveJobRow>,
     }
     let mut held = HashMap::<&str, Held>::new();
     for job in jobs.iter().filter(|j| j.state == "running") {
         if let Some(a) = job.attempts.last() {
             let h = held.entry(a.worker.as_str()).or_default();
+            let job_gpu = wants_gpu(job);
+            let job_cpu = job.spec.resources.millicores();
+            let job_mem = job.spec.resources.memory_bytes;
             h.jobs += 1;
-            h.cpu = h.cpu.saturating_add(job.spec.resources.millicores());
-            h.memory = h.memory.saturating_add(job.spec.resources.memory_bytes);
-            h.gpu |= wants_gpu(job);
+            h.cpu = h.cpu.saturating_add(job_cpu);
+            h.memory = h.memory.saturating_add(job_mem);
+            h.gpu |= job_gpu;
+            h.active.push(ActiveJobRow {
+                id: job.id.clone(),
+                label: job.spec.label.clone(),
+                category: effective_category(
+                    job.spec.category.as_deref(),
+                    &job.spec.profile,
+                    &job.spec.class,
+                )
+                .to_string(),
+                profile: job.spec.profile.clone(),
+                class: job.spec.class.clone(),
+                cpu_millicores: job_cpu,
+                memory_bytes: job_mem,
+                gpu: job_gpu,
+                started_ms: a.started_ms,
+            });
         }
+    }
+    for h in held.values_mut() {
+        h.active.sort_by(|a, b| {
+            b.started_ms
+                .cmp(&a.started_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+    let mut machine_members = HashMap::<&str, Vec<String>>::new();
+    for w in workers {
+        if let Some(u) = w.ad.utilization.as_ref() {
+            machine_members
+                .entry(u.machine.as_str())
+                .or_default()
+                .push(w.id.clone());
+        }
+    }
+    for members in machine_members.values_mut() {
+        members.sort_by(|a, b| natural_cmp(a, b));
     }
     let none = Held::default();
     let mut load = Load {
@@ -170,23 +285,80 @@ fn survey(
         let mut profiles: Vec<String> = w.ad.profiles.iter().map(|p| p.name.clone()).collect();
         profiles.sort_unstable();
         profiles.dedup();
+        let machine_id =
+            w.ad.utilization
+                .as_ref()
+                .map(|u| u.machine[..u.machine.len().min(12)].to_string());
+        let peers_on_machine =
+            w.ad.utilization
+                .as_ref()
+                .and_then(|u| machine_members.get(u.machine.as_str()))
+                .map(|members| {
+                    members
+                        .iter()
+                        .filter(|id| id.as_str() != w.id.as_str())
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+        let oci_capabilities = w.ad.oci_runner.as_ref().map(|oci| OciRunnerSummary {
+            runtime: oci.runtime.clone(),
+            classes: oci.classes.clone(),
+            placements: oci.placements.clone(),
+            networks: oci.networks.clone(),
+            limits: oci.limits.clone(),
+            allow_gpu: oci.allow_gpu,
+            cache_pools: oci.cache_pools.clone(),
+        });
+        let governor = w.ad.governor.as_ref().map(|g| GovernorSummary {
+            profile: g.profile.clone(),
+            state: g.state.clone(),
+            presence: g.presence.clone(),
+            cpu_percent: g.cpu_percent,
+            memory_percent: g.memory_percent,
+            external_cpu_percent: g.external_cpu_percent,
+            frozen: g.frozen,
+            memory_shedding: g.memory_shedding,
+            reason: g.reason.clone(),
+        });
         let row = WorkerRow {
             id: w.id.clone(),
             online,
             working: online && h.jobs > 0,
             paused: w.ad.vetoed,
+            can_claim: w.ad.can_claim,
             last_seen_ms: w.last_seen_ms,
+            slots: w.ad.slots,
             jobs_running: h.jobs,
             cpu_millicores: w.ad.millicores(),
             cpu_allocated_millicores: h.cpu,
+            free_cpu_millicores: w.ad.free_millicores(),
             memory_bytes: w.ad.memory_bytes,
             memory_allocated_bytes: h.memory,
+            free_memory_bytes: w.ad.free_memory_bytes,
+            disk_bytes: w.ad.disk_bytes,
+            free_disk_bytes: w.ad.free_disk_bytes,
             gpu_memory_bytes: w.ad.gpu_memory_bytes.filter(|b| *b > 0),
+            free_gpu_memory_bytes: w
+                .ad
+                .gpu_memory_bytes
+                .filter(|b| *b > 0)
+                .and(w.ad.free_gpu_memory_bytes),
             gpu_tflops: w.ad.gpu_tflops,
+            gpu_model: w.ad.gpu_model.clone(),
             net_zone: w.ad.net_zone.clone(),
+            data_tier: w.ad.data_tier.clone(),
+            pause_note: w.ad.pause_note.clone(),
+            budget_percent: w.ad.budget_percent,
             budget_reason: w.ad.budget_reason.clone(),
             cuda_probe_status: w.ad.cuda_probe_status.clone(),
             oci_runner: w.ad.oci_runner.is_some(),
+            oci_capabilities,
+            governor,
+            machine_id,
+            peers_on_machine,
+            utilization: w.ad.utilization.clone(),
+            active_jobs: if online { h.active.clone() } else { Vec::new() },
             next_steps: w
                 .ad
                 .self_report
@@ -1613,5 +1785,103 @@ mod tests {
         assert_eq!(now_bad["load"]["gpu_workers"], 0);
         assert_eq!(now_bad["workers"][0]["cuda_probe_status"], "failed");
         std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn now_view_exposes_hardware_utilization_peers_oci_and_active_jobs() {
+        let mut a = worker("fedora-fg", Some(82), NOW);
+        a.ad.gpu_model = Some("NVIDIA GeForce RTX 5090".into());
+        a.ad.free_gpu_memory_bytes = Some(16u64 << 30);
+        a.ad.disk_bytes = 500u64 << 30;
+        a.ad.free_disk_bytes = 320u64 << 30;
+        a.ad.pause_note = None;
+        a.ad.data_tier = Some("internal".into());
+        a.ad.oci_runner = Some(crate::OciRunnerAd {
+            runtime: "podman-oci".into(),
+            classes: vec!["ci".into(), "batch".into()],
+            placements: vec!["foreground".into(), "background".into()],
+            networks: vec!["none".into(), "egress".into()],
+            limits: "cgroup".into(),
+            allowed_image_prefixes: vec!["ghcr.io/example/".into()],
+            allowed_digests: vec![],
+            allow_gpu: true,
+            cache_pools: BTreeMap::from([("cargo-registry".into(), "ro".into())]),
+            cache_write_submitters: BTreeMap::new(),
+            egress_submitters: vec!["ci-bot".into()],
+            runtime_digests: BTreeMap::new(),
+        });
+        let shared_machine = "f".repeat(64);
+        a.ad.utilization = Some(crate::MachineUse {
+            machine: shared_machine.clone(),
+            at_ms: NOW - 3_000,
+            foreground: 34,
+            background: 41,
+            memory: Some(62),
+            disk: Some(48),
+            gpu: Some(71),
+            host: Some(crate::HostLoad {
+                threads: 32,
+                run_queue: 6,
+                processes: 940,
+                memory_free_bytes: 24u64 << 30,
+                disk_free_bytes: 800u64 << 30,
+                pressure: crate::Pressure {
+                    cpu: Some(4),
+                    memory: Some(1),
+                    io: Some(12),
+                },
+                memory_total_bytes: Some(64u64 << 30),
+                disk_total_bytes: Some(1500u64 << 30),
+                cpu_model: Some("AMD Ryzen 9 7950X 16-Core Processor".into()),
+            }),
+            farm: Some(crate::FarmLoad {
+                sample_ms: 15_000,
+                cpu_millicores: 12_400,
+                throttled_ms: 750,
+                processes: 48,
+                pressure: crate::Pressure {
+                    cpu: Some(8),
+                    memory: Some(0),
+                    io: Some(3),
+                },
+            }),
+        });
+        let mut b = worker("fedora-bg", None, NOW - 1_000);
+        b.ad.vetoed = true;
+        b.ad.can_claim = false;
+        b.ad.pause_note = Some("manual pause for demo".into());
+        b.ad.utilization = a.ad.utilization.clone();
+
+        let mut running_job = job("job-run-1", "running", "podman-oci", Some("training"), 0);
+        running_job.attempts[0].worker = "fedora-fg".into();
+        let v = now_view(&[running_job], &[a, b], NOW, |_| true);
+        let rows = v["workers"].as_array().unwrap();
+        let fg = rows.iter().find(|r| r["id"] == "fedora-fg").unwrap();
+        let bg = rows.iter().find(|r| r["id"] == "fedora-bg").unwrap();
+
+        assert_eq!(fg["machine_id"], "ffffffffffff");
+        assert_eq!(fg["peers_on_machine"], json!(["fedora-bg"]));
+        assert_eq!(bg["peers_on_machine"], json!(["fedora-fg"]));
+        assert_eq!(fg["gpu_model"], "NVIDIA GeForce RTX 5090");
+        assert_eq!(
+            fg["utilization"]["host"]["cpu_model"],
+            "AMD Ryzen 9 7950X 16-Core Processor"
+        );
+        assert_eq!(
+            fg["utilization"]["host"]["memory_total_bytes"],
+            json!(64u64 << 30)
+        );
+        assert_eq!(
+            fg["oci_capabilities"]["networks"],
+            json!(["none", "egress"])
+        );
+        assert_eq!(
+            fg["oci_capabilities"]["cache_pools"]["cargo-registry"],
+            "ro"
+        );
+        assert!(fg["oci_capabilities"].get("egress_submitters").is_none());
+        assert_eq!(fg["active_jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(fg["active_jobs"][0]["id"], "job-run-1");
+        assert_eq!(bg["pause_note"], "manual pause for demo");
     }
 }

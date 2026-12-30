@@ -1220,6 +1220,7 @@ mod tests {
                 budget_reason: None,
                 mode_offer: None,
                 gpu_tflops: None,
+                gpu_model: None,
                 net_zone: None,
                 cas_peer_url: None,
                 cuda_probe_status: None,
