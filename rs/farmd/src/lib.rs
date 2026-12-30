@@ -537,6 +537,25 @@ pub struct SubmitBody {
     /// Omitted on legacy named-profile jobs so wire serialization stays unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oci_image: Option<String>,
+    /// Declared cache pool mounts requested by `podman-oci` jobs (`--cache NAME[:mode]`).
+    /// Omitted when empty so legacy wire serialization stays unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caches: Vec<CacheRequest>,
+}
+
+fn cache_mode_ro() -> String {
+    "ro".into()
+}
+
+/// One declared cache mount requested by a `podman-oci` job (`--cache NAME[:ro|:rw|:fresh]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheRequest {
+    /// Declared worker cache pool name (e.g. `target`, `cargo-registry`).
+    pub name: String,
+    /// Requested access mode: `ro` (default), `rw`, or `fresh` (empty per-attempt dir).
+    #[serde(default = "cache_mode_ro")]
+    pub mode: String,
 }
 
 /// Extract the 64-lowercase-hex SHA-256 digest from a strictly digest-pinned
@@ -1389,6 +1408,19 @@ pub struct OciRunnerAd {
     /// Whether this runner accepts GPU/CUDA OCI jobs (still gated by CUDA probe).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_gpu: bool,
+    /// Named cache pools offered by this runner (`pool_name -> "ro" | "rw" | "slot-rw"`).
+    /// Carries no host filesystem paths on the wire.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cache_pools: BTreeMap<String, String>,
+    /// Optional per-pool submitter allowlist for `:rw` access on `:ro`-default pools.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cache_write_submitters: BTreeMap<String, Vec<String>>,
+    /// Optional submitter allowlist for `network == "egress"` (empty = all allowed submitters).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress_submitters: Vec<String>,
+    /// Optional flat runtime SHA-256 digests (`wrapper`, `policy`, `combined`, `script:<name>`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtime_digests: BTreeMap<String, String>,
 }
 
 impl OciRunnerAd {
@@ -1405,6 +1437,38 @@ impl OciRunnerAd {
         self.allowed_image_prefixes
             .iter()
             .any(|prefix| !prefix.is_empty() && image.starts_with(prefix))
+    }
+
+    /// Whether `network` is admitted for `submitter` on this runner.
+    pub fn admits_network(&self, network: &str, submitter: &str) -> bool {
+        if !self.networks.iter().any(|n| n == network) {
+            return false;
+        }
+        if network == "egress" && !self.egress_submitters.is_empty() {
+            return self.egress_submitters.iter().any(|s| s == submitter);
+        }
+        true
+    }
+
+    /// Whether `req` is admitted by this runner's declared `cache_pools` for `submitter`.
+    pub fn admits_cache(&self, req: &CacheRequest, submitter: &str) -> bool {
+        let Some(pool_mode) = self.cache_pools.get(&req.name) else {
+            return false;
+        };
+        match req.mode.as_str() {
+            "ro" => matches!(pool_mode.as_str(), "ro" | "rw"),
+            "fresh" => matches!(pool_mode.as_str(), "ro" | "rw" | "slot-rw"),
+            "rw" => {
+                if let Some(subs) = self.cache_write_submitters.get(&req.name) {
+                    if !subs.is_empty() {
+                        return matches!(pool_mode.as_str(), "ro" | "rw" | "slot-rw")
+                            && subs.iter().any(|s| s == submitter);
+                    }
+                }
+                matches!(pool_mode.as_str(), "rw" | "slot-rw")
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn valid(&self) -> bool {
@@ -1441,6 +1505,28 @@ impl OciRunnerAd {
             && self.allowed_digests.len() <= 128
             && self.allowed_digests.iter().all(|d| sha256_id(d))
             && unique(&self.allowed_digests)
+            && self.cache_pools.len() <= 32
+            && self.cache_pools.iter().all(|(name, mode)| {
+                shared::valid_cache_pool_name(name)
+                    && matches!(mode.as_str(), "ro" | "rw" | "slot-rw")
+            })
+            && self.cache_write_submitters.len() <= 32
+            && self.cache_write_submitters.iter().all(|(name, subs)| {
+                self.cache_pools.contains_key(name)
+                    && subs.len() <= 32
+                    && subs.iter().all(|s| safe_id(s))
+                    && unique(subs)
+            })
+            && self.egress_submitters.len() <= 32
+            && self.egress_submitters.iter().all(|s| safe_id(s))
+            && unique(&self.egress_submitters)
+            && self.runtime_digests.len() <= 64
+            && self.runtime_digests.iter().all(|(k, v)| {
+                !k.is_empty()
+                    && bounded(k, 128)
+                    && !k.bytes().any(|b| b < 0x20 || b == 0x7f)
+                    && sha256_id(v)
+            })
     }
 }
 
@@ -2013,8 +2099,32 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
                 "oci_image must be digest-pinned (name@sha256:<64 lowercase hex>, no mutable tag)",
             ));
         }
+        if spec.caches.len() > 32 {
+            return Err(bad("at most 32 cache mounts per job"));
+        }
+        let mut seen_caches: Vec<&str> = Vec::with_capacity(spec.caches.len());
+        for c in &spec.caches {
+            if !shared::valid_cache_pool_name(&c.name) {
+                return Err(bad(&format!(
+                    "invalid cache pool name {:?} (1 to 64 of a-z 0-9 . _ -)",
+                    c.name
+                )));
+            }
+            if !matches!(c.mode.as_str(), "ro" | "rw" | "fresh") {
+                return Err(bad(&format!(
+                    "invalid cache mode {:?} for {:?} (expected ro, rw, or fresh)",
+                    c.mode, c.name
+                )));
+            }
+            if seen_caches.contains(&c.name.as_str()) {
+                return Err(bad(&format!("duplicate cache pool request {:?}", c.name)));
+            }
+            seen_caches.push(&c.name);
+        }
     } else if spec.oci_image.is_some() {
         return Err(bad("oci_image is only valid with profile \"podman-oci\""));
+    } else if !spec.caches.is_empty() {
+        return Err(bad("caches are only valid with profile \"podman-oci\""));
     }
     if !safe_id(&spec.idempotency_key)
         || !safe_id(&spec.profile)
@@ -3758,5 +3868,160 @@ mod tests {
             mutate(&mut a);
             assert!(validate_ad(&a).is_err());
         }
+    }
+
+    #[test]
+    fn oci_cache_pools_egress_and_runtime_digests_validation() {
+        assert!(shared::valid_cache_pool_name("cargo-registry"));
+        assert!(shared::valid_cache_pool_name("kache_sched.1"));
+        assert!(!shared::valid_cache_pool_name(".hidden"));
+        assert!(!shared::valid_cache_pool_name("BAD_UPPER"));
+        assert!(shared::valid_cache_target("/cache/target"));
+        assert!(shared::valid_cache_target("/cache/kache/scheduler"));
+        assert!(!shared::valid_cache_target("/etc/passwd"));
+        assert!(!shared::valid_cache_target("/cache/"));
+        assert!(!shared::valid_cache_target("/cache/../etc"));
+        assert!(!shared::valid_cache_target("/cache/target/"));
+        assert!(shared::cache_targets_overlap("/cache/a", "/cache/a"));
+        assert!(shared::cache_targets_overlap("/cache/a", "/cache/a/b"));
+        assert!(shared::cache_targets_overlap("/cache/a/b", "/cache/a"));
+        assert!(!shared::cache_targets_overlap("/cache/a", "/cache/ab"));
+
+        let mut pools = BTreeMap::new();
+        pools.insert("target".into(), "slot-rw".into());
+        pools.insert("cargo-registry".into(), "ro".into());
+        let mut write_subs = BTreeMap::new();
+        write_subs.insert("cargo-registry".into(), vec!["owner".into()]);
+        let mut digests = BTreeMap::new();
+        digests.insert("wrapper".into(), "a".repeat(64));
+        let oci = OciRunnerAd {
+            runtime: shared::GENERIC_OCI_PROFILE.into(),
+            classes: vec!["ci".into()],
+            placements: vec!["foreground".into()],
+            networks: vec!["none".into(), "egress".into()],
+            limits: shared::LIMITS_CGROUP.into(),
+            allowed_image_prefixes: vec!["localhost/farmd-worker-ci@".into()],
+            allowed_digests: vec![],
+            allow_gpu: false,
+            cache_pools: pools,
+            cache_write_submitters: write_subs,
+            egress_submitters: vec!["owner".into()],
+            runtime_digests: digests,
+        };
+        assert!(oci.valid());
+        assert!(oci.admits_network("none", "anyone"));
+        assert!(oci.admits_network("egress", "owner"));
+        assert!(!oci.admits_network("egress", "stranger"));
+
+        let ro_reg = CacheRequest {
+            name: "cargo-registry".into(),
+            mode: "ro".into(),
+        };
+        let rw_reg = CacheRequest {
+            name: "cargo-registry".into(),
+            mode: "rw".into(),
+        };
+        let fresh_reg = CacheRequest {
+            name: "cargo-registry".into(),
+            mode: "fresh".into(),
+        };
+        let ro_target = CacheRequest {
+            name: "target".into(),
+            mode: "ro".into(),
+        };
+        let rw_target = CacheRequest {
+            name: "target".into(),
+            mode: "rw".into(),
+        };
+        let fresh_target = CacheRequest {
+            name: "target".into(),
+            mode: "fresh".into(),
+        };
+        let unknown = CacheRequest {
+            name: "evil".into(),
+            mode: "ro".into(),
+        };
+
+        assert!(oci.admits_cache(&ro_reg, "anyone"));
+        assert!(oci.admits_cache(&rw_reg, "owner"));
+        assert!(!oci.admits_cache(&rw_reg, "stranger"));
+        assert!(oci.admits_cache(&fresh_reg, "anyone"));
+        assert!(!oci.admits_cache(&ro_target, "owner"));
+        assert!(oci.admits_cache(&rw_target, "anyone"));
+        assert!(oci.admits_cache(&fresh_target, "anyone"));
+        assert!(!oci.admits_cache(&unknown, "owner"));
+
+        // Non-empty write_submitters on rw or slot-rw pools must restrict :rw fail-closed.
+        let mut restricted = oci.clone();
+        restricted.cache_pools.insert("kache".into(), "rw".into());
+        restricted
+            .cache_write_submitters
+            .insert("target".into(), vec!["owner".into()]);
+        restricted
+            .cache_write_submitters
+            .insert("kache".into(), vec!["owner".into()]);
+        assert!(restricted.valid());
+        let rw_kache = CacheRequest {
+            name: "kache".into(),
+            mode: "rw".into(),
+        };
+        let ro_kache = CacheRequest {
+            name: "kache".into(),
+            mode: "ro".into(),
+        };
+        assert!(restricted.admits_cache(&rw_target, "owner"));
+        assert!(!restricted.admits_cache(&rw_target, "stranger"));
+        assert!(restricted.admits_cache(&fresh_target, "stranger"));
+        assert!(restricted.admits_cache(&rw_kache, "owner"));
+        assert!(!restricted.admits_cache(&rw_kache, "stranger"));
+        assert!(restricted.admits_cache(&ro_kache, "stranger"));
+
+        let mut bad_digest = oci.clone();
+        bad_digest
+            .runtime_digests
+            .insert("wrapper".into(), "not-hex".into());
+        assert!(!bad_digest.valid());
+
+        let img = format!("localhost/farmd-worker-ci@sha256:{}", "b".repeat(64));
+        let mut spec: SubmitBody = serde_json::from_value(serde_json::json!({
+            "idempotency_key": "oci-caches-1",
+            "label": "oci-caches-1",
+            "class": "ci",
+            "profile": "podman-oci",
+            "oci_image": img,
+            "caches": [
+                {"name": "target", "mode": "rw"},
+                {"name": "cargo-registry", "mode": "ro"}
+            ],
+            "input": {"kind": "none"},
+            "resources": {"cpus": 4, "memory_bytes": 4294967296u64, "disk_bytes": 0u64, "exclusive": false},
+            "timeout_secs": 300,
+            "max_attempts": 1
+        }))
+        .unwrap();
+        validate_spec(&spec, false).unwrap();
+
+        // Duplicate cache pool rejected.
+        spec.caches.push(CacheRequest {
+            name: "target".into(),
+            mode: "fresh".into(),
+        });
+        assert!(validate_spec(&spec, false).is_err());
+
+        // Invalid mode rejected.
+        spec.caches = vec![CacheRequest {
+            name: "target".into(),
+            mode: "bogus".into(),
+        }];
+        assert!(validate_spec(&spec, false).is_err());
+
+        // Caches on non-podman-oci profile rejected.
+        spec.profile = "legacy-ci".into();
+        spec.oci_image = None;
+        spec.caches = vec![CacheRequest {
+            name: "target".into(),
+            mode: "ro".into(),
+        }];
+        assert!(validate_spec(&spec, false).is_err());
     }
 }

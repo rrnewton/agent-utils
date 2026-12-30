@@ -487,7 +487,7 @@ pub fn build_mount_shape_error(build_mount: bool, kind: &str) -> Option<String> 
 /// however empty it starts. A path whose bytes have to persist back
 /// into `/work` isn't an entry waiting to happen, either; that's a
 /// bind decision of its own.
-const EMPTY_MOUNTS: &[&str] = &["/test"];
+const EMPTY_MOUNTS: &[&str] = &["/test", "/scratch"];
 
 /// Validate empty mounts against the allowlist, shared verbatim by
 /// worker config, the recorded container, and the profile manifest so
@@ -3041,6 +3041,7 @@ struct ContainerPlan<'a> {
     build_tmpfs: Option<u64>,
     network_arg: String,
     cas_mounts: &'a [(PathBuf, String)],
+    cache_mounts: &'a [(PathBuf, String, bool)],
 }
 
 /// What remains of one plan after a phase: a host plan is already
@@ -3114,6 +3115,31 @@ pub(crate) fn plan_check_with_cas_mounts<'a>(
     cpus: Option<&'a [u32]>,
     governed: Option<&'a GovernedJob>,
     cas_mounts: &'a [(PathBuf, String)],
+) -> Result<CheckedPlan<'a>, String> {
+    plan_check_with_mounts(
+        ex,
+        argv,
+        job,
+        dirs,
+        network,
+        cpus,
+        governed,
+        cas_mounts,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_check_with_mounts<'a>(
+    ex: &'a Executor,
+    argv: &'a [String],
+    job: &'a Job,
+    dirs: &AttemptDirs<'a>,
+    network: &'a str,
+    cpus: Option<&'a [u32]>,
+    governed: Option<&'a GovernedJob>,
+    cas_mounts: &'a [(PathBuf, String)],
+    cache_mounts: &'a [(PathBuf, String, bool)],
 ) -> Result<CheckedPlan<'a>, String> {
     let (attempt, work, checkout) = (dirs.attempt, dirs.work, dirs.checkout);
     // Rechecked here so no construction path grants a device, an
@@ -3281,6 +3307,7 @@ pub(crate) fn plan_check_with_cas_mounts<'a>(
         build_tmpfs,
         network_arg,
         cas_mounts,
+        cache_mounts,
     }))))
 }
 
@@ -3302,6 +3329,62 @@ pub(crate) fn plan_preflight(checked: CheckedPlan<'_>) -> Result<PreflightedPlan
         c.ex.preflight(c.cpus.is_some(), c.governed.is_some())?;
     }
     Ok(PreflightedPlan(checked.0))
+}
+
+/// Validate declared `podman-oci` cache mounts fail-closed (canonical `/cache/...`,
+/// pairwise non-overlapping across ALL targets, real non-symlink host directories, no `:`/`,`
+/// in canonical host path) and return deterministic `-v host:target:{ro,rw}` arguments.
+fn format_cache_mount_args(
+    cache_mounts: &[(PathBuf, String, bool)],
+) -> Result<Vec<String>, String> {
+    let mut sorted_caches: Vec<&(PathBuf, String, bool)> = cache_mounts.iter().collect();
+    sorted_caches.sort_by(|a, b| a.1.cmp(&b.1));
+    let mut seen_targets: Vec<&str> = Vec::with_capacity(sorted_caches.len());
+    let mut out: Vec<String> = Vec::with_capacity(sorted_caches.len() * 2);
+    for (host_cache, target, writable) in sorted_caches {
+        if !crate::shared::valid_cache_target(target) {
+            return Err(format!(
+                "bad-cache-mount: destination {target:?} must be a canonical path under /cache/"
+            ));
+        }
+        if seen_targets
+            .iter()
+            .any(|seen| crate::shared::cache_targets_overlap(seen, target))
+        {
+            return Err(format!(
+                "bad-cache-mount: destination {target:?} overlaps another cache mount"
+            ));
+        }
+        seen_targets.push(target.as_str());
+        let meta = std::fs::symlink_metadata(host_cache).map_err(|e| {
+            format!(
+                "bad-cache-mount: host path {} unreadable: {e}",
+                host_cache.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "bad-cache-mount: host path {} must be a real directory (not a symlink)",
+                host_cache.display()
+            ));
+        }
+        let host_canon = std::fs::canonicalize(host_cache).map_err(|e| {
+            format!(
+                "bad-cache-mount: host path {} canonicalize: {e}",
+                host_cache.display()
+            )
+        })?;
+        if host_canon.to_string_lossy().contains([':', ',']) {
+            return Err(format!(
+                "bad-cache-mount: host path {} contains ':' or ','",
+                host_canon.display()
+            ));
+        }
+        let mode = if *writable { "rw" } else { "ro" };
+        out.push("-v".into());
+        out.push(format!("{}:{target}:{mode}", host_canon.display()));
+    }
+    Ok(out)
 }
 
 /// Planning's last phase: everything unbounded, in the order it
@@ -3337,6 +3420,7 @@ pub(crate) fn plan_with(preflighted: PreflightedPlan<'_>) -> Result<Plan, String
         build_tmpfs,
         network_arg,
         cas_mounts,
+        cache_mounts,
     } = *c;
     let r = &job.spec.resources;
     // Per attempt, after rootless is proven: an absent, denied, or
@@ -3541,6 +3625,7 @@ pub(crate) fn plan_with(preflighted: PreflightedPlan<'_>) -> Result<Plan, String
         args.push("-v".into());
         args.push(format!("{}:{}:ro", host_canon.display(), mount_as));
     }
+    args.extend(format_cache_mount_args(cache_mounts)?);
     // Exactly one flag per mount, sorted, with the options fixed in
     // code. It isn't noexec, unlike /tmp and /run, because a test
     // working directory is where programs get compiled and run, and
@@ -5899,6 +5984,57 @@ mod tests {
                 "{e}"
             );
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn empty_mounts_allow_scratch_and_cache_mounts_fail_closed() {
+        validate_empty_mounts(&["/test".into(), "/scratch".into()]).unwrap();
+        assert!(validate_empty_mounts(&["/etc".into()]).is_err());
+        assert!(validate_empty_mounts(&["/scratch/".into()]).is_err());
+
+        // Verify valid_cache_target rejects non-/cache paths and traversal.
+        assert!(crate::shared::valid_cache_target("/cache/target"));
+        assert!(crate::shared::valid_cache_target("/cache/kache/scheduler"));
+        assert!(!crate::shared::valid_cache_target("/work"));
+        assert!(!crate::shared::valid_cache_target("/cache/../work"));
+
+        // Verify format_cache_mount_args rejects nested targets separated alphabetically by '-' or '.'
+        // (e.g. ["/cache/a", "/cache/a-b", "/cache/a/b"]) as well as valid non-overlapping mounts.
+        let base = std::env::temp_dir().join(format!("farmd-cache-overlap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let d1 = base.join("d1");
+        let d2 = base.join("d2");
+        let d3 = base.join("d3");
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
+        std::fs::create_dir_all(&d3).unwrap();
+
+        let ok = format_cache_mount_args(&[
+            (d1.clone(), "/cache/a-b".into(), false),
+            (d2.clone(), "/cache/a".into(), true),
+        ])
+        .unwrap();
+        assert_eq!(ok.len(), 4);
+        assert!(ok[1].ends_with(":/cache/a:rw"));
+        assert!(ok[3].ends_with(":/cache/a-b:ro"));
+
+        let nested_dash = format_cache_mount_args(&[
+            (d1.clone(), "/cache/a".into(), false),
+            (d2.clone(), "/cache/a-b".into(), false),
+            (d3.clone(), "/cache/a/b".into(), false),
+        ])
+        .unwrap_err();
+        assert!(nested_dash.contains("overlaps"), "{nested_dash}");
+
+        let nested_dot = format_cache_mount_args(&[
+            (d1, "/cache/a".into(), false),
+            (d2, "/cache/a.b".into(), false),
+            (d3, "/cache/a/b".into(), false),
+        ])
+        .unwrap_err();
+        assert!(nested_dot.contains("overlaps"), "{nested_dot}");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

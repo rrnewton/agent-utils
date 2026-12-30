@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.69.0] - 2026-12-29
+
+### Added
+
+- Generic `podman-oci` runners now support worker-declared named cache pools (`oci_runner.cache_pools`, with `ro`, `rw`, or per-slot `flock`-isolated `slot-rw` max modes and optional `write_submitters`), submitter-scoped `egress_submitters`, `/scratch` in `oci_runner.empty_mounts`, and flat `runtime_digests` in `OciRunnerAd` without exposing host filesystem paths on the wire (#735).
+- Jobs targeting `podman-oci` can request declared caches explicitly via `SubmitBody.caches` / `farmd submit --cache NAME[:ro|:rw|:fresh]` (with `:fresh` mounting an isolated empty per-attempt directory for cold hermetic runs), routed by `static_fit` and re-verified fail-closed at worker execution time.
+
 ## [0.68.1] - 2026-12-29
 
 ### Fixed

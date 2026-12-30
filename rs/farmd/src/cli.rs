@@ -1937,6 +1937,7 @@ fn submit(rest: &[String]) -> Result<(), String> {
             "placement",
             "profile",
             "oci-image",
+            "cache",
             "bundle",
             "commit",
             "tree",
@@ -1987,6 +1988,14 @@ fn submit(rest: &[String]) -> Result<(), String> {
     let idempotency_key: String = o.req("idempotency-key")?.into();
     let label: String = o.get("label").unwrap_or(&idempotency_key).into();
     let oci_image = o.get("oci-image").map(String::from);
+    let mut caches: Vec<CacheRequest> = Vec::new();
+    for raw in o.all("cache") {
+        let (name, mode) = match raw.split_once(':') {
+            Some((n, m)) => (n.to_string(), m.to_string()),
+            None => (raw, "ro".into()),
+        };
+        caches.push(CacheRequest { name, mode });
+    }
     let profile = match o.get("profile") {
         Some(p) => p.into(),
         None if oci_image.is_some() => shared::GENERIC_OCI_PROFILE.into(),
@@ -2022,6 +2031,7 @@ fn submit(rest: &[String]) -> Result<(), String> {
         placement: o.get("placement").unwrap_or("foreground").into(),
         category: o.get("category").map(String::from),
         oci_image,
+        caches,
     };
     print(&backend(&o)?.submit(&spec, &blob)?);
     Ok(())
