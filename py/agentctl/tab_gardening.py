@@ -975,9 +975,8 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
     """The whole per-registry `tab_hygiene` judgement (#2878).
 
     Asking by name gets the whole answer, an absent `systemctl`
-    included: the Rust edition's `tabs check` judges these same
-    facts and names the missing tool as its unproven reason, and
-    this edition has no tabs command of its own.
+    included: the judgement names the missing tool as its unproven
+    reason, where an ordinary command may say nothing at all.
     """
     return _tab_hygiene_judgement(registry)[0]
 

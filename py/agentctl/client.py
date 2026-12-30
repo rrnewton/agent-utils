@@ -2404,7 +2404,7 @@ class HerdrClient:
         itself uses. A server that isn't answering still fails the
         launch, and that record is worth keeping, because a tab may
         exist. An injected runner is a protocol fake, so it answers
-        yes, as the Rust edition's test doubles do.
+        yes without resolving anything.
         """
         if not self._resolve_executable:
             return

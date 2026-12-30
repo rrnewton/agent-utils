@@ -2465,7 +2465,7 @@ class AgentRecord:
     def pinned_explicit(self) -> bool | None:
         """The explicit pinned flag (#917), when the record carries
         one: the flat record's, or a nested row's extensions. Only a
-        boolean is a pin, as the Rust reader judges it."""
+        boolean is a pin, so a number or a string leaves it unset."""
         if self._nested_storage is not None:
             extensions = self._nested_storage.get("extensions")
             value = extensions.get("pinned") if isinstance(extensions, dict) else None
