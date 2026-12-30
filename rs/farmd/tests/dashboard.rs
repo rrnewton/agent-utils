@@ -295,9 +295,15 @@ fn each_fixture_renders_its_state_with_the_local_panels_current() {
         assert!(page.contains(dot), "{name} isn't {dot}");
         assert!(page.contains(said), "{name} lacks {said}");
         assert!(page.contains("Sample snapshot"), "{name}");
-        // The donor's own machine capacity survives a dead backend,
-        // and unmeasured metrics stay collapsed under Technical details.
-        assert!(page.contains("This machine"), "{name}");
+        // These fixtures have configured capacity and no bound worker.
+        assert!(!page.contains("Machine:"), "{name}");
+        if name == "down" {
+            assert!(page.contains("<h2>Configured capacity</h2>"), "{name}");
+            assert!(page.contains("16 CPU · 64.0 GiB"), "{name}");
+        } else {
+            assert!(page.contains("<span>CPU</span>"), "{name}");
+            assert!(page.contains("<span>RAM</span>"), "{name}");
+        }
         assert!(page.contains("Technical details"), "{name}");
         assert!(page.contains("Not yet measured:"), "{name}");
         assert!(!page.contains("/home/"), "{name} carries a path");
