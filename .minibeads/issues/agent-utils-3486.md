@@ -23,7 +23,7 @@ says what read back, what refused and why. Teardown becomes one decision
 rather than an audit. Slice 1 ships the channel in the `ext/minibeads` pin;
 no teardown calls it yet, and that's the main reason this issue stays open.
 
-# Slice 1, as it stands
+## Slice 1, as it stands
 
 `mb assignment export`, `export-status`, `export-operations`, `cite-output`,
 `prune-outputs` and `raise-outputs-lane-bound` are the surface. Coordination
@@ -62,7 +62,7 @@ listing carry no teardown licence at all, because a reading says what the
 channel holds for an attempt that may no longer describe the slot, and
 attempts can disagree.
 
-# What remains
+## What remains
 
 The remainders are real and none of them hides behind slice 1 landing. No
 teardown or reaper calls the channel, so nothing yet deletes a slot on a
@@ -77,11 +77,15 @@ README once promised. The lane key is still the caller-chosen owner string
 until the admission ledger from #3485 backed-production-admission agrees its
 shape. Prepare reads non-text files whole before judging quota, a listing
 rereads what it calls held once per operation under one lock, prune counts
-citations only from live views, and there's no typed `survives_node`.
+citations only from live views, and there's no typed `survives_node`. A spent
+id also keeps two spellings — a refused receipt for a matching fingerprint
+and a generic error for a changed one, where the help promises one — and the
+test fake's half-upload case deletes before it puts, which no real client
+may copy.
 
 # Acceptance Criteria
 
-- [x] Slice 1 lands in the minibeads pin: declared outputs only, read-back before exported, quotas that refuse by name, one attempt per id, rescue present or proven empty, and a listing for reconciliation.
+- [x] Slice 1 stands in the minibeads pin this stack carries: declared outputs only, read-back before exported, quotas that refuse by name, one attempt per id, rescue present or proven empty, and a listing for reconciliation.
 - [x] A reading can't authorize teardown, and a standing bundle of any shape blocks a clean-rescue proof.
 - [ ] A teardown consumer deletes a slot only on a fresh exported receipt, and the gate caps proof budgets from its own configuration.
 - [ ] The rescue requirement rides in the receipt and the readings, and a real Manifold client replaces the test fake behind the same interface.
