@@ -152,7 +152,7 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v16",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v17",
             "record_version": 9,
             "attribution": {
               "summary": {
@@ -170,7 +170,7 @@
             },
             "configured_model": "",
             "prompt_fingerprint": 111,
-            "reference_extractor": "shown-reference-shapes/v4",
+            "reference_extractor": "shown-reference-shapes/v5",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -299,7 +299,7 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v16",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v17",
             "record_version": 9,
             "attribution": {
               "summary": {
@@ -317,7 +317,7 @@
             },
             "configured_model": "",
             "prompt_fingerprint": 111,
-            "reference_extractor": "shown-reference-shapes/v4",
+            "reference_extractor": "shown-reference-shapes/v5",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -558,7 +558,7 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v16",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v17",
             "record_version": 9,
             "attribution": {
               "winners": [
@@ -571,7 +571,7 @@
             },
             "configured_model": "",
             "prompt_fingerprint": 0,
-            "reference_extractor": "shown-reference-shapes/v4",
+            "reference_extractor": "shown-reference-shapes/v5",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -691,7 +691,7 @@
         },
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v16",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v17",
             "record_version": 9,
             "attribution": {
               "summary": {
@@ -709,7 +709,7 @@
             },
             "configured_model": "",
             "prompt_fingerprint": 111,
-            "reference_extractor": "shown-reference-shapes/v4",
+            "reference_extractor": "shown-reference-shapes/v5",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -837,7 +837,7 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v16",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v17",
             "record_version": 9,
             "attribution": {
               "summary": {
@@ -853,7 +853,7 @@
             },
             "configured_model": "",
             "prompt_fingerprint": 111,
-            "reference_extractor": "shown-reference-shapes/v4",
+            "reference_extractor": "shown-reference-shapes/v5",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -975,7 +975,7 @@
         },
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v16",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v17",
             "record_version": 9,
             "attribution": {
               "summary": {
@@ -997,7 +997,7 @@
             },
             "configured_model": "",
             "prompt_fingerprint": 111,
-            "reference_extractor": "shown-reference-shapes/v4",
+            "reference_extractor": "shown-reference-shapes/v5",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -1126,12 +1126,12 @@
       "series": [
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v16",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v17",
             "record_version": 9,
             "attribution": {},
             "configured_model": "",
             "prompt_fingerprint": 0,
-            "reference_extractor": "shown-reference-shapes/v4",
+            "reference_extractor": "shown-reference-shapes/v5",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -1251,7 +1251,7 @@
         },
         {
           "identity": {
-            "extractor": "shown-glossary-terms-plus-reported-unknowns/v16",
+            "extractor": "shown-glossary-terms-plus-reported-unknowns/v17",
             "record_version": 9,
             "attribution": {
               "summary": {
@@ -1267,7 +1267,7 @@
             },
             "configured_model": "",
             "prompt_fingerprint": 111,
-            "reference_extractor": "shown-reference-shapes/v4",
+            "reference_extractor": "shown-reference-shapes/v5",
             "glossary_cap": 8,
             "daily_max_messages": 400
           },
@@ -1518,7 +1518,7 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v16",
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v17",
         "record_version": 9,
         "attribution": {
           "summary": {
@@ -1536,7 +1536,7 @@
         },
         "configured_model": "",
         "prompt_fingerprint": 111,
-        "reference_extractor": "shown-reference-shapes/v4",
+        "reference_extractor": "shown-reference-shapes/v5",
         "glossary_cap": 8,
         "daily_max_messages": 400
       },
@@ -1991,7 +1991,7 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v16",
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v17",
         "record_version": 9,
         "attribution": {
           "winners": [
@@ -2004,7 +2004,7 @@
         },
         "configured_model": "",
         "prompt_fingerprint": 0,
-        "reference_extractor": "shown-reference-shapes/v4",
+        "reference_extractor": "shown-reference-shapes/v5",
         "glossary_cap": 8,
         "daily_max_messages": 400
       },
@@ -2124,7 +2124,7 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v16",
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v17",
         "record_version": 9,
         "attribution": {
           "summary": {
@@ -2140,7 +2140,7 @@
         },
         "configured_model": "",
         "prompt_fingerprint": 111,
-        "reference_extractor": "shown-reference-shapes/v4",
+        "reference_extractor": "shown-reference-shapes/v5",
         "glossary_cap": 8,
         "daily_max_messages": 400
       },
@@ -2262,7 +2262,7 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v16",
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v17",
         "record_version": 9,
         "attribution": {
           "summary": {
@@ -2284,7 +2284,7 @@
         },
         "configured_model": "",
         "prompt_fingerprint": 111,
-        "reference_extractor": "shown-reference-shapes/v4",
+        "reference_extractor": "shown-reference-shapes/v5",
         "glossary_cap": 8,
         "daily_max_messages": 400
       },
@@ -2406,12 +2406,12 @@
     },
     {
       "identity": {
-        "extractor": "shown-glossary-terms-plus-reported-unknowns/v16",
+        "extractor": "shown-glossary-terms-plus-reported-unknowns/v17",
         "record_version": 9,
         "attribution": {},
         "configured_model": "",
         "prompt_fingerprint": 0,
-        "reference_extractor": "shown-reference-shapes/v4",
+        "reference_extractor": "shown-reference-shapes/v5",
         "glossary_cap": 8,
         "daily_max_messages": 400
       },
@@ -2615,6 +2615,6 @@
     "Term names stay in the authenticated glossary panel and the local text report. Whether they may also appear in a private report is still the owner's decision, so this export doesn't carry them.",
     "Candidates are glossary terms in the shown bodies plus what the model reported unknown, so pidgin outside the kept register still isn't a candidate, though its label shapes get counts of their own.",
     "A repaired term passed the sentence check; it isn't a judgement that the gloss means the right thing. The check keeps the draft's claim in its order and counts what a gloss adds by shape, position and closed class, but up to three foreign words can still narrow or attribute a claim or stand a short one beside it, definition words can attach in the wrong sense, and a gloss that re-supplies a word can cover the claim trading its own. Free paraphrase pays the other way, so a refusal can be an incidental word rather than a changed claim.",
-    "Reference shapes count spellings, not meanings, and shape can't tell every family apart. A label doing an ordinary thing (Python 3 ships, row 7 blocked lanes), one behind a separator or a lone capital, and Windows 11 read as misses, while a bare imperative, a collective subject and a two-letter initial can invent a label; an issue standing where a stylesheet's next comma layer would is missed, and a wrapped declaration or a Tailwind colour can leak one. The extractor's corpus aims at those seams and prices both sides, so its fixture counts aren't an estimate of live precision."
+    "Reference shapes count spellings, not meanings, and shape can't tell every family apart. A label doing an ordinary thing (Python 3 ships, row 7 blocked lanes), one behind a separator or a lone capital, and Windows 11 read as misses, while a bare imperative, a collective subject, a question whose subject runs longer than a determiner and its noun, a wordier partitive and a two-letter initial can invent a label; an issue standing where a stylesheet's next comma layer or a gradient's own colour would is missed, and a wrapped declaration, a rarer keyword or a Tailwind colour can leak one. The extractor's corpus aims at those seams and prices both sides, so its fixture counts aren't an estimate of live precision."
   ]
 }
