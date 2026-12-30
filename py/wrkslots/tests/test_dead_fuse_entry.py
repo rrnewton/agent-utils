@@ -161,6 +161,12 @@ def _kill(
 
     monkeypatch.setattr(os, "stat", dead_stat)
     monkeypatch.setattr(os, "lstat", dead_lstat)
+    real_path_stat = Path.stat
+    def dead_path_stat(self: Path, *args: object, **kwargs: object) -> os.stat_result:
+        if is_dead(str(self)):
+            raise OSError(error_number, os.strerror(error_number), str(self))
+        return real_path_stat(self, *args, **kwargs)  # type: ignore[arg-type]
+    monkeypatch.setattr(Path, "stat", dead_path_stat)
     # The bounded dead-mount probe stats in a child process, which
     # cannot see the patched functions; name the dead paths for it.
     monkeypatch.setenv("WRKSLOTS_TEST_DEAD_MOUNT_PATHS", os.pathsep.join(deads))
