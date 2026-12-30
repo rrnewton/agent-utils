@@ -4193,7 +4193,7 @@ fn auto_interrupt_reason(
     let screen = observation.screen.as_deref()?;
     // Without a /proc sample a long tool that is still working cannot be ruled out.
     let work = observation.work.as_ref()?;
-    let turn = crate::turn_state::read_screen(screen);
+    let turn = crate::turn_state::read_screen_for(observation.harness.as_deref(), screen);
     // Only proved input counts (#3046 turn-state-state-failures): a cancelled or
     // expired item does not, and neither does a damaged one or one whose set-aside
     // evidence could not be read, so a phantom prompt never presses Escape.
@@ -4202,7 +4202,7 @@ fn auto_interrupt_reason(
         || observation.status == "blocked"
         || approval_prompt_line(screen, observation.harness.as_deref()).is_some()
         || interactive_prompt(screen, observation.transcript.as_ref())
-        || crate::turn_state::composer_draft(screen).is_some()
+        || crate::turn_state::composer_draft_for(observation.harness.as_deref(), screen).is_some()
         || crate::harness::claude::scrolled_below(screen).is_some()
     {
         return None;

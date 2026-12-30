@@ -22965,8 +22965,8 @@ its drain would also type, so it was not queued",
         let screen = self.turn_screen(&record)?;
         let input_blocked = |screen: &str| {
             crate::agent_watch::approval_prompt_line(screen, Some(&record.harness)).is_some()
-                || crate::turn_state::composer_draft(screen).is_some()
-                || crate::turn_state::read_screen(screen).running
+                || crate::turn_state::composer_draft_for(Some(&record.harness), screen).is_some()
+                || crate::turn_state::read_screen_for(Some(&record.harness), screen).running
                 || crate::harness_tui::followup_tui(Some(&record.harness)).is_some_and(|tui| {
                     matches!(
                         tui.classify(screen).state,

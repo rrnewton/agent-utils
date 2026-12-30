@@ -190,12 +190,86 @@ fn trust_arguments(cwd: &Path, argv: &[String]) -> Vec<String> {
     vec!["--settings".to_owned(), settings.to_string()]
 }
 
-/// Parse agy's composer between two horizontal rules (`───`), opening with `>`.
-fn view_framed(rows: &[(Vec<char>, Vec<char>)]) -> Option<ComposerView> {
-    let bottom = rows.iter().rposition(|(plain, _)| is_rule(plain))?;
-    let top = rows[..bottom]
-        .iter()
-        .rposition(|(plain, _)| is_rule(plain))?;
+/// Whether `line` carries a modal/dialog control phrase that belongs to a live selection menu,
+/// confirmation prompt, or trust screen rather than a passive background-task drawer.
+fn is_modal_status_line(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    lower.contains("enter to select")
+        || lower.contains("enter to confirm")
+        || lower.contains("to navigate")
+        || lower.contains("tab to amend")
+        || lower.contains("esc to close")
+        || lower.contains(&TRUST_QUESTION.to_ascii_lowercase())
+        || lower.contains(&TRUST_ACCEPT.to_ascii_lowercase())
+}
+
+/// Whether `line` looks like a modal control or cancel row inside a framed band.
+fn is_drawer_modal_line(line: &str) -> bool {
+    is_modal_status_line(line) || line.trim().to_ascii_lowercase().contains("esc to cancel")
+}
+
+/// Whether `line` opens with a selection cursor or numbered menu option (`1. ...`, `2) ...`).
+fn is_option_or_cursor_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with(['❯', '›', '▸']) {
+        return true;
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0
+        && trimmed
+            .as_bytes()
+            .get(digits)
+            .is_some_and(|b| matches!(b, b'.' | b')'))
+        && trimmed
+            .as_bytes()
+            .get(digits + 1)
+            .is_some_and(u8::is_ascii_whitespace)
+}
+
+/// Whether `character` is a task-status bullet or spinner glyph drawn in agy's background-task
+/// drawer (`● [17:13:13] 15m timer running`, `○ ...`, or a braille spinner).
+fn is_task_bullet(character: char) -> bool {
+    matches!(
+        character,
+        '●' | '○' | '◉' | '◎' | '◌' | '•' | '✓' | '✗' | '⠋'..='⣿'
+    )
+}
+
+/// Whether `band` (bounded by the bottom two horizontal rules) is agy's passive background-task
+/// drawer paired with a live `N task(s)` status row below the last rule, and not a selection
+/// menu or modal dialog.
+fn is_background_task_drawer(band: &[(Vec<char>, Vec<char>)], status_below: &str) -> bool {
+    if !background_tasks(status_below) || status_below.lines().any(is_modal_status_line) {
+        return false;
+    }
+    let mut saw_task_bullet = false;
+    let mut saw_non_empty = false;
+    for (plain, _) in band {
+        let line: String = plain.iter().collect();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        saw_non_empty = true;
+        if is_drawer_modal_line(&line) || is_option_or_cursor_line(&line) {
+            return false;
+        }
+        if trimmed.chars().next().is_some_and(is_task_bullet) {
+            saw_task_bullet = true;
+        } else if !saw_task_bullet {
+            return false;
+        }
+    }
+    saw_non_empty && saw_task_bullet
+}
+
+/// Extract a composer view when `rows[top + 1..bottom]` opens with `>` after optional
+/// whitespace, keeping everything below `bottom` in `footer`.
+fn parse_composer_band(
+    rows: &[(Vec<char>, Vec<char>)],
+    top: usize,
+    bottom: usize,
+) -> Option<ComposerView> {
     let body = &rows[top + 1..bottom];
     let first = body.first()?;
     let offset = first.0.iter().take_while(|c| c.is_whitespace()).count();
@@ -209,6 +283,31 @@ fn view_framed(rows: &[(Vec<char>, Vec<char>)]) -> Option<ComposerView> {
         composer_solid,
         footer: join_rows(&rows[bottom + 1..]),
     })
+}
+
+/// Parse agy's composer between two horizontal rules (`───`), opening with `>`.
+///
+/// When a background task, timer, or cron is active, Antigravity CLI draws a third horizontal
+/// rule beneath the composer wrapping a background-task drawer (`● [HH:MM:SS] ...`) above the
+/// `N task(s) · /tasks` status line. When the bottom rule pair holds that passive task drawer
+/// (never a selection menu or modal dialog), step up one rule pair to parse the real `>`
+/// composer band and keep both the task drawer and the status row inside `view.footer`.
+fn view_framed(rows: &[(Vec<char>, Vec<char>)]) -> Option<ComposerView> {
+    let last_rule = rows.iter().rposition(|(plain, _)| is_rule(plain))?;
+    let prev_rule = rows[..last_rule]
+        .iter()
+        .rposition(|(plain, _)| is_rule(plain))?;
+    if let Some(view) = parse_composer_band(rows, prev_rule, last_rule) {
+        return Some(view);
+    }
+    let status_below = join_rows(&rows[last_rule + 1..]);
+    if is_background_task_drawer(&rows[prev_rule + 1..last_rule], &status_below) {
+        let composer_top = rows[..prev_rule]
+            .iter()
+            .rposition(|(plain, _)| is_rule(plain))?;
+        return parse_composer_band(rows, composer_top, prev_rule);
+    }
+    None
 }
 
 /// Whether `view` (from `composer_view("agy", screen)`) shows a running agy turn in its footer

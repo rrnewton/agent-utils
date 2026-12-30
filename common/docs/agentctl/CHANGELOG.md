@@ -17,6 +17,12 @@ again.
 
 ## [Unreleased]
 
+## [0.58.1] - 2026-12-29
+
+### Fixed
+
+- Parse Antigravity CLI (`agy`) three-rule composers when a passive background-task drawer (`●`/`○` task lines above `N task(s) · /tasks`) is drawn below the composer, stepping up one rule pair to match the `>` composer band and keeping both the drawer and status bar in `view.footer`, and pass the known harness to screen/draft readers in watcher auto-delivery and transient recovery so empty `agy` composers with active background tasks are never rejected as `blocked_dialog_open` or `blocked_foreign_draft` while live modals and pickers remain blocked.
+
 ## [0.58.0] - 2026-12-29
 
 ### Changed

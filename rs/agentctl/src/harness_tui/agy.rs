@@ -428,4 +428,208 @@ Here is the exact queued row format:
             "expected Verified submission for agy mid-turn followup, got {result:?}"
         );
     }
+
+    /// Recorded 3-rule Antigravity CLI screen with 1 background timer drawer below the composer.
+    const AGY_BG_DRAWER_ONE_TASK: &str = "\
+● Finished initial check; waiting for timer.
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+  ● [17:13:13] 15m timer running
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                    accept-edits · Gemini Neon · medium · 1 task(s) · /tasks";
+
+    /// Recorded 3-rule Antigravity CLI screen with cron background task and earlier pasted text in
+    /// scrollback (must stay empty composer, never blocked_foreign_draft or blocked_dialog_open).
+    const AGY_BG_DRAWER_CRON_WITH_PASTED_SCROLLBACK: &str = "\
+> [Pasted 12 lines]
+● Scheduled recurring check and went idle.
+────────────────────────────────────────────────────────────────────────────────
+> \x1b[2mAccept-edits mode: file edits auto-approved (shift+tab to cycle)\x1b[22m
+────────────────────────────────────────────────────────────────────────────────
+  ● [06:33:45] cron (every 5 minutes) running
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                    accept-edits · Gemini Neon · medium · 1 task(s) · /tasks";
+
+    /// Recorded 3-rule Antigravity CLI screen with 2 background tasks while a turn is also active.
+    const AGY_BG_DRAWER_TWO_TASKS: &str = "\
+⣾ Running build... 8s
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+  ● [17:13:13] 15m timer running
+  ○ [17:14:02] cargo check running
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                      accept-edits · Gemini Neon · medium · 2 task(s) · /tasks";
+
+    /// 3-rule Antigravity CLI screen with a non-empty user draft above the background-task drawer.
+    const AGY_BG_DRAWER_WITH_DRAFT: &str = "\
+● Waiting on timer.
+────────────────────────────────────────────────────────────────────────────────
+> check queue after timer fires
+────────────────────────────────────────────────────────────────────────────────
+  ● [17:13:13] 15m timer running
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                    accept-edits · Gemini Neon · medium · 1 task(s) · /tasks";
+
+    /// Negative control: modal picker drawn inside the bottom rule band while status still counts
+    /// a background task must NOT be treated as a passive task drawer.
+    const AGY_MODAL_IN_BOTTOM_BAND_WITH_TASK_COUNT: &str = "\
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+Select model
+❯ 1. Gemini Hydrogen (Low)
+  2. Gemini Neon (High)
+Enter to select · Esc to cancel
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                    accept-edits · Gemini Neon · medium · 1 task(s) · /tasks";
+
+    /// Negative control: modal picker drawn above a 3-rule composer + background-task drawer must
+    /// still classify as MenuOrPicker.
+    const AGY_MODAL_ABOVE_BG_DRAWER: &str = "\
+Select model
+❯ 1. Gemini Hydrogen (Low)
+  2. Gemini Neon (High)
+Enter to select · Esc to cancel
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+  ● [17:13:13] 15m timer running
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                    accept-edits · Gemini Neon · medium · 1 task(s) · /tasks";
+
+    #[test]
+    fn three_rule_background_task_drawer_parses_composer_and_keeps_footer_running() {
+        for screen in [
+            AGY_BG_DRAWER_ONE_TASK,
+            AGY_BG_DRAWER_CRON_WITH_PASTED_SCROLLBACK,
+            AGY_BG_DRAWER_TWO_TASKS,
+        ] {
+            let view = crate::submission::composer_view("agy", screen)
+                .expect("3-rule bg-task drawer must still locate the > composer");
+            assert!(
+                view.footer.contains("running"),
+                "task drawer lines must stay in view.footer:\n{}",
+                view.footer
+            );
+            assert!(
+                crate::harness::agy::background_tasks(&view.footer),
+                "status bar task count must stay in view.footer:\n{}",
+                view.footer
+            );
+            assert!(footer_running(&view));
+            assert_eq!(AgyTui.classify(screen).state, State::Working);
+            assert_eq!(
+                crate::turn_state::composer_draft_for(Some("agy"), screen),
+                None,
+                "empty > composer above bg-task drawer must never report a foreign draft"
+            );
+            assert_eq!(
+                crate::submission::running_turn_for(Some("agy"), screen),
+                Some(true)
+            );
+            assert!(crate::turn_state::read_screen_for(Some("agy"), screen).running);
+        }
+
+        // Non-empty solid draft above a 3-rule background-task drawer is preserved.
+        let draft_view = crate::submission::composer_view("agy", AGY_BG_DRAWER_WITH_DRAFT)
+            .expect("3-rule bg-task drawer with draft must locate composer");
+        assert!(footer_running(&draft_view));
+        assert_eq!(
+            crate::turn_state::composer_draft_for(Some("agy"), AGY_BG_DRAWER_WITH_DRAFT).as_deref(),
+            Some("check queue after timer fires")
+        );
+
+        // Negative controls: modals/pickers with numbered options + cursor + modal footer must
+        // stay MenuOrPicker even when a background-task count is in the status row.
+        assert!(
+            crate::submission::composer_view("agy", AGY_MODAL_IN_BOTTOM_BAND_WITH_TASK_COUNT)
+                .is_none()
+        );
+        assert_eq!(
+            AgyTui
+                .classify(AGY_MODAL_IN_BOTTOM_BAND_WITH_TASK_COUNT)
+                .state,
+            State::MenuOrPicker
+        );
+        assert_eq!(
+            AgyTui.classify(AGY_MODAL_ABOVE_BG_DRAWER).state,
+            State::MenuOrPicker
+        );
+    }
+
+    struct ScriptedAgyBgDrawerTerminal {
+        screen: RefCell<String>,
+        staged: RefCell<String>,
+    }
+
+    impl PromptTerminal for ScriptedAgyBgDrawerTerminal {
+        fn read_screen(&self, _pane_id: &str) -> Result<String> {
+            Ok(self.screen.borrow().clone())
+        }
+
+        fn send_text(&self, _pane_id: &str, text: &str) -> Result<()> {
+            *self.staged.borrow_mut() = text.to_owned();
+            *self.screen.borrow_mut() = format!(
+                "> [Pasted 12 lines]\n\
+                 ● Scheduled recurring check and went idle.\n\
+                 ────────────────────────────────────────────────────────────────────────────────\n\
+                 > {text}\n\
+                 ────────────────────────────────────────────────────────────────────────────────\n\
+                   ● [06:33:45] cron (every 5 minutes) running\n\
+                 ────────────────────────────────────────────────────────────────────────────────\n\
+                 ? for shortcuts                                    accept-edits · Gemini Neon · medium · 1 task(s) · /tasks"
+            );
+            Ok(())
+        }
+
+        fn send_keys(&self, _pane_id: &str, key: &str) -> Result<()> {
+            if key == "Enter" {
+                let text = self.staged.borrow().clone();
+                if !text.is_empty() {
+                    *self.screen.borrow_mut() = format!(
+                        "> {text}\n\
+                         ⣾ Working...\n\
+                         ────────────────────────────────────────────────────────────────────────────────\n\
+                         >\n\
+                         ────────────────────────────────────────────────────────────────────────────────\n\
+                           ● [06:33:45] cron (every 5 minutes) running\n\
+                         ────────────────────────────────────────────────────────────────────────────────\n\
+                         esc to cancel                                      accept-edits · Gemini Neon · medium · 1 task(s) · /tasks"
+                    );
+                    self.staged.borrow_mut().clear();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn verified_submission_delivers_to_agy_with_three_rule_background_task_drawer() {
+        let terminal = ScriptedAgyBgDrawerTerminal {
+            screen: RefCell::new(AGY_BG_DRAWER_CRON_WITH_PASTED_SCROLLBACK.to_owned()),
+            staged: RefCell::new(String::new()),
+        };
+        let timeouts = SubmitTimeouts {
+            stage: Duration::from_millis(50),
+            stage_grace: Duration::from_millis(10),
+            submit: Duration::from_millis(50),
+            composer: Duration::from_millis(10),
+        };
+        let runtime = TestRuntime(Cell::new(Duration::ZERO));
+        let result = submit_verified(
+            &terminal,
+            "w1:p2",
+            "agy",
+            "urgent status check",
+            timeouts,
+            &runtime,
+        )
+        .expect("submit_verified succeeds");
+        assert!(
+            matches!(result, Submission::Verified(_)),
+            "expected Verified submission with 3-rule bg-task drawer, got {result:?}"
+        );
+    }
 }
