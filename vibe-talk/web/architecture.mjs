@@ -258,8 +258,9 @@ function importsOf(ts, file, text, source = parseModule(ts, file, text)) {
  *
  * The honest limits are worth saying plainly. Constructions match by name, resolved through each
  * file's imports and the re-exports behind them — an import alias, a renamed re-export behind an
- * `export *` barrel, a namespace member however the re-export renamed it, and a default export
- * in either spelling are each judged as the factory they name. A factory handed around as a
+ * `export *` barrel, a namespace member however the re-export renamed it, a namespace behind any
+ * number of those hops or nested under another namespace, and a default export in either spelling
+ * are each judged as the factory they name. A factory handed around as a
  * value isn't: a local alias (`const makePanel = createDiscussPanel`), one destructured out of a
  * namespace, `(0, make)({})` and `make.call(null, {})` all walk past this, which is the price of
  * reading syntax rather than running a type checker over it. The other direction fails closed
@@ -542,22 +543,74 @@ function captureWiringOf(src, ts, parsed = null) {
     return null;
   };
   const originalName = (module, name) => exportedName(module, name) ?? name;
-  // The module a namespace identifier stands for: a namespace import, or a named import of an
-  // `export * as panel`, which is the same namespace behind a re-export.
+  // The module an exported namespace name stands for, recursing the way `exportedName` does
+  // (`#3469` fca3 delta review). Taking one hop here while names took any number let a namespace
+  // behind an `export *` barrel, or renamed by a named re-export, walk past beside a wired first
+  // construction — exactly the index-file evolution that produces a second construction. Explicit
+  // exports answer before stars, a local export of an imported namespace keeps it, an explicit
+  // export that isn't a namespace shadows a star behind it, and a cycle terminates on `seen`.
+  const exportedNamespace = (module, name, seen = new Set()) => {
+    if (!module || seen.has(`${module.file}:${name}`)) return undefined;
+    seen.add(`${module.file}:${name}`);
+    for (const statement of module.source.statements) {
+      if (!ts.isExportDeclaration(statement)) continue;
+      const from = statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier)
+        ? targetOf(module, statement.moduleSpecifier.text) : undefined;
+      if (statement.exportClause && ts.isNamespaceExport(statement.exportClause)) {
+        if (statement.exportClause.name.text === name) return from;
+        continue;
+      }
+      const elements = statement.exportClause && ts.isNamedExports(statement.exportClause)
+        ? statement.exportClause.elements : [];
+      const element = elements.find((one) => one.name.text === name);
+      if (!element) continue;
+      const held = (element.propertyName ?? element.name).text;
+      if (from) return exportedNamespace(from, held, new Set(seen));
+      const direct = module.namespaces.get(held);
+      if (direct) return direct;
+      const imported = module.imports.get(held);
+      return imported ? exportedNamespace(imported.target, imported.imported, new Set(seen)) : undefined;
+    }
+    // A declaration the module exports itself under this name isn't a namespace, and it shadows
+    // whatever a star behind it holds.
+    for (const statement of module.source.statements) {
+      if (!hasModifier(statement, ts.SyntaxKind.ExportKeyword)) continue;
+      if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) ||
+          ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement) ||
+          ts.isEnumDeclaration(statement)) && statement.name?.text === name) return undefined;
+      if (ts.isVariableStatement(statement) && statement.declarationList.declarations
+          .some((one) => ts.isIdentifier(one.name) && one.name.text === name)) return undefined;
+    }
+    for (const statement of module.source.statements) {
+      if (!ts.isExportDeclaration(statement) || statement.exportClause ||
+          !statement.moduleSpecifier || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+      const found = exportedNamespace(targetOf(module, statement.moduleSpecifier.text), name, new Set(seen));
+      if (found) return found;
+    }
+    return undefined;
+  };
+  // The module a namespace identifier stands for: a namespace import, or a named import whose
+  // exported name is a namespace however many re-exports stand between them.
   const namespaceOf = (module, identifier) => {
     const direct = module.namespaces.get(identifier.text);
     if (direct) return direct;
     const imported = module.imports.get(identifier.text);
-    if (!imported) return undefined;
-    for (const statement of imported.target.source.statements) {
-      if (ts.isExportDeclaration(statement) && statement.exportClause &&
-          ts.isNamespaceExport(statement.exportClause) &&
-          statement.exportClause.name.text === imported.imported &&
-          statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier)) {
-        return targetOf(imported.target, statement.moduleSpecifier.text);
-      }
-    }
-    return undefined;
+    return imported ? exportedNamespace(imported.target, imported.imported) : undefined;
+  };
+  const memberOf = (node) => ts.isPropertyAccessExpression(node) ? node.name.text
+    : ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)
+      ? node.argumentExpression.text : null;
+  // The module a namespace expression stands for, nested members included: `idx.p` is the
+  // namespace `p` exported from the module behind `idx`, as readily as `idx` is that module.
+  // Anything that isn't a namespace at some hop answers nothing, which keeps `deps.factories`
+  // reading by its member name below.
+  const namespaceExpression = (module, expression) => {
+    const held = unwrap(expression);
+    if (ts.isIdentifier(held)) return namespaceOf(module, held);
+    const member = memberOf(held);
+    if (member === null) return undefined;
+    const parent = namespaceExpression(module, held.expression);
+    return parent ? exportedNamespace(parent, member) : undefined;
   };
   const calleeName = (module, expression) => {
     const callee = unwrap(expression);
@@ -565,14 +618,12 @@ function captureWiringOf(src, ts, parsed = null) {
       const imported = module.imports.get(callee.text);
       return imported ? originalName(imported.target, imported.imported) : callee.text;
     }
-    const member = ts.isPropertyAccessExpression(callee) ? callee.name.text
-      : ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression)
-        ? callee.argumentExpression.text : null;
+    const member = memberOf(callee);
     if (member === null) return null;
     // A namespace member resolves through the module behind the namespace (`#3469`), so
     // `p.make({})` is judged where `p.createPanel({})` always was. Anything else keeps its
     // member name, which is how the search owners arrive through `deps.factories`.
-    const namespace = ts.isIdentifier(callee.expression) ? namespaceOf(module, callee.expression) : undefined;
+    const namespace = namespaceExpression(module, callee.expression);
     return namespace ? originalName(namespace, member) : member;
   };
   for (const module of modules.values()) {

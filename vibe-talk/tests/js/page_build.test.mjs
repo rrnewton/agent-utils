@@ -635,7 +635,8 @@ test("`#3235`: the page makes no automatic call to a chat service's domains", ()
 // ---- The credential wiring (`#3469 system-messages-page`) -------------------------------------
 //
 // The checker judges the constructions it can resolve by name — through imports, renamed
-// re-exports behind `export *` barrels, namespace members and default exports — and refuses one
+// re-exports behind `export *` barrels, namespace members however many hops or nesting stand
+// between them and their module, and default exports — and refuses one
 // whose optional capture isn't a real capture in production. A factory handed around as a value
 // walks past it: a local alias (`const makePanel = createPanel`), one destructured out of a
 // namespace, `(0, make)({})` and `make.call(null, {})`, since it reads syntax rather than running
@@ -1010,4 +1011,65 @@ test("`#3469 system-messages-page`: a barrel, a namespace and a default each nam
   }));
   assert.ok(shadowed.some((one) => /createPanel is constructed without captureCredential/.test(one)),
     "a shadowing parameter stopped failing closed");
+});
+
+test("`#3469 system-messages-page`: a namespace past its first hop still names its factory", () => {
+  // The fca3 delta review composed the spellings above and found the namespace
+  // resolution taking one hop where the name resolution recursed. Each case
+  // therefore puts a wired first construction beside the composed second one,
+  // since sole and unwired it fails closed for a different reason — nothing
+  // calls the factory — and a second construction beside the first is exactly
+  // the collision this checker exists for.
+  const inner = 'export { createPanel as make } from "./panel.ts";\n';
+  const mid = 'export * as p from "./inner.ts";\n';
+  const spellings = [
+    ["a namespace behind an export-star barrel", {
+      "view/inner.ts": inner, "view/mid.ts": mid,
+      "view/other.ts": "export const other = 1;\n",
+      "view/index.ts": 'export * from "./other.ts";\nexport * from "./mid.ts";\n',
+    }, 'import { p } from "../view/index.ts";\n', "p.make"],
+    ["a namespace renamed by a named re-export", {
+      "view/inner.ts": inner, "view/mid.ts": mid,
+      "view/index.ts": 'export { p as q } from "./mid.ts";\n',
+    }, 'import { q } from "../view/index.ts";\n', "q.make"],
+    ["a namespace nested under another namespace", {
+      "view/inner.ts": inner, "view/mid.ts": mid,
+      "view/index.ts": 'export * from "./mid.ts";\n',
+    }, 'import * as idx from "../view/index.ts";\n', "idx.p.make"],
+    ["a nested namespace by element and optional chain", {
+      "view/inner.ts": inner, "view/mid.ts": mid,
+      "view/index.ts": 'export * from "./mid.ts";\n',
+    }, 'import * as idx from "../view/index.ts";\n', 'idx["p"]?.make'],
+    ["a namespace imported and exported under another name", {
+      "view/inner.ts": inner,
+      "view/index.ts": 'import * as p from "./inner.ts";\nexport { p as q };\n',
+    }, 'import { q } from "../view/index.ts";\n', "q.make"],
+    ["a namespace through a star cycle", {
+      "view/inner.ts": inner,
+      "view/a.ts": 'export * from "./b.ts";\n',
+      "view/b.ts": 'export * from "./a.ts";\nexport * as p from "./inner.ts";\n',
+    }, 'import { p } from "../view/a.ts";\n', "p.make"],
+  ];
+  const wired = "createPanel({ captureCredential: () => captureCredential() });\n";
+  for (const [label, files, imported, call] of spellings) {
+    const tree = (construction) => wiringTree({
+      "view/panel.ts": WIRING_PANEL, ...files,
+      "app/main.js": 'import { createPanel } from "../view/panel.ts";\n' + imported +
+        WIRING_ENTRY + wired + construction,
+    });
+    const unwired = checkCaptureWiring(tree(`${call}({});\n`));
+    assert.ok(unwired.some((one) => /createPanel is constructed without captureCredential/.test(one)),
+      `${label} walked past the checker unwired beside a wired first: ${JSON.stringify(unwired)}`);
+    assert.deepStrictEqual(
+      checkCaptureWiring(tree(`${call}({ captureCredential: () => captureCredential() });\n`)), [],
+      `${label} was refused wired`);
+  }
+  // An explicit export that isn't a namespace shadows the star behind it, so
+  // an unrelated object with a `make` of its own isn't judged as the factory.
+  assert.deepStrictEqual(checkCaptureWiring(wiringTree({
+    "view/panel.ts": WIRING_PANEL, "view/inner.ts": inner, "view/mid.ts": mid,
+    "view/index.ts": 'export const p = { make(deps) { return deps; } };\nexport * from "./mid.ts";\n',
+    "app/main.js": 'import { createPanel } from "../view/panel.ts";\n' +
+      'import { p } from "../view/index.ts";\n' + WIRING_ENTRY + wired + "p.make({});\n",
+  })), [], "an unrelated explicit export was judged through the star it shadows");
 });
