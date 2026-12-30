@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import cast
 
 from agentctl import agent, launch_spec, registry_layout, sender_header
-from agentctl.client import AgentPaneInfo, CustomProcessIdentity, HerdrClient, Pane, herdr_error_code, muse_hooks_trust_dialog
+from agentctl.client import AgentPaneInfo, CustomProcessIdentity, HerdrClient, Pane, _os_error, herdr_error_code, muse_hooks_trust_dialog
 from agentctl.errors import AgentDeliveryError, HerdrRunError, HerdrUnavailable, RecoveryAction, _with_recovery, launch_failure_class
 from agentctl.profiles import LaunchProfile, check_required_env, check_stored_override, configuration_root, effective_environment, enforce_safety_arguments, hooks_trust_policy, load_profiles, reasoning_arguments, require_permission_bypass, required_env_for_launch, validate_structured_harness_argument_conflicts
 from agentctl.subagents import (
@@ -206,9 +206,32 @@ def _refuse_absent(manager: ManagedAgents, name: str) -> None:
     if os.path.lexists(manager._directory(name)):
         return
     # A registry that isn't there proves no absence, exactly as a
-    # load judges it; the Rust edition says the same of an agents
-    # directory it can't read.
+    # load judges it, and neither does one whose agents directory
+    # can't be read: a mount that isn't up yet leaves just such a
+    # mountpoint behind, archive and all. Only a record still
+    # absent once both directories have listed earns either
+    # answer, which is the Rust edition's unreadable_registry
+    # line; the second look is what lets a record that arrived
+    # during the first one load normally.
     agent._validate_private_directory(str(manager.registry), "agent registry")
+    for path, purpose in (
+            (manager.registry, "the agent registry"),
+            (registry_layout.agents_directory(manager.registry),
+             "the agents directory")):
+        try:
+            with os.scandir(path) as entries:
+                for _entry in entries:
+                    pass
+        except OSError as error:
+            raise AgentDeliveryError(
+                f"unknown agent {name!r} is not proved: {purpose} "
+                f"{agent.display_path(str(path))} cannot be read: "
+                f"{_os_error(error)}; a registry whose mount is not "
+                "up yet looks the same, so this may answer on the "
+                "next try (use list to inspect the registry)"
+            ) from error
+    if os.path.lexists(manager._directory(name)):
+        return
     if _newest_archive(manager.registry / "archive", name) is not None:
         raise AgentDeliveryError(
             f"agent {name!r} has no live record, but stop archived one: "

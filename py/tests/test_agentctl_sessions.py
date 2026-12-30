@@ -142,6 +142,18 @@ def test_a_bare_revive_of_a_stopped_lane_names_the_archived_flag(
     archive = registry / "archive" / "worker-0123456789abcdef"
     archive.mkdir(parents=True, mode=0o700)
     (archive / "agent.json").write_text("{}", encoding="utf-8")
+    # An archive beside no agents directory proves no absence, so
+    # neither the hint nor the plain answer may claim one: the Rust
+    # edition gives the unproved refusal here, and a mount that
+    # isn't up yet looks exactly like this.
+    for dry_run in (False, True):
+        with pytest.raises(AgentDeliveryError) as raised:
+            sessions.revive("worker", dry_run=dry_run)
+        assert "unknown agent 'worker' is not proved" in str(raised.value), raised.value
+        assert "the agents directory" in str(raised.value)
+        assert "--archived" not in str(raised.value)
+        assert raised.value.exit_code == 75
+    (registry / "agents").mkdir(mode=0o700)
     for dry_run in (False, True):
         with pytest.raises(AgentDeliveryError) as raised:
             sessions.revive("worker", dry_run=dry_run)

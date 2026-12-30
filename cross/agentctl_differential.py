@@ -4293,6 +4293,32 @@ def _workspace_policy(harness: Harness, report: Report) -> None:
                     for root in (missing.python_root, missing.rust_root)),
             f"a bare revive didn't name the archived flag alike: {outcomes!r}")
 
+    # The same archive beside no agents directory (#3402): an
+    # unlisted registry proves no absence, because a mount that
+    # isn't up yet looks exactly like it, so neither edition may
+    # name --archived or call the lane unknown. Both give the
+    # unproved refusal instead, dry run included.
+    unproved = harness.case("primary-revive-unproved")
+    for root in (unproved.python_root, unproved.rust_root):
+        (root / "registry").mkdir(mode=0o700)
+        archive = root / "registry/archive/worker-0123456789abcdef"
+        archive.mkdir(parents=True, mode=0o700)
+        (archive / "agent.json").write_text("{}", encoding="utf-8")
+    for arguments in (("revive", "worker"), ("revive", "worker", "--dry-run")):
+        outcomes = harness.invoke(unproved, (*arguments, *_COMMON))
+        phase = "dry-run" if "--dry-run" in arguments else "real"
+        report.require(
+            f"primary/custom/revive-unproved-{phase}",
+            all(outcome.returncode == 75
+                and "is not proved" in outcome.stderr
+                and "the agents directory" in outcome.stderr
+                and "--archived" not in outcome.stderr
+                for outcome in outcomes)
+            and all((root / "registry/archive/worker-0123456789abcdef").is_dir()
+                    and not (root / "registry/agents").exists()
+                    for root in (unproved.python_root, unproved.rust_root)),
+            f"an unlisted registry's revive diverged: {outcomes!r}")
+
     wrong_process = harness.case(
         "primary-custom-wrong-process", {"wrong_custom_process": True}
     )

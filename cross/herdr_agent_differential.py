@@ -1073,6 +1073,7 @@ def guarded_path(root: Path, path: str | None) -> str:
 # absolute path in one would bypass the stubs above, so no edition inherits them from the caller:
 # an edition that then looks the tool up by its bare name meets the stub and is reported.
 AMBIENT_EXECUTABLE_OVERRIDES = {
+    "AGENTCTL_CLAUDE_BIN": "claude", "AGENTCTL_CODEX_BIN": "codex",
     "AGENTCTL_WRKSLOTS_BIN": "wrkslots", "AGY_BIN": "agy", "CODEX_BIN": "codex",
     "HERDR_BIN": "herdr", "MUSE_BIN": "muse",
 }
@@ -1082,6 +1083,14 @@ def without_ambient_executables(environment: dict[str, str]) -> dict[str, str]:
     """Drop every caller-supplied host executable override from an edition's environment."""
     for variable in AMBIENT_EXECUTABLE_OVERRIDES:
         environment.pop(variable, None)
+    # Any harness kind may carry an AGENTCTL_<KIND>_BIN override
+    # (#3402), custom kinds included, so the pattern goes too
+    # rather than only the kinds a case names today. A case that
+    # wants one states it after this scrub, as the harness itself
+    # does for Muse.
+    for variable in list(environment):
+        if variable.startswith("AGENTCTL_") and variable.endswith("_BIN"):
+            environment.pop(variable, None)
     # Cases pass --registry explicitly (#1499 tests-touch-live-registry): never
     # inherit a caller's registry default. Auto-migrate is left as the caller
     # set it: cases compare the editions' migration of their own registries.

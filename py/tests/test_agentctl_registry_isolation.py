@@ -77,12 +77,17 @@ def test_cross_adapter_env_never_inherits_a_caller_registry() -> None:
         import herdr_agent_differential as cross_env
 
         environment = cross_env.without_ambient_executables(
-            {"AGENTCTL_REGISTRY": "/live/.agentctl", "AGENTCTL_LAYOUT_AUTO_MIGRATE": "1"}
+            {"AGENTCTL_REGISTRY": "/live/.agentctl", "AGENTCTL_LAYOUT_AUTO_MIGRATE": "1",
+             "AGENTCTL_THIRD_PARTY_BIN": "/host/bin/third-party", "KEEP": "1"}
         )
     finally:
         sys.path.remove(str(REPO_ROOT / "cross"))
     assert "AGENTCTL_REGISTRY" not in environment
     assert "AGENTCTL_LAYOUT_AUTO_MIGRATE" not in environment
+    # Any harness kind may carry an override (#3402), so a custom
+    # kind no case names today doesn't reach an edition either.
+    assert "AGENTCTL_THIRD_PARTY_BIN" not in environment
+    assert environment["KEEP"] == "1"
 
 
 def test_gate_child_env_isolates_rust_and_python_registries(
