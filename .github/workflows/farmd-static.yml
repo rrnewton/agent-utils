@@ -47,7 +47,7 @@ jobs:
           path: rs/target/x86_64-unknown-linux-musl/release/farmd
 
   portal:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
