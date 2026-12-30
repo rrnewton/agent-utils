@@ -1651,6 +1651,8 @@ mod tests {
             ("sample-build", "build"),
             ("checkout-guard-test", "ci"),
             ("memory-soak", "benchmark"),
+            ("tourney", "benchmark"),
+            ("puzzle-no-build", "ci"),
         ] {
             let state = state_dir(old);
             let mut job = job(old, "succeeded", "generic", Some(old), 0);

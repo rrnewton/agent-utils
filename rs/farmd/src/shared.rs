@@ -589,8 +589,12 @@ pub(crate) fn effective_category(
             "soak",
             "ladder",
             "probe",
+            "tourney",
+            "tournament",
         ]) {
             Some("benchmark")
+        } else if has(&["puzzle", "puzzles"]) {
+            Some("ci")
         } else if has(&["build", "compile", "package"]) {
             Some("build")
         } else if has(&[

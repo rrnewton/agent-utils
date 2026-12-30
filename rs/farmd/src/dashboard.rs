@@ -971,11 +971,13 @@ fn control_buttons(
 }
 
 fn local_worker(d: &Dashboard) -> Option<&crate::health::WorkerItem> {
-    let mut online = d.health.workers.as_ref()?.items.iter().filter(|w| !w.stale);
-    match d.jobs_worker.as_deref() {
-        Some(id) => online.find(|w| w.id == id),
-        None => online.find(|w| w.budget_reason.is_some() || w.gpu_memory_bytes.is_some()),
-    }
+    let id = d.jobs_worker.as_deref()?;
+    d.health
+        .workers
+        .as_ref()?
+        .items
+        .iter()
+        .find(|w| !w.stale && w.id == id)
 }
 
 fn current_jobs(d: &Dashboard, worker: &str) -> String {
@@ -1018,10 +1020,7 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
     let default_policy = crate::policy::ModePolicy::default();
     let policy = d.mode_policy.as_ref().unwrap_or(&default_policy);
     let worker = local_worker(d);
-    let worker_id = d
-        .jobs_worker
-        .as_deref()
-        .or_else(|| worker.map(|w| w.id.as_str()));
+    let worker_id = d.jobs_worker.as_deref();
     let running = worker_id.map_or_else(
         || h.jobs.as_ref().map_or(0, |j| j.by_state.running),
         |id| {
@@ -1679,7 +1678,6 @@ pub(crate) fn render(d: &Dashboard) -> String {
     let machine = d
         .jobs_worker
         .as_deref()
-        .or_else(|| local_worker(d).map(|w| w.id.as_str()))
         .filter(|id| !id.is_empty())
         .map_or_else(String::new, |id| {
             format!("<p class=\"machine-name\">Machine: {}</p>", esc(id))
@@ -3179,6 +3177,29 @@ MemAvailable: 1248 kB"
             ],
             items_omitted: 0,
         });
+        let mut unbound = doc.clone();
+        let totals = &mut unbound.health.jobs.as_mut().unwrap().by_state;
+        totals.running = 2;
+        totals.queued = 5;
+        for id in ["desk1", "srv1"] {
+            unbound.job_rows.push(JobRow {
+                id: format!("job-{id}"),
+                label: format!("Job on {id}"),
+                state: "running".into(),
+                worker: Some(id.into()),
+                ..JobRow::default()
+            });
+        }
+        let unbound_page = render(&unbound);
+        assert!(unbound_page.contains("Running 2 jobs"));
+        assert!(unbound_page.contains("Job on desk1"));
+        assert!(unbound_page.contains("Job on srv1"));
+        assert!(!unbound_page.contains("Machine:"));
+        assert!(!unbound_page.contains("current-jobs"));
+        unbound.job_rows.clear();
+        let summary = render(&unbound);
+        assert!(summary.contains("<span class=\"big\">5</span> <span class=\"muted\">queued"));
+        doc.jobs_worker = Some("desk1".into());
         let page = render(&doc);
         assert!(
             page.contains("0.0 CPUs allocated · 8.0 CPUs offered"),
