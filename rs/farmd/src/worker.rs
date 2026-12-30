@@ -370,6 +370,25 @@ fn default_runner(ctx: &mut Ctx) {
 
 /// Convert worker `OciRunnerConfig` to its advertised wire form (`OciRunnerAd`).
 pub(crate) fn oci_runner_ad(oci: &shared::OciRunnerConfig) -> OciRunnerAd {
+    let mut cache_pools: BTreeMap<String, String> = BTreeMap::new();
+    let mut cache_write_submitters: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, pool) in &oci.cache_pools {
+        cache_pools.insert(name.clone(), pool.max_mode.clone());
+        if !pool.write_submitters.is_empty() {
+            cache_write_submitters.insert(name.clone(), pool.write_submitters.clone());
+        }
+    }
+    let mut runtime_digests = oci.runtime_digests.clone();
+    if !runtime_digests.contains_key("wrapper") {
+        if let Some(bin) = oci.binary.as_deref() {
+            let path = Path::new(bin);
+            if path.is_absolute() {
+                if let Ok(bytes) = std::fs::read(path) {
+                    runtime_digests.insert("wrapper".into(), sha256_hex(&bytes));
+                }
+            }
+        }
+    }
     OciRunnerAd {
         runtime: shared::GENERIC_OCI_PROFILE.into(),
         classes: oci.classes.clone(),
@@ -379,6 +398,10 @@ pub(crate) fn oci_runner_ad(oci: &shared::OciRunnerConfig) -> OciRunnerAd {
         allowed_image_prefixes: oci.allowed_image_prefixes.clone(),
         allowed_digests: oci.allowed_digests.clone(),
         allow_gpu: oci.allow_gpu,
+        cache_pools,
+        cache_write_submitters,
+        egress_submitters: oci.egress_submitters.clone(),
+        runtime_digests,
     }
 }
 
@@ -524,20 +547,28 @@ fn synthesize_oci_profile(cfg: &WorkerConfig, job: &Job) -> Result<Option<Profil
             job.spec.class
         ));
     }
-    if !oci.networks.iter().any(|n| n == &job.spec.network) {
+    let ad = oci_runner_ad(oci);
+    if !ad.admits_network(&job.spec.network, &job.submitter) {
         return Err(format!(
-            "network-{}-not-configured: podman-oci allows {:?}",
-            job.spec.network, oci.networks
+            "network-{}-not-allowed: podman-oci does not admit network {:?} for submitter {:?}",
+            job.spec.network, job.spec.network, job.submitter
         ));
     }
     let Some(img) = job.spec.oci_image.as_deref() else {
         return Err("podman-oci job missing digest-pinned oci_image".into());
     };
-    let ad = oci_runner_ad(oci);
     if !ad.admits_image(img) {
         return Err(format!(
             "oci-image-not-allowed: {img:?} is not admitted by this worker's signed/allowlisted OCI policy"
         ));
+    }
+    for req in &job.spec.caches {
+        if !ad.admits_cache(req, &job.submitter) {
+            return Err(format!(
+                "cache-not-allowed: pool {:?} mode {:?} is not admitted for submitter {:?}",
+                req.name, req.mode, job.submitter
+            ));
+        }
     }
     let wants_gpu = is_gpu_spec(&job.spec.profile, &job.spec.requirements);
     if wants_gpu && (!oci.allow_gpu || cfg.gpu_memory_bytes.unwrap_or(0) == 0) {
@@ -549,6 +580,7 @@ fn synthesize_oci_profile(cfg: &WorkerConfig, job: &Job) -> Result<Option<Profil
         binary: oci.binary.clone(),
         pids: oci.pids,
         storage_root: oci.storage_root.clone(),
+        empty_mounts: oci.empty_mounts.clone(),
         writable_rootfs: false,
         limits: oci.limits.clone(),
         ..executor::Executor::default()
@@ -566,6 +598,111 @@ fn synthesize_oci_profile(cfg: &WorkerConfig, job: &Job) -> Result<Option<Profil
         network: job.spec.network.clone(),
         cpuset: false,
     }))
+}
+
+/// Prepare declared host cache pool mounts for a `podman-oci` job, acquiring
+/// exclusive per-slot `flock` locks for `slot-rw` pools and creating empty
+/// per-attempt directories for `:fresh` requests. Returned lock files MUST stay
+/// alive until the container finishes.
+#[allow(clippy::type_complexity)]
+fn prepare_oci_cache_mounts(
+    cfg: &WorkerConfig,
+    job: &Job,
+    attempt: &Path,
+) -> Result<(Vec<(PathBuf, String, bool)>, Vec<std::fs::File>), String> {
+    if job.spec.profile != shared::GENERIC_OCI_PROFILE || job.spec.caches.is_empty() {
+        return Ok((vec![], vec![]));
+    }
+    let Some(oci) = cfg.oci_runner.as_ref() else {
+        return Err("cache-mount-no-runner: podman-oci runner not configured".into());
+    };
+    let ad = oci_runner_ad(oci);
+    let mut mounts: Vec<(PathBuf, String, bool)> = Vec::with_capacity(job.spec.caches.len());
+    let mut locks: Vec<std::fs::File> = Vec::new();
+    for req in &job.spec.caches {
+        if !ad.admits_cache(req, &job.submitter) {
+            return Err(format!(
+                "cache-not-allowed: pool {:?} mode {:?} refused for submitter {:?}",
+                req.name, req.mode, job.submitter
+            ));
+        }
+        let Some(pool) = oci.cache_pools.get(&req.name) else {
+            return Err(format!("cache-pool-missing: {:?}", req.name));
+        };
+        if req.mode == "fresh" {
+            let fresh_dir = attempt.join("fresh-cache").join(&req.name);
+            std::fs::create_dir_all(&fresh_dir)
+                .map_err(|e| format!("fresh-cache-dir {}: {e}", fresh_dir.display()))?;
+            mounts.push((fresh_dir, pool.target.clone(), true));
+            continue;
+        }
+        if pool.max_mode == "slot-rw" && req.mode == "rw" {
+            std::fs::create_dir_all(&pool.path)
+                .map_err(|e| format!("cache-slot-root {}: {e}", pool.path.display()))?;
+            let meta = std::fs::symlink_metadata(&pool.path)
+                .map_err(|e| format!("cache-slot-root {}: {e}", pool.path.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "bad-cache-mount: slot pool root {} must be a real directory",
+                    pool.path.display()
+                ));
+            }
+            let max_slots = cfg.slots.max(1);
+            let mut acquired: Option<(PathBuf, std::fs::File)> = None;
+            for idx in 1..=max_slots {
+                let lock_path = pool.path.join(format!("slot-{idx}.lock"));
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .read(true)
+                    .write(true)
+                    .open(&lock_path)
+                    .map_err(|e| format!("cache-slot-lock {}: {e}", lock_path.display()))?;
+                use std::os::unix::io::AsRawFd;
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    let slot_dir = pool.path.join(format!("slot-{idx}"));
+                    std::fs::create_dir_all(&slot_dir)
+                        .map_err(|e| format!("cache-slot-dir {}: {e}", slot_dir.display()))?;
+                    let slot_meta = std::fs::symlink_metadata(&slot_dir)
+                        .map_err(|e| format!("cache-slot-dir {}: {e}", slot_dir.display()))?;
+                    if slot_meta.file_type().is_symlink() || !slot_meta.is_dir() {
+                        return Err(format!(
+                            "bad-cache-mount: slot directory {} must be a real directory",
+                            slot_dir.display()
+                        ));
+                    }
+                    acquired = Some((slot_dir, file));
+                    break;
+                }
+            }
+            let Some((slot_dir, lock_file)) = acquired else {
+                return Err(format!(
+                    "cache-slot-busy: all {max_slots} slots of pool {:?} are locked",
+                    req.name
+                ));
+            };
+            locks.push(lock_file);
+            mounts.push((slot_dir, pool.target.clone(), true));
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&pool.path).map_err(|e| {
+            format!(
+                "bad-cache-mount: cache pool {:?} path {} missing: {e}",
+                req.name,
+                pool.path.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "bad-cache-mount: cache pool {:?} path {} must be a real directory",
+                req.name,
+                pool.path.display()
+            ));
+        }
+        mounts.push((pool.path.clone(), pool.target.clone(), req.mode == "rw"));
+    }
+    Ok((mounts, locks))
 }
 
 /// Distinct allowlisted grants across every profile, by path.
@@ -1138,6 +1275,38 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
                 "limits-wall-timeout-slots: oci_runner names wall-timeout-only on a {}-slot worker (want slots 1)",
                 cfg.slots
             ));
+        }
+        if let Some(e) = executor::empty_mount_shape_error(&oci.empty_mounts, "podman") {
+            return Err(format!("bad-config: {e} (oci_runner)"));
+        }
+        let mut seen_targets: Vec<&str> = Vec::with_capacity(oci.cache_pools.len());
+        for (pool_name, pool) in &oci.cache_pools {
+            if !shared::valid_cache_pool_name(pool_name) {
+                return Err(format!(
+                    "bad-config: oci_runner cache_pool name {pool_name:?} is invalid"
+                ));
+            }
+            if !pool.path.is_absolute() {
+                return Err(format!(
+                    "bad-config: oci_runner cache_pool {pool_name:?} path must be absolute"
+                ));
+            }
+            if !shared::valid_cache_target(&pool.target) {
+                return Err(format!(
+                    "bad-config: oci_runner cache_pool {pool_name:?} target {:?} must be canonical under /cache/",
+                    pool.target
+                ));
+            }
+            if seen_targets
+                .iter()
+                .any(|seen| shared::cache_targets_overlap(seen, &pool.target))
+            {
+                return Err(format!(
+                    "bad-config: oci_runner cache_pool {pool_name:?} overlaps target {:?}",
+                    pool.target
+                ));
+            }
+            seen_targets.push(&pool.target);
         }
         if !oci.gpu_devices.is_empty() {
             if !oci.allow_gpu {
@@ -5291,6 +5460,17 @@ fn execute(
             return fail_setup(&mut log, e);
         }
     };
+    let (oci_cache_mounts, _oci_cache_locks) =
+        match prepare_oci_cache_mounts(&ctx.cfg, job, &attempt) {
+            Ok(v) => v,
+            Err(e) => {
+                if lease.stale.load(Ordering::SeqCst) {
+                    lease.stop_renewal();
+                    return;
+                }
+                return fail_setup(&mut log, e);
+            }
+        };
     // Fencing and cancellation rechecked immediately before spawn, however
     // long setup took: a stale or cancelled attempt runs nothing.
     // The lease is renewed beside every wait, so its length bounds them.
@@ -5386,7 +5566,7 @@ fn execute(
         &job.spec.profile,
         profile,
         || {
-            executor::plan_check_with_cas_mounts(
+            executor::plan_check_with_mounts(
                 &profile.executor,
                 &profile.argv,
                 job,
@@ -5399,6 +5579,7 @@ fn execute(
                 cpus.as_deref(),
                 governed.as_ref(),
                 &cas_mounts,
+                &oci_cache_mounts,
             )
         },
         |checked| {
@@ -9172,6 +9353,7 @@ mod tests {
             placement: "foreground".into(),
             category: None,
             oci_image: None,
+            caches: vec![],
         };
 
         // 1. Define & validate a 2-stage DAG (`n0` builder -> `n1` shard) with CAS artifact edge.
@@ -9425,6 +9607,7 @@ mod tests {
             placement: "foreground".into(),
             category: None,
             oci_image: None,
+            caches: vec![],
         };
         let manifest = GraphManifest {
             schema: GRAPH_SCHEMA.into(),
@@ -9683,6 +9866,7 @@ mod tests {
             placement: "foreground".into(),
             category: None,
             oci_image: None,
+            caches: vec![],
         };
 
         // Submit 3-node fan-out DAG: n0 (producer on worker-a) -> n1 (same-zone eu-hel1) & n2 (cross-zone us-ash).
@@ -10311,6 +10495,7 @@ mod tests {
             placement: "foreground".into(),
             category: Some("self-play".into()),
             oci_image: img.map(String::from),
+            caches: vec![],
         };
 
         // Spec validation rejects missing or mutable-tag oci_image.
@@ -10425,6 +10610,226 @@ mod tests {
         let d2 = "2".repeat(64);
         let raw = format!("<none>\nsha256:{d2}\nnot-a-digest\nsha256:{d1}\n{d2}\n");
         assert_eq!(parse_podman_image_digests(&raw), vec![d1, d2]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oci_runner_cache_pools_slot_locking_egress_and_runtime_digests() {
+        let dir = std::env::temp_dir().join(format!(
+            "farmd-oci-cache-pools-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let target_root = dir.join("slots_target");
+        let reg_dir = dir.join("cargo_reg");
+        let wrapper_path = dir.join("fake-podman");
+        std::fs::create_dir_all(&target_root).unwrap();
+        std::fs::create_dir_all(&reg_dir).unwrap();
+        std::fs::write(&wrapper_path, b"#!/bin/sh\nexec /usr/bin/podman \"$@\"\n").unwrap();
+
+        let cfg_raw = json!({
+            "state_dir": dir.join("state"),
+            "slots": 2,
+            "cpus": 8,
+            "memory_bytes": 16u64 << 30,
+            "disk_bytes": 40u64 << 30,
+            "allowed_submitters": ["owner", "peer"],
+            "profiles": {},
+            "oci_runner": {
+                "classes": ["ci"],
+                "placements": ["foreground"],
+                "networks": ["none", "egress"],
+                "egress_submitters": ["owner"],
+                "allowed_image_prefixes": ["localhost/farmd-worker-ci@"],
+                "binary": wrapper_path,
+                "pids": 512,
+                "empty_mounts": ["/scratch"],
+                "cache_pools": {
+                    "target": {
+                        "path": target_root,
+                        "target": "/cache/target",
+                        "max_mode": "slot-rw"
+                    },
+                    "cargo-registry": {
+                        "path": reg_dir,
+                        "target": "/cache/cargo-registry",
+                        "max_mode": "ro",
+                        "write_submitters": ["owner"]
+                    }
+                }
+            }
+        });
+        let cfg_path = dir.join("worker.json");
+        std::fs::write(&cfg_path, cfg_raw.to_string()).unwrap();
+        let cfg = load_config(&cfg_path).unwrap();
+
+        // Duplicate or nested target across two pools refused.
+        let mut dup_raw = cfg_raw.clone();
+        dup_raw["oci_runner"]["cache_pools"]["dup"] = json!({
+            "path": dir.join("dup"),
+            "target": "/cache/target",
+            "max_mode": "ro"
+        });
+        let dup_path = dir.join("dup.json");
+        std::fs::write(&dup_path, dup_raw.to_string()).unwrap();
+        assert!(load_config(&dup_path).is_err());
+
+        let mut nested_raw = cfg_raw;
+        nested_raw["oci_runner"]["cache_pools"]["nested"] = json!({
+            "path": dir.join("nested"),
+            "target": "/cache/target/sub",
+            "max_mode": "ro"
+        });
+        let nested_path = dir.join("nested.json");
+        std::fs::write(&nested_path, nested_raw.to_string()).unwrap();
+        assert!(load_config(&nested_path).is_err());
+
+        // Wire advertisement carries auto-computed wrapper SHA-256 and pool names/modes only (no host paths!).
+        let ad = oci_runner_ad(cfg.oci_runner.as_ref().unwrap());
+        assert!(ad.valid());
+        assert_eq!(
+            ad.cache_pools.get("target").map(String::as_str),
+            Some("slot-rw")
+        );
+        assert_eq!(
+            ad.cache_pools.get("cargo-registry").map(String::as_str),
+            Some("ro")
+        );
+        assert_eq!(
+            ad.runtime_digests.get("wrapper").map(String::as_str),
+            Some(sha256_hex(b"#!/bin/sh\nexec /usr/bin/podman \"$@\"\n").as_str())
+        );
+        let ad_wire = serde_json::to_string(&ad).unwrap();
+        assert!(
+            !ad_wire.contains(&target_root.display().to_string()),
+            "{ad_wire}"
+        );
+
+        let full_ad = advertise_probed(
+            &cfg,
+            &[],
+            None,
+            &generated_labels(&cfg, &DeviceProbes::new(), None),
+            &BTreeMap::new(),
+            &ImageProbes::new(),
+            None,
+        );
+        let img = format!("localhost/farmd-worker-ci@sha256:{}", "c".repeat(64));
+        let mk_job = |id: &str, submitter: &str, network: &str, caches: Vec<(&str, &str)>| -> Job {
+            let spec = SubmitBody {
+                idempotency_key: id.into(),
+                label: id.into(),
+                class: "ci".into(),
+                profile: shared::GENERIC_OCI_PROFILE.into(),
+                input: Input {
+                    kind: "none".into(),
+                    blob_sha256: None,
+                    commit: None,
+                    tree: None,
+                },
+                resources: Resources {
+                    cpus: 4,
+                    cpu_millicores: None,
+                    memory_bytes: 4u64 << 30,
+                    disk_bytes: 0,
+                    exclusive: false,
+                },
+                requirements: vec![],
+                timeout_secs: 600,
+                max_attempts: 1,
+                outputs: vec![],
+                network: network.into(),
+                classification: "undecided".into(),
+                approval_ref: None,
+                validate: None,
+                placement: "foreground".into(),
+                category: None,
+                oci_image: Some(img.clone()),
+                caches: caches
+                    .into_iter()
+                    .map(|(n, m)| CacheRequest {
+                        name: n.into(),
+                        mode: m.into(),
+                    })
+                    .collect(),
+            };
+            validate_spec(&spec, false).unwrap();
+            serde_json::from_value(json!({
+                "schema":"farmd/job/v1","id":id,"sequence":1,"submitter":submitter,"body_sha256":"0".repeat(64),
+                "state":"queued","submitted_ms":0,"updated_ms":0,"attempts":[],"cancel_requested":false,
+                "log_bytes":0,"log_truncated":false,"artifacts":[],"missing_outputs":[],"stale_rejections":[],
+                "result_reason":null,"exit_code":null,"progress":null,
+                "spec": spec
+            })).unwrap()
+        };
+
+        // Normal CI job (offline, target:rw, cargo-registry:ro) fits both owner and peer.
+        let ci_job = mk_job(
+            "job-ci",
+            "peer",
+            "none",
+            vec![("target", "rw"), ("cargo-registry", "ro")],
+        );
+        assert!(crate::server::static_fit(&full_ad, &ci_job.spec, "peer"));
+        let prof = synthesize_oci_profile(&cfg, &ci_job).unwrap().unwrap();
+        assert_eq!(prof.executor.empty_mounts, vec!["/scratch"]);
+
+        // Deps job (egress, cargo-registry:rw) fits owner, refused for peer!
+        let deps_ok = mk_job(
+            "job-deps-ok",
+            "owner",
+            "egress",
+            vec![("cargo-registry", "rw")],
+        );
+        let deps_denied = mk_job(
+            "job-deps-no",
+            "peer",
+            "egress",
+            vec![("cargo-registry", "rw")],
+        );
+        assert!(crate::server::static_fit(&full_ad, &deps_ok.spec, "owner"));
+        assert!(!crate::server::static_fit(
+            &full_ad,
+            &deps_denied.spec,
+            "peer"
+        ));
+        assert!(synthesize_oci_profile(&cfg, &deps_ok).is_ok());
+        assert!(synthesize_oci_profile(&cfg, &deps_denied).is_err());
+
+        // Per-slot flock isolation: 2 concurrent slot-rw requests acquire slot-1 and slot-2; 3rd fails busy.
+        let a1 = dir.join("att1");
+        let a2 = dir.join("att2");
+        let a3 = dir.join("att3");
+        std::fs::create_dir_all(&a1).unwrap();
+        std::fs::create_dir_all(&a2).unwrap();
+        std::fs::create_dir_all(&a3).unwrap();
+        let (m1, locks1) = prepare_oci_cache_mounts(&cfg, &ci_job, &a1).unwrap();
+        let (m2, locks2) = prepare_oci_cache_mounts(&cfg, &ci_job, &a2).unwrap();
+        assert_eq!(m1[0].0, target_root.join("slot-1"));
+        assert_eq!(m2[0].0, target_root.join("slot-2"));
+        assert!(m1[0].2 && !m1[1].2);
+        let busy = prepare_oci_cache_mounts(&cfg, &ci_job, &a3).unwrap_err();
+        assert!(busy.contains("cache-slot-busy"), "{busy}");
+        drop(locks1);
+        drop(locks2);
+
+        // :fresh mounts an isolated empty per-attempt directory (works on both slot-rw and ro pools).
+        let fresh_job = mk_job(
+            "job-fresh",
+            "owner",
+            "none",
+            vec![("target", "fresh"), ("cargo-registry", "fresh")],
+        );
+        let (mf, _lf) = prepare_oci_cache_mounts(&cfg, &fresh_job, &a3).unwrap();
+        assert_eq!(mf[0].0, a3.join("fresh-cache/target"));
+        assert_eq!(mf[0].1, "/cache/target");
+        assert!(mf[0].2);
+        assert!(mf[0].0.is_dir());
+        assert_eq!(mf[1].0, a3.join("fresh-cache/cargo-registry"));
+        assert_eq!(mf[1].1, "/cache/cargo-registry");
+        assert!(mf[1].2);
+        assert!(mf[1].0.is_dir());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

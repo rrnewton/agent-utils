@@ -285,6 +285,60 @@ fn oci_limits_default() -> String {
     LIMITS_CGROUP.into()
 }
 
+fn cache_pool_max_mode_default() -> String {
+    "ro".into()
+}
+
+/// Canonical cache pool name: 1 to 64 of `[a-z0-9._-]`.
+pub fn valid_cache_pool_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+        && !name.starts_with('.')
+        && !name.starts_with('-')
+}
+
+/// Canonical container mount target for a declared cache pool: strictly under
+/// `/cache/<rel>`, no `..`, no empty segments, no `:`, `,`, or control bytes.
+pub fn valid_cache_target(target: &str) -> bool {
+    let Some(rest) = target.strip_prefix("/cache/") else {
+        return false;
+    };
+    !rest.is_empty()
+        && target.len() <= 128
+        && !target.ends_with('/')
+        && !target.contains([':', ','])
+        && !target.bytes().any(|b| b < 0x20 || b == 0x7f)
+        && rest
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Whether two canonical cache mount targets are identical or nested inside one another.
+pub fn cache_targets_overlap(a: &str, b: &str) -> bool {
+    a == b
+        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// One worker-configured persistent cache pool mountable by `podman-oci` jobs.
+/// Host paths stay private to the worker; only pool names and max modes cross the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachePoolConfig {
+    /// Absolute host directory backing this cache pool (never advertised on the wire).
+    pub path: PathBuf,
+    /// Canonical container mount path strictly under `/cache/...`.
+    pub target: String,
+    /// Maximum access mode granted to general submitters: `ro` (default), `rw`, or `slot-rw`.
+    #[serde(default = "cache_pool_max_mode_default")]
+    pub max_mode: String,
+    /// Optional submitter IDs allowed `:rw` access even when `max_mode == "ro"` (e.g. deps refresh).
+    #[serde(default)]
+    pub write_submitters: Vec<String>,
+}
+
 /// Single generic rootless-Podman signed-OCI runner capability (`podman-oci`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -297,6 +351,9 @@ pub struct OciRunnerConfig {
     /// Allowed network modes (default `["none"]`; `"egress"` optional).
     #[serde(default = "oci_networks_default")]
     pub networks: Vec<String>,
+    /// Optional submitter IDs permitted `network == "egress"` on this runner (empty = all allowed submitters).
+    #[serde(default)]
+    pub egress_submitters: Vec<String>,
     /// Allowed digest-pinned image prefixes (e.g. `["localhost/workload-", "ghcr.io/example-org/"]`).
     #[serde(default)]
     pub allowed_image_prefixes: Vec<String>,
@@ -322,6 +379,15 @@ pub struct OciRunnerConfig {
     #[cfg(not(windows))]
     #[serde(default)]
     pub gpu_devices: Vec<executor::DeviceGrant>,
+    /// Named persistent host cache pools exposed to `podman-oci` jobs via `--cache NAME[:mode]`.
+    #[serde(default)]
+    pub cache_pools: BTreeMap<String, CachePoolConfig>,
+    /// Optional allowlisted empty executable tmpfs mounts (e.g. `["/scratch"]`).
+    #[serde(default)]
+    pub empty_mounts: Vec<String>,
+    /// Optional flat runtime SHA-256 digests (`wrapper`, `policy`, `combined`, `script:<name>`).
+    #[serde(default)]
+    pub runtime_digests: BTreeMap<String, String>,
 }
 
 impl OciRunnerConfig {
@@ -333,6 +399,7 @@ impl OciRunnerConfig {
             classes: crate::CLASSES.iter().map(|c| c.to_string()).collect(),
             placements: vec!["foreground".into(), "background".into()],
             networks: oci_networks_default(),
+            egress_submitters: vec![],
             allowed_image_prefixes: vec!["localhost/farm-image@".into()],
             allowed_digests: vec![],
             binary: None,
@@ -342,6 +409,9 @@ impl OciRunnerConfig {
             allow_gpu,
             #[cfg(not(windows))]
             gpu_devices: vec![],
+            cache_pools: BTreeMap::new(),
+            empty_mounts: vec![],
+            runtime_digests: BTreeMap::new(),
         }
     }
 }

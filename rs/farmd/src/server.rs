@@ -1762,11 +1762,12 @@ pub(crate) fn static_fit(ad: &Advertisement, spec: &SubmitBody, submitter: &str)
         ad.oci_runner.as_ref().is_some_and(|oci| {
             oci.classes.contains(&spec.class)
                 && oci.placements.iter().any(|x| x == placement)
-                && oci.networks.iter().any(|n| n == &spec.network)
+                && oci.admits_network(&spec.network, submitter)
                 && spec
                     .oci_image
                     .as_deref()
                     .is_some_and(|img| oci.admits_image(img))
+                && spec.caches.iter().all(|c| oci.admits_cache(c, submitter))
                 && (!wants_gpu || (oci.allow_gpu && ad.gpu_memory_bytes.is_some_and(|g| g > 0)))
         })
     } else {
@@ -6540,6 +6541,7 @@ mod tests {
             placement: "foreground".into(),
             category: None,
             oci_image: None,
+            caches: vec![],
         };
 
         let manifest = GraphManifest {
@@ -6791,6 +6793,7 @@ mod tests {
             placement: "foreground".into(),
             category: None,
             oci_image: None,
+            caches: vec![],
         };
         let ad = json!({
             "labels": [],
@@ -7022,6 +7025,7 @@ mod tests {
             placement: "foreground".into(),
             category: None,
             oci_image: None,
+            caches: vec![],
         };
         let mk_ad = |zone: &str| {
             json!({

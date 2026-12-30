@@ -697,6 +697,7 @@ mod tests {
             validate: None,
             category: None,
             oci_image: None,
+            caches: vec![],
         }
     }
 
