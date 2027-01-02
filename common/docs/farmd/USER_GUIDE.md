@@ -2131,7 +2131,13 @@ Without `--waiting`, `token revoke` removes both.
 
 `reserved-labels.json` in the state directory names the labels only the
 operator gives, for example `{"build": ["build-box"]}`. A list that can't be
-read lets nobody carry any label. The list holds for jobs that farmd hands out
+read lets nobody carry any label.
+
+`assigned-labels.json`, in the same form, gives a label to computers that know
+nothing of it, and takes it from all others: `{"lint": ["pc", "build-box"]}`
+lets a job with `--require lint` run on either of the two. Use names of your
+own, not labels that stand for hardware. The computer's settings stay as they
+are. Both lists hold for jobs that farmd hands out
 itself, not for the HTCondor backend, where a computer states its own labels.
 
 CPU percentages cover all Linux cores. Under WSL they cover the Linux

@@ -1470,6 +1470,45 @@ fn granted_labels(state: &Path, id: &str, labels: &mut Vec<String>) {
     }
 }
 
+/// Labels the operator adds: `<state>/assigned-labels.json` maps a label to the
+/// ids that carry it, whatever a computer says of itself. Returns those that
+/// this computer doesn't know of: it refuses a job with a label it does not
+/// carry, so [`without_labels`] takes them out of the job it is handed.
+fn assigned_labels(state: &Path, id: &str, labels: &mut Vec<String>) -> Vec<String> {
+    let path = state.join("assigned-labels.json");
+    let assigned = match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => Err(e.to_string()),
+        Ok(raw) => {
+            serde_json::from_slice::<BTreeMap<String, Vec<String>>>(&raw).map_err(|e| e.to_string())
+        }
+    };
+    let mut added = Vec::new();
+    match assigned {
+        Ok(map) => {
+            labels.retain(|l| !map.contains_key(l) || map[l].iter().any(|i| i == id));
+            for (label, ids) in map {
+                if ids.iter().any(|i| i == id) && !labels.contains(&label) {
+                    labels.push(label.clone());
+                    added.push(label);
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("farmd serve: {}: {e}; no labels accepted", path.display());
+            labels.clear();
+        }
+    }
+    added
+}
+
+/// Takes `labels` out of the requirements of a job about to be handed out.
+fn without_labels(job: &mut Value, labels: &[String]) {
+    if let Some(needed) = job["spec"]["requirements"].as_array_mut() {
+        needed.retain(|l| !labels.iter().any(|k| l == k));
+    }
+}
+
 /// The holder of a token that may use the farm.
 /// Identity and role come from the credential, never from a payload field.
 fn authenticate(state: &Path, token: &Option<String>) -> Result<TokenRecord, String> {
@@ -3781,6 +3820,7 @@ fn handle(
             let ClaimBody { mut ad } = parse(req.body, "claim")?;
             validate_ad(&ad)?;
             granted_labels(&cfg.state, &who.id, &mut ad.labels);
+            let assigned = assigned_labels(&cfg.state, &who.id, &mut ad.labels);
             // The server's own running attempts bound the advertisement:
             // a restarted or lying worker cannot reclaim capacity it still
             // holds, claim beside its exclusive job, or inflate free space.
@@ -4014,6 +4054,7 @@ fn handle(
             if let Some(spec) = granted["spec"].as_object_mut() {
                 spec.remove("category");
             }
+            without_labels(&mut granted, &assigned);
             let out = json!({"job": granted, "generation": generation, "lease_ms": cfg.lease_ms, "log_cap_bytes": cfg.log_cap, "artifact_cap_bytes": cfg.artifact_cap});
             gc_state(state, &all, None); // cleared artifacts leave no quota wedge
             Ok((out, no_blob()))
@@ -6275,6 +6316,27 @@ mod tests {
         );
         std::fs::write(&file, r#"{"build": "ours"}"#).unwrap();
         assert_eq!(of("ours"), "");
+        std::fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[test]
+    fn an_assigned_label_goes_to_the_listed_computers_only() {
+        let state = std::env::temp_dir().join(format!("farmd-assigned-{}", std::process::id()));
+        std::fs::create_dir_all(&state).unwrap();
+        let of = |id: &str, own: &[&str]| {
+            let mut l: Vec<String> = own.iter().map(|s| s.to_string()).collect();
+            let added = assigned_labels(&state, id, &mut l);
+            (l.join(" "), added.join(" "))
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(of("pc", &["linux"]), pair("linux", ""));
+        let file = state.join("assigned-labels.json");
+        std::fs::write(&file, r#"{"lint": ["pc", "box"]}"#).unwrap();
+        assert_eq!(of("pc", &["linux"]), pair("linux lint", "lint"));
+        assert_eq!(of("box", &["lint"]), pair("lint", ""));
+        assert_eq!(of("other", &["linux", "lint"]), pair("linux", ""));
+        std::fs::write(&file, r#"{"lint": "pc"}"#).unwrap();
+        assert_eq!(of("pc", &["linux"]), pair("", ""));
         std::fs::remove_dir_all(&state).unwrap();
     }
 

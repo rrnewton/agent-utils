@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.83.0] - 2027-01-02
+
+### Added
+
+- `assigned-labels.json` in the server's state directory gives a label to chosen workers without a change on those machines, so a job can name a group such as "either of these two".
+
 ## [0.82.0] - 2027-01-02
 
 ### Changed

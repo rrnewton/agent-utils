@@ -764,6 +764,37 @@ fn raw_ad() -> Value {
         "running": 0, "vetoed": false, "can_claim": true}})
 }
 
+/// A worker refuses a job with a label it doesn't carry; a label that the
+/// server assigned must not reach it.
+#[test]
+fn a_job_runs_on_a_worker_that_does_not_know_its_assigned_label() {
+    let mut f = Farm::new("assigned", &[]);
+    std::fs::write(
+        f.dir.join("state/assigned-labels.json"),
+        r#"{"lint": ["w1"]}"#,
+    )
+    .unwrap();
+    for w in ["w1", "w2"] {
+        f.worker(w, 1, vec![("check", vec!["/bin/true".into()])]);
+    }
+    let workers = || f.call("me", "queue", json!({}), &[]).unwrap().0["workers"].clone();
+    wait_until("both workers registered", || {
+        (workers().as_array().unwrap().len() == 2).then_some(())
+    });
+    for n in 0..3 {
+        let mut lint = spec(&format!("lint{n}"), "check");
+        lint["requirements"] = json!(["lint"]);
+        let id = f.submit(lint, &[])["job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let job = f.wait_state(&id, &["succeeded", "failed"])["job"].clone();
+        assert_eq!(job["state"], "succeeded", "{job}");
+        assert_eq!(job["attempts"][0]["worker"], "w1");
+        assert_eq!(job["spec"]["requirements"], json!(["lint"]));
+    }
+}
+
 #[test]
 fn policy_credits_protection_oversize_and_explain() {
     let f = Farm::new("policy", &[]); // default 30-min protection: nothing aged here
