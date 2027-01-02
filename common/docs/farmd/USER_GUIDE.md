@@ -293,8 +293,12 @@ one by hand is unsupported, and none of them appears in help.
   decision, records are bounded by counts rather than these bytes, and
   in-flight staging is bounded by the connection pools and per-verb caps
   instead), `--retain-terminal-jobs
-  1000` (older records/logs and orphan blobs are deleted, idempotency with
-  them), `--attempt-grace-ms 3600000` past a job's timeout. Zero or
+  1000` (past it the jobs that ended first are deleted: record, log and
+  orphan blobs, idempotency with them), `--hold-uncollected-ms 86400000` (an
+  ended job that ran is not deleted before its submitter has read its last
+  artifact, or its log when it has none, or this time has passed since its
+  end; at three times the retention bound the oldest go anyway, and the server
+  log names each), `--attempt-grace-ms 3600000` past a job's timeout. Zero or
   huge configuration refuses as `bad-config`; a state root is created
   mode 0700 and a wider existing one refuses as `state-permissions`. Port 0 picks a free port; one JSON
   line naming the address is printed. A corrupt live record refuses start

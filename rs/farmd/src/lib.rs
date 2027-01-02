@@ -2586,6 +2586,9 @@ pub struct ServerConfig {
     pub max_state_bytes: u64,
     /// Terminal jobs retained; older records, logs, and orphan blobs go.
     pub retain_terminal_jobs: u64,
+    /// How long an ended job waits for its submitter to collect it before
+    /// the bound above may delete it, milliseconds after its end.
+    pub hold_uncollected_ms: u64,
     /// Grace past a job's timeout before the server ends the attempt.
     pub attempt_grace_ms: u64,
     /// Process start, monotonic (health uptime); reset by `serve`
@@ -2632,6 +2635,7 @@ impl ServerConfig {
             max_active_per_submitter: 500,
             max_state_bytes: 64 << 30,
             retain_terminal_jobs: 1_000,
+            hold_uncollected_ms: 86_400_000,
             attempt_grace_ms: 3_600_000,
             started: Instant::now(),
             started_ms: now_ms(),
@@ -2654,6 +2658,7 @@ impl ServerConfig {
             && (1..=100_000).contains(&self.max_active_per_submitter)
             && (1..=1 << 50).contains(&self.max_state_bytes)
             && (1..=100_000).contains(&self.retain_terminal_jobs)
+            && self.hold_uncollected_ms <= 30 * 86_400_000
             && (100..=7 * 86_400_000).contains(&self.attempt_grace_ms)
             && self
                 .credits_ms

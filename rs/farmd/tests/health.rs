@@ -330,6 +330,8 @@ fn reference_admin_effective_counts_and_no_mutation() {
         &[
             "--retain-terminal-jobs",
             "1",
+            "--hold-uncollected-ms",
+            "0",
             "--worker-stale-ms",
             "3600000",
         ],

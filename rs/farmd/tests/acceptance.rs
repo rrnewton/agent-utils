@@ -2705,6 +2705,122 @@ fn a_protected_job_does_not_wait_for_a_machine_with_nothing_to_drain() {
     assert_eq!(went_on["job"]["id"], small, "{went_on}");
 }
 
+/// Submit `n` jobs, then run and end them in the order `order`. Returns their
+/// ids by submission.
+fn ended_in_order(f: &Farm, n: usize, order: &[usize], artifact: bool) -> Vec<String> {
+    f.call("w1", "claim", raw_ad(), &[]).unwrap(); // register
+    let ids: Vec<String> = (0..n)
+        .map(|i| {
+            let mut s = spec(&format!("j{i}"), "check");
+            s["outputs"] = if artifact {
+                json!(["out.txt"])
+            } else {
+                json!([])
+            };
+            f.submit(s, &[])["job"]["id"].as_str().unwrap().to_string()
+        })
+        .collect();
+    for &i in order {
+        for (k, id) in ids.iter().enumerate() {
+            let priority = if k == i { 100 } else { 0 };
+            let _ = f.call(
+                "me",
+                "reorder",
+                json!({"job_id": id, "priority": priority}),
+                &[],
+            );
+        }
+        let got = f.call("w1", "claim", raw_ad(), &[]).unwrap().0;
+        assert_eq!(got["job"]["id"], json!(ids[i]), "{got}");
+        let gen = got["generation"].as_u64().unwrap();
+        if artifact {
+            f.call(
+                "w1",
+                "upload",
+                json!({"job_id": ids[i], "generation": gen, "path": "out.txt"}),
+                format!("result {i}").as_bytes(),
+            )
+            .unwrap();
+        }
+        let done = json!({"job_id": ids[i], "generation": gen, "outcome": "succeeded", "exit_code": 0, "reason": "done"});
+        f.call("w1", "report", done, &[]).unwrap();
+        std::thread::sleep(Duration::from_millis(3)); // distinct end times
+    }
+    ids
+}
+
+fn kept(f: &Farm, ids: &[String]) -> Vec<usize> {
+    let all = f.call("me", "queue", json!({}), &[]).unwrap().0;
+    let have: Vec<&str> = all["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|j| j["job"]["id"].as_str())
+        .collect();
+    (0..ids.len())
+        .filter(|&i| have.contains(&ids[i].as_str()))
+        .collect()
+}
+
+/// ds-skq467k, 2027-01-01: a job that had waited behind a thousand others was
+/// deleted in the moment it ended, because it had been submitted first.
+#[test]
+fn retention_deletes_the_job_that_ended_first() {
+    let f = Farm::new(
+        "retain-by-end",
+        &["--retain-terminal-jobs", "2", "--hold-uncollected-ms", "0"],
+    );
+    let ids = ended_in_order(&f, 3, &[1, 2, 0], false);
+    assert_eq!(kept(&f, &ids), [0, 2]);
+}
+
+/// Ended jobs stay past the bound until their submitter has the result.
+#[test]
+fn an_ended_job_waits_for_its_submitter() {
+    let f = Farm::new("retain-uncollected", &["--retain-terminal-jobs", "1"]);
+    let ids = ended_in_order(&f, 3, &[0, 1, 2], true);
+    assert_eq!(kept(&f, &ids), [0, 1, 2]);
+    let sha = |i: usize| {
+        let job = f.call("me", "status", json!({"job_id": ids[i]}), &[]);
+        job.unwrap().0["job"]["artifacts"][0]["sha256"].clone()
+    };
+    // Reading the log is not enough while there is an artifact.
+    f.call("me", "get-log", json!({"job_id": ids[1], "offset": 0}), &[])
+        .unwrap();
+    assert_eq!(kept(&f, &ids), [0, 1, 2]);
+    let body = json!({"job_id": ids[1], "sha256": sha(1)});
+    let (_, bytes) = f.call("me", "get-blob", body, &[]).unwrap();
+    assert_eq!(bytes, b"result 1");
+    assert_eq!(kept(&f, &ids), [0, 2]);
+    assert!(!f
+        .dir
+        .join(format!("state/collected/{}.json", ids[1]))
+        .exists());
+}
+
+/// Nobody collects: the oldest go at three times the bound, or after the
+/// stated time.
+#[test]
+fn uncollected_jobs_are_bounded_too() {
+    let f = Farm::new("retain-held-bound", &["--retain-terminal-jobs", "1"]);
+    let ids = ended_in_order(&f, 5, &[4, 3, 2, 1, 0], false);
+    assert_eq!(kept(&f, &ids), [0, 1, 2]);
+    let g = Farm::new(
+        "retain-held-time",
+        &[
+            "--retain-terminal-jobs",
+            "1",
+            "--hold-uncollected-ms",
+            "1500",
+        ],
+    );
+    let ids = ended_in_order(&g, 2, &[0, 1], false);
+    assert_eq!(kept(&g, &ids), [0, 1]);
+    wait_until("the stated time passes", || {
+        (kept(&g, &ids) == [1]).then_some(())
+    });
+}
+
 /// 2027-01-01: 1,000 of the 1,041 jobs in the queue had ended, and a client
 /// across an ocean read them in 11 connections, ten seconds a time.
 #[test]

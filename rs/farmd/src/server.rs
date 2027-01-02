@@ -29,6 +29,7 @@ pub(crate) fn dirs(state: &Path) -> Result<(), String> {
         "staging",
         "priorities",
         "accounting",
+        "collected",
     ] {
         std::fs::create_dir_all(state.join(d)).map_err(|e| format!("mkdir {d}: {e}"))?;
     }
@@ -1628,6 +1629,7 @@ fn gc_state(state: &Path, all: &[Record]) {
         "tokens",
         "accounting",
         "pause-clocks",
+        "collected",
         "staging",
     ] {
         let Ok(entries) = std::fs::read_dir(state.join(d)) else {
@@ -1656,7 +1658,7 @@ fn gc_state(state: &Path, all: &[Record]) {
             } else if name.starts_with(".tmp-") && d != "staging"
                 || stale_stage
                 || (d == "blobs" && sha256_id(&name) && !keep.contains(name.as_str()))
-                || (matches!(d, "accounting" | "pause-clocks")
+                || (matches!(d, "accounting" | "pause-clocks" | "collected")
                     && name
                         .strip_suffix(".json")
                         .is_some_and(|id| safe_id(id) && !job_ids.contains(id)))
@@ -1685,29 +1687,87 @@ fn gc_state(state: &Path, all: &[Record]) {
     }
 }
 
-/// Retention inside the transaction: oldest terminal jobs past the bound
-/// lose record, log, and (via GC) unreferenced blobs. Idempotency for a
-/// pruned job goes with it.
-fn retain(cfg: &ServerConfig, all: &mut Vec<Record>) -> Result<(), String> {
-    let terminal = all.iter().filter(|j| j.terminal()).count() as u64;
-    if terminal <= cfg.retain_terminal_jobs {
+/// Uncollected jobs may outnumber the retention bound, but only this far.
+const HELD_FACTOR: u64 = 3;
+
+fn collected_path(state: &Path, id: &str) -> PathBuf {
+    state.join("collected").join(format!("{id}.json"))
+}
+
+/// Remember that the submitter read the last thing an ended job returned.
+/// Losing this mark only keeps the job longer, so a failure is reported,
+/// never fatal. An administrator looking does not count.
+fn mark_collected(state: &Path, who: &TokenRecord, j: &Job, now: u64) {
+    let path = collected_path(state, &j.id);
+    if !j.terminal() || who.role != "submitter" || who.id != j.submitter || path.exists() {
+        return;
+    }
+    if let Err(e) = atomic_write(&path, now.to_string().as_bytes()) {
+        eprintln!("farmd serve: {}: collection not recorded: {e}", j.id);
+    }
+}
+
+/// The ended jobs the retention bound deletes now, first-ended first. Their
+/// place in the queue says nothing: a job that waited a day has an old number
+/// and a fresh result. A job with something to collect stays until its
+/// submitter has read it or `hold_uncollected_ms` has passed.
+fn leaving(cfg: &ServerConfig, all: &[Record], now: u64) -> std::collections::BTreeSet<String> {
+    let mut ended: Vec<&Job> = all.iter().map(|j| &**j).filter(|j| j.terminal()).collect();
+    let bound = cfg.retain_terminal_jobs;
+    let Some(excess) = (ended.len() as u64).checked_sub(bound).filter(|n| *n > 0) else {
+        return Default::default();
+    };
+    let forced = (ended.len() as u64).saturating_sub(bound.saturating_mul(HELD_FACTOR));
+    let collected: std::collections::BTreeSet<String> =
+        std::fs::read_dir(cfg.state.join("collected"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| stem(&e.path()))
+            .collect();
+    ended.sort_by_key(|j| (j.updated_ms, j.sequence));
+    let free = |j: &Job| {
+        j.attempts.is_empty() // never ran: nothing to collect
+            || collected.contains(&j.id)
+            || now.saturating_sub(j.updated_ms) >= cfg.hold_uncollected_ms
+    };
+    let (may_go, held): (Vec<&Job>, Vec<&Job>) = ended.into_iter().partition(|j| free(j));
+    let mut out: std::collections::BTreeSet<String> = may_go
+        .iter()
+        .take(usize::try_from(excess).unwrap_or(usize::MAX))
+        .map(|j| j.id.clone())
+        .collect();
+    let forced = usize::try_from(forced).unwrap_or(usize::MAX);
+    for j in held.iter().take(forced.saturating_sub(out.len())) {
+        eprintln!(
+            "farmd serve: {} deleted before collection: over {HELD_FACTOR} times the retention bound",
+            j.id
+        );
+        out.insert(j.id.clone());
+    }
+    out
+}
+
+/// Retention inside the transaction: the jobs `leaving` names lose record,
+/// log, and (via GC) unreferenced blobs. Idempotency for a pruned job goes
+/// with it.
+fn retain(cfg: &ServerConfig, all: &mut Vec<Record>, now: u64) -> Result<(), String> {
+    let gone = leaving(cfg, all, now);
+    if gone.is_empty() {
         return Ok(());
     }
-    let mut excess = terminal - cfg.retain_terminal_jobs;
-    let leaving: Vec<&Job> = all
+    let jobs: Vec<&Job> = all
         .iter()
         .map(|j| &**j)
-        .filter(|j| j.terminal())
-        .take(usize::try_from(excess).unwrap_or(usize::MAX))
+        .filter(|j| gone.contains(&j.id))
         .collect();
-    if let Err(e) = crate::fleet::archive(&cfg.state, &leaving) {
+    if let Err(e) = crate::fleet::archive(&cfg.state, &jobs) {
         // Statistics lose these jobs; the farm keeps its storage bound.
         eprintln!("farmd serve: job history: {e}");
     }
     let mut kept = Vec::new();
     for j in all.drain(..) {
-        if j.terminal() && excess > 0 {
-            excess -= 1;
+        if gone.contains(&j.id) {
             let _ = change_job(
                 &cfg.state,
                 j.sequence,
@@ -1717,6 +1777,7 @@ fn retain(cfg: &ServerConfig, all: &mut Vec<Record>) -> Result<(), String> {
             );
             let _ = std::fs::remove_file(cfg.state.join("logs").join(format!("{}.log", j.id)));
             let _ = std::fs::remove_file(priority_path(&cfg.state, &j));
+            let _ = std::fs::remove_file(collected_path(&cfg.state, &j.id));
             crate::accounting::remove(&cfg.state, &j);
         } else {
             kept.push(j);
@@ -3041,7 +3102,7 @@ fn handle(
     let scoped_queue = req.verb == "queue" && who.role == "client";
     if !matches!(req.verb.as_str(), "health" | "worker-jobs") && !scoped_queue {
         sweep(cfg, &mut all, now)?;
-        retain(cfg, &mut all)?;
+        retain(cfg, &mut all, now)?;
     }
     let workers = worker_records(&cfg.state)?;
     let state = &cfg.state;
@@ -4319,6 +4380,9 @@ fn handle_read(
                     j.log_bytes, b.offset
                 ));
             }
+            if j.artifacts.is_empty() {
+                mark_collected(state, who, j, now);
+            }
             // Opened under the lock, read after it (see Outgoing::Log).
             let out = match std::fs::File::open(state.join("logs").join(format!("{}.log", j.id))) {
                 Ok(mut f) => {
@@ -4365,6 +4429,10 @@ fn handle_read(
                     && !j.artifacts.iter().any(|a| a.sha256 == b.sha256)
                 {
                     return Err("blob-not-yours: job does not reference it".into());
+                }
+                // `collect` reads them in order.
+                if j.artifacts.last().is_some_and(|a| a.sha256 == b.sha256) {
+                    mark_collected(state, who, j, now);
                 }
             }
             // Served as stored, opened under the lock and read after it:

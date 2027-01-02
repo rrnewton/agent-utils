@@ -5,6 +5,16 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.75.0] - 2027-01-02
+
+### Added
+
+- `farmd serve --hold-uncollected-ms` (default one day): an ended job stays until its submitter has collected it, or this time has passed since its end.
+
+### Fixed
+
+- Retention deletes the jobs that ended first, not those submitted first. A job that had waited behind a thousand others was deleted in the moment it ended, and its result was lost.
+
 ## [0.74.0] - 2027-01-01
 
 ### Added
