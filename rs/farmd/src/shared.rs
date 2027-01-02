@@ -355,6 +355,10 @@ pub struct CachePoolConfig {
     /// Optional submitter IDs allowed `:rw` access even when `max_mode == "ro"` (e.g. deps refresh).
     #[serde(default)]
     pub write_submitters: Vec<String>,
+    /// How many jobs may hold this pool `:rw` at once; absent means no limit. A job
+    /// beyond it stays queued instead of sleeping on a lock with its CPUs reserved.
+    #[serde(default)]
+    pub max_writers: Option<u64>,
 }
 
 /// Single generic rootless-Podman signed-OCI runner capability (`podman-oci`).

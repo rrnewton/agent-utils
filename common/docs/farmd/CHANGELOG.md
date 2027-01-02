@@ -5,6 +5,20 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.76.0] - 2027-01-02
+
+### Added
+
+- `max_writers` on a cache pool (`oci_runner.cache_pools.NAME`): at most so many jobs on that worker hold the pool `:rw` at once. A job beyond it stays queued, with the reason `cache in use`, and other jobs go on. Before, all started together, and all but one slept on the cache's lock with their processors and memory reserved.
+
+### Fixed
+
+- `protected job ahead` is also given to a job that is protected itself but must wait for an older one; it read `eligible` before.
+
+### Upgrading
+
+- Update the server first: an older server refuses a worker that advertises the limit. Update a worker's binary before its config names `max_writers`.
+
 ## [0.75.0] - 2027-01-02
 
 ### Added

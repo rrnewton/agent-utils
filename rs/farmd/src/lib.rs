@@ -1417,6 +1417,9 @@ pub struct OciRunnerAd {
     /// Optional per-pool submitter allowlist for `:rw` access on `:ro`-default pools.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cache_write_submitters: BTreeMap<String, Vec<String>>,
+    /// Optional per-pool number of jobs that may hold `:rw` at once (absent = no limit).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cache_max_writers: BTreeMap<String, u64>,
     /// Optional submitter allowlist for `network == "egress"` (empty = all allowed submitters).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub egress_submitters: Vec<String>,
@@ -1519,6 +1522,10 @@ impl OciRunnerAd {
                     && subs.iter().all(|s| safe_id(s))
                     && unique(subs)
             })
+            && self
+                .cache_max_writers
+                .iter()
+                .all(|(name, n)| self.cache_pools.contains_key(name) && *n >= 1)
             && self.egress_submitters.len() <= 32
             && self.egress_submitters.iter().all(|s| safe_id(s))
             && unique(&self.egress_submitters)
@@ -3936,6 +3943,7 @@ mod tests {
             allow_gpu: false,
             cache_pools: pools,
             cache_write_submitters: write_subs,
+            cache_max_writers: BTreeMap::new(),
             egress_submitters: vec!["owner".into()],
             runtime_digests: digests,
         };

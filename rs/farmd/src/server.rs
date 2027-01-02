@@ -1893,6 +1893,39 @@ fn submitter_full(w: &str, ad: &Advertisement, j: &Job, all: &[Record]) -> bool 
     })
 }
 
+/// Whether a cache the job writes already has all the writers this worker
+/// allows it. One more would only sleep on a lock with its CPUs reserved.
+fn cache_full(w: &str, ad: &Advertisement, j: &Job, all: &[Record]) -> bool {
+    let Some(oci) = ad.oci_runner.as_ref() else {
+        return false;
+    };
+    let writes = |o: &Job, pool: &str| {
+        o.spec.profile == shared::GENERIC_OCI_PROFILE
+            && o.spec
+                .caches
+                .iter()
+                .any(|c| c.name == pool && c.mode == "rw")
+    };
+    oci.cache_max_writers.iter().any(|(pool, most)| {
+        writes(j, pool)
+            && all
+                .iter()
+                .filter(|o| {
+                    o.state == "running"
+                        && o.attempts.last().is_some_and(|a| a.worker == w)
+                        && writes(o, pool)
+                })
+                .count() as u64
+                >= *most
+    })
+}
+
+/// Limits that end when a job of the same kind ends, not when room appears.
+/// A job waiting for one must not reserve the worker.
+fn own_kind_full(w: &str, ad: &Advertisement, j: &Job, all: &[Record]) -> bool {
+    submitter_full(w, ad, j, all) || cache_full(w, ad, j, all)
+}
+
 /// Whether this worker's latest probe found the job profile's pinned
 /// image. `static_fit` deliberately doesn't ask — a configured
 /// worker whose store is cold still fits the work, so submit queues
@@ -2146,7 +2179,7 @@ fn reserved_worker<'a>(
         if ad.vetoed
             || !envelope_fit(ad, j)
             || !image_allowed(&cfg.state, id, j)
-            || submitter_full(id, ad, j, all)
+            || own_kind_full(id, ad, j, all)
         {
             continue;
         }
@@ -2317,16 +2350,26 @@ fn explain(
             o.state == "queued"
                 && o.id != j.id
                 && protected(cfg, o, now)
+                // Between two protected jobs with room, the older goes first.
+                && (!protected(cfg, j, now)
+                    || o.sequence < j.sequence
+                    || !current_fit(&w.ad, o))
                 && envelope_fit(&w.ad, o)
                 && image_allowed(&cfg.state, &w.id, o)
-                && !submitter_full(&w.id, &w.ad, o, all)
+                && !own_kind_full(&w.id, &w.ad, o, all)
                 && (current_fit(&w.ad, o)
                     || reserved_worker(cfg, o, all, workers.iter().map(|w| (w.id.as_str(), &w.ad)))
                         == Some(w.id.as_str()))
         })
     };
     let open: Vec<&&WorkerRecord> = fitting.iter().filter(|w| current_fit(&w.ad, j)).collect();
-    if !protected(cfg, j, now) && !open.is_empty() && open.iter().all(|w| ahead(w)) {
+    if !open.is_empty() && open.iter().all(|w| cache_full(&w.id, &w.ad, j, all)) {
+        return format!(
+            "cache in use: as many jobs write it as {:?} allow",
+            open.iter().map(|w| &w.id).collect::<Vec<_>>()
+        );
+    }
+    if !open.is_empty() && open.iter().all(|w| ahead(w)) {
         return "protected job ahead".into();
     }
     if fitting.iter().all(|w| !current_fit(&w.ad, j)) {
@@ -3654,7 +3697,7 @@ fn handle(
                 if j.state == "queued"
                     && current_fit(&ad, j)
                     && image_allowed(state, &who.id, j)
-                    && !submitter_full(&who.id, &ad, j, &all)
+                    && !own_kind_full(&who.id, &ad, j, &all)
                 {
                     eligible.push((i, std::cmp::Reverse(job_priority(state, j)?)));
                 }

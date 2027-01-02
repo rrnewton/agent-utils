@@ -2821,6 +2821,64 @@ fn uncollected_jobs_are_bounded_too() {
     });
 }
 
+/// 2027-01-01: six validations started together on one machine. One held the
+/// lock of the build cache; five slept on it for up to 80 minutes, each with
+/// 8 CPUs and 16 GB reserved, while other work waited for that room.
+#[test]
+fn a_job_does_not_start_while_its_writable_cache_is_in_use() {
+    let f = Farm::new("cache-writers", &["--lease-ms", "30000"]);
+    let image = format!("localhost/ci@sha256:{}", "a".repeat(64));
+    let ad = |running: u64, writers: Option<u64>| {
+        let mut ad = raw_ad();
+        ad["ad"]["slots"] = json!(8);
+        ad["ad"]["running"] = json!(running);
+        ad["ad"]["cached_oci_digests"] = json!(["a".repeat(64)]);
+        ad["ad"]["oci_runner"] = json!({"runtime": "podman-oci", "classes": ["ci"],
+            "placements": ["foreground"], "networks": ["none"],
+            "allowed_image_prefixes": ["localhost/ci@"],
+            "cache_pools": {"target": "rw"}});
+        if let Some(n) = writers {
+            ad["ad"]["oci_runner"]["cache_max_writers"] = json!({"target": n});
+        }
+        ad
+    };
+    for w in ["w1", "w2"] {
+        f.call(w, "claim", ad(0, Some(1)), &[]).unwrap(); // register
+    }
+    let job = |key: &str, mode: &str| {
+        let mut s = spec(key, "podman-oci");
+        s["oci_image"] = json!(image);
+        s["caches"] = json!([{"name": "target", "mode": mode}]);
+        f.submit(s, &[])["job"]["id"].clone()
+    };
+    let (first, second) = (job("first", "rw"), job("second", "rw"));
+    let reader = job("fresh", "fresh");
+    let claim = |w: &str, running: u64, writers: Option<u64>| {
+        f.call(w, "claim", ad(running, writers), &[]).unwrap().0
+    };
+    let got = claim("w1", 0, Some(1));
+    assert_eq!(got["job"]["id"], first, "{got}");
+    // The second writer stays queued; a job with its own folder passes it.
+    assert_eq!(claim("w1", 1, Some(1))["job"]["id"], reader);
+    assert!(claim("w1", 2, Some(1))["job"].is_null());
+    let why = |id: &Value| f.status(id.as_str().unwrap())["explain"].to_string();
+    // Another machine has its own cache.
+    assert_eq!(claim("w2", 0, Some(1))["job"]["id"], second);
+    // Two places: two writers, not three.
+    let (third, fourth) = (job("third", "rw"), job("fourth", "rw"));
+    assert_eq!(claim("w1", 2, Some(2))["job"]["id"], third);
+    assert!(claim("w1", 3, Some(2))["job"].is_null());
+    assert!(why(&fourth).contains("cache in use"), "{}", why(&fourth));
+    // The end of a writer lets the next one in.
+    let done = json!({"job_id": first, "generation": got["generation"],
+        "outcome": "succeeded", "exit_code": 0, "reason": "done"});
+    f.call("w1", "report", done, &[]).unwrap();
+    assert_eq!(claim("w1", 2, Some(2))["job"]["id"], fourth);
+    // No stated number: no limit, as before.
+    let fifth = job("fifth", "rw");
+    assert_eq!(claim("w1", 3, None)["job"]["id"], fifth);
+}
+
 /// 2027-01-01: 1,000 of the 1,041 jobs in the queue had ended, and a client
 /// across an ocean read them in 11 connections, ten seconds a time.
 #[test]

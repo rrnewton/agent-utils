@@ -1830,6 +1830,7 @@ mod tests {
             allow_gpu: true,
             cache_pools: BTreeMap::from([("cargo-registry".into(), "ro".into())]),
             cache_write_submitters: BTreeMap::new(),
+            cache_max_writers: BTreeMap::new(),
             egress_submitters: vec!["ci-bot".into()],
             runtime_digests: BTreeMap::new(),
         });

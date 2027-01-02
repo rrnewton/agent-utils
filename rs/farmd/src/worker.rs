@@ -374,10 +374,14 @@ fn default_runner(ctx: &mut Ctx) {
 pub(crate) fn oci_runner_ad(oci: &shared::OciRunnerConfig) -> OciRunnerAd {
     let mut cache_pools: BTreeMap<String, String> = BTreeMap::new();
     let mut cache_write_submitters: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut cache_max_writers: BTreeMap<String, u64> = BTreeMap::new();
     for (name, pool) in &oci.cache_pools {
         cache_pools.insert(name.clone(), pool.max_mode.clone());
         if !pool.write_submitters.is_empty() {
             cache_write_submitters.insert(name.clone(), pool.write_submitters.clone());
+        }
+        if let Some(n) = pool.max_writers {
+            cache_max_writers.insert(name.clone(), n);
         }
     }
     let mut runtime_digests = oci.runtime_digests.clone();
@@ -402,6 +406,7 @@ pub(crate) fn oci_runner_ad(oci: &shared::OciRunnerConfig) -> OciRunnerAd {
         allow_gpu: oci.allow_gpu,
         cache_pools,
         cache_write_submitters,
+        cache_max_writers,
         egress_submitters: oci.egress_submitters.clone(),
         runtime_digests,
     }
