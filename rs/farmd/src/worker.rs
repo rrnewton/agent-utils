@@ -6283,6 +6283,10 @@ fn execute(
             // slot, and success needs proven custody: a container the
             // runtime cannot account for fails the attempt and keeps
             // the slot (see the thread's `unproven`).
+            // A build tool can hide a killed compiler, so the result names it.
+            let starved = !status.success()
+                && (job_cg.as_ref().is_some_and(|cg| cg.oom_kills() > 0)
+                    || container.as_ref().is_some_and(|c| c.killed_for_memory()));
             let custody = match (&container, &job_cg) {
                 // Both custodies: a populated payload the CLI left
                 // behind is killed, the root's oom_kill reaches the
@@ -6335,9 +6339,16 @@ fn execute(
             break if status.success() && proven {
                 ("succeeded", format!("exit {code:?}{leftover}"), code)
             } else {
+                let why = if starved {
+                    let gib = job.spec.resources.memory_bytes as f64 / f64::from(1 << 30);
+                    let gib = (gib * 100.0).round() / 100.0;
+                    format!("out of memory, booked {gib} GiB: ")
+                } else {
+                    String::new()
+                };
                 (
                     "failed",
-                    format!("exit {code:?} ({status}){leftover}"),
+                    format!("{why}exit {code:?} ({status}){leftover}"),
                     code,
                 )
             };

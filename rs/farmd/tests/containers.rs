@@ -990,6 +990,9 @@ elif a[:1] == ["run"]:
     print("fake-log", flush=True)
     if "slow" in mode:
         import time; time.sleep(120)
+    if mode in ("oom", "error"): sys.exit(1)
+elif a[:2] == ["container", "inspect"] and "OOMKilled" in a[-2]:
+    print("true" if mode.startswith("oom") else "false")
 elif a[:2] == ["container", "inspect"]:
     print('Error: No such container: ' + a[2], file=sys.stderr); sys.exit(1)
 "#,
@@ -1611,6 +1614,41 @@ fn amd64() -> bool {
         return false;
     }
     true
+}
+
+/// Two release builds ended with only "exit status: 1": the compiler cache hid
+/// that the kernel had killed the compiler.
+#[test]
+fn a_job_killed_for_memory_says_so_and_what_it_booked() {
+    if !amd64() {
+        return;
+    }
+    let mut farm = Farm::new("oom");
+    let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+    let mut profiles = json!({});
+    for name in ["oom", "error", "oom-survived"] {
+        let (bin, _) = fake_cli(&farm.dir, name, name, &image);
+        profiles[name] = profile(
+            vec!["/guest".into()],
+            json!({"kind": "docker", "image": image, "binary": bin.to_string_lossy()}),
+        );
+    }
+    farm.worker(profiles);
+    for (name, state, starved) in [
+        ("oom", "failed", true),
+        ("error", "failed", false),
+        ("oom-survived", "succeeded", false),
+    ] {
+        let id = farm.submit(name, name, 60);
+        let s = farm.wait_state(&id, &["could_not_run", "succeeded", "failed"]);
+        assert_eq!(s["job"]["state"], state, "{name}: {s}");
+        let reason = s["job"]["attempts"][0]["reason"].as_str().unwrap();
+        assert_eq!(
+            reason.starts_with("out of memory, booked ") && reason.contains(" GiB: exit "),
+            starved,
+            "{name}: {reason}"
+        );
+    }
 }
 
 #[test]

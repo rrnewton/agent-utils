@@ -124,6 +124,8 @@ fn classify(outcome: Option<&str>, reason: Option<&str>, memory: Option<ExitCaus
                     && reason.contains("): timeout:"))
             {
                 ExitCause::Timeout
+            } else if reason.starts_with("out of memory, ") {
+                ExitCause::CgroupOom
             } else if reason.contains("cgroup")
                 && reason
                     .split("; ")
@@ -517,6 +519,12 @@ mod tests {
             (
                 "failed",
                 "cgroup payload empty; oom_kill 1",
+                None,
+                ExitCause::CgroupOom,
+            ),
+            (
+                "failed",
+                "out of memory, booked 8 GiB: exit Some(1)",
                 None,
                 ExitCause::CgroupOom,
             ),

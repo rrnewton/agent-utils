@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.80.0] - 2027-01-02
+
+### Added
+
+- A failed job whose process the kernel killed for the memory limit says so first: "out of memory, booked 8 GiB: exit ...". This covers containers without a governor, where a build tool can hide the killed compiler.
+
 ## [0.79.0] - 2027-01-02
 
 ### Changed

@@ -2762,6 +2762,23 @@ impl Container {
             Err(e) => unproven(format!("{action}; {e}")),
         }
     }
+    /// Whether the kernel ended a process of this container for its memory
+    /// limit, as the runtime recorded it. Ask before the removal.
+    pub(crate) fn killed_for_memory(&self) -> bool {
+        let Some(id) = self.target() else {
+            return false;
+        };
+        let format = "{{.State.OOMKilled}}".to_string();
+        self.ex
+            .call(&[
+                "container".into(),
+                "inspect".into(),
+                "--format".into(),
+                format,
+                id,
+            ])
+            .is_ok_and(|(ok, out)| ok && out.trim() == "true")
+    }
     /// Remove the recorded container after a natural exit, a cgroup
     /// kill, or a predecessor's death: by ID, else governed name.
     pub fn finish(&self) -> Custody {
