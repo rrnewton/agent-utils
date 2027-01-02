@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.81.0] - 2027-01-02
+
+### Changed
+
+- A job of priority 900 or more is a gate. Room that comes free goes to it before any job of lower priority, without a pause, also when the other job is older or short. Before, every job whose time limit ended before the last running job's could pass, and limits are far longer than most jobs take. Only the server needs the update.
+
 ## [0.80.0] - 2027-01-02
 
 ### Added

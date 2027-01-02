@@ -2186,6 +2186,9 @@ fn protected(cfg: &ServerConfig, j: &Job, now: u64) -> bool {
 /// once it is protected: small work in steady supply kept a large landing test
 /// waiting for half an hour each time.
 const RESERVING_PRIORITY: i64 = 200;
+/// From here on a job is a gate: freed room goes to it before any job of lower
+/// priority, however old or short that one is.
+const GATE_PRIORITY: i64 = 900;
 /// What each protection bound of waiting adds to a job's priority.
 const AGE_STEP: i64 = 50;
 
@@ -2198,7 +2201,8 @@ fn rank(cfg: &ServerConfig, j: &Job, priority: i32, now: u64) -> std::cmp::Rever
     } else {
         now.saturating_sub(j.submitted_ms) / cfg.protected_after_ms.max(1)
     };
-    std::cmp::Reverse(i64::from(priority) + AGE_STEP * bounds.min(1 << 20) as i64)
+    let gate = i64::from(i64::from(priority) >= GATE_PRIORITY) << 32;
+    std::cmp::Reverse(gate + i64::from(priority) + AGE_STEP * bounds.min(1 << 20) as i64)
 }
 
 /// How long a job may keep a worker draining before it pauses as long.
@@ -2208,6 +2212,7 @@ const SETUP_MARGIN_MS: u64 = 5 * 60 * 1000;
 
 /// Whether this is a time in which the job may hold room free: half an hour
 /// of every hour, from its submission if urgent, else from its protection.
+/// A gate holds it until it starts.
 fn holds_now(protected_after_ms: u64, submitted_ms: u64, priority: i32, now: u64) -> bool {
     let from = if i64::from(priority) >= RESERVING_PRIORITY {
         0
@@ -2215,7 +2220,7 @@ fn holds_now(protected_after_ms: u64, submitted_ms: u64, priority: i32, now: u64
         protected_after_ms
     };
     now.checked_sub(submitted_ms.saturating_add(from))
-        .is_some_and(|t| (t / HOLD_MS) % 2 == 0)
+        .is_some_and(|t| (t / HOLD_MS) % 2 == 0 || i64::from(priority) >= GATE_PRIORITY)
 }
 
 /// When the running jobs will surely have left room for `j`, by their time
@@ -2255,7 +2260,9 @@ fn surely_free_ms(w: &str, ad: &Advertisement, j: &Job, all: &[Record]) -> Optio
 }
 
 /// Whether `c` may start on a worker that drains for `holder`: it is more
-/// urgent, stands before it in the line, or ends before the room is free.
+/// urgent, stands before it in the line, or ends before the room is free. The
+/// last is not enough to pass a gate: time limits are far longer than most jobs
+/// take, so the gate lost room that came free early.
 fn passes_holder(
     cfg: &ServerConfig,
     (c, c_priority): (&Job, i32),
@@ -2266,7 +2273,7 @@ fn passes_holder(
     let end = now
         .saturating_add(c.spec.timeout_secs.saturating_mul(1000))
         .saturating_add(SETUP_MARGIN_MS);
-    free_ms.is_some_and(|free| end <= free)
+    (i64::from(h_priority) < GATE_PRIORITY && free_ms.is_some_and(|free| end <= free))
         || (!c.spec.background()
             && (c_priority > h_priority
                 || (rank(cfg, c, c_priority, now), c.sequence)
@@ -2364,6 +2371,7 @@ fn next_turn(
             let aged = protected(cfg, j, now);
             (
                 j.spec.background(),
+                i64::from(priority.0) < GATE_PRIORITY,
                 top.map_or(rank(cfg, j, priority.0, now), |t| {
                     rank(cfg, j, priority.0, now).max(t)
                 }),
@@ -6357,6 +6365,7 @@ mod tests {
             at.map(|m| holds(199, m)),
             [false, false, true, true, false, false, true]
         );
+        assert_eq!(at.map(|m| holds(900, m)), [true; 7], "a gate never pauses");
     }
 
     #[test]

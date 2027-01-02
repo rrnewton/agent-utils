@@ -2811,6 +2811,51 @@ fn a_job_that_holds_room_lets_more_urgent_and_short_jobs_pass() {
     assert_eq!(claim(2, 3)["job"]["id"], long["id"], "higher priority");
 }
 
+/// Builds of 30 to 60 minutes' limit took each freed place before a landing
+/// gate, because they would "surely" end before the longest running job.
+#[test]
+fn nothing_of_lower_priority_passes_a_waiting_gate() {
+    let f = Farm::new("gate-first", &["--protected-after-ms", "20"]);
+    let claim = |running: u64, free: u64| {
+        let mut ad = raw_ad();
+        for (k, v) in [
+            ("slots", 8),
+            ("cpus", 16),
+            ("running", running),
+            ("free_cpus", free),
+        ] {
+            ad["ad"][k] = json!(v);
+        }
+        f.call("w1", "claim", ad, &[]).unwrap().0
+    };
+    claim(0, 16); // register
+    let limited = |key: &str, cpus: u64, secs: u64, priority: i64| {
+        let mut s = spec(key, "check");
+        s["resources"]["cpus"] = json!(cpus);
+        s["timeout_secs"] = json!(secs);
+        let job = f.submit(s, &[])["job"].clone();
+        let to = json!({"job_id": job["id"], "priority": priority});
+        f.call("me", "reorder", to, &[]).unwrap();
+        job["id"].clone()
+    };
+    let running = limited("running", 4, 3600, 0);
+    assert_eq!(claim(0, 16)["job"]["id"], running);
+    // 20 ms of waiting add 50, so this one soon ranks above 1000.
+    let old = limited("old", 1, 3600, 850);
+    std::thread::sleep(Duration::from_millis(200));
+    let gate = limited("gate", 6, 3600, 900);
+    let short = limited("short", 1, 60, 399);
+    let held = claim(1, 4);
+    assert!(held["job"].is_null(), "{held}");
+    let why = f.status(short.as_str().unwrap());
+    let ahead = format!("protected job ahead: {} on w1", gate.as_str().unwrap());
+    assert_eq!(why["explain"], ahead, "{why}");
+    let more = limited("more", 1, 3600, 950);
+    assert_eq!(claim(1, 4)["job"]["id"], more, "higher priority");
+    assert_eq!(claim(2, 11)["job"]["id"], gate, "before the old one");
+    assert_eq!(claim(3, 5)["job"]["id"], old);
+}
+
 #[test]
 fn submit_warns_of_a_job_over_half_of_the_largest_machine() {
     let f = Farm::new("half-memory", &[]);
