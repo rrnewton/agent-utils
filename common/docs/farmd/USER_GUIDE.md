@@ -299,7 +299,7 @@ one by hand is unsupported, and none of them appears in help.
   artifact, or its log when it has none, or this time has passed since its
   end; at three times the retention bound the oldest go anyway, and the server
   log names each), `--keep-ended-ms 86400000` (every ended job stays at least
-  this long, also a collected one), `--attempt-grace-ms 3600000` past a job's timeout. Zero or
+  this long, also a collected one; collected background or backfill work only an hour), `--attempt-grace-ms 3600000` past a job's timeout. Zero or
   huge configuration refuses as `bad-config`; a state root is created
   mode 0700 and a wider existing one refuses as `state-permissions`. Port 0 picks a free port; one JSON
   line naming the address is printed. A corrupt live record refuses start
@@ -1397,7 +1397,7 @@ as `no-worker-can-fit` with the numbers; with none registered it queues and
 says so. Eligibility is profile and class present, labels a superset,
 resources within advertised free capacity, exclusive only on an empty
 worker. Jobs go by priority, and each protection bound of waiting
-adds 50 to a foreground job's priority. A job older than the protection
+adds 50 to a foreground job's priority, unless that is negative. A job older than the protection
 bound, or of priority 200 and more, is protected: when
 no worker has room for it, one is reserved, the one that lacks the smallest
 share of what the job needs, and drains instead of taking small work

@@ -1712,11 +1712,15 @@ fn mark_collected(state: &Path, who: &TokenRecord, j: &Job, now: u64) {
     }
 }
 
+/// How long a background result stays once its submitter has read it. Nobody
+/// asks for it twice, and self-play alone makes gigabytes a day.
+const READ_BACKGROUND_MS: u64 = 60 * 60 * 1000;
+
 /// The ended jobs the retention bound deletes now, first-ended first. Their
 /// place in the queue says nothing: a job that waited a day has an old number
 /// and a fresh result. A job with something to collect stays until its
 /// submitter has read it or `hold_uncollected_ms` has passed, and every job
-/// for `keep_ended_ms`.
+/// for `keep_ended_ms`, or an hour if it is background work already read.
 fn leaving(cfg: &ServerConfig, all: &[Record], now: u64) -> std::collections::BTreeSet<String> {
     let mut ended: Vec<&Job> = all.iter().map(|j| &**j).filter(|j| j.terminal()).collect();
     let bound = cfg.retain_terminal_jobs;
@@ -1734,9 +1738,15 @@ fn leaving(cfg: &ServerConfig, all: &[Record], now: u64) -> std::collections::BT
     ended.sort_by_key(|j| (j.updated_ms, j.sequence));
     let free = |j: &Job| {
         let since = now.saturating_sub(j.updated_ms);
-        since >= cfg.keep_ended_ms
+        let read = collected.contains(&j.id);
+        let keep = if read && (j.spec.background() || j.spec.class == "backfill") {
+            cfg.keep_ended_ms.min(READ_BACKGROUND_MS)
+        } else {
+            cfg.keep_ended_ms
+        };
+        since >= keep
             && (j.attempts.is_empty() // never ran: nothing to collect
-                || collected.contains(&j.id)
+                || read
                 || since >= cfg.hold_uncollected_ms)
     };
     let (may_go, held): (Vec<&Job>, Vec<&Job>) = ended.into_iter().partition(|j| free(j));
@@ -2194,9 +2204,10 @@ const AGE_STEP: i64 = 50;
 
 /// The place in the line: priority, raised by waiting, so that an old job is
 /// never passed for ever and never passes one that is much more urgent.
-/// Background work does not age.
+/// Background work does not age, nor does a job of negative priority: its
+/// submitter said that it only fills idle machines.
 fn rank(cfg: &ServerConfig, j: &Job, priority: i32, now: u64) -> std::cmp::Reverse<i64> {
-    let bounds = if j.spec.background() {
+    let bounds = if j.spec.background() || priority < 0 {
         0
     } else {
         now.saturating_sub(j.submitted_ms) / cfg.protected_after_ms.max(1)
@@ -2282,7 +2293,9 @@ fn passes_holder(
 
 /// Whether a worker may drain for this job.
 fn reserves(cfg: &ServerConfig, j: &Job, priority: i32, now: u64) -> bool {
-    !j.spec.background() && (protected(cfg, j, now) || i64::from(priority) >= RESERVING_PRIORITY)
+    !j.spec.background()
+        && priority >= 0
+        && (protected(cfg, j, now) || i64::from(priority) >= RESERVING_PRIORITY)
 }
 
 /// The worker that a protected job drains: the one nearest to having room.
@@ -6366,6 +6379,51 @@ mod tests {
             [false, false, true, true, false, false, true]
         );
         assert_eq!(at.map(|m| holds(900, m)), [true; 7], "a gate never pauses");
+    }
+
+    /// Self-play results filled the server's disk once ended jobs stayed a day.
+    #[test]
+    fn a_background_result_goes_an_hour_after_it_was_read() {
+        let state = std::env::temp_dir().join(format!("farmd-read-{}", std::process::id()));
+        std::fs::create_dir_all(state.join("collected")).unwrap();
+        let mut cfg = ServerConfig::new(state.clone());
+        cfg.retain_terminal_jobs = 2;
+        let all = ["ci", "backfill", "backfill", "ci"].map(|class| -> Record {
+            serde_json::from_value(json!({
+                "schema": "farmd/job/v1", "id": "x", "sequence": 1, "submitter": "me",
+                "body_sha256": "0".repeat(64), "state": "succeeded", "submitted_ms": 0,
+                "updated_ms": 0, "attempts": [{"worker": "box", "generation": 1,
+                    "lease_expires_ms": 9, "started_ms": 1, "outcome": null, "reason": null}],
+                "cancel_requested": false, "log_bytes": 0, "log_truncated": false,
+                "artifacts": [], "missing_outputs": [], "stale_rejections": [],
+                "result_reason": null, "exit_code": null, "progress": null,
+                "spec": {"idempotency_key": "x", "label": "x", "class": class, "profile": "p",
+                    "input": {"kind": "none"}, "resources": {"cpus": 1, "memory_bytes": 1000,
+                    "disk_bytes": 0, "exclusive": false}, "requirements": [],
+                    "timeout_secs": 60, "max_attempts": 1, "outputs": []}}))
+            .unwrap()
+        });
+        let mut all = all;
+        for (j, id) in all
+            .iter_mut()
+            .zip(["ci-read", "play-read", "play-unread", "newest"])
+        {
+            j.id = id.into();
+        }
+        all[3].updated_ms = 1;
+        for id in ["ci-read", "play-read"] {
+            std::fs::write(state.join(format!("collected/{id}.json")), "1").unwrap();
+        }
+        let gone = |at: u64| leaving(&cfg, &all, at).into_iter().collect::<Vec<_>>();
+        assert!(gone(READ_BACKGROUND_MS - 1).is_empty());
+        assert_eq!(gone(READ_BACKGROUND_MS), ["play-read"]);
+        assert_eq!(gone(86_400_000), ["ci-read", "play-read"]);
+        // Nor does a day of waiting lift self-play over a build.
+        let day = 86_400_000;
+        assert!(rank(&cfg, &all[0], 100, 0) < rank(&cfg, &all[1], -100, day));
+        assert!(rank(&cfg, &all[0], 100, 0) > rank(&cfg, &all[1], 0, day));
+        assert!(reserves(&cfg, &all[1], 0, day) && !reserves(&cfg, &all[1], -1, day));
+        std::fs::remove_dir_all(&state).unwrap();
     }
 
     #[test]

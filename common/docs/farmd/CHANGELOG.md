@@ -5,6 +5,16 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.82.0] - 2027-01-02
+
+### Changed
+
+- A background or backfill job whose result its submitter has read may go an hour later, not a day. Self-play results made several gigabytes a day on a small server.
+
+### Fixed
+
+- A job of negative priority no longer gains priority or a reserved worker by waiting. After some hours self-play of priority -100 stood before ordinary builds.
+
 ## [0.81.0] - 2027-01-02
 
 ### Changed
