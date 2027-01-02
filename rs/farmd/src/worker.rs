@@ -820,6 +820,29 @@ fn generated_labels(
     }
     out
 }
+/// Tells the server which attempts the last run of this worker left behind and
+/// whose containers are proven gone. Otherwise it counts them as running until
+/// their leases end, and gives this computer no work meanwhile. One try each:
+/// without an answer, the lease ends the attempt as before.
+fn report_ended(ctx: &Ctx, ended: &[String]) {
+    for name in ended {
+        let Some((job, generation)) = name
+            .rsplit_once("-g")
+            .and_then(|(job, g)| Some((job, g.parse::<u64>().ok()?)))
+        else {
+            continue;
+        };
+        let body = json!({"job_id": job, "generation": generation, "outcome": "could_not_run",
+            "reason": "the worker restarted while the job ran; its container is removed"});
+        match ctx.call_deadline("report", body, &[], Duration::from_secs(10)) {
+            Ok(_) => eprintln!("farmd worker: {name} reported as lost in the restart"),
+            Err(e) => {
+                eprintln!("farmd worker: {name} ended before the restart or not reported: {e}")
+            }
+        }
+    }
+}
+
 /// Why this profile refuses a job over devices, if so: a required
 /// device the profile never granted, or a granted device whose
 /// cached host probe failed (the job that forgot the label included).
@@ -2900,8 +2923,9 @@ pub fn run_with_token_file(
         self_report: Arc::default(),
         fetcher,
     };
-    executor::reap_recorded(&ctx.cfg.state_dir)?;
+    let ended = executor::reap_recorded(&ctx.cfg.state_dir)?;
     host_custody::reap_recorded(&ctx.cfg.state_dir)?;
+    report_ended(&ctx, &ended);
     prune_attempts(&ctx.cfg, &[]);
     // Run the initial bounded CUDA smoke-test probe at startup while 0 jobs run.
     maybe_refresh_cuda_probe(&ctx, &[]);

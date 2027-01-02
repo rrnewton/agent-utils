@@ -2347,6 +2347,50 @@ fn wall_timeout_only_config_refusals() {
     }
 }
 
+/// The server must not go on counting a job that went down with its worker.
+#[test]
+fn a_restarted_worker_reports_the_job_it_lost_and_takes_the_next() {
+    if !amd64() {
+        return;
+    }
+    let mut farm = Farm::new("lost-in-restart");
+    let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+    let (bin, _) = fake_cli(&farm.dir, "docker", "slow", &image);
+    let cfg = farm.config(json!({
+        "boxed": profile(vec!["/guest".into()],
+            json!({"kind": "docker", "image": image, "binary": bin.to_string_lossy()})),
+    }));
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    v["slots"] = json!(1);
+    std::fs::write(&cfg, v.to_string()).unwrap();
+    let worker = farm.spawn_worker(&cfg, None);
+    farm.workers.push(worker);
+    let id = farm.submit("boxed", "boxed", 60);
+    let started = farm
+        .dir
+        .join(format!("w1-state/attempts/{id}-g1/work/out.txt"));
+    wait_until("container started", || started.exists().then_some(()));
+    let mut worker = farm.workers.pop().unwrap();
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+
+    fake_cli(&farm.dir, "docker", "ok", &image);
+    let worker = farm.spawn_worker(&cfg, None);
+    farm.workers.push(worker);
+    let job = wait_until("first attempt ended", || {
+        let job = farm.call("status", json!({"job_id": id}))["job"].clone();
+        (!job["attempts"][0]["outcome"].is_null()).then_some(job)
+    });
+    assert_eq!(job["attempts"][0]["outcome"], "could_not_run", "{job}");
+    assert!(job["attempts"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("the worker restarted"));
+    let next = farm.submit("next", "boxed", 60);
+    let s = farm.wait_state(&next, &["succeeded", "failed"]);
+    assert_eq!(s["job"]["state"], "succeeded", "{s}");
+}
+
 #[test]
 fn daemon_down_custody_fails_holds_slot_and_blocks_restart() {
     if !amd64() {

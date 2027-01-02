@@ -2849,14 +2849,14 @@ impl Container {
 /// assumed. A record is deleted only when removal is proven: an
 /// unparsable, ID-and-name-less, or unanswered record refuses the
 /// start by name, because that container may still be running
-/// unaccounted.
-pub fn reap_recorded(state_dir: &Path) -> Result<(), String> {
+/// unaccounted. Returns the names (`JOB-gN`) of the attempts it ended.
+pub fn reap_recorded(state_dir: &Path) -> Result<Vec<String>, String> {
     let entries = match std::fs::read_dir(state_dir.join("attempts")) {
         Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(format!("container-custody-unproven: attempts: {e}")),
     };
-    let mut bad = vec![];
+    let (mut bad, mut ended) = (vec![], vec![]);
     for e in entries {
         let e = e.map_err(|e| format!("container-custody-unproven: attempts: {e}"))?;
         let dir = e.path();
@@ -2908,12 +2908,14 @@ pub fn reap_recorded(state_dir: &Path) -> Result<(), String> {
         };
         let custody = c.finish();
         eprintln!("farmd worker: reaping {}: {}", dir.display(), custody.text);
-        if !custody.proven {
+        if custody.proven {
+            ended.push(e.file_name().to_string_lossy().into_owned());
+        } else {
             bad.push(format!("{}: {}", dir.display(), custody.text));
         }
     }
     if bad.is_empty() {
-        Ok(())
+        Ok(ended)
     } else {
         Err(format!(
             "container-custody-unproven: refusing to claim while {} recorded container(s) are not proven removed: {}",

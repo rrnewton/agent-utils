@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.84.0] - 2027-01-02
+
+### Fixed
+
+- A worker that restarts while container jobs run reports them as lost at once. The server used to count them as running until their leases ended, and gave the whole computer no work for those minutes.
+
 ## [0.83.0] - 2027-01-02
 
 ### Added
