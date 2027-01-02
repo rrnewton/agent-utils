@@ -2623,6 +2623,133 @@ fn protected_reservation_server_running_and_stale_workers() {
     );
 }
 
+/// 2027-01-01: one aged 32-CPU job stopped every machine it could ever have
+/// run on. It can run on one, so only the one nearest to having room waits.
+#[test]
+fn a_protected_job_drains_one_worker_and_the_others_go_on() {
+    let f = Farm::new(
+        "one-reservation",
+        &["--protected-after-ms", "300", "--lease-ms", "30000"],
+    );
+    let room = |running: u64, free_cpus: u64| {
+        let mut ad = raw_ad();
+        ad["ad"]["slots"] = json!(8);
+        ad["ad"]["running"] = json!(running);
+        ad["ad"]["free_cpus"] = json!(free_cpus);
+        ad
+    };
+    let sized = |key: &str, cpus: u64| {
+        let mut s = spec(key, "check");
+        s["resources"]["cpus"] = json!(cpus);
+        s
+    };
+    // w1 lacks five of the six CPUs, w2 two of them.
+    f.call("w1", "claim", room(1, 1), &[]).unwrap();
+    f.call("w2", "claim", room(1, 4), &[]).unwrap();
+    let large = f.submit(sized("large", 6), &[]);
+    let submitted = large["job"]["submitted_ms"].as_u64().unwrap();
+    wait_until("large aged", || {
+        (farmd::now_ms() >= submitted + 300).then_some(())
+    });
+    let small = f.submit(sized("small", 1), &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let why = f.status(&small)["explain"].as_str().unwrap().to_string();
+    assert!(why.starts_with("eligible"), "w1 is free for it: {why}");
+
+    let held = f.call("w2", "claim", room(1, 4), &[]).unwrap().0;
+    assert!(
+        held["why"].as_str().is_some_and(|w| w.contains("draining")),
+        "the nearer worker drains: {held}"
+    );
+    let went_on = f.call("w1", "claim", room(1, 1), &[]).unwrap().0;
+    assert_eq!(went_on["job"]["id"], json!(small), "{went_on}");
+    let claimed = f.call("w2", "claim", room(0, 8), &[]).unwrap().0;
+    assert_eq!(claimed["job"]["id"], large["job"]["id"], "{claimed}");
+}
+
+/// A machine whose owner holds part of it back runs nothing and still has no
+/// room. Draining it would idle it for good, and the large job with it.
+#[test]
+fn a_protected_job_does_not_wait_for_a_machine_with_nothing_to_drain() {
+    let f = Farm::new(
+        "nothing-to-drain",
+        &["--protected-after-ms", "300", "--lease-ms", "30000"],
+    );
+    let room = |running: u64, free_cpus: u64| {
+        let mut ad = raw_ad();
+        ad["ad"]["slots"] = json!(8);
+        ad["ad"]["running"] = json!(running);
+        ad["ad"]["free_cpus"] = json!(free_cpus);
+        ad
+    };
+    // w1 lacks one CPU of six but is empty; w2 lacks four and is busy.
+    f.call("w1", "claim", room(0, 5), &[]).unwrap();
+    f.call("w2", "claim", room(1, 2), &[]).unwrap();
+    let mut large = spec("large", "check");
+    large["resources"]["cpus"] = json!(6);
+    let submitted = f.submit(large, &[])["job"]["submitted_ms"]
+        .as_u64()
+        .unwrap();
+    wait_until("large aged", || {
+        (farmd::now_ms() >= submitted + 300).then_some(())
+    });
+    let small = f.submit(spec("small", "check"), &[])["job"]["id"].clone();
+    let held = f.call("w2", "claim", room(1, 2), &[]).unwrap().0;
+    assert!(
+        held["why"].as_str().is_some_and(|w| w.contains("draining")),
+        "{held}"
+    );
+    let went_on = f.call("w1", "claim", room(0, 5), &[]).unwrap().0;
+    assert_eq!(went_on["job"]["id"], small, "{went_on}");
+}
+
+/// 2027-01-01: 1,000 of the 1,041 jobs in the queue had ended, and a client
+/// across an ocean read them in 11 connections, ten seconds a time.
+#[test]
+fn the_active_queue_leaves_out_jobs_that_ended() {
+    let f = Farm::new("active-queue", &[]);
+    f.call("w1", "claim", raw_ad(), &[]).unwrap(); // register
+    let id = |v: Value| v["job"]["id"].as_str().unwrap().to_string();
+    let ended = id(f.submit(spec("ended", "check"), &[]));
+    f.call("me", "cancel", json!({"job_id": ended}), &[])
+        .unwrap();
+    let open = id(f.submit(spec("open", "check"), &[]));
+    let read = |args: &[&str]| -> Vec<String> {
+        let token = f.dir.join("me.token");
+        std::fs::write(&token, &f.tokens["me"]).unwrap();
+        std::fs::set_permissions(&token, PermissionsExt::from_mode(0o600)).unwrap();
+        let token = token.to_str().unwrap();
+        let reach = [
+            "--server",
+            &f.addr,
+            "--server-key",
+            &f.key,
+            "--token-file",
+            token,
+        ];
+        let out = f.cli(&[args, reach.as_slice()].concat());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(body["workers"].as_array().unwrap().len(), 1);
+        let rows = body["jobs"].as_array().unwrap();
+        rows.iter().map(|r| id(r.clone())).collect()
+    };
+    assert_eq!(read(&["--json", "queue"]), [ended, open.clone()]);
+    assert_eq!(read(&["--json", "queue", "--active"]), [open.clone()]);
+    // The server itself leaves them out, so a page isn't spent on them.
+    let page = f
+        .call("me", "queue", json!({"active": true}), &[])
+        .unwrap()
+        .0;
+    assert_eq!(page["jobs_total"], 1, "{page}");
+}
+
 #[test]
 fn squatted_port_gets_no_token_and_bulk_transfer_expires_no_lease() {
     let mut f = Farm::new("squat", &["--lease-ms", "600"]);

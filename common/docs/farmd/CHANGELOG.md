@@ -5,6 +5,21 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.74.0] - 2027-01-01
+
+### Added
+
+- `farmd queue --active` leaves out jobs that have ended. The server filters, so a remote client reads the open jobs of a busy farm in one page instead of a dozen.
+
+### Changed
+
+- A protected job reserves one worker, the one nearest to having room, instead of every worker it could ever run on. Whole machines no longer stand idle behind one large job.
+- `protected job ahead` is given as the reason only when the workers that have room for the waiting job are really held back.
+
+### Upgrading
+
+- Update the server first. An older server refuses `--active` with `bad-request`; plain `farmd queue` works with both.
+
 ## [0.73.0] - 2026-12-30
 
 ### Added

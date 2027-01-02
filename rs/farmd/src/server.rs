@@ -2067,6 +2067,63 @@ fn protected(cfg: &ServerConfig, j: &Job, now: u64) -> bool {
     !j.spec.background() && now.saturating_sub(j.submitted_ms) >= cfg.protected_after_ms
 }
 
+/// The worker that a protected job drains: the one nearest to having room.
+///
+/// One worker is enough for one job. Draining every worker it could ever run on
+/// stood whole machines idle behind a single large job. While the chosen worker
+/// takes nothing new, its shortfall only falls, so the choice can only move to
+/// a worker that is nearer still. None when some worker already has the room:
+/// that one's next claim takes the job.
+fn reserved_worker<'a>(
+    cfg: &ServerConfig,
+    j: &Job,
+    all: &[Record],
+    workers: impl Iterator<Item = (&'a str, &'a Advertisement)>,
+) -> Option<&'a str> {
+    let mut best: Option<((u64, &str), &str)> = None;
+    for (id, ad) in workers {
+        if ad.vetoed
+            || !envelope_fit(ad, j)
+            || !image_allowed(&cfg.state, id, j)
+            || submitter_full(id, ad, j, all)
+        {
+            continue;
+        }
+        if current_fit(ad, j) {
+            return None;
+        }
+        // Nothing runs there and it still lacks room: its owner holds that
+        // room back, and no amount of draining gives it to this job.
+        if ad.running == 0 && ad.soak.as_ref().is_none_or(|s| s.running == 0) {
+            continue;
+        }
+        let key = (shortfall_milli(ad, j), id);
+        if best.is_none_or(|(k, _)| key < k) {
+            best = Some((key, id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// The largest missing share of CPU, memory, disk or slots, in thousandths of
+/// what the job needs.
+fn shortfall_milli(ad: &Advertisement, j: &Job) -> u64 {
+    let r = &j.spec.resources;
+    let missing = |need: u64, free: u64| {
+        (u128::from(need.saturating_sub(free)) * 1000).div_ceil(u128::from(need.max(1))) as u64
+    };
+    if r.exclusive && ad.running > 0 {
+        return 1000 + ad.running;
+    }
+    if is_gpu_spec(&j.spec.profile, &j.spec.requirements) && ad.free_gpu_memory_bytes == Some(0) {
+        return 1000;
+    }
+    missing(r.millicores(), ad.free_millicores())
+        .max(missing(r.memory_bytes, ad.free_memory_bytes))
+        .max(missing(r.disk_bytes, ad.free_disk_bytes))
+        .max(if ad.running >= ad.slots { 1 } else { 0 })
+}
+
 /// Whose turn it is, given the first job of each submitter in its own order:
 /// foreground before background, then the higher priority, then the submitter
 /// whose last job of that class started longest ago. An aged job counts as the
@@ -2192,20 +2249,23 @@ fn explain(
             fitting.iter().map(|w| &w.id).collect::<Vec<_>>()
         );
     }
-    if !protected(cfg, j, now)
-        && all.iter().any(|o| {
+    // Ahead only where it matters: a worker that j could use now either holds
+    // the protected job's reservation or would take that job first.
+    let ahead = |w: &WorkerRecord| {
+        all.iter().any(|o| {
             o.state == "queued"
                 && o.id != j.id
                 && protected(cfg, o, now)
-                && fitting.iter().any(|w| {
-                    static_fit(&w.ad, &o.spec, &o.submitter)
-                        && !submitter_full(&w.id, &w.ad, o, all)
-                        // A cold protected job reserves no worker, so
-                        // it isn't ahead of work a worker can run.
-                        && profile_image_ready(&w.ad, &o.spec)
-                })
+                && envelope_fit(&w.ad, o)
+                && image_allowed(&cfg.state, &w.id, o)
+                && !submitter_full(&w.id, &w.ad, o, all)
+                && (current_fit(&w.ad, o)
+                    || reserved_worker(cfg, o, all, workers.iter().map(|w| (w.id.as_str(), &w.ad)))
+                        == Some(w.id.as_str()))
         })
-    {
+    };
+    let open: Vec<&&WorkerRecord> = fitting.iter().filter(|w| current_fit(&w.ad, j)).collect();
+    if !protected(cfg, j, now) && !open.is_empty() && open.iter().all(|w| ahead(w)) {
         return "protected job ahead".into();
     }
     if fitting.iter().all(|w| !current_fit(&w.ad, j)) {
@@ -2256,6 +2316,10 @@ struct QueueBody {
     /// Cursor: workers with a greater id (empty means from the start).
     #[serde(default)]
     after_worker: Option<String>,
+    /// Only jobs that haven't ended. Ended ones are most of a busy farm's
+    /// queue, and reading them took a remote client a dozen round trips.
+    #[serde(default)]
+    active: bool,
 }
 /// Other teams' open jobs named on a queue page.
 const MAX_OTHER_JOBS: usize = 200;
@@ -3534,17 +3598,24 @@ fn handle(
                     eligible.push((i, std::cmp::Reverse(job_priority(state, j)?)));
                 }
             }
-            // Aged protection before class credits. A protected job that
-            // statically fits this worker but not its free capacity reserves
-            // it: the worker drains instead of taking small work forever.
-            // Workers it cannot statically fit still take disjoint work.
+            // Aged protection before class credits. A protected job that no
+            // worker has room for reserves one of them, which drains instead
+            // of taking small work forever. Every other worker goes on.
             if let Some(j) = all.iter().find(|j| {
                 j.state == "queued"
                     && protected(cfg, j, now)
                     && envelope_fit(&ad, j)
                     && !current_fit(&ad, j)
-                    && image_allowed(state, &who.id, j)
-                    && !submitter_full(&who.id, &ad, j, &all)
+                    && reserved_worker(
+                        cfg,
+                        j,
+                        &all,
+                        workers
+                            .iter()
+                            .filter(|w| w.id != who.id && fresh(cfg, w, now))
+                            .map(|w| (w.id.as_str(), &w.ad))
+                            .chain([(who.id.as_str(), &ad)]),
+                    ) == Some(who.id.as_str())
             }) {
                 return Ok((
                     json!({"job": null, "why": format!("protected job {} reserved: draining", j.id)}),
@@ -4162,6 +4233,7 @@ fn handle_read(
             let visible: Vec<&Record> = all
                 .iter()
                 .filter(|j| who.role == "admin" || j.submitter == who.id)
+                .filter(|j| !b.active || !j.terminal())
                 .collect();
             // Byte-bounded as well as count-bounded, and cursors rather
             // than offsets for the CLI: a maximal record cannot push a

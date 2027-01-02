@@ -592,6 +592,17 @@ pub trait Scheduler {
     /// Pagination (the reference wire's cursors, a collector query) is
     /// backend-internal; the caller gets the whole queue or an error.
     fn queue(&self) -> Result<Value, String>;
+    /// `farmd queue --active`: the queue without the jobs that have ended.
+    fn active_queue(&self) -> Result<Value, String> {
+        let mut queue = self.queue()?;
+        if let Some(jobs) = queue["jobs"].as_array_mut() {
+            jobs.retain(|row| {
+                let state = row["job"]["state"].as_str();
+                state.is_some_and(|s| matches!(s, "waiting" | "queued" | "running"))
+            });
+        }
+        Ok(queue)
+    }
     /// `farmd cancel`: queued ends cancelled, running is tombstoned and
     /// stops; already terminal refuses by name.
     fn cancel(&self, job_id: &str) -> Result<Value, String>;
@@ -662,57 +673,7 @@ impl ReferenceScheduler {
             server_key,
         }
     }
-    fn call(&self, verb: &str, body: Value, blob: &[u8]) -> Result<(Value, Vec<u8>), String> {
-        request(
-            &self.addr,
-            &self.server_key,
-            Some(&self.token),
-            verb,
-            body,
-            blob,
-        )
-    }
-}
-
-impl Scheduler for ReferenceScheduler {
-    fn submit(&self, spec: &SubmitBody, input_blob: &[u8]) -> Result<Value, String> {
-        // Have/want on this backend's wire only (HTCondor reads the
-        // blob locally): a bundle the server already stores for this
-        // submitter is not sent again. The server re-proves the hash;
-        // a missing or corrupt stored blob falls back to full bytes.
-        // Only git-bundle: any other kind sends its bytes whole, so the
-        // server refuses them (e.g. none takes no blob) instead of an
-        // empty have/want resubmit silently dropping them.
-        if spec.input.kind == "git-bundle" && !input_blob.is_empty() {
-            let sha = sha256_hex(input_blob);
-            if self.call("have-blob", json!({"sha256": sha}), &[])?.0["have"] == true {
-                let mut stored = spec.clone();
-                stored.input.blob_sha256 = Some(sha);
-                match self.call("submit", serde_json::to_value(&stored).unwrap(), &[]) {
-                    Ok(done) => return Ok(done.0),
-                    Err(e) if e.contains("blob-missing") || e.contains("blob-hash-mismatch") => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        Ok(self
-            .call("submit", serde_json::to_value(spec).unwrap(), input_blob)?
-            .0)
-    }
-    fn status(&self, job_id: &str) -> Result<Value, String> {
-        Ok(self.call("status", json!({"job_id": job_id}), &[])?.0)
-    }
-    fn cancel(&self, job_id: &str) -> Result<Value, String> {
-        Ok(self.call("cancel", json!({"job_id": job_id}), &[])?.0)
-    }
-    fn control_queue(&self, job_id: &str, control: QueueControl) -> Result<Value, String> {
-        let mut body = json!({"job_id": job_id});
-        if let QueueControl::Reorder(priority) = control {
-            body["priority"] = json!(priority);
-        }
-        Ok(self.call(control.verb(), body, &[])?.0)
-    }
-    fn queue(&self) -> Result<Value, String> {
+    fn read_queue(&self, active: bool) -> Result<Value, String> {
         // The wire paginates by byte-bounded cursors; the CLI shows
         // the whole queue, skipping nothing a prune moved.
         let (mut jobs, mut workers) = (vec![], vec![]);
@@ -723,13 +684,13 @@ impl Scheduler for ReferenceScheduler {
         // row (below), so later pages neither repeat it nor refuse a
         // row that registered in the meantime.
         loop {
-            let (page, _) = self.call(
-                "queue",
-                json!({"limit": 100,
-                       "after_sequence": after,
-                       "after_worker": after_worker}),
-                &[],
-            )?;
+            let mut ask = json!({"limit": 100, "after_sequence": after,
+                                 "after_worker": after_worker});
+            if active {
+                // Named only when asked for: an older server refuses it.
+                ask["active"] = json!(true);
+            }
+            let (page, _) = self.call("queue", ask, &[])?;
             if page["worker_id"].is_string() {
                 // Paired clients receive the bounded dashboard view.
                 return Ok(page);
@@ -814,6 +775,62 @@ impl Scheduler for ReferenceScheduler {
             out["others"] = others;
         }
         Ok(out)
+    }
+    fn call(&self, verb: &str, body: Value, blob: &[u8]) -> Result<(Value, Vec<u8>), String> {
+        request(
+            &self.addr,
+            &self.server_key,
+            Some(&self.token),
+            verb,
+            body,
+            blob,
+        )
+    }
+}
+
+impl Scheduler for ReferenceScheduler {
+    fn submit(&self, spec: &SubmitBody, input_blob: &[u8]) -> Result<Value, String> {
+        // Have/want on this backend's wire only (HTCondor reads the
+        // blob locally): a bundle the server already stores for this
+        // submitter is not sent again. The server re-proves the hash;
+        // a missing or corrupt stored blob falls back to full bytes.
+        // Only git-bundle: any other kind sends its bytes whole, so the
+        // server refuses them (e.g. none takes no blob) instead of an
+        // empty have/want resubmit silently dropping them.
+        if spec.input.kind == "git-bundle" && !input_blob.is_empty() {
+            let sha = sha256_hex(input_blob);
+            if self.call("have-blob", json!({"sha256": sha}), &[])?.0["have"] == true {
+                let mut stored = spec.clone();
+                stored.input.blob_sha256 = Some(sha);
+                match self.call("submit", serde_json::to_value(&stored).unwrap(), &[]) {
+                    Ok(done) => return Ok(done.0),
+                    Err(e) if e.contains("blob-missing") || e.contains("blob-hash-mismatch") => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(self
+            .call("submit", serde_json::to_value(spec).unwrap(), input_blob)?
+            .0)
+    }
+    fn status(&self, job_id: &str) -> Result<Value, String> {
+        Ok(self.call("status", json!({"job_id": job_id}), &[])?.0)
+    }
+    fn cancel(&self, job_id: &str) -> Result<Value, String> {
+        Ok(self.call("cancel", json!({"job_id": job_id}), &[])?.0)
+    }
+    fn control_queue(&self, job_id: &str, control: QueueControl) -> Result<Value, String> {
+        let mut body = json!({"job_id": job_id});
+        if let QueueControl::Reorder(priority) = control {
+            body["priority"] = json!(priority);
+        }
+        Ok(self.call(control.verb(), body, &[])?.0)
+    }
+    fn queue(&self) -> Result<Value, String> {
+        self.read_queue(false)
+    }
+    fn active_queue(&self) -> Result<Value, String> {
+        self.read_queue(true)
     }
     fn collect(&self, job_id: &str, out: &Path) -> Result<Value, String> {
         let body = self.status(job_id)?;
