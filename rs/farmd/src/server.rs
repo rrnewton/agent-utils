@@ -2196,6 +2196,78 @@ fn rank(cfg: &ServerConfig, j: &Job, priority: i32, now: u64) -> std::cmp::Rever
     std::cmp::Reverse(i64::from(priority) + AGE_STEP * bounds.min(1 << 20) as i64)
 }
 
+/// How long a job may keep a worker draining before it pauses as long.
+const HOLD_MS: u64 = 30 * 60 * 1000;
+/// Setup and clean-up outside a job's own time limit.
+const SETUP_MARGIN_MS: u64 = 5 * 60 * 1000;
+
+/// Whether this is a time in which the job may hold room free: half an hour
+/// of every hour, from its submission if urgent, else from its protection.
+fn holds_now(protected_after_ms: u64, submitted_ms: u64, priority: i32, now: u64) -> bool {
+    let from = if i64::from(priority) >= RESERVING_PRIORITY {
+        0
+    } else {
+        protected_after_ms
+    };
+    now.checked_sub(submitted_ms.saturating_add(from))
+        .is_some_and(|t| (t / HOLD_MS) % 2 == 0)
+}
+
+/// When the running jobs will surely have left room for `j`, by their time
+/// limits. None if that is never so.
+fn surely_free_ms(w: &str, ad: &Advertisement, j: &Job, all: &[Record]) -> Option<u64> {
+    let r = &j.spec.resources;
+    let mut running: Vec<(u64, &Job)> = all
+        .iter()
+        .filter(|o| o.state == "running")
+        .filter_map(|o| {
+            let a = o.attempts.last().filter(|a| a.worker == w)?;
+            let limit = o.spec.timeout_secs.saturating_mul(1000);
+            Some((a.started_ms.saturating_add(limit), &**o))
+        })
+        .collect();
+    running.sort_by_key(|(end, _)| *end);
+    if r.exclusive {
+        return running.last().map(|(end, _)| *end);
+    }
+    let (mut cpu, mut memory, mut disk, mut slots) = (
+        ad.free_millicores(),
+        ad.free_memory_bytes,
+        ad.free_disk_bytes,
+        ad.slots.saturating_sub(ad.running),
+    );
+    for (end, o) in running {
+        let o = &o.spec.resources;
+        cpu = cpu.saturating_add(o.millicores());
+        memory = memory.saturating_add(o.memory_bytes);
+        disk = disk.saturating_add(o.disk_bytes);
+        slots += 1;
+        if cpu >= r.millicores() && memory >= r.memory_bytes && disk >= r.disk_bytes && slots > 0 {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// Whether `c` may start on a worker that drains for `holder`: it is more
+/// urgent, stands before it in the line, or ends before the room is free.
+fn passes_holder(
+    cfg: &ServerConfig,
+    (c, c_priority): (&Job, i32),
+    (holder, h_priority): (&Job, i32),
+    free_ms: Option<u64>,
+    now: u64,
+) -> bool {
+    let end = now
+        .saturating_add(c.spec.timeout_secs.saturating_mul(1000))
+        .saturating_add(SETUP_MARGIN_MS);
+    free_ms.is_some_and(|free| end <= free)
+        || (!c.spec.background()
+            && (c_priority > h_priority
+                || (rank(cfg, c, c_priority, now), c.sequence)
+                    < (rank(cfg, holder, h_priority, now), holder.sequence)))
+}
+
 /// Whether a worker may drain for this job.
 fn reserves(cfg: &ServerConfig, j: &Job, priority: i32, now: u64) -> bool {
     !j.spec.background() && (protected(cfg, j, now) || i64::from(priority) >= RESERVING_PRIORITY)
@@ -2398,28 +2470,48 @@ fn explain(
         let priority = job_priority(&cfg.state, o).unwrap_or(0);
         (priority, (rank(cfg, o, priority, now), o.sequence))
     };
-    let first: std::cell::OnceCell<Vec<&Record>> = std::cell::OnceCell::new();
+    let (my_priority, mine) = place(j);
+    let first: std::cell::OnceCell<Vec<(&Record, i32, bool)>> = std::cell::OnceCell::new();
     let before = || {
         first.get_or_init(|| {
-            let (_, mine) = place(j);
-            all.iter()
+            let mut first: Vec<_> = all
+                .iter()
                 .filter(|o| o.state == "queued" && o.id != j.id && !o.spec.background())
-                .filter(|o| {
-                    let (priority, theirs) = place(o);
-                    reserves(cfg, o, priority, now) && (j.spec.background() || theirs < mine)
-                })
+                .map(|o| (o, place(o)))
+                .filter(|(o, (priority, _))| reserves(cfg, o, *priority, now))
+                .collect();
+            first.sort_by_key(|(_, (_, place))| *place);
+            first
+                .into_iter()
+                .map(|(o, (priority, theirs))| (o, priority, j.spec.background() || theirs < mine))
                 .collect()
         })
     };
     let ahead = |w: &WorkerRecord| {
-        before().iter().any(|o| {
+        let found = before().iter().find(|(o, priority, earlier)| {
             envelope_fit(&w.ad, o)
                 && image_allowed(&cfg.state, &w.id, o)
                 && !own_kind_full(&w.id, &w.ad, o, all)
-                && (current_fit(&w.ad, o)
-                    || reserved_worker(cfg, o, all, workers.iter().map(|w| (w.id.as_str(), &w.ad)))
-                        == Some(w.id.as_str()))
-        })
+                && if current_fit(&w.ad, o) {
+                    *earlier
+                } else {
+                    holds_now(cfg.protected_after_ms, o.submitted_ms, *priority, now)
+                        && reserved_worker(
+                            cfg,
+                            o,
+                            all,
+                            workers.iter().map(|w| (w.id.as_str(), &w.ad)),
+                        ) == Some(w.id.as_str())
+                        && !passes_holder(
+                            cfg,
+                            (j, my_priority),
+                            (o, *priority),
+                            surely_free_ms(&w.id, &w.ad, o, all),
+                            now,
+                        )
+                }
+        });
+        found.map(|(o, ..)| format!("{} on {}", o.id, w.id))
     };
     let open: Vec<&&WorkerRecord> = fitting.iter().filter(|w| current_fit(&w.ad, j)).collect();
     if !open.is_empty() && open.iter().all(|w| folder_in_use(&w.id, &w.ad, j, all)) {
@@ -2428,8 +2520,9 @@ fn explain(
             open.iter().map(|w| &w.id).collect::<Vec<_>>()
         );
     }
-    if !open.is_empty() && open.iter().all(|w| ahead(w)) {
-        return "protected job ahead".into();
+    let holders: Vec<String> = open.iter().map_while(|w| ahead(w)).collect();
+    if !open.is_empty() && holders.len() == open.len() {
+        return format!("protected job ahead: {}", holders.join(", "));
     }
     if fitting.iter().all(|w| !current_fit(&w.ad, j)) {
         let gov: Vec<String> = fitting
@@ -3420,10 +3513,23 @@ fn handle(
                 resolved_artifact_inputs: vec![],
             };
             save_job(state, &job)?;
-            Ok((
-                json!({"job": job, "duplicate": false, "workers_registered": workers.len()}),
-                no_blob(),
-            ))
+            let mut answer =
+                json!({"job": job, "duplicate": false, "workers_registered": workers.len()});
+            let largest = workers
+                .iter()
+                .filter(|w| fresh(cfg, w, now) && static_fit(&w.ad, &job.spec, &who.id))
+                .map(|w| (w.ad.memory_bytes, &w.id))
+                .max();
+            if let Some((memory, id)) = largest {
+                if job.spec.resources.memory_bytes > memory / 2 {
+                    answer["warning"] = json!(format!(
+                        "asks for {} GB of memory, more than half of {id} ({} GB), the largest machine that can run it: it may wait long, and a machine may have to drain for it",
+                        job.spec.resources.memory_bytes >> 30,
+                        memory >> 30
+                    ));
+                }
+            }
+            Ok((answer, no_blob()))
         }
         "submit-graph" => {
             role(&who, "submit-graph", &["submitter", "admin"])?;
@@ -3764,7 +3870,7 @@ fn handle(
             // Aged protection before class credits. A protected or urgent job
             // that no worker has room for reserves one of them, which drains
             // instead of taking small work forever. Every other worker goes
-            // on, and so does this one for a job with a better place in line.
+            // on, and so does this one for a job that may pass.
             let mut reserving = Vec::new();
             for j in all.iter().filter(|j| {
                 j.state == "queued"
@@ -3782,14 +3888,16 @@ fn handle(
                     ) == Some(who.id.as_str())
             }) {
                 let priority = job_priority(state, j)?;
-                if reserves(cfg, j, priority, now) {
-                    reserving.push((rank(cfg, j, priority, now), j.sequence, j));
+                if reserves(cfg, j, priority, now)
+                    && holds_now(cfg.protected_after_ms, j.submitted_ms, priority, now)
+                {
+                    reserving.push((rank(cfg, j, priority, now), j.sequence, priority, j));
                 }
             }
-            if let Some((best, sequence, j)) = reserving.iter().min_by_key(|r| (r.0, r.1)) {
+            if let Some(&(.., priority, j)) = reserving.iter().min_by_key(|r| (r.0, r.1)) {
+                let free = surely_free_ms(&who.id, &ad, j, &all);
                 eligible.retain(|&(i, std::cmp::Reverse(p))| {
-                    let e = &all[i];
-                    !e.spec.background() && (rank(cfg, e, p, now), e.sequence) < (*best, *sequence)
+                    passes_holder(cfg, (&all[i], p), (j, priority), free, now)
                 });
                 if eligible.is_empty() {
                     return Ok((
@@ -6228,6 +6336,22 @@ mod tests {
         write_job(&state, &second).unwrap();
         assert!(jobs(&state).is_err());
         std::fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[test]
+    fn a_job_holds_room_for_half_of_the_time() {
+        let minute = 60_000;
+        let holds =
+            |priority, at: u64| holds_now(30 * minute, 100 * minute, priority, (100 + at) * minute);
+        let at = [0, 29, 30, 59, 60, 89, 90];
+        assert_eq!(
+            at.map(|m| holds(200, m)),
+            [true, true, false, false, true, true, false]
+        );
+        assert_eq!(
+            at.map(|m| holds(199, m)),
+            [false, false, true, true, false, false, true]
+        );
     }
 
     #[test]

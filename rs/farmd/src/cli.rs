@@ -2043,7 +2043,11 @@ fn submit(rest: &[String]) -> Result<(), String> {
         oci_image,
         caches,
     };
-    print(&backend(&o)?.submit(&spec, &blob)?);
+    let answer = backend(&o)?.submit(&spec, &blob)?;
+    if let Some(warning) = answer["warning"].as_str() {
+        eprintln!("farmd: warning: {warning}");
+    }
+    print(&answer);
     Ok(())
 }
 

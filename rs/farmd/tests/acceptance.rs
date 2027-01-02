@@ -794,11 +794,9 @@ fn policy_credits_protection_oversize_and_explain() {
     g.submit(spec("fresh-ci", "check"), &[]);
     let q = g.call("me", "queue", json!({}), &[]).unwrap().0;
     assert!(
-        q["jobs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["explain"] == "protected job ahead"),
+        q["jobs"].as_array().unwrap().iter().any(|r| r["explain"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("protected job ahead: job-000001 on w1"))),
         "{q}"
     );
     let claimed = g.call("w1", "claim", raw_ad(), &[]).unwrap().0;
@@ -2756,7 +2754,11 @@ fn an_urgent_large_job_drains_a_worker_from_the_start() {
         "{held}"
     );
     let why = f.status(small["id"].as_str().unwrap());
-    assert_eq!(why["explain"], "protected job ahead", "{why}");
+    let holder = format!(
+        "protected job ahead: {} on w1",
+        gate["id"].as_str().unwrap()
+    );
+    assert_eq!(why["explain"], holder, "{why}");
     // What comes before the large job in the line doesn't wait for it.
     let first = submit_at(&f, "first", 1, 300);
     let why = f.status(first["id"].as_str().unwrap());
@@ -2769,6 +2771,65 @@ fn an_urgent_large_job_drains_a_worker_from_the_start() {
     let lower = json!({"job_id": gate["id"], "priority": 199});
     f.call("me", "reorder", lower, &[]).unwrap();
     assert_eq!(claim()["job"]["id"], small["id"]);
+}
+
+/// 2027-01-02: one job of 48 GB and priority 100 held a machine's free room
+/// while 59 others waited, also one of priority 950 and short ones.
+#[test]
+fn a_job_that_holds_room_lets_more_urgent_and_short_jobs_pass() {
+    let f = Farm::new("holder-passes", &["--protected-after-ms", "300"]);
+    let claim = |running: u64, free: u64| {
+        let mut ad = raw_ad();
+        for (k, v) in [("slots", 8), ("running", running), ("free_cpus", free)] {
+            ad["ad"][k] = json!(v);
+        }
+        f.call("w1", "claim", ad, &[]).unwrap().0
+    };
+    claim(0, 8); // register
+    let limited = |key: &str, cpus: u64, secs: u64| {
+        let mut s = spec(key, "check");
+        s["resources"]["cpus"] = json!(cpus);
+        s["timeout_secs"] = json!(secs);
+        f.submit(s, &[])["job"].clone()
+    };
+    let running = limited("running", 4, 3600);
+    assert_eq!(claim(0, 8)["job"]["id"], running["id"]);
+    let holder = limited("holder", 6, 3600);
+    let submitted = holder["submitted_ms"].as_u64().unwrap();
+    wait_until("holder aged", || {
+        (farmd::now_ms() >= submitted + 300).then_some(())
+    });
+    let long = limited("long", 1, 3600);
+    assert!(
+        claim(1, 4)["job"].is_null(),
+        "it would outlast the running job"
+    );
+    let short = limited("short", 1, 600);
+    assert_eq!(claim(1, 4)["job"]["id"], short["id"]);
+    let more = json!({"job_id": long["id"], "priority": 1});
+    f.call("me", "reorder", more, &[]).unwrap();
+    assert_eq!(claim(2, 3)["job"]["id"], long["id"], "higher priority");
+}
+
+#[test]
+fn submit_warns_of_a_job_over_half_of_the_largest_machine() {
+    let f = Farm::new("half-memory", &[]);
+    let mut ad = raw_ad();
+    for k in ["memory_bytes", "free_memory_bytes"] {
+        ad["ad"][k] = json!(100u64 << 30);
+    }
+    f.call("w1", "claim", ad, &[]).unwrap();
+    for (gb, warned) in [(50u64, false), (51, true)] {
+        let mut s = spec(&format!("gb{gb}"), "check");
+        s["resources"]["memory_bytes"] = json!(gb << 30);
+        let answer = f.submit(s, &[]);
+        let warning = answer["warning"].as_str();
+        assert_eq!(
+            warning.is_some_and(|w| w.contains("half of w1")),
+            warned,
+            "{answer}"
+        );
+    }
 }
 
 /// Submit `n` jobs, then run and end them in the order `order`. Returns their

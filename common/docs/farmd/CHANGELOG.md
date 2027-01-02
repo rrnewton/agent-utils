@@ -14,7 +14,10 @@ the change that earns it, with every version copy (manifests, runtime constants,
 ### Changed
 
 - Waiting no longer puts a job before every other one. Each protection bound (30 minutes) of waiting adds 50 to its priority in the line, so a job of priority 100 passes one of 120 after half an hour and one of 400 after three and a half hours.
-- A foreground job of priority 200 or more that no worker has room for has one worker drained for it from the start, not only after the protection bound. A job with a better place in the line still starts on that worker.
+- A foreground job of priority 200 or more that no worker has room for has one worker drained for it from the start, not only after the protection bound.
+- A worker that drains for a job still starts a job of higher priority, one with a better place in the line, and one whose time limit ends before the room can be free. A job holds room for half an hour, then lets everything pass for half an hour.
+- `protected job ahead` names the job and the worker.
+- `submit` warns when a job asks for more than half the memory of the largest machine that can run it.
 
 ## [0.77.0] - 2027-01-02
 

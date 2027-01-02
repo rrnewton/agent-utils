@@ -1401,7 +1401,8 @@ adds 50 to a foreground job's priority. A job older than the protection
 bound, or of priority 200 and more, is protected: when
 no worker has room for it, one is reserved, the one that lacks the smallest
 share of what the job needs, and drains instead of taking small work
-forever. A job with a better place in the line still starts there, and every
+forever. A job of higher priority, one with a better place in the line, and
+one whose time limit ends before that room can be free still start there, and every
 other worker goes on taking work. Worker records older than the
 staleness bound govern neither submit refusal nor explanations, and an
 advertisement must be internally consistent and is bounded by the server's
