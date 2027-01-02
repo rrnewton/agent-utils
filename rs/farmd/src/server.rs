@@ -4539,6 +4539,9 @@ impl Drop for Permit {
         }
     }
 }
+/// The largest blob in one answer on the web address.
+const WEB_BLOB_MAX: u64 = 64 << 20;
+
 fn try_acquire(sem: &Sem, max: usize) -> Option<Permit> {
     let mut n = sem.0.lock().unwrap_or_else(|e| e.into_inner());
     if n.held >= max {
@@ -5820,8 +5823,37 @@ fn handle_http_conn<S: Read + Write>(
                 Ok((resp_body, outgoing)) => {
                     let mut out_blob = Vec::new();
                     let cap = 8 * 1024 * 1024usize;
+                    // A large answer is in memory twice, so few at once.
+                    let mut _bulk_permit = None;
+                    let len = match &outgoing {
+                        Outgoing::Blob(f, _) => f.metadata().map_or(0, |m| m.len()),
+                        _ => 0,
+                    };
                     match outgoing {
                         Outgoing::Bytes(b) => out_blob = b,
+                        Outgoing::Blob(mut f, _) if len > cap as u64 => {
+                            if len > WEB_BLOB_MAX {
+                                let error = format!(
+                                    "blob-too-large: {len} bytes; the web address carries {WEB_BLOB_MAX}"
+                                );
+                                write_http_json(
+                                    &mut stream,
+                                    200,
+                                    &json!({"ok": false, "error": error}),
+                                );
+                                return;
+                            }
+                            _bulk_permit = try_acquire(&pools.bulk, 4);
+                            if _bulk_permit.is_none() {
+                                write_http_json(
+                                    &mut stream,
+                                    503,
+                                    &json!({"ok": false, "error": "busy: download pool full"}),
+                                );
+                                return;
+                            }
+                            let _ = std::io::Read::take(&mut f, len).read_to_end(&mut out_blob);
+                        }
                         Outgoing::Blob(mut f, _) | Outgoing::Log(mut f, _) => {
                             let _ =
                                 std::io::Read::take(&mut f, cap as u64).read_to_end(&mut out_blob);

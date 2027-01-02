@@ -659,6 +659,15 @@ pub(crate) fn verify_server_challenge(
     Ok(challenge)
 }
 
+/// The caps of the native wire, with a blob grown by base64. One fixed cap of
+/// 8 MiB kept every job with a source bundle over 6 MB from these workers.
+fn https_response_cap(verb: &str) -> usize {
+    let (body, blob) = crate::response_caps(verb);
+    usize::try_from(body + blob.div_ceil(3) * 4)
+        .unwrap_or(usize::MAX)
+        .max(8 << 20)
+}
+
 pub(crate) fn https_request(
     base_url: &str,
     server_key: &str,
@@ -688,7 +697,7 @@ pub(crate) fn https_request(
         token.filter(|t| !t.is_empty()).map(|t| (t, nonce.as_str())),
         &payload,
         left,
-        8 * 1024 * 1024,
+        https_response_cap(verb),
     )?;
     let v: Value = serde_json::from_slice(&resp_bytes).map_err(|e| {
         // The farm's own 503 is JSON and says why.

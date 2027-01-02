@@ -5128,11 +5128,13 @@ fn gpu_oom_in_log(path: &Path) -> Option<bool> {
 
 /// Notices a job that holds its reservation and does nothing, such as one
 /// asleep on a lock.
+#[cfg(any(test, target_os = "linux"))]
 #[derive(Default)]
 struct IdleWatch {
     mark: Option<(Instant, u64)>,
 }
 
+#[cfg(any(test, target_os = "linux"))]
 impl IdleWatch {
     /// Less processor time than this since the mark is not work: a sleeping
     /// program's timers use some too.
@@ -5152,6 +5154,7 @@ impl IdleWatch {
 }
 
 /// The progress note of a job that runs, or only seems to.
+#[cfg(any(test, target_os = "linux"))]
 fn running_note(idle: Option<Duration>) -> String {
     idle.map_or_else(
         || "running".into(),

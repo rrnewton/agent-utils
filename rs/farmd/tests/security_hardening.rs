@@ -677,6 +677,18 @@ fn approved_worker_can_upload_a_native_sized_artifact_over_http() {
     )
     .unwrap();
     let sha = farmd::sha256_hex(&artifact);
+    // And down again: a fixed cap of 8 MiB on every answer kept jobs with a
+    // source bundle over 6 MB from all workers on the web address.
+    let (_, back) = farmd::request(
+        &format!("http://{http}/farm-api/v1"),
+        &key,
+        Some(&submitter),
+        "get-blob",
+        json!({"job_id": job["job"]["id"], "sha256": sha}),
+        &[],
+    )
+    .unwrap();
+    assert!(back == artifact, "{} bytes came back", back.len());
     assert_eq!(
         result["job"]["artifacts"][0],
         json!({"path": "outputs.tar.zst", "sha256": sha, "bytes": artifact.len()})
