@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.85.0] - 2027-01-02
+
+### Changed
+
+- The reason "all fitting workers full or vetoed" goes on to name for every machine what keeps the job away: a missing label, too little memory, CPUs or disk (free or at all), no free slot, a veto.
+
 ## [0.84.0] - 2027-01-02
 
 ### Fixed

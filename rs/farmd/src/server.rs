@@ -2104,6 +2104,79 @@ fn current_fit(ad: &Advertisement, j: &Job) -> bool {
         && (!r.exclusive || (ad.running == 0 && ad.soak.as_ref().is_none_or(|s| s.running == 0)))
 }
 
+/// What keeps `j` from a worker that [`static_fit`] refuses, or that
+/// [`current_fit`] refuses for now, in a few words for the queue's readers.
+fn refusal_words(ad: &Advertisement, j: &Job) -> String {
+    const GIB: f64 = (1u64 << 30) as f64;
+    let r = &j.spec.resources;
+    let gib = |bytes: u64| format!("{:.1}", bytes as f64 / GIB);
+    let missing: Vec<&str> = j
+        .spec
+        .requirements
+        .iter()
+        .filter(|l| !ad.labels.contains(l))
+        .map(String::as_str)
+        .collect();
+    if !static_fit(ad, &j.spec, &j.submitter) {
+        return if !ad.allowed_submitters.is_empty() && !ad.allowed_submitters.contains(&j.submitter)
+        {
+            format!("takes no jobs of {}", j.submitter)
+        } else if !missing.is_empty() {
+            format!("lacks label {}", missing.join(", "))
+        } else if r.millicores() > ad.millicores() {
+            format!("has {} CPUs, needs {}", ad.cpus, r.cpus)
+        } else if r.memory_bytes > ad.memory_bytes {
+            format!(
+                "has {} GiB memory, needs {}",
+                gib(ad.memory_bytes),
+                gib(r.memory_bytes)
+            )
+        } else if r.disk_bytes > ad.disk_bytes {
+            format!(
+                "has {} GiB disk, needs {}",
+                gib(ad.disk_bytes),
+                gib(r.disk_bytes)
+            )
+        } else {
+            format!(
+                "does not offer profile {} for this job's class, network, image or caches",
+                j.spec.profile
+            )
+        };
+    }
+    if ad.vetoed {
+        "vetoed".into()
+    } else if !profile_image_ready(ad, &j.spec) {
+        "image not ready".into()
+    } else if !j.spec.background() && ad.running >= ad.slots {
+        format!("all {} job slots taken", ad.slots)
+    } else if r.disk_bytes > ad.free_disk_bytes {
+        format!(
+            "{} GiB disk free, needs {}",
+            gib(ad.free_disk_bytes),
+            gib(r.disk_bytes)
+        )
+    } else if j.spec.background() {
+        "background share full".into()
+    } else if r.memory_bytes > ad.free_memory_bytes {
+        format!(
+            "{} GiB memory free, needs {}",
+            gib(ad.free_memory_bytes),
+            gib(r.memory_bytes)
+        )
+    } else if r.millicores() > ad.free_millicores() {
+        format!(
+            "{} CPUs free, needs {}",
+            ad.free_millicores() / 1000,
+            r.cpus
+        )
+    } else if r.exclusive {
+        "needs the machine alone".into()
+    } else {
+        "takes no new job now".into()
+    }
+}
+
 /// Whether this running soak attempt should yield. Exclusive work
 /// reclaims every soak attempt; ordinary work reclaims only a
 /// deterministic prefix, largest first, until the earliest queued
@@ -2615,7 +2688,20 @@ fn explain(
             })
             .collect();
         return if gov.is_empty() {
-            "all fitting workers full or vetoed".into()
+            let (mut full, mut unfit) = (vec![], vec![]);
+            for w in &workers {
+                let words = format!("{} {}", w.id, refusal_words(&w.ad, j));
+                if static_fit(&w.ad, &j.spec, &j.submitter) {
+                    full.push(words);
+                } else {
+                    unfit.push(words);
+                }
+            }
+            let mut text = format!("all fitting workers full or vetoed: {}", full.join("; "));
+            if !unfit.is_empty() {
+                text += &format!(". Not fitting: {}", unfit.join("; "));
+            }
+            text
         } else {
             gov.join("; ")
         };
@@ -6876,7 +6962,32 @@ mod tests {
         ];
         assert_eq!(
             explain(&cfg, &cold, std::slice::from_ref(&cold), &both, now),
-            "all fitting workers full or vetoed"
+            "all fitting workers full or vetoed: w1 image not ready; w2 all 1 job slots taken"
+        );
+        // Each machine says what it lacks, the one that never fits included.
+        let (mut big, mut roomy) = (warm.clone(), both[1].clone());
+        big.spec.resources.memory_bytes = 3 << 30;
+        roomy.ad.running = 0;
+        roomy.ad.can_claim = true;
+        roomy.ad.slots = 2;
+        (roomy.ad.memory_bytes, roomy.ad.free_memory_bytes) = (4 << 30, 1 << 30);
+        let mut other = roomy.clone();
+        (other.id, other.ad.memory_bytes) = ("w3".into(), 2 << 30);
+        let mut odd = roomy.clone();
+        odd.id = "w4".into();
+        big.spec.requirements = vec!["fast".into()];
+        roomy.ad.labels.push("fast".into());
+        other.ad.labels.push("fast".into());
+        assert_eq!(
+            explain(
+                &cfg,
+                &big,
+                std::slice::from_ref(&big),
+                &[roomy, other, odd],
+                now
+            ),
+            "all fitting workers full or vetoed: w2 1.0 GiB memory free, needs 3.0. \
+             Not fitting: w3 has 2.0 GiB memory, needs 3.0; w4 lacks label fast"
         );
     }
 
