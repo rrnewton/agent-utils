@@ -1710,7 +1710,8 @@ fn mark_collected(state: &Path, who: &TokenRecord, j: &Job, now: u64) {
 /// The ended jobs the retention bound deletes now, first-ended first. Their
 /// place in the queue says nothing: a job that waited a day has an old number
 /// and a fresh result. A job with something to collect stays until its
-/// submitter has read it or `hold_uncollected_ms` has passed.
+/// submitter has read it or `hold_uncollected_ms` has passed, and every job
+/// for `keep_ended_ms`.
 fn leaving(cfg: &ServerConfig, all: &[Record], now: u64) -> std::collections::BTreeSet<String> {
     let mut ended: Vec<&Job> = all.iter().map(|j| &**j).filter(|j| j.terminal()).collect();
     let bound = cfg.retain_terminal_jobs;
@@ -1727,9 +1728,11 @@ fn leaving(cfg: &ServerConfig, all: &[Record], now: u64) -> std::collections::BT
             .collect();
     ended.sort_by_key(|j| (j.updated_ms, j.sequence));
     let free = |j: &Job| {
-        j.attempts.is_empty() // never ran: nothing to collect
-            || collected.contains(&j.id)
-            || now.saturating_sub(j.updated_ms) >= cfg.hold_uncollected_ms
+        let since = now.saturating_sub(j.updated_ms);
+        since >= cfg.keep_ended_ms
+            && (j.attempts.is_empty() // never ran: nothing to collect
+                || collected.contains(&j.id)
+                || since >= cfg.hold_uncollected_ms)
     };
     let (may_go, held): (Vec<&Job>, Vec<&Job>) = ended.into_iter().partition(|j| free(j));
     let mut out: std::collections::BTreeSet<String> = may_go
@@ -2267,8 +2270,14 @@ fn explain(
     if j.state == "running" {
         return match j.attempts.last() {
             Some(a) => format!(
-                "running on {} generation {}, lease to {}",
-                a.worker, a.generation, a.lease_expires_ms
+                "{}running on {} generation {}, lease to {}",
+                match &j.progress {
+                    Some(note) if note.starts_with(shared::IDLE_NOTE) => format!("{note}: "),
+                    _ => String::new(),
+                },
+                a.worker,
+                a.generation,
+                a.lease_expires_ms
             ),
             None => "running with no attempt (corrupt)".into(),
         };
@@ -6428,6 +6437,19 @@ mod tests {
         };
         let cold = job("job-cold", 1, "boxed", 0);
         let warm = job("job-warm", 2, "plain", now);
+        let mut asleep = job("job-asleep", 3, "plain", now);
+        asleep.state = "running".into();
+        asleep.attempts = serde_json::from_value(json!([{"worker": "w1", "generation": 1,
+            "lease_expires_ms": now, "started_ms": now, "outcome": null, "reason": null}]))
+        .unwrap();
+        for (note, start) in [
+            ("running", "running on w1"),
+            ("idle for 12 min", "idle for 12 min: running on w1"),
+        ] {
+            asleep.progress = Some(note.into());
+            let said = explain(&cfg, &asleep, std::slice::from_ref(&asleep), &[], now);
+            assert!(said.starts_with(start), "{said}");
+        }
         // Every owner's list leaves this team out: that comes before any other reason.
         let mut closed = ad.clone();
         closed.allowed_submitters = vec!["others".into()];

@@ -5,6 +5,17 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.77.0] - 2027-01-02
+
+### Added
+
+- A running job that used less than two seconds of processor time in ten minutes is named in the queue: its reason and its progress note begin with `idle for N min`. Such a job sleeps, for example on a lock, and holds its processors and memory. The worker measures it in the job's own control group, also without a governor; a job paused by the machine's owner doesn't count. Linux only.
+- `farmd serve --keep-ended-ms` (default one hour): every ended job stays at least this long, also a collected one.
+
+### Fixed
+
+- Since 0.75.0 a collected job was deleted at once when more uncollected jobs than the retention bound were on the server; its state could not be asked and a second collection failed.
+
 ## [0.76.0] - 2027-01-02
 
 ### Added

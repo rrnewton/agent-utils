@@ -2768,7 +2768,14 @@ fn kept(f: &Farm, ids: &[String]) -> Vec<usize> {
 fn retention_deletes_the_job_that_ended_first() {
     let f = Farm::new(
         "retain-by-end",
-        &["--retain-terminal-jobs", "2", "--hold-uncollected-ms", "0"],
+        &[
+            "--retain-terminal-jobs",
+            "2",
+            "--hold-uncollected-ms",
+            "0",
+            "--keep-ended-ms",
+            "0",
+        ],
     );
     let ids = ended_in_order(&f, 3, &[1, 2, 0], false);
     assert_eq!(kept(&f, &ids), [0, 2]);
@@ -2777,7 +2784,10 @@ fn retention_deletes_the_job_that_ended_first() {
 /// Ended jobs stay past the bound until their submitter has the result.
 #[test]
 fn an_ended_job_waits_for_its_submitter() {
-    let f = Farm::new("retain-uncollected", &["--retain-terminal-jobs", "1"]);
+    let f = Farm::new(
+        "retain-uncollected",
+        &["--retain-terminal-jobs", "1", "--keep-ended-ms", "0"],
+    );
     let ids = ended_in_order(&f, 3, &[0, 1, 2], true);
     assert_eq!(kept(&f, &ids), [0, 1, 2]);
     let sha = |i: usize| {
@@ -2798,6 +2808,27 @@ fn an_ended_job_waits_for_its_submitter() {
         .exists());
 }
 
+/// A collected job can still be asked about for a while: with a thousand
+/// uncollected ones on the server it vanished in the moment it was read.
+#[test]
+fn a_collected_job_stays_for_the_stated_time() {
+    let f = Farm::new(
+        "retain-collected",
+        &["--retain-terminal-jobs", "1", "--keep-ended-ms", "4000"],
+    );
+    let ids = ended_in_order(&f, 2, &[0, 1], false);
+    f.call("me", "get-log", json!({"job_id": ids[0], "offset": 0}), &[])
+        .unwrap();
+    assert!(f
+        .dir
+        .join(format!("state/collected/{}.json", ids[0]))
+        .exists());
+    assert_eq!(kept(&f, &ids), [0, 1]);
+    wait_until("the stated time passes", || {
+        (kept(&f, &ids) == [1]).then_some(())
+    });
+}
+
 /// Nobody collects: the oldest go at three times the bound, or after the
 /// stated time.
 #[test]
@@ -2812,6 +2843,8 @@ fn uncollected_jobs_are_bounded_too() {
             "1",
             "--hold-uncollected-ms",
             "1500",
+            "--keep-ended-ms",
+            "0",
         ],
     );
     let ids = ended_in_order(&g, 2, &[0, 1], false);
@@ -3022,7 +3055,10 @@ fn quotas_retention_gc_wall_time_and_tombstone() {
         .call("me", "submit", s, &[b'x'; 100])
         .unwrap_err()
         .starts_with("quota:"));
-    let r = Farm::new("retain", &["--retain-terminal-jobs", "3"]);
+    let r = Farm::new(
+        "retain",
+        &["--retain-terminal-jobs", "3", "--keep-ended-ms", "0"],
+    );
     for i in 0..5 {
         let id = r.submit(spec(&format!("j{i}"), "check"), &[])["job"]["id"]
             .as_str()

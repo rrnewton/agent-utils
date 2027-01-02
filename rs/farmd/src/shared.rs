@@ -258,6 +258,10 @@ impl ImageLimits {
     }
 }
 
+/// How a worker's progress note begins for a job that holds its reservation
+/// and uses no processor time; the minutes follow.
+pub(crate) const IDLE_NOTE: &str = "idle for ";
+
 /// Canonical profile name for jobs routed to the generic signed-OCI runner.
 pub const GENERIC_OCI_PROFILE: &str = "podman-oci";
 

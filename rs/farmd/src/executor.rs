@@ -2659,6 +2659,23 @@ impl Container {
         self.id()
             .or_else(|| self.name.clone().filter(|n| recorded_name_ok(n)))
     }
+    /// The cgroup the running container works in, as the runtime tells it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn cgroup(&self) -> Option<PathBuf> {
+        let (ok, out) = self
+            .ex
+            .call(&[
+                "container".into(),
+                "inspect".into(),
+                "--format".into(),
+                "{{.State.CgroupPath}}".into(),
+                self.id()?,
+            ])
+            .ok()?;
+        let path = out.trim();
+        (ok && path.len() > 1 && path.starts_with('/') && !path.contains(".."))
+            .then(|| Path::new("/sys/fs/cgroup").join(&path[1..]))
+    }
     /// Forget the custody records: only once removal is proven, or the
     /// container provably never spawned. `container.json` goes first:
     /// it is what a successor keys on, so a crash (or a failed unlink)

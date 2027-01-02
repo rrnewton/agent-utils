@@ -5126,6 +5126,39 @@ fn gpu_oom_in_log(path: &Path) -> Option<bool> {
     }))
 }
 
+/// Notices a job that holds its reservation and does nothing, such as one
+/// asleep on a lock.
+#[derive(Default)]
+struct IdleWatch {
+    mark: Option<(Instant, u64)>,
+}
+
+impl IdleWatch {
+    /// Less processor time than this since the mark is not work: a sleeping
+    /// program's timers use some too.
+    const WORK_USEC: u64 = 2_000_000;
+    const AFTER: Duration = Duration::from_secs(600);
+
+    /// For how long the job has done nothing, once that is ten minutes.
+    fn observe(&mut self, now: Instant, cpu_usec: u64) -> Option<Duration> {
+        let (since, then) = *self.mark.get_or_insert((now, cpu_usec));
+        if cpu_usec < then || cpu_usec - then >= Self::WORK_USEC {
+            self.mark = Some((now, cpu_usec));
+            return None;
+        }
+        let idle = now.duration_since(since);
+        (idle >= Self::AFTER).then_some(idle)
+    }
+}
+
+/// The progress note of a job that runs, or only seems to.
+fn running_note(idle: Option<Duration>) -> String {
+    idle.map_or_else(
+        || "running".into(),
+        |d| format!("{}{} min", crate::shared::IDLE_NOTE, d.as_secs() / 60),
+    )
+}
+
 #[derive(Default)]
 struct CpuPeak {
     last: Option<(Instant, u64)>,
@@ -6145,6 +6178,9 @@ fn execute(
     });
     let mut cpu_peak = CpuPeak::default();
     #[cfg(target_os = "linux")]
+    let (mut idle_watch, mut idle_root, mut last_idle_check) =
+        (IdleWatch::default(), usage_root.clone(), Instant::now());
+    #[cfg(target_os = "linux")]
     let mut freeze_handle = if !strict_duty
         && pause_scope.is_none()
         && gpu_duty.is_none()
@@ -6170,6 +6206,23 @@ fn execute(
     let (mut outcome, mut reason, exit) = loop {
         if let Some(root) = usage_root.as_deref() {
             cpu_peak.observe(root);
+        }
+        #[cfg(target_os = "linux")]
+        if last_idle_check.elapsed() >= Duration::from_secs(30) {
+            last_idle_check = Instant::now();
+            if idle_root.is_none() {
+                idle_root = container.as_ref().and_then(|c| c.cgroup());
+            }
+            let cpu = idle_root
+                .as_deref()
+                .and_then(crate::governor::read_peaks)
+                .and_then(|p| p.cpu_usec);
+            let mut phase = lease.phase.lock().unwrap();
+            if *phase == "owner-paused" {
+                idle_watch = IdleWatch::default();
+            } else if let Some(cpu) = cpu {
+                *phase = running_note(idle_watch.observe(Instant::now(), cpu));
+            }
         }
         if let Ok(Some(status)) = child.try_wait() {
             #[cfg(target_os = "linux")]
@@ -6716,6 +6769,25 @@ fn execute(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn a_job_that_uses_no_processor_time_is_called_idle_after_ten_minutes() {
+        let (start, mut watch) = (Instant::now(), IdleWatch::default());
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        assert_eq!(watch.observe(at(0), 5_000_000), None);
+        assert_eq!(watch.observe(at(599), 5_100_000), None, "not yet");
+        let idle = watch.observe(at(720), 5_200_000);
+        assert_eq!(running_note(idle), "idle for 12 min");
+        assert_eq!(watch.observe(at(750), 9_000_000), None, "it works again");
+        assert_eq!(watch.observe(at(1300), 9_000_000), None, "counted anew");
+        assert!(watch.observe(at(1350), 9_000_000).is_some());
+        // Slow but steady work never counts as idle.
+        let mut slow = IdleWatch::default();
+        for n in 0..100 {
+            assert_eq!(slow.observe(at(n * 300), n * 2_000_000), None);
+        }
+        assert_eq!(running_note(None), "running");
+    }
 
     #[test]
     fn a_silent_farm_is_asked_again_and_a_refusal_is_not() {
