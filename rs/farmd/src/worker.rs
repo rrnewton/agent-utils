@@ -665,6 +665,7 @@ fn synthesize_oci_profile(cfg: &WorkerConfig, job: &Job) -> Result<Option<Profil
         executor,
         network: job.spec.network.clone(),
         cpuset: false,
+        holds: None,
     }))
 }
 
@@ -1541,6 +1542,9 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
         // silently unpinned job: an ungoverned host profile has no
         // cgroup to pin, an oci-runner's limits are unenforced, and a
         // wall-timeout-only container creates no cgroup at all.
+        if p.holds.as_ref().is_some_and(|h| !safe_id(h)) {
+            return Err(format!("profile {name}: holds is not a plain name"));
+        }
         if p.cpuset
             && (p.executor.kind == "oci-runner"
                 || p.executor.wall_timeout_only()
@@ -3801,6 +3805,7 @@ fn advertise_probed(
                 // same judge admission does, expiry included, rather
                 // than matching on an `Ok` of any age.
                 image_ready: image_refusal(n, p, images, now).is_none(),
+                holds: p.holds.clone(),
                 manifest: manifests.get(n).cloned(),
             })
             .collect(),

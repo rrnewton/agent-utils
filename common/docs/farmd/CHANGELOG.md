@@ -5,6 +5,17 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.78.0] - 2027-01-02
+
+### Added
+
+- `holds` on a worker profile: a name for the lasting folder each of its jobs holds for itself, such as a checkout behind a lock. Of all profiles naming the same folder one job runs at a time; the next stays queued with the reason `cache in use` instead of sleeping with its processors reserved. Update the server first, and a worker's binary before its config names `holds`.
+
+### Changed
+
+- Waiting no longer puts a job before every other one. Each protection bound (30 minutes) of waiting adds 50 to its priority in the line, so a job of priority 100 passes one of 120 after half an hour and one of 400 after three and a half hours.
+- A foreground job of priority 200 or more that no worker has room for has one worker drained for it from the start, not only after the protection bound. A job with a better place in the line still starts on that worker.
+
 ## [0.77.0] - 2027-01-02
 
 ### Added

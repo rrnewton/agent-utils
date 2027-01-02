@@ -2206,6 +2206,7 @@ fn parse_profile_tokens(
                 limits: executor::LIMITS_CGROUP.into(),
                 tokens: vec![format!("{}:{}", parts[1], parts[2])],
                 image_ready: true,
+                holds: None,
                 manifest: None,
             }),
         }

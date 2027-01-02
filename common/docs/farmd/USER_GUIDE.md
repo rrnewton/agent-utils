@@ -1396,11 +1396,13 @@ registered and none could ever fit a submission statically, submit refuses
 as `no-worker-can-fit` with the numbers; with none registered it queues and
 says so. Eligibility is profile and class present, labels a superset,
 resources within advertised free capacity, exclusive only on an empty
-worker. A job older than the protection bound is protected: a worker that
-can fit it takes the oldest protected job before any unprotected one. When
+worker. Jobs go by priority, and each protection bound of waiting
+adds 50 to a foreground job's priority. A job older than the protection
+bound, or of priority 200 and more, is protected: when
 no worker has room for it, one is reserved, the one that lacks the smallest
 share of what the job needs, and drains instead of taking small work
-forever. Every other worker goes on taking work. Worker records older than the
+forever. A job with a better place in the line still starts there, and every
+other worker goes on taking work. Worker records older than the
 staleness bound govern neither submit refusal nor explanations, and an
 advertisement must be internally consistent and is bounded by the server's
 own running attempts. A reference worker may also advertise a manifest claim for a container profile — hermetic mode, leased false, fingerprint, and observed image digest together — but it is a claim nothing matches on yet. An HTCondor launcher publishes the same claim through its capacity cron, where the parser believes only the foreground partitionable ad, and a missing, stale, or static-ad-drifted fact advertises no claim without vetoing ordinary work, so a profile, label, tier, or governor edit wants a template reinstall before claims return. The attempt accounting a claim will need exists ahead of it: a typed giveback in the wrapper result resubmits a foreground job without spending an attempt, holding only the refusing node until it republishes its manifest fact or a capped backoff passes, while an ordinary could-not-run still spends one. The envelope can now carry the whole expected claim — mode, leased, fingerprint, and image digest together — and the launcher re-derives it before displacing anything while the wrapper, which is the authority, does it again from its own single config load just before the plan, so only a mismatch earns that giveback and a veto beside a claim the box still proves keeps its ordinary price; no submit path pins a claim and no requirement renders one, so the field stays dark outside a hand-written disposable record. Upgrade the server before workers, because the field appears automatically and an older server refuses the claim parse; rollback needs workers first and every persisted worker record still carrying a claim rewritten or removed, since an older server won't read a record carrying the claim. Otherwise jobs order by

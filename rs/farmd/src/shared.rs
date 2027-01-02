@@ -68,6 +68,11 @@ pub struct Profile {
     /// host profile.
     #[serde(default)]
     pub cpuset: bool,
+    /// A name for the lasting folder each of its jobs holds for itself, such
+    /// as a checkout behind a lock. Of all profiles naming the same folder
+    /// only one job runs here at a time.
+    #[serde(default)]
+    pub holds: Option<String>,
 }
 
 /// Strict worker configuration; unknown fields refuse.

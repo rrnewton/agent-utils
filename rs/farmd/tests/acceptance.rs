@@ -2705,6 +2705,72 @@ fn a_protected_job_does_not_wait_for_a_machine_with_nothing_to_drain() {
     assert_eq!(went_on["job"]["id"], small, "{went_on}");
 }
 
+fn submit_at(f: &Farm, key: &str, cpus: u64, priority: i64) -> Value {
+    let mut s = spec(key, "check");
+    s["resources"]["cpus"] = json!(cpus);
+    let job = f.submit(s, &[])["job"].clone();
+    let to = json!({"job_id": job["id"], "priority": priority});
+    f.call("me", "reorder", to, &[]).unwrap();
+    job
+}
+
+/// 2027-01-02, 2:03 AM ET: two builds of priority 100 that had waited half an
+/// hour started while six of priority 375 to 400 stood in the line.
+#[test]
+fn half_an_hour_of_waiting_does_not_pass_a_much_more_urgent_job() {
+    let f = Farm::new("aged-rank", &["--protected-after-ms", "3000"]);
+    f.call("w1", "claim", raw_ad(), &[]).unwrap(); // register
+    let old = submit_at(&f, "old", 1, 100);
+    let near = submit_at(&f, "near", 1, 100);
+    let submitted = near["submitted_ms"].as_u64().unwrap();
+    wait_until("both aged", || {
+        (farmd::now_ms() >= submitted + 3000).then_some(())
+    });
+    submit_at(&f, "slightly-above", 1, 120);
+    let urgent = submit_at(&f, "urgent", 1, 400);
+    let claim = |w: &str| f.call(w, "claim", raw_ad(), &[]).unwrap().0["job"]["id"].clone();
+    assert_eq!(claim("w1"), urgent["id"], "400 goes before an aged 100");
+    assert_eq!(
+        claim("w2"),
+        old["id"],
+        "an aged 100 goes before a fresh 120"
+    );
+}
+
+/// A landing test of 32 CPUs waited half an hour each time, while smaller
+/// builds took every place that came free.
+#[test]
+fn an_urgent_large_job_drains_a_worker_from_the_start() {
+    let f = Farm::new("urgent-reservation", &[]);
+    let mut ad = raw_ad();
+    for (k, v) in [("slots", 8), ("running", 1), ("free_cpus", 4)] {
+        ad["ad"][k] = json!(v);
+    }
+    let claim = || f.call("w1", "claim", ad.clone(), &[]).unwrap().0;
+    claim();
+    let gate = submit_at(&f, "gate", 6, 200);
+    let small = submit_at(&f, "small", 1, 100);
+    let held = claim();
+    assert!(
+        held["why"].as_str().is_some_and(|w| w.contains("draining")),
+        "{held}"
+    );
+    let why = f.status(small["id"].as_str().unwrap());
+    assert_eq!(why["explain"], "protected job ahead", "{why}");
+    // What comes before the large job in the line doesn't wait for it.
+    let first = submit_at(&f, "first", 1, 300);
+    let why = f.status(first["id"].as_str().unwrap());
+    assert!(
+        why["explain"].as_str().unwrap().starts_with("eligible"),
+        "{why}"
+    );
+    assert_eq!(claim()["job"]["id"], first["id"]);
+    // An ordinary one holds nothing back before the protection bound.
+    let lower = json!({"job_id": gate["id"], "priority": 199});
+    f.call("me", "reorder", lower, &[]).unwrap();
+    assert_eq!(claim()["job"]["id"], small["id"]);
+}
+
 /// Submit `n` jobs, then run and end them in the order `order`. Returns their
 /// ids by submission.
 fn ended_in_order(f: &Farm, n: usize, order: &[usize], artifact: bool) -> Vec<String> {
@@ -2910,6 +2976,51 @@ fn a_job_does_not_start_while_its_writable_cache_is_in_use() {
     // No stated number: no limit, as before.
     let fifth = job("fifth", "rw");
     assert_eq!(claim("w1", 3, None)["job"]["id"], fifth);
+}
+
+/// The same with a profile whose jobs share one lasting checkout, which the
+/// job itself doesn't name.
+#[test]
+fn a_job_does_not_start_while_the_checkout_of_its_profile_is_in_use() {
+    let f = Farm::new("profile-checkout", &["--lease-ms", "30000"]);
+    let ad = |running: u64| {
+        let mut ad = raw_ad();
+        ad["ad"]["slots"] = json!(8);
+        ad["ad"]["running"] = json!(running);
+        let mut other = ad["ad"]["profiles"][0].clone();
+        assert_eq!(other["name"], "check");
+        ad["ad"]["profiles"][0]["holds"] = json!("checkout");
+        let mut engine = ad["ad"]["profiles"][0].clone();
+        engine["name"] = json!("engine");
+        other["name"] = json!("other");
+        let profiles = ad["ad"]["profiles"].as_array_mut().unwrap();
+        profiles.extend([engine, other]);
+        ad
+    };
+    for w in ["w1", "w2"] {
+        f.call(w, "claim", ad(0), &[]).unwrap(); // register
+    }
+    let first = submit_at(&f, "first", 1, 1000);
+    // Of another profile, but on the same checkout.
+    let second = f.submit(spec("second", "engine"), &[])["job"].clone();
+    let other = f.submit(spec("other", "other"), &[])["job"].clone();
+    let claim = |w: &str, running: u64| f.call(w, "claim", ad(running), &[]).unwrap().0;
+    let got = claim("w1", 0);
+    assert_eq!(got["job"]["id"], first["id"], "{got}");
+    let urgent = json!({"job_id": second["id"], "priority": 1000});
+    f.call("me", "reorder", urgent, &[]).unwrap();
+    // The second holds nothing back, however urgent, and work of another
+    // kind passes it.
+    assert_eq!(claim("w1", 1)["job"]["id"], other["id"]);
+    assert!(claim("w1", 2)["job"].is_null());
+    let third = submit_at(&f, "third", 1, 0);
+    assert_eq!(claim("w2", 0)["job"]["id"], second["id"]);
+    let why = f.status(third["id"].as_str().unwrap())["explain"].to_string();
+    assert!(why.contains("cache in use"), "{why}");
+    let done = json!({"job_id": first["id"], "generation": got["generation"],
+        "outcome": "succeeded", "exit_code": 0, "reason": "done"});
+    f.call("w1", "report", done, &[]).unwrap();
+    assert_eq!(claim("w1", 1)["job"]["id"], third["id"]);
 }
 
 /// 2027-01-01: 1,000 of the 1,041 jobs in the queue had ended, and a client

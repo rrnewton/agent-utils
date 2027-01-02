@@ -1896,9 +1896,23 @@ fn submitter_full(w: &str, ad: &Advertisement, j: &Job, all: &[Record]) -> bool 
     })
 }
 
-/// Whether a cache the job writes already has all the writers this worker
-/// allows it. One more would only sleep on a lock with its CPUs reserved.
-fn cache_full(w: &str, ad: &Advertisement, j: &Job, all: &[Record]) -> bool {
+/// Whether the jobs of this worker already use a folder the job needs for
+/// itself: a cache it writes, or the lasting checkout of its profile. One more
+/// would only sleep on a lock with its CPUs reserved.
+fn folder_in_use(w: &str, ad: &Advertisement, j: &Job, all: &[Record]) -> bool {
+    let held = |o: &Job| {
+        let p = ad.profiles.iter().find(|p| p.name == o.spec.profile)?;
+        p.holds.as_deref()
+    };
+    if held(j).is_some_and(|folder| {
+        all.iter().any(|o| {
+            o.state == "running"
+                && o.attempts.last().is_some_and(|a| a.worker == w)
+                && held(o) == Some(folder)
+        })
+    }) {
+        return true;
+    }
     let Some(oci) = ad.oci_runner.as_ref() else {
         return false;
     };
@@ -1926,7 +1940,7 @@ fn cache_full(w: &str, ad: &Advertisement, j: &Job, all: &[Record]) -> bool {
 /// Limits that end when a job of the same kind ends, not when room appears.
 /// A job waiting for one must not reserve the worker.
 fn own_kind_full(w: &str, ad: &Advertisement, j: &Job, all: &[Record]) -> bool {
-    submitter_full(w, ad, j, all) || cache_full(w, ad, j, all)
+    submitter_full(w, ad, j, all) || folder_in_use(w, ad, j, all)
 }
 
 /// Whether this worker's latest probe found the job profile's pinned
@@ -1975,9 +1989,8 @@ fn image_offer(
             && !profile_image_ready(ad, &j.spec)
         {
             waiting.push((
-                !protected(cfg, j, now),
                 j.spec.background(),
-                std::cmp::Reverse(job_priority(&cfg.state, j)?),
+                rank(cfg, j, job_priority(&cfg.state, j)?, now),
                 j.sequence,
                 j.spec.oci_image.as_deref().unwrap_or_default(),
             ));
@@ -2164,6 +2177,30 @@ fn protected(cfg: &ServerConfig, j: &Job, now: u64) -> bool {
     !j.spec.background() && now.saturating_sub(j.submitted_ms) >= cfg.protected_after_ms
 }
 
+/// From this priority on a job has a worker reserved from the start, not only
+/// once it is protected: small work in steady supply kept a large landing test
+/// waiting for half an hour each time.
+const RESERVING_PRIORITY: i64 = 200;
+/// What each protection bound of waiting adds to a job's priority.
+const AGE_STEP: i64 = 50;
+
+/// The place in the line: priority, raised by waiting, so that an old job is
+/// never passed for ever and never passes one that is much more urgent.
+/// Background work does not age.
+fn rank(cfg: &ServerConfig, j: &Job, priority: i32, now: u64) -> std::cmp::Reverse<i64> {
+    let bounds = if j.spec.background() {
+        0
+    } else {
+        now.saturating_sub(j.submitted_ms) / cfg.protected_after_ms.max(1)
+    };
+    std::cmp::Reverse(i64::from(priority) + AGE_STEP * bounds.min(1 << 20) as i64)
+}
+
+/// Whether a worker may drain for this job.
+fn reserves(cfg: &ServerConfig, j: &Job, priority: i32, now: u64) -> bool {
+    !j.spec.background() && (protected(cfg, j, now) || i64::from(priority) >= RESERVING_PRIORITY)
+}
+
 /// The worker that a protected job drains: the one nearest to having room.
 ///
 /// One worker is enough for one job. Draining every worker it could ever run on
@@ -2223,9 +2260,9 @@ fn shortfall_milli(ad: &Advertisement, j: &Job) -> u64 {
 
 /// Whose turn it is, given the first job of each submitter in its own order:
 /// foreground before background, then the higher priority, then the submitter
-/// whose last job of that class started longest ago. An aged job counts as the
-/// highest priority on offer, so it can't starve, but it doesn't pass another
-/// submitter's turn. Interim: the HTCondor backend has fair shares of its own.
+/// whose last job of that class started longest ago. Waiting raises a job's
+/// priority step by step up to the highest on offer, so it can't starve, but
+/// it doesn't pass another submitter's turn. Interim: the HTCondor backend has fair shares of its own.
 fn next_turn(
     cfg: &ServerConfig,
     all: &[Record],
@@ -2235,7 +2272,7 @@ fn next_turn(
     let top = heads
         .iter()
         .filter(|(i, _)| !all[*i].spec.background())
-        .map(|(_, priority)| *priority)
+        .map(|(_, priority)| std::cmp::Reverse(i64::from(priority.0)))
         .min();
     let last_start = |of: &Job| {
         all.iter()
@@ -2250,7 +2287,9 @@ fn next_turn(
             let aged = protected(cfg, j, now);
             (
                 j.spec.background(),
-                top.filter(|_| aged).unwrap_or(priority),
+                top.map_or(rank(cfg, j, priority.0, now), |t| {
+                    rank(cfg, j, priority.0, now).max(t)
+                }),
                 last_start(j),
                 !aged,
                 j.submitted_ms,
@@ -2354,16 +2393,27 @@ fn explain(
     }
     // Ahead only where it matters: a worker that j could use now either holds
     // the protected job's reservation or would take that job first.
+    let place = |o: &Job| {
+        // An unreadable priority is reported where the job is claimed.
+        let priority = job_priority(&cfg.state, o).unwrap_or(0);
+        (priority, (rank(cfg, o, priority, now), o.sequence))
+    };
+    let first: std::cell::OnceCell<Vec<&Record>> = std::cell::OnceCell::new();
+    let before = || {
+        first.get_or_init(|| {
+            let (_, mine) = place(j);
+            all.iter()
+                .filter(|o| o.state == "queued" && o.id != j.id && !o.spec.background())
+                .filter(|o| {
+                    let (priority, theirs) = place(o);
+                    reserves(cfg, o, priority, now) && (j.spec.background() || theirs < mine)
+                })
+                .collect()
+        })
+    };
     let ahead = |w: &WorkerRecord| {
-        all.iter().any(|o| {
-            o.state == "queued"
-                && o.id != j.id
-                && protected(cfg, o, now)
-                // Between two protected jobs with room, the older goes first.
-                && (!protected(cfg, j, now)
-                    || o.sequence < j.sequence
-                    || !current_fit(&w.ad, o))
-                && envelope_fit(&w.ad, o)
+        before().iter().any(|o| {
+            envelope_fit(&w.ad, o)
                 && image_allowed(&cfg.state, &w.id, o)
                 && !own_kind_full(&w.id, &w.ad, o, all)
                 && (current_fit(&w.ad, o)
@@ -2372,9 +2422,9 @@ fn explain(
         })
     };
     let open: Vec<&&WorkerRecord> = fitting.iter().filter(|w| current_fit(&w.ad, j)).collect();
-    if !open.is_empty() && open.iter().all(|w| cache_full(&w.id, &w.ad, j, all)) {
+    if !open.is_empty() && open.iter().all(|w| folder_in_use(&w.id, &w.ad, j, all)) {
         return format!(
-            "cache in use: as many jobs write it as {:?} allow",
+            "cache in use: as many jobs hold its cache or checkout as {:?} allow",
             open.iter().map(|w| &w.id).collect::<Vec<_>>()
         );
     }
@@ -3711,12 +3761,13 @@ fn handle(
                     eligible.push((i, std::cmp::Reverse(job_priority(state, j)?)));
                 }
             }
-            // Aged protection before class credits. A protected job that no
-            // worker has room for reserves one of them, which drains instead
-            // of taking small work forever. Every other worker goes on.
-            if let Some(j) = all.iter().find(|j| {
+            // Aged protection before class credits. A protected or urgent job
+            // that no worker has room for reserves one of them, which drains
+            // instead of taking small work forever. Every other worker goes
+            // on, and so does this one for a job with a better place in line.
+            let mut reserving = Vec::new();
+            for j in all.iter().filter(|j| {
                 j.state == "queued"
-                    && protected(cfg, j, now)
                     && envelope_fit(&ad, j)
                     && !current_fit(&ad, j)
                     && reserved_worker(
@@ -3730,17 +3781,29 @@ fn handle(
                             .chain([(who.id.as_str(), &ad)]),
                     ) == Some(who.id.as_str())
             }) {
-                return Ok((
-                    json!({"job": null, "why": format!("protected job {} reserved: draining", j.id)}),
-                    no_blob(),
-                ));
+                let priority = job_priority(state, j)?;
+                if reserves(cfg, j, priority, now) {
+                    reserving.push((rank(cfg, j, priority, now), j.sequence, j));
+                }
+            }
+            if let Some((best, sequence, j)) = reserving.iter().min_by_key(|r| (r.0, r.1)) {
+                eligible.retain(|&(i, std::cmp::Reverse(p))| {
+                    let e = &all[i];
+                    !e.spec.background() && (rank(cfg, e, p, now), e.sequence) < (*best, *sequence)
+                });
+                if eligible.is_empty() {
+                    return Ok((
+                        json!({"job": null, "why": format!("protected job {} reserved: draining", j.id)}),
+                        no_blob(),
+                    ));
+                }
             }
             let own_order = |&(i, priority): &(usize, std::cmp::Reverse<i32>)| {
                 let j = &all[i];
                 (
-                    !protected(cfg, j, now),
                     j.spec.background(),
-                    priority,
+                    rank(cfg, j, priority.0, now),
+                    !protected(cfg, j, now),
                     claim_locality_weight(
                         j,
                         &who.id,

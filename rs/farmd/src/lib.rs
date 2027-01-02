@@ -1244,6 +1244,10 @@ pub struct ProfileAd {
     /// first.
     #[serde(default = "image_ready_default", skip_serializing_if = "is_true")]
     pub image_ready: bool,
+    /// The lasting folder each job of this profile holds for itself, by a name
+    /// of the worker's choice. One job at a time holds it, of any profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holds: Option<String>,
     /// Manifest claim, where the worker or its launcher produced
     /// one. Absent serializes as nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]

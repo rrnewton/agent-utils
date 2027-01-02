@@ -1194,6 +1194,7 @@ mod tests {
                     limits: crate::shared::LIMITS_CGROUP.into(),
                     tokens: vec![],
                     image_ready: true,
+                    holds: None,
                     manifest: None,
                 }],
                 allowed_submitters: vec![],
