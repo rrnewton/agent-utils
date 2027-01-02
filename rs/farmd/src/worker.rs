@@ -2964,7 +2964,7 @@ pub fn run_with_token_file(
             .unwrap_or(crate::self_update::UPDATE_CHECK_INTERVAL_SECS),
     );
     let mut last_update_check: Option<Instant> = None;
-    let mut deferred_logged = false;
+    let mut draining_for: Option<String> = None;
     let mut no_release_key_logged = false;
     let mut last_applied_policy: Option<(
         String,
@@ -3042,15 +3042,44 @@ pub fn run_with_token_file(
             } else {
                 let active_count = running.lock().unwrap().len();
                 if active_count > 0 {
-                    if !deferred_logged {
-                        eprintln!(
-                            "farmd worker: auto-update check deferred while {active_count} job(s) running"
-                        );
-                        deferred_logged = true;
-                        record_update_check(&ctx, "waiting-for-job");
+                    // A busy worker is never idle by itself: with a newer
+                    // release on offer it takes nothing new until it has it.
+                    if draining_for.is_none() {
+                        let offered =
+                            std::env::current_exe()
+                                .map_err(|e| e.to_string())
+                                .and_then(|exe| {
+                                    crate::self_update::newer_release(
+                                        &ctx.addr,
+                                        &ctx.server_key,
+                                        &ctx.token,
+                                        &exe,
+                                        env!("CARGO_PKG_VERSION"),
+                                        Duration::from_secs(15),
+                                    )
+                                });
+                        match offered {
+                            Ok(Some(release)) => {
+                                eprintln!(
+                                    "farmd worker: update to {} waits for {active_count} running job(s); no new ones until then",
+                                    release.version
+                                );
+                                record_update_check(&ctx, "waiting-for-job");
+                                draining_for = Some(release.version);
+                            }
+                            Ok(None) => {
+                                last_update_check = Some(Instant::now());
+                                record_update_check(&ctx, "current");
+                            }
+                            Err(e) => {
+                                last_update_check = Some(Instant::now());
+                                record_update_check(&ctx, "failed");
+                                eprintln!("farmd worker: auto-update check failed: {e}");
+                            }
+                        }
                     }
                 } else {
-                    deferred_logged = false;
+                    draining_for = None;
                     last_update_check = Some(Instant::now());
                     if let (Ok(exe), Some(ref tf)) = (std::env::current_exe(), &token_file) {
                         match crate::self_update::check_and_apply_with(
@@ -3120,6 +3149,10 @@ pub fn run_with_token_file(
                 .or_else(cached_nvidia_proc_gpu_model);
         }
         ad.self_report = probes.self_report.clone();
+        if let Some(version) = &draining_for {
+            let why = format!("updates to farmd {version} when its running jobs have ended");
+            (ad.vetoed, ad.can_claim, ad.pause_note) = (true, false, Some(why));
+        }
         if let Some(why) = ad.self_report.as_ref().and_then(SelfReport::at_risk) {
             // As if paused: what runs goes on, nothing new is taken.
             (ad.vetoed, ad.can_claim, ad.pause_note) = (true, false, Some(why.into()));

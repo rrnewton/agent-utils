@@ -418,8 +418,8 @@ fn running_job_defers_update_until_idle_and_opt_out_skips_update() {
         &worker_cfg,
         serde_json::to_string_pretty(&json!({
             "state_dir": worker_state,
-            "slots": 1,
-            "cpus": 1,
+            "slots": 2,
+            "cpus": 2,
             "memory_bytes": 1u64 << 30,
             "disk_bytes": 1u64 << 30,
             "poll_ms": 100,
@@ -466,6 +466,34 @@ fn running_job_defers_update_until_idle_and_opt_out_skips_update() {
 
     // Wait > 2 update-check intervals while job is still running: update MUST NOT trigger!
     std::thread::sleep(Duration::from_millis(2200));
+    // Nor may the free slot take another job: one after the other, they would
+    // put the update off for ever.
+    let ask = |verb: &[&str]| -> Value {
+        let out = Command::new(bin())
+            .args(verb)
+            .args(["--server", &wire_addr, "--server-key", &server_key])
+            .arg("--token-file")
+            .arg(&sub_tok_path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let second = ask(&[
+        "submit",
+        "--idempotency-key",
+        "defer-test-2",
+        "--profile",
+        "slow",
+    ]);
+    let second = second["job"]["id"].as_str().unwrap().to_string();
+    std::thread::sleep(Duration::from_millis(1500));
+    let waiting = ask(&["status", "--job", &second]);
+    assert_eq!(waiting["job"]["state"], "queued", "{waiting}");
+    assert!(
+        waiting["explain"].as_str().unwrap().contains("vetoed"),
+        "{waiting}"
+    );
     assert!(
         !marker.exists(),
         "worker updated while a job was still running!"

@@ -298,7 +298,7 @@ one by hand is unsupported, and none of them appears in help.
   ended job that ran is not deleted before its submitter has read its last
   artifact, or its log when it has none, or this time has passed since its
   end; at three times the retention bound the oldest go anyway, and the server
-  log names each), `--keep-ended-ms 21600000` (every ended job stays at least
+  log names each), `--keep-ended-ms 86400000` (every ended job stays at least
   this long, also a collected one), `--attempt-grace-ms 3600000` past a job's timeout. Zero or
   huge configuration refuses as `bad-config`; a state root is created
   mode 0700 and a wider existing one refuses as `state-permissions`. Port 0 picks a free port; one JSON

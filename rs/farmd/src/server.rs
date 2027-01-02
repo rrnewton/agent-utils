@@ -1608,17 +1608,22 @@ fn bulk_bytes(state: &Path) -> u64 {
 /// retention deleting record and log in separate steps, leaves no
 /// permanent quota), crash-left temps (lock holders are their only
 /// writers), and staging old enough to be no live connection's.
-fn gc_state(state: &Path, all: &[Record]) {
+/// `arriving` is the blob of a submission not in `all` yet.
+fn gc_state(state: &Path, all: &[Record], arriving: Option<&str>) {
     let keep: std::collections::BTreeSet<&str> = all
         .iter()
         .flat_map(|j| {
+            // An ended job never runs again: its record and results stay, its
+            // input is the bulk of the store and goes.
             j.spec
                 .input
                 .blob_sha256
                 .as_deref()
+                .filter(|_| !j.terminal())
                 .into_iter()
                 .chain(j.artifacts.iter().map(|a| a.sha256.as_str()))
         })
+        .chain(arriving)
         .collect();
     let job_ids: std::collections::BTreeSet<&str> = all.iter().map(|j| j.id.as_str()).collect();
     for d in [
@@ -1787,7 +1792,7 @@ fn retain(cfg: &ServerConfig, all: &mut Vec<Record>, now: u64) -> Result<(), Str
         }
     }
     *all = kept;
-    gc_state(&cfg.state, all);
+    gc_state(&cfg.state, all, None);
     Ok(())
 }
 
@@ -1800,7 +1805,7 @@ fn quota(
 ) -> Result<(), String> {
     // GC before the decision: a claim-cleared orphan or crash temp must
     // not refuse every later upload with no path to collection.
-    gc_state(state, all);
+    gc_state(state, all, sha);
     if sha.is_some_and(|h| state.join("blobs").join(h).exists()) {
         return Ok(());
     }
@@ -3989,7 +3994,7 @@ fn handle(
                 spec.remove("category");
             }
             let out = json!({"job": granted, "generation": generation, "lease_ms": cfg.lease_ms, "log_cap_bytes": cfg.log_cap, "artifact_cap_bytes": cfg.artifact_cap});
-            gc_state(state, &all); // cleared artifacts leave no quota wedge
+            gc_state(state, &all, None); // cleared artifacts leave no quota wedge
             Ok((out, no_blob()))
         }
         _ => handle_rest(cfg, &who, &mut all, &workers, now, req, blob),
@@ -4118,7 +4123,7 @@ fn handle_rest(
             j.updated_ms = now;
             save_job(state, j)?;
             let out = json!({"job": j});
-            gc_state(state, all); // a replaced output leaves no orphan
+            gc_state(state, all, None); // a replaced output leaves no orphan
             Ok((out, no_blob()))
         }
         "report" | "report-usage" => {

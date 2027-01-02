@@ -2832,6 +2832,32 @@ fn submit_warns_of_a_job_over_half_of_the_largest_machine() {
     }
 }
 
+/// The server's small disk held the sources of every ended job, 12 MB each, so
+/// it could not keep the jobs themselves for a day.
+#[test]
+fn the_input_of_an_ended_job_goes_and_the_job_stays() {
+    let f = Farm::new("ended-input", &[]);
+    f.call("w1", "claim", raw_ad(), &[]).unwrap(); // register
+    let (commit, tree, bundle) = bundle_repo(&f);
+    let stored = f.dir.join("state/blobs").join(farmd::sha256_hex(&bundle));
+    let job = |key: &str| {
+        let mut s = spec(key, "check");
+        s["input"] = json!({"kind": "git-bundle", "commit": commit, "tree": tree});
+        let id = f.submit(s, &bundle)["job"]["id"].clone();
+        id.as_str().unwrap().to_string()
+    };
+    let (first, second) = (job("first"), job("second"));
+    let cancel = |id: &str, next: &str| {
+        f.call("me", "cancel", json!({"job_id": id}), &[]).unwrap();
+        f.submit(spec(next, "check"), &[]); // the clean-up rides on a submit
+    };
+    cancel(&first, "next-1");
+    assert!(stored.exists(), "the second still needs it");
+    cancel(&second, "next-2");
+    assert!(!stored.exists());
+    assert_eq!(f.status(&first)["job"]["state"], "cancelled");
+}
+
 /// Submit `n` jobs, then run and end them in the order `order`. Returns their
 /// ids by submission.
 fn ended_in_order(f: &Farm, n: usize, order: &[usize], artifact: bool) -> Vec<String> {
@@ -3120,7 +3146,10 @@ fn the_active_queue_leaves_out_jobs_that_ended() {
         rows.iter().map(|r| id(r.clone())).collect()
     };
     assert_eq!(read(&["--json", "queue"]), [ended, open.clone()]);
-    assert_eq!(read(&["--json", "queue", "--active"]), [open.clone()]);
+    assert_eq!(
+        read(&["--json", "queue", "--active"]),
+        std::slice::from_ref(&open)
+    );
     // The server itself leaves them out, so a page isn't spent on them.
     let page = f
         .call("me", "queue", json!({"active": true}), &[])

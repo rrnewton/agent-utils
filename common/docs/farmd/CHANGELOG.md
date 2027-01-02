@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.79.0] - 2027-01-02
+
+### Changed
+
+- A busy worker asks for a newer release too. If there is one it finishes its running jobs, takes no new ones, and updates. Before, it put the check off until it was idle, which a worker in steady use never is. The pause note names the version.
+- `farmd serve --keep-ended-ms` defaults to a day. The input of a job is deleted soon after the job ends; its record, log and results stay.
+
 ## [0.78.0] - 2027-01-02
 
 ### Added

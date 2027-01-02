@@ -976,6 +976,27 @@ pub fn check_and_apply(
     )
 }
 
+/// The release the server offers this program, if it is newer and was not
+/// refused here before. Only its announcement: nothing is verified or changed.
+pub fn newer_release(
+    addr: &str,
+    server_key: &str,
+    token: &str,
+    target_exe: &Path,
+    current_version: &str,
+    timeout: Duration,
+) -> Result<Option<ReleaseEntry>, String> {
+    let platform = current_platform();
+    Ok(fetch_manifest(addr, server_key, token, timeout)?
+        .releases
+        .into_iter()
+        .find(|r| r.platform == platform)
+        .filter(|r| {
+            is_newer(&r.version, current_version)
+                && !crate::update_trial::is_refused(target_exe, &r.version, r.sha256.trim())
+        }))
+}
+
 /// [`check_and_apply`] with a choice of what happens to the old binary. A
 /// caller that passes [`SwapMode::Trial`] must run [`crate::update_trial`]'s
 /// startup check in the process its supervisor restarts.
@@ -998,16 +1019,18 @@ pub fn check_and_apply_with(
                 .into(),
         );
     }
-    let manifest = fetch_manifest(addr, server_key, token, timeout)?;
-    let platform = current_platform();
-    let Some(entry) = manifest.releases.iter().find(|r| r.platform == platform) else {
+    let Some(entry) = newer_release(
+        addr,
+        server_key,
+        token,
+        target_exe,
+        current_version,
+        timeout,
+    )?
+    else {
         return Ok(None);
     };
-    if !is_newer(&entry.version, current_version)
-        || crate::update_trial::is_refused(target_exe, &entry.version, entry.sha256.trim())
-    {
-        return Ok(None);
-    }
+    let entry = &entry;
     let dl_timeout = timeout.max(Duration::from_secs(60));
     let bytes = fetch_release_binary(addr, server_key, token, entry, dl_timeout)?;
     verify_release(entry, &bytes, release_keys)?;

@@ -2650,7 +2650,7 @@ impl ServerConfig {
             max_state_bytes: 64 << 30,
             retain_terminal_jobs: 1_000,
             hold_uncollected_ms: 86_400_000,
-            keep_ended_ms: 21_600_000,
+            keep_ended_ms: 86_400_000,
             attempt_grace_ms: 3_600_000,
             started: Instant::now(),
             started_ms: now_ms(),
